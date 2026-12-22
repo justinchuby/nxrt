@@ -1,7 +1,8 @@
-//! Format-independent stateless graph artifact. Execution and actual source
+//! Format-independent graph artifacts. Execution and actual source
 //! admission stay with the canonical runtime loader and caller.
-use crate::{ModelGraphInfo, Result};
-use nxrt_ir::{DataType, Graph};
+use crate::{MobiusError, ModelGraphInfo, Result, builder::Value};
+use nxrt_ir::{DataType, Graph, ValueId};
+use nxrt_metadata::DecoderStateGroup;
 
 /// Original keyed initializer geometry. Storage and decoded logical dimensions
 /// remain distinct; actual source offsets/authority belong to the input frontend
@@ -16,14 +17,6 @@ pub struct TensorBinding {
 }
 
 impl TensorBinding {
-    /// GGUF exporters may pad a tensor's outer rank with singleton axes. Keep
-    /// those axes at storage, but remove them only at the semantic boundary.
-    pub(crate) fn trim_leading_singletons(&mut self, rank: usize) {
-        while self.logical_shape.len() > rank && self.logical_shape[0] == 1 {
-            self.logical_shape.remove(0);
-        }
-    }
-
     pub(crate) fn has_redundant_storage_axes(&self) -> bool {
         let n = self.storage_shape.len();
         let m = self.logical_shape.len();
@@ -47,5 +40,56 @@ pub struct GraphArtifact {
 impl GraphArtifact {
     pub fn graph_info(&self) -> Result<ModelGraphInfo> {
         crate::io::model_graph_info(&self.graph)
+    }
+}
+
+/// One validated graph and its local feedback contract. A component may have no state.
+pub struct ComponentArtifact {
+    graph: Graph,
+    state_groups: Vec<DecoderStateGroup>,
+    origin: std::sync::Arc<()>,
+}
+
+impl ComponentArtifact {
+    pub(crate) fn new(
+        graph: Graph,
+        state_groups: Vec<DecoderStateGroup>,
+        origin: std::sync::Arc<()>,
+    ) -> Self {
+        Self {
+            graph,
+            state_groups,
+            origin,
+        }
+    }
+
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+
+    pub fn state_groups(&self) -> &[DecoderStateGroup] {
+        &self.state_groups
+    }
+
+    /// Resolve an authored value to an actual port of this component.
+    pub fn port_name(&self, value: &Value) -> Result<&str> {
+        let id: ValueId = value.in_graph(&self.origin).ok_or_else(|| {
+            MobiusError::InvalidArgument(
+                "component port belongs to another graph; use a value authored by this component"
+                    .into(),
+            )
+        })?;
+        if (self.graph.inputs().contains(&id) || self.graph.outputs().contains(&id))
+            && let Some(name) = self.graph.value(id).name.as_deref()
+        {
+            return Ok(name);
+        }
+        Err(MobiusError::InvalidArgument("component value is not a public port; bind the actual input or output before finalization".into()))
+    }
+
+    /// Take ownership of the validated pair. Graph rewrites after this boundary
+    /// must preserve or explicitly remap the named state ports.
+    pub fn into_parts(self) -> (Graph, Vec<DecoderStateGroup>) {
+        (self.graph, self.state_groups)
     }
 }

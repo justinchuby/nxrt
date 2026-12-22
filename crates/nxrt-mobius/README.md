@@ -241,6 +241,41 @@ Neither is evidence of arbitrary Qwen3-family, CLI or device parity.
 The SafeTensors case supplies its structural definition explicitly; automated
 checkpoint configuration import is separate work.
 
+### Authoring a stateful component
+
+Use the graph builder for both the program and its feedback contract. For
+example, `graph.kv_input("attention.kv", layer, spec, past_tokens)` declares a
+Float32 BNSH pair. `graph.ops().kv_append(&past, &key, &value)` returns a new
+version that any number of `kv_attention` calls can read. Finish with
+`graph.kv_output(&past, &next)` and `graph.finish_component()`. The component
+exposes its actual graph ports and canonical state groups; a stateless graph
+can also use `finish_component` without declaring a dummy group.
+
+The append graph uses standard opset-29 `Concat` and `Attention`. Its caller
+supplies masks when needed and must check dynamic chunk/cache bounds before
+execution; no ONNX operator asserts those bounds. The LFM3 fixed-capacity
+profile authors a distinct indexed write and preserves its `TensorScatter`
+ABI and permission for in-place reuse. Its existing metadata describes the
+complete returned buffers as replacement state; workflow-level indexed
+scatter needs separate cursor and valid-length declarations. Aliasing is
+forbidden for append.
+
+For random generation, `PhiloxSeed::new(seed).root()` and `.split(&labels)`
+prepare caller-owned streams. Split labels are nonzero and distinct within a
+key's logical namespace; they do not depend on batch or worker order. Bind
+the UINT32 state with `rng_input`, draw with `rng_draw_block`, and bind the
+successor with `rng_output`. A draw yields four
+[Random123 Philox4x32-10](https://github.com/DEShawResearch/random123/blob/main/tests/kat_vectors)
+words and consumes one block, even when the samples are discarded. The six
+state words are block low/high, stream low/high, and key low/high. A stream
+must not be reused after its 64-bit block counter wraps.
+
+Portable output uses only standard ONNX operators; the local declaration does
+not introduce an experimental wire format. Experimental `pkg.nxrt.state`
+export is rejected until the shared profile is admitted. Seed-only random
+nodes are not a substitute for caller-owned state. Runtime publication,
+further state families, and cross-component assembly are separate work.
+
 Run `cargo test -p nxrt-mobius` in the workspace. Prepublication standalone
 archive checks use exact local dependency patches when workspace development
 versions are not yet in the registry; those checks do not publish a package.

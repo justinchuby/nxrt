@@ -22,6 +22,7 @@ pub mod hybrid_mtp;
 pub(crate) mod gemma4;
 pub(crate) mod lfm3;
 pub(crate) mod nemochonk;
+mod proposal_facts;
 pub mod rwkv;
 pub mod sequential_hybrid;
 mod state_ports;

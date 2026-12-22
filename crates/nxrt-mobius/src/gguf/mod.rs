@@ -75,6 +75,14 @@ pub struct BuildOptions {
     pub max_nodes: usize,
     pub max_inline_bytes: usize,
 }
+
+/// Source-side sharing resolved against the admitted companion trunk.
+#[derive(Clone, Copy, Debug)]
+pub struct CompanionAliases {
+    pub shared_token_embd: bool,
+    pub shared_output_head: bool,
+    pub shared_tied_output_head: bool,
+}
 /// Build the stateless `encoder` and 1-layer `decoder` ONNX graphs for a GGUF
 /// EAGLE-3 speculative sidecar, resolving omitted `token_embd.weight` /
 /// `output.weight` zero-copy from `trunk_group`.
@@ -82,8 +90,11 @@ pub fn build_eagle3_sidecar(
     eagle3_group: &AdmittedGgufGroup<'_>,
     trunk_group: Option<&AdmittedGgufGroup<'_>>,
     options: BuildOptions,
-) -> Result<crate::models::eagle3::BuiltEagle3Models> {
-    let facts = eagle3::Eagle3Facts::from_indices(
+) -> Result<(
+    crate::models::eagle3::BuiltEagle3Models,
+    eagle3::Eagle3Source,
+)> {
+    let (facts, source) = eagle3::from_indices(
         &eagle3_group.index().index,
         trunk_group.map(|g| &g.index().index),
         options.max_tensors,
@@ -92,7 +103,10 @@ pub fn build_eagle3_sidecar(
         max_nodes: options.max_nodes,
         max_inline_bytes: options.max_inline_bytes,
     };
-    crate::models::eagle3::build_eagle3_models(&facts, limits)
+    Ok((
+        crate::models::eagle3::build_eagle3_models(&facts, limits)?,
+        source,
+    ))
 }
 
 /// Build the stateless `inject` and fixed-block `draft` ONNX graphs for a
@@ -102,8 +116,8 @@ pub fn build_dflash2_sidecar(
     dflash_group: &AdmittedGgufGroup<'_>,
     trunk_group: Option<&AdmittedGgufGroup<'_>>,
     options: BuildOptions,
-) -> Result<crate::models::dflash2::BuiltDFlash2Models> {
-    let facts = dflash::DFlash2Facts::from_indices(
+) -> Result<(crate::models::dflash2::BuiltDFlash2Models, CompanionAliases)> {
+    let (facts, aliases) = dflash::from_indices(
         &dflash_group.index().index,
         trunk_group.map(|g| &g.index().index),
         options.max_layers,
@@ -113,7 +127,10 @@ pub fn build_dflash2_sidecar(
         max_nodes: options.max_nodes,
         max_inline_bytes: options.max_inline_bytes,
     };
-    crate::models::dflash2::build_dflash2_models(&facts, limits)
+    Ok((
+        crate::models::dflash2::build_dflash2_models(&facts, limits)?,
+        aliases,
+    ))
 }
 
 /// Build an executable 1-layer Qwen4Exp MTP sidecar graph from an admitted GGUF

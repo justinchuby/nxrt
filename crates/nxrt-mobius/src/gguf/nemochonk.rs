@@ -260,7 +260,10 @@ fn resolve_for_task(
     }
     let mut tensors = bindings(index);
     for (name, tensor) in &mut tensors {
-        tensor.trim_leading_singletons(role_rank(name));
+        // GGUF exporters can pad outer dimensions without changing the model role.
+        while tensor.logical_shape.len() > role_rank(name) && tensor.logical_shape[0] == 1 {
+            tensor.logical_shape.remove(0);
+        }
     }
     let embedding = required(&tensors, "token_embd.weight")?;
     let output = required(&tensors, "output.weight")?;

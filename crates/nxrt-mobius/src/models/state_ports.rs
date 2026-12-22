@@ -19,11 +19,7 @@ pub(crate) fn append_kv(
     past: &Value,
     current: &Value,
 ) -> Result<Value> {
-    op.onnx(
-        "Concat",
-        &[past.into(), current.into()],
-        &[("axis", nxrt_ir::Attribute::Int(2))],
-    )
+    crate::state::append_component(op, past, current)
 }
 
 pub(crate) enum PortMode {

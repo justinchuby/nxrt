@@ -14,12 +14,15 @@ pub mod metadata;
 pub mod models;
 pub mod nn;
 pub mod proposal;
+pub mod state;
 use nxrt_ir::graph_io::{GraphTensorInfo, ModelGraphInfo};
 
 #[derive(Debug, thiserror::Error)]
 pub enum MobiusError {
     #[error("invalid model graph construction: {0}")]
     InvalidArgument(String),
+    #[error("unsupported model state export: {0}")]
+    UnsupportedStateExport(&'static str),
     #[error("inspect model/graph source: {0}")]
     Loader(#[from] nxrt_loader::LoaderError),
     #[error("construct model graph IR: {0}")]
