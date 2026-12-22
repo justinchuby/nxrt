@@ -72,6 +72,9 @@ mod phi3;
 #[path = "support/glm_native.rs"]
 mod glm;
 
+#[path = "support/qwen2_moe_native.rs"]
+mod qwen2_moe;
+
 mod oracle {
     #![allow(
         dead_code,
@@ -486,6 +489,24 @@ mod oracle {
         grouped_experts(fixture, &[0, 1], intermediate, true)
     }
 
+    pub fn qwen2_moe(layers: &[usize], width: usize, shared: usize, renormalize: bool) -> Fixture {
+        let mut fixture = grouped_experts(qwen(false, false), layers, width, renormalize);
+        fixture.routed_shared_width = Some(shared);
+        fixture.routed_shared_gate = true;
+        let hidden = fixture.hidden;
+        for &layer in layers {
+            for (role, shape) in [
+                ("ffn_gate_shexp", [shared, hidden]),
+                ("ffn_up_shexp", [shared, hidden]),
+                ("ffn_down_shexp", [hidden, shared]),
+                ("ffn_gate_inp_shexp", [1, hidden]),
+            ] {
+                fixture.add(format!("blk.{layer}.{role}.weight"), &shape, false);
+            }
+        }
+        fixture
+    }
+
     pub fn granite_moe_shared(fixture: &mut Fixture, width: usize) {
         fixture.routed_shared_width = Some(width);
         for layer in 0..super::LAYERS {
@@ -793,6 +814,10 @@ fn hf_key(gguf: &str) -> String {
                 "ffn_up" => "mlp.up_proj",
                 "ffn_down" => "mlp.down_proj",
                 "ffn_gate_inp" => "mlp.gate",
+                "ffn_gate_shexp" => "mlp.shared_expert.gate_proj",
+                "ffn_up_shexp" => "mlp.shared_expert.up_proj",
+                "ffn_down_shexp" => "mlp.shared_expert.down_proj",
+                "ffn_gate_inp_shexp" => "mlp.shared_expert_gate",
                 other => panic!("unexpected fixture role {other}"),
             };
             format!("model.layers.{}.{role}.{}", fields[1], fields[3])

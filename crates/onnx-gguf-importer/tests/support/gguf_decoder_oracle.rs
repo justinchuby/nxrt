@@ -102,6 +102,7 @@ pub struct Fixture {
     pub routed_layers: Option<Vec<usize>>,
     pub renormalize_routed_weights: bool,
     pub routed_shared_width: Option<usize>,
+    pub routed_shared_gate: bool,
     pub weights: BTreeMap<String, Vec<f32>>,
     pub wire: Vec<wire::Tensor>,
 }
@@ -155,6 +156,7 @@ impl Fixture {
             routed_layers: None,
             renormalize_routed_weights: true,
             routed_shared_width: None,
+            routed_shared_gate: false,
             weights: BTreeMap::new(),
             wire: vec![],
         };
@@ -263,15 +265,26 @@ impl Fixture {
             }
         }
         if let Some(width) = self.routed_shared_width {
-            let fused = self.linear(x, &format!("{stem}.ffn_gate_up_shexp.weight"), 2 * width);
-            let shared = fused[..width]
-                .iter()
-                .zip(&fused[width..])
-                .map(|(&gate, &up)| gate / (1. + (-gate).exp()) * up)
+            let (gate, up, scale) = if self.routed_shared_gate {
+                let raw_gate = self.linear(x, &format!("{stem}.ffn_gate_inp_shexp.weight"), 1)[0];
+                (
+                    self.linear(x, &format!("{stem}.ffn_gate_shexp.weight"), width),
+                    self.linear(x, &format!("{stem}.ffn_up_shexp.weight"), width),
+                    1. / (1. + (-raw_gate).exp()),
+                )
+            } else {
+                let mut fused = self.linear(x, &format!("{stem}.ffn_gate_up_shexp.weight"), 2 * width);
+                let up = fused.split_off(width);
+                (fused, up, 1.)
+            };
+            let shared = gate
+                .into_iter()
+                .zip(up)
+                .map(|(gate, up)| gate / (1. + (-gate).exp()) * up)
                 .collect::<Vec<_>>();
             let shared = self.linear(&shared, &format!("{stem}.ffn_down_shexp.weight"), x.len());
             for (routed, shared) in output.iter_mut().zip(shared) {
-                *routed += shared;
+                *routed += shared * scale;
             }
         }
         output

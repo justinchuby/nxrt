@@ -905,6 +905,7 @@ pub use pooled_key_indexer::{
 
 mod routed_shared;
 pub use routed_shared::RoutedWithShared;
+pub(crate) use routed_shared::{SharedBranch, SharedGate};
 
 mod compression_boundaries;
 pub use compression_boundaries::{

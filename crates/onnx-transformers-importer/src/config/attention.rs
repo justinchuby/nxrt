@@ -9,6 +9,7 @@ pub(crate) enum AttentionBias {
     Forbidden,
     DeclaredAll,
     DeclaredQkv { default: bool },
+    QkvBiasField,
     RequiredQkv,
     RequiredAll,
     ExplicitQkv,
@@ -130,6 +131,10 @@ impl Config {
     pub(super) fn projection_biases(&self, profile: &ModelProfile) -> Result<(bool, bool)> {
         let class = profile.class;
         let all_attention_bias = self.attention_bias.unwrap_or(false);
+        ensure!(
+            profile.attention_bias == AttentionBias::QkvBiasField || self.qkv_bias.is_none(),
+            "qkv_bias is not part of {class}; restore its original attention config"
+        );
         Ok(match profile.attention_bias {
             AttentionBias::Forbidden => {
                 ensure!(
@@ -141,6 +146,13 @@ impl Config {
             AttentionBias::DeclaredAll => (all_attention_bias, all_attention_bias),
             AttentionBias::DeclaredQkv { default } => {
                 (self.attention_bias.unwrap_or(default), false)
+            }
+            AttentionBias::QkvBiasField => {
+                ensure!(
+                    self.attention_bias.is_none(),
+                    "attention_bias is not used by {class}; declare its Q/K/V biases with qkv_bias"
+                );
+                (self.qkv_bias.unwrap_or(true), false)
             }
             AttentionBias::Unified => {
                 ensure!(

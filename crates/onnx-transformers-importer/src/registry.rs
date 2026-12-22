@@ -340,6 +340,16 @@ static BUILT_INS: &[ModelProfile] = &[
         ..ModelProfile::dense("qwen2", "Qwen2ForCausalLM")
     },
     ModelProfile {
+        attention_bias: AttentionBias::QkvBiasField,
+        windows: WindowPolicy::OptInPerLayer {
+            derive_for_nope: false,
+        },
+        experts: ExpertPolicy::Qwen { shared: true },
+        default_kv_heads: Some(16),
+        default_hidden_act: true,
+        ..ModelProfile::dense("qwen2_moe", "Qwen2MoeForCausalLM")
+    },
+    ModelProfile {
         attention_bias: AttentionBias::DeclaredAll,
         qk_norm: QkNorm::PerHead,
         windows: WindowPolicy::OptInPerLayer {
@@ -352,7 +362,7 @@ static BUILT_INS: &[ModelProfile] = &[
         attention_bias: AttentionBias::DeclaredAll,
         qk_norm: QkNorm::PerHead,
         windows: WindowPolicy::OptInGlobal,
-        experts: ExpertPolicy::Qwen,
+        experts: ExpertPolicy::Qwen { shared: false },
         default_kv_heads: Some(4),
         ..ModelProfile::dense("qwen3_moe", "Qwen3MoeForCausalLM")
     },

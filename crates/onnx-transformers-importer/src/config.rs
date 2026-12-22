@@ -17,7 +17,7 @@ pub(crate) use attention::{
 };
 pub(crate) use normalization::{AffineEpsilon, Gains, Normalization};
 pub(crate) use rotary::{RopeLayers, RopePolicy};
-pub(crate) use routing::{ExpertLayout, ExpertPolicy, Experts};
+pub(crate) use routing::{ExpertLayout, ExpertPolicy, Experts, SharedExpertLayout};
 
 /// Shared causal checkpoint schema. The selected profile rejects fields that
 /// belong to another architecture; unknown source fields always fail closed.
@@ -57,6 +57,7 @@ pub(crate) struct Config {
     no_rope_layers: Option<Vec<u8>>,
     no_rope_layer_interval: Option<usize>,
     attention_bias: Option<bool>,
+    qkv_bias: Option<bool>,
     use_bias: Option<bool>,
     use_qkv_bias: Option<bool>,
     use_parallel_residual: Option<bool>,
@@ -83,6 +84,7 @@ pub(crate) struct Config {
     moe_intermediate_size: Option<usize>,
     #[serde(default, deserialize_with = "present_nullable")]
     shared_intermediate_size: Option<Option<usize>>,
+    shared_expert_intermediate_size: Option<usize>,
     decoder_sparse_step: Option<usize>,
     mlp_only_layers: Option<Vec<usize>>,
     norm_topk_prob: Option<bool>,

@@ -9,7 +9,7 @@ Build a portable ONNX opset-29 decoder from a **local** Transformers
 `GraniteForCausalLM`, `GraniteMoeForCausalLM`, `GraniteMoeSharedForCausalLM`, `LlamaForCausalLM`,
 `MistralForCausalLM`, `MixtralForCausalLM`, `MptForCausalLM`, `NemotronForCausalLM`,
 `OlmoForCausalLM`, `Olmo2ForCausalLM`, `Olmo3ForCausalLM`, `OlmoeForCausalLM`, `OPTForCausalLM`,
-`PhiForCausalLM`, `Phi3ForCausalLM` (including default-RoPE Phi-4), `Qwen2ForCausalLM` (including Qwen2.5),
+`PhiForCausalLM`, `Phi3ForCausalLM` (including default-RoPE Phi-4), `Qwen2ForCausalLM` (including Qwen2.5), `Qwen2MoeForCausalLM`,
 `Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`, `SmolLM3ForCausalLM`,
 `StableLmForCausalLM`, or `Starcoder2ForCausalLM`
 checkpoint. Supply `config.json` and exactly one of
@@ -95,6 +95,9 @@ Mistral requires an explicit `sliding_window`: a positive width for all layers
 or `null` for full attention. Qwen can mix full and sliding attention with
 `use_sliding_window: true`, a positive `sliding_window`, and an explicit
 `layer_types` schedule. An unannotated legacy Qwen window schedule is rejected.
+Qwen2 MoE (including Qwen1.5-MoE) accepts original per-expert matrices and
+grouped banks without repacking. It adds a sigmoid-gated shared SwiGLU
+branch independently of the selected experts and their optional normalization.
 Granite retains declared attention and MLP biases. Its embedding and residual
 multipliers, attention score scale, and inverse logits divisor are represented
 in the shared graph.

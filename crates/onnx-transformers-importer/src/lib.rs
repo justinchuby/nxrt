@@ -599,6 +599,57 @@ fn definition(
                 },
                 output_scale: 1.,
             };
+            let shared = match experts.shared {
+                None => None,
+                Some(layout) => {
+                    use config::SharedExpertLayout::{Concatenated, SigmoidGate};
+                    let (width, gate, up, down, scalar_gate) = match layout {
+                        Concatenated(width) => {
+                            let doubled = width.checked_mul(2).context(
+                                "shared_intermediate_size overflows the gate/up projection width; restore the original shared MLP geometry",
+                            )?;
+                            (
+                                width,
+                                None,
+                                roles.linear(
+                                    &path("shared_mlp.input_linear"),
+                                    doubled,
+                                    hidden,
+                                    false,
+                                )?,
+                                "shared_mlp.output_linear",
+                                None,
+                            )
+                        }
+                        SigmoidGate(width) => (
+                            width,
+                            Some(roles.linear(
+                                &path("mlp.shared_expert.gate_proj"),
+                                width,
+                                hidden,
+                                false,
+                            )?),
+                            roles.linear(
+                                &path("mlp.shared_expert.up_proj"),
+                                width,
+                                hidden,
+                                false,
+                            )?,
+                            "mlp.shared_expert.down_proj",
+                            Some(roles.take(&key("mlp.shared_expert_gate"), &[1, hidden])?),
+                        ),
+                    };
+                    Some(DenseSharedWeights {
+                        gate,
+                        up,
+                        down: roles.linear(&path(down), hidden, width, false)?,
+                        scalar_gate,
+                        activation: Activation::Silu,
+                        sum_scale: 1.,
+                        swiglu_clamp: None,
+                    })
+                }
+            };
             if let Some(split_layout) = split {
                 ensure!(
                     !roles.source.contains_key(gate_up.as_str())
@@ -630,28 +681,12 @@ fn definition(
                     )?,
                     experts: weights,
                     routing,
+                    shared: shared.map(Box::new),
                 }
             } else {
                 let width = experts.intermediate.checked_mul(2).context(
                     "expert intermediate width overflows the gate/up bank width; restore the original expert geometry",
                 )?;
-                let shared = experts
-                    .shared_intermediate
-                    .map(|width| -> Result<_> {
-                        let doubled = width.checked_mul(2).context(
-                            "shared_intermediate_size overflows the gate/up projection width; restore the original shared MLP geometry",
-                        )?;
-                        Ok(DenseSharedWeights {
-                            gate: None,
-                            up: roles.linear(&path("shared_mlp.input_linear"), doubled, hidden, false)?,
-                            down: roles.linear(&path("shared_mlp.output_linear"), hidden, width, false)?,
-                            scalar_gate: None,
-                            activation: Activation::Silu,
-                            sum_scale: 1.,
-                            swiglu_clamp: None,
-                        })
-                    })
-                    .transpose()?;
                 FeedForwardWeights::RoutedCustom(Box::new(RoutedCustomWeights {
                     router: roles.linear(&router_key, experts.count, hidden, false)?,
                     gate: None,

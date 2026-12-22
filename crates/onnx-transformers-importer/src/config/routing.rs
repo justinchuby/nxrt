@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 pub(crate) enum ExpertPolicy {
     None,
     Mixtral,
-    Qwen,
+    Qwen { shared: bool },
     Olmoe,
     Granite { shared: bool },
 }
@@ -15,6 +15,12 @@ pub(crate) enum ExpertPolicy {
 pub(crate) enum ExpertLayout {
     Standard(SplitExpertLayout),
     GraniteBanks,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SharedExpertLayout {
+    Concatenated(usize),
+    SigmoidGate(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -51,7 +57,7 @@ pub(crate) struct Experts {
     pub count: usize,
     pub selected: usize,
     pub intermediate: usize,
-    pub shared_intermediate: Option<usize>,
+    pub shared: Option<SharedExpertLayout>,
     pub renormalize: bool,
     pub layout: ExpertLayout,
 }
@@ -65,7 +71,20 @@ impl Config {
             || self.mlp_only_layers.is_some()
             || self.norm_topk_prob.is_some();
         let mixtral_fields = self.num_local_experts.is_some() || self.router_jitter_noise.is_some();
-        let shared_intermediate = match self.shared_intermediate_size {
+        let qwen_shared = matches!(profile.experts, ExpertPolicy::Qwen { shared: true });
+        ensure!(
+            qwen_shared || self.shared_expert_intermediate_size.is_none(),
+            "shared_expert_intermediate_size is not part of {class}; restore its original checkpoint config"
+        );
+        let shared = match self.shared_intermediate_size {
+            None if qwen_shared => {
+                let width = self.shared_expert_intermediate_size.unwrap_or(5632);
+                ensure!(
+                    width > 0,
+                    "shared_expert_intermediate_size must be positive for {class}; supply the original shared expert width"
+                );
+                Some(SharedExpertLayout::SigmoidGate(width))
+            }
             None => None,
             Some(width) => {
                 ensure!(
@@ -75,7 +94,7 @@ impl Config {
                 let width = width.context(
                     "shared_intermediate_size cannot be null; supply the original shared width or zero for no shared MLP",
                 )?;
-                (width != 0).then_some(width)
+                (width != 0).then_some(SharedExpertLayout::Concatenated(width))
             }
         };
         let mut schedule = vec![None; self.num_hidden_layers];
@@ -97,16 +116,18 @@ impl Config {
                         ExpertLayout::Standard(SplitExpertLayout::BlockSparse),
                     )
                 }
-                ExpertPolicy::Qwen => {
+                ExpertPolicy::Qwen { shared } => {
                     ensure!(
                         !mixtral_fields,
                         "Mixtral expert fields are unsupported for {class}; restore num_experts and the original Qwen3 MoE routing config"
                     );
                     (
                         "num_experts",
-                        self.num_experts.unwrap_or(128),
-                        self.num_experts_per_tok.unwrap_or(8),
-                        self.moe_intermediate_size.unwrap_or(768),
+                        self.num_experts.unwrap_or(if shared { 60 } else { 128 }),
+                        self.num_experts_per_tok
+                            .unwrap_or(if shared { 4 } else { 8 }),
+                        self.moe_intermediate_size
+                            .unwrap_or(if shared { 1408 } else { 768 }),
                         self.norm_topk_prob.unwrap_or(false),
                         self.decoder_sparse_step.unwrap_or(1),
                         self.mlp_only_layers.as_deref().unwrap_or(&[]),
@@ -182,7 +203,7 @@ impl Config {
             );
             dense[index] = true;
         }
-        if count == 0 && matches!(profile.experts, ExpertPolicy::Qwen) {
+        if count == 0 && matches!(profile.experts, ExpertPolicy::Qwen { .. }) {
             return Ok(schedule);
         }
         ensure!(
@@ -197,7 +218,7 @@ impl Config {
             count,
             selected,
             intermediate,
-            shared_intermediate,
+            shared,
             renormalize,
             layout,
         });

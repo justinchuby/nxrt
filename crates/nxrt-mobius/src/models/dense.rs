@@ -296,6 +296,7 @@ pub enum FeedForwardWeights {
         router: LinearWeights,
         experts: Vec<SplitExpertWeights>,
         routing: Routing,
+        shared: Option<Box<DenseSharedWeights>>,
     },
     #[doc(hidden)]
     RoutedCustom(Box<RoutedCustomWeights>),
@@ -316,6 +317,7 @@ pub(crate) enum FeedForwardModule {
     Routed(Box<RoutedMlp>),
     RoutedSplit(Box<SplitRoutedMlp>),
     RoutedShared(Box<RoutedWithShared>),
+    RoutedSplitShared(Box<RoutedWithShared<SplitRoutedMlp>>),
     XIelu(XIeluMlp),
 }
 impl std::fmt::Debug for FeedForwardModule {
@@ -326,6 +328,7 @@ impl std::fmt::Debug for FeedForwardModule {
             Self::Routed(_) => "RoutedMlp",
             Self::RoutedSplit(_) => "SplitRoutedMlp",
             Self::RoutedShared(_) => "RoutedWithShared",
+            Self::RoutedSplitShared(_) => "SplitRoutedWithShared",
             Self::XIelu(_) => "XIeluMlp",
         })
     }
@@ -340,6 +343,7 @@ impl Module for FeedForwardModule {
             Self::Routed(module) => module.forward(op, input),
             Self::RoutedSplit(module) => module.forward(op, input),
             Self::RoutedShared(module) => module.forward(op, input),
+            Self::RoutedSplitShared(module) => module.forward(op, input),
             Self::XIelu(module) => module.forward(op, input),
         }
     }
@@ -794,6 +798,53 @@ pub(crate) fn feed_forward(
     })
 }
 
+fn routed_with_shared<R>(
+    tensors: &BTreeMap<String, TensorBinding>,
+    routed: R,
+    hidden: usize,
+    weights: &DenseSharedWeights,
+    used: &mut BTreeSet<String>,
+    affine: &mut impl FnMut(&LinearWeights, &mut BTreeSet<String>) -> Result<Linear>,
+) -> Result<RoutedWithShared<R>> {
+    let up = affine(&weights.up, used)?;
+    let down = affine(&weights.down, used)?;
+    let width = down.input_width();
+    let gated = weights.gate.is_some() || width.checked_mul(2) == Some(up.output_width());
+    let (shared, scalar_gate) = if gated {
+        let pair = match &weights.gate {
+            Some(gate) => nn::ProjectionPair::separate(affine(gate, used)?, up)?,
+            None => nn::ProjectionPair::concatenated(up, [width, width])?,
+        };
+        let shared =
+            GatedMlp::with_options(pair, down, weights.activation, None, weights.swiglu_clamp)?;
+        let scalar_gate = weights
+            .scalar_gate
+            .as_ref()
+            .map(|name| -> Result<_> {
+                let p = source_parameter(tensors, name)?;
+                used.insert(name.clone());
+                if p.binding().logical_shape == [1, hidden] {
+                    Ok(nn::SharedGate::Matrix(Linear::new(
+                        p,
+                        None,
+                        DataType::Float32,
+                    )?))
+                } else {
+                    Ok(nn::SharedGate::Vector(p))
+                }
+            })
+            .transpose()?;
+        (nn::SharedBranch::Gated(shared), scalar_gate)
+    } else {
+        (
+            nn::SharedBranch::Plain(Mlp::new(up, down, weights.activation)?),
+            None,
+        )
+    };
+    RoutedWithShared::with_gate(hidden, routed, shared, scalar_gate, DataType::Float32)?
+        .with_sum_scale(weights.sum_scale)
+}
+
 fn feed_forward_with(
     tensors: &BTreeMap<String, TensorBinding>,
     role: &FeedForwardWeights,
@@ -910,6 +961,7 @@ fn feed_forward_with(
             router,
             experts,
             routing,
+            shared,
         } => {
             let router = affine(router, used)?;
             require(
@@ -934,7 +986,19 @@ fn feed_forward_with(
                 .collect::<Result<Vec<_>>>()?;
             let module = SplitRoutedMlp::new(router, experts, *routing, activation)?;
             let width = module.intermediate_width();
-            Ok((FeedForwardModule::RoutedSplit(Box::new(module)), width))
+            let module = if let Some(shared) = shared {
+                FeedForwardModule::RoutedSplitShared(Box::new(routed_with_shared(
+                    tensors,
+                    module,
+                    hidden,
+                    shared,
+                    used,
+                    &mut affine,
+                )?))
+            } else {
+                FeedForwardModule::RoutedSplit(Box::new(module))
+            };
+            Ok((module, width))
         }
         FeedForwardWeights::RoutedCustom(weights) => {
             let router = affine(&weights.router, used)?;
@@ -1020,51 +1084,8 @@ fn feed_forward_with(
                 latent_up,
             )?;
             if let Some(shared) = &weights.shared {
-                let shared_up = affine(&shared.up, used)?;
-                let shared_down = affine(&shared.down, used)?;
-                let shared_gated = if let Some(shared_gate) = &shared.gate {
-                    let shared_gate = affine(shared_gate, used)?;
-                    let pair = crate::nn::ProjectionPair::separate(shared_gate, shared_up)?;
-                    Some(GatedMlp::with_options(
-                        pair,
-                        shared_down,
-                        shared.activation,
-                        None,
-                        shared.swiglu_clamp,
-                    )?)
-                } else if shared_up.output_width() == shared_down.input_width().saturating_mul(2) {
-                    let w = shared_down.input_width();
-                    let pair = crate::nn::ProjectionPair::concatenated(shared_up, [w, w])?;
-                    Some(GatedMlp::with_options(
-                        pair,
-                        shared_down,
-                        shared.activation,
-                        None,
-                        shared.swiglu_clamp,
-                    )?)
-                } else {
-                    None
-                };
-                let module = if let Some(gated) = shared_gated {
-                    if let Some(scalar_gate_name) = &shared.scalar_gate {
-                        let p = source_parameter(tensors, scalar_gate_name)?;
-                        used.insert(scalar_gate_name.clone());
-                        if p.binding().logical_shape == [1, hidden] {
-                            let lin = Linear::new(p, None, DataType::Float32)?;
-                            RoutedWithShared::new(routed, gated, lin, DataType::Float32)?
-                        } else {
-                            RoutedWithShared::from_vector_gate(routed, gated, p, DataType::Float32)?
-                        }
-                    } else {
-                        RoutedWithShared::ungated(routed, gated, DataType::Float32)?
-                    }
-                } else {
-                    let shared_up = affine(&shared.up, used)?;
-                    let shared_down = affine(&shared.down, used)?;
-                    let plain = Mlp::new(shared_up, shared_down, shared.activation)?;
-                    RoutedWithShared::ungated_plain(routed, plain, DataType::Float32)?
-                };
-                let module = module.with_sum_scale(shared.sum_scale)?;
+                let module =
+                    routed_with_shared(tensors, routed, hidden, shared, used, &mut affine)?;
                 Ok((FeedForwardModule::RoutedShared(Box::new(module)), width))
             } else {
                 Ok((FeedForwardModule::Routed(Box::new(routed)), width))
