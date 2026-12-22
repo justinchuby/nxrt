@@ -172,6 +172,44 @@ mod oracle {
         fixture
     }
 
+    pub fn olmo2() -> Fixture {
+        let mut fixture = super::fixture();
+        fixture.rotary_split_half = true;
+        fixture.query_heads = Some(4);
+        fixture.kv_heads = 2;
+        fixture.full_qk_norm = true;
+        fixture.identity_pre_norm = true;
+        fixture.post_attention_norm = true;
+        fixture.post_ffn_norm = true;
+        let hidden = fixture.hidden;
+        for layer in 0..super::LAYERS {
+            let stem = format!("blk.{layer}");
+            for role in ["attn_norm", "ffn_norm"] {
+                let name = format!("{stem}.{role}.weight");
+                fixture.wire.retain(|(key, ..)| key != &name);
+            }
+            for (role, shape) in [
+                ("attn_q", [4 * HEAD, hidden]),
+                ("attn_k", [2 * HEAD, hidden]),
+                ("attn_v", [2 * HEAD, hidden]),
+                ("attn_output", [hidden, 4 * HEAD]),
+            ] {
+                let name = format!("{stem}.{role}.weight");
+                fixture.wire.retain(|(key, ..)| key != &name);
+                fixture.add(name, &shape, false);
+            }
+            for (role, width) in [
+                ("attn_q_norm", 4 * HEAD),
+                ("attn_k_norm", 2 * HEAD),
+                ("post_attention_norm", hidden),
+                ("post_ffw_norm", hidden),
+            ] {
+                fixture.add(format!("{stem}.{role}.weight"), &[width], false);
+            }
+        }
+        fixture
+    }
+
     const HEAD: usize = super::HEAD;
 }
 
@@ -303,6 +341,8 @@ fn hf_key(gguf: &str) -> String {
                 "attn_output" => "self_attn.o_proj",
                 "attn_q_norm" => "self_attn.q_norm",
                 "attn_k_norm" => "self_attn.k_norm",
+                "post_attention_norm" => "post_attention_layernorm",
+                "post_ffw_norm" => "post_feedforward_layernorm",
                 "ffn_norm" => "post_attention_layernorm",
                 "ffn_gate" => "mlp.gate_proj",
                 "ffn_up" => "mlp.up_proj",
@@ -523,7 +563,7 @@ fn check_trace(
         for role in ["key", "value"] {
             cache.insert(
                 format!("past_key_values.{layer}.{role}"),
-                Tensor::zeros(DataType::Float32, vec![1, 1, 0, HEAD]).unwrap(),
+                Tensor::zeros(DataType::Float32, vec![1, fixture.kv_heads, 0, HEAD]).unwrap(),
             );
         }
     }
@@ -553,7 +593,7 @@ fn check_trace(
             let mut values = out.to_vec_f32();
             let expected = &reference[&name];
             if name.starts_with("present.") {
-                assert_eq!(out.shape, [1, 1, after, HEAD], "{name}");
+                assert_eq!(out.shape, [1, fixture.kv_heads, after, HEAD], "{name}");
                 // Feed back the unmodified cache. Only normalize the compared K basis.
                 cache.insert(name.replacen("present.", "past_key_values.", 1), out);
                 if hf_basis && name.ends_with(".key") {
@@ -1222,6 +1262,132 @@ fn mixtral_rejects_bad_routing_geometry_and_legacy_weight_layout() {
     router.name = "model.layers.0.block_sparse_moe.gate.weight".into();
     write_checkpoint(root.path(), &config, &tensors, false);
     reject(root.path(), "legacy per-expert layout");
+}
+
+#[test]
+fn olmo2_normalizes_full_qk_projections_and_both_residual_branches() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = oracle::olmo2();
+    let mut config = config();
+    config["model_type"] = json!("olmo2");
+    config["architectures"] = json!(["Olmo2ForCausalLM"]);
+    config["head_dim"] = json!(HEAD);
+    config["num_attention_heads"] = json!(4);
+    config["num_key_value_heads"] = json!(fixture.kv_heads);
+    let tensors = hf_tensors(&fixture, false, "F32");
+    let windows = write_checkpoint(root.path(), &config, &tensors, false);
+    let admission = Arc::new(Admission::default());
+    let imported = import(root.path(), admission.clone());
+    assert_original(&imported, &tensors, &windows, &admission, 1, false);
+    let graph = imported.model.graph;
+    assert_eq!(graph.opset_import(""), Some(29));
+    assert!(
+        graph
+            .nodes()
+            .iter()
+            .all(|(_, node)| node.is_default_domain())
+    );
+    let mut wrong = fixture.clone();
+    wrong.full_qk_per_head_control = true;
+    let ids = [1, 3, 2, 5, 4];
+    let expected = fixture.reference(&ids, 1., 1);
+    let wrong = wrong.reference(&ids, 1., 1);
+    assert!(
+        expected["present.0.key"]
+            .iter()
+            .zip(&wrong["present.0.key"])
+            .any(|(a, b)| (a - b).abs() > 0.001),
+        "the fixture must detect head-local normalization in place of full projection RMSNorm",
+    );
+    for optimization in ["none", "all"] {
+        check_trace(
+            graph.clone(),
+            imported.weights.clone(),
+            optimization,
+            &fixture,
+            false,
+        );
+    }
+    drop(imported.weights);
+    for key in [
+        "model.layers.0.self_attn.k_norm.weight",
+        "model.layers.0.post_feedforward_layernorm.weight",
+    ] {
+        let partial: Vec<_> = tensors.iter().filter(|tensor| tensor.name != key).collect();
+        write_shard(&root.path().join(SINGLE), &partial);
+        reject(root.path(), key);
+    }
+}
+
+#[test]
+fn original_olmo_preserves_weightless_layer_norm_and_pre_rotary_clipping() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config["model_type"] = json!("olmo");
+    config["architectures"] = json!(["OlmoForCausalLM"]);
+    config["clip_qkv"] = json!(0.22);
+    config["tie_word_embeddings"] = json!(true);
+    config.as_object_mut().unwrap().remove("rms_norm_eps");
+
+    let mut fixture = fixture();
+    fixture.rotary_split_half = true;
+    fixture.layer_norm = true;
+    fixture.non_affine_norm = true;
+    fixture.qkv_clip = Some(0.22);
+    fixture
+        .wire
+        .retain(|(name, ..)| !name.contains("norm") && name != "output.weight");
+    fixture
+        .weights
+        .retain(|name, _| !name.contains("norm") && name != "output.weight");
+    let tensors = hf_tensors(&fixture, false, "F32");
+    let windows = write_checkpoint(root.path(), &config, &tensors, false);
+    let admission = Arc::new(Admission::default());
+    let imported = import(root.path(), admission.clone());
+    assert_original(&imported, &tensors, &windows, &admission, 1, true);
+    let graph = imported.model.graph;
+    assert_eq!(graph.opset_import(""), Some(29));
+    assert!(
+        graph
+            .nodes()
+            .iter()
+            .all(|(_, node)| node.is_default_domain())
+    );
+    assert!(
+        imported
+            .weights
+            .named_initializer("model.norm.weight")
+            .is_none()
+    );
+    let mut wrong = fixture.clone();
+    wrong.qkv_clip_after_rotary_control = true;
+    let ids = [1, 3, 2, 5, 4];
+    let expected = fixture.reference(&ids, 1., 1);
+    let wrong = wrong.reference(&ids, 1., 1);
+    assert!(
+        expected["present.0.key"]
+            .iter()
+            .zip(&wrong["present.0.key"])
+            .any(|(a, b)| (a - b).abs() > 0.001),
+        "the fixture must detect clipping after RoPE",
+    );
+    for optimization in ["none", "all"] {
+        check_trace(
+            graph.clone(),
+            imported.weights.clone(),
+            optimization,
+            &fixture,
+            false,
+        );
+    }
+    let mut invalid = config.clone();
+    invalid["clip_qkv"] = json!(-0.2);
+    write_config(root.path(), &invalid);
+    reject(root.path(), "finite, nonnegative bound");
+    invalid = config;
+    invalid["rms_norm_eps"] = json!(1e-5);
+    write_config(root.path(), &invalid);
+    reject(root.path(), "uses non-affine LayerNorm");
 }
 
 #[test]
