@@ -86,7 +86,10 @@ fn validate_vocabulary(
             return Err(error());
         }
         for (x, y) in a.iter().zip(b.iter()) {
-            let equal = match (x?, y?) {
+            let equal = match (
+                super::metadata_entry(key, x)?,
+                super::metadata_entry(key, y)?,
+            ) {
                 (M::String(x), M::String(y)) => x == y,
                 (M::Int32(x), M::Int32(y)) => x == y,
                 (M::Uint32(x), M::Uint32(y)) => x == y,

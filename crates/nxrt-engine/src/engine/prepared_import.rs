@@ -1938,13 +1938,10 @@ impl PreparedImport {
         let mut facts = product.metadata_facts();
         if let Some(verification) = target_verification {
             facts
-                .get_mut("model")
-                .and_then(serde_json::Value::as_object_mut)
+                .model
+                .as_mut()
                 .context("constructed dense decoder is missing model capability facts")?
-                .insert(
-                    "target_verification".into(),
-                    serde_json::to_value(verification)?,
-                );
+                .target_verification = verification;
         }
         // This sealed product already owns the actual header-derived tokenizer.
         // There is no package-relative tokenizer artifact to materialize or
