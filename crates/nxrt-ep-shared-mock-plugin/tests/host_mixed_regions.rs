@@ -1,15 +1,18 @@
 use std::sync::Arc;
 
-use nxrt_ep_api::abi::{HostPluginPlacement, NativePluginSpec, is_plugin_fused_node};
-use nxrt_ep_api::{EpId, SourceRegionClaim};
+use nxrt_ep_api::abi::{HostPluginPlacement, LegacyOrtEp, NativePluginSpec, is_plugin_fused_node};
+use nxrt_ep_api::{EpConfig, EpId, SourceRegionClaim};
 use nxrt_ep_cpu::CpuExecutionProvider;
-use nxrt_ir::graph_rewrite::PassContext;
+use nxrt_ir::graph_rewrite::{OptimizerError, PassContext};
 use nxrt_ir::onnx::{FunctionProto, NodeProto, OperatorSetIdProto};
 use nxrt_ir::{DataType, Graph, ModelFunction, Node, NodeId, TensorData, WeightRef, static_shape};
 use nxrt_session::hetero::{
     ProviderPlacement, execute, plan_with_host_region_discovery, plan_with_selected_host_regions,
 };
-use nxrt_session::{InferenceSession, OnnxLoadLimits, PluginExecutionProvider, Tensor};
+use nxrt_session::{
+    ExecutionProviderOrder, InferenceSession, OnnxLoadLimits, PluginExecutionProvider,
+    SessionError, Tensor,
+};
 
 struct InlineInitializers;
 
@@ -35,7 +38,7 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
         Default::default(),
     )?);
     let spec = NativePluginSpec::host(
-        path,
+        path.clone(),
         Some("nxrt_mock_compile_only".into()),
         "nxrt_shared_mock_ep",
         "cpu",
@@ -182,11 +185,44 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
             None,
         )
     };
-    let Err(error) = build_exclusive(graph.clone()) else {
-        panic!("exclusive Host placement must reject the uncovered Neg");
-    };
-    assert!(error.to_string().contains("did not claim node"));
-    assert!(error.to_string().contains("Neg"));
+    for incomplete in [
+        graph.clone(),
+        graph.isolate_region(&[cpu_node], &[product], &[neg])?,
+    ] {
+        let Err(SessionError::Optimize(OptimizerError::ProviderDeclined { reason, .. })) =
+            build_exclusive(incomplete)
+        else {
+            panic!("exclusive Host placement must decline the uncovered Neg");
+        };
+        assert!(reason.contains("did not claim node"));
+        assert!(reason.contains("Neg"));
+        assert_eq!(unsafe { compiled() } - before, 5);
+    }
+
+    let legacy = LegacyOrtEp::load(
+        &path,
+        &EpConfig {
+            options: [(
+                "legacy.registration_name".into(),
+                "nxrt_mock_compile_only".into(),
+            )]
+            .into(),
+        },
+    )?;
+    let order = ExecutionProviderOrder::new(Arc::new(legacy))
+        .then(providers[0].provider.clone())
+        .then(providers[1].provider.clone());
+    let mut fallback = InferenceSession::from_graph_with_providers(
+        graph.clone(),
+        weights.clone(),
+        std::path::Path::new("."),
+        order,
+        None,
+    )?;
+    assert!(!fallback.graph().nodes().values().any(is_plugin_fused_node));
+    let outputs = fallback.run(&inputs)?;
+    assert_eq!(outputs[0].to_vec_f32(), [-10., -21.]);
+    assert_eq!(outputs[1].to_vec_f32(), [3., 5.]);
     assert_eq!(unsafe { compiled() } - before, 5);
 
     let mut complete = graph.isolate_region(

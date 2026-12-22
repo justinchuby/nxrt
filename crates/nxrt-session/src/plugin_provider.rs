@@ -1202,6 +1202,8 @@ impl OptimizationPass for PluginFusionPass {
         let cost_model = PluginFusionCostModel {
             plugin_device: spec.device_type(),
         };
+        let host_plugin = matches!(spec.profile(), NativePluginProfile::Host(_));
+        let exclusive_host = host_plugin && !allow_cpu_fallback;
         let min_net_score = self.min_net_score;
 
         let mut final_groups = Vec::new();
@@ -1215,8 +1217,8 @@ impl OptimizationPass for PluginFusionPass {
             let can_expand_declined_functions = !allow_cpu_fallback
                 && round < MAX_EXCLUSIVE_MODEL_FUNCTION_EXPANSION_ROUNDS
                 && has_model_function_calls;
-            let requirement = if (allow_cpu_fallback
-                && (staged_partitions || has_model_function_calls))
+            let requirement = if exclusive_host
+                || (allow_cpu_fallback && (staged_partitions || has_model_function_calls))
                 || can_expand_declined_functions
             {
                 PluginClaimRequirement::AllowNoNodes
@@ -1252,7 +1254,7 @@ impl OptimizationPass for PluginFusionPass {
                         ctx.model_path(),
                     )
                 }
-            } else if matches!(spec.profile(), NativePluginProfile::Host(_)) {
+            } else if host_plugin {
                 PluginExecutionPlan::compile_selected_host_claims(
                     plugin_graph,
                     ctx.initializer_resolver(),
@@ -1393,13 +1395,23 @@ impl OptimizationPass for PluginFusionPass {
                 // Optional and sequence values are owned by the native executor.
                 // Their structural operators are never CPU EP fallback.
                 if let Some((id, node)) = uncovered_exclusive_nodes(graph, &covered).next() {
-                    return Err(OptimizerError::Fusion(format!(
+                    let reason = format!(
                         "plugin {} did not claim node #{} '{}' ({}); CPU fallback is disabled",
                         spec.library().display(),
                         id.0,
                         node.name,
                         node.op_type
-                    )));
+                    );
+                    return Err(if exclusive_host {
+                        OptimizerError::ProviderDeclined {
+                            provider: spec.provider_name().to_owned(),
+                            reason: format!(
+                                "{reason}; select a provider that covers this node or configure CPU fallback"
+                            ),
+                        }
+                    } else {
+                        OptimizerError::Fusion(reason)
+                    });
                 }
             } else {
                 annotate_plugin_fusion_decisions(&accepted, &declined, min_net_score);

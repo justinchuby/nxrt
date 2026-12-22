@@ -29,10 +29,12 @@ CUDA primary still use the existing CUDA/host placement path. Control-flow
 and sequence graphs cannot split; they use the existing CUDA-to-CPU fallback
 or an explicitly configured CPU fallback for other primaries. Only a
 capability decline advances provider selection; other provider build errors
-and runtime errors are not retried on another provider. Compiled EPContext
-artifacts are restored on the primary and do not participate in ordered
-selection. The loader still uses the primary EP to decide which model-local
-calls to retain for fusion; secondary-only function retention is outside this slice.
+and runtime errors are not retried on another provider. An exclusive Host
+candidate with incomplete coverage is a decline, not a compilation failure.
+Compiled EPContext artifacts are restored on the primary and do not participate
+in ordered selection. The loader still uses the primary EP to decide which
+model-local calls to retain for fusion; secondary-only function retention is
+outside this slice.
 
 When a numeric graph or boundary cannot split safely, the automatic path keeps
 whole-graph preparation and its existing fallback rules. Accepted compilation
