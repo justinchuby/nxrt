@@ -1212,6 +1212,71 @@ fn ml_function_keeps_generated_initializers_as_standard_constants_on_export() {
     );
 }
 
+fn model_with_unsqueeze_function(called: bool) -> (Graph, nxrt_ir::ModelFunctionKey) {
+    use nxrt_ir::onnx::{FunctionProto, OperatorSetIdProto};
+
+    let mut root = graph(11);
+    root.set_opset_import("vendor.test", 1);
+    let x = input(&mut root, "x", DataType::Float32, &[2, 3]);
+    let y = output(&mut root, "y", DataType::Float32, &[2, 3]);
+    if called {
+        let call = node(&mut root, "call", "Expand", &[Some(x)], &[y]);
+        root.node_mut(call).set_domain("vendor.test");
+    } else {
+        node(&mut root, "relu", "Relu", &[Some(x)], &[y]);
+    }
+
+    // The function receives its axes through a formal attribute, which has no value to convert.
+    let mut body = graph(11);
+    let fx = input(&mut body, "x", DataType::Float32, &[2, 3]);
+    let fy = output(&mut body, "y", DataType::Float32, &[1, 2, 3]);
+    let unsqueeze = node(&mut body, "unsqueeze", "Unsqueeze", &[Some(fx)], &[fy]);
+    attr(
+        &mut body,
+        unsqueeze,
+        "axes",
+        Attribute::Ref {
+            name: "axes".into(),
+            kind: nxrt_ir::onnx::attribute_proto::AttributeType::Ints,
+        },
+    );
+    let declaration = FunctionProto {
+        domain: "vendor.test".into(),
+        name: "Expand".into(),
+        input: vec!["x".into()],
+        output: vec!["y".into()],
+        attribute: vec!["axes".into()],
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 11,
+        }],
+        ..Default::default()
+    };
+    let function = ModelFunction { declaration, body };
+    let key = function.key();
+    root.model_functions.insert(key.clone(), function);
+    (root, key)
+}
+
+#[test]
+fn required_conversion_keeps_an_uncalled_function_as_authored() {
+    let (mut graph, key) = model_with_unsqueeze_function(false);
+    crate::pipeline::require_current_opset(&mut graph).unwrap();
+    assert_eq!(graph.opset_import(""), Some(29));
+    let retained = &graph.model_functions[&key];
+    assert_eq!(retained.body.opset_import(""), Some(11));
+    assert_eq!(retained.declaration.opset_import[0].version, 11);
+}
+
+#[test]
+fn required_conversion_rejects_a_called_function_it_cannot_convert() {
+    let (mut graph, key) = model_with_unsqueeze_function(true);
+    let error = crate::pipeline::require_current_opset(&mut graph).unwrap_err();
+    assert!(error.to_string().contains("vendor.test::Expand"), "{error}");
+    assert_eq!(graph.opset_import(""), Some(11));
+    assert!(graph.model_functions.contains_key(&key));
+}
+
 #[test]
 fn model_functions_have_independent_imports_and_diagnostics() {
     let mut graph = graph(13);

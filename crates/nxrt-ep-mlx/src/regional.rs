@@ -982,7 +982,7 @@ mod tests {
         } else {
             CompileShapeSafety::Shapeless
         };
-        let mut node = NodeDesc::new(op.into(), String::new(), 18, safety);
+        let mut node = NodeDesc::new(op.into(), String::new(), 29, safety);
         node.inputs = args;
         node.outputs = outputs
             .iter()

@@ -98,19 +98,19 @@ impl CausalDepthwiseConv {
         batch: Dim,
         layer: Option<usize>,
     ) -> Result<ConvHistory> {
-        graph.declare_conv_history(
-            names,
-            ConvHistorySpec {
-                batch,
-                channels: NonZeroUsize::new(self.channels)
-                    .ok_or_else(|| invalid("short-convolution channel count must be positive"))?,
-                kernel: NonZeroUsize::new(self.kernel)
-                    .ok_or_else(|| invalid("short-convolution kernel must be positive"))?,
-                dilation: self.dilation,
-                dtype: self.dtype,
-            },
-            layer,
-        )
+        graph.declare_conv_history(names, self.history_spec(batch)?, layer)
+    }
+
+    pub(crate) fn history_spec(&self, batch: Dim) -> Result<ConvHistorySpec> {
+        Ok(ConvHistorySpec {
+            batch,
+            channels: NonZeroUsize::new(self.channels)
+                .ok_or_else(|| invalid("short-convolution channel count must be positive"))?,
+            kernel: NonZeroUsize::new(self.kernel)
+                .ok_or_else(|| invalid("short-convolution kernel must be positive"))?,
+            dilation: self.dilation,
+            dtype: self.dtype,
+        })
     }
 
     pub fn forward_with_history(

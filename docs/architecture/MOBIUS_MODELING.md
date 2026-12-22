@@ -30,7 +30,28 @@ versions may require source changes.
 Implement `Module` for your own blocks; callers build their own topology and
 own public ports. A module keeps `Parameter` descriptors, not live `Value`s.
 Use `nn::Linear` for parameter-backed projections or `functional::linear`
-when the operands have already been bound in the caller's graph.
+when the operands have already been bound in the caller's graph. Likewise,
+`nn::RmsNorm` binds its scale, while `functional::rms_norm` takes a resolved
+scale and emits the standard ONNX node after validating known geometry. The
+same lowering also handles first-party unit scales without changing their
+literal representation.
+`nn::LayerNorm` uses `functional::layer_norm` for the opset-29
+`LayerNormalization` contract: explicit axis and epsilon, optional bias, and
+the default Float32 stash for mean and inverse standard deviation. The module
+binds its own affine parameters or uses an interned scalar unit scale.
+
+Use `functional::conv` for forward convolution over already-bound batched
+channel-first tensors. Supply `ConvGeometry` with explicit stride, dilation,
+begin/end padding and groups. It checks known ranks, channels, kernels and
+bias shape and emits one standard ONNX `Conv`. Unknown ranks and symbolic
+extents can be refined later. Operand conversion, padding policy and streaming
+state stay with the caller.
+
+Use `functional::embedding` to select rows of an already resolved tensor
+with Int32 or Int64 indices. It preserves the full index shape followed by
+the table's trailing dimensions, in the table's dtype. Parameter-backed
+lookup keeps storage decisions outside this operation: packed tables decode
+before Gather, and plain tables gather before any compute cast.
 
 ```rust
 use nxrt_mobius::{
@@ -60,6 +81,18 @@ and finish the graph. Use `ComponentArtifact` for its declaration and pass
 the original admitted weight owner into `ModelAssembly::finish` after the
 last rewrite. A stateless standard ONNX graph needs neither decoder metadata
 nor the author's module at execution time.
+
+For bound activation values, `functional::silu` and `functional::gelu` use the
+same standard lowering as Mobius modules and Torch. Pass the desired GELU
+approximation explicitly. Source-specific conversions, such as Torch promoting
+an integral SiLU input, remain in the frontend.
+
+For bound query, key, and value tensors, `functional::sdpa` emits one standard
+ONNX Attention output. Specify packed rank-3 head counts or explicit rank-4
+heads, an optional mask or bias, and a resolved positive scale or the ONNX
+default. ONNX causal masking is right-aligned; other alignments require an
+explicit mask. Layout transforms, signed scaling, and KV state stay outside
+this stateless operation.
 
 - **New Transformers architecture:** register a trusted resolver with
   `ArchitectureResolvers::register` for a non-built-in `model_type` and an
@@ -109,6 +142,24 @@ runtime semantic requirements. Direct assembly is independent of that policy.
 The [registry conformance examples](../../examples/mobius-authoring/README.md)
 use the versioned APIs from two separate crates, then reopen ONNX in an
 independent Native-only reader.
+
+### Where new formats plug in
+
+- **MLX checkpoints:** Start with a checkpoint adapter that resolves configuration,
+  parameter roles, storage layout, and quantization. Reuse an existing Mobius
+  topology when those facts describe the same computation. Keep original
+  weight dtypes, byte ranges, and tied storage; express logical transposes and
+  views in the graph. Add a storage codec only if the existing loader cannot
+  represent the source encoding.
+- **TFLite graphs:** Lower existing graph values through a graph frontend, like
+  PT2. Resolve source layout, padding, fused activations, and quantization before
+  calling shared functional ops. Share a lowering only when the observable
+  results, including rounding and any additional outputs, agree.
+
+Neither path needs a source-format switch in the runtime. An importer should
+return a precise diagnostic when it cannot express the source semantics; an
+execution provider still selects implementations from the resulting graph and
+its declared contracts. These are extension points, not support for either format.
 
 ## Layers
 
@@ -180,6 +231,11 @@ remain separate correctness requirements.
 
 ## Final model assembly
 
+The streaming audio downsampler feeds a fixed Float32 `[1, C, F, kernel_y -
+stride]` overlap into each spatial convolution. The typed feedback is the raw
+time-axis tail of the same concatenation consumed by that convolution, before
+padding or activation. A zero-width overlap writes an empty slice.
+
 Finish graph rewrites before publication. `ComponentArtifact` retains the local
 state contract and references to its own ports and parameters. A rewrite that
 replaces public values must supply its old-to-new mapping to `rebind_graph`;
@@ -188,7 +244,9 @@ starts with existing ONNX may adopt its final IR without changing its opset.
 
 `ModelAssembly::finish` binds the components to one typed
 `InferenceMetadata` declaration, checks port inventories and tensor contracts,
-and retains the original initializer owners supplied by the frontend. Direct
+and retains the original initializer owners supplied by the frontend. The root
+workflow must preserve the authored state group's reuse and capabilities,
+including eviction, rollback, snapshot, fork, and cascade dependencies. Direct
 SSA links cannot connect incompatible fixed graph extents, even when the
 portable declarations leave those axes unconstrained. A plain
 stateless graph needs neither a workflow nor metadata. PT2 continues to declare

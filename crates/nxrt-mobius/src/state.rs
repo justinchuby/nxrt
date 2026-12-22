@@ -11,7 +11,7 @@ pub use hidden::{
 };
 pub use rng::{PhiloxSeed, RngState};
 pub use sequence::{
-    ConvHistory, ConvHistorySpec, LinearAttentionInputs, LinearAttentionOptions,
+    ConvHistory, ConvHistorySpec, GatedDeltaState, LinearAttentionInputs, LinearAttentionOptions,
     LinearAttentionOutput, LinearAttentionUpdate, RecurrentState, RecurrentStateSpec, StateNames,
 };
 pub(crate) use sequence::{ModelReplacement, ModelSlot};
@@ -22,6 +22,7 @@ use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, OpBuilder, Value},
     component::ComponentArtifact,
+    nn::SlidingWindowMask,
 };
 use nxrt_ir::{Attribute, DataType, Dim, Shape, ValueId};
 use nxrt_metadata::{
@@ -70,11 +71,15 @@ struct Edge<const N: usize> {
 
 impl<const N: usize> Edge<N> {
     fn successor(&self, values: [Value; N]) -> Self {
-        Self {
+        self.with_values(values, false)
+    }
+
+    fn with_values<const M: usize>(&self, values: [Value; M], is_input: bool) -> Edge<M> {
+        Edge {
             declaration: self.declaration,
             anchor: self.anchor.clone(),
             values,
-            is_input: false,
+            is_input,
         }
     }
 }
@@ -311,6 +316,13 @@ impl GraphBuilder {
             return Err(invalid(format!(
                 "incompatible or stale feedback for group {:?}; bind its original input to a successor from the same declaration",
                 decl.group.name
+            )));
+        }
+        if decl.group.ports.len() != N {
+            return Err(invalid(format!(
+                "state group {:?} requires all {} feedback ports; bind its complete state tuple together",
+                decl.group.name,
+                decl.group.ports.len()
             )));
         }
         let names: Vec<_> = decl.group.ports.iter().map(|p| p.output.clone()).collect();
@@ -740,6 +752,89 @@ impl OpBuilder<'_> {
             edge: past.edge.successor([key, value]),
             ..past.clone()
         })
+    }
+
+    /// Advance through Attention's own past/present ports. Local state keeps
+    /// the attention window tail (not the capacity bound) after the full read.
+    pub(crate) fn kv_causal_attention(
+        &mut self,
+        past: &KvCache,
+        qkv: [&Value; 3],
+        mask: Option<&Value>,
+        attributes: &[(&str, Attribute)],
+        scores: bool,
+        window: Option<&SlidingWindowMask>,
+    ) -> Result<(Value, KvCache, Option<Value>)> {
+        self.builder.check_write(&past.edge)?;
+        let retention = match past.update {
+            KvUpdate::Append => None,
+            KvUpdate::Local { .. } => {
+                let name = &self.builder.check_edge(&past.edge)?.group.name;
+                Some(window.ok_or_else(|| {
+                    invalid(format!(
+                        "local KV group {name:?} requires its attention window"
+                    ))
+                })?)
+            }
+            update => {
+                let name = &self.builder.check_edge(&past.edge)?.group.name;
+                return Err(invalid(format!(
+                    "KV group {name:?} declares {update:?}; causal Attention feedback requires bounded append or local KV"
+                )));
+            }
+        };
+        let [key, value] = past.operands();
+        let (context, [key, value], scores) =
+            self.attention_with_past(qkv, [key, value], mask, attributes, scores)?;
+        let present = match retention {
+            Some(window) => [
+                window.retain_cache(self, &key)?,
+                window.retain_cache(self, &value)?,
+            ],
+            None => [key, value],
+        };
+        Ok((
+            context,
+            KvCache {
+                edge: past.edge.successor(present),
+                ..past.clone()
+            },
+            scores,
+        ))
+    }
+
+    pub(crate) fn attention_with_past(
+        &mut self,
+        [query, key, value]: [&Value; 3],
+        [past_key, past_value]: [&Value; 2],
+        mask: Option<&Value>,
+        attributes: &[(&str, Attribute)],
+        scores: bool,
+    ) -> Result<(Value, [Value; 2], Option<Value>)> {
+        let mut outputs = self.onnx_multi(
+            "Attention",
+            if scores { 4 } else { 3 },
+            &[
+                query.into(),
+                key.into(),
+                value.into(),
+                mask.map_or(Input::Missing, Input::Value),
+                past_key.into(),
+                past_value.into(),
+            ],
+            attributes,
+        )?;
+        let scores = if scores {
+            Some(outputs.pop().ok_or_else(|| {
+                invalid("Attention omitted QK scores; request its fourth output for sinks")
+            })?)
+        } else {
+            None
+        };
+        let [context, key, value] = outputs.try_into().map_err(|_| {
+            invalid("Attention append must produce context, present key and present value")
+        })?;
+        Ok((context, [key, value], scores))
     }
 
     /// Write a linear slice at each batch lane's Int64 offset. The caller

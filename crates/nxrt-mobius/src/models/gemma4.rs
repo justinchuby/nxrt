@@ -12,6 +12,7 @@ use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::TensorBinding,
+    functional::rms_norm,
     nn::{
         Activation, GatedMlp, Linear, Projection3, RmsNorm, RoutedMlp, SlidingWindowMask, Softcap,
         read_parameter,
@@ -376,14 +377,7 @@ impl Gemma4 {
                     ],
                     &[],
                 )?;
-                op.onnx(
-                    "RMSNormalization",
-                    &[(&proj).into(), (&norm_w).into()],
-                    &[
-                        ("axis", Attribute::Int(-1)),
-                        ("epsilon", Attribute::Float(proj_eps)),
-                    ],
-                )
+                rms_norm(op, &proj, &norm_w, -1, proj_eps)
             })?;
             Some(op.add(&ple_proj, &ple_tok)?)
         } else {

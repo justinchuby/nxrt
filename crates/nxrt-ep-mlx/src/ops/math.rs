@@ -3,9 +3,8 @@
 
 use crate::engine::{MlxError, NodeDesc, TranslationContext, mlx_dtype_from_onnx};
 use crate::registry::{
-    ClaimResult, CompileShapeSafety, K_ANY_OPSET, NodeView, OpRegistration, OpRegistry,
-    is_mlx_cpu_float, is_mlx_float, is_signed_integer, is_unsigned_integer,
-    scalar_or_suffix_broadcast,
+    ClaimResult, NodeView, OpRegistration, OpRegistry, is_mlx_cpu_float, is_mlx_float,
+    is_signed_integer, is_unsigned_integer, scalar_or_suffix_broadcast,
 };
 use crate::sys::mlx;
 use crate::{deny, require};
@@ -154,34 +153,7 @@ fn pow_integer_exponent(
 fn pow_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let mut a = ctx.resolve(&n.inputs[0])?;
     let mut b = ctx.resolve(&n.inputs[1])?;
-    if n.since_version < 7 {
-        let rank = ctx.ndim(a);
-        let bshape = ctx.shape_of(b);
-        if *n.ints.get("broadcast").unwrap_or(&0) == 0 {
-            if ctx.shape_of(a) != bshape {
-                return Err("Pow-1 without broadcast requires equal runtime shapes".to_string());
-            }
-        } else {
-            let Some(last_axis) = rank.checked_sub(bshape.len()) else {
-                return Err("Pow-1 exponent rank exceeds base rank".to_string());
-            };
-            let axis = *n.ints.get("axis").unwrap_or(&(last_axis as i64));
-            if axis < 0 || axis as usize > last_axis {
-                return Err("Pow-1 broadcast axis is outside the base rank".to_string());
-            }
-            let mut shape = vec![1; rank];
-            shape[axis as usize..axis as usize + bshape.len()].copy_from_slice(&bshape);
-            if ctx
-                .shape_of(a)
-                .iter()
-                .zip(&shape)
-                .any(|(a, b)| a != b && *b != 1)
-            {
-                return Err("Pow-1 exponent does not broadcast to the base".to_string());
-            }
-            b = ctx.reshape(b, &shape)?;
-        }
-    }
+
     let bt = ctx.dtype_of(b);
     let r = if is_mlx_float_dtype(bt) {
         // Both half formats embed exactly in float32, but neither embeds in the other.
@@ -394,20 +366,12 @@ fn celu_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let alpha = n.floats.get("alpha").copied().unwrap_or(1.0);
     let zero = scalar_like(ctx, x, 0.0)?;
     let alpha_s = scalar_like(ctx, x, alpha)?;
-    let r = if celu_uses_v28_function_body(n.since_version) {
+    let r = {
         let scaled = ctx.binary(mlx::mlx_divide, x, alpha_s)?;
         let positive = ctx.binary(mlx::mlx_greater, scaled, zero)?;
         let ex = ctx.unary(mlx::mlx_expm1, scaled)?;
         let elu = ctx.where_(positive, scaled, ex)?;
         ctx.binary(mlx::mlx_multiply, alpha_s, elu)?
-    } else {
-        let inv_alpha = scalar_like(ctx, x, 1.0 / alpha)?;
-        let scaled = ctx.binary(mlx::mlx_multiply, x, inv_alpha)?;
-        let ex = ctx.unary(mlx::mlx_expm1, scaled)?;
-        let neg_inner = ctx.binary(mlx::mlx_multiply, alpha_s, ex)?;
-        let pos = ctx.binary(mlx::mlx_maximum, x, zero)?;
-        let neg = ctx.binary(mlx::mlx_minimum, zero, neg_inner)?;
-        ctx.binary(mlx::mlx_add, pos, neg)?
     };
     bind_as_out(ctx, n, r)
 }
@@ -609,39 +573,19 @@ fn bias_gelu_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxErr
     bind_as_out(ctx, n, r)
 }
 
-/// Clip: bound `x` below/above by `min`/`max`. Opset>=11 passes them as optional inputs 1/2; opset<11
-/// as `min`/`max` float attributes. Absent bounds are skipped.
 fn clip_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     use crate::engine::Src;
     let mut r = ctx.resolve(&n.inputs[0])?;
     let dt = ctx.dtype_of(r);
     let present = |i: usize| i < n.inputs.len() && n.inputs[i].source != Src::Absent;
-    // min bound
-    let min_arr = if present(1) {
+    if present(1) {
         let m = ctx.resolve(&n.inputs[1])?;
-        Some(ctx.astype(m, dt)?)
-    } else {
-        n.floats
-            .get("min")
-            .copied()
-            .map(|v| scalar_like(ctx, r, v))
-            .transpose()?
-    };
-    if let Some(mn) = min_arr {
+        let mn = ctx.astype(m, dt)?;
         r = ctx.binary(mlx::mlx_maximum, r, mn)?;
     }
-    // max bound
-    let max_arr = if present(2) {
+    if present(2) {
         let m = ctx.resolve(&n.inputs[2])?;
-        Some(ctx.astype(m, dt)?)
-    } else {
-        n.floats
-            .get("max")
-            .copied()
-            .map(|v| scalar_like(ctx, r, v))
-            .transpose()?
-    };
-    if let Some(mx) = max_arr {
+        let mx = ctx.astype(m, dt)?;
         r = ctx.binary(mlx::mlx_minimum, r, mx)?;
     }
     bind_as_out(ctx, n, r)
@@ -709,10 +653,6 @@ fn same_shape_or_unknown(a: &[i64], b: &[i64]) -> bool {
         && a.iter()
             .zip(b)
             .all(|(&left, &right)| left < 0 || right < 0 || left == right)
-}
-
-fn celu_uses_v28_function_body(since_version: i32) -> bool {
-    since_version >= 28
 }
 
 /// SwiGLU needs identical float tensors and uses sigmoid, whose float64 MLX
@@ -899,43 +839,6 @@ fn pow_claim(node: &NodeView) -> ClaimResult {
         is_mlx_cpu_float(b.dtype) || is_signed_integer(b.dtype) || is_unsigned_integer(b.dtype),
         "exponent must be a real floating-point or integer tensor"
     );
-    use crate::sys::ort as o;
-    let bf16 = o::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
-    let version = node.since_version();
-    require!(
-        (version >= 12 || a.dtype == b.dtype)
-            && (version >= 13 || a.dtype != bf16)
-            && (version >= 15 || b.dtype != bf16),
-        "input dtype combination is not legal for Pow-{version}"
-    );
-    if version < 7 {
-        let broadcast = node.int_attr("broadcast", 0);
-        require!(broadcast == 0 || broadcast == 1, "broadcast must be 0 or 1");
-        if broadcast == 0 {
-            require!(
-                a.shape == b.shape,
-                "Pow-1 without broadcast requires equal input shapes"
-            );
-        } else {
-            require!(
-                b.shape.len() <= a.shape.len(),
-                "Pow-1 exponent rank must not exceed base rank"
-            );
-            let axis = node.int_attr("axis", (a.shape.len() - b.shape.len()) as i64);
-            require!(
-                axis >= 0 && axis as usize <= a.shape.len() - b.shape.len(),
-                "Pow-1 axis must align the exponent within the base rank"
-            );
-            require!(
-                b.shape
-                    .iter()
-                    .zip(&a.shape[axis as usize..])
-                    .all(|(b, a)| { *b < 0 || *a < 0 || a == b || *b == 1 }),
-                "Pow-1 exponent must broadcast to the base at axis {axis}"
-            );
-        }
-        return Ok(());
-    }
     require!(
         scalar_or_suffix_broadcast(&a.shape, &b.shape),
         "only scalar or trailing-suffix broadcast is supported (shapes {:?} vs {:?})",
@@ -943,16 +846,6 @@ fn pow_claim(node: &NodeView) -> ClaimResult {
         b.shape
     );
     Ok(())
-}
-
-fn pow_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
-    if node.since_version() < 7 {
-        CompileShapeSafety::ShapeKeyedOnly {
-            reason: "legacy Pow validates and aligns concrete input extents",
-        }
-    } else {
-        CompileShapeSafety::Shapeless
-    }
 }
 
 /// Clip: fp32/fp16/bf16 or signed-integer input/output; any present `min`/`max` inputs must share
@@ -998,28 +891,8 @@ fn shapeless(
 ) {
     registry.register_shapeless(OpRegistration {
         semantic_state: crate::registry::SemanticState::Stateless,
-        domain: "",
+        domain: crate::registry::OpDomain::Onnx,
         op_type,
-        min_opset: K_ANY_OPSET,
-        max_opset: K_ANY_OPSET,
-        handler,
-        claim,
-    });
-}
-
-fn shapeless_since(
-    registry: &mut OpRegistry,
-    op_type: &'static str,
-    min_opset: i32,
-    handler: crate::registry::OpHandler,
-    claim: crate::registry::ClaimPredicate,
-) {
-    registry.register_shapeless(OpRegistration {
-        semantic_state: crate::registry::SemanticState::Stateless,
-        domain: "",
-        op_type,
-        min_opset,
-        max_opset: K_ANY_OPSET,
         handler,
         claim,
     });
@@ -1034,10 +907,8 @@ fn shapeless_dom(
 ) {
     registry.register_shapeless(OpRegistration {
         semantic_state: crate::registry::SemanticState::Stateless,
-        domain,
+        domain: crate::registry::OpDomain::named(domain),
         op_type,
-        min_opset: K_ANY_OPSET,
-        max_opset: K_ANY_OPSET,
         handler,
         claim,
     });
@@ -1045,24 +916,13 @@ fn shapeless_dom(
 
 pub fn register(registry: &mut OpRegistry) {
     shapeless(registry, "Div", div_op, div_claim);
-    registry.register_shape_classified(
-        OpRegistration {
-            semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
-            op_type: "Pow",
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
-            handler: pow_op,
-            claim: pow_claim,
-        },
-        pow_compile_shape_safety,
-    );
+    shapeless(registry, "Pow", pow_op, pow_claim);
     shapeless(registry, "Relu", relu_op, relu_claim);
     shapeless(registry, "Tanh", tanh_op, tanh_claim);
     shapeless(registry, "Exp", exp_op, float_unary_claim);
     shapeless(registry, "Log", log_op, fp64_unary_claim);
-    shapeless_since(registry, "Expm1", 29, expm1_op, fp64_unary_claim);
-    shapeless_since(registry, "Log1p", 29, log1p_op, fp64_unary_claim);
+    shapeless(registry, "Expm1", expm1_op, fp64_unary_claim);
+    shapeless(registry, "Log1p", log1p_op, fp64_unary_claim);
     shapeless(registry, "Sqrt", sqrt_op, fp64_unary_claim);
     shapeless(registry, "Neg", neg_op, signed_numeric_unary_claim);
     shapeless(registry, "Abs", abs_op, signed_numeric_unary_claim);
@@ -1084,22 +944,22 @@ pub fn register(registry: &mut OpRegistry) {
     shapeless(registry, "Asin", asin_op, float_unary_claim);
     shapeless(registry, "Acos", acos_op, float_unary_claim);
     shapeless(registry, "Atan", atan_op, float_unary_claim);
-    shapeless_since(registry, "Asinh", 9, asinh_op, float_unary_claim);
-    shapeless_since(registry, "Acosh", 9, acosh_op, float_unary_claim);
-    shapeless_since(registry, "Atanh", 9, atanh_op, float_unary_claim);
+    shapeless(registry, "Asinh", asinh_op, float_unary_claim);
+    shapeless(registry, "Acosh", acosh_op, float_unary_claim);
+    shapeless(registry, "Atanh", atanh_op, float_unary_claim);
 
     // Activations (unary + attrs).
     shapeless(registry, "LeakyRelu", leaky_relu_op, fp64_unary_claim);
     shapeless(registry, "Elu", elu_op, fp64_unary_claim);
     shapeless(registry, "Selu", selu_op, fp64_unary_claim);
-    shapeless_since(registry, "Celu", 12, celu_op, fp64_unary_claim);
+    shapeless(registry, "Celu", celu_op, fp64_unary_claim);
     shapeless(registry, "HardSigmoid", hard_sigmoid_op, fp64_unary_claim);
-    shapeless_since(registry, "HardSwish", 14, hard_swish_op, fp64_unary_claim);
-    shapeless_since(registry, "Mish", 18, mish_op, float_unary_claim);
-    shapeless_since(registry, "PRelu", 1, prelu_op, prelu_claim);
-    shapeless_since(registry, "Shrink", 9, shrink_op, shrink_claim);
-    shapeless_since(registry, "Swish", 24, swish_op, float_unary_claim);
-    shapeless_since(registry, "SwiGLU", 28, swiglu_op, swiglu_claim);
+    shapeless(registry, "HardSwish", hard_swish_op, fp64_unary_claim);
+    shapeless(registry, "Mish", mish_op, float_unary_claim);
+    shapeless(registry, "PRelu", prelu_op, prelu_claim);
+    shapeless(registry, "Shrink", shrink_op, shrink_claim);
+    shapeless(registry, "Swish", swish_op, float_unary_claim);
+    shapeless(registry, "SwiGLU", swiglu_op, swiglu_claim);
     shapeless(
         registry,
         "ThresholdedRelu",
@@ -1125,26 +985,14 @@ pub fn register(registry: &mut OpRegistry) {
         bias_gelu_claim,
     );
 
-    // Clip (min/max as optional inputs or opset<11 attrs).
     shapeless(registry, "Clip", clip_op, clip_claim);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::celu_uses_v28_function_body;
-
-    #[test]
-    fn celu_changes_lowering_only_at_opset_28() {
-        assert!(!celu_uses_v28_function_body(12));
-        assert!(!celu_uses_v28_function_body(27));
-        assert!(celu_uses_v28_function_body(28));
-    }
 }
 
 #[cfg(test)]
 mod schema_contract_tests {
     use super::*;
     use crate::ops::test_helpers::*;
+    use crate::registry::CompileShapeSafety;
 
     #[test]
     fn stable_unary_tiny_values_signed_zero_and_domains() {
@@ -1256,7 +1104,7 @@ mod schema_contract_tests {
             let x = ctx.astype(x, dtype).unwrap();
             ctx.bind(&output("x"), x);
             for op in ["Expm1", "Log1p"] {
-                crate::registry::translate(&mut ctx, &node(op, &["x"], 29)).unwrap();
+                crate::registry::translate(&mut ctx, &node(op, &["x"])).unwrap();
                 let y = ctx.resolve(&reference("y")).unwrap();
                 assert_eq!(ctx.dtype_of(y), dtype);
                 let read_dtype = if cpu {

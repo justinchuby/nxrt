@@ -30,8 +30,8 @@ use crate::engine::{MlxError, NodeDesc, Src, TranslationContext, packed4_signed}
 use crate::mlx::metal::{self, Kernel};
 use crate::mlx::{Array, VectorArray};
 use crate::registry::{
-    ClaimResult, CompileShapeSafety, K_ANY_OPSET, NodeView, OpRegistration, OpRegistry,
-    is_int_index, is_mlx_float,
+    ClaimResult, CompileShapeSafety, NodeView, OpRegistration, OpRegistry, is_int_index,
+    is_mlx_float,
 };
 use crate::sys::mlx;
 use crate::sys::ort;
@@ -1839,7 +1839,7 @@ pub(super) fn validate_packed_dq(
         &scale,
     )
     .ok_or("DequantizeLinear: packed input axis is outside its logical rank")?;
-    if node.since_version < 21 || !quant_param_shape_ok(&data.shape, &scale, axis, block) {
+    if !quant_param_shape_ok(&data.shape, &scale, axis, block) {
         return Err("DequantizeLinear: invalid packed scale/axis/block geometry".into());
     }
     if present(node, 2) {
@@ -3024,8 +3024,7 @@ fn quantize_linear_claim(node: &NodeView) -> ClaimResult {
     let fp8 = o.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN;
     if fp8 {
         require!(
-            node.since_version() >= 19
-                && is_float(x.dtype)
+            is_float(x.dtype)
                 && s.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
                 && s.shape.iter().product::<i64>() == 1
                 && node.int_attr("block_size", 0) == 0
@@ -3108,19 +3107,11 @@ fn dequantize_linear_claim(node: &NodeView) -> ClaimResult {
     }
     if super::float8::Format::from_onnx(x.dtype).is_some() {
         require!(
-            node.since_version() >= 19,
-            "float8 DQ requires opset 19 or later"
-        );
-        require!(
             x.shape.iter().all(|&d| d <= i32::MAX as i64),
             "float8 DQ dimensions must fit int32"
         );
     }
     if packed4_signed(x.dtype).is_some() {
-        require!(
-            node.since_version() >= 21,
-            "packed DQ requires opset 21 or later"
-        );
         require!(
             x.shape.iter().all(|&d| d <= i32::MAX as i64),
             "packed DQ dimensions must fit int32"
@@ -4072,10 +4063,8 @@ fn shapeless(
 ) {
     registry.register_shapeless(OpRegistration {
         semantic_state: crate::registry::SemanticState::Stateless,
-        domain,
+        domain: crate::registry::OpDomain::named(domain),
         op_type,
-        min_opset: K_ANY_OPSET,
-        max_opset: K_ANY_OPSET,
         handler,
         claim,
     });
@@ -4092,10 +4081,8 @@ fn shape_keyed(
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain,
+            domain: crate::registry::OpDomain::named(domain),
             op_type,
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler,
             claim,
         },
@@ -4114,10 +4101,8 @@ fn shape_classified(
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain,
+            domain: crate::registry::OpDomain::named(domain),
             op_type,
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler,
             claim,
         },
@@ -4258,7 +4243,7 @@ mod compile_shape_safety_tests {
         let node = NodeDesc::new(
             "DequantizeLinear".into(),
             String::new(),
-            21,
+            29,
             CompileShapeSafety::EagerOnly {
                 reason: "packed Q/DQ keeps logical ONNX metadata separate from byte storage",
             },
@@ -4284,7 +4269,7 @@ mod compile_shape_safety_tests {
         let mut parent = NodeDesc::new(
             "If".into(),
             String::new(),
-            13,
+            29,
             CompileShapeSafety::Shapeless,
         );
         parent.subgraphs.push(SubgraphDesc {

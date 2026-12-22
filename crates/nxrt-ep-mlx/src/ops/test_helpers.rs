@@ -66,11 +66,11 @@ pub(super) fn assert_output(
     }
 }
 
-pub(super) fn node(op: &str, inputs: &[&str], since_version: i32) -> NodeDesc {
+pub(super) fn node(op: &str, inputs: &[&str]) -> NodeDesc {
     let mut node = NodeDesc::new(
         op.into(),
         "".into(),
-        since_version,
+        29,
         CompileShapeSafety::EagerOnly {
             reason: "direct native handler regression",
         },

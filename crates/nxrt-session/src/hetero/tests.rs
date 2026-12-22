@@ -887,18 +887,18 @@ fn mixed_plan_uses_one_legalized_graph_for_metadata_and_binding_diagnostics() {
         .allocate_device_binding_fixed_strides(
             String::new(),
             "y".into(),
-            DataType::Float16,
+            DataType::Float32,
             vec![1, 1, 1, 1],
             vec![1, 1, 1, 1],
         )
         .unwrap();
-    let unchanged = [0x00, 0x3c];
+    let unchanged = 1f32.to_le_bytes();
     binding.write_bytes(0, &unchanged).unwrap();
     let positions = 0_i64.to_le_bytes();
     let inputs = [
         (
             "past",
-            crate::HostTensorRef::new(DataType::Float16, &[1, 1, 2, 1], &[0; 4]).unwrap(),
+            crate::HostTensorRef::new(DataType::Float32, &[1, 1, 2, 1], &[0; 8]).unwrap(),
         ),
         (
             "positions",
@@ -920,7 +920,7 @@ fn mixed_plan_uses_one_legalized_graph_for_metadata_and_binding_diagnostics() {
             .contains("terminal output 'y' from 'past' has no caller-sized compact declaration"),
         "{error}"
     );
-    assert_eq!(binding.read_bytes_range(0, 2).unwrap(), unchanged);
+    assert_eq!(binding.read_bytes_range(0, 4).unwrap(), unchanged);
 }
 
 #[test]
@@ -2584,9 +2584,9 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
     let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
     let feeds = [("x", &x)];
     let expected = reference(&graph, &feeds);
-    for (conversion, cpu_version) in [
-        (crate::OpsetConversionPolicy::Auto, 29),
-        (crate::OpsetConversionPolicy::None, 17),
+    for conversion in [
+        crate::OpsetConversionPolicy::Auto,
+        crate::OpsetConversionPolicy::None,
     ] {
         let plan = plan(&graph, &providers, &limits).unwrap();
         let mut exec = HeterogeneousExecutor::build_with_logging(
@@ -2609,7 +2609,7 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
         for partition in &exec.partitions {
             let candidate = partition.executor.graph();
             let version = if partition.partition.ep == EpId(1) {
-                cpu_version
+                29
             } else {
                 17
             };
