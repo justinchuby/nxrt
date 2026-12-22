@@ -874,8 +874,9 @@ fn qwen_rejects_mismatched_checkpoint_semantics() {
         write_checkpoint(root.path(), &config, &tensors, false);
         let mut windowed = config.clone();
         windowed["use_sliding_window"] = json!(true);
+        windowed.as_object_mut().unwrap().remove("layer_types");
         write_config(root.path(), &windowed);
-        reject(root.path(), "use_sliding_window=true");
+        reject(root.path(), "requires explicit layer_types");
         let mut mixed = config.clone();
         mixed["layer_types"] = json!(["full_attention", "sliding_attention"]);
         write_config(root.path(), &mixed);
@@ -901,6 +902,103 @@ fn qwen_rejects_mismatched_checkpoint_semantics() {
             .unwrap_err();
         assert!(error.to_string().contains("non-built-in"));
     }
+}
+
+#[test]
+fn mistral_and_qwen_local_attention_match_across_the_window_boundary() {
+    let mistral_config = |width: Value| {
+        let mut config = config();
+        config["model_type"] = json!("mistral");
+        config["architectures"] = json!(["MistralForCausalLM"]);
+        config["sliding_window"] = width;
+        config
+    };
+    let qwen_local_config = |qwen3| {
+        let mut config = qwen_config(qwen3, false);
+        config["use_sliding_window"] = json!(true);
+        config["sliding_window"] = json!(2);
+        config["layer_types"] = json!(["full_attention", "sliding_attention"]);
+        config
+    };
+    for (config, mut fixture, schedule) in [
+        (mistral_config(json!(2)), fixture(), [Some(2); LAYERS]),
+        (mistral_config(Value::Null), fixture(), [None; LAYERS]),
+        (
+            qwen_local_config(false),
+            oracle::qwen(false, false),
+            [None, Some(2)],
+        ),
+        (
+            qwen_local_config(true),
+            oracle::qwen(true, false),
+            [None, Some(2)],
+        ),
+    ] {
+        fixture.rotary_split_half = true;
+        if schedule.iter().any(Option::is_some) {
+            let ids = [1, 3, 2, 5, 4];
+            let positions = [0, 2, 5, 8, 11];
+            let full = fixture.reference_positions(&ids, &positions, 1., 1);
+            fixture.layer_windows = Some(schedule.to_vec());
+            let windowed = fixture.reference_positions(&ids, &positions, 1., 1);
+            assert!(
+                full["logits"]
+                    .iter()
+                    .zip(&windowed["logits"])
+                    .any(|(a, b)| (a - b).abs() > 0.001),
+                "fixture must detect ignoring the sliding window: {}",
+                config["model_type"],
+            );
+        }
+        let root = tempfile::tempdir().unwrap();
+        let tensors = hf_tensors(&fixture, false, "F32");
+        let windows = write_checkpoint(root.path(), &config, &tensors, false);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(&imported, &tensors, &windows, &admission, 1, false);
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+    }
+}
+
+#[test]
+fn rejects_invalid_or_ambiguous_window_profiles() {
+    let root = tempfile::tempdir().unwrap();
+    let mut mistral = config();
+    mistral["model_type"] = json!("mistral");
+    mistral["architectures"] = json!(["MistralForCausalLM"]);
+    write_config(root.path(), &mistral);
+    reject(root.path(), "sliding_window is missing");
+    mistral["sliding_window"] = json!(0);
+    write_config(root.path(), &mistral);
+    reject(root.path(), "sliding_window=0");
+
+    let mut qwen = qwen_config(true, false);
+    qwen["use_sliding_window"] = json!(true);
+    qwen["layer_types"] = json!(["full_attention", "sliding_attention"]);
+    write_config(root.path(), &qwen);
+    reject(root.path(), "requires sliding_window");
+    qwen["layer_types"] = json!(["sliding_attention"]);
+    write_config(root.path(), &qwen);
+    reject(root.path(), "one attention type per layer");
+    qwen["layer_types"] = json!(["full_attention", "unknown_attention"]);
+    write_config(root.path(), &qwen);
+    reject(root.path(), "layer_types[1]");
 }
 
 #[test]
