@@ -1,13 +1,17 @@
 //! Portable operations over values already bound in the caller's graph.
 
 mod activation;
+mod attention;
+mod conv;
 
 pub use activation::{ActivationOps, GeluApproximation, gelu, silu};
+pub use attention::{SdpaLayout, SdpaOps, SdpaOptions, SdpaScale, sdpa};
+pub use conv::{ConvGeometry, ConvOps, conv};
 
 use std::borrow::Cow;
 
 use nxrt_ir::{
-    Attribute, DataType,
+    Attribute, DataType, Dim, TensorData,
     gemm::{GemmAxes, bias_broadcasts},
 };
 use nxrt_shape_inference::{DimExpr, TypeInfo};
@@ -191,6 +195,49 @@ impl LinearOps for OpBuilder<'_> {
     }
 }
 
+/// Tensor facts and typed Gather emission for [`embedding`] in one opset-29 graph.
+pub trait EmbeddingOps {
+    type Value;
+
+    /// Return the known rank and element type independently. Reject unbound values.
+    fn embedding_facts(&self, value: &Self::Value) -> Result<(Option<usize>, Option<DataType>)>;
+
+    /// Emit standard Gather, preserving the table element type.
+    fn embedding_gather(
+        &mut self,
+        table: &Self::Value,
+        indices: &Self::Value,
+        axis: i64,
+    ) -> Result<Self::Value>;
+}
+
+/// Select rows along axis zero of a resolved table of rank at least one.
+///
+/// The result has shape `indices.shape + table.shape[1..]` and the table's
+/// element type. The caller binds storage and resolves indices to Int32 or
+/// Int64; this operation does not insert casts or decode parameter storage.
+pub fn embedding<G: EmbeddingOps>(
+    graph: &mut G,
+    table: &G::Value,
+    indices: &G::Value,
+) -> Result<G::Value> {
+    let (rank, _) = graph.embedding_facts(table)?;
+    if rank == Some(0) {
+        return Err(MobiusError::InvalidArgument(
+            "embedding table has rank 0; supply a tensor with a row axis".into(),
+        ));
+    }
+    let (_, dtype) = graph.embedding_facts(indices)?;
+    if let Some(dtype) = dtype
+        && !matches!(dtype, DataType::Int32 | DataType::Int64)
+    {
+        return Err(MobiusError::InvalidArgument(format!(
+            "embedding indices have element type {dtype:?}; supply Int32 or Int64 row indices"
+        )));
+    }
+    graph.embedding_gather(table, indices, 0)
+}
+
 /// Shape facts and node emission for [`rms_norm`] in the caller's opset-29 graph.
 pub trait RmsNormOps {
     type Value;
@@ -288,8 +335,90 @@ impl RmsNormOps for OpBuilder<'_> {
     }
 }
 
+pub(crate) fn rms_norm_inline_scale(
+    op: &mut OpBuilder<'_>,
+    input: &Value,
+    scale: &TensorData,
+    epsilon: f32,
+) -> Result<Value> {
+    let shape: Vec<_> = scale
+        .dims
+        .iter()
+        .map(|&dim| DimExpr::from(Dim::Static(dim)))
+        .collect();
+    let (operator, attributes) = rms_norm_node(
+        op.rms_norm_shape(input)?.as_deref(),
+        Some(&shape),
+        -1,
+        epsilon,
+    )?;
+    op.op(operator, &[input.into(), Input::Tensor(scale)], &attributes)
+}
+
 pub(crate) fn unit_rms_norm(op: &mut OpBuilder<'_>, input: &Value, epsilon: f32) -> Result<Value> {
     let (operator, attributes) =
         rms_norm_node(op.rms_norm_shape(input)?.as_deref(), Some(&[]), -1, epsilon)?;
     op.op(operator, &[input.into(), Input::F32(1.)], &attributes)
+}
+
+/// Emit standard opset-29 LayerNormalization over the axes from `axis` to the end.
+///
+/// The caller binds the scale, optional bias, and any compute casts. The emitter
+/// receives the ordered inputs, explicit attributes, and dtypes of the requested
+/// Mean and InvStdDev outputs after Y. Both statistics use the default Float32 stash.
+pub fn layer_norm<I, O>(
+    input: I,
+    scale: I,
+    bias: Option<I>,
+    axis: i64,
+    epsilon: f32,
+    with_statistics: bool,
+    emit: impl FnOnce(
+        Operator<'static>,
+        [Option<I>; 3],
+        [(&'static str, Attribute); 2],
+        &[DataType],
+    ) -> O,
+) -> O {
+    let statistics: &[DataType] = if with_statistics {
+        &[DataType::Float32, DataType::Float32]
+    } else {
+        &[]
+    };
+    emit(
+        Operator {
+            outputs: 1 + statistics.len(),
+            ..Operator::onnx("LayerNormalization")
+        },
+        [Some(input), Some(scale), bias],
+        [
+            ("axis", Attribute::Int(axis)),
+            ("epsilon", Attribute::Float(epsilon)),
+        ],
+        statistics,
+    )
+}
+
+pub(crate) fn layer_norm_last_axis(
+    op: &mut OpBuilder<'_>,
+    input: &Value,
+    scale: Input<'_>,
+    bias: Option<&Value>,
+    epsilon: f32,
+) -> Result<Value> {
+    layer_norm(
+        input.into(),
+        scale,
+        bias.map(Input::Value),
+        -1,
+        epsilon,
+        false,
+        |operator, inputs, attributes, _| {
+            op.op(
+                operator,
+                &inputs.map(|input| input.unwrap_or(Input::Missing)),
+                &attributes,
+            )
+        },
+    )
 }

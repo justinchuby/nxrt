@@ -98,19 +98,19 @@ impl CausalDepthwiseConv {
         batch: Dim,
         layer: Option<usize>,
     ) -> Result<ConvHistory> {
-        graph.declare_conv_history(
-            names,
-            ConvHistorySpec {
-                batch,
-                channels: NonZeroUsize::new(self.channels)
-                    .ok_or_else(|| invalid("short-convolution channel count must be positive"))?,
-                kernel: NonZeroUsize::new(self.kernel)
-                    .ok_or_else(|| invalid("short-convolution kernel must be positive"))?,
-                dilation: self.dilation,
-                dtype: self.dtype,
-            },
-            layer,
-        )
+        graph.declare_conv_history(names, self.history_spec(batch)?, layer)
+    }
+
+    pub(crate) fn history_spec(&self, batch: Dim) -> Result<ConvHistorySpec> {
+        Ok(ConvHistorySpec {
+            batch,
+            channels: NonZeroUsize::new(self.channels)
+                .ok_or_else(|| invalid("short-convolution channel count must be positive"))?,
+            kernel: NonZeroUsize::new(self.kernel)
+                .ok_or_else(|| invalid("short-convolution kernel must be positive"))?,
+            dilation: self.dilation,
+            dtype: self.dtype,
+        })
     }
 
     pub fn forward_with_history(
@@ -119,10 +119,31 @@ impl CausalDepthwiseConv {
         input: &Value,
         history: &ConvHistory,
     ) -> Result<(Value, ConvHistory)> {
+        self.forward_with_prefix_history(op, input, history, None)
+    }
+
+    pub(crate) fn forward_with_prefix_history(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: &Value,
+        history: &ConvHistory,
+        prefix_history_indices: Option<&Value>,
+    ) -> Result<(Value, ConvHistory)> {
         self.check_dtype(op, input)?;
-        history.check_consumer(op, self.channels, self.kernel, self.dilation, self.dtype)?;
+        self.check_history(op, history)?;
         let (weight, bias) = self.parameters(op)?;
-        op.causal_conv(input, history, &weight, bias.as_ref(), self.activation)
+        op.causal_conv_with_prefix(
+            input,
+            history,
+            &weight,
+            bias.as_ref(),
+            self.activation,
+            prefix_history_indices,
+        )
+    }
+
+    pub(crate) fn check_history(&self, op: &OpBuilder<'_>, history: &ConvHistory) -> Result<()> {
+        history.check_consumer(op, self.channels, self.kernel, self.dilation, self.dtype)
     }
 
     fn check_dtype(&self, op: &OpBuilder<'_>, value: &Value) -> Result<()> {

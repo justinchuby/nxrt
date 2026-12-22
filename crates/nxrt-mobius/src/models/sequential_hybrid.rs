@@ -1,5 +1,8 @@
 //! Standard pre-norm sequential decoder with typed attention/recurrent carries.
 //! No family names, lexical hash inputs, stream mixers or invented parameters.
+//! Decoder attention, short-convolution and gated-delta feedback bind the
+//! successors of graph-local state. Prefill-only decision graphs do not export
+//! that state.
 use super::{
     decoder::{BuiltModel, TaskOptions},
     dense::{
@@ -7,18 +10,21 @@ use super::{
         RotaryLayout,
     },
 };
-use crate::state::{KvCache, KvSpec, ModelReplacement, ModelSlot};
+use crate::state::{
+    ConvHistory, ConvHistorySpec, GatedDeltaState, KvCache, KvSpec, MambaState, RecurrentStateSpec,
+    StateNames,
+};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::{LinearWeights, TensorBinding},
     nn::{
         Activation, CausalDepthwiseConv, ExpertGateUp, ExpertLinear, GatedDeltaMixer,
-        GatedDeltaMixerConfig, GatedDeltaMixerInputs, GatedDeltaMixerWeights,
-        HeadwiseGateProjection, Linear, Mamba1Mixer, Mamba1MixerConfig, Mamba1MixerInputs,
-        Mamba1MixerWeights, Mamba2Mixer, Mamba2MixerConfig, Mamba2MixerInputs, Mamba2MixerWeights,
-        Projection3, ProjectionPairWeights, RmsNorm, RoutedMlp, RoutedWithShared, RouterScore,
-        Routing, ShortConvActivation, ShortConvInputs, SlidingWindowMask, Softcap, read_parameter,
+        GatedDeltaMixerConfig, GatedDeltaMixerWeights, HeadwiseGateProjection, Linear, Mamba1Mixer,
+        Mamba1MixerConfig, Mamba1MixerWeights, Mamba2Mixer, Mamba2MixerConfig, Mamba2MixerWeights,
+        MambaMixer, Projection3, ProjectionPairWeights, RawMambaFeedback, RmsNorm, RoutedMlp,
+        RoutedWithShared, RouterScore, Routing, ShortConvActivation, ShortConvInputs,
+        SlidingWindowMask, Softcap, read_parameter,
     },
 };
 use nxrt_ir::{Attribute, DataType};
@@ -331,10 +337,9 @@ pub enum CarryKind {
         key_width: usize,
         value_width: usize,
     },
-    ShortConv {
-        channels: usize,
-        history: usize,
-    },
+    ShortConv,
+    GatedDelta,
+    /// Mamba convolution history and gated recurrence, not gated-delta.
     Delta {
         channels: usize,
         history: usize,
@@ -353,19 +358,111 @@ pub enum CarryKind {
     },
 }
 #[derive(Clone)]
+pub enum AttentionCarry {
+    /// Graph-local state advanced by Attention's own past/present ports.
+    Declared(KvCache),
+    /// Caller-owned past/present tensors, including empty decision-prefill seeds.
+    Tensors(KvValues),
+}
+impl AttentionCarry {
+    fn operands(&self) -> [&Value; 2] {
+        match self {
+            Self::Declared(cache) => cache.operands().each_ref(),
+            Self::Tensors(kv) => [&kv.key, &kv.value],
+        }
+    }
+
+    fn attend(
+        self,
+        op: &mut OpBuilder<'_>,
+        query: Value,
+        key: Value,
+        value: Value,
+        options: dense::CausalAttentionOptions<'_>,
+    ) -> Result<(Value, Self)> {
+        match self {
+            Self::Declared(past) => {
+                let (context, next) =
+                    dense::causal_attention_with_state(op, query, key, value, &past, options)?;
+                Ok((context, Self::Declared(next)))
+            }
+            Self::Tensors(past) => {
+                let (context, next) =
+                    dense::causal_attention(op, query, key, value, past, options)?;
+                Ok((context, Self::Tensors(next)))
+            }
+        }
+    }
+}
+#[derive(Clone)]
 pub enum Carry {
     None,
-    Kv(KvValues),
-    ShortConv(Value),
-    Delta {
-        convolution: Value,
-        recurrent: Value,
-    },
+    Kv(AttentionCarry),
+    /// `None` runs a self-contained prefill from implicit zero history and discards the carry.
+    ShortConv(Option<ConvHistory>),
+    /// `None` runs a self-contained prefill from explicit zero state and discards the carry.
+    GatedDelta(Option<GatedDeltaState>),
+    Delta(MambaCarry),
     ParallelKvDelta {
-        kv: KvValues,
+        kv: AttentionCarry,
+        mamba: MambaCarry,
+    },
+}
+
+#[derive(Clone)]
+pub enum MambaCarry {
+    Declared(MambaState),
+    /// Explicit tensors for a stateless decision graph with no feedback ports.
+    Explicit {
         convolution: Value,
         recurrent: Value,
     },
+}
+
+impl MambaCarry {
+    fn operands(&self) -> (&Value, &Value) {
+        match self {
+            Self::Declared(state) => state.operands(),
+            Self::Explicit {
+                convolution,
+                recurrent,
+            } => (convolution, recurrent),
+        }
+    }
+
+    fn forward(
+        self,
+        mixer: &impl MambaMixer,
+        op: &mut OpBuilder<'_>,
+        hidden: Value,
+    ) -> Result<(Value, Self)> {
+        match self {
+            Self::Declared(state) => {
+                let (output, next) = mixer.forward_with_state(op, hidden, &state)?;
+                Ok((output, Self::Declared(next)))
+            }
+            Self::Explicit {
+                convolution,
+                recurrent,
+            } => {
+                let (output, convolution, recurrent) = mixer.forward_with_raw(
+                    op,
+                    hidden,
+                    RawMambaFeedback {
+                        convolution: Some(convolution),
+                        recurrent: Some(recurrent),
+                    },
+                )?;
+                Ok((
+                    output,
+                    Self::Explicit {
+                        convolution,
+                        recurrent,
+                    },
+                ))
+            }
+        }
+    }
 }
 pub struct Inputs {
     pub embeddings: Value,
@@ -413,9 +510,9 @@ impl Attention {
         op: &mut OpBuilder<'_>,
         hidden: Value,
         positions: &Value,
-        cache: KvValues,
+        cache: AttentionCarry,
         attention_mask: Option<&Value>,
-    ) -> Result<(Value, KvValues)> {
+    ) -> Result<(Value, AttentionCarry)> {
         let (mut query, mut key, value, gate) = match &self.projection {
             Projection::Qkv {
                 weights,
@@ -452,12 +549,11 @@ impl Attention {
             query = rotary.rotate(op, &query, &cos, &sin, self.heads)?;
             key = rotary.rotate(op, &key, &cos, &sin, self.kv_heads)?;
         }
-        let (mut context, cache) = dense::causal_attention(
+        let (mut context, cache) = cache.attend(
             op,
             query,
             key,
             value,
-            cache,
             dense::CausalAttentionOptions {
                 query_heads: self.heads,
                 kv_heads: self.kv_heads,
@@ -517,9 +613,9 @@ impl Mla {
         op: &mut OpBuilder<'_>,
         hidden: Value,
         positions: &Value,
-        cache: KvValues,
+        cache: AttentionCarry,
         attention_mask: Option<&Value>,
-    ) -> Result<(Value, KvValues)> {
+    ) -> Result<(Value, AttentionCarry)> {
         let q_raw = match &self.query {
             MlaQuery::Direct(proj) => proj.forward(op, hidden.clone())?,
             MlaQuery::LowRank { a, a_norm, b } => {
@@ -619,12 +715,11 @@ impl Mla {
                 let scale = self
                     .attention_scale
                     .unwrap_or_else(|| 1.0 / ((self.nope_width + self.rope_width) as f32).sqrt());
-                let (context_latent, cache) = dense::causal_attention(
+                let (context_latent, cache) = cache.attend(
                     op,
                     q_full,
                     k_latent,
                     c_kv,
-                    cache,
                     dense::CausalAttentionOptions {
                         query_heads: self.heads,
                         kv_heads: 1,
@@ -692,12 +787,11 @@ impl Mla {
                     &[("axis", Attribute::Int(-1))],
                 )?;
                 let k_full = op.reshape_to(&k_full, &[0, 0, heads * qk_head])?;
-                let (context, cache) = dense::causal_attention(
+                let (context, cache) = cache.attend(
                     op,
                     q_full,
                     k_full,
                     v,
-                    cache,
                     dense::CausalAttentionOptions {
                         query_heads: self.heads,
                         kv_heads: self.heads,
@@ -727,8 +821,8 @@ impl ShortConv {
         &self,
         op: &mut OpBuilder<'_>,
         hidden: Value,
-        state: Value,
-    ) -> Result<(Value, Value)> {
+        history: Option<ConvHistory>,
+    ) -> Result<(Value, Option<ConvHistory>)> {
         let proj = self.in_proj.forward(op, hidden)?;
         let c = self.channels as i64;
         let parts = op.onnx_multi(
@@ -742,16 +836,22 @@ impl ShortConv {
             .map_err(|_| bad("ShortConv Split must produce 3 chunks"))?;
         let bx = op.mul(&b_gate, &x_in)?;
         let bx_ct = op.transpose(&bx, &[0, 2, 1])?;
-        let conv = self.conv.forward(
-            op,
-            ShortConvInputs {
-                input: bx_ct,
-                past: Some(state),
-            },
-        )?;
-        let conv_tc = op.transpose(&conv.output, &[0, 2, 1])?;
+        let (conv, next) = if let Some(history) = history {
+            let (output, next) = self.conv.forward_with_history(op, &bx_ct, &history)?;
+            (output, Some(next))
+        } else {
+            let conv = self.conv.forward(
+                op,
+                ShortConvInputs {
+                    input: bx_ct,
+                    past: None,
+                },
+            )?;
+            (conv.output, None)
+        };
+        let conv_tc = op.transpose(&conv, &[0, 2, 1])?;
         let y = op.mul(&c_gate, &conv_tc)?;
-        Ok((self.out_proj.forward(op, y)?, conv.present))
+        Ok((self.out_proj.forward(op, y)?, next))
     }
 }
 #[derive(Clone)]
@@ -1168,24 +1268,6 @@ impl SequentialHybrid {
                         ));
                     }
                     let convolution = parameter(&w.convolution, &mut used)?;
-                    let shape = &convolution.binding().logical_shape;
-                    if !matches!(shape.as_slice(),[_,k] if *k>0)
-                        && !matches!(shape.as_slice(),[_,1,k] if *k>0)
-                    {
-                        return Err(bad(
-                            "GDN original convolution requires positive [channels,kernel] or depthwise [channels,1,kernel] geometry; retain the original depthwise kernel",
-                        ));
-                    }
-                    let carry = CarryKind::Delta {
-                        channels: shape[0],
-                        history: *shape
-                            .last()
-                            .ok_or_else(|| bad("validated convolution kernel absent"))?
-                            - 1,
-                        heads: config.core.value_heads,
-                        key_width: config.core.key_width,
-                        value_width: config.core.value_width,
-                    };
                     let m = GatedDeltaMixer::new(
                         *config,
                         GatedDeltaMixerWeights {
@@ -1198,7 +1280,7 @@ impl SequentialHybrid {
                             output: parameter(&w.output, &mut used)?,
                         },
                     )?;
-                    (Some(Mixer::Delta(Box::new(m))), carry)
+                    (Some(Mixer::Delta(Box::new(m))), CarryKind::GatedDelta)
                 }
                 Some(MixerSources::Mla(m)) => {
                     if m.heads == 0
@@ -1359,6 +1441,14 @@ impl SequentialHybrid {
                         return Err(bad("ShortConv in_proj/out_proj shape mismatch"));
                     }
                     let conv_w = parameter(&s.conv, &mut used)?;
+                    if conv_w.binding().logical_shape.first() != Some(&def.hidden) {
+                        return Err(bad(format!(
+                            "ShortConv weight {:?} has shape {:?}; provide one depthwise kernel per hidden channel ({})",
+                            s.conv,
+                            conv_w.binding().logical_shape,
+                            def.hidden
+                        )));
+                    }
                     let conv_b = s
                         .conv_bias
                         .as_deref()
@@ -1371,7 +1461,6 @@ impl SequentialHybrid {
                         ShortConvActivation::None,
                         1,
                     )?;
-                    let history = conv.history_width();
                     (
                         Some(Mixer::ShortConv(Box::new(ShortConv {
                             in_proj,
@@ -1379,10 +1468,7 @@ impl SequentialHybrid {
                             out_proj,
                             channels: def.hidden,
                         }))),
-                        CarryKind::ShortConv {
-                            channels: def.hidden,
-                            history,
-                        },
+                        CarryKind::ShortConv,
                     )
                 }
                 Some(MixerSources::Mamba1(m)) => {
@@ -1723,27 +1809,30 @@ impl SequentialHybrid {
                     },
                     Carry::Kv(kv),
                 ) => {
+                    let [key, value] = kv.operands();
                     check(
-                        &kv.key,
+                        key,
                         DataType::Float32,
                         &[Some(1), Some(heads), None, Some(key_width)],
                         "past key",
                     )?;
                     check(
-                        &kv.value,
+                        value,
                         DataType::Float32,
                         &[Some(1), Some(heads), None, Some(value_width)],
                         "past value",
                     )?;
                 }
-                (CarryKind::ShortConv { channels, history }, Carry::ShortConv(conv)) => {
-                    check(
-                        conv,
-                        DataType::Float32,
-                        &[Some(1), Some(channels), Some(history)],
-                        "shortconv history",
-                    )?;
+                (CarryKind::ShortConv, Carry::ShortConv(history)) => {
+                    if let Some(history) = history
+                        && history.batch().as_static() != Some(1)
+                    {
+                        return Err(bad(
+                            "shortconv history requires batch one; declare history with batch 1 for the sequential decoder",
+                        ));
+                    }
                 }
+                (CarryKind::GatedDelta, Carry::GatedDelta(_)) => {}
                 (
                     CarryKind::Delta {
                         channels,
@@ -1752,11 +1841,9 @@ impl SequentialHybrid {
                         key_width,
                         value_width,
                     },
-                    Carry::Delta {
-                        convolution,
-                        recurrent,
-                    },
+                    Carry::Delta(mamba),
                 ) => {
+                    let (convolution, recurrent) = mamba.operands();
                     check(
                         convolution,
                         DataType::Float32,
@@ -1780,24 +1867,22 @@ impl SequentialHybrid {
                         key_width,
                         value_width,
                     },
-                    Carry::ParallelKvDelta {
-                        kv,
-                        convolution,
-                        recurrent,
-                    },
+                    Carry::ParallelKvDelta { kv, mamba },
                 ) => {
+                    let [key, value] = kv.operands();
                     check(
-                        &kv.key,
+                        key,
                         DataType::Float32,
                         &[Some(1), Some(kv_heads), None, Some(kv_width)],
                         "parallel past key",
                     )?;
                     check(
-                        &kv.value,
+                        value,
                         DataType::Float32,
                         &[Some(1), Some(kv_heads), None, Some(kv_width)],
                         "parallel past value",
                     )?;
+                    let (convolution, recurrent) = mamba.operands();
                     check(
                         convolution,
                         DataType::Float32,
@@ -1885,80 +1970,29 @@ impl SequentialHybrid {
                                         })?;
                                         (b, Carry::ShortConv(st))
                                     }
-                                    (
-                                        Mixer::Delta(m),
-                                        Carry::Delta {
-                                            convolution,
-                                            recurrent,
-                                        },
-                                    ) => {
-                                        let y = op.with_scope("linear_attn", |op| {
-                                            m.forward(
-                                                op,
-                                                GatedDeltaMixerInputs {
-                                                    hidden: normalized,
-                                                    convolution_history: Some(convolution),
-                                                    recurrent_state: Some(recurrent),
-                                                },
-                                            )
+                                    (Mixer::Delta(m), Carry::GatedDelta(state)) => op
+                                        .with_scope("linear_attn", |op| match state {
+                                            Some(state) => {
+                                                let (output, next) =
+                                                    m.forward_with_state(op, normalized, &state)?;
+                                                Ok((output, Carry::GatedDelta(Some(next))))
+                                            }
+                                            None => Ok((
+                                                m.forward_zero_prefill(op, normalized, 1)?,
+                                                Carry::GatedDelta(None),
+                                            )),
+                                        })?,
+                                    (Mixer::Mamba1(m), Carry::Delta(state)) => {
+                                        let (output, next) = op.with_scope("mamba1", |op| {
+                                            state.forward(m.as_ref(), op, normalized)
                                         })?;
-                                        (
-                                            y.output,
-                                            Carry::Delta {
-                                                convolution: y.convolution_history,
-                                                recurrent: y.recurrent_state,
-                                            },
-                                        )
+                                        (output, Carry::Delta(next))
                                     }
-                                    (
-                                        Mixer::Mamba1(m),
-                                        Carry::Delta {
-                                            convolution,
-                                            recurrent,
-                                        },
-                                    ) => {
-                                        let y = op.with_scope("mamba1", |op| {
-                                            m.forward(
-                                                op,
-                                                Mamba1MixerInputs {
-                                                    hidden: normalized,
-                                                    convolution_history: Some(convolution),
-                                                    recurrent_state: Some(recurrent),
-                                                },
-                                            )
+                                    (Mixer::Mamba2(m), Carry::Delta(state)) => {
+                                        let (output, next) = op.with_scope("mamba2", |op| {
+                                            state.forward(m.as_ref(), op, normalized)
                                         })?;
-                                        (
-                                            y.output,
-                                            Carry::Delta {
-                                                convolution: y.convolution_history,
-                                                recurrent: y.recurrent_state,
-                                            },
-                                        )
-                                    }
-                                    (
-                                        Mixer::Mamba2(m),
-                                        Carry::Delta {
-                                            convolution,
-                                            recurrent,
-                                        },
-                                    ) => {
-                                        let y = op.with_scope("mamba2", |op| {
-                                            m.forward(
-                                                op,
-                                                Mamba2MixerInputs {
-                                                    hidden: normalized,
-                                                    convolution_history: Some(convolution),
-                                                    recurrent_state: Some(recurrent),
-                                                },
-                                            )
-                                        })?;
-                                        (
-                                            y.output,
-                                            Carry::Delta {
-                                                convolution: y.convolution_history,
-                                                recurrent: y.recurrent_state,
-                                            },
-                                        )
+                                        (output, Carry::Delta(next))
                                     }
                                     (
                                         Mixer::ParallelAttnMamba2 {
@@ -1967,11 +2001,7 @@ impl SequentialHybrid {
                                             mamba2,
                                             mamba2_scale_out,
                                         },
-                                        Carry::ParallelKvDelta {
-                                            kv,
-                                            convolution,
-                                            recurrent,
-                                        },
+                                        Carry::ParallelKvDelta { kv, mamba },
                                     ) => {
                                         let (mut attn_b, next_kv) =
                                             op.with_scope("self_attn", |op| {
@@ -1993,17 +2023,9 @@ impl SequentialHybrid {
                                                 &[],
                                             )?;
                                         }
-                                        let y = op.with_scope("mamba2", |op| {
-                                            mamba2.forward(
-                                                op,
-                                                Mamba2MixerInputs {
-                                                    hidden: normalized,
-                                                    convolution_history: Some(convolution),
-                                                    recurrent_state: Some(recurrent),
-                                                },
-                                            )
+                                        let (mut ssm_b, next_mamba) = op.with_scope("mamba2", |op| {
+                                            mamba.forward(mamba2.as_ref(), op, normalized)
                                         })?;
-                                        let mut ssm_b = y.output;
                                         if *mamba2_scale_out != 1. {
                                             ssm_b = op.onnx(
                                                 "Mul",
@@ -2019,8 +2041,7 @@ impl SequentialHybrid {
                                             b,
                                             Carry::ParallelKvDelta {
                                                 kv: next_kv,
-                                                convolution: y.convolution_history,
-                                                recurrent: y.recurrent_state,
+                                                mamba: next_mamba,
                                             },
                                         )
                                     }
@@ -2161,64 +2182,50 @@ impl SequentialHybrid {
         enum Binding {
             None,
             Kv(KvCache),
-            ShortConv(ModelReplacement),
-            Delta(ModelReplacement<2>),
-            Parallel(KvCache, ModelReplacement<2>),
+            ShortConv(ConvHistory),
+            GatedDelta(GatedDeltaState),
+            Delta(MambaState),
+            Parallel(KvCache, MambaState),
         }
         impl Binding {
             fn operands(&self) -> Carry {
                 match self {
                     Self::None => Carry::None,
-                    Self::Kv(cache) => {
-                        let [key, value] = cache.operands().clone();
-                        Carry::Kv(KvValues { key, value })
-                    }
-                    Self::ShortConv(history) => Carry::ShortConv(history.value().clone()),
-                    Self::Delta(state) => {
-                        let [convolution, recurrent] = state.values().clone();
-                        Carry::Delta {
-                            convolution,
-                            recurrent,
-                        }
-                    }
-                    Self::Parallel(cache, state) => {
-                        let [key, value] = cache.operands().clone();
-                        let [convolution, recurrent] = state.values().clone();
-                        Carry::ParallelKvDelta {
-                            kv: KvValues { key, value },
-                            convolution,
-                            recurrent,
-                        }
-                    }
+                    Self::Kv(cache) => Carry::Kv(AttentionCarry::Declared(cache.clone())),
+                    Self::ShortConv(history) => Carry::ShortConv(Some(history.clone())),
+                    Self::GatedDelta(state) => Carry::GatedDelta(Some(state.clone())),
+                    Self::Delta(state) => Carry::Delta(MambaCarry::Declared(state.clone())),
+                    Self::Parallel(cache, state) => Carry::ParallelKvDelta {
+                        kv: AttentionCarry::Declared(cache.clone()),
+                        mamba: MambaCarry::Declared(state.clone()),
+                    },
                 }
             }
 
             fn bind(self, graph: &mut GraphBuilder, layer: usize, carry: Carry) -> Result<()> {
                 match (self, carry) {
                     (Self::None, Carry::None) => Ok(()),
-                    (Self::Kv(cache), Carry::Kv(kv)) => {
-                        graph.bind_causal_kv(&cache, kv.key, kv.value)
+                    (Self::Kv(cache), Carry::Kv(AttentionCarry::Declared(next))) => {
+                        graph.kv_output(&cache, &next)
                     }
-                    (Self::ShortConv(past), Carry::ShortConv(next)) => {
-                        graph.replace_model_state(&past, next)
+                    (Self::ShortConv(past), Carry::ShortConv(Some(next))) => {
+                        graph.conv_history_output(&past, &next)
                     }
-                    (
-                        Self::Delta(past),
-                        Carry::Delta {
-                            convolution,
-                            recurrent,
-                        },
-                    ) => graph.replace_model_tuple(&past, [convolution, recurrent]),
+                    (Self::GatedDelta(past), Carry::GatedDelta(Some(next))) => {
+                        graph.gated_delta_state_output(&past, &next)
+                    }
+                    (Self::Delta(past), Carry::Delta(MambaCarry::Declared(next))) => {
+                        graph.mamba_state_output(&past, &next)
+                    }
                     (
                         Self::Parallel(cache, past),
                         Carry::ParallelKvDelta {
-                            kv,
-                            convolution,
-                            recurrent,
+                            kv: AttentionCarry::Declared(next_kv),
+                            mamba: MambaCarry::Declared(next_mamba),
                         },
                     ) => {
-                        graph.bind_causal_kv(&cache, kv.key, kv.value)?;
-                        graph.replace_model_tuple(&past, [convolution, recurrent])
+                        graph.kv_output(&cache, &next_kv)?;
+                        graph.mamba_state_output(&past, &next_mamba)
                     }
                     _ => Err(bad(format!(
                         "layer {layer} returned a state variant different from its typed declaration"
@@ -2247,26 +2254,39 @@ impl SequentialHybrid {
                     past,
                 )
             };
-            let delta = |graph: &mut GraphBuilder,
+            let mamba = |graph: &mut GraphBuilder,
                          channels: usize,
                          history: usize,
                          heads: usize,
                          key_width: usize,
                          value_width: usize| {
-                graph.declare_model_tuple(
+                graph.declare_mamba_state(
                     &format!("sequential.{i}.gdn"),
                     [
-                        ModelSlot::float(
-                            i,
-                            "gdn_conv",
-                            vec![1.into(), channels.into(), history.into()],
+                        (
+                            &format!("past_state.{i}.gdn_conv"),
+                            &format!("present_state.{i}.gdn_conv"),
                         ),
-                        ModelSlot::float(
-                            i,
-                            "gdn_recurrent",
-                            vec![1.into(), heads.into(), key_width.into(), value_width.into()],
+                        (
+                            &format!("past_state.{i}.gdn_recurrent"),
+                            &format!("present_state.{i}.gdn_recurrent"),
                         ),
                     ],
+                    Some(i),
+                    ConvHistorySpec {
+                        batch: 1.into(),
+                        channels: positive(channels, "Mamba convolution channels")?,
+                        kernel: positive(history + 1, "Mamba convolution kernel")?,
+                        dilation: NonZeroUsize::MIN,
+                        dtype: DataType::Float32,
+                    },
+                    RecurrentStateSpec {
+                        batch: 1.into(),
+                        heads: positive(heads, "Mamba state heads")?,
+                        key_width: positive(key_width, "Mamba state key width")?,
+                        value_width: positive(value_width, "Mamba state value width")?,
+                        dtype: DataType::Float32,
+                    },
                 )
             };
             let binding = match layer.carry {
@@ -2276,14 +2296,44 @@ impl SequentialHybrid {
                     key_width,
                     value_width,
                 } => Binding::Kv(kv(&mut graph, heads, key_width, value_width)?),
-                CarryKind::ShortConv { channels, history } => {
-                    Binding::ShortConv(graph.declare_model_tuple(
-                        &format!("sequential.{i}.shortconv"),
-                        [ModelSlot::float(
-                            i,
-                            "shortconv",
-                            vec![1.into(), channels.into(), history.into()],
-                        )],
+                CarryKind::ShortConv => {
+                    let Some(Mixer::ShortConv(mixer)) = &layer.mixer else {
+                        return Err(bad(format!(
+                            "layer {i} declares shortconv history without a shortconv mixer"
+                        )));
+                    };
+                    Binding::ShortConv(mixer.conv.declare_history(
+                        &mut graph,
+                        StateNames {
+                            group: &format!("sequential.{i}.shortconv"),
+                            input: &format!("past_state.{i}.shortconv"),
+                            output: &format!("present_state.{i}.shortconv"),
+                        },
+                        1.into(),
+                        Some(i),
+                    )?)
+                }
+                CarryKind::GatedDelta => {
+                    let Some(Mixer::Delta(mixer)) = &layer.mixer else {
+                        return Err(bad(format!(
+                            "layer {i} declares gated-delta state without a gated-delta mixer"
+                        )));
+                    };
+                    Binding::GatedDelta(mixer.declare_state(
+                        &mut graph,
+                        &format!("sequential.{i}.gdn"),
+                        [
+                            (
+                                &format!("past_state.{i}.gdn_conv"),
+                                &format!("present_state.{i}.gdn_conv"),
+                            ),
+                            (
+                                &format!("past_state.{i}.gdn_recurrent"),
+                                &format!("present_state.{i}.gdn_recurrent"),
+                            ),
+                        ],
+                        Some(i),
+                        1.into(),
                     )?)
                 }
                 CarryKind::Delta {
@@ -2292,7 +2342,7 @@ impl SequentialHybrid {
                     heads,
                     key_width,
                     value_width,
-                } => Binding::Delta(delta(
+                } => Binding::Delta(mamba(
                     &mut graph,
                     channels,
                     history,
@@ -2310,7 +2360,7 @@ impl SequentialHybrid {
                     value_width,
                 } => Binding::Parallel(
                     kv(&mut graph, kv_heads, kv_width, kv_width)?,
-                    delta(&mut graph, channels, history, heads, key_width, value_width)?,
+                    mamba(&mut graph, channels, history, heads, key_width, value_width)?,
                 ),
             };
             bindings.push(binding);
@@ -2438,16 +2488,10 @@ impl SequentialHybrid {
                         &[1, heads as i64, 0, value_width as i64],
                         DataType::Float32,
                     )?;
-                    carries.push(Carry::Kv(KvValues { key, value }));
+                    carries.push(Carry::Kv(AttentionCarry::Tensors(KvValues { key, value })));
                 }
-                CarryKind::ShortConv { channels, history } => {
-                    let conv = super::decision::zero_tensor(
-                        &mut op,
-                        &[1, channels as i64, history as i64],
-                        DataType::Float32,
-                    )?;
-                    carries.push(Carry::ShortConv(conv));
-                }
+                CarryKind::ShortConv => carries.push(Carry::ShortConv(None)),
+                CarryKind::GatedDelta => carries.push(Carry::GatedDelta(None)),
                 CarryKind::Delta {
                     channels,
                     history,
@@ -2465,10 +2509,10 @@ impl SequentialHybrid {
                         &[1, heads as i64, key_width as i64, value_width as i64],
                         DataType::Float32,
                     )?;
-                    carries.push(Carry::Delta {
+                    carries.push(Carry::Delta(MambaCarry::Explicit {
                         convolution,
                         recurrent,
-                    });
+                    }));
                 }
                 CarryKind::ParallelKvDelta {
                     kv_heads,
@@ -2500,9 +2544,11 @@ impl SequentialHybrid {
                         DataType::Float32,
                     )?;
                     carries.push(Carry::ParallelKvDelta {
-                        kv: KvValues { key, value },
-                        convolution,
-                        recurrent,
+                        kv: AttentionCarry::Tensors(KvValues { key, value }),
+                        mamba: MambaCarry::Explicit {
+                            convolution,
+                            recurrent,
+                        },
                     });
                 }
             }

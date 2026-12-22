@@ -124,11 +124,7 @@ pub(crate) fn read_parameter_rows(
         let raw = op.parameter(parameter)?;
         unpacked_parameter_view(op, binding, raw)?
     };
-    let rows = op.onnx(
-        "Gather",
-        &[(&table).into(), indices.into()],
-        &[("axis", Attribute::Int(0))],
-    )?;
+    let rows = functional::embedding(op, &table, indices)?;
     if binding.packed_format.is_none() && binding.storage_dtype != dtype {
         op.cast(&rows, dtype)
     } else {
@@ -162,11 +158,7 @@ pub(crate) fn read_flattened_parameter_rows(
         &[(&raw).into()],
         &[("axis", Attribute::Int(rank as i64 - 1))],
     )?;
-    let rows = op.onnx(
-        "Gather",
-        &[(&table).into(), indices.into()],
-        &[("axis", Attribute::Int(0))],
-    )?;
+    let rows = functional::embedding(op, &table, indices)?;
     if parameter.binding().packed_format.is_none() && parameter.binding().storage_dtype != dtype {
         op.cast(&rows, dtype)
     } else {
@@ -177,6 +169,7 @@ pub(crate) fn read_flattened_parameter_rows(
 #[derive(Clone)]
 pub struct Linear {
     bounds: Option<Box<[Parameter; 4]>>,
+    output_scale: Option<Parameter>,
     weight: Parameter,
     bias: Option<Parameter>,
     dtype: DataType,
@@ -208,10 +201,25 @@ impl Linear {
         }
         Ok(Self {
             bounds: None,
+            output_scale: None,
             weight,
             bias,
             dtype,
         })
+    }
+    /// Multiply the projection output by a single-element tensor before the bias.
+    pub(crate) fn with_output_scale(mut self, scale: Parameter) -> Result<Self> {
+        scale.validate_geometry()?;
+        let shape = &scale.binding().logical_shape;
+        if shape.iter().product::<usize>() != 1 {
+            return Err(invalid(format!(
+                "linear weight {:?} has output scale {:?} with actual logical shape {shape:?}; expected a single Float32 value; supply the original per-tensor scale",
+                self.weight.binding().name,
+                scale.binding().name
+            )));
+        }
+        self.output_scale = Some(scale);
+        Ok(self)
     }
     /// Apply scalar bounds before and after a projection in compute dtype.
     pub(crate) fn with_bounds(mut self, bounds: [Parameter; 4]) -> Self {
@@ -255,13 +263,25 @@ impl Module for Linear {
             .as_ref()
             .map(|bias| read_parameter(op, bias, self.dtype))
             .transpose()?;
-        let output = functional::linear(
-            op,
-            &input,
-            &weight,
-            bias.as_ref(),
-            WeightOrientation::OutputInput,
-        )?;
+        let output = match &self.output_scale {
+            None => functional::linear(
+                op,
+                &input,
+                &weight,
+                bias.as_ref(),
+                WeightOrientation::OutputInput,
+            )?,
+            Some(scale) => {
+                let projection =
+                    functional::linear(op, &input, &weight, None, WeightOrientation::OutputInput)?;
+                let scale = read_parameter(op, scale, self.dtype)?;
+                let scaled = op.mul(&projection, &scale)?;
+                match &bias {
+                    Some(bias) => op.add(&scaled, bias)?,
+                    None => scaled,
+                }
+            }
+        };
         match self.bounds.as_deref() {
             Some([_, _, lo, hi]) => self.clip(op, output, lo, hi),
             None => Ok(output),
@@ -482,29 +502,14 @@ fn unit_layer_normalize(
         )));
     }
     if dtype == DataType::Float32 {
-        op.onnx(
-            "LayerNormalization",
-            &[Input::Value(&input), Input::F32(1.)],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(epsilon)),
-            ],
-        )
-    } else {
-        let unit = op.onnx(
-            "Cast",
-            &[Input::F32(1.)],
-            &[("to", Attribute::Int(dtype.to_onnx() as i64))],
-        )?;
-        op.onnx(
-            "LayerNormalization",
-            &[Input::Value(&input), Input::Value(&unit)],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(epsilon)),
-            ],
-        )
+        return functional::layer_norm_last_axis(op, &input, Input::F32(1.), None, epsilon);
     }
+    let unit = op.onnx(
+        "Cast",
+        &[Input::F32(1.)],
+        &[("to", Attribute::Int(dtype.to_onnx() as i64))],
+    )?;
+    functional::layer_norm_last_axis(op, &input, (&unit).into(), None, epsilon)
 }
 impl Module for LayerNorm {
     type Inputs = Value;
@@ -519,18 +524,7 @@ impl Module for LayerNorm {
             .as_ref()
             .map(|b| read_parameter(op, b, self.dtype))
             .transpose()?;
-        op.onnx(
-            "LayerNormalization",
-            &[
-                Input::Value(&input),
-                Input::Value(&scale),
-                bias.as_ref().map_or(Input::Missing, Input::Value),
-            ],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(self.epsilon)),
-            ],
-        )
+        functional::layer_norm_last_axis(op, &input, (&scale).into(), bias.as_ref(), self.epsilon)
     }
 }
 
@@ -759,6 +753,8 @@ pub use routed::{
     ExpertGateUp, ExpertLinear, GateUpValues, RoutedMlp, Routing, SelectedNormalization,
 };
 
+mod mamba;
+pub(crate) use mamba::{MambaMixer, RawMambaFeedback};
 mod mamba1;
 pub use mamba1::{
     Mamba1Mixer, Mamba1MixerConfig, Mamba1MixerInputs, Mamba1MixerOutputs, Mamba1MixerWeights,
@@ -811,6 +807,7 @@ pub use compression_groups::{
 };
 
 mod pooled_key_indexer;
+pub(crate) use pooled_key_indexer::IndexerStepInputs;
 pub use pooled_key_indexer::{
     IndexProjectionWeights, PooledKeyIndexer, PooledKeyIndexerConfig, PooledKeyIndexerInputs,
     PooledKeyIndexerOutputs, PooledKeyIndexerWeights,
@@ -826,8 +823,8 @@ pub use compression_boundaries::{
 mod indexed_sparse_attention;
 pub(crate) mod sparse_mask;
 pub use indexed_sparse_attention::{
-    IndexedSparseAttention, IndexedSparseAttentionConfig, IndexedSparseAttentionInputs,
-    IndexedSparseAttentionOutputs,
+    IndexedAttentionCache, IndexedSparseAttention, IndexedSparseAttentionConfig,
+    IndexedSparseAttentionInputs, IndexedSparseAttentionOutputs,
 };
 
 mod attention_window;

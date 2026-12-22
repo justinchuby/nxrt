@@ -15,8 +15,8 @@ use half::{bf16, f16};
 use crate::engine::{MlxError, NodeDesc, Src, TranslationContext, dim_i32, mlx_dtype_from_onnx};
 use crate::mlx::{Array, VectorArray};
 use crate::registry::{
-    ClaimResult, K_ANY_OPSET, NodeView, OpRegistration, OpRegistry, ValueKind, is_int_index,
-    is_mlx_float, is_mlx_numeric, is_movable, is_range_type,
+    ClaimResult, NodeView, OpRegistration, OpRegistry, ValueKind, is_int_index, is_mlx_float,
+    is_mlx_numeric, is_movable, is_range_type,
 };
 use crate::sys::mlx;
 use crate::sys::ort;
@@ -45,18 +45,13 @@ fn read_ints(ctx: &mut TranslationContext, n: &NodeDesc, i: usize) -> Result<Vec
     ctx.read_ints_eval(&n.inputs[i])
 }
 
-/// Read an axes/split-style list from either the opset-13 input or the opset<13 INTS attribute.
-fn read_list_input_or_attr(
+fn read_list_input(
     ctx: &mut TranslationContext,
     n: &NodeDesc,
     input_idx: usize,
-    attr: &str,
 ) -> Result<(bool, Vec<i64>), MlxError> {
     if present(n, input_idx) {
         return Ok((true, read_ints(ctx, n, input_idx)?));
-    }
-    if let Some(v) = n.int_arrays.get(attr) {
-        return Ok((true, v.clone()));
     }
     Ok((false, Vec::new()))
 }
@@ -220,17 +215,15 @@ fn gathernd_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxErro
             "GatherND: indices last dim {m} out of range for data rank {r} and batch_dims {batch_dims}"
         ));
     }
-    if n.since_version >= 29 {
-        let values = ctx.read_ints_eval(&n.inputs[1])?;
-        for tuple in values.chunks_exact(m) {
-            for (dim, &value) in tuple.iter().enumerate() {
-                let extent = i64::from(dshape[batch_dims + dim]);
-                if value < -extent || value >= extent {
-                    return Err(format!(
-                        "GatherND: index {value} is outside [-{extent}, {}] at tuple axis {dim}; supply an in-bounds index",
-                        extent - 1
-                    ));
-                }
+    let values = ctx.read_ints_eval(&n.inputs[1])?;
+    for tuple in values.chunks_exact(m) {
+        for (dim, &value) in tuple.iter().enumerate() {
+            let extent = i64::from(dshape[batch_dims + dim]);
+            if value < -extent || value >= extent {
+                return Err(format!(
+                    "GatherND: index {value} is outside [-{extent}, {}] at tuple axis {dim}; supply an in-bounds index",
+                    extent - 1
+                ));
             }
         }
     }
@@ -438,13 +431,9 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
         .get("reduction")
         .map(String::as_str)
         .unwrap_or("none");
-    if !matches!(reduction, "none" | "add" | "mean")
-        || reduction == "add" && n.since_version < 16
-        || reduction == "mean" && n.since_version < 29
-    {
+    if !matches!(reduction, "none" | "add" | "mean") {
         return Err(format!(
-            "ScatterElements: reduction={reduction:?} is unsupported at opset {}; use none, add at opset16+, or mean at opset29+",
-            n.since_version
+            "ScatterElements: reduction={reduction:?} is unsupported. Use none, add or mean"
         ));
     }
     let dtype = ctx.dtype_of(data);
@@ -899,16 +888,11 @@ fn scatter_nd_geometry(
     data: &[i32],
     indices: &[i32],
     updates: &[i32],
-    allow_empty_tuple: bool,
 ) -> Result<(usize, i32, i32, i32), MlxError> {
     let width = *indices
         .last()
         .ok_or("ScatterND: indices rank must be positive")?;
-    if data.is_empty()
-        || width < 0
-        || width == 0 && !allow_empty_tuple
-        || width as usize > data.len()
-    {
+    if data.is_empty() || width < 0 || width as usize > data.len() {
         return Err("ScatterND: index tuple width is outside the data rank".to_string());
     }
     let width = width as usize;
@@ -938,8 +922,7 @@ fn scatter_nd_add_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), M
     let shape = ctx.shape_of(data);
     let index_shape = ctx.shape_of(indices);
     let update_shape = ctx.shape_of(updates);
-    let (width, rows, tail, count) =
-        scatter_nd_geometry(&shape, &index_shape, &update_shape, n.since_version >= 29)?;
+    let (width, rows, tail, count) = scatter_nd_geometry(&shape, &index_shape, &update_shape)?;
     if count == 0 {
         let out = ctx.contiguous(data)?;
         ctx.bind(&n.outputs[0], out);
@@ -1004,7 +987,7 @@ fn scatter_nd_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxEr
     let dshape = ctx.shape_of(data);
     let ishape = ctx.shape_of(indices);
     let ushape = ctx.shape_of(updates);
-    let (m, rows, tail, p) = scatter_nd_geometry(&dshape, &ishape, &ushape, n.since_version >= 29)?;
+    let (m, rows, tail, p) = scatter_nd_geometry(&dshape, &ishape, &ushape)?;
     if p == 0 || tail == 0 {
         let out = ctx.contiguous(data)?;
         ctx.bind(&n.outputs[0], out);
@@ -1209,7 +1192,6 @@ fn checked_rank_change_axes(
     shape: &[i64],
     axes: Option<&[i64]>,
     inserting: bool,
-    allow_negative: bool,
 ) -> Result<Vec<i32>, MlxError> {
     let rank = shape
         .len()
@@ -1236,7 +1218,7 @@ fn checked_rank_change_axes(
     };
     let mut normalized = Vec::with_capacity(axes.len());
     for &axis in axes {
-        if (!allow_negative && axis < 0) || axis < -i64::from(rank) || axis >= i64::from(rank) {
+        if axis < -i64::from(rank) || axis >= i64::from(rank) {
             return Err(format!(
                 "Squeeze/Unsqueeze axis {axis} is out of range for rank {rank}"
             ));
@@ -1266,14 +1248,9 @@ fn rank_change_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxE
     if present(n, 1) && ctx.tensor_shape(&n.inputs[1])?.len() != 1 {
         return Err("Squeeze/Unsqueeze axes must be one-dimensional".to_string());
     }
-    let (have_axes, axes) = read_list_input_or_attr(ctx, n, 1, "axes")?;
+    let (have_axes, axes) = read_list_input(ctx, n, 1)?;
     let inserting = n.op_type == "Unsqueeze";
-    let axes = checked_rank_change_axes(
-        &shape,
-        have_axes.then_some(axes.as_slice()),
-        inserting,
-        n.since_version >= 11,
-    )?;
+    let axes = checked_rank_change_axes(&shape, have_axes.then_some(axes.as_slice()), inserting)?;
     let data = ctx.resolve(&n.inputs[0])?;
     let r = if axes.is_empty() {
         data
@@ -1290,10 +1267,10 @@ fn rank_change_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxE
     Ok(())
 }
 
-fn checked_flatten_axis(rank: usize, axis: i64, allow_negative: bool) -> Result<usize, MlxError> {
+fn checked_flatten_axis(rank: usize, axis: i64) -> Result<usize, MlxError> {
     let rank =
         i64::from(i32::try_from(rank).map_err(|_| "Flatten rank exceeds int32".to_string())?);
-    if (!allow_negative && axis < 0) || axis < -rank || axis > rank {
+    if axis < -rank || axis > rank {
         return Err(format!(
             "Flatten axis {axis} is out of range for rank {rank}"
         ));
@@ -1315,12 +1292,8 @@ fn checked_flatten_product(dims: &[i64]) -> Result<i32, MlxError> {
     })
 }
 
-fn checked_flatten_shape(
-    shape: &[i64],
-    axis: i64,
-    allow_negative: bool,
-) -> Result<[i32; 2], MlxError> {
-    let axis = checked_flatten_axis(shape.len(), axis, allow_negative)?;
+fn checked_flatten_shape(shape: &[i64], axis: i64) -> Result<[i32; 2], MlxError> {
+    let axis = checked_flatten_axis(shape.len(), axis)?;
     Ok([
         checked_flatten_product(&shape[..axis])?,
         checked_flatten_product(&shape[axis..])?,
@@ -1329,7 +1302,7 @@ fn checked_flatten_shape(
 
 fn flatten_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let shape = ctx.tensor_shape(&n.inputs[0])?;
-    let target = checked_flatten_shape(&shape, int_attr(n, "axis", 1), n.since_version >= 11)?;
+    let target = checked_flatten_shape(&shape, int_attr(n, "axis", 1))?;
     let data = ctx.resolve(&n.inputs[0])?;
     let r = ctx.reshape(data, &target)?;
     ctx.bind(&n.outputs[0], r);
@@ -1417,7 +1390,7 @@ fn slice_list(
     if present(n, index) && ctx.tensor_shape(&n.inputs[index])?.len() != 1 {
         return Err(format!("MLX Slice: {attr} must be a rank-one tensor"));
     }
-    read_list_input_or_attr(ctx, n, index, attr)
+    read_list_input(ctx, n, index)
 }
 
 fn slice_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
@@ -1591,7 +1564,7 @@ fn split_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> 
     if present(n, 1) && ctx.tensor_shape(&n.inputs[1])?.len() != 1 {
         return Err("MLX Split: split sizes must have rank one".to_string());
     }
-    let (have_sizes, sizes) = read_list_input_or_attr(ctx, n, 1, "split")?;
+    let (have_sizes, sizes) = read_list_input(ctx, n, 1)?;
     let sizes = checked_split_sizes(
         Some(i64::from(shape[axis as usize])),
         n.outputs.len(),
@@ -1851,18 +1824,7 @@ fn checked_pad_geometry(
 
 fn pad_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let shape = ctx.tensor_shape(&n.inputs[0])?;
-    let legacy = n.since_version < 11;
-    let pads = if legacy {
-        let attribute = if n.since_version == 1 {
-            "paddings"
-        } else {
-            "pads"
-        };
-        n.int_arrays
-            .get(attribute)
-            .cloned()
-            .ok_or_else(|| format!("MLX Pad: missing {attribute} attribute"))?
-    } else {
+    let pads = {
         if ctx.tensor_shape(&n.inputs[1])?.len() != 1 {
             return Err("MLX Pad: pads must be a rank-one int64 tensor".to_string());
         }
@@ -1893,8 +1855,6 @@ fn pad_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     }
     let pad_value = if mode == "constant" && present(n, 2) {
         ctx.resolve(&n.inputs[2])?
-    } else if mode == "constant" && legacy {
-        ctx.scalar_f32(n.floats.get("value").copied().unwrap_or(0.0))
     } else {
         ctx.scalar_i64(0)
     };
@@ -2335,31 +2295,26 @@ fn resize_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError>
     let mut data = ctx.resolve(&n.inputs[0])?;
     let input_shape = ctx.shape_of(data);
     let rank = input_shape.len();
-    let legacy_upsample = n.op_type == "Upsample";
     let output_dtype = mlx_dtype_from_onnx(n.outputs[0].otype);
     let mode = n
         .strings
         .get("mode")
         .map(String::as_str)
         .unwrap_or("nearest");
-    let coordinate_mode = if legacy_upsample {
-        "asymmetric"
-    } else {
+    let coordinate_mode = {
         n.strings
             .get("coordinate_transformation_mode")
             .map(String::as_str)
             .unwrap_or("half_pixel")
     };
-    let nearest_mode = if legacy_upsample {
-        "floor"
-    } else {
+    let nearest_mode = {
         n.strings
             .get("nearest_mode")
             .map(String::as_str)
             .unwrap_or("round_prefer_floor")
     };
 
-    let (output_lengths, scales): (Vec<i32>, Vec<f64>) = if !legacy_upsample && present(n, 3) {
+    let (output_lengths, scales): (Vec<i32>, Vec<f64>) = if present(n, 3) {
         let sizes = read_ints(ctx, n, 3)?;
         (
             sizes.iter().map(|&size| size as i32).collect(),
@@ -2370,7 +2325,7 @@ fn resize_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError>
                 .collect(),
         )
     } else {
-        let scales_input = if legacy_upsample { 1 } else { 2 };
+        let scales_input = { 2 };
         let scales_host = ctx.raw_host(&n.inputs[scales_input])?;
         if scales_host.data.is_null() || scales_host.count != rank {
             return Err(format!(
@@ -2532,9 +2487,7 @@ fn scatter_elements_claim(node: &NodeView) -> ClaimResult {
     );
     let reduction = node.string_attr("reduction", "none");
     require!(
-        reduction == "none"
-            || reduction == "add" && node.since_version() >= 16
-            || reduction == "mean" && node.since_version() >= 29,
+        reduction == "none" || reduction == "add" || reduction == "mean",
         "ScatterElements supports none, add at opset16+, and mean at opset29+; use a supported reduction or another execution provider"
     );
     let (data, indices, updates, out) = match (
@@ -2876,14 +2829,8 @@ fn scatter_nd_claim(node: &NodeView) -> ClaimResult {
     );
     let reduction = node.string_attr("reduction", "none");
     require!(
-        reduction == "none"
-            || reduction == "add"
-            || reduction == "mean" && node.since_version() >= 29,
+        reduction == "none" || reduction == "add" || reduction == "mean",
         "ScatterND supports none/add and opset-29 mean; use a supported reduction or another execution provider"
-    );
-    require!(
-        reduction != "add" || node.since_version() >= 16,
-        "ScatterND: reduction add requires opset 16 or newer"
     );
     let (data, indices, updates, output) = match (
         node.input_info(0),
@@ -2921,8 +2868,7 @@ fn scatter_nd_claim(node: &NodeView) -> ClaimResult {
     );
     let width = *indices.shape.last().unwrap();
     require!(
-        (width > 0 || width == 0 && node.since_version() >= 29)
-            && width as usize <= data.shape.len(),
+        (width >= 0) && width as usize <= data.shape.len(),
         "ScatterND: index tuple width must be static and within data rank"
     );
     let mut expected = indices.shape[..indices.shape.len() - 1].to_vec();
@@ -3119,7 +3065,7 @@ fn rank_change_claim(node: &NodeView) -> ClaimResult {
         crate::registry::ort_dtype_name(data)
     );
     let inserting = node.op_type() == "Unsqueeze";
-    let (have_axes, axes) = if node.since_version() >= 13 {
+    let (have_axes, axes) = {
         let have_axes = node
             .input_names()
             .get(1)
@@ -3136,13 +3082,6 @@ fn rank_change_claim(node: &NodeView) -> ClaimResult {
             );
         }
         (have_axes, node.read_const_int64(1))
-    } else {
-        require!(
-            node.num_inputs() == 1,
-            "legacy Squeeze/Unsqueeze axes must be an attribute"
-        );
-        let (have, axes) = node.ints_attr("axes");
-        (have, have.then_some(axes))
     };
     require!(!inserting || have_axes, "Unsqueeze requires axes");
     let info = match node.input_info(0) {
@@ -3153,20 +3092,9 @@ fn rank_change_claim(node: &NodeView) -> ClaimResult {
         info.shape.iter().all(|&dim| dim <= i64::from(i32::MAX)),
         "Squeeze/Unsqueeze dimensions must fit int32"
     );
-    if !inserting && node.since_version() < 13 && axes.as_deref() == Some(&[]) {
-        require!(
-            node.input_rank_known(0) == Some(true)
-                && info.shape.iter().all(|&dim| dim >= 0 && dim != 1),
-            "legacy Squeeze empty axes: shape inference and CPU/reference disagree for singleton dimensions"
-        );
-    }
+
     if node.input_rank_known(0) == Some(true) && (!have_axes || axes.is_some()) {
-        let checked = checked_rank_change_axes(
-            &info.shape,
-            axes.as_deref(),
-            inserting,
-            node.since_version() >= 11,
-        );
+        let checked = checked_rank_change_axes(&info.shape, axes.as_deref(), inserting);
         require!(checked.is_ok(), "{}", checked.unwrap_err());
     }
     Ok(())
@@ -3177,22 +3105,19 @@ fn rank_change_compile_shape_safety(node: &NodeView) -> crate::registry::Compile
     if node.input_rank_known(0) == Some(true)
         && let Some(info) = node.input_info(0)
     {
-        let (have_axes, axes) = if node.since_version() >= 13 {
+        let (have_axes, axes) = {
             let have = node
                 .input_names()
                 .get(1)
                 .is_some_and(|name| !name.is_empty());
             (have, node.read_const_int64(1))
-        } else {
-            let (have, axes) = node.ints_attr("axes");
-            (have, have.then_some(axes))
         };
         if node.op_type() == "Unsqueeze" && axes.is_some() {
             return CompileShapeSafety::Shapeless;
         }
         if (!have_axes && info.shape.iter().all(|&dim| dim >= 0))
             || axes.as_deref().is_some_and(|axes| {
-                checked_rank_change_axes(&info.shape, Some(axes), false, true)
+                checked_rank_change_axes(&info.shape, Some(axes), false)
                     .is_ok_and(|axes| axes.iter().all(|&axis| info.shape[axis as usize] == 1))
             })
         {
@@ -3219,12 +3144,8 @@ fn flatten_claim(node: &NodeView) -> ClaimResult {
         (-i64::from(i32::MAX)..=i64::from(i32::MAX)).contains(&axis),
         "Flatten axis exceeds the native int32 rank range"
     );
-    require!(
-        node.since_version() >= 11 || axis >= 0,
-        "Flatten before schema11 requires nonnegative axis"
-    );
     if node.input_rank_known(0) == Some(true) {
-        let axis = match checked_flatten_axis(info.shape.len(), axis, node.since_version() >= 11) {
+        let axis = match checked_flatten_axis(info.shape.len(), axis) {
             Ok(axis) => axis,
             Err(error) => deny!("{error}"),
         };
@@ -3283,14 +3204,9 @@ fn expand_claim(node: &NodeView) -> ClaimResult {
 
 fn slice_claim(node: &NodeView) -> ClaimResult {
     let nin = node.num_inputs();
-    let legacy = node.since_version() < 10;
     require!(
-        (if legacy {
-            nin == 1
-        } else {
-            (3..=5).contains(&nin)
-        }) && node.num_outputs() == 1,
-        "Slice expects 1 legacy or 3-5 modern inputs and 1 output, got {}in/{}out",
+        ({ (3..=5).contains(&nin) }) && node.num_outputs() == 1,
+        "Slice expects 3-5 inputs and 1 output, got {}in/{}out",
         nin,
         node.num_outputs()
     );
@@ -3318,22 +3234,7 @@ fn slice_claim(node: &NodeView) -> ClaimResult {
         crate::registry::ort_dtype_name(out),
         crate::registry::ort_dtype_name(data)
     );
-    let (starts, ends, axes, steps) = if legacy {
-        let (have_starts, starts) = node.ints_attr("starts");
-        let (have_ends, ends) = node.ints_attr("ends");
-        require!(
-            have_starts && have_ends,
-            "Slice: starts and ends attributes are required"
-        );
-        let (have_axes, axes) = node.ints_attr("axes");
-        let axes = if have_axes {
-            axes
-        } else {
-            (0..starts.len() as i64).collect()
-        };
-        let steps = vec![1; starts.len()];
-        (Some(starts), Some(ends), Some(axes), Some(steps))
-    } else {
+    let (starts, ends, axes, steps) = {
         require!(
             node.input_present(1) && node.input_present(2),
             "Slice: starts and ends are required"
@@ -3433,12 +3334,7 @@ fn split_claim(node: &NodeView) -> ClaimResult {
         None
     };
 
-    // Explicit per-section sizes: opset-13 `split` input or opset<13 `split` INTS attribute.
     let (have_sizes, sizes) = if nin == 2 && node.input_present(1) {
-        require!(
-            node.since_version() >= 13,
-            "Split: legacy optional floating split input has no supported length contract"
-        );
         let info = node.input_info(1).ok_or("Split: missing split metadata")?;
         require!(
             info.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
@@ -3450,8 +3346,7 @@ fn split_claim(node: &NodeView) -> ClaimResult {
         );
         (true, node.read_const_int64(1))
     } else {
-        let (present, s) = node.ints_attr("split");
-        (present, present.then_some(s))
+        (false, None)
     };
     let num_outputs = node
         .has_attr("num_outputs")
@@ -3508,7 +3403,7 @@ fn split_to_sequence_claim(node: &NodeView) -> ClaimResult {
 pub(crate) fn tile_payload_dtype(
     node: &NodeView,
 ) -> Result<ort::ONNXTensorElementDataType, std::borrow::Cow<'static, str>> {
-    validate_tile_payload(movable_io(node), node.since_version())
+    validate_tile_payload(movable_io(node))
 }
 
 pub(crate) fn validate_tile_payload(
@@ -3516,7 +3411,6 @@ pub(crate) fn validate_tile_payload(
         ort::ONNXTensorElementDataType,
         ort::ONNXTensorElementDataType,
     )>,
-    since_version: i32,
 ) -> Result<ort::ONNXTensorElementDataType, std::borrow::Cow<'static, str>> {
     let (data, out) = match types {
         Some(v) => v,
@@ -3533,18 +3427,10 @@ pub(crate) fn validate_tile_payload(
         crate::registry::ort_dtype_name(out),
         crate::registry::ort_dtype_name(data)
     );
-    require!(
-        data != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 || since_version >= 13,
-        "Tile: bfloat16 requires opset 13"
-    );
     Ok(data)
 }
 
 fn tile_claim(node: &NodeView) -> ClaimResult {
-    require!(
-        node.since_version() >= 6,
-        "Tile-1 has a distinct unsupported three-input signature"
-    );
     require!(
         node.num_inputs() == 2 && node.num_outputs() == 1,
         "Tile expects 2 inputs and 1 output, got {}in/{}out",
@@ -3667,22 +3553,10 @@ fn tile_geometry_shape_safety(
 
 fn pad_claim(node: &NodeView) -> ClaimResult {
     let nin = node.num_inputs();
-    let version = node.since_version();
-    let legacy = version < 11;
-    let max_inputs = if legacy {
-        1
-    } else if version < 18 {
-        3
-    } else {
-        4
-    };
+    let max_inputs = { 4 };
     require!(
-        (if legacy {
-            nin == 1
-        } else {
-            (2..=max_inputs).contains(&nin)
-        }) && node.num_outputs() == 1,
-        "Pad: wrong input/output counts for schema {version}: {}in/{}out",
+        ({ (2..=max_inputs).contains(&nin) }) && node.num_outputs() == 1,
+        "Pad: wrong input/output counts: {}in/{}out",
         nin,
         node.num_outputs()
     );
@@ -3706,10 +3580,6 @@ fn pad_claim(node: &NodeView) -> ClaimResult {
         matches!(mode.as_str(), "constant" | "reflect" | "edge" | "wrap"),
         "Pad: mode must be constant, reflect, edge, or wrap"
     );
-    require!(
-        mode != "wrap" || version >= 19,
-        "Pad: wrap mode requires schema 19 or newer"
-    );
     let data_info = node.input_info(0).ok_or("Pad: missing data metadata")?;
     let rank = if node.input_rank_known(0) == Some(true) {
         Some(data_info.shape.len())
@@ -3723,12 +3593,7 @@ fn pad_claim(node: &NodeView) -> ClaimResult {
             .all(|&extent| extent <= i64::from(i32::MAX)),
         "Pad: input dimensions must fit native int32 geometry"
     );
-    let pads = if legacy {
-        let attribute = if version == 1 { "paddings" } else { "pads" };
-        let (present, values) = node.ints_attr(attribute);
-        require!(present, "Pad: missing {attribute} attribute");
-        Some(values)
-    } else {
+    let pads = {
         let info = node.input_info(1).ok_or("Pad: missing pads metadata")?;
         require!(
             info.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
@@ -3879,9 +3744,8 @@ fn range_claim(node: &NodeView) -> ClaimResult {
         ),
     };
     require!(delta != 0.0, "Range: `delta` must be non-zero");
-    if node.since_version() >= 27
-        && (ty == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
-            || ty == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16)
+    if ty == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+        || ty == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
     {
         let stash = node.int_attr("stash_type", 1);
         require!(
@@ -4200,68 +4064,6 @@ fn resize_claim(node: &NodeView) -> ClaimResult {
     }
 }
 
-fn upsample_claim(node: &NodeView) -> ClaimResult {
-    require!(
-        node.num_inputs() == 2 && node.num_outputs() == 1,
-        "Upsample-9 expects 2 inputs and 1 output, got {}in/{}out",
-        node.num_inputs(),
-        node.num_outputs()
-    );
-    let (input, scales_info, output) =
-        match (node.input_info(0), node.input_info(1), node.output_info(0)) {
-            (Some(input), Some(scales), Some(output)) => (input, scales, output),
-            _ => deny!("Upsample: missing tensor type/shape info"),
-        };
-    let rank = input.shape.len();
-    require!(
-        rank != 0
-            && rank <= 4
-            && input.shape.iter().all(|&d| d > 0)
-            && output.shape.iter().all(|&d| d > 0),
-        "Upsample: input/output must have fully-static positive rank-1..4 shapes"
-    );
-    require!(
-        output.shape.len() == rank && output.dtype == input.dtype,
-        "Upsample: output rank and dtype must match the input"
-    );
-    let mode = node.string_attr("mode", "nearest");
-    require!(
-        mode == "nearest" || mode == "linear",
-        "Upsample: only legacy mode=nearest|linear is supported"
-    );
-    require!(
-        (mode == "nearest" && is_movable(input.dtype))
-            || (mode == "linear" && is_mlx_float(input.dtype)),
-        "Upsample: nearest supports movable numeric/bool dtypes; linear requires fp32/fp16/bf16"
-    );
-    require!(
-        scales_info.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-            && scales_info.shape == vec![rank as i64],
-        "Upsample: scales must be a rank-sized float32 vector"
-    );
-    let scales = match node.read_const_f32(1) {
-        Some(scales) if scales.len() == rank && scales.iter().all(|&scale| scale > 0.0) => scales,
-        Some(scales) => deny!(
-            "Upsample: scales must contain {rank} positive values (got {:?})",
-            scales
-        ),
-        None => deny!(
-            "Upsample: scales must be a constant float32 initializer because output shape is scale-dependent"
-        ),
-    };
-    for (axis, &scale) in scales.iter().enumerate().take(rank) {
-        let expected = (input.shape[axis] as f64 * scale as f64).floor() as i64;
-        require!(
-            output.shape[axis] == expected,
-            "Upsample: output dim {axis} ({}) must equal floor(input {} * scale {}) = {expected}",
-            output.shape[axis],
-            input.shape[axis],
-            scale
-        );
-    }
-    Ok(())
-}
-
 fn where_claim(node: &NodeView) -> ClaimResult {
     require!(
         node.num_inputs() == 3 && node.num_outputs() == 1,
@@ -4317,10 +4119,8 @@ fn shapeless(
 ) {
     registry.register_shapeless(OpRegistration {
         semantic_state: crate::registry::SemanticState::Stateless,
-        domain: "",
+        domain: crate::registry::OpDomain::Onnx,
         op_type,
-        min_opset: K_ANY_OPSET,
-        max_opset: K_ANY_OPSET,
         handler,
         claim,
     });
@@ -4336,10 +4136,8 @@ fn shape_keyed(
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type,
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler,
             claim,
         },
@@ -4349,25 +4147,11 @@ fn shape_keyed(
 
 pub fn register(registry: &mut OpRegistry) {
     shapeless(registry, "Gather", gather_op, gather_like_claim);
-    registry.register_shape_keyed(
-        OpRegistration {
-            semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
-            op_type: "GatherND",
-            min_opset: K_ANY_OPSET,
-            max_opset: 28,
-            handler: gathernd_op,
-            claim: gathernd_claim,
-        },
-        "conservatively shape-keyed: GatherND flattening strides and batch offsets depend on concrete input extents",
-    );
     registry.register_eager(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "GatherND",
-            min_opset: 29,
-            max_opset: K_ANY_OPSET,
             handler: gathernd_op,
             claim: gathernd_claim,
         },
@@ -4382,22 +4166,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "ScatterElements",
-            min_opset: K_ANY_OPSET,
-            max_opset: 28,
-            handler: scatter_elements_op,
-            claim: scatter_elements_claim,
-        },
-        |node| scatter_nd_compile_policy(&node.string_attr("reduction", "none")),
-    );
-    registry.register_shape_classified(
-        OpRegistration {
-            semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
-            op_type: "ScatterElements",
-            min_opset: 29,
-            max_opset: K_ANY_OPSET,
             handler: scatter_elements_op,
             claim: scatter_elements_claim,
         },
@@ -4427,10 +4197,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "ScatterND",
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler: scatter_nd_op,
             claim: scatter_nd_claim,
         },
@@ -4447,10 +4215,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "Transpose",
-            min_opset: 1,
-            max_opset: K_ANY_OPSET,
             handler: transpose_op,
             claim: transpose_claim,
         },
@@ -4460,10 +4226,8 @@ pub fn register(registry: &mut OpRegistry) {
         registry.register_shape_classified(
             OpRegistration {
                 semantic_state: crate::registry::SemanticState::Stateless,
-                domain: "",
+                domain: crate::registry::OpDomain::Onnx,
                 op_type,
-                min_opset: 1,
-                max_opset: K_ANY_OPSET,
                 handler: rank_change_op,
                 claim: rank_change_claim,
             },
@@ -4473,10 +4237,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "Flatten",
-            min_opset: 1,
-            max_opset: K_ANY_OPSET,
             handler: flatten_op,
             claim: flatten_claim,
         },
@@ -4499,20 +4261,16 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_shapeless(OpRegistration {
         semantic_state: crate::registry::SemanticState::Stateless,
-        domain: "",
+        domain: crate::registry::OpDomain::Onnx,
         op_type: "SplitToSequence",
-        min_opset: 24,
-        max_opset: K_ANY_OPSET,
         handler: split_to_sequence_op,
         claim: split_to_sequence_claim,
     });
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "Tile",
-            min_opset: 6,
-            max_opset: K_ANY_OPSET,
             handler: tile_op,
             claim: tile_claim,
         },
@@ -4530,10 +4288,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "Shape",
-            min_opset: 1,
-            max_opset: K_ANY_OPSET,
             handler: shape_op,
             claim: shape_claim,
         },
@@ -4542,10 +4298,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "Size",
-            min_opset: 1,
-            max_opset: K_ANY_OPSET,
             handler: size_op,
             claim: size_claim,
         },
@@ -4554,10 +4308,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "ConstantOfShape",
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler: constant_of_shape_op,
             claim: constant_of_shape_claim,
         },
@@ -4565,15 +4317,6 @@ pub fn register(registry: &mut OpRegistry) {
     );
     shapeless(registry, "Where", where_handler, where_claim);
     shapeless(registry, "Resize", resize_op, resize_claim);
-    registry.register_shapeless(OpRegistration {
-        semantic_state: crate::registry::SemanticState::Stateless,
-        domain: "",
-        op_type: "Upsample",
-        min_opset: 9,
-        max_opset: 9,
-        handler: resize_op,
-        claim: upsample_claim,
-    });
 }
 
 #[cfg(test)]
@@ -4589,21 +4332,20 @@ mod tests {
             crate::registry::CompileShapeSafety::EagerOnly { .. }
         ));
         assert_eq!(
-            super::scatter_nd_geometry(&[2, 3, 4], &[0, 2], &[0, 4], false).unwrap(),
+            super::scatter_nd_geometry(&[2, 3, 4], &[0, 2], &[0, 4]).unwrap(),
             (2, 6, 4, 0)
         );
         assert_eq!(
-            super::scatter_nd_geometry(&[2, 3], &[2], &[], false).unwrap(),
+            super::scatter_nd_geometry(&[2, 3], &[2], &[]).unwrap(),
             (2, 6, 1, 1)
         );
-        assert!(super::scatter_nd_geometry(&[2], &[1, 2], &[1], false).is_err());
-        assert!(super::scatter_nd_geometry(&[2], &[1, 0], &[1, 2], false).is_err());
+        assert!(super::scatter_nd_geometry(&[2], &[1, 2], &[1]).is_err());
         assert_eq!(
-            super::scatter_nd_geometry(&[2], &[1, 0], &[1, 2], true).unwrap(),
+            super::scatter_nd_geometry(&[2], &[1, 0], &[1, 2]).unwrap(),
             (0, 1, 2, 1)
         );
-        assert!(super::scatter_nd_geometry(&[2, 3], &[2, 1], &[2, 2], false).is_err());
-        assert!(super::scatter_nd_geometry(&[i32::MAX, 2], &[1, 2], &[1], false).is_err());
+        assert!(super::scatter_nd_geometry(&[2, 3], &[2, 1], &[2, 2]).is_err());
+        assert!(super::scatter_nd_geometry(&[i32::MAX, 2], &[1, 2], &[1]).is_err());
     }
 
     use super::{
@@ -4826,33 +4568,29 @@ mod tests {
     }
 
     #[test]
-    fn flatten_axes_obey_schema_versions_and_scalar_bounds() {
-        assert_eq!(checked_flatten_shape(&[], 0, false).unwrap(), [1, 1]);
-        assert_eq!(
-            checked_flatten_shape(&[2, 3, 4], -3, true).unwrap(),
-            [1, 24]
-        );
-        assert_eq!(checked_flatten_shape(&[2, 3, 4], -1, true).unwrap(), [6, 4]);
-        assert_eq!(checked_flatten_shape(&[2, 3, 4], 3, true).unwrap(), [24, 1]);
-        assert!(checked_flatten_axis(3, -1, false).is_err());
-        assert!(checked_flatten_axis(0, 1, true).is_err());
+    fn flatten_axes_obey_signed_and_scalar_bounds() {
+        assert_eq!(checked_flatten_shape(&[], 0).unwrap(), [1, 1]);
+        assert_eq!(checked_flatten_shape(&[2, 3, 4], -3).unwrap(), [1, 24]);
+        assert_eq!(checked_flatten_shape(&[2, 3, 4], -1).unwrap(), [6, 4]);
+        assert_eq!(checked_flatten_shape(&[2, 3, 4], 3).unwrap(), [24, 1]);
+        assert!(checked_flatten_axis(0, 1).is_err());
         for axis in [i64::MIN, i64::MAX, 1 << 32, -4, 4] {
-            assert!(checked_flatten_axis(3, axis, true).is_err());
+            assert!(checked_flatten_axis(3, axis).is_err());
         }
     }
 
     #[test]
     fn flatten_products_are_zero_aware_and_never_narrow_overflow() {
         assert_eq!(
-            checked_flatten_shape(&[65536, 65536, 0], 0, true).unwrap(),
+            checked_flatten_shape(&[65536, 65536, 0], 0).unwrap(),
             [1, 0]
         );
         assert_eq!(
-            checked_flatten_shape(&[65536, 65536, 0], 1, true).unwrap(),
+            checked_flatten_shape(&[65536, 65536, 0], 1).unwrap(),
             [65536, 0]
         );
         assert_eq!(
-            checked_flatten_shape(&[0, 65536, 65536], 2, true).unwrap(),
+            checked_flatten_shape(&[0, 65536, 65536], 2).unwrap(),
             [0, 65536]
         );
         assert_eq!(
@@ -4863,14 +4601,13 @@ mod tests {
                     i64::from(i32::MAX),
                     i64::from(i32::MAX)
                 ],
-                4,
-                true
+                4
             )
             .unwrap(),
             [0, 1]
         );
         for shape in [vec![0, 65536, 65536], vec![0, 1 << 32], vec![0, -1]] {
-            assert!(checked_flatten_shape(&shape, 1, true).is_err());
+            assert!(checked_flatten_shape(&shape, 1).is_err());
         }
     }
 
@@ -4934,22 +4671,22 @@ mod tests {
     #[test]
     fn rank_changes_preserve_axes_presence_and_scalar_geometry() {
         assert_eq!(
-            checked_rank_change_axes(&[1, 2, 1], None, false, true).unwrap(),
+            checked_rank_change_axes(&[1, 2, 1], None, false).unwrap(),
             vec![0, 2]
         );
         assert!(
-            checked_rank_change_axes(&[1, 2, 1], Some(&[]), false, true)
+            checked_rank_change_axes(&[1, 2, 1], Some(&[]), false)
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            checked_rank_change_axes(&[], None, false, true)
+            checked_rank_change_axes(&[], None, false)
                 .unwrap()
                 .is_empty()
         );
-        assert!(checked_rank_change_axes(&[], None, true, true).is_err());
+        assert!(checked_rank_change_axes(&[], None, true).is_err());
         assert_eq!(
-            checked_rank_change_axes(&[], Some(&[-1]), true, true).unwrap(),
+            checked_rank_change_axes(&[], Some(&[-1]), true).unwrap(),
             vec![0]
         );
     }
@@ -4957,17 +4694,16 @@ mod tests {
     #[test]
     fn rank_changes_validate_full_width_axes_and_duplicates() {
         for axis in [i64::MIN, i64::MAX, 1i64 << 32, -4, 3] {
-            assert!(checked_rank_change_axes(&[1, 2, 1], Some(&[axis]), false, true).is_err());
+            assert!(checked_rank_change_axes(&[1, 2, 1], Some(&[axis]), false).is_err());
         }
-        assert!(checked_rank_change_axes(&[1, 2, 1], Some(&[1]), false, true).is_err());
-        assert!(checked_rank_change_axes(&[1, 2, 1], Some(&[-1]), false, false).is_err());
+        assert!(checked_rank_change_axes(&[1, 2, 1], Some(&[1]), false).is_err());
         assert_eq!(
-            checked_rank_change_axes(&[1, 2, 1], Some(&[2, -3, 0]), false, true).unwrap(),
+            checked_rank_change_axes(&[1, 2, 1], Some(&[2, -3, 0]), false).unwrap(),
             vec![0, 2]
         );
-        assert!(checked_rank_change_axes(&[2, 3], Some(&[0, -4]), true, true).is_err());
+        assert!(checked_rank_change_axes(&[2, 3], Some(&[0, -4]), true).is_err());
         assert_eq!(
-            checked_rank_change_axes(&[2, 3], Some(&[-1, 0]), true, true).unwrap(),
+            checked_rank_change_axes(&[2, 3], Some(&[-1, 0]), true).unwrap(),
             vec![0, 3]
         );
     }
@@ -4997,7 +4733,7 @@ mod schema_contract_tests {
             for int32 in [false, true] {
                 bind_float(&mut ctx, "x", &[2, 2], &[1., 2., 3., 4.]);
                 bind_indices(&mut ctx, &[2, 1], &[0, -1], int32);
-                let gather = node("GatherND", &["x", "indices"], 29);
+                let gather = node("GatherND", &["x", "indices"]);
                 crate::registry::translate(&mut ctx, &gather).unwrap();
                 assert_output(&mut ctx, "y", &[2, 2], &[1., 2., 3., 4.]);
                 bind_indices(&mut ctx, &[2, 1], &[0, 2], int32);
@@ -5009,7 +4745,7 @@ mod schema_contract_tests {
 
                 bind_indices(&mut ctx, &[2, 1], &[0, 0], int32);
                 bind_float(&mut ctx, "updates", &[2, 2], &[3., 4., 5., 6.]);
-                let mut scatter = node("ScatterND", &["x", "indices", "updates"], 29);
+                let mut scatter = node("ScatterND", &["x", "indices", "updates"]);
                 scatter.strings.insert("reduction".into(), "mean".into());
                 crate::registry::translate(&mut ctx, &scatter).unwrap();
                 assert_output(&mut ctx, "y", &[2, 2], &[3., 4., 3., 4.]);
@@ -5026,7 +4762,7 @@ mod schema_contract_tests {
                 bind_float(&mut ctx, "x", &[2, 3], &[1., 2., 3., 4., 5., 6.]);
                 bind_indices(&mut ctx, &[1, 4], &[0, -1, 0, 1], int32);
                 bind_float(&mut ctx, "updates", &[1, 4], &[3., 7., 5., 6.]);
-                let mut elements = node("ScatterElements", &["x", "indices", "updates"], 29);
+                let mut elements = node("ScatterElements", &["x", "indices", "updates"]);
                 elements.ints.insert("axis".into(), -1);
                 elements.strings.insert("reduction".into(), "mean".into());
                 crate::registry::translate(&mut ctx, &elements).unwrap();
@@ -5041,7 +4777,7 @@ mod schema_contract_tests {
             bind_float(&mut ctx, "x", &[1], &[f32::MAX]);
             bind_float(&mut ctx, "updates", &[2], &[f32::MAX, f32::MAX]);
             bind_indices(&mut ctx, &[2], &[0, 0], true);
-            let mut scatter = node("ScatterElements", &["x", "indices", "updates"], 29);
+            let mut scatter = node("ScatterElements", &["x", "indices", "updates"]);
             scatter.strings.insert("reduction".into(), "mean".into());
             crate::registry::translate(&mut ctx, &scatter).unwrap();
             assert_output(&mut ctx, "y", &[1], &[f32::MAX]);
@@ -5080,7 +4816,7 @@ mod schema_contract_tests {
                 ctx.bind(&output(name), value);
             }
             bind_indices(&mut ctx, &[2], &[0, 1], true);
-            let mut scatter = node("ScatterElements", &["x", "indices", "updates"], 29);
+            let mut scatter = node("ScatterElements", &["x", "indices", "updates"]);
             scatter.strings.insert("reduction".into(), "mean".into());
             crate::registry::translate(&mut ctx, &scatter).unwrap();
             let y = ctx.resolve(&reference("y")).unwrap();
@@ -5112,7 +4848,7 @@ mod schema_contract_tests {
             ctx.bind(&output(name), value);
         }
         bind_indices(&mut ctx, &[2], &[0, 1], true);
-        let mut scatter = node("ScatterElements", &["x", "indices", "updates"], 29);
+        let mut scatter = node("ScatterElements", &["x", "indices", "updates"]);
         scatter.strings.insert("reduction".into(), "mean".into());
         crate::registry::translate(&mut ctx, &scatter).unwrap();
         let y = ctx.resolve(&reference("y")).unwrap();
@@ -5123,7 +4859,7 @@ mod schema_contract_tests {
         bind_float(&mut ctx, "x", &[2], &[1., 2.]);
         bind_float(&mut ctx, "updates", &[1, 2], &[3., 4.]);
         bind_indices(&mut ctx, &[1, 0], &[], true);
-        let mut scatter = node("ScatterND", &["x", "indices", "updates"], 29);
+        let mut scatter = node("ScatterND", &["x", "indices", "updates"]);
         crate::registry::translate(&mut ctx, &scatter).unwrap();
         assert_output(&mut ctx, "y", &[2], &[3., 4.]);
         scatter.strings.insert("reduction".into(), "add".into());

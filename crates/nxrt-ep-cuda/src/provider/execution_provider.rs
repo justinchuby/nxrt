@@ -3,6 +3,7 @@ use crate::{
     CUDA_DOMAIN,
     optimizer::{CudaRewriteTarget, StandaloneCudaRewrite},
 };
+use nxrt_ep_ops::current_node::{CURRENT_OPSET, CurrentNode, current_node};
 
 fn specialized_opset(node: &Node) -> u64 {
     if node.domain().is_empty() { 29 } else { 1 }
@@ -144,15 +145,42 @@ impl CudaExecutionProvider {
         let opset = specialized_opset(&specialized);
         Some((specialized, opset))
     }
+
+    /// The node this provider executes for `op` at `opset`, when it differs
+    /// from `op`: its GGUF specialization or its private current-opset form.
+    /// Kernels exist only at the current standard opset.
+    fn executed_node(
+        &self,
+        op: &Node,
+        opset: u64,
+    ) -> std::result::Result<Option<(Node, u64)>, String> {
+        if let Some(specialized) = self.specialized_gguf_node(op) {
+            return Ok(Some(specialized));
+        }
+        match current_node(op, opset, self.name()) {
+            CurrentNode::Unchanged => Ok(None),
+            CurrentNode::Converted(node) => Ok(Some((*node, CURRENT_OPSET))),
+            CurrentNode::Unavailable(reason) => Err(reason),
+        }
+    }
 }
 
 impl ExecutionProvider for CudaExecutionProvider {
+    fn lower_closed_region(&self, source: &Graph) -> nxrt_ir::graph_rewrite::Result<Option<Graph>> {
+        Ok(
+            match nxrt_ep_ops::optimize::current_opset(source, self.name())?.into_graph() {
+                std::borrow::Cow::Owned(graph) => Some(graph),
+                std::borrow::Cow::Borrowed(_) => None,
+            },
+        )
+    }
+
     fn optimize_graph(
         &self,
         graph: &mut nxrt_ir::Graph,
         ctx: &nxrt_ir::graph_rewrite::PassContext,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
-        nxrt_ep_ops::optimize::standard(graph, ctx, self)
+        nxrt_ep_ops::optimize::fold_and_fuse(graph, ctx)
     }
 
     fn allows_weight_subgraph_precomputation(&self) -> bool {
@@ -493,8 +521,12 @@ impl ExecutionProvider for CudaExecutionProvider {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
-        if let Some((specialized, spec_opset)) = self.specialized_gguf_node(op) {
-            return self.supports_op(&specialized, spec_opset, shapes, input_dtypes, layouts);
+        match self.executed_node(op, opset) {
+            Ok(Some((executed, version))) => {
+                return self.supports_op(&executed, version, shapes, input_dtypes, layouts);
+            }
+            Err(reason) => return KernelMatch::unsupported(reason),
+            Ok(None) => {}
         }
         // Keyed on (op_type, domain, opset) via the registry, the same single
         // source of truth the CPU EP uses.
@@ -909,8 +941,10 @@ impl ExecutionProvider for CudaExecutionProvider {
         op: &Node,
         opset: u64,
     ) -> Result<Option<Box<dyn nxrt_ep_api::NodeRunState>>> {
-        let specialized = self.specialized_gguf_node(op);
-        let (op, opset) = specialized
+        let executed = self
+            .executed_node(op, opset)
+            .map_err(EpError::KernelFailed)?;
+        let (op, opset) = executed
             .as_ref()
             .map_or((op, opset), |(node, version)| (node, *version));
         self.with_registered_factory(op, opset, |factory, node| {
@@ -919,8 +953,8 @@ impl ExecutionProvider for CudaExecutionProvider {
     }
 
     fn weight_delivery(&self, node: &Node, opset: u64) -> nxrt_ep_api::NodeWeightDelivery {
-        if let Some((specialized, spec_opset)) = self.specialized_gguf_node(node) {
-            return self.weight_delivery(&specialized, spec_opset);
+        if let Ok(Some((executed, version))) = self.executed_node(node, opset) {
+            return self.weight_delivery(&executed, version);
         }
         self.registry
             .lookup(&node.op_type, node.domain(), opset)
@@ -953,8 +987,11 @@ impl ExecutionProvider for CudaExecutionProvider {
     }
 
     fn get_kernel(&self, op: &Node, shapes: &[Vec<usize>], opset: u64) -> Result<Box<dyn Kernel>> {
-        if let Some((specialized, spec_opset)) = self.specialized_gguf_node(op) {
-            return self.get_kernel(&specialized, shapes, spec_opset);
+        if let Some((executed, version)) = self
+            .executed_node(op, opset)
+            .map_err(EpError::KernelFailed)?
+        {
+            return self.get_kernel(&executed, shapes, version);
         }
         if self.executor_kernel_scope(op) == ExecutorKernelScope::Required {
             return Err(EpError::KernelFailed(format!(
@@ -1075,14 +1112,12 @@ impl ExecutionProvider for CudaExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
-        if let Some((specialized, spec_opset)) = self.specialized_gguf_node(op) {
+        if let Some((executed, version)) = self
+            .executed_node(op, opset)
+            .map_err(EpError::KernelFailed)?
+        {
             return self.get_kernel_for_executor(
-                provider,
-                executor,
-                generation,
-                &specialized,
-                shapes,
-                spec_opset,
+                provider, executor, generation, &executed, shapes, version,
             );
         }
         self.validate_artifact_provider(provider, executor)?;

@@ -231,14 +231,12 @@ impl PreparedModel {
         let decoder = crate::native_decode::FixedCapacityHostDecoder::open(
             &imported.sources,
             options,
-            (
-                initial.get(),
-                larger.get(),
-                (
-                    imported.kv_storage.0.data_type(),
-                    imported.kv_storage.1.data_type(),
-                ),
-            ),
+            (initial.get(), larger.get(), {
+                imported
+                    .kv_storage
+                    .uniform_scalar("fixed-capacity Host growth")?;
+                imported.kv_storage
+            }),
             cpu,
             scope,
             imported.mapping.clone(),
@@ -277,10 +275,9 @@ impl PreparedModel {
         let mut io = imported.metadata.decoder_io().cloned().context(
             "prepared GGUF has no decoder I/O contract; prepare a causal decoder, not an encoder or decision graph",
         )?;
-        let (key, value) = imported.kv_storage;
-        let types = (key.data_type(), value.data_type());
         let mut graph = imported.graph.clone();
-        super::kv_storage::apply(&mut graph, &mut io, types).map_err(anyhow::Error::msg)?;
+        super::kv_storage::apply(&mut graph, &mut io, imported.kv_storage)
+            .map_err(anyhow::Error::msg)?;
         let (cpu, scope) = imported.planning.exclusive_cpu_resources()?;
         let cpu: Arc<dyn nxrt_ep_api::ExecutionProvider> = Arc::new(
             nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(cpu)
@@ -332,7 +329,8 @@ impl PreparedModel {
                 Some(scope),
             )?;
         if imported.fixed_attention && dimensions.is_empty() {
-            decoder.fixed_prefix_identity = Some(storage_identity(imported.identity, types));
+            decoder.fixed_prefix_identity =
+                Some(storage_identity(imported.identity, imported.kv_storage));
         }
         self.checkpoint(ModelLoadPhase::PublishModel)?;
         Ok(decoder)
@@ -724,7 +722,7 @@ impl PreparedModel {
                 );
                 ensure!(
                     ((imported.paired_workflow.is_none() && imported.windowed_image.is_none())
-                        || imported.kv_storage == config.gguf_import.cache_types())
+                        || imported.kv_storage == config.gguf_import.kv_storage_plan())
                         && imported.packed_activation_arithmetic
                             == config.gguf_import.packed_activation_arithmetic
                         && imported.fixed_attention == config.gguf_import.fixed_attention
@@ -900,7 +898,7 @@ fn validate_configured_cuda_gguf_policy(config: &EngineConfig) -> anyhow::Result
     let policy = &config.gguf_import;
     ensure!(
         config.decode_backend == EngineDecodeBackend::Native
-            && policy.cache_types() == (Float16, Float16)
+            && policy.kv_storage_plan() == super::KvStoragePlan::uniform(Float16, Float16)
             && policy.packed_activation_arithmetic
                 == nxrt_ir::packed_arithmetic::ArithmeticPreference::Q8
             && config.decode_precision == nxrt_session::DecodePrecision::Model
@@ -947,8 +945,8 @@ fn validate_single_window_audio_policy(
     );
     ensure!(
         policy.windowed_image_peak_kv_bytes()?.is_none()
-            && policy.cache_types()
-                == (
+            && policy.kv_storage_plan()
+                == super::KvStoragePlan::uniform(
                     super::ImportedKvStorage::Float32,
                     super::ImportedKvStorage::Float32
                 )
@@ -1017,7 +1015,7 @@ fn validate_retained_amd_gguf_policy(config: &EngineConfig) -> anyhow::Result<us
     let policy = &config.gguf_import;
     ensure!(
         config.decode_backend == EngineDecodeBackend::Native
-            && policy.cache_types() == (Float16, Float16)
+            && policy.kv_storage_plan() == super::KvStoragePlan::uniform(Float16, Float16)
             && policy.packed_activation_arithmetic
                 == nxrt_ir::packed_arithmetic::ArithmeticPreference::Q8
             && !policy.fixed_attention
@@ -1153,7 +1151,7 @@ pub(crate) struct PreparedImport {
     pub(super) windowed_audio: Option<crate::multimodal::windowed_audio::WindowedAudioWorker>,
     fixed_attention: bool,
     pub(super) residuals: Vec<nxrt_ir::ValueId>,
-    kv_storage: (super::ImportedKvStorage, super::ImportedKvStorage),
+    kv_storage: super::KvStoragePlan,
     packed_activation_arithmetic: nxrt_ir::packed_arithmetic::ArithmeticPreference,
     pub(super) source_context: usize,
     pub(super) effective_context: usize,
@@ -1173,6 +1171,11 @@ pub(crate) struct PreparedImport {
 impl PreparedImport {
     pub(crate) fn metadata(&self) -> &InferenceMetadata {
         &self.metadata
+    }
+
+    /// The physical K/V storage this import specialized its graph with.
+    pub(super) fn kv_storage(&self) -> super::KvStoragePlan {
+        self.kv_storage
     }
 
     pub(super) fn verify_sources_unchanged(&self) -> anyhow::Result<()> {
@@ -1256,8 +1259,8 @@ impl PreparedImport {
         if windowed_peak_kv_bytes.is_some() {
             ensure!(
                 selection_mmproj.is_some()
-                    && policy.cache_types()
-                        == (
+                    && policy.kv_storage_plan()
+                        == super::KvStoragePlan::uniform(
                             super::ImportedKvStorage::Float32,
                             super::ImportedKvStorage::Float32
                         )
@@ -1500,7 +1503,7 @@ impl PreparedImport {
             matches!(config.kv_cache_dtype, KvDType::F16 | KvDType::F32),
             "bare GGUF requires a floating-point paged KV mirror. Select f16 or f32 for --kv-cache-dtype and use --gguf-kv-storage to set execution storage"
         );
-        let (key, value) = policy.cache_types();
+        let kv_storage = policy.kv_storage_plan();
         checkpoint(ModelLoadPhase::BuildGraph)?;
         let sequence_source = if config.mmproj.is_some() {
             nxrt_metadata::SequenceInputKind::InputsEmbeds
@@ -1634,10 +1637,7 @@ impl PreparedImport {
                     source_bytes,
                     &format!(
                         "cache_dtype={:?}|kv_storage={:?}|ctx={:?}|device={:?}",
-                        key.data_type(),
-                        policy.cache_types(),
-                        options.context_limit,
-                        device
+                        kv_storage.full.0, kv_storage, options.context_limit, device
                     ),
                     &digests,
                     policy.packed_activation_arithmetic,
@@ -1674,7 +1674,7 @@ impl PreparedImport {
                 identity,
                 fixed_attention: policy.fixed_attention,
                 residuals: Vec::new(),
-                kv_storage: policy.cache_types(),
+                kv_storage,
                 packed_activation_arithmetic: policy.packed_activation_arithmetic,
                 source_context,
                 effective_context,
@@ -1720,10 +1720,7 @@ impl PreparedImport {
                     source_bytes,
                     &format!(
                         "cache_dtype={:?}|kv_storage={:?}|ctx={:?}|device={:?}",
-                        key.data_type(),
-                        policy.cache_types(),
-                        options.context_limit,
-                        device
+                        kv_storage.full.0, kv_storage, options.context_limit, device
                     ),
                     &digests,
                     policy.packed_activation_arithmetic,
@@ -1760,7 +1757,7 @@ impl PreparedImport {
                 identity,
                 fixed_attention: policy.fixed_attention,
                 residuals: Vec::new(),
-                kv_storage: policy.cache_types(),
+                kv_storage,
                 packed_activation_arithmetic: policy.packed_activation_arithmetic,
                 source_context,
                 effective_context,
@@ -1884,12 +1881,8 @@ impl PreparedImport {
 
         // Hosted workflows seal the typed graph and metadata together.
         if config.mmproj.is_some() {
-            super::kv_storage::apply(
-                &mut product.graph,
-                &mut product.decoder,
-                (key.data_type(), value.data_type()),
-            )
-            .map_err(anyhow::Error::msg)?;
+            super::kv_storage::apply(&mut product.graph, &mut product.decoder, kv_storage)
+                .map_err(anyhow::Error::msg)?;
         }
         let mut facts = product.metadata_facts();
         // This sealed product already owns the actual header-derived tokenizer.
@@ -2035,7 +2028,7 @@ impl PreparedImport {
             identity,
             residuals,
             fixed_attention: policy.fixed_attention,
-            kv_storage: policy.cache_types(),
+            kv_storage,
             packed_activation_arithmetic: policy.packed_activation_arithmetic,
             source_context,
             effective_context,
@@ -2190,9 +2183,8 @@ impl PreparedModel {
             );
             return Ok(self.clone());
         };
-        let (k, v) = policy.cache_types();
-        let types = (k.data_type(), v.data_type());
-        let identity = storage_identity(source.identity, types);
+        let plan = policy.kv_storage_plan();
+        let identity = storage_identity(source.identity, plan);
         if self
             .execution
             .as_ref()
@@ -2201,7 +2193,7 @@ impl PreparedModel {
             return Ok(self.clone());
         }
         let mut graph = source.graph.clone();
-        super::kv_storage::apply(&mut graph, &mut abi, types).map_err(anyhow::Error::msg)?;
+        super::kv_storage::apply(&mut graph, &mut abi, plan).map_err(anyhow::Error::msg)?;
         ensure!(
             graph.num_nodes() <= source.build_options.max_nodes,
             "KV conversion exceeds the admitted graph node limit {}. Raise expanded_nodes or select F32 caches",
@@ -2514,11 +2506,14 @@ fn validate_configured_cuda_gguf_graph(
         .collect::<anyhow::Result<_>>()?;
     super::load::check_symbolic_cuda_outputs(&contracts, io)
 }
-fn storage_identity(source: [u8; 32], types: (nxrt_ir::DataType, nxrt_ir::DataType)) -> [u8; 32] {
+fn storage_identity(source: [u8; 32], plan: super::KvStoragePlan) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(b"nxrt.kv.execution.v1");
+    hash.update(b"nxrt.kv.execution.v2");
     hash.update(source);
-    hash.update([types.0 as u8, types.1 as u8]);
+    for storage in [plan.full.0, plan.full.1, plan.sliding.0, plan.sliding.1] {
+        hash.update(storage.name());
+        hash.update([0]);
+    }
     hash.finalize().into()
 }

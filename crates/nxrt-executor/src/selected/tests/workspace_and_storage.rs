@@ -151,7 +151,7 @@ fn f32_scalar_initializer(graph: &mut Graph, name: &str, value: f32) -> ValueId 
 #[test]
 fn prepare_workspace_resolves_deepseek_additive_mask_query_axis_exactly() {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let batch = graph.create_symbol(Some("batch".into()));
     let total = graph.create_symbol(Some("past_seq_len + seq_len".into()));
     let seq = graph.create_symbol(Some("sequence_len".into()));
@@ -2245,7 +2245,7 @@ fn completed_workspace_fixture_with_demand(
     ep.fail_next.store(false, Ordering::Relaxed);
     let ep = Arc::new(ep);
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let elements = graph.create_symbol(None);
     let input = graph.create_named_value("input", DataType::Float32, vec![Dim::Symbolic(elements)]);
     let output =
@@ -3436,7 +3436,7 @@ fn workspace_capture_default_cannot_silently_discard_real_pins() {
     assert!(
         error
             .to_string()
-            .contains("implement begin_owned_device_graph_capture"),
+            .contains("implement exact owner and generation checks"),
         "{error}"
     );
     assert_eq!(

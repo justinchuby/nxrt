@@ -5,8 +5,8 @@ use crate::{
     builder::{GraphBuilder, Input, Limits, Module, Value},
     component::TensorBinding,
     models::{decoder::BuiltModel, hybrid::*},
-    nn::Linear,
-    state::{KvCache, KvSpec, ModelReplacement, ModelSlot},
+    nn::{IndexedAttentionCache, Linear},
+    state::{GatedDeltaState, KvCache, KvSpec, ModelSlot, QsaIndexHistory},
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
 use nxrt_metadata::{
@@ -25,7 +25,7 @@ pub(super) enum IndexedCacheProfile {
 
 pub(super) struct IndexedBinding {
     cache: KvCache,
-    index: Option<(ModelReplacement, ModelReplacement)>,
+    index: Option<QsaIndexHistory>,
 }
 
 impl IndexedBinding {
@@ -79,44 +79,44 @@ impl IndexedBinding {
                 .checked_mul(2)
                 .and_then(|n| n.checked_add(g.index_width))
                 .ok_or_else(|| invalid("indexer tail width overflow"))?;
-            Some((
-                graph.declare_model_tuple(&format!("{prefix}.pooled"), [pool])?,
-                graph.declare_model_tuple(
-                    &format!("{prefix}.tail"),
-                    [ModelSlot::float(
-                        layer,
-                        "tail",
-                        vec![1.into(), g.compression.into(), tail_width.into()],
-                    )],
-                )?,
-            ))
+            Some(graph.qsa_index_inputs(
+                prefix,
+                pool,
+                ModelSlot::float(
+                    layer,
+                    "tail",
+                    vec![1.into(), g.compression.into(), tail_width.into()],
+                ),
+            )?)
         };
         Ok(Self { cache, index })
     }
 
-    pub(super) fn operands(
+    pub(super) fn state(
         &self,
         unused_index: impl FnOnce() -> Result<(Value, Value)>,
-    ) -> Result<IndexedState> {
-        let [key, value] = self.cache.operands().clone();
-        let (pooled_keys, tail) = if let Some((pool, tail)) = &self.index {
-            (pool.value().clone(), tail.value().clone())
+    ) -> Result<IndexedLayerState> {
+        let index = if let Some(index) = &self.index {
+            index.clone()
         } else {
-            unused_index()?
+            let (pooled, tail) = unused_index()?;
+            QsaIndexHistory::external(pooled, tail)
         };
-        Ok(IndexedState {
-            key,
-            value,
-            pooled_keys,
-            tail,
+        Ok(IndexedLayerState {
+            cache: IndexedAttentionCache::Declared(self.cache.clone()),
+            index,
         })
     }
 
-    pub(super) fn bind(self, graph: &mut GraphBuilder, state: IndexedState) -> Result<()> {
-        graph.bind_causal_kv(&self.cache, state.key, state.value)?;
-        if let Some((pool, tail)) = self.index {
-            graph.replace_model_state(&pool, state.pooled_keys)?;
-            graph.replace_model_state(&tail, state.tail)?;
+    pub(super) fn bind(self, graph: &mut GraphBuilder, state: IndexedLayerState) -> Result<()> {
+        let IndexedAttentionCache::Declared(next) = state.cache else {
+            return Err(invalid(
+                "indexed attention must return the successor of its declared KV feedback edge",
+            ));
+        };
+        graph.kv_output(&self.cache, &next)?;
+        if let Some(index) = self.index {
+            graph.qsa_index_outputs(&index, &state.index)?;
         }
         Ok(())
     }
@@ -299,7 +299,7 @@ impl HybridCausalLMTask {
             None
         };
         enum MixerBinding {
-            Delta(ModelReplacement<2>),
+            Delta(GatedDeltaState),
             Indexed(Box<IndexedBinding>),
         }
         let profile = if fixed_sparse_qsa {
@@ -315,34 +315,24 @@ impl HybridCausalLMTask {
         for (i, (indexed, ple)) in module.layers().enumerate() {
             let (mixer, binding) = match indexed {
                 false => {
-                    let channels = 2 * g.linear_key_heads * g.linear_key_width
-                        + g.linear_value_heads * g.linear_value_width;
-                    let state = graph.declare_model_tuple(
+                    let state = module.gated_delta_state_input(
+                        &mut graph,
+                        i,
                         &format!("hybrid.{i}.gdn"),
                         [
-                            ModelSlot::float(
-                                i,
-                                "gdn_conv",
-                                vec![1.into(), channels.into(), (g.convolution_kernel - 1).into()],
+                            (
+                                &format!("past_state.{i}.gdn_conv"),
+                                &format!("present_state.{i}.gdn_conv"),
                             ),
-                            ModelSlot::float(
-                                i,
-                                "gdn_recurrent",
-                                vec![
-                                    1.into(),
-                                    g.linear_value_heads.into(),
-                                    g.linear_key_width.into(),
-                                    g.linear_value_width.into(),
-                                ],
+                            (
+                                &format!("past_state.{i}.gdn_recurrent"),
+                                &format!("present_state.{i}.gdn_recurrent"),
                             ),
                         ],
+                        1.into(),
                     )?;
-                    let [convolution, recurrent] = state.values().clone();
                     (
-                        MixerState::GatedDelta(GatedDeltaState {
-                            convolution,
-                            recurrent,
-                        }),
+                        MixerState::GatedDelta(state.clone()),
                         MixerBinding::Delta(state),
                     )
                 }
@@ -355,7 +345,7 @@ impl HybridCausalLMTask {
                         context,
                         profile,
                     )?;
-                    let state = binding.operands(|| {
+                    let state = binding.state(|| {
                         // The all-visible profile has no live indexer state.
                         // These shape witnesses are pruned from the executable.
                         let pooled_keys = graph.ops().constant(&TensorData::from_raw(
@@ -372,7 +362,7 @@ impl HybridCausalLMTask {
                         Ok((pooled_keys, tail))
                     })?;
                     if !fixed_kv {
-                        first_key.get_or_insert_with(|| state.key.clone());
+                        first_key.get_or_insert_with(|| state.cache.operands()[0].clone());
                     }
                     (
                         MixerState::Indexed(state),
@@ -381,34 +371,23 @@ impl HybridCausalLMTask {
                 }
             };
             let (ple, ple_binding) = if let Some(p) = ple {
-                let state = graph.declare_model_tuple(
+                let state = p.declare_state(
+                    &mut graph,
+                    i,
                     &format!("hybrid.{i}.ple"),
                     [
-                        ModelSlot::integer(
-                            i,
-                            "ple_tokens",
-                            vec![1.into(), p.token_history_width().into()],
-                            p.boundary_token_id(),
+                        (
+                            &format!("past_state.{i}.ple_tokens"),
+                            &format!("present_state.{i}.ple_tokens"),
                         ),
-                        ModelSlot::float(
-                            i,
-                            "ple_conv",
-                            vec![
-                                1.into(),
-                                (g.streams * g.hidden).into(),
-                                p.convolution_history_width().into(),
-                            ],
+                        (
+                            &format!("past_state.{i}.ple_conv"),
+                            &format!("present_state.{i}.ple_conv"),
                         ),
                     ],
+                    1.into(),
                 )?;
-                let [token_history, convolution] = state.values().clone();
-                (
-                    Some(PleState {
-                        token_history,
-                        convolution,
-                    }),
-                    Some(state),
-                )
+                (Some(state.clone()), Some(state))
             } else {
                 (None, None)
             };
@@ -701,7 +680,7 @@ impl HybridCausalLMTask {
         for (i, ((mixer, ple), state)) in bindings.into_iter().zip(result.states).enumerate() {
             match (mixer, state.mixer) {
                 (MixerBinding::Delta(input), MixerState::GatedDelta(next)) => {
-                    graph.replace_model_tuple(&input, [next.convolution, next.recurrent])?;
+                    graph.gated_delta_state_output(&input, &next)?;
                 }
                 (MixerBinding::Indexed(input), MixerState::Indexed(next)) => {
                     input.bind(&mut graph, next)?;
@@ -713,9 +692,7 @@ impl HybridCausalLMTask {
                 }
             }
             match (ple, state.ple) {
-                (Some(input), Some(next)) => {
-                    graph.replace_model_tuple(&input, [next.token_history, next.convolution])?
-                }
+                (Some(input), Some(next)) => graph.ple_state_output(&input, &next)?,
                 (None, None) => {}
                 _ => {
                     return Err(invalid(format!(

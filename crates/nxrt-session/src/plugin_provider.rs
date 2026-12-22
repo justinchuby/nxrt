@@ -580,11 +580,11 @@ impl ExecutionProvider for PluginExecutionProvider {
         }
     }
 
-    fn claim_source_graph(
+    fn claim_source_regions(
         &self,
         graph: &Graph,
         initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
-    ) -> nxrt_ep_api::Result<Vec<NodeId>> {
+    ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
             EpError::KernelFailed(format!(
                 "cannot query '{}' plugin capabilities for this graph: {error}; provide a valid graph",
@@ -592,15 +592,13 @@ impl ExecutionProvider for PluginExecutionProvider {
             ))
         })?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
-        let claims = nxrt_ep_api::abi::OrtGraphView::new(&view).query_plugin_capabilities(
-            self.library()?,
-            self.identity.spec.registration(),
-            Some(initializers),
-        )?;
-        Ok(claims
-            .into_iter()
-            .flat_map(|claim| claim.node_ids)
-            .collect())
+        nxrt_ep_api::abi::OrtGraphView::new(&view)
+            .query_plugin_capabilities(
+                self.library()?,
+                self.identity.spec.registration(),
+                Some(initializers),
+            )
+            .map(|claims| claims.into_iter().map(Into::into).collect())
     }
 
     fn claim_graph(&self, graph: &Graph) -> nxrt_ep_api::Result<Vec<NodeId>> {
@@ -1131,6 +1129,7 @@ impl OptimizationPass for PluginFusionPass {
             } else {
                 &*graph
             };
+            let mut declined = Vec::new();
             let compilation = if spec.profile().uses_symbolic_geometry() {
                 // SAFETY: the unsafe strict spec constructor requires this contract.
                 unsafe {
@@ -1145,6 +1144,41 @@ impl OptimizationPass for PluginFusionPass {
                         ctx.model_path(),
                     )
                 }
+            } else if allow_cpu_fallback && !staged_partitions {
+                PluginExecutionPlan::compile_selected_host_claims(
+                    plugin_graph,
+                    ctx.initializer_resolver(),
+                    library,
+                    spec.registration(),
+                    spec.device_label(),
+                    self.cpu.clone(),
+                    requirement,
+                    ctx.model_path(),
+                    &mut |claim| {
+                        if claim.node_ids.is_empty() {
+                            declined.push(ClaimDecisionAudit {
+                                estimate: ClaimCostEstimate::empty(),
+                                reason: "empty plugin claim".to_string(),
+                            });
+                            return false;
+                        }
+                        if claim.node_ids.iter().any(|&id| {
+                            !verified_model_functions(graph, graph, id, self.function_matcher.as_ref())
+                        }) {
+                            return false;
+                        }
+                        let estimate = cost_model.estimate(graph, claim);
+                        if estimate.net_score >= min_net_score {
+                            return true;
+                        }
+                        let reason = format!(
+                            "estimated net score {} is below configured plugin fusion min_net_score={min_net_score}",
+                            estimate.net_score
+                        );
+                        declined.push(ClaimDecisionAudit { estimate, reason });
+                        false
+                    },
+                )
             } else {
                 PluginExecutionPlan::compile_with_device_label_and_model_path(
                     plugin_graph,
@@ -1163,7 +1197,6 @@ impl OptimizationPass for PluginFusionPass {
             let mut groups = Vec::new();
             let mut staged_ep_context = Vec::new();
             let mut accepted = Vec::new();
-            let mut declined = Vec::new();
             for (index, claim) in compilation.claims().iter().enumerate() {
                 if claim.node_ids.is_empty() {
                     declined.push(ClaimDecisionAudit {
@@ -1178,16 +1211,6 @@ impl OptimizationPass for PluginFusionPass {
                     continue;
                 }
                 let estimate = cost_model.estimate(graph, claim);
-                if allow_cpu_fallback && !staged_partitions && estimate.net_score < min_net_score {
-                    declined.push(ClaimDecisionAudit {
-                        estimate: estimate.clone(),
-                        reason: format!(
-                            "estimated net score {} is below configured plugin fusion min_net_score={}",
-                            estimate.net_score, min_net_score
-                        ),
-                    });
-                    continue;
-                }
                 let mut node = Node::new(
                     NodeId(0),
                     PLUGIN_FUSED_OP,

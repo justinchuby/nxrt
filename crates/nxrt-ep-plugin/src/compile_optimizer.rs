@@ -24,12 +24,137 @@ use crate::compute::ShapeInference;
 use crate::ep::{self, KernelRegistryEntry, OperatorExclusions};
 use crate::initializer_metadata::seed_metadata;
 
+#[derive(Clone, Copy)]
+struct GovernedRegion<'a> {
+    owned: &'a [ValueId],
+    symbolic: bool,
+}
+
 pub(crate) fn optimize<'a>(
     original: &'a Graph,
     metadata: &HashMap<String, Arc<nxrt_ir::TensorData>>,
     provider: &dyn ExecutionProvider,
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
+) -> Result<Cow<'a, Graph>, String> {
+    optimize_routed(original, metadata, provider, entries, exclusions, None)
+}
+
+pub(super) fn prepare_host_region<'a>(
+    source: &'a Graph,
+    metadata: &HashMap<String, Arc<nxrt_ir::TensorData>>,
+    provider: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+) -> Result<Cow<'a, Graph>, String> {
+    match prepare_lowered_host_region(source, metadata, provider, entries, exclusions)? {
+        Some(graph) => Ok(Cow::Owned(graph)),
+        None => optimize(source, metadata, provider, entries, exclusions),
+    }
+}
+
+fn prepare_lowered_host_region(
+    source: &Graph,
+    metadata: &HashMap<String, Arc<nxrt_ir::TensorData>>,
+    provider: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+) -> Result<Option<Graph>, String> {
+    let Some(lowered) = lower_host_region(source, metadata, provider, entries, exclusions) else {
+        return Ok(None);
+    };
+    let optimized = optimize(&lowered, metadata, provider, entries, exclusions)?;
+    if let Cow::Owned(candidate) = optimized
+        && admit_host_lowering(source, &candidate, provider, entries, exclusions).is_ok()
+    {
+        return Ok(Some(candidate));
+    }
+    Ok(Some(lowered))
+}
+
+fn lower_host_region(
+    source: &Graph,
+    metadata: &HashMap<String, Arc<nxrt_ir::TensorData>>,
+    provider: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+) -> Option<Graph> {
+    if source.nodes().is_empty()
+        || !source.subgraphs().is_empty()
+        || source.nodes().values().any(|node| {
+            node.has_runtime_artifact()
+                || excludes_source(node, source, entries, exclusions)
+                || !ep::node_passes_dtype_filter(node, source, entries)
+        })
+        || source
+            .outputs()
+            .iter()
+            .any(|&value| source.value(value).producer().is_none())
+    {
+        return None;
+    }
+    let lowered = provider
+        .lower_closed_region(source)
+        .map_err(|error| error.to_string())
+        .and_then(|candidate| {
+            let Some(candidate) = candidate else {
+                return Ok(None);
+            };
+            candidate
+                .validate()
+                .map_err(|errors| format!("invalid lowered IR: {errors:?}"))?;
+            let candidate = match seed_metadata(&candidate, metadata) {
+                Cow::Borrowed(_) => candidate,
+                Cow::Owned(graph) => graph,
+            };
+            admit_host_lowering(source, &candidate, provider, entries, exclusions)?;
+            Ok(Some(candidate))
+        });
+    match lowered {
+        Ok(candidate) => candidate,
+        Err(reason) => {
+            if let Some(trace) = nxrt_tracer::global_context().filter(|trace| trace.is_enabled()) {
+                let mut span = trace.span("plugin.compile_rewrite", "lower_host_region");
+                span.set_args(Args::new().with("accepted", false).with("reason", reason));
+            }
+            None
+        }
+    }
+}
+
+fn admit_host_lowering(
+    source: &Graph,
+    candidate: &Graph,
+    provider: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+) -> Result<(), String> {
+    admit(source, candidate, provider, entries, exclusions)?;
+    if candidate
+        .outputs()
+        .iter()
+        .any(|&value| candidate.value(value).producer().is_none())
+    {
+        return Err("lowering requires forwarding an input as a region output".into());
+    }
+    if source
+        .inputs()
+        .iter()
+        .chain(source.outputs())
+        .any(|&value| source.value(value).layout != candidate.value(value).layout)
+    {
+        return Err("lowering changes the committed Host boundary layout".into());
+    }
+    Ok(())
+}
+
+fn optimize_routed<'a>(
+    original: &'a Graph,
+    metadata: &HashMap<String, Arc<nxrt_ir::TensorData>>,
+    provider: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+    governed: Option<GovernedRegion<'_>>,
 ) -> Result<Cow<'a, Graph>, String> {
     let mut graph = seed_metadata(original, metadata);
     let mut admitted = Cow::Borrowed(original);
@@ -52,7 +177,9 @@ pub(crate) fn optimize<'a>(
                 pass.name()
             )
         })?;
-        let admission = admit(original, &candidate, provider, entries, exclusions);
+        let admission = admit_partition(
+            original, &candidate, provider, entries, exclusions, governed,
+        );
 
         if let Some(trace) = nxrt_tracer::global_context().filter(|trace| trace.is_enabled()) {
             let mut span = trace.span("plugin.compile_rewrite", "optimize");
@@ -112,6 +239,10 @@ pub(crate) fn rewritten_whole_graph_claim(
     source.set_inputs(inputs);
     let seeded = seed_metadata(&source, metadata);
     if !provider.admits_whole_partition(seeded.as_ref()) {
+        if prepare_lowered_host_region(&source, metadata, provider, entries, exclusions)?.is_some()
+        {
+            return whole_graph_claim(original);
+        }
         let proposed = optimize(&source, metadata, provider, entries, exclusions)?;
         if proposed.num_nodes() >= original.num_nodes()
             || admit(&source, &proposed, provider, entries, exclusions).is_err()
@@ -451,7 +582,7 @@ pub(super) fn device_initializer_rewrite(
     rewritten.validate().map_err(|errors| {
         format!("Device closed replacement produced invalid IR: {errors:?}; fix the EP rewrite")
     })?;
-    let admission = admit_routed(&rewritten, &slots, provider, entries, exclusions).and_then(|graph_kernels| {
+    let admission = admit_routed(&rewritten, &slots, provider, entries, exclusions, false).and_then(|graph_kernels| {
         for (id, node) in rewritten.nodes().iter() {
             if node.requires_runtime_artifact()
                 && (!rewritten.owns_required_runtime_artifact(node) || !graph_kernels.contains(&id))
@@ -707,12 +838,133 @@ fn excludes_source(
         || !ep::plugin_bitshift_is_admissible(node, graph, entries)
 }
 
+/// Check the ordinary Device runner's port contract. Return whether the
+/// region needs per-invocation shape resolution.
+fn device_region_symbolic_ports(source: &Graph) -> Option<bool> {
+    let shape = |id| {
+        let value = source.try_value(id)?;
+        value.tensor_dtype().filter(|dtype| dtype.bit_size() != 0)?;
+        let dims = value.tensor_shape()?;
+        (!dims.contains(&nxrt_ir::Dim::Static(0))).then_some(dims.as_slice())
+    };
+    let mut input_symbols = HashSet::new();
+    for &id in source.inputs() {
+        input_symbols.extend(shape(id)?.iter().filter_map(|dim| match *dim {
+            nxrt_ir::Dim::Symbolic(symbol) => Some(symbol),
+            nxrt_ir::Dim::Static(_) => None,
+        }));
+    }
+    for &id in source.outputs() {
+        for dim in shape(id)? {
+            if let nxrt_ir::Dim::Symbolic(symbol) = dim
+                && !input_symbols.contains(symbol)
+            {
+                return None;
+            }
+        }
+    }
+    Some(!input_symbols.is_empty())
+}
+
+/// Admit a provider-lowered Device region using the ordinary routed runner,
+/// with exact, unchanged ownership of source initializers.
+pub(super) fn lower_device_region(
+    source: &Graph,
+    owned: &[ValueId],
+    provider: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+) -> Option<Graph> {
+    if source.nodes().is_empty()
+        || !source.subgraphs().is_empty()
+        || source.initializers().len() != owned.len()
+        || !source.sparse_initializers().is_empty()
+        || source.nodes().values().any(|node| {
+            node.has_runtime_artifact() || excludes_source(node, source, entries, exclusions)
+        })
+        || source
+            .outputs()
+            .iter()
+            .any(|&value| source.value(value).producer().is_none())
+        || source
+            .inputs()
+            .iter()
+            .any(|&value| source.value(value).consumers().nodes().is_empty())
+    {
+        return None;
+    }
+    let governed = Some(GovernedRegion {
+        owned,
+        symbolic: device_region_symbolic_ports(source)?,
+    });
+
+    let result = provider
+        .lower_closed_region(source)
+        .map_err(|error| error.to_string())
+        .and_then(|candidate| {
+            let Some(candidate) = candidate else {
+                return Ok(None);
+            };
+            candidate
+                .validate()
+                .map_err(|errors| format!("invalid lowered IR: {errors:?}"))?;
+            let candidate =
+                match optimize_routed(
+                    &candidate, &HashMap::new(), provider, entries, exclusions, governed,
+                )? {
+                    Cow::Borrowed(_) => candidate,
+                    Cow::Owned(optimized) => optimized,
+                };
+            if candidate.initializers().values().any(|weight| {
+                matches!(weight, nxrt_ir::WeightRef::Inline(tensor) if tensor.data.is_empty())
+            }) {
+                return Err("the configured Device runner cannot bind empty private literals".into());
+            }
+            admit_partition(source, &candidate, provider, entries, exclusions, governed)?;
+            for node in candidate.nodes().values() {
+                if let Some(Err(reason)) = ep::verified_owned_packed_call(node, &candidate, owned) {
+                    return Err(format!("lowered packed call '{}': {reason}", node.name));
+                }
+            }
+            if source
+                .inputs()
+                .iter()
+                .chain(source.outputs())
+                .any(|&value| source.value(value).layout != candidate.value(value).layout)
+            {
+                return Err("lowering changes the committed Device boundary layout".into());
+            }
+            Ok(Some(candidate))
+        });
+    match result {
+        Ok(candidate) => candidate,
+        Err(reason) => {
+            if let Some(trace) = nxrt_tracer::global_context().filter(|trace| trace.is_enabled()) {
+                let mut span = trace.span("plugin.compile_rewrite", "lower_device_region");
+                span.set_args(Args::new().with("accepted", false).with("reason", reason));
+            }
+            None
+        }
+    }
+}
+
 pub(super) fn admit(
     original: &Graph,
     candidate: &Graph,
     provider: &dyn ExecutionProvider,
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
+) -> Result<(), String> {
+    admit_partition(original, candidate, provider, entries, exclusions, None)
+}
+
+fn admit_partition(
+    original: &Graph,
+    candidate: &Graph,
+    provider: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+    governed: Option<GovernedRegion<'_>>,
 ) -> Result<(), String> {
     if original.inputs() != candidate.inputs() || original.outputs() != candidate.outputs() {
         return Err("rewrite changes the committed ORT input/output boundary".into());
@@ -729,14 +981,33 @@ pub(super) fn admit(
             ));
         }
     }
-    let weights = crate::weights::WeightPlan::new(original, candidate)?;
-    if !weights.slots.is_empty()
+    let owned = governed.map_or(&[][..], |region| region.owned);
+    let symbolic_device = governed.is_some_and(|region| region.symbolic);
+    let weights = crate::weights::WeightPlan::for_device_region(original, candidate, owned)?;
+    // The governed factory binds its literals with the sealed upload API, not
+    // the ordinary plugin's raw Host-to-Device copier.
+    if governed.is_none()
+        && !weights.slots.is_empty()
         && !provider.device_id().is_host_accessible()
         && provider.host_to_device_copier().is_none()
     {
         return Err("fusion weights require the provider's synchronous host-to-device upload capability; retain the original computation until the provider supplies it".into());
     }
-    admit_routed(candidate, &weights.slots, provider, entries, exclusions).map(|_| ())
+    let graph_kernels = admit_routed(
+        candidate,
+        &weights.slots,
+        provider,
+        entries,
+        exclusions,
+        symbolic_device,
+    )?;
+    if (symbolic_device || !owned.is_empty()) && !graph_kernels.is_empty() {
+        return Err(
+            "graph kernels with symbolic ports or source initializers require a separate Device compilation contract"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn admit_routed(
@@ -745,6 +1016,7 @@ fn admit_routed(
     provider: &dyn ExecutionProvider,
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
+    symbolic_device: bool,
 ) -> Result<HashSet<NodeId>, String> {
     if candidate.num_nodes() == 0 {
         return Err("rewrite requires forwarding boundary values without a compiled kernel".into());
@@ -801,7 +1073,18 @@ fn admit_routed(
                 &shapes,
                 node.outputs().len(),
             );
-            !matches!(strategy, ShapeInference::Declined { .. })
+            let has_input = |slot| node.inputs().get(slot).is_some_and(Option::is_some);
+            let unproven_symbolic_output = symbolic_device
+                && match strategy {
+                    ShapeInference::KernelSizedOutputs
+                    | ShapeInference::TopK { legacy_k: None, .. }
+                    | ShapeInference::GroupQueryAttention { .. } => true,
+                    ShapeInference::Pad(_) => has_input(1) || has_input(3),
+                    ShapeInference::Split(_) => has_input(1),
+                    _ => false,
+                };
+            !unproven_symbolic_output
+                && !matches!(strategy, ShapeInference::Declined { .. })
                 && (provider.device_type() == nxrt_ir::DeviceType::Cpu
                     || !ep::shape_inference_reads_runtime_values(&strategy, node))
         },
@@ -830,6 +1113,26 @@ mod tests {
     use nxrt_ep_api::{DeviceBuffer, EpConfig, EpError, Fence, Kernel, KernelMatch};
     use nxrt_ir::{DataType, Node, NodeId, TensorData, WeightRef, static_shape};
     use std::sync::Mutex;
+
+    #[test]
+    fn device_region_ports_require_input_bound_symbols_and_nonempty_static_axes() {
+        use nxrt_ir::Dim;
+        let mut graph = Graph::new();
+        let rows = graph.intern_symbol("rows");
+        let independent = graph.intern_symbol("independent");
+        let input = graph.create_value(DataType::Float32, vec![Dim::Symbolic(rows)]);
+        let valid =
+            graph.create_value(DataType::Float32, vec![Dim::Static(1), Dim::Symbolic(rows)]);
+        let unknown = graph.create_value(DataType::Float32, vec![Dim::Symbolic(independent)]);
+        let empty = graph.create_value(DataType::Float32, static_shape([0]));
+        graph.add_input(input);
+        graph.set_outputs(vec![valid]);
+        assert_eq!(device_region_symbolic_ports(&graph), Some(true));
+        graph.set_outputs(vec![unknown]);
+        assert_eq!(device_region_symbolic_ports(&graph), None);
+        graph.set_outputs(vec![empty]);
+        assert_eq!(device_region_symbolic_ports(&graph), None);
+    }
 
     #[test]
     fn verified_packed_members_require_exact_declarations_and_final_routes() {
@@ -1873,18 +2176,28 @@ mod tests {
         );
         let mut observable = fixture.graph.clone();
         observable.add_output(fixture.selected);
-        assert!(
-            rewritten_whole_graph_claim(
-                &observable,
-                &HashMap::new(),
-                &HashSet::new(),
-                &provider,
-                &[],
-                &[]
-            )
-            .unwrap()
-            .is_none(),
-            "an observable routing result must not disappear inside a fused kernel"
+        let claim = rewritten_whole_graph_claim(
+            &observable,
+            &HashMap::new(),
+            &HashSet::new(),
+            &provider,
+            &[],
+            &[],
+        )
+        .unwrap()
+        .expect("an unrelated fusion can claim the complete region with visible routes");
+        assert_eq!(claim.output_values, observable.outputs());
+        let optimized = optimize(&observable, &HashMap::new(), &provider, &[], &[]).unwrap();
+        assert_eq!(optimized.outputs(), observable.outputs());
+        let route = observable
+            .value(fixture.selected)
+            .producer()
+            .expect("the fixture selects routes through a Sub");
+        assert_eq!(optimized.value(fixture.selected).producer(), Some(route));
+        assert_eq!(optimized.node(route).op_type, "Sub");
+        assert_eq!(
+            optimized.node(route).inputs(),
+            observable.node(route).inputs()
         );
     }
 

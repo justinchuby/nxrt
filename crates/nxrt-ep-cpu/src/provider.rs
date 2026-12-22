@@ -691,11 +691,24 @@ fn specialized_gguf_node(op: &Node) -> Option<(Node, u64)> {
 }
 
 impl ExecutionProvider for CpuExecutionProvider {
+    fn lower_closed_region(
+        &self,
+        source: &nxrt_ir::Graph,
+    ) -> nxrt_ir::graph_rewrite::Result<Option<nxrt_ir::Graph>> {
+        Ok(
+            match nxrt_ep_ops::optimize::current_opset(source, self.name())?.into_graph() {
+                std::borrow::Cow::Owned(graph) => Some(graph),
+                std::borrow::Cow::Borrowed(_) => None,
+            },
+        )
+    }
+
     fn optimize_graph(
         &self,
         graph: &mut nxrt_ir::Graph,
         ctx: &nxrt_ir::graph_rewrite::PassContext,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
+        nxrt_ep_ops::optimize::require_current_opset(graph, self.name())?;
         nxrt_ep_ops::optimize::standard(graph, ctx, self)
     }
 

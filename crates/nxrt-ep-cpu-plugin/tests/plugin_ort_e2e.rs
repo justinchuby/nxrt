@@ -20,11 +20,9 @@
 //!
 //! # f16/bf16 coverage
 //!
-//! `build_cpu_registry_with_descriptors()` (landed by Deckard) derives Float16 and BFloat16
-//! type-constraint metadata from the kernel registry and wires it through the cpu-plugin shim
-//! into `GetKernelRegistry`. ORT consults this registry to route half-precision nodes to our
-//! EP. `conformance_add_float16` and `conformance_add_bfloat16` verify end-to-end routing
-//! with exact bit-pattern assertions — both pass as of commit `577047a74`.
+//! `build_cpu_registry_with_descriptors()` supplies private Float16 and BFloat16
+//! constraints for region admission. `conformance_add_float16` and
+//! `conformance_add_bfloat16` verify the compiled route with exact bit patterns.
 //!
 //! # Environment
 //!
@@ -4076,9 +4074,8 @@ fn stress_register_run_unregister_cycles() {
 ///
 /// The CPU kernels in `crates/nxrt-ep-cpu` accept Float16 for Add.
 /// `build_cpu_registry_with_descriptors()` derives Float16 type-constraint
-/// metadata and the cpu-plugin shim wires it through `GetKernelRegistry`.
-/// ORT consults the kernel registry to route f16 nodes to our EP, and our
-/// kernel produces numerically correct output (exact f16 bit-pattern check).
+/// metadata used by `GetCapability`. The selected singleton runs through
+/// `Compile` and produces the exact f16 bit pattern.
 #[test]
 fn conformance_add_float16() {
     let _lock = lock_ort_ep();
@@ -4148,8 +4145,8 @@ fn conformance_add_float16() {
 /// BFloat16 Add through ORT: `Z = X + Y` with all-bf16 inputs and outputs.
 ///
 /// Same routing as `conformance_add_float16`: `build_cpu_registry_with_descriptors()`
-/// includes BFloat16 type-constraint metadata and the cpu-plugin shim wires it
-/// through `GetKernelRegistry`. Exact bf16 bit-pattern check confirms our kernel
+/// includes BFloat16 type-constraint metadata used by `GetCapability`.
+/// The exact bf16 bit-pattern check confirms the compiled kernel
 /// executes correctly.
 ///
 /// BFloat16 is the top 16 bits of a float32 mantissa: 1.0=0x3F80, 2.0=0x4000,

@@ -7,6 +7,7 @@ use nxrt_ep_api::{
     Cost, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, GraphKernelRequest,
     GraphKernelScope, Kernel, KernelMatch, NodeRunState, Result, WorkspacePlanning,
 };
+use nxrt_ep_ops::current_node::route;
 use nxrt_ep_ops::gather::device as gather_spec;
 use nxrt_ep_ops::ml_features::device as ml_features;
 use nxrt_ep_ops::ml_linear::device as linear_spec;
@@ -49,6 +50,7 @@ use crate::{
 pub struct AmdGpuExecutionProvider {
     device: DeviceId,
     hip: Arc<HipDevice>,
+    governed: Option<crate::memory::GovernedMemory>,
     migraphx: Arc<Migraphx>,
     hiprtc: Result<HipRtc>,
     swish_mul_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -95,6 +97,29 @@ pub struct AmdGpuExecutionProvider {
 }
 
 impl AmdGpuExecutionProvider {
+    pub(crate) fn with_governed_memory(
+        mut self,
+        governor: nxrt_ep_api::abi::ForeignDeviceGovernor,
+    ) -> Result<Self> {
+        self.governed = Some(crate::memory::GovernedMemory::new(
+            self.hip.clone(),
+            self.device,
+            governor,
+        )?);
+        Ok(self)
+    }
+
+    fn check_governed_leaf(&self, node: &Node) -> Result<()> {
+        if self.governed.is_some() && !pointwise::matches(node) && !crate::unsqueeze::matches(node)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "AMD GPU governed allocation cannot admit '{}'; use supported pointwise kernels or a proven shape operation",
+                node.op_type,
+            )));
+        }
+        Ok(())
+    }
+
     /// Opt in to the masked Flash-only region profile.
     ///
     /// # Safety
@@ -123,6 +148,7 @@ impl AmdGpuExecutionProvider {
         Ok(Self {
             device: DeviceId::new(DeviceType::Rocm, ordinal),
             hip,
+            governed: None,
             migraphx,
             hiprtc,
             swish_mul_module: OnceLock::new(),
@@ -355,16 +381,41 @@ fn dense_output_match(outputs: usize) -> KernelMatch {
 }
 
 impl ExecutionProvider for AmdGpuExecutionProvider {
+    fn lower_closed_region(&self, source: &Graph) -> nxrt_ir::graph_rewrite::Result<Option<Graph>> {
+        use nxrt_ir::graph_rewrite::OptimizerError;
+        if self.governed.is_none() {
+            return Ok(None);
+        }
+        let current = nxrt_ep_ops::optimize::current_opset(source, self.name())?;
+        let std::borrow::Cow::Owned(mut graph) = current.into_graph() else {
+            return Ok(None);
+        };
+        let proofs = graph
+            .nodes()
+            .values()
+            .filter(|node| crate::unsqueeze::matches(node))
+            .map(|node| {
+                crate::unsqueeze::AxesProof::from_graph(&graph, node)
+                    .map(|proof| (node.id(), Arc::new(proof)))
+                    .map_err(|error| OptimizerError::Fusion(error.to_string()))
+            })
+            .collect::<nxrt_ir::graph_rewrite::Result<Vec<_>>>()?;
+        for (node, proof) in proofs {
+            graph.node_mut(node).set_runtime_artifact(proof);
+        }
+        Ok(Some(graph))
+    }
+
     fn optimize_graph(
         &self,
         graph: &mut nxrt_ir::Graph,
         ctx: &nxrt_ir::graph_rewrite::PassContext,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
-        nxrt_ep_ops::optimize::standard(graph, ctx, self)
+        nxrt_ep_ops::optimize::fold_and_fuse(graph, ctx)
     }
 
     fn allows_weight_subgraph_precomputation(&self) -> bool {
-        true
+        self.governed.is_none()
     }
 
     fn name(&self) -> &str {
@@ -399,7 +450,9 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
     }
 
     fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
-        if self.masked_flash_aggregate {
+        if self.governed.is_some() {
+            Vec::new()
+        } else if self.masked_flash_aggregate {
             vec![
                 Box::new(rotary_phase::Fuse),
                 Box::new(cache_attention::MaskedFuse),
@@ -423,6 +476,9 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
     }
 
     fn claim_graph(&self, graph: &Graph) -> Result<Vec<NodeId>> {
+        if self.governed.is_some() {
+            return Ok(Vec::new());
+        }
         let mut claims = Vec::new();
         for node in graph.nodes().values() {
             let opset = graph.effective_opset(node).unwrap_or(0);
@@ -516,6 +572,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         _shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if self.governed.is_some() {
+            return Err(EpError::KernelFailed(
+                "AMD GPU governed allocation does not yet support graph-backed kernels; use a pointwise region or the standard ROCm profile".into(),
+            ));
+        }
         if request.scope != GraphKernelScope::Unscoped {
             return Err(EpError::KernelFailed(
                 "AMD GPU closed rewrites are available only through the strict dynamic Device plugin; load the plugin and compile the original closed ONNX region".into(),
@@ -848,10 +909,22 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
+        if let Err(error) = self.check_governed_leaf(node) {
+            return KernelMatch::unsupported(error.to_string());
+        }
         if self.masked_flash_graph {
             return KernelMatch::unsupported(
                 "AMD masked Flash graph-only factory admits only closed masked FP16-cache Attention regions",
             );
+        }
+        if let Some(matched) = route(
+            node,
+            opset,
+            self.name(),
+            |node, opset| self.supports_op(node, opset, shapes, input_dtypes, layouts),
+            KernelMatch::unsupported,
+        ) {
+            return matched;
         }
         if linear_spec::matches(node) {
             if let Err(error) = &self.hiprtc {
@@ -1121,6 +1194,14 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
 
     fn supports_node(&self, view: &GraphView<'_>, index: NodeIndex, opset: u64) -> KernelMatch {
         let node = view.node(index);
+        if self.governed.is_some() && crate::unsqueeze::matches(node) {
+            return match crate::unsqueeze::AxesProof::for_node(node, opset)
+                .and_then(|proof| proof.check(view.graph(), node))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN
             && view.graph().opset_import("") != Some(crate::ONNX_OPSET)
         {
@@ -1158,7 +1239,19 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         node: &Node,
         opset: u64,
     ) -> Result<Option<Box<dyn NodeRunState>>> {
-        if attention::matches(node) {
+        self.check_governed_leaf(node)?;
+        if let Some(state) = route(
+            node,
+            opset,
+            self.name(),
+            |node, opset| self.create_node_run_state(node, opset),
+            |reason| Err(EpError::KernelFailed(reason)),
+        ) {
+            return state;
+        }
+        if self.governed.is_some() && crate::unsqueeze::matches(node) {
+            crate::unsqueeze::AxesProof::for_node(node, opset)?;
+        } else if attention::matches(node) {
             attention::Spec::parse(node, opset)?;
         } else if rms_norm::matches(node) {
             rms_norm::Spec::parse(node, opset)?;
@@ -1202,8 +1295,22 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        self.check_governed_leaf(node)?;
         if self.masked_flash_graph {
             return Err(EpError::KernelFailed("AMD masked Flash graph-only factory must compile a closed masked FP16-cache Attention region; it never creates eager kernels".into()));
+        }
+        if let Some(kernel) = route(
+            node,
+            opset,
+            self.name(),
+            |node, opset| self.get_kernel(node, shapes, opset),
+            |reason| Err(EpError::KernelFailed(reason)),
+        ) {
+            return kernel;
+        }
+        if self.governed.is_some() && crate::unsqueeze::matches(node) {
+            return Ok(crate::unsqueeze::AxesProof::for_node(node, opset)?
+                .compile(self.hip.clone(), self.device));
         }
         if gather_spec::matches(node) {
             return Ok(Box::new(gather::Gather::new(
@@ -1404,6 +1511,9 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
     }
 
     fn allocate(&self, size: usize, alignment: usize) -> Result<DeviceBuffer> {
+        if let Some(memory) = &self.governed {
+            return memory.allocate(size, alignment, nxrt_memory_api::MemoryRole::Activation);
+        }
         if !alignment.is_power_of_two() {
             return Err(EpError::KernelFailed(format!(
                 "AMD GPU allocation alignment {alignment} is invalid; request a nonzero power of two"
@@ -1427,6 +1537,23 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         if buffer.is_borrowed() {
             return Ok(());
         }
+        if let Some(memory) = &self.governed {
+            if !buffer.bound_owner().is_some_and(|owner| {
+                owner.identity().binding().provider_context() == memory.context()
+            }) {
+                return Err(EpError::KernelFailed(
+                    "AMD GPU cannot release allocation from another binding; return it to its owning ROCm provider".into(),
+                ));
+            }
+            if let Ok(nxrt_ep_api::BoundBufferOwnership::Managed(owner)) =
+                buffer.into_bound_ownership()
+            {
+                return crate::memory::release_managed(*owner);
+            }
+            return Err(EpError::KernelFailed(
+                "AMD GPU governed release received an allocation without a managed owner; use storage allocated by the governed profile".into(),
+            ));
+        }
         if buffer.is_bound() {
             return Err(EpError::KernelFailed(
                 "AMD GPU cannot free a bound allocation; retire it through the allocator that supplied it".into(),
@@ -1435,6 +1562,47 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         // SAFETY: The native EP's DeviceBuffer contract requires returning the sole
         // owner to the same provider; borrowed and externally bound storage is excluded.
         unsafe { self.hip.free(buffer.into_raw()) }
+    }
+
+    fn provider_context_identity(&self) -> Option<nxrt_memory_api::ProviderContextIdentity> {
+        self.governed
+            .as_ref()
+            .map(crate::memory::GovernedMemory::context)
+    }
+
+    fn upload_sealed_constant_parts(
+        &self,
+        size: usize,
+        alignment: usize,
+        parts: &[(usize, &[u8])],
+    ) -> Result<Arc<dyn nxrt_ep_api::SealedDeviceAllocation>> {
+        self.governed
+            .as_ref()
+            .ok_or_else(|| {
+                EpError::KernelFailed(
+                    "AMD GPU sealed initializers require the host-governed Device profile".into(),
+                )
+            })?
+            .seal(size, alignment, parts)
+    }
+
+    fn allocate_workspace(
+        &self,
+        capacity: nxrt_ep_api::CapacityRange,
+        alignment: usize,
+        role: nxrt_memory_api::MemoryRole,
+    ) -> Result<nxrt_ep_api::WorkspaceAllocation> {
+        let size = usize::try_from(capacity.minimum()).map_err(|_| {
+            EpError::KernelFailed(format!(
+                "AMD GPU workspace minimum {} cannot fit usize; reduce tensor dimensions",
+                capacity.minimum(),
+            ))
+        })?;
+        let buffer = match &self.governed {
+            Some(memory) => memory.allocate(size, alignment, role),
+            None => self.allocate(size, alignment),
+        }?;
+        Ok(nxrt_ep_api::WorkspaceAllocation::new(buffer))
     }
 
     fn copy(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, bytes: usize) -> Result<()> {

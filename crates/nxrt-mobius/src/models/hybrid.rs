@@ -1,19 +1,20 @@
 //! Reusable multi-stream hybrid topology; sources, state ABI and public names
 //! belong to frontends/tasks. First computation policy is explicitly F32 over
 //! dense valid-token sequences (no implicit padded recurrent mask semantics).
+pub use crate::state::PleState;
 use crate::{
     MobiusError, Result,
-    builder::{Input, Module, OpBuilder, Parameter, Value},
+    builder::{GraphBuilder, Input, Module, OpBuilder, Parameter, Value},
     nn::{
-        ConditionedNGram, ConditionedNGramInputs, GatedDeltaMixer, GatedDeltaMixerConfig,
-        GatedDeltaMixerInputs, GatedDeltaMixerWeights, GatedResidual, GroupedRmsNorm,
-        HeadwiseGateProjection, IndexedSparseAttention, IndexedSparseAttentionConfig,
-        IndexedSparseAttentionInputs, Linear, PooledKeyIndexer, PooledKeyIndexerConfig,
-        PooledKeyIndexerInputs, PooledKeyIndexerWeights, RoutedWithShared, ScaleConvention,
-        StreamGeometry, StreamMixer, read_parameter_rows,
+        ConditionedNGram, GatedDeltaMixer, GatedDeltaMixerConfig, GatedDeltaMixerWeights,
+        GatedResidual, GroupedRmsNorm, HeadwiseGateProjection, IndexedAttentionCache,
+        IndexedSparseAttention, IndexedSparseAttentionConfig, IndexerStepInputs, Linear,
+        PooledKeyIndexer, PooledKeyIndexerConfig, PooledKeyIndexerWeights, RoutedWithShared,
+        ScaleConvention, StreamGeometry, StreamMixer, read_parameter_rows,
     },
+    state::{GatedDeltaState, QsaIndexHistory},
 };
-use nxrt_ir::{Attribute, DataType};
+use nxrt_ir::{Attribute, DataType, Dim};
 
 use super::hybrid_causal::HybridTaskGeometry;
 fn invalid(detail: impl std::fmt::Display) -> MobiusError {
@@ -203,11 +204,11 @@ impl IndexedMixer {
         cos: &Value,
         sin: &Value,
         counts: &Value,
-        state: IndexedState,
+        state: IndexedLayerState,
         contiguous_context: Option<(usize, &Value)>,
         fixed_positions: Option<&Value>,
         causal_mask: &mut Option<Value>,
-    ) -> Result<(Value, IndexedState, Option<IndexedDiagnostics>)> {
+    ) -> Result<(Value, IndexedLayerState, Option<IndexedDiagnostics>)> {
         let projected = self.query_gate.forward(op, hidden.clone())?;
         let query = self.query_norm.forward(op, projected.query)?;
         let key = self.key.forward(op, hidden.clone())?;
@@ -238,21 +239,17 @@ impl IndexedMixer {
                     op, positions, capacity,
                 )?),
             };
-            let [context, key, value] = self.attention.forward_fixed(
+            let (context, cache) = self.attention.forward_fixed(
                 op,
-                &query,
-                &key,
-                &value,
-                &state.key,
-                &state.value,
+                [&query, &key, &value],
+                state.cache.declared()?,
                 positions,
                 mask,
             )?;
             (
                 context,
-                IndexedState {
-                    key,
-                    value,
+                IndexedLayerState {
+                    cache: IndexedAttentionCache::Declared(cache),
                     ..state
                 },
                 None,
@@ -260,31 +257,24 @@ impl IndexedMixer {
         } else {
             let attention = self.attention.forward_with_context(
                 op,
-                IndexedSparseAttentionInputs {
-                    indexer: PooledKeyIndexerInputs {
-                        hidden,
-                        cos: cos.clone(),
-                        sin: sin.clone(),
-                        boundary_counts: counts.clone(),
-                        tail: state.tail,
-                        pooled_keys: state.pooled_keys,
-                    },
-                    query,
-                    key,
-                    value,
-                    past_key: state.key,
-                    past_value: state.value,
+                IndexerStepInputs {
+                    hidden,
+                    cos: cos.clone(),
+                    sin: sin.clone(),
+                    boundary_counts: counts.clone(),
+                    tail: state.index.tail,
+                    pooled_keys: state.index.pool,
                 },
+                [&query, &key, &value],
+                state.cache,
                 contiguous_context,
                 fixed_positions,
             )?;
             (
                 attention.context,
-                IndexedState {
-                    key: attention.present_key,
-                    value: attention.present_value,
-                    pooled_keys: attention.indexer_keys,
-                    tail: attention.indexer_tail,
+                IndexedLayerState {
+                    cache: attention.cache,
+                    index: attention.index,
                 },
                 Some(IndexedDiagnostics {
                     physical_indices: attention.physical_indices,
@@ -344,27 +334,37 @@ impl HybridMixer {
         }
     }
 }
-pub struct GatedDeltaState {
-    pub convolution: Value,
-    pub recurrent: Value,
-}
 pub struct IndexedState {
-    pub key: Value,
-    pub value: Value,
+    /// Task-declared feedback, or caller-owned K/V for standalone append graphs.
+    pub cache: IndexedAttentionCache,
     pub pooled_keys: Value,
     pub tail: Value,
 }
-pub enum MixerState {
+pub(super) struct IndexedLayerState {
+    pub(super) cache: IndexedAttentionCache,
+    pub(super) index: QsaIndexHistory,
+}
+
+pub enum MixerState<I = IndexedState> {
     GatedDelta(GatedDeltaState),
-    Indexed(IndexedState),
+    Indexed(I),
 }
-pub struct PleState {
-    pub token_history: Value,
-    pub convolution: Value,
-}
-pub struct HybridLayerState {
-    pub mixer: MixerState,
+
+pub struct HybridLayerState<I = IndexedState> {
+    pub mixer: MixerState<I>,
     pub ple: Option<PleState>,
+}
+
+impl<I> HybridLayerState<I> {
+    fn map_index<J>(self, map: impl FnOnce(I) -> J) -> HybridLayerState<J> {
+        HybridLayerState {
+            mixer: match self.mixer {
+                MixerState::GatedDelta(state) => MixerState::GatedDelta(state),
+                MixerState::Indexed(state) => MixerState::Indexed(map(state)),
+            },
+            ple: self.ple,
+        }
+    }
 }
 pub struct IndexedDiagnostics {
     pub physical_indices: Value,
@@ -469,18 +469,18 @@ impl HybridLayer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_indexed(
+    pub(super) fn forward_indexed(
         &self,
         op: &mut OpBuilder<'_>,
         hyper: Value,
         cos: &Value,
         sin: &Value,
         boundary_counts: &Value,
-        state: IndexedState,
+        state: IndexedLayerState,
         contiguous_context: Option<(usize, &Value)>,
         fixed_positions: Option<&Value>,
         causal_mask: &mut Option<Value>,
-    ) -> Result<(Value, IndexedState)> {
+    ) -> Result<(Value, IndexedLayerState)> {
         let residual = self.attention_residual.forward(op, hyper)?;
         let (mixed, next_state) = match &self.mixer.inner {
             Mixer::Indexed(module) => {
@@ -516,7 +516,7 @@ pub struct HybridBackbone {
     layers: Vec<HybridLayer>,
     head: StreamMixer,
 }
-pub struct HybridInputs {
+pub struct HybridInputs<I = IndexedState> {
     /// True text IDs, not physical-position placeholders.
     pub token_ids: Value,
     /// Actual shared mRoPE producer outputs [B or1,S,R].
@@ -524,20 +524,60 @@ pub struct HybridInputs {
     pub sin: Value,
     /// Actual full compression-mask boundaries, never RoPE positions.
     pub boundary_counts: Value,
-    pub states: Vec<HybridLayerState>,
+    pub states: Vec<HybridLayerState<I>>,
 }
-pub struct HybridOutputs {
+pub struct HybridOutputs<I = IndexedState> {
     pub hidden: Value,
     /// Pre-head multi-stream residual `[B, S, streams * hidden]` (consumed by Qwen4 Native MTP).
     pub stream_hidden: Value,
     /// Per-layer stream-mean `[B, S, hidden]` taps captured at each requested layer's input.
     pub tap_hiddens: Vec<(usize, Value)>,
-    pub states: Vec<HybridLayerState>,
+    pub states: Vec<HybridLayerState<I>>,
     pub diagnostics: Vec<HybridDiagnostics>,
     /// Per-layer raw step traces for zero-replay speculative verify rollback.
     pub verify_traces: Vec<HybridLayerVerifyTrace>,
 }
 impl HybridBackbone {
+    /// Declare a layer's gated-delta feedback, with convolution then matrix port names.
+    pub fn gated_delta_state_input(
+        &self,
+        graph: &mut GraphBuilder,
+        layer: usize,
+        group: &str,
+        ports: [(&str, &str); 2],
+        batch: Dim,
+    ) -> Result<GatedDeltaState> {
+        match self.layers.get(layer).map(|layer| &layer.mixer.inner) {
+            Some(Mixer::GatedDelta { module, .. }) => {
+                module.declare_state(graph, group, ports, Some(layer), batch)
+            }
+            _ => Err(invalid(format!(
+                "layer {layer} has no gated-delta mixer; declare feedback for a gated-delta layer"
+            ))),
+        }
+    }
+
+    /// Declare a layer's PLE feedback, with token IDs then convolution port names.
+    pub fn ple_state_input(
+        &self,
+        graph: &mut GraphBuilder,
+        layer: usize,
+        group: &str,
+        ports: [(&str, &str); 2],
+        batch: Dim,
+    ) -> Result<PleState> {
+        let module = self
+            .layers
+            .get(layer)
+            .and_then(|layer| layer.ple.as_ref())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "layer {layer} has no PLE; declare histories only for a layer with PLE"
+                ))
+            })?;
+        module.declare_state(graph, layer, group, ports, batch)
+    }
+
     pub(crate) fn layers(
         &self,
     ) -> impl ExactSizeIterator<Item = (bool, Option<&ConditionedNGram>)> {
@@ -584,7 +624,12 @@ impl HybridBackbone {
             head,
         })
     }
-    fn validate(&self, op: &OpBuilder<'_>, input: &HybridInputs, _fixed_cache: bool) -> Result<()> {
+    fn validate(
+        &self,
+        op: &OpBuilder<'_>,
+        input: &HybridInputs<IndexedLayerState>,
+        _fixed_cache: bool,
+    ) -> Result<()> {
         if input.states.len() != self.layers.len() {
             return Err(invalid("state vector must match every actual layer"));
         }
@@ -600,18 +645,16 @@ impl HybridBackbone {
         for state in &input.states {
             match &state.mixer {
                 MixerState::GatedDelta(s) => {
-                    op.type_info(&s.convolution)?;
-                    op.type_info(&s.recurrent)?;
+                    let (history, matrix) = s.operands();
+                    op.type_info(history)?;
+                    op.type_info(matrix)?;
                 }
                 MixerState::Indexed(s) => {
-                    for v in [&s.key, &s.value, &s.pooled_keys, &s.tail] {
+                    let [key, value] = s.cache.operands();
+                    for v in [key, value, s.index.pool.value(), s.index.tail.value()] {
                         op.type_info(v)?;
                     }
                 }
-            }
-            if let Some(s) = &state.ple {
-                op.type_info(&s.token_history)?;
-                op.type_info(&s.convolution)?;
             }
         }
         let ids = op
@@ -647,20 +690,21 @@ impl HybridBackbone {
         for (layer, state) in self.layers.iter().zip(&input.states) {
             match (&layer.mixer.inner, &state.mixer) {
                 (Mixer::GatedDelta { module, config }, MixerState::GatedDelta(state)) => {
+                    let (history, matrix) = state.operands();
                     tensor(
-                        &state.convolution,
+                        history,
                         DataType::Float32,
                         3,
                         Some(module.convolution_history_width() as i64),
                     )?;
                     tensor(
-                        &state.recurrent,
+                        matrix,
                         DataType::Float32,
                         4,
                         Some(config.core.value_width as i64),
                     )?;
-                    let conv = op.type_info(&state.convolution)?.expect("validated");
-                    let rec = op.type_info(&state.recurrent)?.expect("validated");
+                    let conv = op.type_info(history)?.expect("validated");
+                    let rec = op.type_info(matrix)?.expect("validated");
                     let channels = config.core.key_heads * config.core.key_width * 2
                         + config.core.value_heads * config.core.value_width;
                     if conv.shape[1].as_const() != Some(channels as i64)
@@ -674,28 +718,24 @@ impl HybridBackbone {
                 }
                 (Mixer::Indexed(module), MixerState::Indexed(state)) => {
                     let c = module.config;
-                    tensor(&state.key, DataType::Float32, 4, Some(c.head_width as i64))?;
+                    let [key, value] = state.cache.operands();
+                    tensor(key, DataType::Float32, 4, Some(c.head_width as i64))?;
+                    tensor(value, DataType::Float32, 4, Some(c.head_width as i64))?;
                     tensor(
-                        &state.value,
-                        DataType::Float32,
-                        4,
-                        Some(c.head_width as i64),
-                    )?;
-                    tensor(
-                        &state.pooled_keys,
+                        state.index.pool.value(),
                         DataType::Float32,
                         3,
                         Some(c.indexer.head_width as i64),
                     )?;
                     tensor(
-                        &state.tail,
+                        state.index.tail.value(),
                         DataType::Float32,
                         3,
                         Some((c.indexer.head_width + 2 * c.rotary_width) as i64),
                     )?;
-                    let key = op.type_info(&state.key)?.expect("validated");
-                    let value = op.type_info(&state.value)?.expect("validated");
-                    let tail = op.type_info(&state.tail)?.expect("validated");
+                    let key = op.type_info(key)?.expect("validated");
+                    let value = op.type_info(value)?.expect("validated");
+                    let tail = op.type_info(state.index.tail.value())?.expect("validated");
                     if key.shape != value.shape
                         || key.shape[1].as_const() != Some(c.kv_heads as i64)
                         || tail.shape[1].as_const() != Some(c.indexer.group_size as i64)
@@ -760,26 +800,7 @@ impl HybridBackbone {
             }
             match (&layer.ple, &state.ple) {
                 (None, None) => {}
-                (Some(module), Some(state)) => {
-                    tensor(
-                        &state.token_history,
-                        DataType::Int64,
-                        2,
-                        Some(module.token_history_width() as i64),
-                    )?;
-                    tensor(
-                        &state.convolution,
-                        DataType::Float32,
-                        3,
-                        Some(module.convolution_history_width() as i64),
-                    )?;
-                    let ty = op.type_info(&state.convolution)?.expect("validated");
-                    if ty.shape[1].as_const() != Some(self.geometry.width() as i64) {
-                        return Err(invalid(
-                            "PLE raw convolution state channels must match streams*hidden",
-                        ));
-                    }
-                }
+                (Some(module), Some(state)) => module.check_history(op, state, &ids.shape[0])?,
                 _ => {
                     return Err(invalid(
                         "PLE module needs both actual histories, and non-PLE layer accepts neither",
@@ -794,7 +815,49 @@ impl Module for HybridBackbone {
     type Inputs = HybridInputs;
     type Outputs = HybridOutputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: HybridInputs) -> Result<HybridOutputs> {
-        self.forward_with_context(op, input, None, None)
+        let next = self.forward_with_options(
+            op,
+            HybridInputs {
+                token_ids: input.token_ids,
+                cos: input.cos,
+                sin: input.sin,
+                boundary_counts: input.boundary_counts,
+                states: input
+                    .states
+                    .into_iter()
+                    .map(|layer| {
+                        layer.map_index(|state| IndexedLayerState {
+                            cache: state.cache,
+                            index: QsaIndexHistory::external(state.pooled_keys, state.tail),
+                        })
+                    })
+                    .collect(),
+            },
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+        )?;
+        Ok(HybridOutputs {
+            hidden: next.hidden,
+            stream_hidden: next.stream_hidden,
+            tap_hiddens: next.tap_hiddens,
+            states: next
+                .states
+                .into_iter()
+                .map(|layer| {
+                    layer.map_index(|state| IndexedState {
+                        cache: state.cache,
+                        pooled_keys: state.index.pool.value().clone(),
+                        tail: state.index.tail.value().clone(),
+                    })
+                })
+                .collect(),
+            diagnostics: next.diagnostics,
+            verify_traces: next.verify_traces,
+        })
     }
 }
 impl HybridBackbone {
@@ -812,56 +875,18 @@ impl HybridBackbone {
                 .iter()
                 .all(|attention| attention.all_groups_visible(ceiling))
     }
-    pub(crate) fn forward_with_context(
-        &self,
-        op: &mut OpBuilder<'_>,
-        input: HybridInputs,
-        contiguous_context: Option<(usize, &Value)>,
-        fixed_positions: Option<&Value>,
-    ) -> Result<HybridOutputs> {
-        self.forward_with_context_and_valid_prefix(
-            op,
-            input,
-            contiguous_context,
-            fixed_positions,
-            None,
-            None,
-        )
-    }
-
-    pub(crate) fn forward_with_context_and_valid_prefix(
-        &self,
-        op: &mut OpBuilder<'_>,
-        input: HybridInputs,
-        contiguous_context: Option<(usize, &Value)>,
-        fixed_positions: Option<&Value>,
-        valid_tokens: Option<&Value>,
-        valid_prefix: Option<crate::nn::GatedDeltaValidPrefix<'_>>,
-    ) -> Result<HybridOutputs> {
-        self.forward_with_options(
-            op,
-            input,
-            contiguous_context,
-            fixed_positions,
-            valid_tokens,
-            valid_prefix,
-            &[],
-            false,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_with_options(
+    pub(super) fn forward_with_options(
         &self,
         op: &mut OpBuilder<'_>,
-        input: HybridInputs,
+        input: HybridInputs<IndexedLayerState>,
         contiguous_context: Option<(usize, &Value)>,
         fixed_positions: Option<&Value>,
         valid_tokens: Option<&Value>,
         valid_prefix: Option<crate::nn::GatedDeltaValidPrefix<'_>>,
         tap_layers: &[usize],
         record_verify_trajectories: bool,
-    ) -> Result<HybridOutputs> {
+    ) -> Result<HybridOutputs<IndexedLayerState>> {
         self.validate(op, &input, fixed_positions.is_some())?;
         let embedding = op.with_scope("model/embed_tokens", |op| {
             read_parameter_rows(op, &self.embedding, &input.token_ids, DataType::Float32)
@@ -916,26 +941,17 @@ impl HybridBackbone {
                 let (ple, ple_conv_in) = match (&layer.ple, state.ple) {
                     (Some(module), Some(state)) => {
                         let result = op.with_scope("ple", |op| {
-                            module.forward_with_valid_tokens(
+                            module.forward_with_state(
                                 op,
-                                ConditionedNGramInputs {
-                                    hyper: hyper.clone(),
-                                    token_ids: input.token_ids.clone(),
-                                    token_history: state.token_history,
-                                    convolution_history: state.convolution,
-                                },
+                                hyper.clone(),
+                                input.token_ids.clone(),
+                                state,
                                 valid_tokens,
                             )
                         })?;
                         hyper = op.add(&hyper, &result.additive)?;
                         let conv_in = record_verify_trajectories.then_some(result.raw_conv_in);
-                        (
-                            Some(PleState {
-                                token_history: result.token_history,
-                                convolution: result.convolution_history,
-                            }),
-                            conv_in,
-                        )
+                        (Some(result.next), conv_in)
                     }
                     (None, None) => (None, None),
                     _ => return Err(invalid("private PLE state shape changed after preflight")),
@@ -949,11 +965,8 @@ impl HybridBackbone {
                             let result = op.with_scope("linear_attn", |op| {
                                 module.forward_with_options(
                                     op,
-                                    GatedDeltaMixerInputs {
-                                        hidden: residual.mixed,
-                                        convolution_history: Some(state.convolution),
-                                        recurrent_state: Some(state.recurrent),
-                                    },
+                                    residual.mixed,
+                                    &state,
                                     valid_prefix,
                                     record_verify_trajectories,
                                 )
@@ -962,10 +975,7 @@ impl HybridBackbone {
                             let conv_in = record_verify_trajectories.then_some(result.raw_qkv);
                             (
                                 result.output,
-                                MixerState::GatedDelta(GatedDeltaState {
-                                    convolution: result.convolution_history,
-                                    recurrent: result.recurrent_state,
-                                }),
+                                MixerState::GatedDelta(result.state),
                                 Some(HybridDiagnostics::GatedDelta {
                                     trajectory: result.trajectory,
                                 }),

@@ -268,8 +268,8 @@ mod error {
         #[error(
             "the heterogeneous executor cannot run this graph or API safely: \
              {placement_summary}. The first #603 execution slice supports fully-static, \
-             tensor-only acyclic graphs through ordinary run/run_outputs; unset \
-             NXRT_HETERO if you opted into mixed numeric placement"
+             tensor-only acyclic graphs through ordinary run/run_outputs; set \
+             NXRT_HETERO=0 to disable automatic mixed numeric placement"
         )]
         HeterogeneousExecutionUnsupported { placement_summary: String },
 
@@ -2108,16 +2108,15 @@ impl PreparationOptions {
         self,
         weights: &std::sync::Arc<nxrt_loader::WeightStore>,
         export: bool,
-    ) -> Option<nxrt_ir::graph_rewrite::PassContext> {
-        if self.level == OptimizationLevel::None {
-            return None;
-        }
+    ) -> nxrt_ir::graph_rewrite::PassContext {
         let mut ctx = nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(
             std::sync::Arc::new(nxrt_executor::WeightStoreInitializerResolver(
                 weights.clone(),
             )),
         );
-        if self.level == OptimizationLevel::Basic {
+        if self.level == OptimizationLevel::None {
+            ctx = ctx.with_required_only();
+        } else if self.level == OptimizationLevel::Basic {
             ctx = ctx.with_folding_only();
         }
         if export {
@@ -2126,7 +2125,7 @@ impl PreparationOptions {
         if export || self.conversion != OpsetConversionPolicy::Auto {
             ctx = ctx.with_preserved_opsets();
         }
-        Some(ctx)
+        ctx
     }
 }
 
@@ -2151,11 +2150,10 @@ fn prepare_cpu_graph(
             require_cuda: false,
         },
     )?;
-    if let Some(ctx) =
-        (PreparationOptions { level, conversion }).pass_context(weights, !allow_opset_bump)
-    {
-        order.primary.optimize_graph(graph, &ctx)?;
-    }
+    let ctx = (PreparationOptions { level, conversion }).pass_context(weights, !allow_opset_bump);
+    // Measure the session's constraints on the shared optional helper rather
+    // than the provider's own required conversion.
+    nxrt_ep_ops::optimize::standard(graph, &ctx, order.primary.as_ref())?;
     Ok(())
 }
 
@@ -2240,9 +2238,13 @@ fn changed_provider_decline(
         let claimed = source_claims
             .entry((index, std::ptr::from_ref(scope)))
             .or_insert_with(|| {
-                provider
-                    .claim_source_graph(scope, &initializers)
-                    .map(|nodes| nodes.into_iter().collect::<std::collections::HashSet<_>>())
+                nxrt_ep_api::SourceRegionClaim::query(provider, scope, &initializers)
+                    .map(|regions| {
+                        regions
+                            .into_iter()
+                            .flat_map(|region| region.node_ids)
+                            .collect::<std::collections::HashSet<_>>()
+                    })
                     .map_err(|error| error.to_string())
             });
         match claimed {
@@ -2674,8 +2676,8 @@ impl InferenceSession {
 
     /// Build a session from in-memory IR with explicitly ordered native providers.
     ///
-    /// The ordered path prefers a whole-graph provider. Numeric partitioning
-    /// still requires `NXRT_HETERO=1` and the supported static subset.
+    /// The ordered path prefers a whole-graph provider. Supported static graphs
+    /// can otherwise split across providers unless `NXRT_HETERO=0`.
     pub fn from_graph_with_providers(
         mut graph: nxrt_ir::Graph,
         weights: std::sync::Arc<nxrt_loader::WeightStore>,

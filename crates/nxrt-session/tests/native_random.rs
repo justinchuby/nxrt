@@ -2,6 +2,9 @@ use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, static_shape};
 use nxrt_loader::{Model, encode_model};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 
+#[path = "support/cpu_claim.rs"]
+mod cpu_claim;
+
 fn random_model(op: &str, version: u64, seed: Option<f32>, dtype: Option<DataType>) -> Vec<u8> {
     random_model_with_input(op, version, seed, dtype, DataType::Int32)
 }
@@ -13,6 +16,17 @@ fn random_model_with_input(
     dtype: Option<DataType>,
     input_dtype: DataType,
 ) -> Vec<u8> {
+    let graph = random_graph(op, version, seed, dtype, input_dtype);
+    encode_model(&Model::new(&graph)).expect("encode random-generator model")
+}
+
+fn random_graph(
+    op: &str,
+    version: u64,
+    seed: Option<f32>,
+    dtype: Option<DataType>,
+    input_dtype: DataType,
+) -> Graph {
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), version);
     let like = op.ends_with("Like");
@@ -44,7 +58,7 @@ fn random_model_with_input(
             .insert("shape".into(), Attribute::Ints(vec![64]));
     }
     graph.insert_node(node);
-    encode_model(&Model::new(&graph)).expect("encode random-generator model")
+    graph
 }
 
 fn cpu_session(bytes: &[u8]) -> Result<InferenceSession, Box<nxrt_session::SessionError>> {
@@ -133,17 +147,15 @@ fn native_random_cuda_session_advances_one_stream_across_shapes() {
 fn native_random_dtype_version_and_like_inheritance_are_validated() {
     let bf16 = Some(DataType::BFloat16);
     let model = |version| random_model("RandomNormal", version, Some(1.0), bf16);
-    let error = InferenceSession::builder()
-        .model_bytes(model(21))
-        .device(DevicePreference::Cpu)
-        .option("opset_conversion", "none")
-        .build()
-        .err()
-        .expect("BF16 before opset 22");
-    assert!(
-        error.to_string().contains("BF16 starting at opset 22"),
-        "{error}"
-    );
+    let reason = cpu_claim::first_decline(&random_graph(
+        "RandomNormal",
+        21,
+        Some(1.0),
+        bf16,
+        DataType::Int32,
+    ))
+    .expect("BF16 before opset 22");
+    assert!(reason.contains("BF16 starting at opset 22"), "{reason}");
     for opset in [21, 22] {
         let outputs = cpu_session(&model(opset)).unwrap().run(&[]).unwrap();
         assert_eq!(outputs[0].dtype, DataType::BFloat16);

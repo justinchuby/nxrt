@@ -1,19 +1,23 @@
 //! Shared RWKV-6 (`rwkv6`, `rwkv6qwen2`) and RWKV-7 (`rwkv7`, `arwkv7`)
 //! recurrent decoder builder emitting `ai.ggml::RwkvWkv6`,
-//! `ai.ggml::GatedLinearAttn`, and `ai.ggml::RwkvWkv7` with canonical fixed
-//! recurrent state ports (`past_state.{i}.rwkv_shift`, `past_state.{i}.rwkv_wkv`).
+//! `ai.ggml::GatedLinearAttn`, and `ai.ggml::RwkvWkv7` with graph-local typed
+//! feedback for the fixed `past_state.{i}.rwkv_shift` and `past_state.{i}.rwkv_wkv` ports.
 use super::{
     decoder::{BuiltModel, TaskOptions},
     dense::NormalizationKind,
 };
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Operator, Parameter, Value},
+    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::{LinearWeights, TensorBinding},
+    functional,
     nn::{Activation, LayerNorm, Linear, RmsNorm, read_parameter, read_parameter_rows},
-    state::{StateNames, coalesce_group},
+    state::{
+        coalesce_group,
+        rwkv::{RwkvWkvState, RwkvWkvUpdate},
+    },
 };
-use nxrt_ir::{Attribute, DataType, TensorData, ai_ggml};
+use nxrt_ir::{Attribute, DataType, TensorData};
 use nxrt_metadata::{DecoderAbi, SequenceInputKind};
 use std::collections::BTreeMap;
 
@@ -233,41 +237,6 @@ impl RwkvDecoder {
         op.reshape_to(&raw, &[-1])
     }
 
-    /// Shift sequence right by 1 along axis 1 using `prev_slot [B, 1, C]`,
-    /// returning `(x_prev [B, T, C], last_token [B, 1, C])`.
-    fn token_shift(
-        op: &mut OpBuilder<'_>,
-        prev_slot: &Value,
-        cur: &Value,
-    ) -> Result<(Value, Value)> {
-        let init_part = op.onnx(
-            "Slice",
-            &[
-                cur.into(),
-                Input::Ints(&[0]),
-                Input::Ints(&[-1]),
-                Input::Ints(&[1]),
-            ],
-            &[],
-        )?;
-        let x_prev = op.onnx(
-            "Concat",
-            &[prev_slot.into(), (&init_part).into()],
-            &[("axis", Attribute::Int(1))],
-        )?;
-        let last = op.onnx(
-            "Slice",
-            &[
-                cur.into(),
-                Input::Ints(&[-1]),
-                Input::Ints(&[i64::MAX]),
-                Input::Ints(&[1]),
-            ],
-            &[],
-        )?;
-        Ok((x_prev, last))
-    }
-
     fn apply_group_norm(
         &self,
         op: &mut OpBuilder<'_>,
@@ -296,13 +265,12 @@ impl RwkvDecoder {
         );
         let ones_v = op.constant(&ones)?;
         let zeros_v = op.constant(&zeros)?;
-        let normed = op.onnx(
-            "LayerNormalization",
-            &[(&grouped).into(), (&ones_v).into(), (&zeros_v).into()],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(64e-5)),
-            ],
+        let normed = functional::layer_norm_last_axis(
+            op,
+            &grouped,
+            (&ones_v).into(),
+            Some(&zeros_v),
+            64e-5,
         )?;
         let flat = op.reshape_to(&normed, &[0, 0, (heads * head_size) as i64])?;
         let w = self.read_1d(op, ln_w)?;
@@ -363,36 +331,18 @@ impl RwkvDecoder {
         // Allocate recurrent state ports for each layer.
         let mut past_states = Vec::with_capacity(self.def.layers.len());
         for (i, layer) in self.def.layers.iter().enumerate() {
-            let shift_slots = if layer.channel_mix.uses_shift() {
-                2usize
-            } else {
-                1usize
-            };
             let head_size = match &layer.time_mix {
                 RwkvTimeMix::V6(v) => v.head_size,
                 RwkvTimeMix::V7(v) => v.head_size,
             };
             let heads = self.def.hidden / head_size;
-            let mut bind = |role, shape| {
-                graph.fixed_model_state(
-                    StateNames {
-                        group: &format!("recurrent.{i}.{role}"),
-                        input: &format!("past_state.{i}.{role}"),
-                        output: &format!("present_state.{i}.{role}"),
-                    },
-                    i,
-                    shape,
-                )
-            };
-            let shift_in = bind(
-                "rwkv_shift",
-                vec![1.into(), shift_slots.into(), self.def.hidden.into()],
-            )?;
-            let wkv_in = bind(
-                "rwkv_wkv",
-                vec![1.into(), heads.into(), head_size.into(), head_size.into()],
-            )?;
-            past_states.push((shift_in, wkv_in));
+            past_states.push(graph.declare_rwkv_layer_state(
+                i,
+                self.def.hidden,
+                layer.channel_mix.uses_shift(),
+                heads,
+                head_size,
+            )?);
         }
 
         let mut present_states = Vec::with_capacity(self.def.layers.len());
@@ -400,24 +350,13 @@ impl RwkvDecoder {
 
         for (i, layer) in self.def.layers.iter().enumerate() {
             let (shift_in, wkv_in) = &past_states[i];
-            let (shift_in, wkv_in) = (shift_in.value(), wkv_in.value());
             let (next_x, shift_out, wkv_out, next_v_first) =
                 graph
                     .ops()
                     .with_scope(format!("rwkv/layers/{i}"), |lscope| {
-                        let att_shift = lscope.onnx(
-                            "Slice",
-                            &[
-                                shift_in.into(),
-                                Input::Ints(&[0]),
-                                Input::Ints(&[1]),
-                                Input::Ints(&[1]),
-                            ],
-                            &[],
-                        )?;
+                        let att_shift = shift_in.read_attention(lscope)?;
                         let att_norm = self.apply_norm(lscope, &layer.attn_norm, x.clone())?;
-                        let (x_prev_att, last_att) =
-                            Self::token_shift(lscope, &att_shift, &att_norm)?;
+                        let (x_prev_att, shift_pending) = att_shift.shift(lscope, &att_norm)?;
 
                         // 1. Time-Mix (RWKV6 / GLA / RWKV7)
                         let (tm_out, wkv_out, next_v_first) =
@@ -447,23 +386,8 @@ impl RwkvDecoder {
 
                         // 2. Channel-Mix / FFN
                         let (cm_out, shift_out) = if layer.channel_mix.uses_shift() {
-                            let ffn_shift = lscope.onnx(
-                                "Slice",
-                                &[
-                                    shift_in.into(),
-                                    Input::Ints(&[1]),
-                                    Input::Ints(&[2]),
-                                    Input::Ints(&[1]),
-                                ],
-                                &[],
-                            )?;
-                            let (x_prev_ffn, last_ffn) =
-                                Self::token_shift(lscope, &ffn_shift, &ffn_norm)?;
-                            let shift_next = lscope.onnx(
-                                "Concat",
-                                &[(&last_att).into(), (&last_ffn).into()],
-                                &[("axis", Attribute::Int(1))],
-                            )?;
+                            let (x_prev_ffn, shift_next) =
+                                shift_pending.finish_with_channel(lscope, &ffn_norm)?;
                             let out = lscope.with_scope("channel_mix", |s| {
                                 self.build_channel_mix(
                                     s,
@@ -477,7 +401,7 @@ impl RwkvDecoder {
                             let out = lscope.with_scope("ffn", |s| {
                                 self.build_channel_mix(s, &layer.channel_mix, &ffn_norm, None)
                             })?;
-                            (out, last_att)
+                            (out, shift_pending.finish_attention_only()?)
                         };
 
                         let mut out = lscope.add(&ffn_inp, &cm_out)?;
@@ -506,9 +430,8 @@ impl RwkvDecoder {
         })?;
 
         graph.output("logits", &logits)?;
-        for ((shift_in, wkv_in), (shift_out, wkv_out)) in past_states.iter().zip(present_states) {
-            graph.replace_model_state(shift_in, shift_out)?;
-            graph.replace_model_state(wkv_in, wkv_out)?;
+        for (past, present) in past_states.iter().zip(&present_states) {
+            graph.bind_rwkv_layer_state(past, present)?;
         }
 
         let (built_graph, authored) = graph.finish_component()?.into_parts();
@@ -556,8 +479,8 @@ impl RwkvDecoder {
         v6: &Rwkv6TimeMix,
         cur: &Value,
         x_prev: &Value,
-        wkv_in: &Value,
-    ) -> Result<(Value, Value)> {
+        wkv_in: &RwkvWkvState,
+    ) -> Result<(Value, RwkvWkvState)> {
         let h = self.def.hidden;
         let heads = h / v6.head_size;
         let sx = op.sub(x_prev, cur)?;
@@ -656,50 +579,31 @@ impl RwkvDecoder {
         let (y4, wkv_out) = if let Some(first_key) = &v6.first {
             let bonus_raw = read_parameter(op, &self.param(first_key)?, DataType::Float32)?;
             let bonus = op.reshape_to(&bonus_raw, &[heads as i64, v6.head_size as i64])?;
-            let mut outs = op.op_multi(
-                Operator {
-                    domain: ai_ggml::DOMAIN,
-                    name: ai_ggml::RWKV_WKV6,
-                    version: ai_ggml::VERSION,
-                    outputs: 2,
+            op.rwkv_wkv(
+                wkv_in,
+                RwkvWkvUpdate::V6 {
+                    key: &k4,
+                    value: &v4,
+                    receptance: &r4,
+                    bonus: &bonus,
+                    decay: &w4,
                 },
-                &[
-                    (&k4).into(),
-                    (&v4).into(),
-                    (&r4).into(),
-                    (&bonus).into(),
-                    (&w4).into(),
-                    wkv_in.into(),
-                ],
-                &[],
-            )?;
-            let state = outs.pop().unwrap();
-            let y = outs.pop().unwrap();
-            (y, state)
+            )?
         } else {
             // qrwkv: k = k * (1 - w), GatedLinearAttn(k, v, r, w, state, scale = head_size^-0.5)
             let kw = op.mul(&k4, &w4)?;
             k4 = op.sub(&k4, &kw)?;
             let scale = (v6.head_size as f32).powf(-0.5);
-            let mut outs = op.op_multi(
-                Operator {
-                    domain: ai_ggml::DOMAIN,
-                    name: ai_ggml::GATED_LINEAR_ATTN,
-                    version: ai_ggml::VERSION,
-                    outputs: 2,
+            op.rwkv_wkv(
+                wkv_in,
+                RwkvWkvUpdate::GatedLinear {
+                    key: &k4,
+                    value: &v4,
+                    receptance: &r4,
+                    decay: &w4,
+                    scale,
                 },
-                &[
-                    (&k4).into(),
-                    (&v4).into(),
-                    (&r4).into(),
-                    (&w4).into(),
-                    wkv_in.into(),
-                ],
-                &[("scale", Attribute::Float(scale))],
-            )?;
-            let state = outs.pop().unwrap();
-            let y = outs.pop().unwrap();
-            (y, state)
+            )?
         };
 
         let mut y = op.reshape_to(&y4, &[0, 0, h as i64])?;
@@ -722,9 +626,9 @@ impl RwkvDecoder {
         v7: &Rwkv7TimeMix,
         cur: &Value,
         x_prev: &Value,
-        wkv_in: &Value,
+        wkv_in: &RwkvWkvState,
         v_first: Option<&Value>,
-    ) -> Result<(Value, Value, Option<Value>)> {
+    ) -> Result<(Value, RwkvWkvState, Option<Value>)> {
         let h = self.def.hidden;
         let heads = h / v7.head_size;
         let has_gating = v7.g1.is_some() && v7.g2.is_some();
@@ -828,26 +732,17 @@ impl RwkvDecoder {
         let neg_kk4 = op.unary("Neg", &kk4)?;
         let kka4 = op.mul(&kk4, &a4)?;
 
-        let mut outs = op.op_multi(
-            Operator {
-                domain: ai_ggml::DOMAIN,
-                name: ai_ggml::RWKV_WKV7,
-                version: ai_ggml::VERSION,
-                outputs: 2,
+        let (y4, wkv_out) = op.rwkv_wkv(
+            wkv_in,
+            RwkvWkvUpdate::V7 {
+                receptance: &r4,
+                decay: &w4,
+                key: &k4,
+                value: &v4,
+                negative_normalized_key: &neg_kk4,
+                scaled_normalized_key: &kka4,
             },
-            &[
-                (&r4).into(),
-                (&w4).into(),
-                (&k4).into(),
-                (&v4).into(),
-                (&neg_kk4).into(),
-                (&kka4).into(),
-                wkv_in.into(),
-            ],
-            &[],
         )?;
-        let wkv_out = outs.pop().unwrap();
-        let y4 = outs.pop().unwrap();
 
         let mut y = op.reshape_to(&y4, &[0, 0, h as i64])?;
         if let Some((ln_w, ln_b)) = &v7.ln {

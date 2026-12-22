@@ -878,7 +878,7 @@ mod tests {
                 let mut node = NodeDesc::new(
                     "MatMul".into(),
                     String::new(),
-                    13,
+                    29,
                     CompileShapeSafety::Shapeless,
                 );
                 node.name = "same_name_in_both_branches".into();

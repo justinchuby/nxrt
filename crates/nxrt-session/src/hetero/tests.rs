@@ -31,12 +31,16 @@ use nxrt_loader::proto::onnx;
 
 use super::*;
 
+type ProbeLog = Arc<Mutex<Vec<(DeviceId, NodeId)>>>;
+
 /// A host-backed "accelerator" provider: it executes on the CPU but advertises a
 /// distinct, host-accessible logical device and only supports a fixed op set, so
 /// a graph must be split across it and the CPU EP.
 struct AcceleratorEp {
     inner: CpuExecutionProvider,
     allowed: Vec<&'static str>,
+    must_not_probe: Vec<&'static str>,
+    probes: Option<ProbeLog>,
     claim_only: Vec<&'static str>,
     device_sized: Vec<&'static str>,
     unavailable_kernel: bool,
@@ -50,6 +54,8 @@ impl AcceleratorEp {
         Self {
             inner,
             allowed,
+            must_not_probe: Vec::new(),
+            probes: None,
             claim_only: Vec::new(),
             device_sized: Vec::new(),
             unavailable_kernel: false,
@@ -82,6 +88,9 @@ impl ExecutionProvider for AcceleratorEp {
     fn device_id(&self) -> DeviceId {
         self.device
     }
+    fn supports_overridable_initializer_inputs(&self) -> bool {
+        self.inner.supports_overridable_initializer_inputs()
+    }
     fn initialize(&mut self, config: &EpConfig) -> EpResult<()> {
         self.inner.initialize(config)
     }
@@ -96,6 +105,14 @@ impl ExecutionProvider for AcceleratorEp {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
+        if let Some(probes) = &self.probes {
+            probes.lock().unwrap().push((self.device, op.id()));
+        }
+        assert!(
+            !self.must_not_probe.contains(&op.op_type.as_str()),
+            "lower-priority provider was asked about already selected {}",
+            op.op_type,
+        );
         if self.claim_only.contains(&op.op_type.as_str())
             || self.device_sized.contains(&op.op_type.as_str())
         {
@@ -697,6 +714,168 @@ fn fused_add_relu_model_bytes() -> Vec<u8> {
 }
 
 #[test]
+fn partition_assembly_keeps_assignments_without_leaf_admission() {
+    let graph = build_chain(&["Relu", "Abs", "Neg"]);
+    let nodes = graph.topological_order().unwrap();
+    let boundary = graph.node(nodes[1]).output_values().next().unwrap();
+    let providers = vec![accel_slot(0, vec![]), cpu_slot(1)];
+    let placement = HashMap::from([
+        (nodes[0], EpId(0)),
+        (nodes[1], EpId(0)),
+        (nodes[2], EpId(1)),
+    ]);
+
+    let plan = plan_assigned(graph, false, &providers, placement).unwrap();
+    assert_eq!(plan.partitions.len(), 2);
+    assert_eq!(plan.partitions[0].nodes, nodes[..2]);
+    assert_eq!(plan.partitions[0].outputs, [boundary]);
+    assert_eq!(plan.partitions[1].nodes, nodes[2..]);
+    assert_eq!(plan.partitions[1].inputs, [boundary]);
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(plan.transfers[0].value, boundary);
+}
+
+#[test]
+fn priority_placement_selects_provider_offers_before_querying_fallback() {
+    let graph = build_chain(&["Neg", "Relu", "Abs", "Neg"]);
+    let nodes = graph.topological_order().unwrap();
+    let probes = Arc::new(Mutex::new(Vec::new()));
+    let mut primary = AcceleratorEp::new(vec!["Relu", "Abs"]);
+    primary.probes = Some(probes.clone());
+    let primary_device = primary.device;
+    let mut fallback = AcceleratorEp::new(vec!["Relu", "Abs", "Neg"]);
+    fallback.device.index = 1;
+    fallback.probes = Some(probes.clone());
+    fallback.must_not_probe = vec!["Relu", "Abs"];
+    let fallback_device = fallback.device;
+    let providers = vec![
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: Arc::new(primary),
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: Arc::new(fallback),
+        },
+    ];
+    let PlacementDecision::Heterogeneous(plan) =
+        classify_placement(&graph, &providers, &OnnxLoadLimits::default()).unwrap()
+    else {
+        panic!("expected the uncovered Neg to be assigned to the fallback");
+    };
+    assert_eq!(plan.partitions[0].nodes, nodes[..1]);
+    assert_eq!(plan.partitions[0].ep, EpId(1));
+    assert_eq!(plan.partitions[1].nodes, nodes[1..3]);
+    assert_eq!(plan.partitions[1].ep, EpId(0));
+    assert_eq!(plan.partitions[2].nodes, nodes[3..]);
+    assert_eq!(plan.partitions[2].ep, EpId(1));
+    assert_eq!(
+        *probes.lock().unwrap(),
+        [
+            (primary_device, nodes[0]),
+            (primary_device, nodes[1]),
+            (primary_device, nodes[2]),
+            (primary_device, nodes[3]),
+            (fallback_device, nodes[0]),
+            (fallback_device, nodes[3]),
+        ],
+    );
+}
+
+#[test]
+fn selected_regions_must_cover_each_source_node_once() {
+    let graph = build_chain(&["Relu", "Abs"]);
+    let nodes = graph.topological_order().unwrap();
+    let first_output = graph.node(nodes[0]).output_values().next().unwrap();
+    let first = Partition {
+        ep: EpId(0),
+        device: DeviceId::cpu(),
+        nodes: vec![nodes[0]],
+        inputs: graph.inputs().to_vec(),
+        outputs: vec![first_output],
+    };
+    let second = Partition {
+        nodes: vec![nodes[1]],
+        inputs: vec![first_output],
+        outputs: graph.outputs().to_vec(),
+        ..first.clone()
+    };
+
+    let plan = plan_selected_regions(graph.clone(), false, vec![first.clone(), second]).unwrap();
+    assert_eq!(plan.partitions.len(), 2, "do not re-group selected regions");
+    let incomplete = plan_selected_regions(graph.clone(), false, vec![first.clone()]).unwrap_err();
+    assert!(incomplete.to_string().contains("no selected region covers"));
+    let conflicting = Partition {
+        ep: EpId(1),
+        ..first.clone()
+    };
+    let overlap = plan_selected_regions(graph, false, vec![first, conflicting]).unwrap_err();
+    assert!(overlap.to_string().contains("more than once"));
+}
+
+#[test]
+fn selected_regions_cannot_hide_cross_provider_edges() {
+    let graph = build_chain(&["Relu", "Abs"]);
+    let nodes = graph.topological_order().unwrap();
+    let boundary = graph.node(nodes[0]).output_values().next().unwrap();
+    let producer = Partition {
+        ep: EpId(0),
+        device: DeviceId::cpu(),
+        nodes: vec![nodes[0]],
+        inputs: graph.inputs().to_vec(),
+        outputs: vec![boundary],
+    };
+    let consumer = Partition {
+        ep: EpId(1),
+        device: DeviceId::new(DeviceType::Mlx, 0),
+        nodes: vec![nodes[1]],
+        inputs: vec![boundary],
+        outputs: graph.outputs().to_vec(),
+    };
+
+    let valid = plan_selected_regions(
+        graph.clone(),
+        false,
+        vec![consumer.clone(), producer.clone()],
+    )
+    .unwrap();
+    assert_eq!(valid.transfers.len(), 1);
+    assert_eq!(valid.transfers[0].value, boundary);
+    let omitted_input = Partition {
+        inputs: vec![],
+        ..consumer.clone()
+    };
+    let error = plan_selected_regions(graph.clone(), false, vec![producer.clone(), omitted_input])
+        .unwrap_err();
+    assert!(error.to_string().contains("missing from the input ports"));
+    let extra_input = Partition {
+        inputs: vec![boundary, graph.inputs()[0]],
+        ..consumer.clone()
+    };
+    let error = plan_selected_regions(graph.clone(), false, vec![producer.clone(), extra_input])
+        .unwrap_err();
+    assert!(error.to_string().contains("not read by this region"));
+    let omitted_graph_output = Partition {
+        outputs: vec![],
+        ..consumer.clone()
+    };
+    let error = plan_selected_regions(
+        graph.clone(),
+        false,
+        vec![producer.clone(), omitted_graph_output],
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("region #1 on EpId(1)"));
+    assert!(error.to_string().contains("missing from the output ports"));
+    let omitted_output = Partition {
+        outputs: vec![],
+        ..producer
+    };
+    let error = plan_selected_regions(graph, false, vec![omitted_output, consumer]).unwrap_err();
+    assert!(error.to_string().contains("missing from the output ports"));
+}
+
+#[test]
 fn pure_cpu_single_partition() {
     // Accelerator supports nothing; every node lands on the CPU EP as one
     // partition, with no cross-device transfers.
@@ -887,18 +1066,18 @@ fn mixed_plan_uses_one_legalized_graph_for_metadata_and_binding_diagnostics() {
         .allocate_device_binding_fixed_strides(
             String::new(),
             "y".into(),
-            DataType::Float16,
+            DataType::Float32,
             vec![1, 1, 1, 1],
             vec![1, 1, 1, 1],
         )
         .unwrap();
-    let unchanged = [0x00, 0x3c];
+    let unchanged = 1f32.to_le_bytes();
     binding.write_bytes(0, &unchanged).unwrap();
     let positions = 0_i64.to_le_bytes();
     let inputs = [
         (
             "past",
-            crate::HostTensorRef::new(DataType::Float16, &[1, 1, 2, 1], &[0; 4]).unwrap(),
+            crate::HostTensorRef::new(DataType::Float32, &[1, 1, 2, 1], &[0; 8]).unwrap(),
         ),
         (
             "positions",
@@ -920,7 +1099,7 @@ fn mixed_plan_uses_one_legalized_graph_for_metadata_and_binding_diagnostics() {
             .contains("terminal output 'y' from 'past' has no caller-sized compact declaration"),
         "{error}"
     );
-    assert_eq!(binding.read_bytes_range(0, 2).unwrap(), unchanged);
+    assert_eq!(binding.read_bytes_range(0, 4).unwrap(), unchanged);
 }
 
 #[test]
@@ -1259,6 +1438,14 @@ fn initializer_consumed_by_partition_and_returned_as_output_is_not_a_transfer() 
         plan.transfers.len(),
         1,
         "the initializer is attached to its partition, not planned as a transfer"
+    );
+    let mut missing_bias = plan.partitions.clone();
+    missing_bias[0].inputs.retain(|&id| id != bias);
+    let error = plan_selected_regions(graph.clone(), false, missing_bias).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("external value #{}", bias.0))
     );
     let mut executor = HeterogeneousExecutor::build(
         plan,
@@ -1688,6 +1875,93 @@ fn ordered_executor_splits_across_explicit_providers_and_cpu_only_when_enabled()
         single.run(&inputs).unwrap()[0].as_bytes(),
         expected[0].as_bytes()
     );
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "requires spawning a subprocess with an isolated environment"
+)]
+fn automatic_numeric_split_defaults_on_and_can_be_disabled() {
+    let exe = std::env::current_exe().unwrap();
+    for setting in [None, Some("0")] {
+        let mut command = std::process::Command::new(&exe);
+        command.args([
+            "--exact",
+            "hetero::tests::automatic_numeric_split_child",
+            "--ignored",
+        ]);
+        if let Some(setting) = setting {
+            command.env("NXRT_HETERO", setting);
+        } else {
+            command.env_remove("NXRT_HETERO");
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "placement subprocess with NXRT_HETERO={setting:?}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
+#[test]
+#[ignore = "run in an isolated environment by automatic_numeric_split_defaults_on_and_can_be_disabled"]
+fn automatic_numeric_split_child() {
+    let graph = build_chain(&["Relu", "Abs", "Neg"]);
+    let order = crate::ExecutionProviderOrder::new(accel_slot(0, vec!["Relu"]).provider)
+        .then(accel_slot(1, vec!["Abs"]).provider);
+    let tensor = Tensor::from_f32(&[4], &[-2., 1., -3., 4.]).unwrap();
+    let expected = reference(&graph, &[("x", &tensor)]);
+    let mut session = crate::InferenceSession::from_graph_with_providers(
+        graph.clone(),
+        weights(),
+        Path::new("."),
+        order,
+        Some(cpu_slot(2).provider),
+    )
+    .unwrap();
+    if std::env::var_os("NXRT_HETERO").is_none() {
+        let report = session.heterogeneous_placement_report().unwrap();
+        assert!(report.contains("3 partition(s)"));
+        assert!(report.contains("2 cross-provider transfer(s)"));
+    } else {
+        assert!(session.heterogeneous_placement_report().is_none());
+    }
+    let actual = session.run(&[("x", &tensor)]).unwrap();
+    assert_eq!(actual[0].as_bytes(), expected[0].as_bytes());
+
+    // Neither a kernel-sized boundary nor an overridable initializer can
+    // enter a split. The caller must still be able to run the whole CPU graph.
+    let mut mutable = graph.clone();
+    mutable.ir_version = Some(10);
+    mutable.set_initializer(
+        mutable.inputs()[0],
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![4],
+            vec![0; 16],
+        ))),
+    );
+    for (graph, mut cuda) in [
+        (graph, AcceleratorEp::device_sized(vec!["Relu"])),
+        (mutable, AcceleratorEp::new(vec!["Relu"])),
+    ] {
+        cuda.device = DeviceId::cuda(0);
+        let mut session = crate::InferenceSession::from_graph_with_provider(
+            graph,
+            weights(),
+            Path::new("."),
+            Arc::new(cuda),
+            Some(cpu_slot(1).provider),
+        )
+        .unwrap();
+        assert!(session.heterogeneous_placement_report().is_none());
+        assert_eq!(session.device_id(), DeviceId::cpu());
+        let actual = session.run(&[("x", &tensor)]).unwrap();
+        assert_eq!(actual[0].as_bytes(), expected[0].as_bytes());
+    }
 }
 
 #[test]
@@ -2584,9 +2858,9 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
     let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
     let feeds = [("x", &x)];
     let expected = reference(&graph, &feeds);
-    for (conversion, cpu_version) in [
-        (crate::OpsetConversionPolicy::Auto, 29),
-        (crate::OpsetConversionPolicy::None, 17),
+    for conversion in [
+        crate::OpsetConversionPolicy::Auto,
+        crate::OpsetConversionPolicy::None,
     ] {
         let plan = plan(&graph, &providers, &limits).unwrap();
         let mut exec = HeterogeneousExecutor::build_with_logging(
@@ -2609,7 +2883,7 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
         for partition in &exec.partitions {
             let candidate = partition.executor.graph();
             let version = if partition.partition.ep == EpId(1) {
-                cpu_version
+                29
             } else {
                 17
             };
@@ -2622,23 +2896,34 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
 }
 
 #[test]
-fn extracted_partitions_keep_model_metadata() {
-    let mut graph = Graph::new();
-    let x = graph.create_named_value("x", DataType::Float32, nxrt_ir::static_shape([2]));
-    let y = graph.create_named_value("y", DataType::Float32, nxrt_ir::static_shape([2]));
-    graph.add_input(x);
-    graph.add_output(y);
-    let node = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
+fn extracted_partitions_keep_port_order_and_model_metadata() {
+    let mut graph = build_chain(&["Relu"]);
+    let x = graph.outputs()[0];
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([4]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+    graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![y]));
+    graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(y)], vec![z]));
+    graph.set_outputs(vec![z, y]);
     nxrt_ir::packed_arithmetic::ArithmeticPreference::Q8.stamp_model_metadata(&mut graph);
-    let extraction = extract_subgraph(
-        &graph,
-        &Partition {
-            ep: EpId(0),
-            device: DeviceId::cpu(),
-            nodes: vec![node],
-            inputs: vec![x],
-            outputs: vec![y],
-        },
+    let providers = vec![accel_slot(0, vec!["Abs", "Neg"]), cpu_slot(1)];
+    let placement = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
+    let partition = placement
+        .partitions
+        .iter()
+        .find(|partition| partition.ep == EpId(0))
+        .unwrap();
+    assert_eq!(partition.outputs, [y, z]);
+    let extraction = extract_subgraph(&graph, partition);
+    assert_eq!(extraction.output_values, [y, z]);
+    let extracted = &extraction.graph;
+    let output_names: Vec<_> = extracted
+        .outputs()
+        .iter()
+        .map(|&id| extracted.value(id).name.as_deref().unwrap())
+        .collect();
+    assert_eq!(
+        output_names,
+        [subgraph_value_name(y), subgraph_value_name(z)]
     );
     assert_eq!(
         nxrt_ir::packed_arithmetic::ArithmeticPreference::from_model_metadata(

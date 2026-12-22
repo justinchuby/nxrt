@@ -1471,6 +1471,22 @@ mod certification_tests {
             ..TensorRef::absent()
         }
     }
+    fn topk_node(output: &str, k: i64) -> NodeDesc {
+        let mut topk = node("TopK", &["scores", "k"], output);
+        let payload =
+            std::sync::Arc::new(crate::host_bytes::HostBytes::from(k.to_ne_bytes().to_vec()));
+        topk.inputs[1].source = Src::Initializer;
+        topk.inputs[1].constant = true;
+        topk.inputs[1].init = Some(crate::engine::InitData {
+            data: payload.as_ptr().cast(),
+            dtype: INT64,
+            shape: vec![1],
+            count: 1,
+            owned: Some(payload),
+        });
+        topk
+    }
+
     fn node(op: &str, inputs: &[&str], output: &str) -> NodeDesc {
         let mut node = NodeDesc::new(
             op.into(),
@@ -1614,9 +1630,7 @@ mod certification_tests {
 
     #[test]
     fn device_routes_reflections_require_immutable_literals_and_live_extent() {
-        let mut topk = node("TopK", &["scores"], "values");
-        topk.since_version = 1;
-        topk.ints.insert("k".into(), 2);
+        let mut topk = topk_node("values", 2);
         topk.outputs.push(OutRef {
             name: "indices".into(),
             external: false,
@@ -1660,9 +1674,7 @@ mod certification_tests {
     fn device_route_hidden_score_dependencies_allow_safe_regional_capture() {
         // Scores are otherwise private to a potentially compilable prefix. A regional split
         // must not hide them from the packed consumer's runtime expert-extent check.
-        let mut topk = node("TopK", &["scores"], "values");
-        topk.since_version = 1;
-        topk.ints.insert("k".into(), 8);
+        let mut topk = topk_node("values", 8);
         topk.outputs.push(OutRef {
             name: "indices".into(),
             external: false,
@@ -1872,10 +1884,7 @@ mod certification_tests {
                 array,
             );
         }
-        let mut topk = node("TopK", &["scores"], "top_values");
-        topk.since_version = 1;
-        topk.ints
-            .extend([("axis".into(), -1), ("k".into(), i64::from(topk_slots))]);
+        let mut topk = topk_node("top_values", i64::from(topk_slots));
         topk.outputs.push(OutRef {
             name: "top_indices".into(),
             external: false,
@@ -2110,10 +2119,7 @@ mod certification_tests {
         let mut nodes = Vec::new();
         if grouped {
             nodes.push(node("Identity", &["raw_scores"], "scores"));
-            let mut topk = node("TopK", &["scores"], "top_values");
-            topk.since_version = 1;
-            topk.ints
-                .extend([("axis".into(), -1), ("k".into(), i64::from(selections))]);
+            let mut topk = topk_node("top_values", i64::from(selections));
             topk.outputs.push(OutRef {
                 name: "indices".into(),
                 external: false,
@@ -2487,9 +2493,7 @@ mod certification_tests {
 
     #[test]
     fn regional_packed_mutable_dependencies_cover_private_refs_and_preserve_fallback() {
-        let mut topk = node("TopK", &["scores"], "values");
-        topk.since_version = 1;
-        topk.ints.insert("k".into(), 2);
+        let mut topk = topk_node("values", 2);
         topk.outputs.push(OutRef {
             name: "indices".into(),
             external: false,

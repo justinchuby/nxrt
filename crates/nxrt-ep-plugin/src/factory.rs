@@ -33,10 +33,10 @@ pub struct ExportedFactory {
     pub version_cstr: CString,
     /// Constructor that produces a fresh EP instance.
     pub constructor: Box<dyn Fn() -> Box<dyn ExecutionProvider> + Send + Sync>,
-    /// Optional kernel registry entries for type-constraint advertisement.
-    /// When non-empty, `create_ep` builds an ORT kernel registry so that ORT
-    /// routes f16/bf16 (and other typed) nodes to this EP.
+    /// Type constraints used for claim and compile validation and, unless
+    /// disabled by the factory, ORT kernel registry advertisement.
     pub kernel_registry_entries: Vec<crate::ep::KernelRegistryEntry>,
+    advertise_kernel_registry: bool,
     operator_exclusions: crate::ep::OperatorExclusions,
     /// Device support configuration for generalized enumeration.
     pub device_support: DeviceSupport,
@@ -214,6 +214,7 @@ fn build_factory(
         version_cstr,
         constructor,
         kernel_registry_entries: Vec::new(),
+        advertise_kernel_registry: true,
         operator_exclusions: &[],
         device_support: DeviceSupport::cpu_only(),
         bound_hardware_vendor: None,
@@ -572,6 +573,17 @@ pub unsafe fn exclude_operators(
     let exported = unsafe { &mut *factory.cast::<ExportedFactory>() };
     exported.operator_exclusions = exclusions;
     apply_operator_exclusions(&mut exported.kernel_registry_entries, exclusions);
+}
+
+/// Keep the factory's dtype constraints private to graph admission and
+/// compilation. The resulting EP does not expose `GetKernelRegistry`.
+///
+/// # Safety
+/// The factory must come from this module and must not yet be exposed to ORT
+/// or have built any EP instances.
+pub unsafe fn disable_kernel_registry_advertisement(factory: *mut ort::OrtEpFactory) {
+    let exported = unsafe { &mut *factory.cast::<ExportedFactory>() };
+    exported.advertise_kernel_registry = false;
 }
 
 /// Outcome of the explicit shared-EP teardown attempted by
@@ -1147,7 +1159,7 @@ unsafe extern "C" fn factory_create_ep(
                 false
             };
         let registry_outcome = crate::ep::build_ort_kernel_registry(
-            if compile_only {
+            if compile_only || !exported.advertise_kernel_registry {
                 &[]
             } else {
                 &exported.kernel_registry_entries

@@ -22,9 +22,19 @@ include growing and indexed KV, read-only encoder KV, LinearAttention with
 optional per-step matrices, chronological causal convolution history, forward
 RNN/GRU/LSTM carries, raw caller-owned Philox blocks, and single-stream audio
 framing. Fixed KV write offsets control `TensorScatter`, while separately
-declared valid lengths control which keys attention reads. LSTM H and C are
-bound together. No stateful component can export the experimental
+declared valid lengths control which keys attention reads. Standard sequential
+gated-delta layers bind the causal-convolution history and grouped Float32
+LinearAttention matrix successors as one replacement group, including an empty
+history for kernel width one. Sequential Mamba layers likewise bind convolution
+history and the gated (not gated-delta) LinearAttention matrix together. DSA
+Mamba-2 keeps its separately declared ports under the existing coalesced state
+group. Decision graphs still supply explicit zero Mamba state without publishing
+feedback ports. LSTM H and C are bound together. No stateful
+component can export the experimental
 `pkg.nxrt.state` wire profile yet.
+
+Sparse indexer history appends new index keys along the sequence axis. The
+same full key tensor feeds scoring and the declared history output.
 
 Audio framing starts at sample zero with fixed positive width and hop
 (`hop <= width`). End-of-stream is explicit, and the final incomplete frame can

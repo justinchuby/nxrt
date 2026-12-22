@@ -7,10 +7,11 @@ use fixture::{SyntheticQwen4Fixture, TOKENS};
 use nxrt_ir::DataType;
 use nxrt_loader::{KeyedWeightFile, gguf_index};
 use nxrt_metadata::{
-    ComponentImplementation, DecoderAbi, LiteralValue, ScalarValue, SequenceInputKind, StateUpdate,
-    TensorDimension, TokenFacts,
+    ComponentImplementation, DecoderAbi, LiteralValue, ScalarValue, SequenceInputKind,
+    StateAliasing, StateUpdate, TensorDimension, TokenFacts,
 };
 use nxrt_mobius::metadata;
+use nxrt_mobius::models::hybrid_causal::HybridExportExtras;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_gguf_importer as gguf;
 use onnx_gguf_importer::BuildOptions;
@@ -233,6 +234,49 @@ fn run_with_qsa_profiles(
         }),
         !fixed_qsa && !fixed_sparse_qsa
     );
+    for (role, producer) in [
+        (
+            "pooled",
+            if fixed_sparse_qsa {
+                "ScatterElements"
+            } else {
+                "Where"
+            },
+        ),
+        ("tail", "Squeeze"),
+    ] {
+        let group = abi
+            .state_groups
+            .iter()
+            .find(|group| group.name.ends_with(&format!(".{role}")));
+        if fixed_qsa {
+            assert!(group.is_none(), "fixed-dense QSA has no {role} feedback");
+            continue;
+        }
+        let group = group.expect("QSA declares a separate replacement group");
+        assert_eq!(group.update, Some(StateUpdate::Replace));
+        assert_eq!(group.aliasing, StateAliasing::Forbidden);
+        let [port] = group.ports.as_slice() else {
+            panic!("QSA {role} group needs exactly one feedback port");
+        };
+        assert_eq!(port.contract.dtype, "float32");
+        let output = built
+            .graph
+            .outputs()
+            .iter()
+            .map(|&id| built.graph.value(id))
+            .find(|value| value.name.as_deref() == Some(port.output.as_str()))
+            .expect("feedback is a graph output");
+        let node = built
+            .graph
+            .node(output.producer().expect("feedback has a producer"));
+        assert_eq!(node.op_type, producer, "QSA {role} feedback producer");
+        if role == "tail" {
+            let selected = built.graph.value(node.inputs()[0].unwrap());
+            let gather = built.graph.node(selected.producer().unwrap());
+            assert_eq!(gather.op_type, "Gather", "tail must select a raw group");
+        }
+    }
     let pairs = abi
         .state_groups
         .iter()
@@ -512,6 +556,181 @@ fn qwen4exp_fixed_qsa_matches_growing_cache_across_prefill_and_decode() {
             );
         }
     }
+}
+
+#[test]
+fn qwen4exp_padded_prefix_preserves_gated_delta_and_ple_feedback_and_verify_traces() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("actual.gguf");
+    std::fs::write(&path, SyntheticQwen4Fixture::new().single_file()).unwrap();
+    let source = admitted_source::open(&path);
+    let group = nxrt_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
+    let options = BuildOptions {
+        context_limit: std::num::NonZeroUsize::new(5),
+        ..options()
+    };
+    let resolved = gguf::resolve(&group, options, None).unwrap();
+    let build = |valid_tokens_input| {
+        let built = resolved
+            .build_with_hybrid_extras(
+                options.sequence_source,
+                nxrt_mobius::builder::Limits {
+                    max_nodes: options.max_nodes,
+                    max_inline_bytes: options.max_inline_bytes,
+                },
+                None,
+                valid_tokens_input,
+                true,
+                false,
+                HybridExportExtras {
+                    export_verify_trajectories: true,
+                    ..HybridExportExtras::default()
+                },
+            )
+            .unwrap();
+        let abi = built.decoder_abi();
+        let session = InferenceSession::builder()
+            .model_graph_with_keyed_weights(
+                built.graph,
+                vec![KeyedWeightFile::gguf_source(source.clone())],
+            )
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        (session, abi)
+    };
+    let (mut reference, abi) = build(None);
+    let (mut masked, _) = build(Some("valid_tokens"));
+    let call = |session: &mut InferenceSession,
+                state: &BTreeMap<String, Tensor>,
+                start: usize,
+                end: usize,
+                valid: Option<i64>| {
+        let len = end - start;
+        let ids = Tensor::from_i64(&[1, len], &TOKENS[start..end]).unwrap();
+        let positions =
+            Tensor::from_i64(&[1, len], &(start as i64..end as i64).collect::<Vec<_>>()).unwrap();
+        let valid = valid.map(|n| Tensor::from_i64(&[1], &[n]).unwrap());
+        let mut inputs = vec![("input_ids", &ids), ("position_ids", &positions)];
+        inputs.extend(state.iter().map(|(name, value)| (name.as_str(), value)));
+        if let Some(valid) = &valid {
+            inputs.push(("valid_tokens", valid));
+        }
+        let outputs = session.run(&inputs).unwrap();
+        assert_eq!(outputs.len(), session.outputs().len());
+        session
+            .outputs()
+            .iter()
+            .map(|p| p.name.clone())
+            .zip(outputs)
+            .collect::<BTreeMap<_, _>>()
+    };
+    let warm = call(&mut reference, &seed(&abi), 0, 1, None);
+    let carried = abi
+        .state_groups
+        .iter()
+        .flat_map(|group| &group.ports)
+        .map(|port| (port.input.clone(), warm[&port.output].clone()))
+        .collect();
+    const ACCEPTED: usize = 2;
+    const BUCKET: usize = 4;
+    let short = call(&mut reference, &carried, 1, 1 + ACCEPTED, None);
+    let padded = call(&mut masked, &carried, 1, 1 + BUCKET, Some(ACCEPTED as i64));
+    // Different chunk lengths can select different CPU arithmetic paths.
+    let assert_close = |name: &str, actual: &[f32], expected: &[f32]| {
+        assert_eq!(actual.len(), expected.len(), "{name}");
+        for (i, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                actual.is_finite()
+                    && expected.is_finite()
+                    && (actual - expected).abs() <= 1e-7 + 1e-6 * expected.abs(),
+                "{name}[{i}]: {actual} != {expected}"
+            );
+        }
+    };
+    let history = "present_state.0.gdn_conv";
+    let matrix = "present_state.0.gdn_recurrent";
+    assert_eq!(short[history].shape, [1, 16, 1]);
+    assert_eq!(short[matrix].shape, [1, 4, 2, 2]);
+    for name in [history, matrix] {
+        assert_eq!(padded[name].shape, short[name].shape, "{name}");
+        assert_close(name, &padded[name].to_vec_f32(), &short[name].to_vec_f32());
+    }
+    let trajectory = "verify_gdn_trajectory.0";
+    let raw = "verify_gdn_conv_in.0";
+    let ple_raw = "verify_ple_conv_in.0";
+    assert_eq!(short[trajectory].shape, [1, ACCEPTED, 4, 2, 2]);
+    assert_eq!(short[raw].shape, [1, ACCEPTED, 16]);
+    assert_eq!(short[ple_raw].shape, [1, ACCEPTED, 8]);
+    for name in ["logits", "last_hidden_state", trajectory, raw, ple_raw] {
+        let mut shape = short[name].shape.clone();
+        assert_eq!(shape[1], ACCEPTED, "{name}");
+        shape[1] = BUCKET;
+        assert_eq!(padded[name].shape, shape, "{name}");
+        let expected = short[name].to_vec_f32();
+        let actual = padded[name].to_vec_f32();
+        assert!(!expected.is_empty(), "{name}");
+        assert_close(name, &actual[..expected.len()], &expected);
+    }
+    let final_matrix = padded[matrix].to_vec_f32();
+    let trace = padded[trajectory].to_vec_f32();
+    let rows = trace.chunks_exact(final_matrix.len()).collect::<Vec<_>>();
+    assert_eq!(rows.len(), BUCKET);
+    assert_ne!(
+        rows[0], final_matrix,
+        "the second accepted step must advance"
+    );
+    assert_eq!(rows[ACCEPTED - 1], final_matrix);
+    for row in &rows[ACCEPTED..] {
+        assert_eq!(
+            *row, final_matrix,
+            "unaccepted steps must leave the matrix unchanged"
+        );
+    }
+    // The fixture retains one raw sample per channel. The last evaluated row
+    // differs from the last accepted row, so retaining the full tail cannot pass.
+    let history = padded[history].to_vec_f32();
+    let raw = padded[raw].to_vec_f32();
+    let channels = history.len();
+    assert_eq!(history, raw[(ACCEPTED - 1) * channels..ACCEPTED * channels]);
+    assert_ne!(history, raw[(BUCKET - 1) * channels..]);
+
+    let tokens = "present_state.0.ple_tokens";
+    assert_eq!(short[tokens].shape, [1, 2]);
+    assert_eq!(padded[tokens].shape, short[tokens].shape);
+    assert_eq!(short[tokens].to_vec_i64(), TOKENS[1..1 + ACCEPTED]);
+    assert_eq!(padded[tokens].to_vec_i64(), TOKENS[1..1 + ACCEPTED]);
+    assert_ne!(padded[tokens].to_vec_i64(), TOKENS[BUCKET - 1..1 + BUCKET]);
+
+    let conv = "present_state.0.ple_conv";
+    let channels = padded[ple_raw].shape[2];
+    assert_eq!(padded[conv].shape, [1, channels, 3]);
+    assert_eq!(padded[conv].shape, short[conv].shape);
+    let past_conv = carried["past_state.0.ple_conv"].to_vec_f32();
+    let padded_raw = padded[ple_raw].to_vec_f32();
+    let padded_conv = padded[conv].to_vec_f32();
+    assert_close(conv, &padded_conv, &short[conv].to_vec_f32());
+    for c in 0..channels {
+        let history = &padded_conv[3 * c..3 * c + 3];
+        assert_eq!(
+            history,
+            [
+                past_conv[3 * c + 2],
+                padded_raw[c],
+                padded_raw[channels + c],
+            ]
+        );
+    }
+    assert!(
+        (0..channels).any(|c| padded_conv[3 * c + 2] != padded_raw[(BUCKET - 1) * channels + c])
+    );
 }
 
 #[test]

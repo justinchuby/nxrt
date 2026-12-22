@@ -232,6 +232,7 @@ fn opt_linear(t: &BTreeMap<String, TensorBinding>, stem: &str) -> Option<LinearW
     Some(LinearWeights {
         weight: w,
         bias: t.contains_key(&b).then_some(b),
+        scale: None,
     })
 }
 

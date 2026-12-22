@@ -11,11 +11,12 @@ mod opset;
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use nxrt_ep_api::{
-    CaptureSupport, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, Kernel, KernelMatch,
+    CaptureSupport, DeviceBuffer, DeviceGraphOwner, DeviceGraphResource, DeviceGraphSlot,
+    DeviceGraphToken, EpConfig, EpError, ExecutionProvider, Fence, Kernel, KernelMatch,
     Result as EpResult, TensorMetadata, TensorMut, TensorView, ViewOutput,
     executor_artifacts::ExecutorArtifactGeneration, executor_artifacts::ExecutorArtifactPending,
     executor_artifacts::ExecutorArtifactPolicy, executor_artifacts::ExecutorArtifactReadinessEpoch,
@@ -28,9 +29,7 @@ use nxrt_ir::{
     TensorLayout, ValueId, WeightRef, static_shape,
 };
 use nxrt_loader::{Model, encode_model};
-use nxrt_session::{
-    DeviceGraphCaptureResult, InferenceSession, OpsetVersion, SessionError, Tensor, WarmupShape,
-};
+use nxrt_session::{DeviceGraphCaptureResult, InferenceSession, SessionError, Tensor, WarmupShape};
 use nxrt_shape_inference::{InferenceRegistry, MAX_SHAPE_DATA_ELEMS, MergePolicy};
 
 // This synthetic name must remain unregistered so unsupported-op error tests cannot go stale.
@@ -159,6 +158,8 @@ struct HostDownloadCountingEp {
     fake_device_graph: bool,
     graph_capturing: Arc<AtomicBool>,
     graph_installed: Arc<AtomicBool>,
+    graph_token: Mutex<Option<DeviceGraphToken>>,
+    next_graph_generation: AtomicU64,
     graph_segment_replays: Arc<AtomicUsize>,
     graph_fast_replays: Arc<AtomicUsize>,
 }
@@ -184,6 +185,8 @@ impl HostDownloadCountingEp {
             fake_device_graph: false,
             graph_capturing: Arc::new(AtomicBool::new(false)),
             graph_installed: Arc::new(AtomicBool::new(false)),
+            graph_token: Mutex::new(None),
+            next_graph_generation: AtomicU64::new(1),
             graph_segment_replays: Arc::new(AtomicUsize::new(0)),
             graph_fast_replays: Arc::new(AtomicUsize::new(0)),
         }
@@ -636,7 +639,14 @@ impl ExecutionProvider for HostDownloadCountingEp {
         self.cpu.sync()
     }
 
-    fn begin_device_graph_capture(&self, kernels: &[&dyn Kernel]) -> EpResult<()> {
+    fn begin_owned_device_graph_capture(
+        &self,
+        owner: DeviceGraphOwner,
+        slot: DeviceGraphSlot,
+        continuation: Option<DeviceGraphToken>,
+        kernels: &[&dyn Kernel],
+        resources: Vec<DeviceGraphResource>,
+    ) -> EpResult<DeviceGraphToken> {
         if !self.fake_device_graph {
             return Err(EpError::KernelFailed(
                 "test provider device graph capture is disabled".to_string(),
@@ -650,10 +660,20 @@ impl ExecutionProvider for HostDownloadCountingEp {
             !self.graph_capturing.swap(true, Ordering::SeqCst),
             "capture cannot begin twice"
         );
-        Ok(())
+        assert!(continuation.is_none() && resources.is_empty());
+        let mut current = self.graph_token.lock().unwrap();
+        assert!(current.is_none(), "retire the previous installation first");
+        let token = DeviceGraphToken::new(
+            owner,
+            slot,
+            self.next_graph_generation.fetch_add(1, Ordering::Relaxed),
+        );
+        *current = Some(token);
+        Ok(token)
     }
 
-    fn end_device_graph_capture(&self) -> EpResult<()> {
+    fn end_owned_device_graph_capture(&self, token: DeviceGraphToken) -> EpResult<()> {
+        assert_eq!(*self.graph_token.lock().unwrap(), Some(token));
         assert!(
             self.graph_capturing.swap(false, Ordering::SeqCst),
             "capture must be active before it ends"
@@ -662,32 +682,48 @@ impl ExecutionProvider for HostDownloadCountingEp {
         Ok(())
     }
 
-    fn abort_device_graph_capture(&self) -> EpResult<()> {
+    fn abort_owned_device_graph_capture(&self, token: DeviceGraphToken) -> EpResult<()> {
+        assert_eq!(*self.graph_token.lock().unwrap(), Some(token));
         self.graph_capturing.store(false, Ordering::SeqCst);
         Ok(())
     }
 
-    fn replay_device_graph(&self) -> EpResult<()> {
+    fn replay_owned_device_graph(&self, token: DeviceGraphToken) -> EpResult<()> {
         assert!(
-            self.graph_installed.load(Ordering::SeqCst),
+            self.has_owned_device_graph(token)?,
             "fast replay requires an installed graph"
         );
         self.graph_fast_replays.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
-    fn replay_device_graph_segment(&self, index: usize) -> EpResult<()> {
+    fn replay_owned_device_graph_segment(
+        &self,
+        token: DeviceGraphToken,
+        index: usize,
+    ) -> EpResult<()> {
         assert_eq!(index, 0, "single-graph capture installs one segment");
         assert!(
-            self.graph_installed.load(Ordering::SeqCst),
+            self.has_owned_device_graph(token)?,
             "segment replay requires an installed graph"
         );
         self.graph_segment_replays.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
-    fn reset_device_graph(&self) -> EpResult<bool> {
+    fn reset_owned_device_graph(&self, token: DeviceGraphToken) -> EpResult<bool> {
+        let mut current = self.graph_token.lock().unwrap();
+        if *current != Some(token) {
+            return Ok(false);
+        }
+        assert!(!self.graph_capturing.load(Ordering::SeqCst));
+        *current = None;
         Ok(self.graph_installed.swap(false, Ordering::SeqCst))
+    }
+
+    fn has_owned_device_graph(&self, token: DeviceGraphToken) -> EpResult<bool> {
+        Ok(*self.graph_token.lock().unwrap() == Some(token)
+            && self.graph_installed.load(Ordering::SeqCst))
     }
 }
 
@@ -1596,7 +1632,7 @@ fn op_shaped(
 #[test]
 fn unsupported_op_error_is_actionable() {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let x = input(&mut graph, "x", DataType::Float32, &[1]);
     let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
     let mut node = Node::new(NodeId(0), UNSUPPORTED_OP_SENTINEL, vec![Some(x)], vec![y]);
@@ -1611,16 +1647,37 @@ fn unsupported_op_error_is_actionable() {
     assert!(message.contains(UNSUPPORTED_OP_SENTINEL), "{message}");
     assert!(message.contains("ai.onnx"), "{message}");
     assert!(message.contains("unsupported_activation"), "{message}");
-    assert!(message.contains("opset 17"), "{message}");
+    assert!(message.contains("opset 29"), "{message}");
     assert!(message.contains("cpu_ep"), "{message}");
     assert!(
         message.contains(&format!(
-            "no handler for ai.onnx::{UNSUPPORTED_OP_SENTINEL} at opset 17"
+            "no handler for ai.onnx::{UNSUPPORTED_OP_SENTINEL} at opset 29"
         )),
         "{message}"
     );
     assert!(message.contains("add a claim+handler"), "{message}");
     assert!(message.contains("To fix:"), "{message}");
+}
+
+#[test]
+fn unconvertible_operator_reports_the_required_conversion() {
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 17);
+    let x = input(&mut graph, "x", DataType::Float32, &[1]);
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
+    let mut node = Node::new(NodeId(0), UNSUPPORTED_OP_SENTINEL, vec![Some(x)], vec![y]);
+    node.name = "unsupported_activation".to_string();
+    graph.insert_node(node);
+    graph.add_output(y);
+
+    let message = match InferenceSession::from_graph(graph) {
+        Err(err) => err.to_string(),
+        Ok(_) => panic!("an operator without an upgrade path unexpectedly built"),
+    };
+    assert!(message.contains("cpu_ep"), "{message}");
+    assert!(message.contains("opset 29"), "{message}");
+    assert!(message.contains(UNSUPPORTED_OP_SENTINEL), "{message}");
+    assert!(message.contains("unsupported_activation"), "{message}");
 }
 
 #[test]
@@ -1745,31 +1802,29 @@ fn session_topk_bfloat16_auto_upgrades_before_opset_24() {
 }
 
 #[test]
-fn too_new_kernel_is_declined_at_claim_time_with_actionable_reason() {
+fn too_new_kernel_is_declined_with_actionable_reason() {
     let error = match InferenceSession::from_graph(standard_gelu_graph(19)) {
         Err(error) => error,
         Ok(_) => panic!("opset-19 standard Gelu must be declined"),
     };
+    // The CPU provider must convert to its own version before claiming, and
+    // Gelu cannot exist at 19, so conversion reports the fix.
+    let message = error.to_string();
+    assert!(message.contains("cpu_ep"), "{message}");
+    assert!(
+        message.contains("Gelu was introduced at opset 20"),
+        "{message}"
+    );
+    assert!(message.contains("declare opset 20 or newer"), "{message}");
 
-    match error {
-        SessionError::UnsupportedOp {
-            op_type,
-            domain,
-            opset,
-            reason,
-            ..
-        } => {
-            assert_eq!(op_type, "Gelu");
-            assert_eq!(domain, "ai.onnx");
-            assert_eq!(opset, OpsetVersion::Known(19));
-            assert!(
-                reason.contains("no handler for ai.onnx::Gelu at opset 19"),
-                "{reason}"
-            );
-            assert!(reason.contains("registers Gelu since opset 20"), "{reason}");
-        }
-        other => panic!("expected actionable UnsupportedOp, got {other}"),
-    }
+    let graph = standard_gelu_graph(19);
+    let node = graph.nodes().values().next().unwrap();
+    let cpu = CpuExecutionProvider::new().unwrap();
+    let shapes = [static_shape([2])];
+    let dtypes = [DataType::Float32];
+    let claim = |opset| cpu.supports_op(node, opset, &shapes, &dtypes, &[]);
+    assert!(!claim(19).is_supported());
+    assert!(claim(20).is_supported());
 }
 
 #[test]

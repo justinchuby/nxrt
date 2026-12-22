@@ -8,10 +8,11 @@ use fixture::{SyntheticQwen4Fixture, TOKENS};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{KeyedWeightFile, gguf_index};
 use nxrt_mobius::{
-    builder::{GraphBuilder, Input, Limits, Module, Parameter, Value},
+    builder::{GraphBuilder, Input, Limits, Module, Parameter},
     component::TensorBinding,
     models::hybrid::*,
     nn::*,
+    state::GatedDeltaState,
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::collections::BTreeMap;
@@ -286,11 +287,40 @@ fn graph_builder() -> GraphBuilder {
         max_inline_bytes: 1 << 20,
     })
 }
+fn gdn_input(model: &HybridBackbone, g: &mut GraphBuilder) -> GatedDeltaState {
+    model
+        .gated_delta_state_input(
+            g,
+            0,
+            "gdn",
+            [("gconv", "next_gconv"), ("grecurrent", "next_grecurrent")],
+            1.into(),
+        )
+        .unwrap()
+}
+
+fn ple_input(model: &HybridBackbone, g: &mut GraphBuilder) -> PleState {
+    model
+        .ple_state_input(
+            g,
+            0,
+            "ple",
+            [
+                ("ple_tokens", "next_ple_tokens"),
+                ("ple_conv", "next_ple_conv"),
+            ],
+            1.into(),
+        )
+        .unwrap()
+}
+
 fn input_edges(
     g: &mut GraphBuilder,
     s: usize,
     old: usize,
     state: &BTreeMap<&str, StateValue>,
+    gdn: GatedDeltaState,
+    ple: PleState,
 ) -> HybridInputs {
     let ids = g
         .input("ids", DataType::Int64, vec![1usize.into(), s.into()])
@@ -318,6 +348,9 @@ fn input_edges(
         .unwrap();
     let mut values = BTreeMap::new();
     for (&name, value) in state {
+        if matches!(name, "gconv" | "grecurrent" | "ple_tokens" | "ple_conv") {
+            continue;
+        }
         values.insert(
             name,
             g.input(
@@ -335,19 +368,15 @@ fn input_edges(
         boundary_counts: counts,
         states: vec![
             HybridLayerState {
-                mixer: MixerState::GatedDelta(GatedDeltaState {
-                    convolution: values["gconv"].clone(),
-                    recurrent: values["grecurrent"].clone(),
-                }),
-                ple: Some(PleState {
-                    token_history: values["ple_tokens"].clone(),
-                    convolution: values["ple_conv"].clone(),
-                }),
+                mixer: MixerState::GatedDelta(gdn),
+                ple: Some(ple),
             },
             HybridLayerState {
                 mixer: MixerState::Indexed(IndexedState {
-                    key: values["key"].clone(),
-                    value: values["value"].clone(),
+                    cache: IndexedAttentionCache::Tensors([
+                        values["key"].clone(),
+                        values["value"].clone(),
+                    ]),
                     pooled_keys: values["pooled"].clone(),
                     tail: values["tail"].clone(),
                 }),
@@ -355,30 +384,6 @@ fn input_edges(
             },
         ],
     }
-}
-fn output_states(outputs: HybridOutputs) -> Vec<(&'static str, Value)> {
-    let mut values = vec![("hidden", outputs.hidden)];
-    for state in outputs.states {
-        match state.mixer {
-            MixerState::GatedDelta(s) => {
-                values.push(("gconv", s.convolution));
-                values.push(("grecurrent", s.recurrent));
-            }
-            MixerState::Indexed(s) => {
-                values.extend([
-                    ("key", s.key),
-                    ("value", s.value),
-                    ("pooled", s.pooled_keys),
-                    ("tail", s.tail),
-                ]);
-            }
-        }
-        if let Some(s) = state.ple {
-            values.push(("ple_tokens", s.token_history));
-            values.push(("ple_conv", s.convolution));
-        }
-    }
-    values
 }
 fn lower(
     model: &HybridBackbone,
@@ -388,21 +393,45 @@ fn lower(
     state: &BTreeMap<&str, StateValue>,
 ) -> (Graph, Vec<&'static str>) {
     let mut g = graph_builder();
-    let inputs = input_edges(&mut g, s, old, state);
+    let gdn = gdn_input(model, &mut g);
+    let ple = ple_input(model, &mut g);
+    let inputs = input_edges(&mut g, s, old, state, gdn.clone(), ple.clone());
     let outputs = model.forward(&mut g.ops(), inputs).unwrap();
     let logits = Linear::new(parameter(f, "token_embd.weight"), None, DataType::Float32)
         .unwrap()
         .forward(&mut g.ops(), outputs.hidden.clone())
         .unwrap();
-    let mut values = output_states(outputs);
-    values.push(("logits", logits));
-    let names = values.iter().map(|x| x.0).collect();
-    // Carried inputs and task outputs have distinct ABI names. Numerical
-    // observation aliases below remain stable and independent of that wiring.
-    for (name, value) in values {
-        g.output(&format!("next_{name}"), &value).unwrap();
+    g.output("next_hidden", &outputs.hidden).unwrap();
+    let mut names = vec!["hidden"];
+    for state in outputs.states {
+        match state.mixer {
+            MixerState::GatedDelta(s) => {
+                g.gated_delta_state_output(&gdn, &s).unwrap();
+                names.extend(["gconv", "grecurrent"]);
+            }
+            MixerState::Indexed(s) => {
+                let IndexedAttentionCache::Tensors([key, value]) = s.cache else {
+                    panic!("standalone hybrid lowering must return standalone K/V tensors");
+                };
+                for (name, value) in [
+                    ("key", key),
+                    ("value", value),
+                    ("pooled", s.pooled_keys),
+                    ("tail", s.tail),
+                ] {
+                    g.output(&format!("next_{name}"), &value).unwrap();
+                    names.push(name);
+                }
+            }
+        }
+        if let Some(s) = state.ple {
+            g.ple_state_output(&ple, &s).unwrap();
+            names.extend(["ple_tokens", "ple_conv"]);
+        }
     }
-    (g.finish().unwrap(), names)
+    g.output("next_logits", &logits).unwrap();
+    names.push("logits");
+    (g.finish_component().unwrap().into_parts().0, names)
 }
 struct Execution {
     hidden: Vec<f32>,
@@ -606,7 +635,9 @@ fn hybrid_backbone_late_foreign_state_refuses_before_any_graph_node_or_parameter
         max_nodes: 1,
         max_inline_bytes: 0,
     });
-    let mut input = input_edges(&mut g, 1, 0, &state);
+    let gdn = gdn_input(&model, &mut g);
+    let ple = ple_input(&model, &mut g);
+    let mut input = input_edges(&mut g, 1, 0, &state, gdn, ple);
     let ids = input.token_ids.clone();
     let mut foreign = graph_builder();
     let bad = foreign
@@ -625,14 +656,13 @@ fn hybrid_backbone_late_foreign_state_refuses_before_any_graph_node_or_parameter
         Err(e) => e,
     };
     assert!(error.to_string().contains("different graph"), "{error:#}");
-    let identity = g
-        .ops()
+    // Both the one available node slot and the first parameter name must
+    // still be free; the rejected call has no successor to finalize.
+    g.ops()
         .onnx("Identity", &[Input::Value(&ids)], &[])
         .unwrap();
-    g.output("healthy", &identity).unwrap();
-    let graph = g.finish().unwrap();
-    assert_eq!(graph.nodes().len(), 1);
-    assert!(graph.initializers().is_empty());
+    g.input("token_embd.weight", DataType::Float32, vec![1.into()])
+        .unwrap();
     // Same reusable model still lowers the complete actual state/parameter graph.
     let _ = lower(&model, &fixture, 1, 0, &initial());
 }

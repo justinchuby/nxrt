@@ -101,6 +101,115 @@ fn append_once_two_readers_and_feedback_match_two_native_invocations() {
 }
 
 #[test]
+fn kv_causal_attention_matches_direct_attention_graph_and_checks_lineage() -> Result<()> {
+    let build = |typed, window: Option<&SlidingWindowMask>, update| -> Result<_> {
+        let mut g = builder();
+        let tokens = g.symbol("tokens")?;
+        let past = g.symbol("past")?;
+        let declare = |g: &mut GraphBuilder, past| match update {
+            KvUpdate::Append => g.kv_input("test.kv", 7, spec(), past),
+            KvUpdate::UnboundedAppend => g.decoder_kv_input("test.kv", 7, spec(), past, false),
+            KvUpdate::Local { roles } => g.local_kv_input("test.kv", 7, spec(), past, roles),
+            KvUpdate::Indexed => unreachable!("fixture declares only Attention feedback"),
+        };
+        let cache = declare(&mut g, past)?;
+        let query = g.input("q", DataType::Float32, vec![1.into(), tokens, 2.into()])?;
+        let key = g.input("k", DataType::Float32, vec![1.into(), tokens, 1.into()])?;
+        let value = g.input("v", DataType::Float32, vec![1.into(), tokens, 1.into()])?;
+        let total = g.symbol("total")?;
+        let mask = g.input(
+            "mask",
+            DataType::Bool,
+            vec![1.into(), 1.into(), 1.into(), total],
+        )?;
+        let mut attrs = vec![
+            ("is_causal", Attribute::Int(1)),
+            ("q_num_heads", Attribute::Int(2)),
+            ("kv_num_heads", Attribute::Int(1)),
+            ("scale", Attribute::Float(0.5)),
+            ("qk_matmul_output_mode", Attribute::Int(2)),
+        ];
+        if let Some(window) = window {
+            attrs.push(("left_window_size", Attribute::Int(window.left_extent())));
+        }
+        let (context, scores) = if typed {
+            let mut other = builder();
+            let other_past = other.symbol("past")?;
+            let foreign = declare(&mut other, other_past)?;
+            let qkv = [&query, &key, &value];
+            let error = g
+                .ops()
+                .kv_causal_attention(&foreign, qkv, Some(&mask), &attrs, true, window)
+                .unwrap_err();
+            assert!(error.to_string().contains("different graph"));
+            if matches!(update, KvUpdate::Local { .. }) {
+                let error = g
+                    .ops()
+                    .kv_causal_attention(&cache, qkv, Some(&mask), &attrs, true, None)
+                    .unwrap_err();
+                assert!(error.to_string().contains("requires its attention window"));
+            }
+            let (context, next, scores) =
+                g.ops()
+                    .kv_causal_attention(&cache, qkv, Some(&mask), &attrs, true, window)?;
+            g.kv_output(&cache, &next)?;
+            (context, scores.expect("fourth Attention output"))
+        } else {
+            let [past_key, past_value] = cache.operands();
+            let [context, key, value, scores] = g
+                .ops()
+                .onnx_multi(
+                    "Attention",
+                    4,
+                    &[
+                        (&query).into(),
+                        (&key).into(),
+                        (&value).into(),
+                        (&mask).into(),
+                        past_key.into(),
+                        past_value.into(),
+                    ],
+                    &attrs,
+                )?
+                .try_into()
+                .expect("context, present key/value and scores");
+            let (key, value) = if matches!(update, KvUpdate::Local { .. }) {
+                let window = window.expect("local reference requires a window");
+                let mut op = g.ops();
+                (
+                    window.retain_cache(&mut op, &key)?,
+                    window.retain_cache(&mut op, &value)?,
+                )
+            } else {
+                (key, value)
+            };
+            g.bind(&cache.edge, &cache.edge.successor([key, value]))?;
+            (context, scores)
+        };
+        g.output("context", &context)?;
+        g.output("scores", &scores)?;
+        Ok(g.finish_component()?.into_parts())
+    };
+    let encode =
+        |graph: &Graph| nxrt_loader::encode_model(&nxrt_loader::Model::new(graph)).unwrap();
+    // The mask window is intentionally wider than the cache's declared bound.
+    let window = SlidingWindowMask::new(11)?;
+    for (window, update) in [
+        (None, KvUpdate::Append),
+        (Some(&window), KvUpdate::Append),
+        (Some(&window), KvUpdate::UnboundedAppend),
+        (Some(&window), KvUpdate::Local { roles: true }),
+        (Some(&window), KvUpdate::Local { roles: false }),
+    ] {
+        let (typed, typed_groups) = build(true, window, update)?;
+        let (raw, raw_groups) = build(false, window, update)?;
+        assert_eq!(typed_groups, raw_groups);
+        assert_eq!(encode(&typed), encode(&raw));
+    }
+    Ok(())
+}
+
+#[test]
 fn state_binding_rejects_foreign_stale_and_conflicting_edges() {
     let mut g = builder();
     let left = g.rng_input("left", "left", "next_left").unwrap();
@@ -149,6 +258,121 @@ fn state_binding_rejects_foreign_stale_and_conflicting_edges() {
         err.to_string()
             .contains("group \"right\" has no feedback producer")
     );
+}
+
+#[test]
+fn indexer_feedback_publishes_the_same_full_keys_consumed_by_the_graph() -> Result<()> {
+    let mut g = builder();
+    let past = g.symbol("past_tokens")?;
+    let tokens = g.symbol("tokens")?;
+    let mut declare = |group, input, output, layer| {
+        g.indexer_history(
+            StateNames {
+                group,
+                input,
+                output,
+            },
+            layer,
+            1.into(),
+            past,
+            NonZeroUsize::new(4).unwrap(),
+            NonZeroUsize::new(8).unwrap(),
+        )
+    };
+    let left = declare("indexer.0", "past_left", "present_left", 0)?;
+    let right = declare("indexer.1", "past_right", "present_right", 1)?;
+    let keys = g.input("keys", DataType::Float32, vec![1.into(), tokens, 4.into()])?;
+    let mut op = g.ops();
+    let left_next = op.append_indexer_keys(&left, &keys)?;
+    let right_next = op.append_indexer_keys(&right, &keys)?;
+    let read = op.unary("Neg", left_next.keys())?;
+    g.output("read", &read)?;
+    assert!(
+        g.indexer_history_output(&right, &left_next)
+            .unwrap_err()
+            .to_string()
+            .contains("same declaration")
+    );
+    g.indexer_history_output(&left, &left_next)?;
+    g.indexer_history_output(&right, &right_next)?;
+
+    let (graph, _) = g.finish_component()?.into_parts();
+    let [past_left, _, keys] = graph.inputs() else {
+        panic!("expected both declared histories and new keys")
+    };
+    let [read, present_left, _] = graph.outputs() else {
+        panic!("expected the reader and both feedback outputs")
+    };
+    let read = graph.node(graph.value(*read).producer().unwrap());
+    assert_eq!(read.inputs(), [Some(*present_left)]);
+    let append = graph.node(graph.value(*present_left).producer().unwrap());
+    assert_eq!(append.op_type, "Concat");
+    assert_eq!(append.attr("axis").and_then(Attribute::as_int), Some(1));
+    assert_eq!(append.inputs(), [Some(*past_left), Some(*keys)]);
+    Ok(())
+}
+
+#[test]
+fn audio_downsample_feedback_preserves_the_raw_tail_and_its_lineage() -> Result<()> {
+    let mut g = builder();
+    let input = g.input("samples", DataType::Float32, vec![1.into(); 4])?;
+    let mut history = |group, input, output, layer, kernel| {
+        g.audio_downsample_history_input(
+            StateNames {
+                group,
+                input,
+                output,
+            },
+            layer,
+            1,
+            1,
+            kernel,
+            2,
+        )
+    };
+    let overlap = history("overlap", "past", "present", 0, 4)?;
+    let empty = history("empty", "past_empty", "present_empty", 1, 2)?;
+    let mut op = g.ops();
+    let (combined, next) = op.audio_downsample_history(&overlap, &input)?;
+    let (_, next_empty) = op.audio_downsample_history(&empty, &input)?;
+    assert!(
+        g.audio_downsample_history_output(&empty, &next)
+            .unwrap_err()
+            .to_string()
+            .contains("same declaration")
+    );
+    g.output("combined", &combined)?;
+    g.audio_downsample_history_output(&overlap, &next)?;
+    g.audio_downsample_history_output(&empty, &next_empty)?;
+    let (graph, _) = g.finish_component()?.into_parts();
+    let output = session(graph)
+        .run(&[
+            (
+                "samples",
+                &Tensor::from_f32(&[1, 1, 1, 1], &[-0.0]).unwrap(),
+            ),
+            (
+                "past",
+                &Tensor::from_f32(&[1, 1, 1, 2], &[1.5, -2.25]).unwrap(),
+            ),
+            (
+                "past_empty",
+                &Tensor::zeros(DataType::Float32, vec![1, 1, 1, 0]).unwrap(),
+            ),
+        ])
+        .unwrap();
+    assert_eq!(output[0].to_vec_f32(), [1.5, -2.25, -0.0]);
+    assert_eq!(
+        output[1]
+            .try_as_slice_f32()
+            .unwrap()
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>(),
+        [(-2.25_f32).to_bits(), (-0.0_f32).to_bits()]
+    );
+    assert_eq!(output[2].shape, [1, 1, 1, 0]);
+    Ok(())
 }
 
 #[test]

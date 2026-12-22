@@ -1,3 +1,4 @@
+use nxrt_ir::Attribute;
 use nxrt_metadata::ShapeRecurrence;
 
 // Authored finite matrices make the optional-stage residual formula independent
@@ -465,6 +466,43 @@ fn optional_dense_stages_keep_sparse_original_cache_ids_and_match_full_native_ar
                         },
                     )
                     .unwrap();
+                    let graph = &built.graph;
+                    assert_eq!(graph.opset_imports().len(), 1);
+                    assert_eq!(graph.opset_import(""), Some(29));
+                    let attentions = graph
+                        .nodes()
+                        .iter()
+                        .filter(|(_, node)| node.domain().is_empty() && node.op_type == "Attention")
+                        .map(|(_, node)| node)
+                        .collect::<Vec<_>>();
+                    assert_eq!(attentions.len(), 2);
+                    for (node, layer) in attentions.into_iter().zip([0, 3]) {
+                        assert_eq!(node.inputs().len(), 6);
+                        assert!(node.inputs()[..3].iter().all(Option::is_some));
+                        assert_eq!(node.inputs()[3], None);
+                        assert_eq!(node.outputs().len(), 3);
+                        assert!(node.outputs()[0].is_some());
+                        assert_eq!(node.attributes.len(), 3);
+                        for (name, value) in
+                            [("is_causal", 1), ("q_num_heads", 2), ("kv_num_heads", 1)]
+                        {
+                            assert!(matches!(node.attr(name), Some(Attribute::Int(n)) if *n == value));
+                        }
+                        for (index, role) in ["key", "value"].into_iter().enumerate() {
+                            let past = node.inputs()[index + 4].unwrap();
+                            let present = node.outputs()[index + 1].unwrap();
+                            assert!(graph.inputs().contains(&past));
+                            assert!(graph.outputs().contains(&present));
+                            assert_eq!(
+                                graph.value(past).name.as_ref().unwrap(),
+                                &format!("past_key_values.{layer}.{role}")
+                            );
+                            assert_eq!(
+                                graph.value(present).name.as_ref().unwrap(),
+                                &format!("present.{layer}.{role}")
+                            );
+                        }
+                    }
                     let built = runtime_cache::apply(built, dtype);
                     let abi = built.decoder_abi();
                     if !embeds {
@@ -484,9 +522,16 @@ fn optional_dense_stages_keep_sparse_original_cache_ids_and_match_full_native_ar
                             "past_key_values.3.value"
                         ]
                     );
+                    assert_eq!(
+                        abi.kv_outputs.as_ref().unwrap(),
+                        &["present.0.key", "present.0.value", "present.3.key", "present.3.value"]
+                    );
                     for port in ports {
                         if embeds {
-                            assert!(port.initializer.is_none());
+                            assert_eq!(
+                                port.initializer.as_ref().unwrap().contract.shape[2],
+                                nxrt_metadata::TensorDimension::Fixed(0)
+                            );
                             assert_eq!(port.recurrence, ShapeRecurrence::Invariant);
                         } else {
                             assert_eq!(port.maximum_extent, Some(built.max_sequence_length));
