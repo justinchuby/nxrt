@@ -83,8 +83,7 @@ pub(crate) const SLOT_COUNT: usize = 8;
 /// Shortest adaptive spin window a worker will hold a core for before parking.
 ///
 /// Not zero: a worker that parks the instant a region ends pays a futex wake on
-/// the next one, and the measured cost of that is the entire problem (§26.1 of
-/// `docs/benchmarks/2026-08-15-cpu-ep-vs-ort-attention-moe.md`: a 20 µs gap
+/// the next one, and the measured cost of that is the entire problem (a 20 µs gap
 /// between regions took an isolated elementwise region from 67 µs to 226 µs).
 const MIN_SPIN: Duration = Duration::from_micros(20);
 
@@ -1811,7 +1810,7 @@ mod tests {
 
     #[test]
     fn back_to_back_dispatches_are_caught_by_the_spin_window() {
-        // The §26.1 regime: many regions microseconds apart. Workers should
+        // The back-to-back dispatch regime: many regions microseconds apart. Workers should
         // catch them by spinning, not by a futex round trip per region.
         let pool = TaskPool::new(4);
         for _ in 0..2000 {

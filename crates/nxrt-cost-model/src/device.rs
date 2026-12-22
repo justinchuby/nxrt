@@ -2,7 +2,7 @@
 //!
 //! [`nxrt_ir::DeviceId`] is the runtime's in-memory device handle, but
 //! it does not derive `serde` (it is a `Copy` enum + ordinal in the IR crate).
-//! A cost model has to be **serializable** — the whole point of §6.4's
+//! A cost model has to be **serializable** — the whole point of the cost model's
 //! `save`/`load` is that a user can calibrate on their own hardware and pass the
 //! artifact back in for offline planning — so this module defines a stable,
 //! string-keyed [`DeviceKey`] that round-trips through JSON and converts to and

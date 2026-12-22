@@ -2,7 +2,7 @@
 //!
 //! Sessions have historically bound one [`ExecutionProvider`] to the whole
 //! executor, so a graph containing a single node the selected provider cannot
-//! run is rejected outright (`docs/execution/HETEROGENEOUS_PLACEMENT.md`, issue #65). This
+//! run is rejected outright (issue #65). This
 //! module lifts that restriction for the *planning* layer: given an ordered set
 //! of providers (front = highest priority), it
 //!
@@ -37,7 +37,7 @@
 //! This slice deliberately supports fully-static, tensor-only DAGs only.
 //! Persistent state bindings, control flow, sequences, view-producing kernels,
 //! dynamic shapes, partition-level CUDA-graph capture, and multi-GPU peer
-//! copies fail closed before execution (see the design doc §5 and §9).
+//! copies fail closed before execution.
 
 use nxrt_loader::OnnxLoadLimits;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};

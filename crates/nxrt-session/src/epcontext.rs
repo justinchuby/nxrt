@@ -72,15 +72,15 @@ pub(crate) fn validate_ep_context_nodes_before_plugin(
     Ok(())
 }
 
-// ── EPContext DUMP / WRITER path (§55.4) ──────────────────────────────────────
+// ── EPContext DUMP / WRITER path ─────────────────────────────────────────────
 
-/// One compiled partition the session hands to the EPContext writer (§55.4).
+/// One compiled partition the session hands to the EPContext writer.
 ///
 /// The session owns compilation and partition boundaries; it names the owning
 /// EP and the graph nodes that EP compiled. The driver ([`dump_session_ep_context`])
 /// pulls the compiled blob + SDK version from the EP via
 /// [`ExecutionProvider::save_context`] and the `source` key from
-/// [`ExecutionProvider::context_source_keys`] — nothing is hardcoded (§55.6).
+/// [`ExecutionProvider::context_source_keys`] — nothing is hardcoded.
 pub struct CompiledPartition<'a> {
     /// The EP that compiled this partition (and owns its context).
     pub ep: &'a dyn ExecutionProvider,
@@ -90,14 +90,14 @@ pub struct CompiledPartition<'a> {
     pub covered_nodes: Vec<NodeId>,
 }
 
-/// Drive the §55.4 dump path: serialise `model` to a `*_ctx.onnx` context-cache
+/// Drive the EPContext dump path: serialise `model` to a `*_ctx.onnx` context-cache
 /// model, replacing each compiled `partition`'s subgraph with a single
 /// `com.microsoft::EPContext` node.
 ///
 /// For each partition the driver calls [`ExecutionProvider::save_context`] to
 /// obtain the runtime context (blob + `ep_version`) and takes the EP's first
 /// declared [`ExecutionProvider::context_source_keys`] as the node's `source`
-/// key (§55.6 — model-agnostic; no vendor name is hardcoded here). It then hands
+/// key (model-agnostic; no vendor name is hardcoded here). It then hands
 /// the neutral partition views to the loader-owned writer
 /// ([`nxrt_loader::dump_ep_context`]). Returns the written model path.
 ///
@@ -144,7 +144,7 @@ pub fn dump_session_ep_context(
             .ok_or_else(|| {
                 SessionError::Internal(format!(
                     "EP {:?} produced a context but declares no `source` key — the \
-                 EPContext node could not be dispatched on reload (§55.6)",
+                 EPContext node could not be dispatched on reload",
                     part.ep.name()
                 ))
             })?;

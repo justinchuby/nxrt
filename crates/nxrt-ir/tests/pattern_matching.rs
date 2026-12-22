@@ -1644,8 +1644,7 @@ fn absent_output_slots_are_distinct_from_present_wildcards() {
 
 #[test]
 fn literal_ort_alternative_fixture_and_predicate_rollback() {
-    // ORT Pattern_Rewriter.md, "Matching alternatives at one root", pinned in
-    // docs/architecture/IR_PATTERNS.md. Independently constructed IR fixture.
+    // ORT Pattern_Rewriter.md, "Matching alternatives at one root". Independently constructed IR fixture.
     let library = library(include_str!("fixtures/patterns/alternatives.ortpattern")).unwrap();
     let pattern = library.pattern("E").unwrap();
     let mut graph = Graph::new();

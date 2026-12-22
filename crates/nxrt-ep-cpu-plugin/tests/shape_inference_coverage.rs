@@ -15,8 +15,7 @@
 //! newly-registered op has no fixture by construction. This test closes that
 //! hole by enumerating the registry itself.
 //!
-//! The invariant is not yet universally true — see
-//! `docs/performance/CPU_ACTIVATION_GAPS.md`. Until it is, the value here is
+//! The invariant is not yet universally true. Until it is, the value here is
 //! drift detection: the allowlist is asserted *exactly*, so registering a new
 //! op without a shape rule fails, and adding a shape rule without removing the
 //! op from the allowlist also fails. Neither direction can pass silently.

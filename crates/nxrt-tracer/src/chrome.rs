@@ -1,4 +1,4 @@
-//! Chrome Trace Event Format JSON serialization (§48.2 / §48.3).
+//! Chrome Trace Event Format JSON serialization.
 //!
 //! Always available (no cargo feature required). A Chrome trace document is a
 //! top-level JSON **array** of [`TraceEvent`] objects; both

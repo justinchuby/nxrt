@@ -1,8 +1,8 @@
 //! # `nxrt-optimizer`
 //!
-//! Device-independent graph→graph optimization passes for the ORT 2.0 runtime
-//! (see `docs/architecture/ORT2.md` §18 "Optimization Passes"). This is the first Phase-2
-//! crate: pure, safe Rust graph rewriting over [`nxrt_ir`] — **no**
+//! Device-independent graph→graph optimization passes for the ORT 2.0 runtime.
+//! This is the first Phase-2 crate: pure, safe Rust graph rewriting over
+//! [`nxrt_ir`] — **no**
 //! CUDA, no ORT C library, no FFI.
 //!
 //! ## What lives here

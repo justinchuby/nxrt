@@ -4,7 +4,7 @@
 //! The transform itself, and its structural unit tests, live in
 //! `nxrt-ir`. That crate is the dependency-free base contract and cannot
 //! depend on this shape-inference crate (which depends on it), so the one check
-//! the design (`cohaagen-27b-inc1b-design.md` §4) states in
+//! the Inc-1b design states in
 //! shape-inference terms — *Permissive whole-graph inference re-converges over
 //! the inlined body, re-resolving the interior shapes exactly as
 //! `ChildExecutor::compile` does at runtime* — is placed here, on the side of

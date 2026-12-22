@@ -1,6 +1,5 @@
 //! Pass infrastructure: the [`OptimizationPass`] trait, a minimal
-//! [`PassContext`], and the [`run_passes`] pipeline runner (see
-//! `docs/architecture/ORT2.md` §18.1).
+//! [`PassContext`], and the [`run_passes`] pipeline runner.
 
 use nxrt_ir::Graph;
 use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext, Result};
@@ -17,7 +16,7 @@ fn optimizer_span(pass_name: &str) -> Option<SpanGuard> {
 /// Each pass runs to completion, then — in debug builds only — its
 /// [`postconditions`](OptimizationPass::postconditions) are checked. In release
 /// builds the postcondition check is compiled out for speed, matching the
-/// "checked in debug builds" contract of `docs/architecture/ORT2.md` §18.1.
+/// "checked in debug builds" contract.
 pub fn run_passes(
     graph: &mut Graph,
     passes: &[Box<dyn OptimizationPass>],

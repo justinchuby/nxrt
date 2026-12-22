@@ -1,4 +1,4 @@
-//! `nxrt-router` binary entry point (see `docs/architecture/DESIGN.md` §34.10).
+//! `nxrt-router` binary entry point.
 //!
 //! Loads a [`RouterConfig`] from YAML, builds the pure [`Router`], spawns the
 //! background node poller, and serves the `/router/*` API plus the reverse-proxy
@@ -22,7 +22,7 @@ const POLL_TIMEOUT: Duration = Duration::from_secs(2);
     about = "Model-agnostic, session-aware router for nxrt inference clusters"
 )]
 struct Cli {
-    /// Path to the router YAML config (see docs/architecture/DESIGN.md §34.11).
+    /// Path to the router YAML config.
     #[arg(long, env = "NXRT_ROUTER_CONFIG")]
     config: PathBuf,
 

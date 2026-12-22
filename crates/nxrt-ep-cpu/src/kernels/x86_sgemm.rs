@@ -929,8 +929,7 @@ impl Int4Weight<'_> {
                 // is amortized over `m` rows, and ~1.010x on the block-16
                 // decode route. #1809 reported prefill as a flat null; it had
                 // withheld `m = 1` and `m = 8` for failing their A/A null, and
-                // those were the rows the effect lived in. Full matrix in
-                // `docs/benchmarks/2026-08-25-int4-pack-modulo-elimination-matrix.md`.
+                // those were the rows the effect lived in.
                 let offset_in_block = offset_base + q;
                 let mut vecs = [_mm256_setzero_ps(); DEQUANT_GROUP];
                 for (lane, vec) in vecs.iter_mut().enumerate() {

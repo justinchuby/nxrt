@@ -1,7 +1,7 @@
 //! Unit tests for [`inline_single_trip_scan_bodies`](super::inline_single_trip_scan_bodies).
 //!
 //! These are fast, CPU-only, non-ignored tests. They exercise the transform on
-//! tiny hand-built graphs and prove three things (Inc-1b design §4 / PR-1 test
+//! tiny hand-built graphs and prove three things (Inc-1b design / PR-1 test
 //! plan):
 //!
 //! 1. **Positive:** a single-trip-eligible hybrid `Scan` is lowered to a

@@ -1,10 +1,10 @@
 //! ONNX protobuf **encoding** — the inverse of [`graph_builder`](crate::graph_builder)
-//! and [`weights`](crate::weights) (§19.1, §55.4 dump path).
+//! and [`weights`](crate::weights) (the EPContext dump path).
 //!
 //! Serialises an [`nxrt_ir::Graph`] (plus model-level metadata that the
 //! IR does not itself store) back into an ONNX `ModelProto`, then to protobuf
 //! bytes via `prost`. This is the foundational capability the EPContext writer
-//! (§55.4) builds on, but it is deliberately **model-agnostic**: it hardcodes no
+//! builds on, but it is deliberately **model-agnostic**: it hardcodes no
 //! op type, vendor, or model name.
 //!
 //! ## Round-trip contract
@@ -33,7 +33,7 @@
 //! and conflicting local graph imports that cannot be represented are rejected
 //! with their nested location instead of silently changing operator semantics.
 //!
-//! ### STRING attributes are byte-preserving (§55.3/§55.4)
+//! ### STRING attributes are byte-preserving
 //!
 //! ONNX `STRING` attributes are arbitrary byte strings — a compiled-vendor blob,
 //! a relative path, or text — that are not guaranteed to be valid UTF-8. The IR
@@ -710,7 +710,7 @@ pub fn write_model(model: &Model, path: impl AsRef<Path>) -> Result<(), LoaderEr
 }
 
 /// Build the [`ModelProto`] for `model` without serialising it (useful when the
-/// caller wants to mutate the proto before encoding, e.g. the §55.4 writer
+/// caller wants to mutate the proto before encoding, e.g. the EPContext writer
 /// splicing in `EPContext` nodes).
 pub fn encode_model_proto(model: &Model) -> Result<ModelProto, LoaderError> {
     project_model(model, Initializers::Export(model.weights))

@@ -1,4 +1,4 @@
-//! Prefix-hash → node co-location map (see `docs/architecture/DESIGN.md` §34.4/§34.5).
+//! Prefix-hash → node co-location map.
 //!
 //! Sessions that share a system-prompt prefix are placed on the same node so
 //! they can share KV pages. The router keys this on a `u64` prefix hash. The
@@ -62,7 +62,7 @@ impl PrefixMap {
         self.map.retain(|_, n| n != node);
     }
 
-    /// Number of tracked prefixes (exposed for the §34.12 metric).
+    /// Number of tracked prefixes (exposed as a metric).
     pub fn len(&self) -> usize {
         self.map.len()
     }
