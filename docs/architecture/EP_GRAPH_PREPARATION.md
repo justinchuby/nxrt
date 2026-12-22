@@ -151,6 +151,9 @@ graph without reordering them. Offers can overlap; only the selected cover
 must be disjoint, complete, and schedulable. Mixed execution checks its selected
 ports against source dependencies and graph outputs before ordering regions or
 planning transfers.
+Host plugin placement with CPU fallback applies its existing region cost
+threshold after discovery and before compilation. Declined offers do not
+allocate plugin execution artifacts; strict and staged Device policy is unchanged.
 
 `ExecutionProvider::optimize_graph` receives a private mutable graph and an
 IR pass context. The host calls it for every candidate at every optimization
