@@ -393,6 +393,7 @@ pub(super) fn resolve(
                 output: LinearWeights {
                     weight: "token_embd.weight".into(),
                     bias: None,
+                    scale: None,
                 },
             },
             layers,

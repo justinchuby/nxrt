@@ -219,6 +219,7 @@ pub(super) fn projection(tensors: &BTreeMap<String, TensorBinding>, stem: &str) 
     LinearWeights {
         weight,
         bias: tensors.contains_key(&bias).then_some(bias),
+        scale: None,
     }
 }
 pub(super) fn bindings(index: &GgufIndex<'_>) -> BTreeMap<String, TensorBinding> {
@@ -240,6 +241,45 @@ pub(super) fn bindings(index: &GgufIndex<'_>) -> BTreeMap<String, TensorBinding>
         );
     }
     tensors
+}
+
+/// Expected rank of a GGUF tensor role, independent of its extents: a
+/// one-row projection or one-expert bank keeps that axis.
+fn role_rank(key: &str) -> usize {
+    let mut tail = key.rsplit('.');
+    let extension = tail.next();
+    let role = tail.next().unwrap_or("");
+    if matches!(extension, Some("bias" | "scale" | "input_scale"))
+        || role.ends_with("_norm")
+        || role.ends_with("_read")
+        || role.ends_with("_write")
+        || matches!(
+            role,
+            "ssm_a"
+                | "enorm"
+                | "hnorm"
+                | "attn_sinks"
+                | "rope_freqs"
+                | "rope_factors_long"
+                | "rope_factors_short"
+        )
+    {
+        1
+    } else if role.ends_with("_exps") {
+        3
+    } else {
+        2
+    }
+}
+
+/// GGML treats trailing unit dimensions as absent, and some exporters write
+/// every tensor at rank 4. Drop those padding axes (leading in logical order)
+/// down to each role's rank. Non-unit extra axes are kept for role validation
+/// to reject, and unpacked storage keeps its original declaration.
+pub(super) fn trim_padded_role_ranks(tensors: &mut BTreeMap<String, TensorBinding>) {
+    for (name, tensor) in tensors {
+        tensor.trim_leading_singletons(role_rank(name));
+    }
 }
 pub(super) fn resolve_dense(
     index: &GgufIndex<'_>,
@@ -325,7 +365,9 @@ pub(super) fn resolve_dense(
         ),
         "rotary-scaling topology needs its actual structural implementation",
     )?;
-    let tensors = bindings(index);
+    let mut tensors = bindings(index);
+    trim_padded_role_ranks(&mut tensors);
+    let tensors = tensors;
     let mut layers = Vec::with_capacity(count);
     for i in 0..count {
         let stem = format!("blk.{i}");
@@ -463,6 +505,7 @@ pub(super) fn resolve_dense(
             LinearWeights {
                 weight: "token_embd.weight".into(),
                 bias: None,
+                scale: None,
             }
         },
     };
@@ -679,6 +722,54 @@ mod tests {
                 .iter()
                 .any(|t| t.name == "output.weight")
         );
+        Ok(())
+    }
+    #[test]
+    fn direct_dense_trims_unit_padding_axes_to_role_rank_only() -> Result<()> {
+        let plain = lower(
+            &resolve_dense(&fixture(false, true), DenseProfile::Llama, 4, 64)?,
+            1024,
+            4096,
+        )?;
+        let mut padded = fixture(false, true);
+        for tensor in padded.tensors.values_mut() {
+            while tensor.storage.shape.len() < 4 {
+                tensor.storage.shape.insert(0, 1);
+            }
+        }
+        let model = lower(
+            &resolve_dense(&padded, DenseProfile::Llama, 4, 64)?,
+            1024,
+            4096,
+        )?;
+        assert_eq!(model.output_vocab, plain.output_vocab);
+        // Unpacked padded storage gains one storage-to-logical Reshape per tensor.
+        let ops = |graph: &nxrt_ir::Graph| {
+            let mut ops: Vec<_> = graph
+                .nodes()
+                .iter()
+                .map(|(_, node)| node.op_type.clone())
+                .filter(|op| op != "Reshape")
+                .collect();
+            ops.sort();
+            ops
+        };
+        assert_eq!(ops(&model.graph), ops(&plain.graph));
+        assert_eq!(
+            model.graph.num_nodes() - plain.graph.num_nodes(),
+            padded.tensors.len()
+        );
+        padded
+            .tensors
+            .get_mut("token_embd.weight")
+            .unwrap()
+            .storage
+            .shape = vec![1, 2, 13, 16];
+        let error = resolve_dense(&padded, DenseProfile::Llama, 4, 64)
+            .and_then(|config| lower(&config, 1024, 4096).map(|_| ()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("token_embd.weight"), "{error}");
         Ok(())
     }
     #[test]

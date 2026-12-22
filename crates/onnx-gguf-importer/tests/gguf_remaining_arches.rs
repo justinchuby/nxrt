@@ -539,7 +539,6 @@ fn remaining_dense_moe_and_hybrid_causal_profiles_build_and_execute() {
         ("graniteswitch", false, true),
         ("gemma4-assistant", false, true),
         ("sensenova_u1", false, true),
-        ("muse-glimmer", false, true),
         ("hrm_text", false, true),
         ("limite", false, true),
         ("ricursive", false, true),
@@ -706,5 +705,420 @@ fn remaining_dense_moe_and_hybrid_causal_profiles_build_and_execute() {
             .unwrap_or_else(|e| panic!("build {arch} failed: {e}"));
         assert!(built.graph.num_nodes() > 0, "{arch} empty graph");
         run_causal_prefill_and_decode(arch, built.graph, source, policy, vocab);
+    }
+}
+
+/// Tiny two-layer `muse-glimmer` file exercising every graph feature of the
+/// `llama.cpp` reference (`src/models/muse-glimmer.cpp`): weightless RMS input
+/// embeddings, sigmoid attention output gate from the normalized block input,
+/// post-attention/post-FFN norms with epsilon 1e-8, per-head Q/K RMSNorm,
+/// adjacent-pair RoPE only on sliding layers (base defaults to the global base),
+/// NoPE global layers, sliding-window masking, NVFP4-style per-tensor
+/// `*.scale` output multipliers with ignored `*.input_scale` hints, then the
+/// logit multiplier followed by the final tanh softcap.
+#[test]
+fn muse_glimmer_matches_reference_graph_on_native_cpu() {
+    const ARCH: &str = "muse-glimmer";
+    let (h, ff, vocab, qh, kh, d) = (8usize, 12usize, 10usize, 2usize, 1usize, 4usize);
+    let (eps, window, base) = (1e-6f64, 2usize, 100.0f64);
+    let (logit_scale, softcap) = (0.75f64, 3.0f64);
+    let swa = [true, false];
+
+    let mut b = GgufBuilder::new(ARCH, "tiny-muse-glimmer");
+    b.u32(&format!("{ARCH}.context_length"), 32);
+    b.u32(&format!("{ARCH}.embedding_length"), h as u32);
+    b.u32(&format!("{ARCH}.feed_forward_length"), ff as u32);
+    b.u32(&format!("{ARCH}.block_count"), swa.len() as u32);
+    b.u32(&format!("{ARCH}.attention.head_count"), qh as u32);
+    b.u32(&format!("{ARCH}.attention.head_count_kv"), kh as u32);
+    b.u32(&format!("{ARCH}.attention.key_length"), d as u32);
+    b.u32(&format!("{ARCH}.attention.value_length"), d as u32);
+    b.u32(&format!("{ARCH}.attention.sliding_window"), window as u32);
+    b.f32(
+        &format!("{ARCH}.attention.layer_norm_rms_epsilon"),
+        eps as f32,
+    );
+    b.f32(&format!("{ARCH}.rope.freq_base"), base as f32);
+    b.f32(&format!("{ARCH}.logit_scale"), logit_scale as f32);
+    b.f32(&format!("{ARCH}.final_logit_softcapping"), softcap as f32);
+    let mut pattern = 7u32.to_le_bytes().to_vec();
+    pattern.extend((swa.len() as u64).to_le_bytes());
+    pattern.extend(swa.iter().map(|&s| u8::from(s)));
+    b.facts.push((
+        format!("{ARCH}.attention.sliding_window_pattern"),
+        9,
+        pattern,
+    ));
+
+    let mut weights: BTreeMap<String, (Vec<usize>, Vec<f32>)> = BTreeMap::new();
+    let mut seed = 0usize;
+    let mut add = |b: &mut GgufBuilder, name: &str, shape: &[usize], scale: f32, offset: f32| {
+        seed += 1;
+        let data: Vec<f32> = GgufBuilder::samples(shape.iter().product(), seed, scale)
+            .into_iter()
+            .map(|v| v + offset)
+            .collect();
+        b.add_f32_exact(name, shape, &data);
+        weights.insert(name.to_owned(), (shape.to_vec(), data));
+    };
+    add(&mut b, "token_embd.weight", &[vocab, h], 0.11, 0.05);
+    add(&mut b, "output_norm.weight", &[h], 0.03, 1.0);
+    add(&mut b, "output.weight", &[vocab, h], 0.07, 0.0);
+    for layer in 0..swa.len() {
+        let s = format!("blk.{layer}");
+        add(&mut b, &format!("{s}.attn_norm.weight"), &[h], 0.03, 1.0);
+        add(
+            &mut b,
+            &format!("{s}.attn_q.weight"),
+            &[qh * d, h],
+            0.06,
+            0.0,
+        );
+        add(
+            &mut b,
+            &format!("{s}.attn_k.weight"),
+            &[kh * d, h],
+            0.06,
+            0.0,
+        );
+        add(
+            &mut b,
+            &format!("{s}.attn_v.weight"),
+            &[kh * d, h],
+            0.06,
+            0.0,
+        );
+        add(&mut b, &format!("{s}.attn_q_norm.weight"), &[d], 0.05, 1.0);
+        add(&mut b, &format!("{s}.attn_k_norm.weight"), &[d], 0.05, 1.0);
+        add(
+            &mut b,
+            &format!("{s}.attn_gate.weight"),
+            &[qh * d, h],
+            0.08,
+            0.0,
+        );
+        add(
+            &mut b,
+            &format!("{s}.attn_output.weight"),
+            &[h, qh * d],
+            0.06,
+            0.0,
+        );
+        add(
+            &mut b,
+            &format!("{s}.post_attention_norm.weight"),
+            &[h],
+            0.04,
+            0.5,
+        );
+        add(&mut b, &format!("{s}.ffn_norm.weight"), &[h], 0.03, 1.0);
+        add(&mut b, &format!("{s}.ffn_gate.weight"), &[ff, h], 0.06, 0.0);
+        add(&mut b, &format!("{s}.ffn_up.weight"), &[ff, h], 0.06, 0.0);
+        add(&mut b, &format!("{s}.ffn_down.weight"), &[h, ff], 0.06, 0.0);
+        add(
+            &mut b,
+            &format!("{s}.post_ffw_norm.weight"),
+            &[h],
+            0.04,
+            0.5,
+        );
+    }
+    let output_scales = [
+        ("blk.0.attn_q", 0.5f32),
+        ("blk.0.attn_gate", 1.75),
+        ("blk.1.attn_output", 1.25),
+        ("blk.1.ffn_down", 2.0),
+        ("output", 1.5),
+    ];
+    for (stem, value) in output_scales {
+        b.add_f32_exact(&format!("{stem}.scale"), &[1], &[value]);
+    }
+    // Activation-quantization hints with an absurd value prove they are ignored.
+    b.add_f32_exact("blk.0.ffn_up.input_scale", &[1], &[1000.0]);
+    b.add_f32_exact("blk.1.attn_q.input_scale", &[1], &[1000.0]);
+    let scale_of = |stem: &str| {
+        output_scales
+            .iter()
+            .find(|(s, _)| *s == stem)
+            .map_or(1.0, |&(_, v)| f64::from(v))
+    };
+    let w = |name: &str| -> Vec<f64> { weights[name].1.iter().map(|&v| f64::from(v)).collect() };
+    let matvec = |name: &str, x: &[f64]| -> Vec<f64> {
+        let (shape, data) = &weights[&format!("{name}.weight")];
+        let scale = scale_of(name);
+        (0..shape[0])
+            .map(|o| {
+                let row = &data[o * shape[1]..(o + 1) * shape[1]];
+                scale
+                    * row
+                        .iter()
+                        .zip(x)
+                        .map(|(&a, &b)| f64::from(a) * b)
+                        .sum::<f64>()
+            })
+            .collect()
+    };
+    let rms = |x: &[f64], weight: Option<&[f64]>, eps: f64| -> Vec<f64> {
+        let inv = 1.0 / (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64 + eps).sqrt();
+        x.iter()
+            .enumerate()
+            .map(|(i, v)| v * inv * weight.map_or(1.0, |w| w[i]))
+            .collect()
+    };
+    let rope = |x: &mut [f64], pos: usize| {
+        for i in 0..d / 2 {
+            let theta = pos as f64 * base.powf(-((2 * i) as f64) / d as f64);
+            let (sin, cos) = theta.sin_cos();
+            let (a, c) = (x[2 * i], x[2 * i + 1]);
+            x[2 * i] = a * cos - c * sin;
+            x[2 * i + 1] = a * sin + c * cos;
+        }
+    };
+
+    let tokens = [3usize, 7, 1, 4];
+    let mut hidden: Vec<Vec<f64>> = tokens
+        .iter()
+        .map(|&t| rms(&w("token_embd.weight")[t * h..(t + 1) * h], None, eps))
+        .collect();
+    for (layer, &sliding) in swa.iter().enumerate() {
+        let s = format!("blk.{layer}");
+        let normed: Vec<Vec<f64>> = hidden
+            .iter()
+            .map(|x| rms(x, Some(&w(&format!("{s}.attn_norm.weight"))), eps))
+            .collect();
+        let heads = |name: &str, count: usize, norm: Option<&str>| -> Vec<Vec<Vec<f64>>> {
+            normed
+                .iter()
+                .enumerate()
+                .map(|(pos, x)| {
+                    let full = matvec(&format!("{s}.{name}"), x);
+                    (0..count)
+                        .map(|head| {
+                            let mut v = full[head * d..(head + 1) * d].to_vec();
+                            if let Some(norm) = norm {
+                                v = rms(&v, Some(&w(&format!("{s}.{norm}.weight"))), eps);
+                                if sliding {
+                                    rope(&mut v, pos);
+                                }
+                            }
+                            v
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let (q, k, v) = (
+            heads("attn_q", qh, Some("attn_q_norm")),
+            heads("attn_k", kh, Some("attn_k_norm")),
+            heads("attn_v", kh, None),
+        );
+        for (i, block_input) in hidden.iter_mut().enumerate() {
+            let mut context = Vec::with_capacity(qh * d);
+            for head in 0..qh {
+                let kv = head / (qh / kh);
+                let visible: Vec<usize> = (0..=i).filter(|&j| !sliding || i - j < window).collect();
+                let scores: Vec<f64> = visible
+                    .iter()
+                    .map(|&j| {
+                        q[i][head]
+                            .iter()
+                            .zip(&k[j][kv])
+                            .map(|(a, b)| a * b)
+                            .sum::<f64>()
+                            / (d as f64).sqrt()
+                    })
+                    .collect();
+                let max = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let total: f64 = scores.iter().map(|s| (s - max).exp()).sum();
+                for c in 0..d {
+                    context.push(
+                        visible
+                            .iter()
+                            .zip(&scores)
+                            .map(|(&j, s)| (s - max).exp() / total * v[j][kv][c])
+                            .sum(),
+                    );
+                }
+            }
+            let gate = matvec(&format!("{s}.attn_gate"), &normed[i]);
+            for (c, g) in context.iter_mut().zip(gate) {
+                *c /= 1.0 + (-g).exp();
+            }
+            let attn = matvec(&format!("{s}.attn_output"), &context);
+            let attn = rms(
+                &attn,
+                Some(&w(&format!("{s}.post_attention_norm.weight"))),
+                1e-8,
+            );
+            let residual: Vec<f64> = attn
+                .iter()
+                .zip(block_input.iter())
+                .map(|(a, b)| a + b)
+                .collect();
+            let f = rms(&residual, Some(&w(&format!("{s}.ffn_norm.weight"))), eps);
+            let (g, u) = (
+                matvec(&format!("{s}.ffn_gate"), &f),
+                matvec(&format!("{s}.ffn_up"), &f),
+            );
+            let act: Vec<f64> = g
+                .iter()
+                .zip(u)
+                .map(|(g, u)| g / (1.0 + (-g).exp()) * u)
+                .collect();
+            let down = matvec(&format!("{s}.ffn_down"), &act);
+            let down = rms(&down, Some(&w(&format!("{s}.post_ffw_norm.weight"))), 1e-8);
+            *block_input = down.iter().zip(&residual).map(|(a, b)| a + b).collect();
+        }
+    }
+    let expected: Vec<f64> = hidden
+        .iter()
+        .flat_map(|x| {
+            let x = rms(x, Some(&w("output_norm.weight")), eps);
+            matvec("output", &x)
+                .into_iter()
+                .map(|l| softcap * (l * logit_scale / softcap).tanh())
+        })
+        .collect();
+
+    let dir = tempfile::tempdir().unwrap();
+    let policy = Arc::new(Mapping);
+    let resolve_error = |facts: &[(String, u32, Vec<u8>)],
+                         tensors: &[(String, u32, Vec<u64>, Vec<u8>)],
+                         fname: &str| {
+        let bytes = wire::container(facts, tensors);
+        std::fs::write(dir.path().join(fname), &bytes).unwrap();
+        let source = OpenedWeightSource::open_confined(dir.path(), fname, fname)
+            .unwrap()
+            .admit_and_map(policy.clone(), || Ok(()))
+            .unwrap();
+        let group =
+            AdmittedGgufGroup::from_sources(std::slice::from_ref(&source), 1, bytes.len(), || {
+                Ok(())
+            })
+            .unwrap();
+        match gguf::resolve(&group, default_opts(), None) {
+            Ok(_) => panic!("{fname}: resolve unexpectedly succeeded"),
+            Err(error) => error.to_string(),
+        }
+    };
+    let no_window: Vec<_> = b
+        .facts
+        .iter()
+        .filter(|(k, _, _)| *k != format!("{ARCH}.attention.sliding_window"))
+        .cloned()
+        .collect();
+    let error = resolve_error(&no_window, &b.tensors, "no-window.gguf");
+    assert!(error.contains("attention.sliding_window"), "{error}");
+    let no_post_norm: Vec<_> = b
+        .tensors
+        .iter()
+        .filter(|(k, ..)| k != "blk.1.post_ffw_norm.weight")
+        .cloned()
+        .collect();
+    let error = resolve_error(&b.facts, &no_post_norm, "no-post-norm.gguf");
+    assert!(error.contains("blk.1.post_ffw_norm.weight"), "{error}");
+
+    // Some exporters write every tensor at GGML rank 4; GGML's trailing unit
+    // dims are leading axes in this builder's outermost-first order.
+    let padded: Vec<_> = b
+        .tensors
+        .iter()
+        .map(|(name, kind, dims, data)| {
+            let mut padded_dims = vec![1; 4 - dims.len()];
+            padded_dims.extend(dims);
+            (name.clone(), *kind, padded_dims, data.clone())
+        })
+        .collect();
+    let mut real_extra_axis = b.tensors.clone();
+    let embd = real_extra_axis
+        .iter_mut()
+        .find(|(name, ..)| name == "token_embd.weight")
+        .unwrap();
+    embd.2 = vec![2, (vocab / 2) as u64, h as u64];
+    let error = resolve_error(&b.facts, &real_extra_axis, "extra-axis.gguf");
+    assert!(
+        error.contains("embedding logical shape [2, 5, 8]"),
+        "{error}"
+    );
+
+    let ids: Vec<i64> = tokens.iter().map(|&t| t as i64).collect();
+    let positions: Vec<i64> = (0..tokens.len() as i64).collect();
+    let run = |tensors: &[(String, u32, Vec<u64>, Vec<u8>)], fname: &str| -> Vec<f32> {
+        let bytes = wire::container(&b.facts, tensors);
+        std::fs::write(dir.path().join(fname), &bytes).unwrap();
+        let source = OpenedWeightSource::open_confined(dir.path(), fname, fname)
+            .unwrap()
+            .admit_and_map(policy.clone(), || Ok(()))
+            .unwrap();
+        let group =
+            AdmittedGgufGroup::from_sources(std::slice::from_ref(&source), 1, bytes.len(), || {
+                Ok(())
+            })
+            .unwrap();
+        let built = gguf::resolve(&group, default_opts(), None)
+            .unwrap_or_else(|e| panic!("resolve {fname}: {e}"))
+            .build(SequenceInputKind::TokenIds, default_limits())
+            .unwrap_or_else(|e| panic!("build {fname}: {e}"));
+        // The CLI publishes this decoder through the canonical metadata product;
+        // its sliding-window KV must still declare an empty initial history.
+        nxrt_mobius::metadata::declare_decoder_metadata(
+            built.decoder_abi(),
+            0,
+            &built.graph_info().unwrap(),
+            nxrt_metadata::ComponentImplementation::Graph,
+            built.metadata_facts(),
+            &nxrt_metadata::TokenFacts {
+                eos_token_id: vec![2],
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("metadata product {fname}: {e}"));
+        let graph = built.graph;
+        let logits_idx = graph
+            .outputs()
+            .iter()
+            .position(|&v| graph.value(v).name.as_deref() == Some("logits"))
+            .expect("logits output");
+        let mut session = InferenceSession::builder()
+            .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::gguf_source(source)])
+            .external_weight_mapping_admission(policy.clone())
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .expect("session");
+        let mut feeds = BTreeMap::new();
+        feeds.insert(
+            "input_ids".to_string(),
+            Tensor::from_i64(&[1, tokens.len()], &ids).unwrap(),
+        );
+        feeds.insert(
+            "position_ids".to_string(),
+            Tensor::from_i64(&[1, tokens.len()], &positions).unwrap(),
+        );
+        for layer in 0..swa.len() {
+            for kind in ["key", "value"] {
+                feeds.insert(
+                    format!("past_key_values.{layer}.{kind}"),
+                    Tensor::from_f32(&[1, kh, 0, d], &[]).unwrap(),
+                );
+            }
+        }
+        let refs: Vec<(&str, &Tensor)> = feeds.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        session.run(&refs).expect("prefill")[logits_idx].to_vec_f32()
+    };
+    for (tensors, fname) in [
+        (&b.tensors, "muse-glimmer.gguf"),
+        (&padded, "muse-glimmer-rank4.gguf"),
+    ] {
+        let logits = run(tensors, fname);
+        assert_eq!(logits.len(), expected.len());
+        for (i, (&actual, &want)) in logits.iter().zip(&expected).enumerate() {
+            assert!(
+                (f64::from(actual) - want).abs() <= 1e-4 * (1.0 + want.abs()),
+                "{fname} logit {i} (token {}, id {}): Native {actual} vs reference {want}",
+                i / vocab,
+                i % vocab
+            );
+        }
     }
 }
