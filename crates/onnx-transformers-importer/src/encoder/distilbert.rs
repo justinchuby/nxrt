@@ -1,12 +1,18 @@
 use super::{
-    EncoderTask, PreparedEncoder,
+    CheckpointHead, EncoderTask, PreparedEncoder,
     absolute::{AbsoluteEncoder, LayerRoles, hidden_states_head},
+    checkpoint_head,
+    classification::{ClassifierRoles, label_count},
     masked_lm::MaskedLmRoles,
 };
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
-use nxrt_mobius::{models::encoder::EncoderPositions, nn::Activation};
+use nxrt_mobius::{
+    models::encoder::{ClassifierActivation, EncoderPositions},
+    nn::Activation,
+};
 use serde::{Deserialize, de::IgnoredAny};
+use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +49,11 @@ struct DistilBertConfig {
     #[serde(rename = "tie_weights_")]
     tie_weights_legacy: Option<bool>,
     tie_word_embeddings: Option<bool>,
+    num_labels: Option<usize>,
+    id2label: Option<BTreeMap<usize, String>>,
+    label2id: Option<BTreeMap<String, usize>>,
+    #[serde(rename = "problem_type")]
+    _problem_type: Option<IgnoredAny>,
     #[serde(rename = "transformers_version")]
     _transformers_version: Option<IgnoredAny>,
 }
@@ -53,19 +64,31 @@ const HEAD: MaskedLmRoles = MaskedLmRoles {
     decoder_weight: "vocab_projector.weight",
     decoder_biases: &["vocab_projector.bias"],
 };
+const CLASSIFIER: ClassifierRoles = ClassifierRoles {
+    transform: "pre_classifier",
+    output: "classifier",
+    activation: ClassifierActivation::Relu,
+};
 
 pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
     let config: DistilBertConfig = serde_json::from_slice(bytes)
         .context("read DistilBERT config.json; supply the original data-only encoder config")?;
-    let masked_lm = match config.architectures.as_deref() {
-        None => false,
-        Some([class]) if class == "DistilBertModel" => false,
-        Some([class]) if class == "DistilBertForMaskedLM" => true,
-        unsupported => anyhow::bail!(
-            "DistilBERT architectures {unsupported:?} are unsupported for feature extraction; supply DistilBertModel or DistilBertForMaskedLM"
-        ),
-    };
-    task.validate_checkpoint(masked_lm, "DistilBERT")?;
+    let head = checkpoint_head(
+        config.architectures.as_deref(),
+        "DistilBertModel",
+        "DistilBertForMaskedLM",
+        "DistilBertForSequenceClassification",
+    )?;
+    task.validate_checkpoint(head, "DistilBERT")?;
+    let labels = (head == CheckpointHead::SequenceClassification)
+        .then(|| {
+            label_count(
+                config.num_labels,
+                config.id2label.as_ref(),
+                config.label2id.as_ref(),
+            )
+        })
+        .transpose()?;
     if task == EncoderTask::MaskedLanguage {
         ensure!(
             config
@@ -148,7 +171,12 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                             .unwrap_or(true);
                         return HEAD.bind(roles, source, &encoder, embedding, tied, activation);
                     }
-                    if masked_lm {
+                    if let Some(labels) = labels {
+                        if task == EncoderTask::SequenceClassification {
+                            return CLASSIFIER.bind(roles, CLASSIFIER.transform, hidden, labels);
+                        }
+                        CLASSIFIER.omit(roles, CLASSIFIER.transform, hidden, labels)?;
+                    } else if head == CheckpointHead::MaskedLanguage {
                         HEAD.omit(roles, &encoder)?;
                     }
                     Ok(hidden_states_head(hidden))

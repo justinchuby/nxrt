@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
 
 #[derive(Clone, Copy)]
-enum Family {
+pub(super) enum Family {
     Bert,
     DistilBert,
     Roberta,
@@ -18,7 +18,7 @@ enum Family {
 }
 
 impl Family {
-    fn config(self, tied: bool) -> Value {
+    pub(super) fn config(self, tied: bool) -> Value {
         let mut cfg = config(true);
         match self {
             Self::Bert => {}
@@ -44,7 +44,7 @@ impl Family {
         cfg
     }
 
-    fn key(self, key: &str) -> Option<String> {
+    pub(super) fn key(self, key: &str) -> Option<String> {
         match self {
             Self::Bert => Some(format!("bert.{key}")),
             Self::DistilBert => distilbert_weight_key(key).map(|name| format!("distilbert.{name}")),

@@ -169,6 +169,8 @@ pub enum EncoderHead {
     },
     /// Emit per-token vocabulary logits after the checkpoint's masked-language transform.
     MaskedLanguageModel(Box<MaskedLanguageHead>),
+    /// Emit one vector of raw scores from the first token of the sequence.
+    SequenceClassification(Box<SequenceClassificationHead>),
     /// Emit `[1, seq, vocab]` logits for masked diffusion language models
     /// (`dream`, `llada`, `llada-moe`, `rnd1`).
     MaskedDiffusionLm {
@@ -184,6 +186,20 @@ pub struct MaskedLanguageHead {
     pub norm: NormSpec,
     pub decoder: LinearWeights,
     pub vocab_size: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ClassifierActivation {
+    Relu,
+    Tanh,
+}
+
+#[derive(Clone, Debug)]
+pub struct SequenceClassificationHead {
+    pub transform: LinearWeights,
+    pub activation: ClassifierActivation,
+    pub output: LinearWeights,
+    pub labels: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -1120,6 +1136,25 @@ impl NonCausalEncoder {
                             false,
                             Some(head.vocab_size),
                         ))
+                    }
+                    EncoderHead::SequenceClassification(head) => {
+                        let first = scope.onnx(
+                            "Gather",
+                            &[(&x).into(), Input::I64(0)],
+                            &[("axis", Attribute::Int(1))],
+                        )?;
+                        let transformed =
+                            self.make_linear(&head.transform)?.forward(scope, first)?;
+                        let activated = match head.activation {
+                            ClassifierActivation::Relu => {
+                                Activation::Relu.forward(scope, transformed)?
+                            }
+                            ClassifierActivation::Tanh => {
+                                scope.onnx("Tanh", &[(&transformed).into()], &[])?
+                            }
+                        };
+                        let logits = self.make_linear(&head.output)?.forward(scope, activated)?;
+                        Ok((logits, "logits".into(), head.labels, false, None))
                     }
                     EncoderHead::MaskedDiffusionLm {
                         output,

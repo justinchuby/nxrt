@@ -120,3 +120,8 @@ per-token Float32 `logits`; the caller supplies mask tokens in `input_ids`.
 The original transform, LayerNorm and decoder bias are retained. For tied
 heads, an explicitly stored decoder weight or duplicate bias must match the
 original tensor it aliases.
+
+`import_sequence_classification_checkpoint` selects raw `[1, num_labels]`
+`logits` for the supported `ForSequenceClassification` architectures. It
+keeps the original first-token pooling transform, activation and classifier
+projection, and validates the checkpoint's label count and index mappings.

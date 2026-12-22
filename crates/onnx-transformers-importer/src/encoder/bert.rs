@@ -1,6 +1,8 @@
 use super::{
-    EncoderTask, PreparedEncoder,
+    CheckpointHead, EncoderTask, PreparedEncoder,
     absolute::{AbsoluteEncoder, BERT_LAYERS, hidden_states_head, omit, qualified},
+    checkpoint_head,
+    classification::{ClassifierRoles, label_count},
     masked_lm::MaskedLmRoles,
 };
 use crate::config::declared_dtype;
@@ -8,10 +10,11 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
 use nxrt_loader::AdmittedSafeTensors;
 use nxrt_mobius::{
-    models::encoder::{EncoderDefinition, EncoderPositions},
+    models::encoder::{ClassifierActivation, EncoderDefinition, EncoderPositions},
     nn::Activation,
 };
 use serde::{Deserialize, de::IgnoredAny};
+use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +53,13 @@ struct BertConfig {
     #[serde(rename = "use_cache")]
     _use_cache: Option<IgnoredAny>,
     tie_word_embeddings: Option<bool>,
+    num_labels: Option<usize>,
+    id2label: Option<BTreeMap<usize, String>>,
+    label2id: Option<BTreeMap<String, usize>>,
+    #[serde(rename = "classifier_dropout")]
+    _classifier_dropout: Option<IgnoredAny>,
+    #[serde(rename = "problem_type")]
+    _problem_type: Option<IgnoredAny>,
 }
 
 const HEAD: MaskedLmRoles = MaskedLmRoles {
@@ -58,19 +68,31 @@ const HEAD: MaskedLmRoles = MaskedLmRoles {
     decoder_weight: "cls.predictions.decoder.weight",
     decoder_biases: &["cls.predictions.bias", "cls.predictions.decoder.bias"],
 };
+const CLASSIFIER: ClassifierRoles = ClassifierRoles {
+    transform: "pooler.dense",
+    output: "classifier",
+    activation: ClassifierActivation::Tanh,
+};
 
 pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
     let config: BertConfig = serde_json::from_slice(bytes)
         .context("read BERT config.json; supply the original data-only absolute-position config")?;
-    let masked_lm = match config.architectures.as_deref() {
-        None => false,
-        Some([class]) if class == "BertModel" => false,
-        Some([class]) if class == "BertForMaskedLM" => true,
-        unsupported => anyhow::bail!(
-            "BERT architectures {unsupported:?} are unsupported for feature extraction; supply BertModel or BertForMaskedLM"
-        ),
-    };
-    task.validate_checkpoint(masked_lm, "BERT")?;
+    let head = checkpoint_head(
+        config.architectures.as_deref(),
+        "BertModel",
+        "BertForMaskedLM",
+        "BertForSequenceClassification",
+    )?;
+    task.validate_checkpoint(head, "BERT")?;
+    let labels = (head == CheckpointHead::SequenceClassification)
+        .then(|| {
+            label_count(
+                config.num_labels,
+                config.id2label.as_ref(),
+                config.label2id.as_ref(),
+            )
+        })
+        .transpose()?;
     ensure!(
         !config.is_decoder.unwrap_or(false) && !config.add_cross_attention.unwrap_or(false),
         "BERT feature extraction requires bidirectional self-attention without decoder or cross-attention settings"
@@ -124,7 +146,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
     );
     let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
     Ok(Box::new(move |source| {
-        definition(config, activation, dtype, masked_lm, task, source)
+        definition(config, activation, dtype, head, labels, task, source)
             .map(|definition| (definition, EncoderPositions::SequenceOrder))
     }))
 }
@@ -133,7 +155,8 @@ fn definition(
     config: BertConfig,
     activation: Activation,
     dtype: Option<DataType>,
-    masked_lm: bool,
+    head: CheckpointHead,
+    labels: Option<usize>,
     task: EncoderTask,
     set: &AdmittedSafeTensors,
 ) -> Result<EncoderDefinition> {
@@ -163,15 +186,17 @@ fn definition(
                 activation,
             );
         }
-        if masked_lm {
+        let pooler = qualified(prefix, CLASSIFIER.transform);
+        if let Some(labels) = labels {
+            if task == EncoderTask::SequenceClassification {
+                return CLASSIFIER.bind(roles, &pooler, hidden, labels);
+            }
+            CLASSIFIER.omit(roles, &pooler, hidden, labels)?;
+        } else if head == CheckpointHead::MaskedLanguage {
             HEAD.omit(roles, &encoder)?;
         } else {
-            omit(
-                roles,
-                &qualified(prefix, "pooler.dense.weight"),
-                &[hidden, hidden],
-            )?;
-            omit(roles, &qualified(prefix, "pooler.dense.bias"), &[hidden])?;
+            omit(roles, &format!("{pooler}.weight"), &[hidden, hidden])?;
+            omit(roles, &format!("{pooler}.bias"), &[hidden])?;
         }
         Ok(hidden_states_head(hidden))
     })

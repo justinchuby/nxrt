@@ -1,5 +1,6 @@
 mod absolute;
 pub(crate) mod bert;
+mod classification;
 pub(crate) mod distilbert;
 mod masked_lm;
 pub(crate) mod roberta;
@@ -27,14 +28,46 @@ pub struct ImportedEncoderCheckpoint {
 pub(crate) enum EncoderTask {
     Features,
     MaskedLanguage,
+    SequenceClassification,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckpointHead {
+    Base,
+    MaskedLanguage,
+    SequenceClassification,
+}
+
+fn checkpoint_head(
+    architectures: Option<&[String]>,
+    base: &str,
+    masked: &str,
+    classifier: &str,
+) -> Result<CheckpointHead> {
+    match architectures {
+        None => Ok(CheckpointHead::Base),
+        Some([class]) if class == base => Ok(CheckpointHead::Base),
+        Some([class]) if class == masked => Ok(CheckpointHead::MaskedLanguage),
+        Some([class]) if class == classifier => Ok(CheckpointHead::SequenceClassification),
+        unsupported => anyhow::bail!(
+            "architectures {unsupported:?} are unsupported; use {base}, {masked}, or {classifier}"
+        ),
+    }
 }
 
 impl EncoderTask {
-    fn validate_checkpoint(self, has_masked_lm_head: bool, architecture: &str) -> Result<()> {
-        ensure!(
-            self != Self::MaskedLanguage || has_masked_lm_head,
-            "{architecture} is not declared as a masked-language checkpoint; use the ForMaskedLM architecture or request feature extraction instead"
-        );
+    fn validate_checkpoint(self, head: CheckpointHead, architecture: &str) -> Result<()> {
+        match self {
+            Self::MaskedLanguage => ensure!(
+                head == CheckpointHead::MaskedLanguage,
+                "{architecture} is not declared as a masked-language checkpoint; use the ForMaskedLM architecture or request feature extraction instead"
+            ),
+            Self::SequenceClassification => ensure!(
+                head == CheckpointHead::SequenceClassification,
+                "{architecture} is not declared as a sequence-classification checkpoint; use the ForSequenceClassification architecture"
+            ),
+            Self::Features => {}
+        }
         Ok(())
     }
 }
@@ -58,6 +91,20 @@ pub fn import_masked_lm_checkpoint(
     options: ImportOptions,
 ) -> Result<ImportedEncoderCheckpoint> {
     import_encoder_task(directory, admission, options, EncoderTask::MaskedLanguage)
+}
+
+/// Build a batch-one sequence classifier with raw logits in checkpoint label order.
+pub fn import_sequence_classification_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedEncoderCheckpoint> {
+    import_encoder_task(
+        directory,
+        admission,
+        options,
+        EncoderTask::SequenceClassification,
+    )
 }
 
 fn import_encoder_task(

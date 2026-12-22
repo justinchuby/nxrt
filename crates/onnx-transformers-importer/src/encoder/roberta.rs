@@ -1,12 +1,18 @@
 use super::{
-    EncoderTask, PreparedEncoder,
+    CheckpointHead, EncoderTask, PreparedEncoder,
     absolute::{AbsoluteEncoder, BERT_LAYERS, hidden_states_head, omit, qualified},
+    checkpoint_head,
+    classification::{ClassifierRoles, label_count},
     masked_lm::MaskedLmRoles,
 };
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
-use nxrt_mobius::{models::encoder::EncoderPositions, nn::Activation};
+use nxrt_mobius::{
+    models::encoder::{ClassifierActivation, EncoderPositions},
+    nn::Activation,
+};
 use serde::{Deserialize, de::IgnoredAny};
+use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +54,13 @@ struct RobertaConfig {
     #[serde(rename = "use_cache")]
     _use_cache: Option<IgnoredAny>,
     tie_word_embeddings: Option<bool>,
+    num_labels: Option<usize>,
+    id2label: Option<BTreeMap<usize, String>>,
+    label2id: Option<BTreeMap<String, usize>>,
+    #[serde(rename = "classifier_dropout")]
+    _classifier_dropout: Option<IgnoredAny>,
+    #[serde(rename = "problem_type")]
+    _problem_type: Option<IgnoredAny>,
 }
 
 const HEAD: MaskedLmRoles = MaskedLmRoles {
@@ -56,9 +69,21 @@ const HEAD: MaskedLmRoles = MaskedLmRoles {
     decoder_weight: "lm_head.decoder.weight",
     decoder_biases: &["lm_head.bias", "lm_head.decoder.bias"],
 };
+const CLASSIFIER: ClassifierRoles = ClassifierRoles {
+    transform: "classifier.dense",
+    output: "classifier.out_proj",
+    activation: ClassifierActivation::Tanh,
+};
 
 pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
-    prepare_profile(bytes, task, "roberta", "RobertaModel", "RobertaForMaskedLM")
+    prepare_profile(
+        bytes,
+        task,
+        "roberta",
+        "RobertaModel",
+        "RobertaForMaskedLM",
+        "RobertaForSequenceClassification",
+    )
 }
 
 pub(crate) fn prepare_xlm(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
@@ -68,6 +93,7 @@ pub(crate) fn prepare_xlm(bytes: &[u8], task: EncoderTask) -> Result<PreparedEnc
         "xlm-roberta",
         "XLMRobertaModel",
         "XLMRobertaForMaskedLM",
+        "XLMRobertaForSequenceClassification",
     )
 }
 
@@ -77,21 +103,29 @@ fn prepare_profile(
     namespace: &'static str,
     base_class: &str,
     masked_class: &str,
+    classifier_class: &str,
 ) -> Result<PreparedEncoder> {
     let config: RobertaConfig = serde_json::from_slice(bytes).with_context(|| {
         format!(
             "read {namespace} config.json; supply the original data-only absolute-position config"
         )
     })?;
-    let masked_lm = match config.architectures.as_deref() {
-        None => false,
-        Some([class]) if class == base_class => false,
-        Some([class]) if class == masked_class => true,
-        unsupported => anyhow::bail!(
-            "{namespace} architectures {unsupported:?} are unsupported for feature extraction; supply {base_class} or {masked_class}"
-        ),
-    };
-    task.validate_checkpoint(masked_lm, namespace)?;
+    let head = checkpoint_head(
+        config.architectures.as_deref(),
+        base_class,
+        masked_class,
+        classifier_class,
+    )?;
+    task.validate_checkpoint(head, namespace)?;
+    let labels = (head == CheckpointHead::SequenceClassification)
+        .then(|| {
+            label_count(
+                config.num_labels,
+                config.id2label.as_ref(),
+                config.label2id.as_ref(),
+            )
+        })
+        .transpose()?;
     ensure!(
         !config.is_decoder.unwrap_or(false) && !config.add_cross_attention.unwrap_or(false),
         "{namespace} feature extraction requires bidirectional self-attention without decoder or cross-attention settings"
@@ -186,7 +220,12 @@ fn prepare_profile(
                         Activation::GeluErf,
                     );
                 }
-                if masked_lm {
+                if let Some(labels) = labels {
+                    if task == EncoderTask::SequenceClassification {
+                        return CLASSIFIER.bind(roles, CLASSIFIER.transform, hidden, labels);
+                    }
+                    CLASSIFIER.omit(roles, CLASSIFIER.transform, hidden, labels)?;
+                } else if head == CheckpointHead::MaskedLanguage {
                     HEAD.omit(roles, &encoder)?;
                 } else {
                     omit(

@@ -7,6 +7,8 @@ use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
 #[path = "support/masked_lm_native.rs"]
 mod masked_lm;
+#[path = "support/sequence_classification_native.rs"]
+mod sequence_classification;
 
 const HIDDEN: usize = 4;
 const INTERMEDIATE: usize = 6;
