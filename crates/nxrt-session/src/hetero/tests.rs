@@ -1122,6 +1122,95 @@ fn selected_linked_cpu_compiles_control_flow_with_private_legacy_bodies() {
 }
 
 #[test]
+fn selected_linked_cpu_rebinds_overridable_initializer_defaults() {
+    let weights = weights();
+    for dynamic in [false, true] {
+        let mut graph = Graph::new();
+        graph.ir_version = Some(8);
+        graph.set_opset_import("", 29);
+        let shape = if dynamic {
+            vec![graph.intern_symbol("rows").into()]
+        } else {
+            static_shape([2])
+        };
+        let [x, weight, y] = ["x", "weight", "y"]
+            .map(|name| graph.create_named_value(name, DataType::Float32, shape.clone()));
+        graph.set_inputs(vec![x, weight]);
+        graph.set_outputs(vec![y, weight]);
+        graph.set_initializer(
+            weight,
+            nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![2],
+                [2_f32, 3.].into_iter().flat_map(f32::to_le_bytes).collect(),
+            ))),
+        );
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(x), Some(weight)],
+            vec![y],
+        ));
+        let mut selected = crate::InferenceSession::builder()
+            .model_graph(graph, weights.clone())
+            .execution_provider(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()))
+            .option("optimization", "all")
+            .build()
+            .unwrap();
+        let compiled = selected.graph().nodes().values().next().unwrap();
+        assert!(compiled.requires_runtime_artifact());
+        assert_eq!(compiled.inputs(), &[Some(x), Some(weight)]);
+        assert_eq!(
+            selected
+                .graph()
+                .overridable_initializer_inputs()
+                .collect::<Vec<_>>(),
+            [weight]
+        );
+
+        let input = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
+        let first = selected.run(&[("x", &input)]).unwrap();
+        assert_eq!(first[0].to_vec_f32(), [3., 5.]);
+        assert_eq!(first[1].to_vec_f32(), [2., 3.]);
+
+        let override_data = if dynamic {
+            vec![10., -4., 7.]
+        } else {
+            vec![10., -4.]
+        };
+        let len = override_data.len();
+        let input = Tensor::from_f32(&[len], &vec![1.; len]).unwrap();
+        let replacement = Tensor::from_f32(&[len], &override_data).unwrap();
+        let overridden = selected
+            .run(&[("x", &input), ("weight", &replacement)])
+            .unwrap();
+        assert_eq!(
+            overridden[0].to_vec_f32(),
+            override_data
+                .iter()
+                .map(|value| value + 1.)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(overridden[1].to_vec_f32(), override_data);
+        if dynamic {
+            assert!(matches!(
+                selected.run(&[("x", &input)]),
+                Err(SessionError::SymbolConflict { symbol, first: 3, second: 2 })
+                    if symbol == "rows"
+            ));
+        }
+
+        let input = Tensor::from_f32(&[2], &[-1., -2.]).unwrap();
+        let restored = selected.run(&[("x", &input)]).unwrap();
+        assert_eq!(restored[0].to_vec_f32(), [1., 1.]);
+        assert_eq!(restored[1].to_vec_f32(), [2., 3.]);
+        assert_eq!(first[0].to_vec_f32(), [3., 5.]);
+        assert_eq!(first[1].to_vec_f32(), [2., 3.]);
+        assert_eq!(overridden[1].to_vec_f32(), override_data);
+    }
+}
+
+#[test]
 fn selected_linked_cpu_retains_initializer_backing_without_runtime_weight_slots() {
     let weights = weights();
     let mut graph = Graph::new();
