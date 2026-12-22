@@ -149,6 +149,14 @@ produces the actual successor: opset-29 `Attention` for growing caches and
 feedback does not add a bound or trim to legacy growing profiles. Coordinate
 masks read the same Int32 `Concat` successor that the task exports as position
 history. Standalone forwards still accept caller-managed tensors.
+
+Sequential hybrid decoder tasks also bind bounded KV successors from the
+same opset-29 `Attention` lowering, including MLA with distinct key and value
+widths and attention parallel to a recurrent mixer. A window still masks the
+attention read without truncating the append ABI. Caller-managed KV stays a
+raw tensor pair, and decision prefill supplies empty K/V without exporting
+feedback ports.
+
 Qwen2 additionally has [split-half/bias Native tests](../../crates/onnx-gguf-importer/tests/qwen2_native.rs)
 and [same-GGUF Python provenance](../../crates/onnx-gguf-importer/tests/fixtures/QWEN2_PROVENANCE.md).
 Actual Python Mobius and independent NumPy agree on 15 logits/KV comparisons
@@ -168,6 +176,14 @@ successors from `Attention`. Full LFM3 attention feeds back both present
 tensors directly. Local attention computes context from the full present pair,
 then feeds back only the newest window on axis 2. The slice uses the attention
 window width even when the declared text cache bound is smaller.
+
+Gemma 4 also binds typed successors from its KV-producing layers. Shared
+layers read the owner's untrimmed present K/V in the same forward pass and
+declare no feedback ports. Only unmasked sliding-window owners slice the pair
+for the next invocation; mask-driven caches retain bounded append state.
+The [Gemma 4 Edge fixture](../../crates/onnx-gguf-importer/tests/modern_gguf_architectures.rs)
+covers this split in both mask modes and compares row-pruned logits and KV
+against an unpruned forward.
 
 Qwen3's [Native primitive tests](../../crates/onnx-gguf-importer/tests/qwen3_native.rs)
 exercise F32/representative Q4 and F32/F16/BF16 KV, including actual execution of

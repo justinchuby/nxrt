@@ -2052,13 +2052,7 @@ pub(crate) fn causal_attention_with_state(
         DenseCache::Declared(cache.clone()),
         options,
     )?;
-    match cache {
-        DenseCache::Declared(next) => Ok((context, next)),
-        DenseCache::Tensors(_) => Err(invalid(
-            "cache participant",
-            "declared KV must return typed feedback from its Attention operation",
-        )),
-    }
+    cache.into_declared().map(|next| (context, next))
 }
 
 fn causal_attention_with_cache(
@@ -2069,6 +2063,56 @@ fn causal_attention_with_cache(
     cache: DenseCache,
     options: CausalAttentionOptions<'_>,
 ) -> Result<(Value, DenseCache)> {
+    lower_causal_attention(
+        op,
+        query,
+        key,
+        value,
+        cache,
+        options,
+        OpBuilder::kv_causal_attention,
+    )
+}
+
+pub(crate) fn causal_attention_with_pending_state(
+    op: &mut OpBuilder<'_>,
+    query: Value,
+    key: Value,
+    value: Value,
+    cache: &KvCache,
+    options: CausalAttentionOptions<'_>,
+) -> Result<(Value, crate::state::PendingCausalKv)> {
+    let (context, cache) = lower_causal_attention(
+        op,
+        query,
+        key,
+        value,
+        DenseCache::Declared(cache.clone()),
+        options,
+        OpBuilder::kv_causal_attention_pending,
+    )?;
+    cache.into_declared().map(|present| (context, present))
+}
+
+type CausalKvEmitter<'a, C> = fn(
+    &mut OpBuilder<'a>,
+    &KvCache,
+    [&Value; 3],
+    Option<&Value>,
+    &[(&str, Attribute)],
+    bool,
+    Option<&SlidingWindowMask>,
+) -> Result<(Value, C, Option<Value>)>;
+
+fn lower_causal_attention<'a, C>(
+    op: &mut OpBuilder<'a>,
+    query: Value,
+    key: Value,
+    value: Value,
+    cache: DenseCache,
+    options: CausalAttentionOptions<'_>,
+    emit: CausalKvEmitter<'a, C>,
+) -> Result<(Value, DenseCache<C>)> {
     let CausalAttentionOptions {
         query_heads,
         kv_heads,
@@ -2151,7 +2195,8 @@ fn causal_attention_with_cache(
     let qkv = [&query, &key, &value];
     let (mut context, cache, scores) = match cache {
         DenseCache::Declared(past) => {
-            let (context, next, scores) = op.kv_causal_attention(
+            let (context, next, scores) = emit(
+                op,
                 &past,
                 qkv,
                 mask.as_ref(),
@@ -2306,9 +2351,20 @@ pub struct KvValues {
     pub key: Value,
     pub value: Value,
 }
-enum DenseCache {
-    Declared(KvCache),
+enum DenseCache<C = KvCache> {
+    Declared(C),
     Tensors(KvValues),
+}
+impl<C> DenseCache<C> {
+    fn into_declared(self) -> Result<C> {
+        match self {
+            Self::Declared(next) => Ok(next),
+            Self::Tensors(_) => Err(invalid(
+                "cache participant",
+                "declared KV must return typed feedback from its Attention operation",
+            )),
+        }
+    }
 }
 impl DenseCache {
     fn operands(&self) -> [&Value; 2] {
