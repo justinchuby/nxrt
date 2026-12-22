@@ -1,11 +1,9 @@
 //! `MatMul`: numpy-style matrix multiplication for floating-point tensors,
-//! including batched and broadcast leading dimensions and 1-D vector operands
-//! (`docs/architecture/ORT2.md` §4.4).
+//! including batched and broadcast leading dimensions and 1-D vector operands.
 //!
 //! ## Perf seam (Phase-1.5)
 //!
-//! The 2-D tile GEMM ([`gemm_with_backend`]) consumes an explicitly resolved [`CpuBackend`]
-//! (`docs/architecture/ORT2.md` §25.2):
+//! The 2-D tile GEMM ([`gemm_with_backend`]) consumes an explicitly resolved [`CpuBackend`]:
 //!
 //! * **Generic** (default fallback, always compiled, offline): a blocked,
 //!   register-tiled, rayon-parallelized pure-Rust f32 GEMM ([`gemm_generic`]).
@@ -20,6 +18,8 @@
 //! backend-agnostic; only the inner 2-D tile GEMM changes. The session also
 //! marks graph-initializer inputs so this kernel can safely prepack constants.
 
+#[path = "integer_projection.rs"]
+pub(crate) mod integer;
 #[path = "wide_projection.rs"]
 pub(crate) mod wide;
 
@@ -2666,6 +2666,8 @@ impl Kernel for MatMulKernel {
         check_arity("MatMul", inputs, outputs, 2, 2, 1)?;
         let requirement = if wide::required(inputs, outputs) {
             wide::workspace(inputs, outputs, true)?
+        } else if integer::required(inputs, outputs) {
+            integer::workspace(inputs, outputs)?
         } else {
             let geom = matmul_geometry(&inputs[0], &inputs[1])?;
             self.result_plan(inputs, outputs, &geom, self.backend)?
@@ -2878,6 +2880,8 @@ impl MatMulKernel {
         check_arity("MatMul", inputs, outputs, 2, 2, 1)?;
         let requirement = if wide::required(inputs, outputs) {
             wide::workspace(inputs, outputs, true)?
+        } else if integer::required(inputs, outputs) {
+            integer::workspace(inputs, outputs)?
         } else {
             let geom = matmul_geometry(&inputs[0], &inputs[1])?;
             self.result_plan(inputs, outputs, &geom, backend)?
@@ -2916,6 +2920,9 @@ impl MatMulKernel {
         if super::matmul::wide::required(inputs, outputs) {
             return super::matmul::wide::matmul("MatMul", inputs, outputs, false, workspace)
                 .map(|_| None);
+        }
+        if integer::required(inputs, outputs) {
+            return integer::matmul(inputs, outputs, workspace).map(|_| None);
         }
 
         // F64 consumed the original views above; the resolved backend only
@@ -7164,6 +7171,44 @@ mod tests {
     }
 
     #[test]
+    fn float_matmul_handles_zero_sized_dimensions_for_every_float_type() {
+        for dtype in [
+            DataType::Float32,
+            DataType::Float64,
+            DataType::Float16,
+            DataType::BFloat16,
+        ] {
+            for (a_shape, b_shape, y_shape) in [
+                // K = 0: every output element is an empty sum and must be +0.
+                (vec![2, 3, 0], vec![0, 4], vec![2, 3, 4]),
+                (vec![0], vec![0], vec![]),
+                (vec![0], vec![0, 5], vec![5]),
+                (vec![0, 3], vec![3, 4], vec![0, 4]),
+                (vec![2, 3], vec![3, 0], vec![2, 0]),
+                (vec![0, 2, 3], vec![3, 4], vec![0, 2, 4]),
+            ] {
+                let operand = |shape: &[usize]| {
+                    let mut owned = Owned::zeros(dtype, shape);
+                    owned.bytes.iter_mut().for_each(|byte| *byte = 0x3c);
+                    owned
+                };
+                let (a, b) = (operand(&a_shape), operand(&b_shape));
+                let mut out = Owned::zeros(dtype, &y_shape);
+                // All-ones bytes are NaN in every float type: unwritten fails.
+                out.bytes.iter_mut().for_each(|byte| *byte = 0xff);
+                MatMulKernel::default()
+                    .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
+                    .unwrap_or_else(|e| panic!("{dtype:?} {a_shape:?}x{b_shape:?}: {e}"));
+                assert!(
+                    out.bytes.iter().all(|&byte| byte == 0),
+                    "{dtype:?} {a_shape:?} x {b_shape:?}: {:?}",
+                    out.bytes
+                );
+            }
+        }
+    }
+
+    #[test]
     fn matmul_2x3_times_3x2() {
         // A = [[1,2,3],[4,5,6]], B = [[7,8],[9,10],[11,12]]
         // C = [[58,64],[139,154]]
@@ -8099,17 +8144,6 @@ mod tests {
                 upcast_ms / native_ms,
             );
         }
-    }
-
-    #[test]
-    fn matmul_rejects_integer_dtype_with_rule1() {
-        let a = Owned::i32(&[2, 2], &[1, 2, 3, 4]);
-        let b = Owned::i32(&[2, 2], &[1, 0, 0, 1]);
-        let mut out = Owned::zeros(nxrt_ir::DataType::Int32, &[2, 2]);
-        let err = MatMulKernel::default()
-            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
-            .unwrap_err();
-        assert!(format!("{err}").contains("WHAT"));
     }
 
     #[test]
