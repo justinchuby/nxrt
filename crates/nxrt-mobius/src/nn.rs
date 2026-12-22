@@ -394,14 +394,7 @@ impl RmsNorm {
 /// Last-axis RMS normalization for FP32 activations without a learned scale.
 /// A shared scalar broadcasts across the feature axis regardless of head width.
 pub(crate) fn unit_rms_norm(op: &mut OpBuilder<'_>, input: &Value, epsilon: f32) -> Result<Value> {
-    op.onnx(
-        "RMSNormalization",
-        &[input.into(), Input::F32(1.)],
-        &[
-            ("axis", Attribute::Int(-1)),
-            ("epsilon", Attribute::Float(epsilon)),
-        ],
-    )
+    functional::unit_rms_norm(op, input, epsilon)
 }
 
 impl Module for RmsNorm {
@@ -410,14 +403,7 @@ impl Module for RmsNorm {
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         op.type_info(&input)?;
         let scale = read_parameter(op, &self.scale, self.dtype)?;
-        op.onnx(
-            "RMSNormalization",
-            &[Input::Value(&input), Input::Value(&scale)],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(self.epsilon)),
-            ],
-        )
+        functional::rms_norm(op, &input, &scale, -1, self.epsilon)
     }
 }
 

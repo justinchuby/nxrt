@@ -1,10 +1,17 @@
 //! Lowering for convolution and normalization ATen ops
 //! (ported from `torch-onnx/_torchlib/ops/normalization.py` and `nn.py`).
 
+use std::borrow::Cow;
+
 use nxrt_ir::{Attribute, DataType, ValueId};
+use nxrt_mobius::{
+    builder::Operator,
+    functional::{self, RmsNormOps},
+};
+use nxrt_shape_inference::DimExpr;
 
 use super::{DispatchOutcome, LoweringCtx};
-use crate::builder::default_eps_for_dtype;
+use crate::builder::{IrBuilder, default_eps_for_dtype};
 use crate::error::Result;
 
 pub fn supports(target: &str) -> bool {
@@ -184,15 +191,14 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
                     ctx.builder.constant_of_shape(s, 1.0, run_dt)?
                 }
             };
-            let out = ctx.builder.emit1(
-                "RMSNormalization",
-                vec![Some(x_run), Some(scale)],
-                run_dt,
-                vec![
-                    ("axis", Attribute::Int(axis)),
-                    ("epsilon", Attribute::Float(eps_f64 as f32)),
-                ],
-            );
+            let out = functional::rms_norm(
+                &mut TorchRmsNorm(ctx.builder),
+                &x_run,
+                &scale,
+                axis,
+                eps_f64 as f32,
+            )
+            .map_err(|error| ctx.err(error.to_string()))?;
             Ok(vec![ctx.builder.cast(out, dt)])
         }
         "aten.group_norm.default" => {
@@ -480,6 +486,39 @@ fn expand_spatial(vals: &[i64], spatial: usize, default: i64) -> Vec<i64> {
         vec![vals[0]; spatial]
     } else {
         vals.to_vec()
+    }
+}
+
+struct TorchRmsNorm<'a, 'g>(&'a mut IrBuilder<'g>);
+
+impl RmsNormOps for TorchRmsNorm<'_, '_> {
+    type Value = ValueId;
+
+    fn rms_norm_shape(&self, value: &ValueId) -> nxrt_mobius::Result<Option<Cow<'_, [DimExpr]>>> {
+        self.0.graph.try_value(*value).ok_or_else(|| {
+            nxrt_mobius::MobiusError::InvalidArgument(format!(
+                "RMSNormalization value {value:?} is not bound in the current graph; resolve it in the active source scope"
+            ))
+        })?;
+        Ok(self
+            .0
+            .known_shape(*value)
+            .map(|shape| Cow::Owned(shape.iter().copied().map(DimExpr::from).collect())))
+    }
+
+    fn emit_rms_norm(
+        &mut self,
+        input: &ValueId,
+        scale: &ValueId,
+        operator: Operator<'_>,
+        attributes: &[(&str, Attribute)],
+    ) -> nxrt_mobius::Result<ValueId> {
+        Ok(self.0.emit1(
+            operator.name,
+            vec![Some(*input), Some(*scale)],
+            self.0.dtype(*scale),
+            attributes.to_vec(),
+        ))
     }
 }
 

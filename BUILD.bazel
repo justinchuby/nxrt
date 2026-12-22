@@ -175,6 +175,28 @@ rust_test(
 )
 
 rust_test(
+    name = "onnx-torch-importer-integration",
+    size = "small",
+    srcs = [
+        "crates/onnx-torch-importer/tests/common/mod.rs",
+        "crates/onnx-torch-importer/tests/integration.rs",
+    ],
+    crate_root = "crates/onnx-torch-importer/tests/integration.rs",
+    edition = "2024",
+    deps = [
+        ":nxrt-ir",
+        ":nxrt-loader",
+        ":nxrt-metadata",
+        ":nxrt-mobius",
+        ":nxrt-session",
+        ":onnx-torch-importer",
+        "@crates//:half",
+        "@crates//:serde_json",
+        "@crates//:zip",
+    ],
+)
+
+rust_test(
     name = "nxrt-engine-speculative-harness",
     size = "small",
     srcs = ["crates/nxrt-engine/tests/native_speculative_driver.rs"],
