@@ -937,6 +937,10 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
             })
             .unwrap();
         let failure = unfinished.record_segment(Vec::new(), || {
+            let overlap = first
+                .replay_segment(0)
+                .expect_err("replay must not record a child graph or enqueue during capture");
+            assert!(overlap.to_string().contains("during a registered capture"));
             Err(EpError::KernelFailed("injected segment failure".into()))
         });
         assert!(
@@ -1035,6 +1039,7 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
                 .unwrap()
         });
         let wrong_slot_abort = runtime.abort_graph_capture_in(DeviceGraphSlot::Verify);
+        let rejected_replay = runtime.replay_owned_graph(a);
         let retained = runtime.require_captured_address_owner(identity, "active test region");
         let still_capturing = runtime.is_capturing().unwrap();
         launch_add_one(runtime, &function, input, second, 1);
@@ -1056,6 +1061,12 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
         );
         retained.unwrap();
         assert!(still_capturing);
+        assert!(
+            rejected_replay
+                .expect_err("an installed token must not replay during another capture")
+                .to_string()
+                .contains("during a registered capture")
+        );
         runtime.replay_owned_graph(a).unwrap();
         runtime.replay_owned_graph(b).unwrap();
         assert_eq!(read_f32(runtime, first, 1), [4.]);
