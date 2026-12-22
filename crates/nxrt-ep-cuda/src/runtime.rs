@@ -1111,7 +1111,11 @@ impl PendingGraphRecording {
             .graph
             .finish(recording.token, CaptureFinish::Install)?;
         let recording = self.0.take().expect("settled graph recording");
-        if let Err(error) = recording.runtime.complete_registered_capture(completion) {
+        if let Err(error) = recording
+            .runtime
+            .complete_registered_capture(completion)
+            .into_result()
+        {
             retire_detached(recording);
             return Err(error);
         }
@@ -1124,7 +1128,10 @@ impl PendingGraphRecording {
             .graph
             .finish(recording.token, CaptureFinish::Abort)?;
         let recording = self.0.take().expect("settled graph recording");
-        let result = recording.runtime.complete_registered_capture(completion);
+        let result = recording
+            .runtime
+            .complete_registered_capture(completion)
+            .into_result();
         retire_detached(recording);
         result
     }
@@ -2597,6 +2604,7 @@ impl CudaRuntime {
             self.graph_slot(slot)
                 .finish_current(CaptureFinish::Install)?,
         )
+        .into_result()
     }
 
     /// Slot-aware [`abort_graph_capture`](Self::abort_graph_capture).
@@ -2604,6 +2612,7 @@ impl CudaRuntime {
         self.complete_registered_capture(
             self.graph_slot(slot).finish_current(CaptureFinish::Abort)?,
         )
+        .into_result()
     }
 
     /// Slot-aware [`replay_graph`](Self::replay_graph).
@@ -2779,37 +2788,41 @@ impl CudaRuntime {
     }
 
     pub(crate) fn end_owned_graph_capture(&self, token: DeviceGraphToken) -> Result<()> {
-        let completion = self
-            .owned_graph(token.owner(), token.slot())
-            .ok_or_else(|| {
-                EpError::KernelFailed(
-                    "cuda_ep: cannot end a retired executor-owned CUDA graph".into(),
-                )
-            })?
-            .finish(token, CaptureFinish::Install)?;
-        self.complete_registered_capture(completion)
+        self.settle_owned_graph_capture(token, CaptureFinish::Install)?
+            .into_result()
     }
 
     pub(crate) fn abort_owned_graph_capture(&self, token: DeviceGraphToken) -> Result<()> {
-        let completion = match self.owned_graph(token.owner(), token.slot()) {
-            Some(graph) => graph.finish(token, CaptureFinish::Abort)?,
-            None => CaptureCompletion::Idle,
-        };
-        self.complete_registered_capture(completion)
+        self.settle_owned_graph_capture(token, CaptureFinish::Abort)?
+            .into_result()
     }
 
-    fn complete_registered_capture(&self, completion: CaptureCompletion) -> Result<()> {
-        match completion {
-            CaptureCompletion::Idle => Ok(()),
-            CaptureCompletion::Finished(result) => {
-                let resources = self.active_capture_resources.swap(None);
-                self.graph_use.release_capture();
-                if let Some(resources) = resources {
-                    retire_detached(resources);
-                }
-                result
+    pub(crate) fn settle_owned_graph_capture(
+        &self,
+        token: DeviceGraphToken,
+        action: CaptureFinish,
+    ) -> Result<CaptureCompletion> {
+        let completion = match self.owned_graph(token.owner(), token.slot()) {
+            Some(graph) => graph.finish(token, action)?,
+            None if action == CaptureFinish::Abort => CaptureCompletion::Idle,
+            None => {
+                return Err(EpError::KernelFailed(
+                    "cuda_ep: cannot end a retired executor-owned CUDA graph".into(),
+                ));
+            }
+        };
+        Ok(self.complete_registered_capture(completion))
+    }
+
+    fn complete_registered_capture(&self, completion: CaptureCompletion) -> CaptureCompletion {
+        if matches!(completion, CaptureCompletion::Finished(_)) {
+            let resources = self.active_capture_resources.swap(None);
+            self.graph_use.release_capture();
+            if let Some(resources) = resources {
+                retire_detached(resources);
             }
         }
+        completion
     }
 
     pub(crate) fn replay_owned_graph(&self, token: DeviceGraphToken) -> Result<()> {

@@ -446,7 +446,15 @@ impl Drop for CudaPluginFactoryInner {
             // SAFETY: `self.factory` was returned by this library and `_library`
             // is still live during `Drop::drop`.
             let status = unsafe { (self.release_factory)(self.factory) };
-            release_status(status);
+            if let Err(error) = check_status(&self.path, "cuda_plugin.release_factory", status) {
+                eprintln!(
+                    "{error}; retaining the CUDA plugin image and any governed memory for unsettled factory work"
+                );
+                std::mem::forget(Arc::clone(&self._library));
+                if let Some(governed) = &self._governed {
+                    std::mem::forget(governed.clone());
+                }
+            }
             self.factory = std::ptr::null_mut();
         }
     }
