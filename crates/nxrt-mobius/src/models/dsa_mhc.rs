@@ -15,14 +15,14 @@ use crate::{
     component::{LinearWeights, TensorBinding},
     nn::{
         Activation, ExpertActivation, ExpertGateUp, ExpertLinear, ExpertWeightPlacement, LayerNorm,
-        Linear, Mamba2Mixer, Mamba2MixerConfig, Mamba2MixerInputs, Mamba2MixerWeights, RmsNorm,
-        RoutedMlp, RouterScore, Routing, SelectedNormalization, ShortConvActivation,
-        read_parameter, read_parameter_rows,
+        Linear, Mamba2Mixer, Mamba2MixerConfig, Mamba2MixerWeights, MambaMixer, RmsNorm, RoutedMlp,
+        RouterScore, Routing, SelectedNormalization, ShortConvActivation, read_parameter,
+        read_parameter_rows,
     },
     state::{
         ConvHistory, ConvHistorySpec, KvCache, KvSpec, LinearAttentionInputs,
-        LinearAttentionOptions, LinearAttentionUpdate, ModelReplacement, RecurrentState,
-        RecurrentStateSpec, StateNames, coalesce_named_groups,
+        LinearAttentionOptions, LinearAttentionUpdate, MambaState, ModelReplacement,
+        RecurrentState, RecurrentStateSpec, StateNames, coalesce_named_groups,
     },
 };
 use nxrt_ir::{Attribute, DataType, ai_ggml};
@@ -872,15 +872,13 @@ impl DsaMhcDecoder {
                 past_idx_k: Option<ModelReplacement>,
             },
             Kda(Box<KdaState>),
-            Mamba2 {
-                conv: ModelReplacement,
-                ssm: ModelReplacement,
-            },
+            Mamba2(MambaState),
         }
         enum Feedback<'a> {
             Kv(&'a KvCache, KvCache),
             Replace(&'a ModelReplacement, Value),
             Kda(&'a KdaState, Box<KdaState>),
+            Mamba2(&'a MambaState, Box<MambaState>),
         }
         let positive = |size, role| {
             NonZeroUsize::new(size).ok_or_else(|| bad(format!("{role} must be positive")))
@@ -992,36 +990,41 @@ impl DsaMhcDecoder {
                         .and_then(|width| width.checked_mul(2))
                         .and_then(|width| config.d_inner.checked_add(width))
                         .ok_or_else(|| bad("Mamba-2 convolution channel count overflow"))?;
-                    let mut bind = |role, shape| {
-                        graph.fixed_model_state(
-                            StateNames {
-                                group: &format!("recurrent.{i}.{role}"),
-                                input: &format!("past_state.{i}.{role}"),
-                                output: &format!("present_state.{i}.{role}"),
-                            },
-                            i,
-                            shape,
-                        )
-                    };
-                    let conv = bind(
-                        "mamba_conv",
-                        vec![
-                            1.into(),
-                            conv_channels.into(),
-                            (positive(spec.conv_kernel, "Mamba convolution kernel")?.get() - 1)
-                                .into(),
-                        ],
+                    let convolution = graph.declare_conv_history(
+                        StateNames {
+                            group: &format!("recurrent.{i}.mamba_conv"),
+                            input: &format!("past_state.{i}.mamba_conv"),
+                            output: &format!("present_state.{i}.mamba_conv"),
+                        },
+                        ConvHistorySpec {
+                            batch: 1.into(),
+                            channels: positive(conv_channels, "Mamba convolution channels")?,
+                            kernel: positive(spec.conv_kernel, "Mamba convolution kernel")?,
+                            dilation: NonZeroUsize::MIN,
+                            dtype: DataType::Float32,
+                        },
+                        Some(i),
                     )?;
-                    let ssm = bind(
-                        "mamba_ssm",
-                        vec![
-                            1.into(),
-                            config.n_heads.into(),
-                            config.d_head.into(),
-                            config.d_state.into(),
-                        ],
+                    let recurrent = graph.declare_recurrent_state(
+                        StateNames {
+                            group: &format!("recurrent.{i}.mamba_ssm"),
+                            input: &format!("past_state.{i}.mamba_ssm"),
+                            output: &format!("present_state.{i}.mamba_ssm"),
+                        },
+                        RecurrentStateSpec {
+                            batch: 1.into(),
+                            heads: positive(config.n_heads, "Mamba state heads")?,
+                            // Preserve the DSA task's existing port shape.
+                            key_width: positive(config.d_head, "Mamba head width")?,
+                            value_width: positive(config.d_state, "Mamba state width")?,
+                            dtype: DataType::Float32,
+                        },
+                        Some(i),
                     )?;
-                    LayerPast::Mamba2 { conv, ssm }
+                    LayerPast::Mamba2(MambaState {
+                        convolution,
+                        recurrent,
+                    })
                 }
             };
             layer_pasts.push(past);
@@ -1423,7 +1426,7 @@ impl DsaMhcDecoder {
                             outputs_to_bind.push(Feedback::Kda(state, Box::new(next)));
                             Ok(out)
                         }
-                        (DsaLayerMixer::Mamba2(spec), LayerPast::Mamba2 { conv, ssm }) => {
+                        (DsaLayerMixer::Mamba2(spec), LayerPast::Mamba2(state)) => {
                             let mixer = Mamba2Mixer::new(
                                 spec.config,
                                 Mamba2MixerWeights {
@@ -1441,17 +1444,9 @@ impl DsaMhcDecoder {
                                     out_proj: self.make_linear(&spec.out_proj)?,
                                 },
                             )?;
-                            let res = mixer.forward(
-                                op,
-                                Mamba2MixerInputs {
-                                    hidden: normed,
-                                    convolution_history: Some(conv.value().clone()),
-                                    recurrent_state: Some(ssm.value().clone()),
-                                },
-                            )?;
-                            outputs_to_bind.push(Feedback::Replace(conv, res.convolution_history));
-                            outputs_to_bind.push(Feedback::Replace(ssm, res.recurrent_state));
-                            Ok(res.output)
+                            let (out, next) = mixer.forward_with_state(op, normed, state)?;
+                            outputs_to_bind.push(Feedback::Mamba2(state, Box::new(next)));
+                            Ok(out)
                         }
                         _ => Err(bad("mismatched mixer and state port variant")),
                     }
@@ -1547,6 +1542,10 @@ impl DsaMhcDecoder {
                         graph.conv_history_output(past, present)?;
                     }
                     graph.recurrent_state_output(&input.matrix, &next.matrix)?;
+                }
+                Feedback::Mamba2(input, next) => {
+                    graph.conv_history_output(&input.convolution, &next.convolution)?;
+                    graph.recurrent_state_output(&input.recurrent, &next.recurrent)?;
                 }
             }
         }
