@@ -10,7 +10,9 @@ use nxrt_mobius::{
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_gguf_importer::BuildOptions;
-use onnx_transformers_importer::{ImportOptions, ImportedCheckpoint, import_checkpoint};
+use onnx_transformers_importer::{
+    ArchitectureResolvers, ImportOptions, ImportedCheckpoint, import_checkpoint,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,7 +27,7 @@ use std::{
 mod oracle {
     #![allow(
         dead_code,
-        reason = "This test uses only the dense Llama subset of the shared scalar oracle."
+        reason = "These tests use only the dense subset of the shared scalar oracle."
     )]
     include!("../../onnx-gguf-importer/tests/support/gguf_decoder_oracle.rs");
 
@@ -55,6 +57,50 @@ mod oracle {
             ],
             &fixture.wire,
         )
+    }
+
+    pub fn qwen(qwen3: bool, qwen3_bias: bool) -> Fixture {
+        let mut fixture = super::fixture();
+        fixture.rotary_split_half = true;
+        // The scalar oracle starts from a base of 10,000; adjust it to 1,000,000.
+        fixture.rotary_frequency_factors = Some(
+            (0..HEAD / 2)
+                .map(|pair| 100f32.powf(2. * pair as f32 / HEAD as f32))
+                .collect(),
+        );
+        fixture.per_head_qk_norm = qwen3;
+        if qwen3 {
+            fixture.query_heads = Some(3);
+        }
+        for layer in 0..super::LAYERS {
+            let query = fixture.query_heads.unwrap_or(fixture.hidden / HEAD) * HEAD;
+            if qwen3 {
+                for (role, shape) in [
+                    ("attn_q", [query, fixture.hidden]),
+                    ("attn_output", [fixture.hidden, query]),
+                ] {
+                    let name = format!("blk.{layer}.{role}.weight");
+                    fixture.wire.retain(|(key, ..)| key != &name);
+                    fixture.add(name, &shape, false);
+                }
+                for role in ["attn_q_norm", "attn_k_norm"] {
+                    fixture.add(format!("blk.{layer}.{role}.weight"), &[HEAD], false);
+                }
+            }
+            if !qwen3 || qwen3_bias {
+                for (role, width) in [("attn_q", query), ("attn_k", HEAD), ("attn_v", HEAD)] {
+                    fixture.add(format!("blk.{layer}.{role}.bias"), &[width], false);
+                }
+            }
+            if qwen3_bias {
+                fixture.add(
+                    format!("blk.{layer}.attn_output.bias"),
+                    &[fixture.hidden],
+                    false,
+                );
+            }
+        }
+        fixture
     }
 
     const HEAD: usize = super::HEAD;
@@ -114,6 +160,27 @@ fn config() -> Value {
     })
 }
 
+fn qwen_config(qwen3: bool, qwen3_bias: bool) -> Value {
+    let mut config = config();
+    config["rope_theta"] = json!(1_000_000.);
+    config["use_sliding_window"] = json!(false);
+    config["max_window_layers"] = json!(LAYERS);
+    if qwen3 {
+        config["model_type"] = json!("qwen3");
+        config["architectures"] = json!(["Qwen3ForCausalLM"]);
+        config["head_dim"] = json!(HEAD);
+        config["num_attention_heads"] = json!(3);
+        config["attention_bias"] = json!(qwen3_bias);
+        config["sliding_window"] = Value::Null;
+        config["layer_types"] = json!(["full_attention", "full_attention"]);
+    } else {
+        config["model_type"] = json!("qwen2");
+        config["architectures"] = json!(["Qwen2ForCausalLM"]);
+        config["sliding_window"] = json!(CONTEXT);
+    }
+    config
+}
+
 fn fixture() -> oracle::Fixture {
     let mut fixture = oracle::Fixture::new(HIDDEN, vec![HEAD; LAYERS]);
     for (name, _, _, bytes) in &mut fixture.wire {
@@ -149,13 +216,15 @@ fn hf_key(gguf: &str) -> String {
                 "attn_k" => "self_attn.k_proj",
                 "attn_v" => "self_attn.v_proj",
                 "attn_output" => "self_attn.o_proj",
+                "attn_q_norm" => "self_attn.q_norm",
+                "attn_k_norm" => "self_attn.k_norm",
                 "ffn_norm" => "post_attention_layernorm",
                 "ffn_gate" => "mlp.gate_proj",
                 "ffn_up" => "mlp.up_proj",
                 "ffn_down" => "mlp.down_proj",
                 other => panic!("unexpected fixture role {other}"),
             };
-            format!("model.layers.{}.{role}.weight", fields[1])
+            format!("model.layers.{}.{role}.{}", fields[1], fields[3])
         }
     }
 }
@@ -729,6 +798,111 @@ fn single_file_ties_keep_one_initializer_and_narrow_storage() {
     }
 }
 
+fn check_qwen(qwen3: bool, qwen3_bias: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let mut fixture = oracle::qwen(qwen3, qwen3_bias);
+    let mut config = qwen_config(qwen3, qwen3_bias);
+    let dtype = if qwen3_bias {
+        "F32"
+    } else {
+        for value in fixture.weights.values_mut().flatten() {
+            *value = half::bf16::from_f32(*value).to_f32();
+        }
+        config["torch_dtype"] = json!("bfloat16");
+        "BF16"
+    };
+    let tensors = hf_tensors(&fixture, false, dtype);
+    let windows = write_checkpoint(root.path(), &config, &tensors, !qwen3);
+    let admission = Arc::new(Admission::default());
+    let imported = import(root.path(), admission.clone());
+    assert_original(
+        &imported,
+        &tensors,
+        &windows,
+        &admission,
+        if qwen3 { 1 } else { 2 },
+        false,
+    );
+    let graph = imported.model.graph;
+    assert_eq!(graph.opset_import(""), Some(29));
+    assert!(
+        graph
+            .nodes()
+            .iter()
+            .all(|(_, node)| node.is_default_domain())
+    );
+    assert_eq!(
+        graph
+            .nodes()
+            .iter()
+            .filter(|(_, node)| node.op_type == "Gemm"
+                && node.attr("transB").and_then(Attribute::as_int) == Some(1))
+            .count(),
+        7 * LAYERS + 1,
+    );
+    for optimization in ["none", "all"] {
+        check_trace(
+            graph.clone(),
+            imported.weights.clone(),
+            optimization,
+            &fixture,
+            false,
+        );
+    }
+}
+
+#[test]
+fn qwen2_preserves_separate_query_key_value_biases() {
+    check_qwen(false, false);
+}
+
+#[test]
+fn qwen3_normalizes_each_head_before_rotary_with_explicit_bias_policy() {
+    check_qwen(true, false);
+    check_qwen(true, true);
+}
+
+#[test]
+fn qwen_rejects_mismatched_checkpoint_semantics() {
+    let root = tempfile::tempdir().unwrap();
+    let single = root.path().join(SINGLE);
+    let q_bias = "model.layers.0.self_attn.q_proj.bias";
+    let q_norm = "model.layers.0.self_attn.q_norm.weight";
+    for (qwen3, missing) in [(false, q_bias), (true, q_norm)] {
+        let tensors = hf_tensors(&oracle::qwen(qwen3, false), false, "F32");
+        let config = qwen_config(qwen3, false);
+        write_checkpoint(root.path(), &config, &tensors, false);
+        let mut windowed = config.clone();
+        windowed["use_sliding_window"] = json!(true);
+        write_config(root.path(), &windowed);
+        reject(root.path(), "use_sliding_window=true");
+        let mut mixed = config.clone();
+        mixed["layer_types"] = json!(["full_attention", "sliding_attention"]);
+        write_config(root.path(), &mixed);
+        reject(root.path(), "layer_types");
+        let mut wrong_class = config.clone();
+        wrong_class["architectures"] = json!(["LlamaForCausalLM"]);
+        write_config(root.path(), &wrong_class);
+        reject(root.path(), "architectures");
+        if qwen3 {
+            let mut implicit_width = config.clone();
+            implicit_width.as_object_mut().unwrap().remove("head_dim");
+            write_config(root.path(), &implicit_width);
+            reject(root.path(), "head_dim is required");
+        }
+        write_config(root.path(), &config);
+        let partial: Vec<_> = tensors.iter().filter(|t| t.name != missing).collect();
+        write_shard(&single, &partial);
+        reject(root.path(), missing);
+    }
+    for model_type in ["qwen2", "qwen3"] {
+        let error = ArchitectureResolvers::default()
+            .register(model_type, std::num::NonZeroU32::MIN, |_, _| unreachable!())
+            .unwrap_err();
+        assert!(error.to_string().contains("non-built-in"));
+    }
+}
+
 #[test]
 fn rejects_unsupported_configuration_and_original_tensor_contracts() {
     let root = tempfile::tempdir().unwrap();
@@ -791,7 +965,10 @@ fn rejects_unsupported_configuration_and_original_tensor_contracts() {
     let mut wrong_layers = config();
     wrong_layers["num_hidden_layers"] = json!(1);
     write_checkpoint(root.path(), &wrong_layers, &tensors, false);
-    reject(root.path(), "unexpected Llama tensor \"model.layers.1.");
+    reject(
+        root.path(),
+        "unexpected checkpoint tensor \"model.layers.1.",
+    );
 }
 
 #[test]
