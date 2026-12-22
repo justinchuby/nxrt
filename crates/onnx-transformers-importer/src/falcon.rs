@@ -269,13 +269,9 @@ struct Profile {
 }
 
 fn alibi_slopes(heads: usize, head_width: usize) -> Vec<f32> {
-    let power = 1usize << heads.ilog2();
-    let base = (-8. / power as f64).exp2() as f32;
-    let extra_base = (-4. / power as f64).exp2() as f32;
     let scale = (head_width as f32).sqrt().recip();
-    (1..=power)
-        .map(|p| base.powf(p as f32) * scale)
-        .chain((0..heads - power).map(|p| extra_base.powf((p * 2 + 1) as f32) * scale))
+    crate::alibi::power_of_two_slopes(heads)
+        .map(|slope| slope * scale)
         .collect()
 }
 

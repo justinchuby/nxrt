@@ -1,4 +1,6 @@
 //! A local, data-only Transformers frontend for supported causal decoders.
+mod alibi;
+mod bloom;
 mod config;
 mod encoder;
 mod falcon;
@@ -118,12 +120,13 @@ fn import_checkpoint_impl(
     resolvers: Option<&ArchitectureResolvers>,
 ) -> Result<ImportedCheckpoint> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    let resolve = resolver::select(&bytes, resolvers).with_context(|| {
-        format!(
-            "select architecture from {CONFIG} in {}",
-            directory.display()
-        )
-    })?;
+    let resolve =
+        resolver::select(&bytes, options.context_limit, resolvers).with_context(|| {
+            format!(
+                "select architecture from {CONFIG} in {}",
+                directory.display()
+            )
+        })?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let definition = resolve.definition(&bytes, &source)?;
     let resolved = dense::resolve_with_model_extensions(

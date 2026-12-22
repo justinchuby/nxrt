@@ -1,7 +1,7 @@
 # onnx-transformers-importer
 
 Build a portable ONNX opset-29 decoder from a **local** Transformers
-`ApertusForCausalLM`, `ArceeForCausalLM`, `CohereForCausalLM`, `Cohere2ForCausalLM`,
+`ApertusForCausalLM`, `ArceeForCausalLM`, `BloomForCausalLM`, `CohereForCausalLM`, `Cohere2ForCausalLM`,
 `Exaone4ForCausalLM`, `FalconForCausalLM`, `GemmaForCausalLM`, `Gemma2ForCausalLM`, `Gemma3ForCausalLM`,
 `GlmForCausalLM`, `Glm4ForCausalLM`,
 `GPT2LMHeadModel`, `GPTBigCodeForCausalLM`, `GPTJForCausalLM`, `GPTNeoForCausalLM`,
@@ -33,6 +33,12 @@ remain mapped in their original order and use `Gemm` without transposing the
 weight. Both bare and `transformer.` tensor namespaces are supported. Standard
 causal masking replaces legacy serialized mask buffers. Cross-attention,
 layer-index scaling, and reordered upcast attention are not admitted.
+
+BLOOM preserves the original head-grouped biased Q/K/V rows, embedding
+LayerNorm, and append-order ALiBi for unpadded input. Both bare and
+`transformer.` tensor namespaces are supported. Supply `ImportOptions.context_limit`
+as BLOOM has no position table or config-declared positional bound. The
+post-layernorm residual and exact tensor-parallel slicing variants are not admitted.
 
 Apertus keeps its per-head Q/K RMSNorm, optional Llama-3 wavelength scaling,
 and xIELU activation. The original SafeTensors `alpha_p`, `alpha_n`, `beta`,

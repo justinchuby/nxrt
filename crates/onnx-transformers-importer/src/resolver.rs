@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, num::NonZeroU32};
+use std::{
+    collections::BTreeMap,
+    num::{NonZeroU32, NonZeroUsize},
+};
 
 use anyhow::{Context, Result, ensure};
 use nxrt_loader::{AdmittedSafeTensors, KeyedTensorMetadata};
@@ -105,6 +108,7 @@ pub(super) fn checkpoint_identity(bytes: &[u8]) -> Result<Identity> {
 
 pub(super) fn select<'a>(
     bytes: &[u8],
+    context_limit: Option<NonZeroUsize>,
     resolvers: Option<&'a ArchitectureResolvers>,
 ) -> Result<Selected<'a>> {
     let identity = checkpoint_identity(bytes)?;
@@ -124,7 +128,7 @@ pub(super) fn select<'a>(
         }))));
     }
     if let Some(prepare) = causal_prepare(&identity.model_type) {
-        return prepare(bytes).map(|prepared| Selected(Choice::Prepared(prepared)));
+        return prepare(bytes, context_limit).map(|prepared| Selected(Choice::Prepared(prepared)));
     }
     ensure!(
         encoder(&identity.model_type).is_none(),

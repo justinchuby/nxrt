@@ -78,6 +78,9 @@ mod qwen2_moe;
 #[path = "support/apertus_native.rs"]
 mod apertus;
 
+#[path = "support/bloom_native.rs"]
+mod bloom;
+
 mod oracle {
     #![allow(
         dead_code,
@@ -225,6 +228,87 @@ mod oracle {
                 );
             }
         }
+        fixture
+    }
+
+    pub fn bloom(tied: bool) -> Fixture {
+        let hidden = super::HIDDEN;
+        let heads = 3;
+        let width = hidden / heads;
+        let mut fixture = Fixture::new(hidden, vec![width; super::LAYERS]);
+        fixture.kv_heads = heads;
+        fixture.layer_norm = true;
+        fixture.embedding_layer_norm = true;
+        fixture.plain_mlp = true;
+        fixture.feed_forward_width = Some(4 * hidden);
+        fixture.layers_without_rotary = (0..super::LAYERS).collect();
+        fixture.append_linear_bias = Some(vec![1. / 16., 1. / 256., 1. / 4.]);
+        fixture.add("embedding_norm.weight".into(), &[hidden], false);
+        fixture.add("embedding_norm.bias".into(), &[hidden], false);
+        fixture.add("output_norm.bias".into(), &[hidden], false);
+        if tied {
+            fixture.wire.retain(|(n, ..)| n != "output.weight");
+            fixture.weights.insert(
+                "output.weight".into(),
+                fixture.weights["token_embd.weight"].clone(),
+            );
+        }
+        fixture.wire.retain(|(n, ..)| {
+            ![
+                "attn_q", "attn_k", "attn_v", "ffn_gate", "ffn_up", "ffn_down",
+            ]
+            .iter()
+            .any(|role| n.ends_with(&format!(".{role}.weight")))
+        });
+        for layer in 0..super::LAYERS {
+            let stem = format!("blk.{layer}");
+            for role in ["attn_k", "attn_v"] {
+                fixture.add(format!("{stem}.{role}.weight"), &[hidden, hidden], false);
+            }
+            for role in [
+                "attn_q",
+                "attn_k",
+                "attn_v",
+                "attn_output",
+                "attn_norm",
+                "ffn_norm",
+            ] {
+                fixture.add(format!("{stem}.{role}.bias"), &[hidden], false);
+            }
+            fixture.add(
+                format!("{stem}.ffn_up.weight"),
+                &[4 * hidden, hidden],
+                false,
+            );
+            fixture.add(
+                format!("{stem}.ffn_down.weight"),
+                &[hidden, 4 * hidden],
+                false,
+            );
+            fixture.add(format!("{stem}.ffn_up.bias"), &[4 * hidden], false);
+            fixture.add(format!("{stem}.ffn_down.bias"), &[hidden], false);
+            for (suffix, cols, shape) in [
+                ("weight", hidden, vec![3 * hidden, hidden]),
+                ("bias", 1, vec![3 * hidden]),
+            ] {
+                let mut packed = Vec::new();
+                for head in 0..heads {
+                    for role in ["attn_q", "attn_k", "attn_v"] {
+                        let start = head * width * cols;
+                        let values = &fixture.weights[&format!("{stem}.{role}.{suffix}")];
+                        packed.extend_from_slice(&values[start..start + width * cols]);
+                    }
+                }
+                let name = format!("{stem}.attn_qkv.{suffix}");
+                fixture.add(name.clone(), &shape, false);
+                fixture.weights.insert(name, packed);
+            }
+        }
+        fixture.wire.retain(|(n, ..)| {
+            !["attn_q", "attn_k", "attn_v"]
+                .iter()
+                .any(|role| n.contains(&format!(".{role}.")))
+        });
         fixture
     }
 

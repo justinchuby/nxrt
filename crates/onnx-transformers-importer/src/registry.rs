@@ -4,7 +4,7 @@ use crate::config::{
 };
 use crate::encoder::{EncoderTask, PreparedEncoder, bert, distilbert, roberta};
 use crate::{
-    falcon, gpt, gpt_neo, gpt_neox, mpt, opt,
+    bloom, falcon, gpt, gpt_neo, gpt_neox, mpt, opt,
     resolver::PreparedDecoder,
     t5::{self, PreparedEncoderDecoder},
 };
@@ -429,17 +429,18 @@ pub(crate) fn built_in(model_type: &str) -> Option<&'static ModelProfile> {
         .find(|profile| profile.model_type == model_type)
 }
 
-type CausalPrepare = fn(&[u8]) -> Result<PreparedDecoder>;
+type CausalPrepare = fn(&[u8], Option<NonZeroUsize>) -> Result<PreparedDecoder>;
 
 const CAUSAL_PREPARERS: &[(&str, CausalPrepare)] = &[
-    ("gpt2", gpt::prepare_gpt2),
-    ("gpt_neo", gpt_neo::prepare),
-    ("gptj", gpt::prepare_gptj),
-    ("gpt_bigcode", gpt::prepare_bigcode),
-    ("gpt_neox", gpt_neox::prepare),
-    ("falcon", falcon::prepare),
-    ("mpt", mpt::prepare),
-    ("opt", opt::prepare),
+    ("bloom", bloom::prepare),
+    ("gpt2", |bytes, _| gpt::prepare_gpt2(bytes)),
+    ("gpt_neo", |bytes, _| gpt_neo::prepare(bytes)),
+    ("gptj", |bytes, _| gpt::prepare_gptj(bytes)),
+    ("gpt_bigcode", |bytes, _| gpt::prepare_bigcode(bytes)),
+    ("gpt_neox", |bytes, _| gpt_neox::prepare(bytes)),
+    ("falcon", |bytes, _| falcon::prepare(bytes)),
+    ("mpt", |bytes, _| mpt::prepare(bytes)),
+    ("opt", |bytes, _| opt::prepare(bytes)),
 ];
 
 pub(crate) fn causal_prepare(model_type: &str) -> Option<CausalPrepare> {

@@ -89,6 +89,7 @@ pub struct Fixture {
     /// Optional per-layer frequency divisors and cos/sin amplitude for dual-regime fixtures.
     pub rotary_layer_factors: Option<Vec<(Vec<f32>, f32)>>,
     pub embedding_gain: f32,
+    pub embedding_layer_norm: bool,
     pub residual_gain: f32,
     pub logits_gain: f32,
     pub gelu_tanh: bool,
@@ -145,6 +146,7 @@ impl Fixture {
             rotary_cos_sin_scale: 1.,
             rotary_layer_factors: None,
             embedding_gain: 1.,
+            embedding_layer_norm: false,
             residual_gain: 1.,
             logits_gain: 1.,
             gelu_tanh: false,
@@ -356,10 +358,15 @@ impl Fixture {
         let mut xs = ids
             .iter()
             .map(|&id| {
-                self.weights["token_embd.weight"][id * h..(id + 1) * h]
+                let raw: Vec<_> = self.weights["token_embd.weight"][id * h..(id + 1) * h]
                     .iter()
                     .map(|v| v * self.embedding_gain)
-                    .collect::<Vec<_>>()
+                    .collect();
+                if self.embedding_layer_norm {
+                    self.weighted_norm(&raw, "embedding_norm.weight")
+                } else {
+                    raw
+                }
             })
             .collect::<Vec<_>>();
         let mut outputs = BTreeMap::new();
