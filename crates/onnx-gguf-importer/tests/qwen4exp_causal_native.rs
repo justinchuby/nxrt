@@ -11,6 +11,7 @@ use nxrt_metadata::{
     TensorDimension, TokenFacts,
 };
 use nxrt_mobius::metadata;
+use nxrt_mobius::models::hybrid_causal::HybridExportExtras;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_gguf_importer as gguf;
 use onnx_gguf_importer::BuildOptions;
@@ -512,6 +513,139 @@ fn qwen4exp_fixed_qsa_matches_growing_cache_across_prefill_and_decode() {
             );
         }
     }
+}
+
+#[test]
+fn qwen4exp_padded_prefix_preserves_gated_delta_feedback_and_verify_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("actual.gguf");
+    std::fs::write(&path, SyntheticQwen4Fixture::new().single_file()).unwrap();
+    let source = admitted_source::open(&path);
+    let group = nxrt_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
+    let options = BuildOptions {
+        context_limit: std::num::NonZeroUsize::new(5),
+        ..options()
+    };
+    let resolved = gguf::resolve(&group, options, None).unwrap();
+    let build = |valid_tokens_input| {
+        let built = resolved
+            .build_with_hybrid_extras(
+                options.sequence_source,
+                nxrt_mobius::builder::Limits {
+                    max_nodes: options.max_nodes,
+                    max_inline_bytes: options.max_inline_bytes,
+                },
+                None,
+                valid_tokens_input,
+                true,
+                false,
+                HybridExportExtras {
+                    export_verify_trajectories: true,
+                    ..HybridExportExtras::default()
+                },
+            )
+            .unwrap();
+        let abi = built.decoder_abi();
+        let session = InferenceSession::builder()
+            .model_graph_with_keyed_weights(
+                built.graph,
+                vec![KeyedWeightFile::gguf_source(source.clone())],
+            )
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        (session, abi)
+    };
+    let (mut reference, abi) = build(None);
+    let (mut masked, _) = build(Some("valid_tokens"));
+    let call = |session: &mut InferenceSession,
+                state: &BTreeMap<String, Tensor>,
+                start: usize,
+                end: usize,
+                valid: Option<i64>| {
+        let len = end - start;
+        let ids = Tensor::from_i64(&[1, len], &TOKENS[start..end]).unwrap();
+        let positions =
+            Tensor::from_i64(&[1, len], &(start as i64..end as i64).collect::<Vec<_>>()).unwrap();
+        let valid = valid.map(|n| Tensor::from_i64(&[1], &[n]).unwrap());
+        let mut inputs = vec![("input_ids", &ids), ("position_ids", &positions)];
+        inputs.extend(state.iter().map(|(name, value)| (name.as_str(), value)));
+        if let Some(valid) = &valid {
+            inputs.push(("valid_tokens", valid));
+        }
+        let outputs = session.run(&inputs).unwrap();
+        assert_eq!(outputs.len(), session.outputs().len());
+        session
+            .outputs()
+            .iter()
+            .map(|p| p.name.clone())
+            .zip(outputs)
+            .collect::<BTreeMap<_, _>>()
+    };
+    let warm = call(&mut reference, &seed(&abi), 0, 1, None);
+    let carried = abi
+        .state_groups
+        .iter()
+        .flat_map(|group| &group.ports)
+        .map(|port| (port.input.clone(), warm[&port.output].clone()))
+        .collect();
+    let short = call(&mut reference, &carried, 1, 3, None);
+    let padded = call(&mut masked, &carried, 1, 5, Some(2));
+    let history = "present_state.0.gdn_conv";
+    let matrix = "present_state.0.gdn_recurrent";
+    for name in [history, matrix] {
+        assert_eq!(padded[name].shape, short[name].shape, "{name}");
+        assert_eq!(
+            padded[name].to_vec_f32(),
+            short[name].to_vec_f32(),
+            "{name}"
+        );
+    }
+    let trajectory = "verify_gdn_trajectory.0";
+    let raw = "verify_gdn_conv_in.0";
+    for name in ["logits", "last_hidden_state", trajectory, raw] {
+        assert_eq!(short[name].shape[1], 2, "{name}");
+        assert_eq!(padded[name].shape[1], 4, "{name}");
+        let expected = short[name].to_vec_f32();
+        let actual = padded[name].to_vec_f32();
+        let prefix = &actual[..expected.len()];
+        if matches!(name, "logits" | "last_hidden_state") {
+            // Sequence length may switch later activations between scalar and SIMD.
+            for (&actual, &expected) in prefix.iter().zip(&expected) {
+                assert!(
+                    (actual - expected).abs() <= 2e-4 * (1. + expected.abs()),
+                    "{name}: {actual} != {expected}"
+                );
+            }
+        } else {
+            assert_eq!(prefix, expected, "{name}");
+        }
+    }
+    let final_matrix = padded[matrix].to_vec_f32();
+    for row in padded[trajectory]
+        .to_vec_f32()
+        .chunks_exact(final_matrix.len())
+        .skip(1)
+    {
+        assert_eq!(
+            row, final_matrix,
+            "unaccepted steps must leave the matrix unchanged"
+        );
+    }
+    // The fixture retains one raw sample per channel. The last evaluated row
+    // differs from the last accepted row, so retaining the full tail cannot pass.
+    let history = padded[history].to_vec_f32();
+    let raw = padded[raw].to_vec_f32();
+    let channels = history.len();
+    assert_eq!(history, raw[channels..2 * channels]);
+    assert_ne!(history, raw[3 * channels..]);
 }
 
 #[test]

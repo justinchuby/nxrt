@@ -6,7 +6,7 @@ use crate::{
     component::TensorBinding,
     models::{decoder::BuiltModel, hybrid::*},
     nn::Linear,
-    state::{KvCache, KvSpec, ModelReplacement, ModelSlot},
+    state::{GatedDeltaState, KvCache, KvSpec, ModelReplacement, ModelSlot},
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
 use nxrt_metadata::{
@@ -299,7 +299,7 @@ impl HybridCausalLMTask {
             None
         };
         enum MixerBinding {
-            Delta(ModelReplacement<2>),
+            Delta(GatedDeltaState),
             Indexed(Box<IndexedBinding>),
         }
         let profile = if fixed_sparse_qsa {
@@ -315,34 +315,24 @@ impl HybridCausalLMTask {
         for (i, (indexed, ple)) in module.layers().enumerate() {
             let (mixer, binding) = match indexed {
                 false => {
-                    let channels = 2 * g.linear_key_heads * g.linear_key_width
-                        + g.linear_value_heads * g.linear_value_width;
-                    let state = graph.declare_model_tuple(
+                    let state = module.gated_delta_state_input(
+                        &mut graph,
+                        i,
                         &format!("hybrid.{i}.gdn"),
                         [
-                            ModelSlot::float(
-                                i,
-                                "gdn_conv",
-                                vec![1.into(), channels.into(), (g.convolution_kernel - 1).into()],
+                            (
+                                &format!("past_state.{i}.gdn_conv"),
+                                &format!("present_state.{i}.gdn_conv"),
                             ),
-                            ModelSlot::float(
-                                i,
-                                "gdn_recurrent",
-                                vec![
-                                    1.into(),
-                                    g.linear_value_heads.into(),
-                                    g.linear_key_width.into(),
-                                    g.linear_value_width.into(),
-                                ],
+                            (
+                                &format!("past_state.{i}.gdn_recurrent"),
+                                &format!("present_state.{i}.gdn_recurrent"),
                             ),
                         ],
+                        1.into(),
                     )?;
-                    let [convolution, recurrent] = state.values().clone();
                     (
-                        MixerState::GatedDelta(GatedDeltaState {
-                            convolution,
-                            recurrent,
-                        }),
+                        MixerState::GatedDelta(state.clone()),
                         MixerBinding::Delta(state),
                     )
                 }
@@ -701,7 +691,7 @@ impl HybridCausalLMTask {
         for (i, ((mixer, ple), state)) in bindings.into_iter().zip(result.states).enumerate() {
             match (mixer, state.mixer) {
                 (MixerBinding::Delta(input), MixerState::GatedDelta(next)) => {
-                    graph.replace_model_tuple(&input, [next.convolution, next.recurrent])?;
+                    graph.gated_delta_state_output(&input, &next)?;
                 }
                 (MixerBinding::Indexed(input), MixerState::Indexed(next)) => {
                     input.bind(&mut graph, next)?;

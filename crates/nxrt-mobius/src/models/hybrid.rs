@@ -3,17 +3,17 @@
 //! dense valid-token sequences (no implicit padded recurrent mask semantics).
 use crate::{
     MobiusError, Result,
-    builder::{Input, Module, OpBuilder, Parameter, Value},
+    builder::{GraphBuilder, Input, Module, OpBuilder, Parameter, Value},
     nn::{
         ConditionedNGram, ConditionedNGramInputs, GatedDeltaMixer, GatedDeltaMixerConfig,
-        GatedDeltaMixerInputs, GatedDeltaMixerWeights, GatedResidual, GroupedRmsNorm,
-        HeadwiseGateProjection, IndexedSparseAttention, IndexedSparseAttentionConfig,
-        IndexedSparseAttentionInputs, Linear, PooledKeyIndexer, PooledKeyIndexerConfig,
-        PooledKeyIndexerInputs, PooledKeyIndexerWeights, RoutedWithShared, ScaleConvention,
-        StreamGeometry, StreamMixer, read_parameter_rows,
+        GatedDeltaMixerWeights, GatedResidual, GroupedRmsNorm, HeadwiseGateProjection,
+        IndexedSparseAttention, IndexedSparseAttentionConfig, IndexedSparseAttentionInputs, Linear,
+        PooledKeyIndexer, PooledKeyIndexerConfig, PooledKeyIndexerInputs, PooledKeyIndexerWeights,
+        RoutedWithShared, ScaleConvention, StreamGeometry, StreamMixer, read_parameter_rows,
     },
+    state::GatedDeltaState,
 };
-use nxrt_ir::{Attribute, DataType};
+use nxrt_ir::{Attribute, DataType, Dim};
 
 use super::hybrid_causal::HybridTaskGeometry;
 fn invalid(detail: impl std::fmt::Display) -> MobiusError {
@@ -344,10 +344,6 @@ impl HybridMixer {
         }
     }
 }
-pub struct GatedDeltaState {
-    pub convolution: Value,
-    pub recurrent: Value,
-}
 pub struct IndexedState {
     pub key: Value,
     pub value: Value,
@@ -538,6 +534,25 @@ pub struct HybridOutputs {
     pub verify_traces: Vec<HybridLayerVerifyTrace>,
 }
 impl HybridBackbone {
+    /// Declare a layer's gated-delta feedback, with convolution then matrix port names.
+    pub fn gated_delta_state_input(
+        &self,
+        graph: &mut GraphBuilder,
+        layer: usize,
+        group: &str,
+        ports: [(&str, &str); 2],
+        batch: Dim,
+    ) -> Result<GatedDeltaState> {
+        match self.layers.get(layer).map(|layer| &layer.mixer.inner) {
+            Some(Mixer::GatedDelta { module, .. }) => {
+                module.declare_state(graph, group, ports, Some(layer), batch)
+            }
+            _ => Err(invalid(format!(
+                "layer {layer} has no gated-delta mixer; declare feedback for a gated-delta layer"
+            ))),
+        }
+    }
+
     pub(crate) fn layers(
         &self,
     ) -> impl ExactSizeIterator<Item = (bool, Option<&ConditionedNGram>)> {
@@ -600,8 +615,9 @@ impl HybridBackbone {
         for state in &input.states {
             match &state.mixer {
                 MixerState::GatedDelta(s) => {
-                    op.type_info(&s.convolution)?;
-                    op.type_info(&s.recurrent)?;
+                    let (history, matrix) = s.operands();
+                    op.type_info(history)?;
+                    op.type_info(matrix)?;
                 }
                 MixerState::Indexed(s) => {
                     for v in [&s.key, &s.value, &s.pooled_keys, &s.tail] {
@@ -647,20 +663,21 @@ impl HybridBackbone {
         for (layer, state) in self.layers.iter().zip(&input.states) {
             match (&layer.mixer.inner, &state.mixer) {
                 (Mixer::GatedDelta { module, config }, MixerState::GatedDelta(state)) => {
+                    let (history, matrix) = state.operands();
                     tensor(
-                        &state.convolution,
+                        history,
                         DataType::Float32,
                         3,
                         Some(module.convolution_history_width() as i64),
                     )?;
                     tensor(
-                        &state.recurrent,
+                        matrix,
                         DataType::Float32,
                         4,
                         Some(config.core.value_width as i64),
                     )?;
-                    let conv = op.type_info(&state.convolution)?.expect("validated");
-                    let rec = op.type_info(&state.recurrent)?.expect("validated");
+                    let conv = op.type_info(history)?.expect("validated");
+                    let rec = op.type_info(matrix)?.expect("validated");
                     let channels = config.core.key_heads * config.core.key_width * 2
                         + config.core.value_heads * config.core.value_width;
                     if conv.shape[1].as_const() != Some(channels as i64)
@@ -949,11 +966,8 @@ impl HybridBackbone {
                             let result = op.with_scope("linear_attn", |op| {
                                 module.forward_with_options(
                                     op,
-                                    GatedDeltaMixerInputs {
-                                        hidden: residual.mixed,
-                                        convolution_history: Some(state.convolution),
-                                        recurrent_state: Some(state.recurrent),
-                                    },
+                                    residual.mixed,
+                                    &state,
                                     valid_prefix,
                                     record_verify_trajectories,
                                 )
@@ -962,10 +976,7 @@ impl HybridBackbone {
                             let conv_in = record_verify_trajectories.then_some(result.raw_qkv);
                             (
                                 result.output,
-                                MixerState::GatedDelta(GatedDeltaState {
-                                    convolution: result.convolution_history,
-                                    recurrent: result.recurrent_state,
-                                }),
+                                MixerState::GatedDelta(result.state),
                                 Some(HybridDiagnostics::GatedDelta {
                                     trajectory: result.trajectory,
                                 }),

@@ -89,6 +89,13 @@ pub struct GatedDeltaMixerOutputs {
     pub raw_qkv: Value,
 }
 
+pub(crate) struct GatedDeltaMixerStep {
+    pub output: Value,
+    pub state: GatedDeltaState,
+    pub trajectory: Option<Value>,
+    pub raw_qkv: Value,
+}
+
 struct MixerStep<H, S> {
     output: Value,
     convolution_history: H,
@@ -255,26 +262,6 @@ impl Module for GatedDeltaMixer {
     type Inputs = GatedDeltaMixerInputs;
     type Outputs = GatedDeltaMixerOutputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: Self::Inputs) -> Result<Self::Outputs> {
-        self.forward_with_valid_prefix(op, input, None)
-    }
-}
-impl GatedDeltaMixer {
-    pub(crate) fn forward_with_valid_prefix(
-        &self,
-        op: &mut OpBuilder<'_>,
-        input: GatedDeltaMixerInputs,
-        valid_prefix: Option<GatedDeltaValidPrefix<'_>>,
-    ) -> Result<GatedDeltaMixerOutputs> {
-        self.forward_with_options(op, input, valid_prefix, false)
-    }
-
-    pub(crate) fn forward_with_options(
-        &self,
-        op: &mut OpBuilder<'_>,
-        input: GatedDeltaMixerInputs,
-        valid_prefix: Option<GatedDeltaValidPrefix<'_>>,
-        record_trajectory: bool,
-    ) -> Result<GatedDeltaMixerOutputs> {
         self.validate_inputs(
             op,
             &input.hidden,
@@ -284,31 +271,16 @@ impl GatedDeltaMixer {
         let step = self.forward_step(
             op,
             input.hidden,
-            valid_prefix,
+            None,
             |op, qkv| {
                 let conv = self.convolution.forward(
                     op,
                     ShortConvInputs {
-                        input: qkv.clone(),
-                        past: input.convolution_history.clone(),
+                        input: qkv,
+                        past: input.convolution_history,
                     },
                 )?;
-                let present = match (valid_prefix, input.convolution_history) {
-                    (Some(vp), Some(past)) => {
-                        let combined = op.onnx(
-                            "Concat",
-                            &[(&past).into(), (&qkv).into()],
-                            &[("axis", Attribute::Int(2))],
-                        )?;
-                        op.onnx(
-                            "Gather",
-                            &[(&combined).into(), vp.conv_indices.into()],
-                            &[("axis", Attribute::Int(2))],
-                        )?
-                    }
-                    _ => conv.present,
-                };
-                Ok((conv.output, present))
+                Ok((conv.output, conv.present))
             },
             |op, projected| {
                 let core = self.core.forward_with_trajectory(
@@ -317,7 +289,7 @@ impl GatedDeltaMixer {
                         past: input.recurrent_state,
                         ..projected
                     },
-                    self.config.core.trajectory || record_trajectory,
+                    self.config.core.trajectory,
                 )?;
                 Ok((core.output, core.present, core.trajectory))
             },
@@ -330,7 +302,9 @@ impl GatedDeltaMixer {
             raw_qkv: step.raw_qkv,
         })
     }
+}
 
+impl GatedDeltaMixer {
     /// Run an unmasked step and return the actual convolution and matrix feedback.
     pub fn forward_with_state(
         &self,
@@ -338,18 +312,34 @@ impl GatedDeltaMixer {
         hidden: Value,
         state: &GatedDeltaState,
     ) -> Result<(Value, GatedDeltaState)> {
+        let step = self.forward_with_options(op, hidden, state, None, false)?;
+        Ok((step.output, step.state))
+    }
+
+    pub(crate) fn forward_with_options(
+        &self,
+        op: &mut OpBuilder<'_>,
+        hidden: Value,
+        state: &GatedDeltaState,
+        valid_prefix: Option<GatedDeltaValidPrefix<'_>>,
+        record_trajectory: bool,
+    ) -> Result<GatedDeltaMixerStep> {
         let (history, matrix) = state.operands();
         self.validate_inputs(op, &hidden, Some(history), Some(matrix))?;
         let step = self.forward_step(
             op,
             hidden,
-            None,
+            valid_prefix,
             |op, qkv| {
-                self.convolution
-                    .forward_with_history(op, &qkv, &state.convolution)
+                self.convolution.forward_with_prefix_history(
+                    op,
+                    &qkv,
+                    &state.convolution,
+                    valid_prefix.map(|prefix| prefix.conv_indices),
+                )
             },
             |op, projected| {
-                let core = self.core.forward_with_state(
+                let core = self.core.forward_with_state_and_trajectory(
                     op,
                     LinearAttentionInputs {
                         query: &projected.query,
@@ -361,17 +351,20 @@ impl GatedDeltaMixer {
                         },
                     },
                     &state.recurrent,
+                    record_trajectory,
                 )?;
                 Ok((core.output, core.next, core.trajectory))
             },
         )?;
-        Ok((
-            step.output,
-            GatedDeltaState {
+        Ok(GatedDeltaMixerStep {
+            output: step.output,
+            state: GatedDeltaState {
                 convolution: step.convolution_history,
                 recurrent: step.recurrent_state,
             },
-        ))
+            trajectory: step.trajectory,
+            raw_qkv: step.raw_qkv,
+        })
     }
 
     pub(crate) fn forward_zero_prefill(
