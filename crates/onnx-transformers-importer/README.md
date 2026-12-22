@@ -87,10 +87,14 @@ or `null` for full attention. Qwen can mix full and sliding attention with
 Granite retains declared attention and MLP biases. Its embedding and residual
 multipliers, attention score scale, and inverse logits divisor are represented
 in the shared graph.
-Mixtral and Qwen3 MoE use the current Transformers grouped expert layout: `mlp.gate.weight`,
+Mixtral and Qwen3 MoE support the current Transformers grouped expert layout: `mlp.gate.weight`,
 `mlp.experts.gate_up_proj`, and `mlp.experts.down_proj` in each layer. It keeps
 these byte ranges intact and exports top-k routing with standard ONNX. The
-legacy per-expert layout and auxiliary router-logit outputs are not admitted.
+original published per-expert layouts are also supported: Mixtral
+`block_sparse_moe.experts.*.w1/w2/w3` and Qwen3 MoE
+`mlp.experts.*.gate_proj/up_proj/down_proj`. Split experts keep their original
+source windows and are not repacked into continuous banks. Auxiliary
+router-logit outputs are not admitted.
 Qwen3 MoE can mix routed and dense layers and honor `norm_topk_prob`; its
 attention window is global, as in the pinned Transformers profile.
 OLMoE uses the same grouped expert banks and its declared `norm_topk_prob`.

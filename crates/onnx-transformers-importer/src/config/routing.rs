@@ -11,12 +11,41 @@ pub(crate) enum ExpertPolicy {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum SplitExpertLayout {
+    BlockSparse,
+    Mlp,
+}
+
+impl SplitExpertLayout {
+    pub(crate) fn router(self) -> &'static str {
+        match self {
+            Self::BlockSparse => "block_sparse_moe.gate",
+            Self::Mlp => "mlp.gate",
+        }
+    }
+
+    pub(crate) fn prefix(self) -> &'static str {
+        match self {
+            Self::BlockSparse => "block_sparse_moe.experts",
+            Self::Mlp => "mlp.experts",
+        }
+    }
+
+    pub(crate) fn roles(self) -> [&'static str; 3] {
+        match self {
+            Self::BlockSparse => ["w1", "w3", "w2"],
+            Self::Mlp => ["gate_proj", "up_proj", "down_proj"],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct Experts {
     pub count: usize,
     pub selected: usize,
     pub intermediate: usize,
     pub renormalize: bool,
-    pub split_legacy: bool,
+    pub split_layout: SplitExpertLayout,
 }
 
 impl Config {
@@ -29,74 +58,85 @@ impl Config {
             || self.norm_topk_prob.is_some();
         let mixtral_fields = self.num_local_experts.is_some() || self.router_jitter_noise.is_some();
         let mut schedule = vec![None; self.num_hidden_layers];
-        let (expert_field, count, selected, intermediate, renormalize, step, dense_layers) =
-            match profile.experts {
-                ExpertPolicy::Mixtral => {
-                    ensure!(
-                        !qwen_fields,
-                        "Qwen expert fields are unsupported for {class}; restore num_local_experts and the original Mixtral routing config"
-                    );
-                    (
-                        "num_local_experts",
-                        self.num_local_experts.unwrap_or(8),
-                        self.num_experts_per_tok.unwrap_or(2),
-                        self.intermediate_size,
-                        true,
-                        1,
-                        &[][..],
-                    )
-                }
-                ExpertPolicy::Qwen => {
-                    ensure!(
-                        !mixtral_fields,
-                        "Mixtral expert fields are unsupported for {class}; restore num_experts and the original Qwen3 MoE routing config"
-                    );
-                    (
-                        "num_experts",
-                        self.num_experts.unwrap_or(128),
-                        self.num_experts_per_tok.unwrap_or(8),
-                        self.moe_intermediate_size.unwrap_or(768),
-                        self.norm_topk_prob.unwrap_or(false),
-                        self.decoder_sparse_step.unwrap_or(1),
-                        self.mlp_only_layers.as_deref().unwrap_or(&[]),
-                    )
-                }
-                ExpertPolicy::Olmoe => {
-                    ensure!(
-                        self.moe_intermediate_size.is_none()
-                            && self.decoder_sparse_step.is_none()
-                            && self.mlp_only_layers.is_none()
-                            && self.router_jitter_noise.is_none(),
-                        "OLMoE routes every layer at its intermediate_size; remove fields from other expert layouts"
-                    );
-                    ensure!(
-                        self.num_experts
-                            .zip(self.num_local_experts)
-                            .is_none_or(|(a, b)| a == b),
-                        "OLMoE num_experts disagrees with num_local_experts; restore the original grouped expert count"
-                    );
-                    (
-                        "num_experts",
-                        self.num_experts.or(self.num_local_experts).unwrap_or(64),
-                        self.num_experts_per_tok.unwrap_or(8),
-                        self.intermediate_size,
-                        self.norm_topk_prob.unwrap_or(false),
-                        1,
-                        &[][..],
-                    )
-                }
-                ExpertPolicy::None => {
-                    ensure!(
-                        !qwen_fields
-                            && !mixtral_fields
-                            && self.num_experts_per_tok.is_none()
-                            && self.output_router_logits.is_none()
-                            && self.router_aux_loss_coef.is_none(),
-                        "expert/router fields are unsupported for {class}; restore a dense config without expert settings"
-                    );
-                    return Ok(schedule);
-                }
-            };
+        let (
+            expert_field,
+            count,
+            selected,
+            intermediate,
+            renormalize,
+            step,
+            dense_layers,
+            split_layout,
+        ) = match profile.experts {
+            ExpertPolicy::Mixtral => {
+                ensure!(
+                    !qwen_fields,
+                    "Qwen expert fields are unsupported for {class}; restore num_local_experts and the original Mixtral routing config"
+                );
+                (
+                    "num_local_experts",
+                    self.num_local_experts.unwrap_or(8),
+                    self.num_experts_per_tok.unwrap_or(2),
+                    self.intermediate_size,
+                    true,
+                    1,
+                    &[][..],
+                    SplitExpertLayout::BlockSparse,
+                )
+            }
+            ExpertPolicy::Qwen => {
+                ensure!(
+                    !mixtral_fields,
+                    "Mixtral expert fields are unsupported for {class}; restore num_experts and the original Qwen3 MoE routing config"
+                );
+                (
+                    "num_experts",
+                    self.num_experts.unwrap_or(128),
+                    self.num_experts_per_tok.unwrap_or(8),
+                    self.moe_intermediate_size.unwrap_or(768),
+                    self.norm_topk_prob.unwrap_or(false),
+                    self.decoder_sparse_step.unwrap_or(1),
+                    self.mlp_only_layers.as_deref().unwrap_or(&[]),
+                    SplitExpertLayout::Mlp,
+                )
+            }
+            ExpertPolicy::Olmoe => {
+                ensure!(
+                    self.moe_intermediate_size.is_none()
+                        && self.decoder_sparse_step.is_none()
+                        && self.mlp_only_layers.is_none()
+                        && self.router_jitter_noise.is_none(),
+                    "OLMoE routes every layer at its intermediate_size; remove fields from other expert layouts"
+                );
+                ensure!(
+                    self.num_experts
+                        .zip(self.num_local_experts)
+                        .is_none_or(|(a, b)| a == b),
+                    "OLMoE num_experts disagrees with num_local_experts; restore the original grouped expert count"
+                );
+                (
+                    "num_experts",
+                    self.num_experts.or(self.num_local_experts).unwrap_or(64),
+                    self.num_experts_per_tok.unwrap_or(8),
+                    self.intermediate_size,
+                    self.norm_topk_prob.unwrap_or(false),
+                    1,
+                    &[][..],
+                    SplitExpertLayout::Mlp,
+                )
+            }
+            ExpertPolicy::None => {
+                ensure!(
+                    !qwen_fields
+                        && !mixtral_fields
+                        && self.num_experts_per_tok.is_none()
+                        && self.output_router_logits.is_none()
+                        && self.router_aux_loss_coef.is_none(),
+                    "expert/router fields are unsupported for {class}; restore a dense config without expert settings"
+                );
+                return Ok(schedule);
+            }
+        };
         ensure!(
             !self.output_router_logits.unwrap_or(false),
             "output_router_logits=true is unsupported for the {class} inference signature; request logits and KV only"
@@ -129,7 +169,7 @@ impl Config {
             selected,
             intermediate,
             renormalize,
-            split_legacy: matches!(profile.experts, ExpertPolicy::Olmoe),
+            split_layout,
         });
         for (index, slot) in schedule.iter_mut().enumerate() {
             if !dense[index] && (index + 1).is_multiple_of(step) {

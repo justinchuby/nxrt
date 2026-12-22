@@ -516,19 +516,18 @@ fn definition(
         let experts = geometry.layer_experts[i];
         let feed_forward = if let Some(experts) = experts {
             let gate_up = path("mlp.experts.gate_up_proj");
-            let split = roles
-                .source
-                .contains_key(path("mlp.experts.0.gate_proj.weight").as_str());
-            if (split && !experts.split_legacy)
-                || roles
+            let split_layout = experts.split_layout;
+            let expert_prefix = split_layout.prefix();
+            let [gate_role, up_role, down_role] = split_layout.roles();
+            let split = (split_layout.router() != "mlp.gate"
+                && roles
                     .source
-                    .contains_key(path("block_sparse_moe.gate.weight").as_str())
-            {
-                anyhow::bail!(
-                    "checkpoint layer {i} uses the legacy per-expert layout; supply the current grouped SafeTensors layout with original {gate_up}"
-                );
-            }
-            let router = roles.linear(&path("mlp.gate"), experts.count, hidden, false)?;
+                    .contains_key(path(&format!("{}.weight", split_layout.router())).as_str()))
+                || [gate_role, up_role, down_role].iter().any(|role| {
+                    roles
+                        .source
+                        .contains_key(path(&format!("{expert_prefix}.0.{role}.weight")).as_str())
+                });
             let routing = Routing {
                 selected: experts.selected,
                 normalization: if experts.renormalize {
@@ -542,24 +541,33 @@ fn definition(
             };
             if split {
                 ensure!(
-                    !roles.source.contains_key(gate_up.as_str()),
+                    !roles.source.contains_key(gate_up.as_str())
+                        && !roles
+                            .source
+                            .contains_key(path("mlp.experts.down_proj").as_str()),
                     "checkpoint layer {i} mixes grouped and split expert weights; restore one original layout"
                 );
                 let width = experts.intermediate;
                 let weights = (0..experts.count)
                     .map(|expert| {
-                        let stem = path(&format!("mlp.experts.{expert}"));
+                        let stem = path(&format!("{expert_prefix}.{expert}"));
                         Ok(SplitExpertWeights {
                             gate: roles
-                                .take(&format!("{stem}.gate_proj.weight"), &[width, hidden])?,
-                            up: roles.take(&format!("{stem}.up_proj.weight"), &[width, hidden])?,
+                                .take(&format!("{stem}.{gate_role}.weight"), &[width, hidden])?,
+                            up: roles
+                                .take(&format!("{stem}.{up_role}.weight"), &[width, hidden])?,
                             down: roles
-                                .take(&format!("{stem}.down_proj.weight"), &[hidden, width])?,
+                                .take(&format!("{stem}.{down_role}.weight"), &[hidden, width])?,
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
                 FeedForwardWeights::RoutedSplit {
-                    router,
+                    router: roles.linear(
+                        &path(split_layout.router()),
+                        experts.count,
+                        hidden,
+                        false,
+                    )?,
                     experts: weights,
                     routing,
                 }
@@ -568,7 +576,7 @@ fn definition(
                     "expert intermediate width overflows the gate/up bank width; restore the original expert geometry",
                 )?;
                 FeedForwardWeights::RoutedCustom(Box::new(RoutedCustomWeights {
-                    router,
+                    router: roles.linear(&path("mlp.gate"), experts.count, hidden, false)?,
                     gate: None,
                     gate_bias: None,
                     gate_up_fused: true,

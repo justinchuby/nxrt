@@ -60,6 +60,9 @@ mod arcee;
 #[path = "support/olmoe_native.rs"]
 mod olmoe;
 
+#[path = "support/split_moe_native.rs"]
+mod split_moe;
+
 mod oracle {
     #![allow(
         dead_code,
@@ -1626,7 +1629,7 @@ fn mixtral_grouped_expert_weights_match_scalar_top_k_routing() {
 }
 
 #[test]
-fn mixtral_rejects_bad_routing_geometry_and_legacy_weight_layout() {
+fn mixtral_rejects_bad_routing_geometry_and_mixed_weight_layout() {
     let root = tempfile::tempdir().unwrap();
     let config = mixtral_config();
     let mut invalid = config.clone();
@@ -1645,7 +1648,7 @@ fn mixtral_rejects_bad_routing_geometry_and_legacy_weight_layout() {
         .unwrap();
     router.name = "model.layers.0.block_sparse_moe.gate.weight".into();
     write_checkpoint(root.path(), &config, &tensors, false);
-    reject(root.path(), "legacy per-expert layout");
+    reject(root.path(), "mixes grouped and split expert weights");
 }
 
 #[test]

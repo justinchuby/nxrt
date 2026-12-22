@@ -1,6 +1,6 @@
 use super::{
-    Admission, CONTEXT, LAYERS, SourceTensor, assert_original, check_trace, config, hf_tensors,
-    import, oracle, reject, write_checkpoint,
+    Admission, CONTEXT, LAYERS, assert_original, check_trace, config, hf_tensors, import, oracle,
+    reject, write_checkpoint,
 };
 use nxrt_ir::DataType;
 use serde_json::json;
@@ -100,6 +100,7 @@ fn olmoe_clips_normalized_qk_and_retains_original_grouped_bank() {
         bank.name = "model.layers.0.mlp.experts.0.gate_proj.weight".into();
         bank.shape = vec![13, fixture.hidden];
         bank.bytes = first.iter().flat_map(|x| x.to_le_bytes()).collect();
+        split.retain(|t| t.name != "model.layers.0.mlp.experts.down_proj");
         write_checkpoint(legacy.path(), &cfg, &split, false);
         reject(legacy.path(), "mlp.experts.0.up_proj.weight");
     }
@@ -110,41 +111,8 @@ fn olmoe_split_experts_keep_original_matrices_and_only_dispatch_selected_rows() 
     for (narrow, renormalize) in [(false, false), (true, true)] {
         let root = tempfile::tempdir().unwrap();
         let mut fixture = oracle::olmoe(renormalize);
-        let dtype = if narrow { "BF16" } else { "F32" };
-        let mut tensors = hf_tensors(&fixture, false, dtype);
-        tensors.retain(|t| {
-            !t.name.ends_with("gate_up_proj") && !t.name.ends_with(".experts.down_proj")
-        });
-        let hidden = fixture.hidden;
         let intermediate = 13;
-        let elements = hidden * intermediate;
-        for layer in 0..LAYERS {
-            for expert in 0..3 {
-                for (role, rows, columns) in [
-                    ("gate", intermediate, hidden),
-                    ("up", intermediate, hidden),
-                    ("down", hidden, intermediate),
-                ] {
-                    let values = &fixture.weights[&format!("blk.{layer}.ffn_{role}_exps.weight")]
-                        [expert * elements..(expert + 1) * elements];
-                    tensors.push(SourceTensor {
-                        name: format!(
-                            "model.layers.{layer}.mlp.experts.{expert}.{role}_proj.weight"
-                        ),
-                        shape: vec![rows, columns],
-                        bytes: if narrow {
-                            values
-                                .iter()
-                                .flat_map(|x| half::bf16::from_f32(*x).to_le_bytes())
-                                .collect()
-                        } else {
-                            values.iter().flat_map(|x| x.to_le_bytes()).collect()
-                        },
-                        dtype,
-                    });
-                }
-            }
-        }
+        let tensors = super::split_moe::split_tensors(&fixture, intermediate, narrow, false);
         if narrow {
             for values in fixture.weights.values_mut() {
                 values
