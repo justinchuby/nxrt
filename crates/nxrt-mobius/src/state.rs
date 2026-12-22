@@ -453,12 +453,48 @@ pub struct KvCache {
     capacity: NonZeroUsize,
 }
 
-/// Read-only encoder keys and values. The same bank can be read by several
+/// Read-only attention keys and values. The same bank can be read by several
 /// consumers without declaring a feedback port or inventing an update.
 #[derive(Clone, Debug)]
 pub struct KvBank {
     key: Value,
     value: Value,
+}
+
+impl KvBank {
+    pub(crate) fn operands(&self) -> [&Value; 2] {
+        [&self.key, &self.value]
+    }
+}
+
+/// The real present outputs of a declared cache's causal Attention.
+/// Same-call readers can use the full bank; only local feedback is trimmed.
+pub(crate) struct PendingCausalKv {
+    past: KvCache,
+    present: KvBank,
+    retention: Option<SlidingWindowMask>,
+}
+
+impl PendingCausalKv {
+    pub(crate) fn bank(&self) -> &KvBank {
+        &self.present
+    }
+
+    pub(crate) fn finish(self, op: &mut OpBuilder<'_>) -> Result<KvCache> {
+        op.builder.check_write(&self.past.edge)?;
+        let KvBank { key, value } = self.present;
+        let present = match self.retention {
+            Some(window) => [
+                window.retain_cache(op, &key)?,
+                window.retain_cache(op, &value)?,
+            ],
+            None => [key, value],
+        };
+        Ok(KvCache {
+            edge: self.past.edge.successor(present),
+            ..self.past
+        })
+    }
 }
 
 impl KvCache {
@@ -738,8 +774,8 @@ impl OpBuilder<'_> {
         })
     }
 
-    /// Advance through Attention's own past/present ports. Local state keeps
-    /// the attention window tail (not the capacity bound) after the full read.
+    /// Advance through Attention's own past/present ports. Finishing local
+    /// state retains the attention window tail, not the declared capacity.
     pub(crate) fn kv_causal_attention(
         &mut self,
         past: &KvCache,
@@ -748,13 +784,13 @@ impl OpBuilder<'_> {
         attributes: &[(&str, Attribute)],
         scores: bool,
         window: Option<&SlidingWindowMask>,
-    ) -> Result<(Value, KvCache, Option<Value>)> {
+    ) -> Result<(Value, PendingCausalKv, Option<Value>)> {
         self.builder.check_write(&past.edge)?;
         let retention = match past.update {
             KvUpdate::Append => None,
             KvUpdate::Local { .. } => {
                 let name = &self.builder.check_edge(&past.edge)?.group.name;
-                Some(window.ok_or_else(|| {
+                Some(window.cloned().ok_or_else(|| {
                     invalid(format!(
                         "local KV group {name:?} requires its attention window"
                     ))
@@ -770,18 +806,12 @@ impl OpBuilder<'_> {
         let [key, value] = past.operands();
         let (context, [key, value], scores) =
             self.attention_with_past(qkv, [key, value], mask, attributes, scores)?;
-        let present = match retention {
-            Some(window) => [
-                window.retain_cache(self, &key)?,
-                window.retain_cache(self, &value)?,
-            ],
-            None => [key, value],
-        };
         Ok((
             context,
-            KvCache {
-                edge: past.edge.successor(present),
-                ..past.clone()
+            PendingCausalKv {
+                past: past.clone(),
+                present: KvBank { key, value },
+                retention,
             },
             scores,
         ))

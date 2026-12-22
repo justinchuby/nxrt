@@ -135,21 +135,26 @@ fn kv_causal_attention_matches_direct_attention_graph_and_checks_lineage() -> Re
             let other_past = other.symbol("past")?;
             let foreign = declare(&mut other, other_past)?;
             let qkv = [&query, &key, &value];
-            let error = g
-                .ops()
-                .kv_causal_attention(&foreign, qkv, Some(&mask), &attrs, true, window)
-                .unwrap_err();
+            let Err(error) =
+                g.ops()
+                    .kv_causal_attention(&foreign, qkv, Some(&mask), &attrs, true, window)
+            else {
+                panic!("causal Attention accepted a foreign KV input");
+            };
             assert!(error.to_string().contains("different graph"));
             if local_roles.is_some() {
-                let error = g
-                    .ops()
-                    .kv_causal_attention(&cache, qkv, Some(&mask), &attrs, true, None)
-                    .unwrap_err();
+                let Err(error) =
+                    g.ops()
+                        .kv_causal_attention(&cache, qkv, Some(&mask), &attrs, true, None)
+                else {
+                    panic!("causal Attention accepted local KV without a window");
+                };
                 assert!(error.to_string().contains("requires its attention window"));
             }
-            let (context, next, scores) =
+            let (context, pending, scores) =
                 g.ops()
                     .kv_causal_attention(&cache, qkv, Some(&mask), &attrs, true, window)?;
+            let next = pending.finish(&mut g.ops())?;
             g.kv_output(&cache, &next)?;
             (context, scores.expect("fourth Attention output"))
         } else {

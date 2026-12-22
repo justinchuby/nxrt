@@ -13,7 +13,7 @@ use crate::{
         RmsNorm, RoutedMlp, RoutedWithShared, RouterScore, Routing, SlidingWindowMask, Softcap,
         WindowInputs, XIeluAlpha, XIeluMlp,
     },
-    state::{KvCache, KvSpec},
+    state::{KvCache, KvSpec, PendingCausalKv},
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
 use std::{
@@ -2052,13 +2052,7 @@ pub(crate) fn causal_attention_with_state(
         DenseCache::Declared(cache.clone()),
         options,
     )?;
-    match cache {
-        DenseCache::Declared(next) => Ok((context, next)),
-        DenseCache::Tensors(_) => Err(invalid(
-            "cache participant",
-            "declared KV must return typed feedback from its Attention operation",
-        )),
-    }
+    cache.into_declared().map(|next| (context, next))
 }
 
 fn causal_attention_with_cache(
@@ -2069,6 +2063,40 @@ fn causal_attention_with_cache(
     cache: DenseCache,
     options: CausalAttentionOptions<'_>,
 ) -> Result<(Value, DenseCache)> {
+    lower_causal_attention(op, query, key, value, cache, options, |op, present| {
+        present.finish(op)
+    })
+}
+
+pub(crate) fn causal_attention_with_pending_state(
+    op: &mut OpBuilder<'_>,
+    query: Value,
+    key: Value,
+    value: Value,
+    cache: &KvCache,
+    options: CausalAttentionOptions<'_>,
+) -> Result<(Value, PendingCausalKv)> {
+    let (context, cache) = lower_causal_attention(
+        op,
+        query,
+        key,
+        value,
+        DenseCache::Declared(cache.clone()),
+        options,
+        |_, present| Ok(present),
+    )?;
+    cache.into_declared().map(|present| (context, present))
+}
+
+fn lower_causal_attention<C>(
+    op: &mut OpBuilder<'_>,
+    query: Value,
+    key: Value,
+    value: Value,
+    cache: DenseCache,
+    options: CausalAttentionOptions<'_>,
+    finish: impl FnOnce(&mut OpBuilder<'_>, PendingCausalKv) -> Result<C>,
+) -> Result<(Value, DenseCache<C>)> {
     let CausalAttentionOptions {
         query_heads,
         kv_heads,
@@ -2159,7 +2187,7 @@ fn causal_attention_with_cache(
                 sinks.is_some(),
                 window,
             )?;
-            (context, DenseCache::Declared(next), scores)
+            (context, DenseCache::Declared(finish(op, next)?), scores)
         }
         DenseCache::Tensors(past) => {
             let (context, [key, value], scores) = op.attention_with_past(
@@ -2306,18 +2334,18 @@ pub struct KvValues {
     pub key: Value,
     pub value: Value,
 }
-enum DenseCache {
-    Declared(KvCache),
+enum DenseCache<C = KvCache> {
+    Declared(C),
     Tensors(KvValues),
 }
-impl DenseCache {
-    fn operands(&self) -> [&Value; 2] {
+impl<C> DenseCache<C> {
+    fn into_declared(self) -> Result<C> {
         match self {
-            Self::Declared(cache) => {
-                let [key, value] = cache.operands();
-                [key, value]
-            }
-            Self::Tensors(cache) => [&cache.key, &cache.value],
+            Self::Declared(next) => Ok(next),
+            Self::Tensors(_) => Err(invalid(
+                "cache participant",
+                "declared KV must return typed feedback from its Attention operation",
+            )),
         }
     }
 
@@ -2328,6 +2356,17 @@ impl DenseCache {
                 "cache participant",
                 "declared KV cannot be returned as an external tensor pair; bind its successor to its original declaration",
             )),
+        }
+    }
+}
+impl DenseCache {
+    fn operands(&self) -> [&Value; 2] {
+        match self {
+            Self::Declared(cache) => {
+                let [key, value] = cache.operands();
+                [key, value]
+            }
+            Self::Tensors(cache) => [&cache.key, &cache.value],
         }
     }
 }
