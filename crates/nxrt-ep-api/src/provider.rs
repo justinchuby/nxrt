@@ -1355,7 +1355,7 @@ impl SourceRegionClaim {
         Ok(claims)
     }
 
-    fn validate_source_ids(&self, graph: &Graph) -> std::result::Result<(), String> {
+    pub(crate) fn validate_source_ids(&self, graph: &Graph) -> std::result::Result<(), String> {
         if self.node_ids.is_empty() {
             return Err("region has no source nodes".into());
         }
@@ -3298,7 +3298,10 @@ pub trait ExecutionProvider: Send + Sync {
     }
 
     /// Optional compiler for closed Host offers that can run with caller-owned
-    /// partition buffers. Discovery must not compile or publish artifacts.
+    /// partition buffers. Its source offers include external initializer
+    /// inputs for extraction, even if the executable privately owns them.
+    /// List alternatives in preference order. Discovery must not compile or
+    /// publish artifacts.
     fn host_region_compiler(&self) -> Option<&dyn HostRegionCompiler> {
         None
     }

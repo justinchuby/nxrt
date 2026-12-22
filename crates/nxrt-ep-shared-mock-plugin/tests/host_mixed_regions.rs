@@ -4,7 +4,9 @@ use nxrt_ep_api::abi::{HostPluginPlacement, NativePluginSpec};
 use nxrt_ep_api::{EpId, SourceRegionClaim};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
-use nxrt_session::hetero::{ProviderPlacement, execute, plan_with_selected_host_regions};
+use nxrt_session::hetero::{
+    ProviderPlacement, execute, plan_with_host_region_discovery, plan_with_selected_host_regions,
+};
 use nxrt_session::{OnnxLoadLimits, PluginExecutionProvider, Tensor};
 
 struct InlineInitializers;
@@ -151,6 +153,20 @@ fn selected_host_offer_compiles_once_and_executes_with_a_cpu_region()
         &limits,
     )?;
     assert_eq!(unsafe { compiled() } - before, 2);
+    assert_eq!(outputs[0].to_vec_f32(), [-10., -21.]);
+    assert_eq!(outputs[1].to_vec_f32(), [3., 5.]);
+
+    let discovered = plan_with_host_region_discovery(&graph, &providers, &weights, &limits)?;
+    assert_eq!(
+        unsafe { compiled() } - before,
+        2,
+        "discovery must not compile"
+    );
+    assert_eq!(discovered.node_placement[&unselected], EpId(0));
+    assert_eq!(discovered.node_placement[&cpu_node], EpId(1));
+    assert_eq!(discovered.transfers.len(), 1);
+    let outputs = execute(&discovered, &graph, &weights, &providers, &inputs, &limits)?;
+    assert_eq!(unsafe { compiled() } - before, 5);
     assert_eq!(outputs[0].to_vec_f32(), [-10., -21.]);
     assert_eq!(outputs[1].to_vec_f32(), [3., 5.]);
     Ok(())

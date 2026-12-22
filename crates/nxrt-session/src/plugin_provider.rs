@@ -505,10 +505,7 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
                     && reported.node_ids.iter().copied().collect::<HashSet<_>>() == members
                     && reported.input_values == claim.input_values
                     && reported.output_values == claim.output_values
-                    && reported
-                        .node_ids
-                        .iter()
-                        .all(|&id| verified_model_functions(graph, graph, id, matcher.as_ref()));
+                    && verified_host_source_members(graph, &reported.node_ids, matcher.as_ref());
                 selected |= matches;
                 matches
             },
@@ -676,13 +673,18 @@ impl ExecutionProvider for PluginExecutionProvider {
             ))
         })?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
-        nxrt_ep_api::abi::OrtGraphView::new(&view)
-            .query_plugin_capabilities(
-                self.library()?,
-                self.identity.spec.registration(),
-                Some(initializers),
-            )
-            .map(|claims| claims.into_iter().map(Into::into).collect())
+        let mut claims = nxrt_ep_api::abi::OrtGraphView::new(&view).query_plugin_capabilities(
+            self.library()?,
+            self.identity.spec.registration(),
+            Some(initializers),
+        )?;
+        if self.host_region_compiler().is_some() {
+            let matcher = self.identity.function_matcher();
+            claims.retain(|claim| {
+                verified_host_source_members(graph, &claim.node_ids, matcher.as_ref())
+            });
+        }
+        Ok(claims.into_iter().map(Into::into).collect())
     }
 
     fn claim_graph(&self, graph: &Graph) -> nxrt_ep_api::Result<Vec<NodeId>> {
@@ -1098,6 +1100,16 @@ fn verified_model_functions(
                     .keys()
                     .all(|id| verified_model_functions(body, catalog, id, matcher))
             })
+}
+
+fn verified_host_source_members(
+    graph: &Graph,
+    members: &[NodeId],
+    matcher: Option<&PluginFunctionMatcher>,
+) -> bool {
+    members
+        .iter()
+        .all(|&id| verified_model_functions(graph, graph, id, matcher))
 }
 
 fn has_model_function_catalog(graph: &Graph) -> bool {

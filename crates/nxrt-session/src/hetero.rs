@@ -358,9 +358,27 @@ pub fn plan(
     let (graph, legalized) = legalize_for_placement(graph, providers, limits, executor_owns_node)?;
     validate_execution_subset(&graph)?;
     let cache = source_view_cache(&graph)?;
-    let regions =
-        select_priority_regions(&graph, &cache, providers, Vec::new())?.into_cover(&graph, &cache);
+    let regions = select_priority_regions(&graph, &cache, providers, Vec::new(), None)?
+        .into_cover(&graph, &cache);
     plan_selected_regions(graph, legalized, regions)
+}
+
+/// Discover and select whole static Host offers in provider priority order.
+/// Within each provider, prefer the first eligible offer in discovery order.
+/// This API uses the supplied source snapshot without expanding model functions.
+/// Supply its weight store so discovery can inspect external initializers.
+pub fn plan_with_host_region_discovery(
+    graph: &Graph,
+    providers: &[ProviderPlacement],
+    weights: &WeightStore,
+    limits: &OnnxLoadLimits,
+) -> Result<HeterogeneousPlan> {
+    validate_source_for_host_regions(graph, providers, limits)?;
+    let cache = source_view_cache(graph)?;
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights);
+    let regions = select_priority_regions(graph, &cache, providers, Vec::new(), Some(&resolver))?
+        .into_cover(graph, &cache);
+    plan_selected_regions(graph.clone(), true, regions)
 }
 
 /// Plan an explicit set of already selected Host offers, filling uncovered
@@ -375,18 +393,7 @@ pub fn plan_with_selected_host_regions(
     if selected.is_empty() {
         return plan(graph, providers, limits);
     }
-    let mut provider_ids = HashSet::with_capacity(providers.len());
-    if let Some(duplicate) = providers.iter().find(|slot| !provider_ids.insert(slot.ep)) {
-        return Err(SessionError::Internal(format!(
-            "two providers use EpId({}); assign distinct IDs before selecting Host regions",
-            duplicate.ep.0,
-        )));
-    }
-    nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits).graph(graph, 0)?;
-    graph.validate().map_err(|errors| SessionError::Internal(format!(
-        "invalid source graph for selected Host regions: {errors:?}; repair the IR before planning"
-    )))?;
-    validate_execution_subset(graph)?;
+    validate_source_for_host_regions(graph, providers, limits)?;
     let mut regions = Vec::with_capacity(selected.len());
     for (ep, claim) in selected {
         let slot = providers.iter().find(|slot| slot.ep == ep).ok_or_else(|| {
@@ -415,9 +422,83 @@ pub fn plan_with_selected_host_regions(
         return plan_selected_regions(graph.clone(), true, regions);
     }
     let cache = source_view_cache(graph)?;
-    let regions =
-        select_priority_regions(graph, &cache, &leaf_providers, regions)?.into_cover(graph, &cache);
+    let regions = select_priority_regions(graph, &cache, &leaf_providers, regions, None)?
+        .into_cover(graph, &cache);
     plan_selected_regions(graph.clone(), true, regions)
+}
+
+fn validate_source_for_host_regions(
+    graph: &Graph,
+    providers: &[ProviderPlacement],
+    limits: &OnnxLoadLimits,
+) -> Result<()> {
+    if providers.is_empty() {
+        return Err(SessionError::Internal(
+            "Host region planning requires at least one provider".into(),
+        ));
+    }
+    let mut provider_ids = HashSet::with_capacity(providers.len());
+    if let Some(duplicate) = providers.iter().find(|slot| !provider_ids.insert(slot.ep)) {
+        return Err(SessionError::Internal(format!(
+            "two providers use EpId({}); assign distinct IDs before selecting Host regions",
+            duplicate.ep.0,
+        )));
+    }
+    nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits).graph(graph, 0)?;
+    graph.validate().map_err(|errors| SessionError::Internal(format!(
+        "invalid source graph for selected Host regions: {errors:?}; repair the IR before planning"
+    )))?;
+    validate_execution_subset(graph)
+}
+
+fn select_host_offers<'a>(
+    view: &OrtGraphView<'_, '_>,
+    retained: &[Partition],
+    covered: &HashSet<NodeId>,
+    offers: &'a [SourceRegionClaim],
+) -> Vec<&'a SourceRegionClaim> {
+    let eligible = || {
+        offers.iter().filter(|offer| {
+            offer.node_ids.iter().all(|id| !covered.contains(id)) && view.closed_source_ports(offer)
+        })
+    };
+    let schedulable = |chosen: &[&SourceRegionClaim]| {
+        view.source_regions_are_schedulable(
+            retained
+                .iter()
+                .map(|region| region.nodes.as_slice())
+                .chain(chosen.iter().map(|offer| offer.node_ids.as_slice())),
+        )
+    };
+    // Disjoint offers normally all fit. Only pay for individual trials
+    // when the combined batch would close a cycle.
+    let mut occupied = HashSet::new();
+    let mut chosen: Vec<_> = eligible()
+        .filter(|offer| {
+            if offer.node_ids.iter().any(|id| occupied.contains(id)) {
+                return false;
+            }
+            occupied.extend(offer.node_ids.iter().copied());
+            true
+        })
+        .collect();
+    if chosen.is_empty() || schedulable(&chosen) {
+        return chosen;
+    }
+    chosen.clear();
+    occupied.clear();
+    for offer in eligible() {
+        if offer.node_ids.iter().any(|id| occupied.contains(id)) {
+            continue;
+        }
+        chosen.push(offer);
+        if schedulable(&chosen) {
+            occupied.extend(offer.node_ids.iter().copied());
+        } else {
+            chosen.pop();
+        }
+    }
+    chosen
 }
 
 fn source_view_cache(graph: &Graph) -> Result<GraphViewCache> {
@@ -448,6 +529,7 @@ fn select_priority_regions<'a>(
     cache: &GraphViewCache,
     providers: &'a [ProviderPlacement],
     mut regions: Vec<Partition>,
+    initializers: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
 ) -> Result<PriorityRegionSelection<'a>> {
     let view = nxrt_ir::GraphView::new(graph, cache);
     let offer_view = OrtGraphView::new(&view);
@@ -457,6 +539,36 @@ fn select_priority_regions<'a>(
     for slot in providers {
         if covered.len() == graph.num_nodes() {
             break;
+        }
+        if let Some(initializers) = initializers
+            && slot.provider.host_region_compiler().is_some()
+        {
+            if !slot.provider.device_id().is_host_accessible() {
+                return Err(SessionError::HeterogeneousExecutionUnsupported {
+                    placement_summary: format!(
+                        "provider '{}' offers a Host compiler with inaccessible boundary storage; select a provider with caller-owned Host buffers",
+                        slot.provider.name(),
+                    ),
+                });
+            }
+            let offers = SourceRegionClaim::query(slot.provider.as_ref(), graph, initializers)?;
+            let selected = select_host_offers(&offer_view, &regions, &covered, &offers);
+            for offer in selected {
+                for id in &offer.node_ids {
+                    covered.insert(*id);
+                    declines.remove(id);
+                }
+                let mut region = partition_from_offer(slot, offer.clone());
+                region.execution = PartitionExecution::CompiledHost;
+                regions.push(region);
+            }
+            for id in graph.nodes().keys().filter(|id| !covered.contains(id)) {
+                declines.entry(id).or_default().push((
+                    slot.provider.name(),
+                    "no nonoverlapping, schedulable Host offer with a complete source boundary (including initializers) covers this node".into(),
+                ));
+            }
+            continue;
         }
         let offers = offer_view.offer_native_leaf_regions(
             slot.provider.as_ref(),
@@ -755,7 +867,7 @@ pub fn classify_placement(
 ) -> Result<PlacementDecision> {
     let (graph, legalized) = legalize_for_placement(graph, providers, limits, executor_owns_node)?;
     let cache = source_view_cache(&graph)?;
-    let selection = select_priority_regions(&graph, &cache, providers, Vec::new())?;
+    let selection = select_priority_regions(&graph, &cache, providers, Vec::new(), None)?;
     match &selection {
         PriorityRegionSelection::Whole(slot)
             if slot.provider.device_id().is_host_accessible()
