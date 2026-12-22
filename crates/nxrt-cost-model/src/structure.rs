@@ -293,6 +293,15 @@ pub struct Cost {
 }
 
 impl Cost {
+    /// Compose two sequential costs without turning a lower bound into a point estimate.
+    pub fn checked_add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            time: self.time.checked_add(other.time)?,
+            memory_bytes: self.memory_bytes.checked_add(other.memory_bytes)?,
+            is_lower_bound: self.is_lower_bound || other.is_lower_bound,
+        })
+    }
+
     /// The zero cost (a free op / same-device transfer). Exact, not a bound.
     pub fn zero() -> Self {
         Self {

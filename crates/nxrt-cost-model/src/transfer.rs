@@ -167,10 +167,8 @@ impl TransferCostMatrix {
 
     /// The profile for a directed link, or `None` if it was never measured.
     ///
-    /// A same-device transfer (`src == dst`) is free by definition and returns
-    /// a synthesized zero-latency, effectively-infinite-bandwidth profile so
-    /// callers do not have to special-case it — that is a structural fact, not
-    /// a fabricated machine rate.
+    /// A same-device pair returns a profile only when an actual copy on that
+    /// device was calibrated. Reusing an existing resident needs no profile.
     pub fn get(&self, src: &DeviceKey, dst: &DeviceKey) -> Option<&TransferProfile> {
         self.entries
             .get(&TransferKey::new(src.clone(), dst.clone()))

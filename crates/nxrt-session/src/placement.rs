@@ -27,9 +27,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nxrt_cost_model::{
-    Cost, DeviceKey, EpHardwareProfile, ExecutionPhase, HostMemoryKind, MemoryTopology,
-    NodeWorkloadAnalysis, PhaseKind, PlacementCostModel, RooflineRegime, WorkloadClass,
-    analyze_graph, tensor_storage_bytes,
+    Cost, DeviceKey, EpHardwareProfile, ExecutionPhase, HostMemoryKind, KernelStructure,
+    MemoryTopology, NodeWorkloadAnalysis, PhaseKind, PlacementCostModel, RooflineRegime,
+    WorkloadClass, analyze_graph, tensor_storage_bytes,
 };
 use nxrt_ep_api::{EpId, ExecutionProvider, SharedWeightGroup, WeightId};
 use nxrt_executor::{legalize_for_placement, node_capability};
@@ -685,6 +685,59 @@ impl PlacementPlanner {
     pub fn with_control(mut self, control: PlacementControl) -> Self {
         self.control = control;
         self
+    }
+
+    /// Price a finalized cover using the provider's sequential lowered work for
+    /// each selected partition, in partition order. This does not select or
+    /// repartition any work. An absent workload or unknown transfer rate makes
+    /// the total unknown; a known lower bound must not decide placement.
+    pub fn estimate_lowered_cover(
+        &self,
+        graph: &Graph,
+        cover: &HeterogeneousPlan,
+        lowered: &[Option<&[KernelStructure]>],
+    ) -> Result<Option<Cost>> {
+        if cover.partitions.len() != lowered.len() {
+            return Err(SessionError::Internal(format!(
+                "lowered work has {} entries for a cover with {} partitions; supply one workload per selected partition in schedule order",
+                lowered.len(),
+                cover.partitions.len(),
+            )));
+        }
+        let graph = cover.legalized_graph.as_deref().unwrap_or(graph);
+        let mut total = Some(Cost::zero());
+        for (partition, kernels) in cover.partitions.iter().zip(lowered) {
+            let candidate = self.candidates.iter().find(|candidate| candidate.ep == partition.ep && candidate.provider.device_id() == partition.device).ok_or_else(|| {
+                SessionError::Internal(format!(
+                    "no calibrated candidate matches EpId({}) on {:?}; replan against the current providers before pricing the cover",
+                    partition.ep.0, partition.device,
+                ))
+            })?;
+            let price = kernels.and_then(|kernels| {
+                PlacementCostModel::lowered_region_cost_with_profile(
+                    kernels,
+                    self.effective_device_profile(candidate),
+                    candidate.hardware_profile.effective_parallelism(),
+                    candidate.hardware_profile.dispatch_overhead,
+                )
+            });
+            total = total
+                .zip(price)
+                .and_then(|(total, cost)| total.checked_add(cost));
+        }
+        for transfer in &cover.transfers {
+            let value = graph.try_value(transfer.value).ok_or_else(|| {
+                SessionError::Internal(format!(
+                    "planned transfer value #{} is absent from the source graph; rebuild the placement cover before pricing it",
+                    transfer.value.0,
+                ))
+            })?;
+            let price = self.estimate_realized_copy(value, transfer.from, transfer.to);
+            total = total
+                .zip(price)
+                .and_then(|(total, cost)| total.checked_add(cost));
+        }
+        Ok(total)
     }
 
     /// Compute an explicit, inspectable [`PlacementPlan`] for `graph`.
@@ -1582,13 +1635,9 @@ impl PlacementPlanner {
                     continue;
                 };
                 any_xfer = true;
-                if let Some(c) = self.estimate_transfer_between(
-                    final_graph.value(xfer.value),
-                    xfer.from_ep,
-                    xfer.from,
-                    xfer.to_ep,
-                    xfer.to,
-                ) {
+                if let Some(c) =
+                    self.estimate_realized_copy(final_graph.value(xfer.value), xfer.from, xfer.to)
+                {
                     xfer_time += c.time;
                     xfer_bytes = xfer_bytes.saturating_add(c.memory_bytes);
                     xfer_lb |= c.is_lower_bound;
@@ -1758,35 +1807,60 @@ impl PlacementPlanner {
         dst_ep: EpId,
         dst_device: DeviceId,
     ) -> Option<Cost> {
-        let src_key = DeviceKey::from(src_device);
-        let dst_key = DeviceKey::from(dst_device);
-        if src_ep == dst_ep || src_key == dst_key {
+        // Keep legacy per-node ranking unchanged until it can compare whole
+        // covers. Finalized plans price the copies they actually schedule.
+        if src_ep == dst_ep || DeviceKey::from(src_device) == DeviceKey::from(dst_device) {
             return Some(Cost::zero());
         }
-        let src_topo = self
-            .candidates
-            .iter()
-            .find(|c| c.ep == src_ep)
-            .map(|c| c.hardware_profile.memory_topology);
-        let dst_topo = self
-            .candidates
-            .iter()
-            .find(|c| c.ep == dst_ep)
-            .map(|c| c.hardware_profile.memory_topology);
-        // Zero-copy transfer when both EPs share UnifiedHost physical RAM.
-        if src_topo == Some(MemoryTopology::UnifiedHost)
-            && dst_topo == Some(MemoryTopology::UnifiedHost)
+        let topology = |ep| {
+            self.candidates
+                .iter()
+                .find(|candidate| candidate.ep == ep)
+                .map(|candidate| candidate.hardware_profile.memory_topology)
+        };
+        if topology(src_ep) == Some(MemoryTopology::UnifiedHost)
+            && topology(dst_ep) == Some(MemoryTopology::UnifiedHost)
         {
             return Some(Cost::zero());
         }
+        self.cost_model.transfer_cost(
+            Self::transfer_bytes(value)?,
+            &DeviceKey::from(src_device),
+            &DeviceKey::from(dst_device),
+            HostMemoryKind::Pinned,
+        )
+    }
+
+    fn estimate_realized_copy(
+        &self,
+        value: &nxrt_ir::Value,
+        src_device: DeviceId,
+        dst_device: DeviceId,
+    ) -> Option<Cost> {
+        let host = if src_device.is_host_accessible() && dst_device.is_host_accessible() {
+            HostMemoryKind::Pageable
+        } else {
+            HostMemoryKind::Pinned
+        };
+        let bytes = Self::transfer_bytes(value)?;
+        if bytes == 0 {
+            return Some(Cost::zero());
+        }
+        self.cost_model.copy_cost(
+            bytes,
+            &DeviceKey::from(src_device),
+            &DeviceKey::from(dst_device),
+            host,
+        )
+    }
+
+    fn transfer_bytes(value: &nxrt_ir::Value) -> Option<u64> {
         let dtype = value.tensor_dtype().filter(|dtype| dtype.bit_size() != 0)?;
         let elements = value
             .tensor_shape()?
             .iter()
             .try_fold(1usize, |count, dim| count.checked_mul(dim.as_static()?))?;
-        let bytes = u64::try_from(dtype.checked_storage_bytes(elements)?).ok()?;
-        self.cost_model
-            .transfer_cost(bytes, &src_key, &dst_key, HostMemoryKind::Pinned)
+        u64::try_from(dtype.checked_storage_bytes(elements)?).ok()
     }
 }
 
@@ -1921,6 +1995,99 @@ mod tests {
         ));
         g.add_output(y);
         (g, n1, n2)
+    }
+
+    #[test]
+    fn lowered_cover_prices_real_same_device_copy_and_preserves_unknowns() {
+        let (graph, first_node, second_node) = make_two_matmul_graph(1, 4, 4);
+        let device = DeviceId::cpu();
+        let slots = [
+            ProviderPlacement {
+                ep: EpId(0),
+                provider: MockEp::new("first", device, &["MatMul"]),
+            },
+            ProviderPlacement {
+                ep: EpId(1),
+                provider: MockEp::new("second", device, &["MatMul"]),
+            },
+        ];
+        let mut profile = DeviceProfile::new("cpu");
+        profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+        profile.launch_overhead = Some(Duration::from_micros(5));
+        let cpu = DeviceKey::cpu();
+        let mut model = PlacementCostModel::new();
+        model.set_device_profile(cpu.clone(), profile);
+        let candidates = slots
+            .iter()
+            .map(|slot| {
+                EpCandidate::new(
+                    slot.ep,
+                    slot.provider.clone(),
+                    EpHardwareProfile::from_device_profile(DeviceProfile::new("cpu candidate"))
+                        .with_dispatch_overhead(Duration::from_micros(if slot.ep == EpId(0) {
+                            7
+                        } else {
+                            9
+                        })),
+                )
+            })
+            .collect::<Vec<_>>();
+        let first = [KernelStructure::from_bytes(100)
+            .with_flops(0)
+            .with_launch_count(2)];
+        let second = [KernelStructure::from_bytes(50).with_flops(0)];
+        let lowered = [Some(first.as_slice()), Some(second.as_slice())];
+
+        let control = PlacementControl::new()
+            .pin_region(RegionSelector::Nodes(BTreeSet::from([first_node])), EpId(0))
+            .pin_region(
+                RegionSelector::Nodes(BTreeSet::from([second_node])),
+                EpId(1),
+            );
+        let uncalibrated = PlacementPlanner::new(candidates.clone())
+            .with_control(control)
+            .with_cost_model(model.clone());
+        let plan = uncalibrated
+            .plan(&graph, None, &OnnxLoadLimits::default())
+            .unwrap();
+        let cover = &plan.heterogeneous;
+        assert_eq!(cover.partitions.len(), 2);
+        assert_eq!(cover.transfers.len(), 1);
+        assert!(plan.partitions[1].estimated_transfer_in_cost.is_none());
+        assert!(plan.total_estimated_time.is_none());
+        assert_eq!(
+            uncalibrated
+                .estimate_lowered_cover(&graph, cover, &lowered)
+                .unwrap(),
+            None
+        );
+        model.set_transfer_profile(
+            cpu.clone(),
+            cpu,
+            TransferProfile {
+                latency_base: Some(Duration::from_micros(3)),
+                pageable_bandwidth: Some(1.0e6),
+                ..Default::default()
+            },
+        );
+        let calibrated = PlacementPlanner::new(candidates).with_cost_model(model);
+        assert_eq!(
+            calibrated
+                .estimate_lowered_cover(&graph, cover, &lowered)
+                .unwrap(),
+            Some(Cost::estimate(Duration::from_micros(192), 158)),
+        );
+        assert_eq!(
+            calibrated
+                .estimate_lowered_cover(&graph, cover, &[lowered[0], None])
+                .unwrap(),
+            None,
+        );
+        assert!(
+            calibrated
+                .estimate_lowered_cover(&graph, cover, &lowered[..1])
+                .is_err()
+        );
     }
 
     #[test]
