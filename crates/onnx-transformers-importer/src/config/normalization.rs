@@ -1,0 +1,93 @@
+use super::Config;
+use crate::registry::ModelProfile;
+use anyhow::{Context, Result, ensure};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Normalization {
+    PreRms,
+    PostRms,
+    PreLayerWithoutAffine,
+    PreAffineLayer,
+}
+
+pub(crate) struct Gains {
+    pub embedding: f32,
+    pub residual: f32,
+    pub logits: f32,
+    pub attention: Option<f32>,
+}
+
+impl Config {
+    pub(super) fn epsilon(&self, profile: &ModelProfile) -> Result<f32> {
+        let class = profile.class;
+        match profile.normalization {
+            Normalization::PreLayerWithoutAffine => {
+                ensure!(
+                    self.rms_norm_eps.is_none(),
+                    "{class} uses non-affine LayerNorm with epsilon 1e-5; remove rms_norm_eps from the original OLMo profile"
+                );
+                Ok(1e-5)
+            }
+            Normalization::PreAffineLayer => {
+                ensure!(
+                    self.rms_norm_eps.is_none(),
+                    "{class} uses affine LayerNorm; declare layer_norm_eps instead of rms_norm_eps"
+                );
+                let epsilon = self.layer_norm_eps.unwrap_or(1e-5);
+                ensure!(
+                    epsilon.is_finite() && epsilon > 0.,
+                    "layer_norm_eps={epsilon} must be finite and positive; restore the original LayerNorm epsilon"
+                );
+                Ok(epsilon)
+            }
+            Normalization::PreRms | Normalization::PostRms => {
+                let epsilon = self.rms_norm_eps.with_context(|| {
+                    format!(
+                        "rms_norm_eps is missing for {class}; declare the original RMSNorm epsilon"
+                    )
+                })?;
+                ensure!(
+                    epsilon.is_finite() && epsilon > 0.,
+                    "rms_norm_eps={epsilon} must be finite and positive; restore the original normalization epsilon"
+                );
+                Ok(epsilon)
+            }
+        }
+    }
+
+    pub(super) fn gains(&self, profile: &ModelProfile) -> Result<Gains> {
+        let fields = [
+            ("embedding_multiplier", self.embedding_multiplier),
+            ("residual_multiplier", self.residual_multiplier),
+            ("logits_scaling", self.logits_scaling),
+            ("attention_multiplier", self.attention_multiplier),
+        ];
+        for (field, value) in fields {
+            if let Some(value) = value {
+                ensure!(
+                    profile.granite_gains,
+                    "{field} is not part of {}; restore the original config without Granite scaling fields",
+                    profile.class
+                );
+                ensure!(
+                    value.is_finite(),
+                    "{field}={value} is not finite; declare the original finite Granite coefficient"
+                );
+            }
+        }
+        let divisor = self.logits_scaling.unwrap_or(1.);
+        let logits = divisor.recip();
+        ensure!(
+            divisor != 0. && logits.is_finite(),
+            "logits_scaling={divisor} must have a finite Float32 reciprocal; restore the original nonzero Granite divisor"
+        );
+        Ok(Gains {
+            embedding: self.embedding_multiplier.unwrap_or(1.),
+            residual: self.residual_multiplier.unwrap_or(1.),
+            logits,
+            attention: profile
+                .granite_gains
+                .then(|| self.attention_multiplier.unwrap_or(1.)),
+        })
+    }
+}
