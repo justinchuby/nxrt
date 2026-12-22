@@ -385,7 +385,7 @@ fn select_priority_regions<'a>(
     let view = nxrt_ir::GraphView::new(graph, cache);
     let offer_view = OrtGraphView::new(&view);
     let mut covered = HashSet::with_capacity(graph.num_nodes());
-    let mut regions = Vec::new();
+    let mut regions: Vec<Partition> = Vec::new();
     let mut declines: HashMap<NodeId, Vec<(&str, Cow<'static, str>)>> = HashMap::new();
     for slot in providers {
         if covered.len() == graph.num_nodes() {
@@ -393,7 +393,7 @@ fn select_priority_regions<'a>(
         }
         let offers = offer_view.offer_native_leaf_regions(
             slot.provider.as_ref(),
-            |node| !covered.contains(&node.id()),
+            regions.iter().map(|region| region.nodes.as_slice()),
             |node| providers.len() == 1 && executor_owns_node(node),
             |node, reason| {
                 declines
