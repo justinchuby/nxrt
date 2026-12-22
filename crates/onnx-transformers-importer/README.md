@@ -3,7 +3,7 @@
 Build a portable ONNX opset-29 decoder from a **local** Transformers
 `GraniteForCausalLM`, `LlamaForCausalLM`, `MistralForCausalLM`, `MixtralForCausalLM`,
 `OlmoForCausalLM`, `Olmo2ForCausalLM`, `Qwen2ForCausalLM` (including Qwen2.5),
-or `Qwen3ForCausalLM`
+`Qwen3ForCausalLM`, or `Qwen3MoeForCausalLM`
 checkpoint. Supply `config.json` and exactly one of
 `model.safetensors` or `model.safetensors.index.json` with its original shards.
 The loader confines and retains each immutable source file and validates every
@@ -30,10 +30,12 @@ or `null` for full attention. Qwen can mix full and sliding attention with
 Granite retains declared attention and MLP biases. Its embedding and residual
 multipliers, attention score scale, and inverse logits divisor are represented
 in the shared graph.
-Mixtral uses the current Transformers grouped expert layout: `mlp.gate.weight`,
+Mixtral and Qwen3 MoE use the current Transformers grouped expert layout: `mlp.gate.weight`,
 `mlp.experts.gate_up_proj`, and `mlp.experts.down_proj` in each layer. It keeps
 these byte ranges intact and exports top-k routing with standard ONNX. The
 legacy per-expert layout and auxiliary router-logit outputs are not admitted.
+Qwen3 MoE can mix routed and dense layers and honor `norm_topk_prob`; its
+attention window is global, as in the pinned Transformers profile.
 OLMo 2 normalizes each whole Q/K projection before splitting heads, and applies
 RMSNorm to both branch outputs before adding their residuals.
 Original OLMo uses weightless centered LayerNorm instead and applies optional

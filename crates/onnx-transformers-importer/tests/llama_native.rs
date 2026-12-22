@@ -128,10 +128,21 @@ mod oracle {
     pub fn mixtral() -> Fixture {
         let mut fixture = super::fixture();
         fixture.rotary_split_half = true;
+        let intermediate = 2 * fixture.hidden;
+        grouped_experts(fixture, &[0, 1], intermediate, true)
+    }
+
+    pub fn grouped_experts(
+        mut fixture: Fixture,
+        layers: &[usize],
+        intermediate: usize,
+        renormalize: bool,
+    ) -> Fixture {
         fixture.routed_experts = Some((3, 2));
+        fixture.routed_layers = Some(layers.to_vec());
+        fixture.renormalize_routed_weights = renormalize;
         let hidden = fixture.hidden;
-        let intermediate = 2 * hidden;
-        for layer in 0..super::LAYERS {
+        for &layer in layers {
             let stem = format!("blk.{layer}");
             fixture.wire.retain(|(name, ..)| {
                 !["ffn_gate", "ffn_up", "ffn_down"]
@@ -1388,6 +1399,66 @@ fn original_olmo_preserves_weightless_layer_norm_and_pre_rotary_clipping() {
     invalid["rms_norm_eps"] = json!(1e-5);
     write_config(root.path(), &invalid);
     reject(root.path(), "uses non-affine LayerNorm");
+}
+
+#[test]
+fn qwen3_moe_preserves_mixed_routing_schedule_and_optional_renormalization() {
+    for (layer, renormalize) in [(0, true), (1, false)] {
+        let root = tempfile::tempdir().unwrap();
+        let fixture =
+            oracle::grouped_experts(oracle::qwen(true, false), &[layer], HIDDEN, renormalize);
+        let mut config = qwen_config(true, false);
+        config["model_type"] = json!("qwen3_moe");
+        config["architectures"] = json!(["Qwen3MoeForCausalLM"]);
+        config.as_object_mut().unwrap().remove("layer_types");
+        config["num_experts"] = json!(3);
+        config["num_experts_per_tok"] = json!(2);
+        config["moe_intermediate_size"] = json!(HIDDEN);
+        config["norm_topk_prob"] = json!(renormalize);
+        if layer == 0 {
+            config["mlp_only_layers"] = json!([1]);
+        } else {
+            config["decoder_sparse_step"] = json!(2);
+        }
+        let tensors = hf_tensors(&fixture, false, "F32");
+        let windows = write_checkpoint(root.path(), &config, &tensors, true);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(&imported, &tensors, &windows, &admission, 2, false);
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        assert_eq!(
+            graph
+                .nodes()
+                .iter()
+                .filter(|(_, node)| node.op_type == "TopK")
+                .count(),
+            1,
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        let mut invalid = config.clone();
+        invalid["decoder_sparse_step"] = json!(0);
+        write_config(root.path(), &invalid);
+        reject(root.path(), "decoder_sparse_step=0");
+        invalid = config;
+        invalid["mlp_only_layers"] = json!([2]);
+        write_config(root.path(), &invalid);
+        reject(root.path(), "invalid or repeated layer 2");
+    }
 }
 
 #[test]
