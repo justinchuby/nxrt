@@ -197,6 +197,10 @@ provider supports it. CUDA's in-process handle owns one exact generation,
 so replay does not resolve a mutable slot. The existing token still orders
 binding retirement and revokes that generation, even if a stale handle
 remains live as a Rust object. The external plugin ABI continues using tokens.
+CUDA's factory callbacks retain provisional buffer pins until the exact
+recording settles. A rejected finish does not clear the recording, and a
+factory whose work cannot be settled refuses teardown rather than freeing
+its buffers.
 The host leaves a failed capture attempt armed until the backend confirms
 recording shutdown. It declines to eager execution only after retiring the
 attempt; when cleanup cannot be confirmed it reports an error and keeps the
