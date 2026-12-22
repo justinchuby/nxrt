@@ -6,6 +6,7 @@ use std::num::NonZeroUsize;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Architecture {
+    Exaone4,
     Granite,
     Llama,
     Mistral,
@@ -21,6 +22,7 @@ pub(crate) enum Architecture {
 impl Architecture {
     pub fn from_model_type(name: &str) -> Option<Self> {
         match name {
+            "exaone4" => Some(Self::Exaone4),
             "granite" => Some(Self::Granite),
             "llama" => Some(Self::Llama),
             "mistral" => Some(Self::Mistral),
@@ -37,6 +39,7 @@ impl Architecture {
 
     pub fn class(self) -> &'static str {
         match self {
+            Self::Exaone4 => "Exaone4ForCausalLM",
             Self::Granite => "GraniteForCausalLM",
             Self::Llama => "LlamaForCausalLM",
             Self::Mistral => "MistralForCausalLM",
@@ -82,6 +85,7 @@ pub(crate) struct Config {
     #[serde(default, deserialize_with = "present_window")]
     sliding_window: Option<Option<usize>>,
     max_window_layers: Option<usize>,
+    sliding_window_pattern: Option<IgnoredAny>,
     layer_types: Option<Vec<String>>,
     embedding_multiplier: Option<f32>,
     residual_multiplier: Option<f32>,
@@ -158,6 +162,7 @@ pub(crate) struct Geometry {
     pub parallel_residual: bool,
     pub mlp_bias: bool,
     pub layer_windows: Vec<Option<usize>>,
+    pub layers_without_rotary: Vec<usize>,
     pub gains: Gains,
     pub layer_experts: Vec<Option<Experts>>,
 }
@@ -211,7 +216,7 @@ impl Config {
                 );
                 Ok(RotaryFactors::None)
             }
-            "llama3" if matches!(architecture, Architecture::Llama) => {
+            "llama3" if matches!(architecture, Architecture::Llama | Architecture::Exaone4) => {
                 let context = params.original_max_position_embeddings.with_context(|| {
                     format!("{field}.original_max_position_embeddings is required for llama3 RoPE; declare the original pretraining context")
                 })?;
@@ -380,6 +385,27 @@ impl Config {
             Ok(width)
         };
         match architecture {
+            Architecture::Exaone4 => {
+                ensure!(
+                    self.use_sliding_window.is_none() && self.max_window_layers.is_none(),
+                    "{class} does not use Qwen sliding-window fields; declare the original sliding_window and layer_types"
+                );
+                let width = self.sliding_window.context(
+                    "sliding_window is missing for EXAONE 4; declare a positive width or null for all-rotary full attention",
+                )?;
+                let width = width.map(window).transpose()?;
+                let layers = self.declared_layer_windows(class, |index| {
+                    width.with_context(|| format!(
+                        "layer_types[{index}]=sliding_attention for {class} requires a positive sliding_window"
+                    ))
+                })?;
+                if width.is_some() {
+                    return layers.context(
+                        "EXAONE 4 with a sliding_window requires explicit layer_types; export the resolved layer schedule",
+                    );
+                }
+                Ok(layers.unwrap_or_else(|| vec![None; self.num_hidden_layers]))
+            }
             Architecture::Granite
             | Architecture::Llama
             | Architecture::Olmo
@@ -429,41 +455,53 @@ impl Config {
             }
             Architecture::Qwen2 | Architecture::Qwen3 => {
                 let enabled = self.use_sliding_window.unwrap_or(false);
-                let Some(layers) = &self.layer_types else {
+                let layers = self.declared_layer_windows(class, |index| {
                     ensure!(
-                        !enabled,
-                        "use_sliding_window=true for {class} requires explicit layer_types; export the resolved per-layer full_attention/sliding_attention schedule"
+                        enabled,
+                        "layer_types[{index}]=sliding_attention for {class} requires use_sliding_window=true; restore the resolved source config"
                     );
-                    return Ok(vec![None; self.num_hidden_layers]);
-                };
-                ensure!(
-                    layers.len() == self.num_hidden_layers,
-                    "layer_types has {} entries for {} {class} layers; declare one attention type per layer",
-                    layers.len(),
-                    self.num_hidden_layers
-                );
-                layers
-                    .iter()
-                    .enumerate()
-                    .map(|(index, layer)| match layer.as_str() {
-                        "full_attention" => Ok(None),
-                        "sliding_attention" => {
-                            ensure!(
-                                enabled,
-                                "layer_types[{index}]=sliding_attention for {class} requires use_sliding_window=true; restore the resolved source config"
-                            );
-                            let width = configured_window.ok_or_else(|| anyhow::anyhow!(
-                                "layer_types[{index}]=sliding_attention for {class} requires sliding_window; declare the original positive window width"
-                            ))?;
-                            window(width).map(Some)
-                        }
-                        _ => anyhow::bail!(
-                            "layer_types[{index}]={layer:?} is unsupported for {class}; use full_attention or sliding_attention"
-                        ),
-                    })
-                    .collect()
+                    let width = configured_window.with_context(|| format!(
+                        "layer_types[{index}]=sliding_attention for {class} requires sliding_window; declare the original positive window width"
+                    ))?;
+                    window(width)
+                })?;
+                match layers {
+                    Some(layers) => Ok(layers),
+                    None if !enabled => Ok(vec![None; self.num_hidden_layers]),
+                    None => anyhow::bail!(
+                        "use_sliding_window=true for {class} requires explicit layer_types; export the resolved per-layer full_attention/sliding_attention schedule"
+                    ),
+                }
             }
         }
+    }
+
+    fn declared_layer_windows(
+        &self,
+        class: &str,
+        window: impl Fn(usize) -> Result<usize>,
+    ) -> Result<Option<Vec<Option<usize>>>> {
+        let Some(layers) = &self.layer_types else {
+            return Ok(None);
+        };
+        ensure!(
+            layers.len() == self.num_hidden_layers,
+            "layer_types has {} entries for {} {class} layers; declare one attention type per layer",
+            layers.len(),
+            self.num_hidden_layers
+        );
+        layers
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| match layer.as_str() {
+                "full_attention" => Ok(None),
+                "sliding_attention" => window(index).map(Some),
+                _ => anyhow::bail!(
+                    "layer_types[{index}]={layer:?} is unsupported for {class}; use full_attention or sliding_attention"
+                ),
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
     }
 
     pub fn geometry(&self, architecture: Architecture) -> Result<Geometry> {
@@ -482,6 +520,13 @@ impl Config {
         );
         let all_attention_bias = self.attention_bias.unwrap_or(false);
         let (qkv_bias, output_bias, qk_norm) = match architecture {
+            Architecture::Exaone4 => {
+                ensure!(
+                    !all_attention_bias,
+                    "attention_bias=true is unsupported; supply a bias-free {class} attention checkpoint"
+                );
+                (false, false, QkNorm::PerHead)
+            }
             Architecture::Granite | Architecture::Olmo => {
                 (all_attention_bias, all_attention_bias, QkNorm::None)
             }
@@ -524,6 +569,10 @@ impl Config {
                 (self.use_qkv_bias.unwrap_or(false), false, QkNorm::None)
             }
         };
+        ensure!(
+            matches!(architecture, Architecture::Exaone4) || self.sliding_window_pattern.is_none(),
+            "sliding_window_pattern is not part of {class}; restore its original attention config"
+        );
         let stablelm = matches!(architecture, Architecture::StableLm);
         ensure!(
             stablelm
@@ -570,7 +619,7 @@ impl Config {
                 epsilon.is_finite() && epsilon > 0.,
                 "rms_norm_eps={epsilon} must be finite and positive; restore the original normalization epsilon"
             );
-            let placement = if matches!(architecture, Architecture::Olmo2) {
+            let placement = if matches!(architecture, Architecture::Olmo2 | Architecture::Exaone4) {
                 Normalization::PostRms
             } else {
                 Normalization::PreRms
@@ -604,7 +653,7 @@ impl Config {
         let kv_heads = self.num_key_value_heads.unwrap_or(match architecture {
             Architecture::Mistral | Architecture::Mixtral => 8,
             Architecture::Qwen3Moe => 4,
-            Architecture::StableLm => 32,
+            Architecture::StableLm | Architecture::Exaone4 => 32,
             _ => self.num_attention_heads,
         });
         ensure!(
@@ -676,6 +725,18 @@ impl Config {
             "{class} query width {query_width} must equal hidden_size={}; restore the original head geometry",
             self.hidden_size
         );
+        let layer_windows = self.layer_windows(architecture)?;
+        let layers_without_rotary = if matches!(architecture, Architecture::Exaone4)
+            && self.sliding_window.flatten().is_some()
+        {
+            layer_windows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, window)| window.is_none().then_some(i))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(Geometry {
             kv_heads,
             head_dim,
@@ -692,7 +753,8 @@ impl Config {
             qkv_clip: self.clip_qkv,
             parallel_residual: self.use_parallel_residual.unwrap_or(false),
             mlp_bias: self.mlp_bias,
-            layer_windows: self.layer_windows(architecture)?,
+            layer_windows,
+            layers_without_rotary,
             gains: self.gains(architecture)?,
             layer_experts: self.layer_experts(architecture)?,
         })

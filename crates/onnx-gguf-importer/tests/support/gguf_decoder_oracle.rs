@@ -49,6 +49,7 @@ pub struct Fixture {
     pub post_ffn_norm: bool,
     pub kv_heads: usize,
     pub rotary_width: Option<usize>,
+    pub layers_without_rotary: Vec<usize>,
     pub feed_forward_width: Option<usize>,
     pub residual_layout: ResidualLayout,
     pub layer_norm: bool,
@@ -104,6 +105,7 @@ impl Fixture {
             post_ffn_norm: false,
             kv_heads: 1,
             rotary_width: None,
+            layers_without_rotary: Vec::new(),
             feed_forward_width: None,
             residual_layout: ResidualLayout::Sequential,
             layer_norm: false,
@@ -321,7 +323,11 @@ impl Fixture {
             let query_width = nh * d;
             let kh = self.kv_heads;
             assert!(kh > 0 && nh.is_multiple_of(kh));
-            let rotary = self.rotary_width.unwrap_or(d);
+            let rotary = if self.layers_without_rotary.contains(&layer) {
+                0
+            } else {
+                self.rotary_width.unwrap_or(d)
+            };
             let mut normalized_inputs = Vec::new();
             let mut qs = vec![];
             let mut ks = vec![];

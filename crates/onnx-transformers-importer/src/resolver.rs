@@ -5,7 +5,10 @@ use nxrt_loader::{AdmittedSafeTensors, KeyedTensorMetadata};
 use nxrt_mobius::models::dense::DenseDefinition;
 use serde::{Deserialize, de::IgnoredAny};
 
-use crate::config::{Architecture, Config, Geometry};
+use crate::{
+    DecoderDefinition,
+    config::{Architecture, Config, Geometry},
+};
 
 type ResolveDense = dyn Fn(&[u8], CheckpointTensors<'_>) -> Result<DenseDefinition> + Send + Sync;
 
@@ -110,7 +113,7 @@ pub(super) fn select<'a>(
     let handlers = resolvers
         .and_then(|registry| registry.handlers.get(&identity.model_type))
         .with_context(|| format!(
-            "model_type {:?} is not supported; use a supported Granite, Llama, Mistral, Mixtral, OLMo, Qwen, or StableLM checkpoint or register an explicit data-only architecture resolver",
+            "model_type {:?} is not supported; use a documented built-in architecture or register an explicit data-only architecture resolver",
             identity.model_type
         ))?;
     let revision = identity.nxrt_config_revision.with_context(|| {
@@ -134,7 +137,7 @@ impl Selected<'_> {
         self,
         bytes: &[u8],
         source: &AdmittedSafeTensors,
-    ) -> Result<DenseDefinition> {
+    ) -> Result<DecoderDefinition> {
         let (identity, resolve) = match self.0 {
             Choice::BuiltIn(config, geometry, dtype) => {
                 return super::definition(*config, geometry, dtype, source);
@@ -164,6 +167,9 @@ impl Selected<'_> {
                 actual.shape
             );
         }
-        Ok(definition)
+        Ok(DecoderDefinition {
+            model: definition,
+            layers_without_rotary: Vec::new(),
+        })
     }
 }
