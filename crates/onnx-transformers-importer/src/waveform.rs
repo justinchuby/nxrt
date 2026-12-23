@@ -11,11 +11,13 @@ use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     component::LinearWeights,
+    models::encoder::EncoderActivation,
     models::waveform_transformer_encoder::{
         AffineNorm, DisentangledWaveformPosition, EncoderNormalization, FrameOutput,
         GatedRelativePosition, Ports, PositionConv, PositionConvLayer, PositionEmbedding,
         RelativeGate, StemConv, StemNorm, TdnnLayer, TemporalSqueeze, TransformerLayer,
-        WaveformRelativePosition, WaveformTransformerEncoder, XVectorHead,
+        WaveformFirstLayerConvolution, WaveformPositionProjection, WaveformRelativePosition,
+        WaveformTransformerEncoder, XVectorHead,
     },
     nn::Activation,
 };
@@ -177,7 +179,7 @@ pub fn import_sew_checkpoint(
     import_features(directory, admission, options, mask, &SEW_PROFILE)
 }
 
-/// Import original Float32 `SEWDModel` features with shared relative projections.
+/// Import original Float32 `SEWDModel` features with disentangled relative attention.
 pub fn import_sew_d_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
@@ -595,6 +597,8 @@ struct Config {
     norm_rel_ebd: Option<String>,
     position_biased_input: Option<bool>,
     conv_kernel_size: Option<usize>,
+    conv_groups: Option<usize>,
+    conv_act: Option<String>,
     feat_extract_norm: Option<String>,
     feat_extract_activation: Option<String>,
     feat_proj_layer_norm: Option<bool>,
@@ -1221,12 +1225,23 @@ fn prepare(
                 }))
             })
             .transpose()?;
-        let relative_position = if let Some(layout) = disentangled {
-            Some(WaveformRelativePosition::Disentangled(
-                layout.bind(&mut roles, prefix, hidden, epsilon)?,
-            ))
+        let (relative_position, first_layer_conv) = if let Some(layout) = disentangled {
+            let first_layer_conv = layout
+                .convolution
+                .map(|spec| spec.bind(&mut roles, prefix, hidden, epsilon))
+                .transpose()?;
+            (
+                Some(WaveformRelativePosition::Disentangled(layout.bind(
+                    &mut roles,
+                    prefix,
+                    hidden,
+                    epsilon,
+                    layer_count,
+                )?)),
+                first_layer_conv,
+            )
         } else {
-            gated_position
+            (gated_position, None)
         };
         // Eval without explicit mask_time_indices never reads this parameter.
         if family.always_spec_embedding || mask_time > 0. || mask_feature > 0. {
@@ -1276,6 +1291,7 @@ fn prepare(
                 position,
                 squeeze,
                 relative_position,
+                first_layer_conv,
                 normalization,
                 heads,
                 layers,
@@ -1293,18 +1309,72 @@ struct SewdRelativeLayout {
     norm: bool,
     content_to_position: bool,
     position_to_content: bool,
+    shared: bool,
+    convolution: Option<SewdConvolutionLayout>,
+}
+
+#[derive(Clone, Copy)]
+struct SewdConvolutionLayout {
+    kernel: usize,
+    groups: usize,
+    activation: EncoderActivation,
+}
+
+impl SewdConvolutionLayout {
+    fn read(c: &Config, class: &str, hidden: usize) -> Result<Option<Self>> {
+        let kernel = c.conv_kernel_size.unwrap_or(0);
+        if kernel == 0 {
+            return Ok(None);
+        }
+        let groups = c.conv_groups.unwrap_or(1);
+        ensure!(
+            !kernel.is_multiple_of(2)
+                && i64::try_from(kernel).is_ok()
+                && groups > 0
+                && hidden.is_multiple_of(groups),
+            "{class} requires an odd first-layer convolution kernel and groups dividing hidden width {hidden}; got conv_kernel_size={kernel}, conv_groups={groups}"
+        );
+        let act = match c.conv_act.as_deref().unwrap_or("tanh") {
+            "tanh" => EncoderActivation::Tanh,
+            "silu" | "swish" => EncoderActivation::Elementwise(Activation::Silu),
+            value => EncoderActivation::Elementwise(activation(class, "conv_act", Some(value))?),
+        };
+        Ok(Some(Self {
+            kernel,
+            groups,
+            activation: act,
+        }))
+    }
+
+    fn bind(
+        self,
+        roles: &mut Roles<'_>,
+        prefix: &str,
+        hidden: usize,
+        epsilon: f32,
+    ) -> Result<WaveformFirstLayerConvolution> {
+        let stem = format!("{prefix}encoder.encoder.conv");
+        Ok(WaveformFirstLayerConvolution {
+            weight: roles.take(
+                &format!("{stem}.conv.weight"),
+                &[hidden, hidden / self.groups, self.kernel],
+            )?,
+            bias: roles.take(&format!("{stem}.conv.bias"), &[hidden])?,
+            groups: self.groups,
+            activation: self.activation,
+            norm: norm(roles, &format!("{stem}.LayerNorm"), hidden, epsilon)?,
+        })
+    }
 }
 
 impl SewdRelativeLayout {
     fn read(c: &Config, class: &str, hidden: usize, heads: usize) -> Result<Self> {
         ensure!(
             c.relative_attention != Some(false)
-                && c.share_att_key != Some(false)
-                && c.conv_kernel_size.unwrap_or(0) == 0
                 && c.position_biased_input != Some(true)
                 && c.attention_head_size
                     .is_none_or(|n| heads != 0 && n == hidden / heads),
-            "{class} requires shared disentangled projections with equal hidden/head geometry, no absolute input bias and no first-layer convolution; restore the original shared-projection config"
+            "{class} requires disentangled projections with equal hidden/head geometry and no absolute input bias; restore the original relative-position config"
         );
         let distance = c
             .max_relative_positions
@@ -1360,6 +1430,8 @@ impl SewdRelativeLayout {
             norm: norm_mode.split('|').any(|part| part.trim() == "layer_norm"),
             content_to_position,
             position_to_content,
+            shared: c.share_att_key.unwrap_or(true),
+            convolution: SewdConvolutionLayout::read(c, class, hidden)?,
         })
     }
 
@@ -1369,28 +1441,50 @@ impl SewdRelativeLayout {
         prefix: &str,
         hidden: usize,
         epsilon: f32,
+        layer_count: usize,
     ) -> Result<DisentangledWaveformPosition> {
         let rows = 2 * self.buckets.unwrap_or(self.max_distance);
-        Ok(DisentangledWaveformPosition {
-            table: roles.take(
-                &format!("{prefix}encoder.encoder.rel_embeddings.weight"),
-                &[rows, hidden],
-            )?,
-            norm: self
-                .norm
-                .then(|| {
-                    norm(
-                        roles,
-                        &format!("{prefix}encoder.encoder.LayerNorm"),
+        let table = roles.take(
+            &format!("{prefix}encoder.encoder.rel_embeddings.weight"),
+            &[rows, hidden],
+        )?;
+        let norm = self
+            .norm
+            .then(|| {
+                norm(
+                    roles,
+                    &format!("{prefix}encoder.encoder.LayerNorm"),
+                    hidden,
+                    epsilon,
+                )
+            })
+            .transpose()?;
+        let mut projection = |enabled: bool, stem: &str| -> Result<_> {
+            if !enabled {
+                return Ok(None);
+            }
+            if self.shared {
+                return Ok(Some(WaveformPositionProjection::Shared));
+            }
+            let layers = (0..layer_count)
+                .map(|i| {
+                    roles.linear(
+                        &format!("{prefix}encoder.encoder.layer.{i}.attention.self.{stem}"),
                         hidden,
-                        epsilon,
+                        hidden,
+                        true,
                     )
                 })
-                .transpose()?,
+                .collect::<Result<_>>()?;
+            Ok(Some(WaveformPositionProjection::Separate(layers)))
+        };
+        Ok(DisentangledWaveformPosition {
+            table,
+            norm,
             max_distance: self.max_distance,
             buckets: self.buckets,
-            content_to_position: self.content_to_position,
-            position_to_content: self.position_to_content,
+            content_to_position: projection(self.content_to_position, "pos_key_proj")?,
+            position_to_content: projection(self.position_to_content, "pos_query_proj")?,
         })
     }
 }

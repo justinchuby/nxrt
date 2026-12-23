@@ -4,6 +4,7 @@ use super::{AffineNorm, DTYPE, TransformerLayer, WaveformTransformerEncoder, inv
 use crate::{
     Result,
     builder::{Input, Module, OpBuilder, Value},
+    component::LinearWeights,
     models::{
         absolute_seq2seq::unsqueeze,
         encoder::{position_heads, select_position_scores},
@@ -17,32 +18,42 @@ pub struct DisentangledWaveformPosition {
     pub norm: Option<AffineNorm>,
     pub max_distance: usize,
     pub buckets: Option<usize>,
-    pub content_to_position: bool,
-    pub position_to_content: bool,
+    pub content_to_position: Option<WaveformPositionProjection>,
+    pub position_to_content: Option<WaveformPositionProjection>,
 }
 
-pub(super) struct DisentangledInputs {
+pub enum WaveformPositionProjection {
+    Shared,
+    Separate(Vec<LinearWeights>),
+}
+
+struct RelativeTerm<'a> {
+    indices: Value,
+    projection: &'a WaveformPositionProjection,
+}
+
+pub(super) struct DisentangledInputs<'a> {
     rows: i64,
     embeddings: Value,
-    content_to_position: Option<Value>,
-    position_to_content: Option<Value>,
+    content_to_position: Option<RelativeTerm<'a>>,
+    position_to_content: Option<RelativeTerm<'a>>,
 }
 
 impl WaveformTransformerEncoder {
-    pub(super) fn disentangled_inputs(
+    pub(super) fn disentangled_inputs<'a>(
         &self,
         op: &mut OpBuilder<'_>,
         frames: &Value,
         width: usize,
-        spec: &DisentangledWaveformPosition,
-    ) -> Result<DisentangledInputs> {
+        spec: &'a DisentangledWaveformPosition,
+    ) -> Result<DisentangledInputs<'a>> {
         let span = spec.buckets.unwrap_or(spec.max_distance);
         let rows = span
             .checked_mul(2)
             .and_then(|n| i64::try_from(n).ok())
             .filter(|&n| n > 0)
             .ok_or_else(|| invalid("disentangled table needs a positive Int64 span"))?;
-        if (!spec.content_to_position && !spec.position_to_content)
+        if (spec.content_to_position.is_none() && spec.position_to_content.is_none())
             || spec
                 .buckets
                 .is_some_and(|b| b < 4 || !b.is_multiple_of(2) || spec.max_distance <= b / 2 + 1)
@@ -80,14 +91,24 @@ impl WaveformTransformerEncoder {
                 &[],
             )
         };
-        let content_to_position = spec
-            .content_to_position
-            .then(|| indices(op, "Add"))
-            .transpose()?;
-        let position_to_content = spec
-            .position_to_content
-            .then(|| indices(op, "Sub"))
-            .transpose()?;
+        let term = |op: &mut OpBuilder<'_>,
+                    projection: Option<&'a WaveformPositionProjection>,
+                    sign|
+         -> Result<_> {
+            projection.map(|projection| {
+                if let WaveformPositionProjection::Separate(weights) = projection
+                    && weights.len() != self.layers.len()
+                {
+                    return Err(invalid(format!(
+                        "separate relative projections require one affine per layer; got {} for {} layers",
+                        weights.len(), self.layers.len(),
+                    )));
+                }
+                Ok(RelativeTerm { indices: indices(op, sign)?, projection })
+            }).transpose()
+        };
+        let content_to_position = term(op, spec.content_to_position.as_ref(), "Add")?;
+        let position_to_content = term(op, spec.position_to_content.as_ref(), "Sub")?;
         Ok(DisentangledInputs {
             rows,
             embeddings,
@@ -99,8 +120,8 @@ impl WaveformTransformerEncoder {
     pub(super) fn disentangled_attention(
         &self,
         op: &mut OpBuilder<'_>,
-        layer: &TransformerLayer,
-        input: &DisentangledInputs,
+        (layer, index): (&TransformerLayer, usize),
+        input: &DisentangledInputs<'_>,
         [q, k, v]: [&Value; 3],
         keys: Option<&Value>,
         width: usize,
@@ -123,17 +144,27 @@ impl WaveformTransformerEncoder {
         let content = op.matmul(&q, &kt)?;
         let target = op.shape(&content)?;
         let mut relative = None;
-        for (indices, weights, rows, position_is_key) in [
+        for (term, shared, rows, position_is_key) in [
             (input.content_to_position.as_ref(), &layer.key, &q, true),
             (input.position_to_content.as_ref(), &layer.query, &k, false),
         ] {
-            if let Some(indices) = indices {
+            if let Some(term) = term {
+                let weights = match term.projection {
+                    WaveformPositionProjection::Shared => shared,
+                    WaveformPositionProjection::Separate(projections) => &projections[index],
+                };
                 let projected = self
                     .linear(weights)?
                     .forward(op, input.embeddings.clone())?;
                 let position = position_heads(op, &projected, input.rows, heads, head_width)?;
-                let term =
-                    select_position_scores(op, rows, &position, indices, &target, position_is_key)?;
+                let term = select_position_scores(
+                    op,
+                    rows,
+                    &position,
+                    &term.indices,
+                    &target,
+                    position_is_key,
+                )?;
                 let term = op.onnx("Div", &[(&term).into(), Input::F32(scale)], &[])?;
                 relative = Some(if let Some(prev) = relative {
                     op.add(&prev, &term)?

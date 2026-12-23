@@ -570,10 +570,11 @@ per batch; shorten the waveform or reduce the batch if a request exceeds it.
 SEW runs attention at its configured squeezed frame rate and restores the
 stem frame count with learned upsampling and a zero tail. Supply at least
 `geometry.minimum_samples(batch)` samples to fit a complete squeeze window.
-SEW-D uses the same stem-rate restoration with shared disentangled relative
-projections, key-only visibility and independent feature and Transformer
-normalization epsilons. This profile requires relative attention without a
-first-layer convolution or absolute input bias. Like WavLM, SEW-D caps each
+SEW-D uses the same stem-rate restoration with shared or separately stored
+disentangled relative projections, key-only visibility and independent feature
+and Transformer normalization epsilons. It supports the optional grouped
+odd-kernel first-layer convolution without moving the raw weighted tap, and
+requires relative attention without absolute input bias. Like WavLM, SEW-D caps each
 quadratic relative score tensor at 64 Mi elements per batch.
 
 `import_waveform_classification_checkpoint` returns sequence logits for
