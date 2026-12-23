@@ -1788,6 +1788,115 @@ fn inherited_parent_floor_is_restored_before_a_nested_host_weight_ticket() {
 }
 
 #[test]
+fn prepared_region_workspace_reuses_planning_storage() {
+    let ep = auto_detect_cpu_ep().unwrap();
+    let mut regions = (0..4)
+        .map(|_| {
+            crate::session_build::build(
+                inplace_chain_graph(false, false),
+                Arc::new(WeightStore::new()),
+                ep.clone(),
+                None,
+                None,
+                &Default::default(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let mut lanes = RegionWorkspaces::plan(&regions);
+    let prepare = |lanes: &mut RegionWorkspaces, regions: &mut [Executor]| {
+        lanes.prepare(regions).unwrap().require_complete().unwrap()
+    };
+    let known = prepare(&mut lanes, &mut regions);
+    // A sparse miss must publish to the executor that collected it.
+    let kept = Arc::clone(regions[1].workspace_collection_memo.as_ref().unwrap());
+    regions[0].workspace_collection_memo = None;
+    regions[2].workspace_collection_memo = None;
+    assert_eq!(prepare(&mut lanes, &mut regions), known);
+    assert!(Arc::ptr_eq(
+        &kept,
+        regions[1].workspace_collection_memo.as_ref().unwrap()
+    ));
+    assert!(
+        regions
+            .iter()
+            .all(|e| e.workspace_collection_memo.is_some())
+    );
+    let ((), allocations) = count_host_allocations(|| {
+        for _ in 0..8 {
+            assert_eq!(prepare(&mut lanes, &mut regions), known);
+        }
+    });
+    assert_eq!(allocations, 0);
+}
+
+#[test]
+fn static_region_workspace_survives_alternating_prepare_and_bound_dispatch() {
+    let visits = [false, true].map(|routed| {
+        let ep = Arc::new(ContextCountingCpu {
+            host_probe: None,
+            cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
+            metadata_queries: Arc::default(),
+            workspace_calls: Default::default(),
+        });
+        let mut regions = [crate::session_build::build(
+            block_context_graph(false),
+            Arc::new(WeightStore::new()),
+            ep,
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap()];
+        let mut lanes = RegionWorkspaces::plan(&regions);
+        let mut output = [regions[0]
+            .allocate_device_output_binding("y".into(), DataType::Float32, vec![3, 64], vec![3, 64])
+            .unwrap()];
+        let router = Tensor::from_f32(&[3, 4], &[0.; 12]).unwrap();
+        let before = workspace_summary_visits_for_test();
+        for factor in [1., 2., 3., 1.] {
+            let x = Tensor::from_f32(&[3, 32], &[factor; 96]).unwrap();
+            let inputs = [("x", &x), ("router", &router)];
+            let report = if routed {
+                lanes.prepare(&mut regions)
+            } else {
+                regions[0].prepare_with_device_bindings(&inputs, &mut output)
+            }
+            .unwrap();
+            // These kernels still need live bindings at dispatch. Reuse of
+            // metadata must never promote a deferred request to a guarantee.
+            assert!(matches!(
+                report,
+                WorkspacePreparationReport::Deferred { .. }
+            ));
+            let returned = if routed {
+                let feeds = inputs.map(|(name, t)| (name, RegionFeed::Tensor(t)));
+                lanes
+                    .activate(&mut regions, 0)
+                    .unwrap()
+                    .run(&feeds, &[], &mut output, &mut [])
+            } else {
+                regions[0].run_with_device_bindings(&inputs, &mut output)
+            }
+            .unwrap();
+            assert!(returned[0].is_none());
+            assert_eq!(
+                output[0].read_bytes().unwrap(),
+                Tensor::from_f32(&[3, 64], &[factor * 32.; 192])
+                    .unwrap()
+                    .as_bytes()
+            );
+        }
+        workspace_summary_visits_for_test() - before
+    });
+    assert_eq!(
+        visits,
+        [1, 1],
+        "expected one summary per direct and routed executor"
+    );
+}
+
+#[test]
 fn automatic_run_metadata_tracks_dynamic_block_shapes_without_explicit_prepare() {
     for overridable_weight in [false, true] {
         let queries = Arc::new(AtomicUsize::new(0));

@@ -2,16 +2,22 @@
 //! pressure registration. Metadata and validation stay local to each executor.
 use super::*;
 
-pub(super) struct WorkspaceReservation {
-    pub(super) bounds: WorkspaceBounds,
-    pub(super) context: nxrt_ep_api::WorkspaceContextKey,
-    pub(super) candidate: Option<WorkspaceCollectionCandidate>,
+struct WorkspaceReservation {
+    bounds: WorkspaceBounds,
+    update: Option<WorkspaceUpdate>,
+}
+
+struct WorkspaceUpdate {
+    context: nxrt_ep_api::WorkspaceContextKey,
+    candidate: WorkspaceCollectionCandidate,
 }
 
 /// Indexed by Native execution order. The first region of a synchronous
 /// provider owns both lifetime peaks. All other providers keep private lanes.
 pub struct RegionWorkspaces {
     assignments: Box<[WorkspaceAssignment]>,
+    // Refilled at preparation. Never retain a candidate or a grant here.
+    peaks: Vec<WorkspaceBounds>,
 }
 
 struct WorkspaceAssignment {
@@ -20,6 +26,73 @@ struct WorkspaceAssignment {
 }
 
 impl Executor {
+    /// Resolve concrete metadata and reserve kernel workspace without executing
+    /// any graph node.
+    pub fn prepare_with_device_bindings(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        bindings: &mut [DeviceIoBinding],
+    ) -> Result<WorkspacePreparationReport> {
+        self.resolve_awaiting_validation()?;
+        let external = self.prepare_external_bindings_mode(bindings, true)?;
+        let request = self.workspace_reservation(inputs, &external)?;
+        self.reserve_prepared_workspaces(request.bounds.persistent(), request.bounds.step())?;
+        self.finish_workspace_reservation(&external, request.update)
+    }
+
+    fn workspace_reservation(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        external: &ExternalBindings<'_>,
+    ) -> Result<WorkspaceReservation> {
+        let symbols = self.bind_symbols(inputs, external)?;
+        let workspace_context = self.ep.workspace_preparation_context().read();
+        let candidate = self.workspace_collection_candidate(
+            &symbols,
+            external,
+            workspace_context,
+            WorkspaceCollectionPolicy::ReservationBounds,
+        )?;
+        let (persistent, step) = candidate
+            .as_ref()
+            .map(WorkspaceCollectionCandidate::bounds)
+            .unwrap_or_else(|| {
+                let collected = &self
+                    .workspace_collection_memo
+                    .as_ref()
+                    .expect("memo hit has a collected plan")
+                    .collected;
+                (collected.persistent, collected.step)
+            });
+        Ok(WorkspaceReservation {
+            bounds: WorkspaceBounds::from_requirements([persistent, step]),
+            update: candidate.map(|candidate| WorkspaceUpdate {
+                context: workspace_context,
+                candidate,
+            }),
+        })
+    }
+
+    // Metadata hits never prove physical ownership. Publish only after
+    // admission of the physical lane, including on a metadata hit.
+    fn finish_workspace_reservation(
+        &mut self,
+        external: &ExternalBindings<'_>,
+        update: Option<WorkspaceUpdate>,
+    ) -> Result<WorkspacePreparationReport> {
+        self.persistent_workspace_upgrades.reset();
+        self.step_workspace_upgrades.reset();
+        if let Some(update) = update {
+            self.publish_workspace_candidate(external, update.context, update.candidate)?;
+        }
+        Ok(self
+            .workspace_collection_memo
+            .as_ref()
+            .expect("successful collection was published")
+            .collected
+            .report())
+    }
+
     fn shareable_workspace(&self) -> bool {
         self.supports_synchronous_host_storage()
             && !self.ep.defers_device_validation()
@@ -57,7 +130,10 @@ impl RegionWorkspaces {
                 }
             })
             .collect();
-        Self { assignments }
+        Self {
+            assignments,
+            peaks: Vec::new(),
+        }
     }
 
     fn check(&self, regions: &[Executor], i: usize) -> Result<usize> {
@@ -91,38 +167,47 @@ impl RegionWorkspaces {
     /// Collect all demands before reserving the serial peak of each lane.
     /// Source bindings were checked against the fixed region ports by the
     /// scheduler. Private symbolic intermediates can still defer individual sites.
-    pub fn prepare(&self, regions: &mut [Executor]) -> Result<WorkspacePreparationReport> {
+    pub fn prepare(&mut self, regions: &mut [Executor]) -> Result<WorkspacePreparationReport> {
         if regions.len() != self.assignments.len() {
             return Err(RuntimeError::Internal(
                 "workspace region count changed. Rebuild placement".into(),
             ));
         }
-        let mut peaks = vec![WorkspaceBounds::NONE; regions.len()];
-        let mut requests = Vec::with_capacity(regions.len());
+        self.peaks.clear();
+        self.peaks.resize(regions.len(), WorkspaceBounds::NONE);
+        // Stage only actual changes until every owner admits its peak.
+        // A failed preparation drops all pending metadata on return.
+        let mut updates = Vec::new();
         let external = ExternalBindings::default();
         for i in 0..regions.len() {
             let owner = self.check(regions, i)?;
             let region = &mut regions[i];
             region.resolve_awaiting_validation()?;
-            let symbols = region.bind_symbols::<&Tensor>(&[], &external)?;
-            let request = region.workspace_reservation(&symbols, &external)?;
-            peaks[owner] = peaks[owner].serial_peak(request.bounds);
-            requests.push(request);
+            let request = region.workspace_reservation(&[], &external)?;
+            self.peaks[owner] = self.peaks[owner].serial_peak(request.bounds);
+            if let Some(update) = request.update {
+                updates.push((i, update));
+            }
         }
-        let known = peaks
+        let known = self
+            .peaks
             .iter()
             .copied()
             .try_fold(WorkspaceBounds::NONE, WorkspaceBounds::checked_sum)?;
-        for (i, peak) in peaks.into_iter().enumerate() {
+        for (i, peak) in self.peaks.iter().enumerate() {
             if self.assignments[i].owner == i {
                 regions[i].reserve_prepared_workspaces(peak.persistent(), peak.step())?;
             }
         }
+        let mut updates = updates.into_iter().peekable();
         let mut pending = Vec::new();
         let mut deferred = false;
-        for (region, request) in regions.iter_mut().zip(requests) {
+        for (i, region) in regions.iter_mut().enumerate() {
+            let update = updates
+                .next_if(|(index, _)| *index == i)
+                .map(|(_, update)| update);
             if let WorkspacePreparationReport::Deferred { pending: sites, .. } =
-                region.finish_workspace_reservation(&external, request)?
+                region.finish_workspace_reservation(&external, update)?
             {
                 deferred = true;
                 let id = region.instance_id().get();
