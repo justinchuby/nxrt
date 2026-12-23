@@ -11,10 +11,10 @@ fn request(tokens: Vec<TokenId>, mode: SessionPromptMode) -> GenerateRequest {
 fn stale(engine: &mut Engine, version: NativeSessionVersion) {
     let before = engine.native_access_counter;
     let err = engine
-        .generate_native_delta(version, request(vec![0], SessionPromptMode::Append))
+        .generate_native_at_version(version, request(vec![0], SessionPromptMode::Append), None)
         .unwrap_err();
     assert_eq!(
-        err.downcast_ref::<NativeDeltaConflict>().unwrap().session,
+        err.downcast_ref::<NativeSessionConflict>().unwrap().session,
         version.session_id()
     );
     assert_eq!(engine.native_access_counter, before);
@@ -33,7 +33,7 @@ fn stamp_rejects_foreign_reset_rewind_restore_replacement_and_close() -> anyhow:
     stale(&mut engine, empty);
     let after_reset = engine.native_session_version(id)?;
     let append = || request(vec![0], SessionPromptMode::Append);
-    engine.generate_native_delta(after_reset, append())?;
+    engine.generate_native_at_version(after_reset, append(), None)?;
     stale(&mut engine, after_reset);
     let saved = engine.checkpoint_native_session(id)?;
     assert_eq!(engine.native_session_version(id)?, saved.version());
@@ -50,7 +50,7 @@ fn stamp_rejects_foreign_reset_rewind_restore_replacement_and_close() -> anyhow:
     engine.rewind_session_to(id, SessionPosition::new(1))?;
     stale(&mut engine, restored);
     let current = engine.native_session_version(id)?;
-    engine.generate_native_delta(current, append())?;
+    engine.generate_native_at_version(current, append(), None)?;
     let closed = engine.native_session_version(id)?;
     engine.close_session(id)?;
     stale(&mut engine, closed);
@@ -63,17 +63,29 @@ fn ambiguity_requires_full_reconciliation_without_consuming_the_base() -> anyhow
     let mut engine = tiny_native_cold_engine()?;
     let id = engine.create_session()?;
     let base = engine.native_session_version(id)?;
+    let rows = GenerateRequest::new(GeneratePrompt::TokenRows(vec![vec![0]]));
+    let mut full_rows = rows.clone();
+    full_rows.options.session_prompt_mode = SessionPromptMode::Full;
     for invalid in [
         GenerateRequest::new("possibly merged at the boundary"),
-        request(vec![0], SessionPromptMode::Full),
-        GenerateRequest::new(GeneratePrompt::TokenRows(vec![vec![0]])),
+        rows,
+        full_rows,
     ] {
-        let err = engine.generate_native_delta(base, invalid).unwrap_err();
+        let err = engine
+            .generate_native_at_version(base, invalid, None)
+            .unwrap_err();
         assert!(err.to_string().contains("Full mode"), "{err:#}");
         assert_eq!(engine.native_session_version(id)?, base);
     }
-    engine.generate_native_delta(base, request(vec![0], SessionPromptMode::Append))?;
+    engine.generate_native_at_version(base, request(vec![0], SessionPromptMode::Append), None)?;
     assert_eq!(engine.session_token_count(id)?, 2);
+    let current = engine.native_session_version(id)?;
+    let mut text = request(vec![], SessionPromptMode::Full);
+    text.prompt = GeneratePrompt::Text("tok16 tok17".into());
+    let mut expected = engine.tokenize_prompt(&text.prompt)?;
+    let sent = engine.generate_native_at_version(current, text, None)?;
+    expected.extend_from_slice(&sent.token_ids);
+    assert_eq!(engine.native_sessions[&id].tokens.as_slice(), expected);
     Ok(())
 }
 
@@ -101,7 +113,7 @@ fn an_aborted_turn_and_a_peer_commit_leave_the_original_stamp_current() -> anyho
     assert_eq!(engine.native_session_version(owner)?, base);
     engine.generate_in_session(peer, append())?;
     assert_eq!(engine.native_session_version(owner)?, base);
-    engine.generate_native_delta(base, append())?;
+    engine.generate_native_at_version(base, append(), None)?;
     assert_eq!(engine.session_token_count(owner)?, 4);
     assert_eq!(engine.session_token_count(peer)?, 2);
     Ok(())
@@ -130,15 +142,19 @@ enum Route {
     Delta,
 }
 
-fn trace(dir: &Path, route: Route) -> anyhow::Result<()> {
-    let mut engine = Engine::from_dir(
+fn cpu_engine(dir: &Path) -> anyhow::Result<Engine> {
+    Engine::from_dir(
         dir,
         EngineConfig {
             decode_backend: EngineDecodeBackend::Native,
             native_device: Some(crate::NativeDecodeDevice::Cpu),
             ..EngineConfig::default()
         },
-    )?;
+    )
+}
+
+fn trace(dir: &Path, route: Route) -> anyhow::Result<()> {
+    let mut engine = cpu_engine(dir)?;
     let id = engine.create_session()?;
     let mut history: Vec<TokenId> = (0..INITIAL).map(|i| (i % 2) as TokenId).collect();
     let initial =
@@ -165,7 +181,11 @@ fn trace(dir: &Path, route: Route) -> anyhow::Result<()> {
             }
             Route::Delta => {
                 input_bytes += std::mem::size_of_val(delta.as_slice());
-                engine.generate_native_delta(base, request(delta, SessionPromptMode::Append))?
+                engine.generate_native_at_version(
+                    base,
+                    request(delta, SessionPromptMode::Append),
+                    None,
+                )?
             }
         };
         let hit = if matches!(route, Route::Fresh) {
@@ -229,8 +249,9 @@ fn trace(dir: &Path, route: Route) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn a_hundred_tool_results_match_fresh_kv_after_a_32k_prompt() -> anyhow::Result<()> {
+fn long_fixture(
+    transform: fn(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<tempfile::TempDir> {
     let source =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
     let dir = tempfile::tempdir()?;
@@ -240,12 +261,18 @@ fn a_hundred_tool_results_match_fresh_kv_after_a_32k_prompt() -> anyhow::Result<
         .replace("default: 16", "default: 33792");
     std::fs::write(path.join("inference_metadata.yaml"), metadata)?;
     std::fs::copy(source.join("tokenizer.json"), path.join("tokenizer.json"))?;
-    let graph = content_dependent_kv_fixture(&std::fs::read_to_string(
+    let graph = transform(&std::fs::read_to_string(
         source.join("model.onnx.textproto"),
     )?)?;
     std::fs::write(path.join("model.onnx.textproto"), graph)?;
+    Ok(dir)
+}
+
+#[test]
+fn a_hundred_tool_results_match_fresh_kv_after_a_32k_prompt() -> anyhow::Result<()> {
+    let dir = long_fixture(content_dependent_kv_fixture)?;
     for route in [Route::Fresh, Route::Full, Route::Delta] {
-        trace(path, route)?;
+        trace(dir.path(), route)?;
     }
     Ok(())
 }
@@ -274,7 +301,7 @@ fn cancelled_tail_retries_in_place_and_a_pinned_fork_splits() -> anyhow::Result<
     assert!(err.is::<GenerationCancelled>(), "{err:#}");
     assert_eq!(engine.native_session_version(id)?, base);
     assert_eq!(&*engine.native_sessions[&id].tokens, [0, 1, 0, 1, 0, 1]);
-    engine.generate_native_delta(base, append(0))?;
+    engine.generate_native_at_version(base, append(0), None)?;
     assert_eq!(engine.native_sessions[&id].tokens.as_ptr(), address);
     assert_eq!(
         &*engine.native_sessions[&id].tokens,
@@ -284,7 +311,7 @@ fn cancelled_tail_retries_in_place_and_a_pinned_fork_splits() -> anyhow::Result<
     let saved = engine.checkpoint_native_session(id)?;
     let plan = engine.prepare_session_fork(id, saved.position())?;
     let sibling = engine.fork_session(plan)?;
-    engine.generate_native_delta(saved.version(), append(0))?;
+    engine.generate_native_at_version(saved.version(), append(0), None)?;
     assert!(
         !engine.native_sessions[&id]
             .tokens
@@ -298,5 +325,162 @@ fn cancelled_tail_retries_in_place_and_a_pinned_fork_splits() -> anyhow::Result<
     assert_eq!(&*saved.tokens, [0, 1, 0, 1, 0, 1, 0, 1, 1, 1]);
     engine.restore_native_session_checkpoint(&saved)?;
     assert_eq!(engine.native_sessions[&id].tokens, saved.tokens);
+    Ok(())
+}
+
+// K holds token IDs. V at each position is the sum of all K up to that row.
+// The final sum determines the greedy sample. Reusing even one old V row
+// after a middle edit is observable, including on an unchanged suffix.
+fn causal_graph(source: &str) -> anyhow::Result<String> {
+    use nxrt_loader::proto::onnx::{
+        AttributeProto, NodeProto, TensorProto, attribute_proto::AttributeType,
+    };
+    let mut model =
+        onnx_std::textproto::from_textproto(&content_dependent_kv_fixture(source)?)?.to_proto()?;
+    let graph = model.graph.as_mut().context("missing test graph")?;
+    graph
+        .node
+        .retain(|node| node.output != ["logits"] && node.output != ["present.0.value"]);
+    for (name, dims, value) in [
+        ("time", vec![], 2_i64),
+        ("axes", vec![1], 2),
+        ("last", vec![], -1),
+    ] {
+        graph.initializer.push(TensorProto {
+            name: name.into(),
+            dims,
+            data_type: 7,
+            int64_data: vec![value],
+            ..Default::default()
+        });
+    }
+    graph.initializer.push(TensorProto {
+        name: "threshold".into(),
+        data_type: 1,
+        float_data: vec![1.5],
+        ..Default::default()
+    });
+    let mut emit = |op: &str, inputs: [&str; 2], output: &str, axis: Option<i64>| {
+        graph.node.push(NodeProto {
+            op_type: op.into(),
+            input: inputs.map(str::to_owned).to_vec(),
+            output: vec![output.into()],
+            attribute: axis
+                .map(|i| AttributeProto {
+                    name: "axis".into(),
+                    i: Some(i),
+                    r#type: AttributeType::Int as i32,
+                    ..Default::default()
+                })
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        });
+    };
+    emit("ReduceSum", ["past_key_values.0.key", "axes"], "base", None);
+    emit("CumSum", ["current_kv", "time"], "partial", None);
+    emit("Add", ["partial", "base"], "sums", None);
+    emit(
+        "Concat",
+        ["past_key_values.0.value", "sums"],
+        "present.0.value",
+        Some(2),
+    );
+    emit("Gather", ["sums", "last"], "total", Some(2));
+    emit("Sub", ["threshold", "total"], "below", None);
+    emit("Sub", ["total", "threshold"], "above", None);
+    emit("Concat", ["below", "above"], "logits", Some(2));
+    Ok(onnx_std::textproto::to_textproto(
+        &onnx_std::Model::from_proto(model)?,
+    )?)
+}
+
+fn assert_causal_state(engine: &Engine, id: SessionId, prompt: &[TokenId], token: TokenId) {
+    let native = engine.native_session.as_ref().unwrap();
+    assert_eq!(native.current_len(), prompt.len());
+    let history = &engine.native_sessions[&id].tokens;
+    assert_eq!(history.len(), prompt.len() + 1);
+    assert_eq!(&history[..prompt.len()], prompt);
+    assert_eq!(history.last(), Some(&token));
+    let (k, k_shape) = native.host_present_kv("past_key_values.0.key").unwrap();
+    let (v, v_shape) = native.host_present_kv("past_key_values.0.value").unwrap();
+    assert_eq!(k_shape, [1, 1, prompt.len(), 1]);
+    assert_eq!(v_shape, k_shape);
+    let mut sum = 0;
+    for (i, &t) in prompt.iter().enumerate() {
+        sum += t;
+        assert_eq!(k[i], t as f32, "key row {i}");
+        assert_eq!(v[i], sum as f32, "causal value row {i}");
+    }
+}
+
+#[test]
+fn middle_edit_recomputes_the_entire_dependent_suffix_at_the_expected_version() -> anyhow::Result<()>
+{
+    let dir = long_fixture(causal_graph)?;
+    let mut engine = cpu_engine(dir.path())?;
+    let id = engine.create_session()?;
+    let mut prompt = vec![0; INITIAL];
+    prompt[0] = 1;
+    let full = |ids: &[TokenId]| request(ids.to_vec(), SessionPromptMode::Full);
+    let initial = engine.generate_in_session(id, full(&prompt))?;
+    assert_eq!(initial.token_ids.as_slice(), [0]);
+    assert_causal_state(&engine, id, &prompt, 0);
+    let base = engine.native_session_version(id)?;
+    let cut = INITIAL / 2;
+    prompt[cut] = 1;
+    // Inject cancellation after the old suffix was overwritten. Retrying the
+    // same base must still be valid, with the original physical rows intact.
+    let control = crate::GenerationControl::new();
+    let stop = control.clone();
+    let control = control.with_checkpoint(move |boundary| {
+        if boundary == crate::GenerationBoundary::BeforeSemanticCommit {
+            assert!(stop.cancel());
+        }
+        Ok(())
+    });
+    let err = engine
+        .generate_native_at_version(base, full(&prompt), Some(control))
+        .unwrap_err();
+    assert!(err.is::<crate::GenerationCancelled>(), "{err:#}");
+    assert_eq!(engine.native_session_version(id)?, base);
+    prompt[cut] = 0;
+    assert_causal_state(&engine, id, &prompt, 0);
+    prompt[cut] = 1;
+    let edited = engine.generate_native_at_version(base, full(&prompt), None)?;
+    let timing = edited.timings.context("missing edit timings")?;
+    assert_eq!(edited.prefix_cache_hit_len, cut);
+    assert_eq!(timing.cached_prompt_tokens, cut);
+    assert_eq!(timing.prompt_tokens, INITIAL - cut);
+    assert_eq!(edited.token_ids.as_slice(), [1]);
+    assert_causal_state(&engine, id, &prompt, 1);
+    let mut fresh = cpu_engine(dir.path())?;
+    let reference = fresh.create_session()?;
+    let rebuilt = fresh.generate_in_session(reference, full(&prompt))?;
+    assert_eq!(rebuilt.token_ids, edited.token_ids);
+    assert_eq!(rebuilt.timings.unwrap().prompt_tokens, INITIAL);
+    assert_causal_state(&fresh, reference, &prompt, 1);
+    let version = engine.native_session_version(id)?;
+    let before = engine.native_access_counter;
+    let err = engine
+        .generate_native_at_version(base, full(&prompt), None)
+        .unwrap_err();
+    assert!(err.is::<NativeSessionConflict>(), "{err:#}");
+    assert_eq!(engine.native_access_counter, before);
+    assert_eq!(engine.native_session_version(id)?, version);
+    let response = engine.generate_native_at_version(
+        version,
+        request(vec![0], SessionPromptMode::Append),
+        None,
+    )?;
+    prompt.extend([1, 0]);
+    assert_eq!(response.prefix_cache_hit_len, INITIAL);
+    assert_eq!(response.timings.unwrap().prompt_tokens, 2);
+    fresh.reset_session(reference)?;
+    let expected = fresh.generate_in_session(reference, full(&prompt))?;
+    assert_eq!(expected.timings.unwrap().prompt_tokens, prompt.len());
+    assert_causal_state(&fresh, reference, &prompt, 1);
+    assert_eq!(response.token_ids, expected.token_ids);
+    assert_causal_state(&engine, id, &prompt, 1);
     Ok(())
 }

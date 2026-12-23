@@ -47,8 +47,8 @@ impl std::fmt::Debug for NativeSessionVersion {
 /// The expected Native history is no longer current on this engine.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "Native token delta for session {session} has a foreign, expired or stale base version. Reconcile the complete prompt on the owning engine before submitting another delta"
+    "Native session {session} has a foreign, expired or stale base version. Reconcile the request with the current conversation on its owning engine before retrying"
 )]
-pub struct NativeDeltaConflict {
+pub struct NativeSessionConflict {
     pub session: SessionId,
 }
