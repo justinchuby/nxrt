@@ -165,9 +165,52 @@ pub struct CompletedDeviceDispatch {
 /// outputs remain private because subsequent runs overwrite them in place.
 /// Readback returns an owned Host snapshot after a successful fence.
 pub struct FixedDeviceSequence {
+    executable: Option<FixedGraphExecutable>,
     stream: PluginDeviceStream,
     calls: Option<Vec<BoundCall>>,
     completed: bool,
+}
+
+struct FixedGraphExecutable {
+    raw: std::ptr::NonNull<c_void>,
+    api: super::super::extensions::NxrtBoundDeviceGraphApiV1,
+    _runtime: Arc<PluginRuntime>,
+}
+
+impl Drop for FixedGraphExecutable {
+    fn drop(&mut self) {
+        let release = self.api.release.expect("validated bound Device graph API");
+        // SAFETY: this is the unique handle; the exact factory is pinned.
+        unsafe { release(self.raw.as_ptr()) };
+    }
+}
+
+struct CaptureCalls<'a> {
+    calls: &'a mut [BoundCall],
+    invoked: bool,
+    error: Option<EpError>,
+}
+
+unsafe extern "C" fn record_fixed_calls(raw: *mut c_void) -> u8 {
+    // SAFETY: the backend invokes this synchronously with the host's live context.
+    let capture = unsafe { &mut *raw.cast::<CaptureCalls<'_>>() };
+    if std::mem::replace(&mut capture.invoked, true) {
+        capture.error = Some(kernel_error(
+            "backend invoked the Device recording callback twice",
+        ));
+        return 0;
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        capture.calls.iter_mut().try_for_each(|call| {
+            call.context.reset_bound_device_outputs();
+            call.compute()
+        })
+    }));
+    capture.error = match result {
+        Ok(result) => result.err(),
+        Err(_) => Some(kernel_error("host Device recording callback panicked")),
+    };
+    u8::from(capture.error.is_none())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -393,6 +436,7 @@ impl PluginDeviceStream {
     ) -> Result<FixedDeviceSequence> {
         let (calls, _reservation) = self.admit_dispatches(dispatches, SequenceAdmission::Fixed)?;
         Ok(FixedDeviceSequence {
+            executable: None,
             stream: Self {
                 stream: self.stream.clone(),
                 allocator: self.allocator.clone(),
@@ -593,6 +637,100 @@ fn bound_tensor_spec(value: &HostOrtValue, len: usize) -> Result<TensorSpec> {
 }
 
 impl FixedDeviceSequence {
+    /// Record a warmed sequence into one backend-owned executable. `false`
+    /// means the plugin did not admit capture and the ordinary plan is intact.
+    /// On success, subsequent `run` calls replay this exact executable.
+    pub fn capture(&mut self) -> Result<bool> {
+        if self.executable.is_some() || !self.completed {
+            return Err(kernel_error(
+                "capture requires a successfully warmed, uncaptured fixed Device sequence; run it before recording",
+            ));
+        }
+        let runtime = &self.stream.stream.runtime;
+        let Some(query) = runtime.lib.extensions().query_bound_device_graph_api else {
+            return Ok(false);
+        };
+        let boundary = runtime.device.as_ref().expect("fixed Device runtime");
+        let reservation =
+            DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
+        let mut api = super::super::extensions::NxrtBoundDeviceGraphApiV1::default();
+        let size = api.struct_size;
+        // SAFETY: the pinned image populates the initialized table.
+        if unsafe { query(&mut api) } != 0
+            || api.version != super::super::extensions::EP_EXTENSIONS_VERSION
+            || api.struct_size != size
+            || api.replay.is_none()
+            || api.release.is_none()
+        {
+            return Err(kernel_error(
+                "plugin advertised an incompatible bound Device graph table; update the plugin before capturing",
+            ));
+        }
+        let record = api.record.ok_or_else(|| {
+            kernel_error(
+                "bound Device graph table omits record; update the plugin before capturing",
+            )
+        })?;
+        let get_handle =
+            unsafe { (*self.stream.stream.raw).GetHandle }.expect("validated Device stream");
+        // SAFETY: the framework owns the live stream and its callback table.
+        let native_stream = unsafe { get_handle(self.stream.stream.raw) };
+        if native_stream.is_null() {
+            return Ok(false);
+        }
+        let calls = self.calls.as_mut().expect("warmed fixed Device sequence");
+        let infos: Vec<_> = calls
+            .iter()
+            .map(|call| call.state.shared.info.cast_const())
+            .collect();
+        let mut capture = CaptureCalls {
+            calls,
+            invoked: false,
+            error: None,
+        };
+        let mut raw = ptr::null_mut();
+        // SAFETY: the exact factory and stream are live. All compile infos,
+        // backing and callback state are retained within this synchronous call.
+        let status = unsafe {
+            record(
+                runtime.factory,
+                native_stream.addr(),
+                infos.as_ptr(),
+                infos.len(),
+                ptr::from_mut(&mut capture).cast(),
+                record_fixed_calls,
+                &mut raw,
+            )
+        };
+        let executable = std::ptr::NonNull::new(raw).map(|raw| FixedGraphExecutable {
+            raw,
+            api,
+            _runtime: runtime.clone(),
+        });
+        let result = check_compute_status(&runtime.path, 0, status);
+        match (result, capture.invoked, capture.error, executable) {
+            (Ok(()), false, None, None) => Ok(false),
+            (Ok(()), true, None, Some(executable)) => {
+                self.completed = false;
+                self.executable = Some(executable);
+                Ok(true)
+            }
+            (result, _, callback_error, executable) => {
+                self.completed = false;
+                let error = match (result, callback_error) {
+                    (Err(backend), Some(callback)) => kernel_error(format!(
+                        "Device recording failed: {callback}; backend: {backend}"
+                    )),
+                    (Err(error), _) | (_, Some(error)) => error,
+                    _ => kernel_error(
+                        "plugin returned inconsistent Device capture results; recreate the runtime",
+                    ),
+                };
+                Err(reservation.quarantine((executable, self.calls.take()), error))
+            }
+        }
+    }
+
     /// Synchronously refill a resident input without changing its address or
     /// geometry. Drop every other owner of the input first. If multiple calls
     /// in this sequence read that same allocation, they all see the new data.
@@ -658,9 +796,16 @@ impl FixedDeviceSequence {
         let index = bound.state.shared.index;
         self.completed = false;
         if let Err(error) = transfer.copy(index, action, &source, &mut destination) {
-            return Err(
-                reservation.quarantine((self.calls.take(), source, destination, transfer), error)
-            );
+            return Err(reservation.quarantine(
+                (
+                    self.executable.take(),
+                    self.calls.take(),
+                    source,
+                    destination,
+                    transfer,
+                ),
+                error,
+            ));
         }
         Ok(())
     }
@@ -668,6 +813,9 @@ impl FixedDeviceSequence {
     /// Run in order on the retained stream and fence once. A submitted
     /// failure invalidates the sequence, including any previous outputs.
     pub fn run(&mut self) -> Result<()> {
+        if self.executable.is_some() {
+            return self.replay_captured();
+        }
         if self.calls.is_none() {
             return Err(kernel_error(
                 "fixed Device sequence no longer owns its prepared calls; prepare a new sequence before running again",
@@ -693,6 +841,41 @@ impl FixedDeviceSequence {
             }
             calls
         })?);
+        self.completed = true;
+        Ok(())
+    }
+
+    fn replay_captured(&mut self) -> Result<()> {
+        let executable = self
+            .executable
+            .as_ref()
+            .expect("captured fixed Device sequence");
+        let runtime = &self.stream.stream.runtime;
+        let boundary = runtime.device.as_ref().expect("fixed Device runtime");
+        let reservation =
+            DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
+        self.completed = false;
+        let replay = executable
+            .api
+            .replay
+            .expect("validated bound Device graph API");
+        // SAFETY: capture retains the exact stream, executable and bindings.
+        let status = unsafe { replay(executable.raw.as_ptr()) };
+        let launched = check_compute_status(&runtime.path, 0, status);
+        if let Err(fence) = self.stream.stream.flush(0) {
+            let error = match launched {
+                Ok(()) => fence,
+                Err(error) => kernel_error(format!(
+                    "Device graph replay failed: {error}; fencing it also failed: {fence}"
+                )),
+            };
+            return Err(reservation.quarantine((self.executable.take(), self.calls.take()), error));
+        }
+        if let Err(error) = launched {
+            self.executable.take();
+            self.calls.take();
+            return Err(error);
+        }
         self.completed = true;
         Ok(())
     }

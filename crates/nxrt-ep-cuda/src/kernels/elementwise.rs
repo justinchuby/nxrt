@@ -708,6 +708,12 @@ impl Kernel for UnaryKernel {
         native_stream.get() == self.runtime.stream_ptr() as usize
     }
 
+    fn supports_fixed_device_graph(&self) -> bool {
+        // The warmed NVRTC module belongs to the retained runtime, and the
+        // launch has no private address operands or workspace.
+        self.capture_support().is_supported()
+    }
+
     fn supports_metadata_output_shapes(&self) -> bool {
         self.op == UnaryOp::DecomposedSilu
     }

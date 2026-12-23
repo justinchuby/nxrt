@@ -1821,6 +1821,14 @@ pub trait Kernel: Send + KernelType {
         false
     }
 
+    /// Certify capture of the warmed, prebound Device call. All address-bearing
+    /// resources must be owned by its bindings or retained by this compiled
+    /// kernel and provider. Do not opt in for a cold kernel or a call that can
+    /// allocate, synchronize, or change residency during capture.
+    fn supports_fixed_device_graph(&self) -> bool {
+        false
+    }
+
     /// Output slots describe the views this kernel receives, after any graph
     /// lowering, and preserve positions marked absent by that caller. Unknown geometry must
     /// remain Unresolved. Return Deferred when values or storage origins are
