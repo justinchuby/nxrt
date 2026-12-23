@@ -1,3 +1,4 @@
+pub(crate) mod clip_classifier;
 pub(crate) mod convnext;
 pub(crate) mod dinov2;
 pub(crate) mod mobilenet;

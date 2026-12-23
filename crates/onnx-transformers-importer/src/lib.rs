@@ -12,6 +12,7 @@ mod gpt_neox;
 mod mpt;
 mod openai_gpt;
 mod opt;
+mod qwen3_5;
 mod registry;
 mod resolver;
 mod t5;
@@ -138,7 +139,28 @@ fn import_checkpoint_impl(
             )
         })?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let definition = resolve.definition(&bytes, &source)?;
+    let task = TaskOptions {
+        context_limit: options.context_limit,
+        ..TaskOptions::default()
+    };
+    let mut model = resolve
+        .build(&bytes, &source, task, options.graph_limits)
+        .context("build the portable decoder graph; check geometry and graph limits")?;
+    let (component, weights) = bind_component(
+        "decoder",
+        ComponentArtifact::from_parts(model.graph, model.decoder.state_groups),
+        &source,
+        admission,
+    )?;
+    (model.graph, model.decoder.state_groups) = component.into_parts();
+    Ok(ImportedCheckpoint { model, weights })
+}
+
+fn build_dense(
+    definition: DecoderDefinition,
+    task: TaskOptions,
+    limits: Limits,
+) -> Result<BuiltModel> {
     let resolved = dense::resolve_with_model_extensions(
         definition.model,
         512,
@@ -148,24 +170,11 @@ fn import_checkpoint_impl(
         definition.model_extensions,
     )
     .context("resolve Mobius decoder roles; check the original config and parameter geometry")?;
-    let module = dense::DenseDecoder::new(resolved, options.graph_limits.max_inline_bytes)
+    let module = dense::DenseDecoder::new(resolved, limits.max_inline_bytes)
         .context("construct Mobius dense decoder within the graph limits")?;
-    let mut model = dense::CausalLMTask {
-        options: TaskOptions {
-            context_limit: options.context_limit,
-            ..TaskOptions::default()
-        },
-    }
-    .build(&module, options.graph_limits)
-    .context("build the portable decoder graph; check geometry and graph limits")?;
-    let (component, weights) = bind_component(
-        "decoder",
-        ComponentArtifact::from_parts(model.graph, model.decoder.state_groups),
-        &source,
-        admission,
-    )?;
-    (model.graph, model.decoder.state_groups) = component.into_parts();
-    Ok(ImportedCheckpoint { model, weights })
+    dense::CausalLMTask { options: task }
+        .build(&module, limits)
+        .map_err(Into::into)
 }
 
 /// Use the same owner and final graph checks for every task. Source-specific

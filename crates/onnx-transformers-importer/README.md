@@ -39,6 +39,13 @@ original embedding normalization after adding learned position embeddings.
 Tied and untied vocabulary heads keep their original tensors. Checkpoints
 requiring cross-attention or a paired encoder are not supported.
 
+Flat `Qwen3_5ForCausalLM` text checkpoints with `model_type: "qwen3_5"` or
+`"qwen3_5_text"` support unpadded batch-one causal generation with explicitly
+declared Float32 weights. Attention K/V, convolution history, and the gated
+delta matrix are explicit feedback through Mobius state operations. The
+original log-decay weights are interpreted in the graph. Multimodal, MTP,
+and non-default rotary variants are not supported.
+
 GPT-2 uses learned absolute positions, fused Q/K/V, affine LayerNorm, and
 the original biased Conv1D projections. Its native `[input, output]` weights
 remain mapped in their original order and use `Gemm` without transposing the
@@ -235,6 +242,11 @@ input/output feedback. Keep the default export portable opset 29; experimental
 state encoding is opt-in and must be proved for the specific transition.
 
 ## Image classification and features
+
+`CLIPForImageClassification` supports fixed square RGB inputs with explicitly
+declared Float32 weights. Its classifier averages final patch tokens, excluding
+the class token; joint text-image CLIP and its retrieval embeddings are not
+part of this profile.
 
 `import_image_classification_checkpoint` imports `ViTForImageClassification`
 and `ViTMSNForImageClassification`.

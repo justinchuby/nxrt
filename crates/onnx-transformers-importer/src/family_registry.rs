@@ -4,16 +4,20 @@ use crate::{
         EncoderTask, PreparedEncoder, albert, bert, bert_generation, deberta, distilbert, electra,
         fnet, modernbert, mpnet, roberta, roformer,
     },
-    falcon, gpt, gpt_neo, gpt_neox, mpt, openai_gpt, opt,
-    resolver::PreparedDecoder,
+    falcon, gpt, gpt_neo, gpt_neox, mpt, openai_gpt, opt, qwen3_5,
+    resolver::{PreparedComponentDecoder, PreparedDecoder},
     t5::{self, PreparedEncoderDecoder},
-    vision::{PreparedVision, VisionKind, convnext, dinov2, mobilenet, poolformer, resnet, vit},
+    vision::{
+        PreparedVision, VisionKind, clip_classifier, convnext, dinov2, mobilenet, poolformer,
+        resnet, vit,
+    },
 };
 use anyhow::Result;
 use std::num::NonZeroUsize;
 
 pub(crate) type EncoderPrepare = fn(&[u8], EncoderTask) -> Result<PreparedEncoder>;
-pub(crate) type CausalPrepare = fn(&[u8], Option<NonZeroUsize>) -> Result<PreparedDecoder>;
+type DensePrepare = fn(&[u8], Option<NonZeroUsize>) -> Result<PreparedDecoder>;
+type ComponentPrepare = fn(&[u8], Option<NonZeroUsize>) -> Result<PreparedComponentDecoder>;
 pub(crate) type EncoderDecoderPrepare =
     fn(&[u8], Option<NonZeroUsize>) -> Result<PreparedEncoderDecoder>;
 pub(crate) type VisionPrepare = fn(&[u8], VisionKind) -> Result<PreparedVision>;
@@ -21,6 +25,12 @@ pub(crate) type VisionPrepare = fn(&[u8], VisionKind) -> Result<PreparedVision>;
 pub(crate) struct EncoderProfile {
     pub prepare: EncoderPrepare,
     pub attention_mask: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CausalPrepare {
+    Dense(DensePrepare),
+    Component(ComponentPrepare),
 }
 
 pub(crate) struct FamilyRegistration {
@@ -50,8 +60,13 @@ impl FamilyRegistration {
         self
     }
 
-    pub const fn with_causal(mut self, prepare: CausalPrepare) -> Self {
-        self.causal = Some(prepare);
+    pub const fn with_causal(mut self, prepare: DensePrepare) -> Self {
+        self.causal = Some(CausalPrepare::Dense(prepare));
+        self
+    }
+
+    pub const fn with_component_decoder(mut self, prepare: ComponentPrepare) -> Self {
+        self.causal = Some(CausalPrepare::Component(prepare));
         self
     }
 
@@ -72,6 +87,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     bert_generation::REGISTRATION,
     FamilyRegistration::new("bloom").with_causal(bloom::prepare),
     FamilyRegistration::new("camembert").with_encoder(roberta::prepare_camembert, true),
+    clip_classifier::REGISTRATION,
     FamilyRegistration::new("convnext").with_vision(convnext::prepare),
     FamilyRegistration::new("convnextv2").with_vision(convnext::prepare_v2),
     FamilyRegistration::new("data2vec-text").with_encoder(roberta::prepare_data2vec_text, true),
@@ -99,6 +115,8 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("openai-gpt").with_causal(|bytes, _| openai_gpt::prepare(bytes)),
     FamilyRegistration::new("opt").with_causal(|bytes, _| opt::prepare(bytes)),
     FamilyRegistration::new("poolformer").with_vision(poolformer::prepare),
+    qwen3_5::REGISTRATION,
+    qwen3_5::TEXT_REGISTRATION,
     FamilyRegistration::new("rembert").with_encoder(bert::prepare_rembert, true),
     FamilyRegistration::new("resnet").with_vision(resnet::prepare),
     FamilyRegistration::new("roberta").with_encoder(roberta::prepare, true),

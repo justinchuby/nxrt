@@ -9,6 +9,8 @@ use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 mod albert;
 #[path = "support/bert_generation_native.rs"]
 mod bert_generation;
+#[path = "support/clip_classifier_native.rs"]
+mod clip_classifier;
 #[path = "support/convnext_native.rs"]
 mod convnext;
 #[path = "support/deberta_v2_native.rs"]
