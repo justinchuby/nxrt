@@ -873,6 +873,9 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
         (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = x[i] + 1.0f;
 }
+extern "C" __global__ void report_flag(unsigned* flags, unsigned value) {
+    atomicOr(flags, value);
+}
 "#;
 
     struct TestKernel {
@@ -1125,6 +1128,77 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
             runtime.free_raw(input).unwrap();
             runtime.free_raw(output).unwrap();
         }
+    }
+
+    #[test]
+    #[cfg(feature = "gpu-tests")]
+    fn owning_plugin_profile_replay_preserves_validation_authority() {
+        use nxrt_ep_api::ExecutionProvider;
+
+        let ep = crate::CudaExecutionProvider::new_for_ort_plugin()
+            .expect("CUDA device required with gpu-tests");
+        let runtime = ep.runtime();
+        let function = runtime
+            .nvrtc_function(MODULE, SOURCE, "report_flag")
+            .unwrap();
+        let flags = runtime.capture_error_ptr();
+        let owner = DeviceGraphOwner::new();
+        let slot = DeviceGraphSlot::Primary;
+        let record = |value: u32| {
+            let token = ep
+                .begin_owned_device_graph_capture(owner, slot, None, &[], Vec::new())
+                .unwrap();
+            let mut launch = runtime.stream().launch_builder(&function);
+            launch.arg(&flags).arg(&value);
+            // SAFETY: the exact runtime owns the live four-byte validation latch.
+            unsafe { launch.launch(LaunchConfig::for_num_elems(1)) }.unwrap();
+            ep.end_owned_device_graph_capture(token).unwrap();
+            let executable = ep
+                .retain_owned_device_graph_executable(token)
+                .unwrap()
+                .expect("plugin-profile CUDA must retain an owning executable");
+            (token, executable)
+        };
+        let (token, executable) = record(1);
+        let replay_section = nxrt_cuda_memory::capture_gate::synchronizing_section().unwrap();
+        assert_eq!(executable.segment_count(), 1);
+        let error = executable.replay_segment(0).unwrap_err().to_string();
+        assert!(
+            error.contains("failed device validation (flags=0x1)"),
+            "{error}"
+        );
+
+        let mut caller = ep.register_device_validation_owner().unwrap();
+        let generation = ep.begin_device_validation(&caller).unwrap();
+        let error = executable.replay_segment(0).unwrap_err().to_string();
+        assert!(
+            error.contains("previous deferred device validation"),
+            "{error}"
+        );
+        ep.activate_device_validation(generation).unwrap();
+        let error = executable.replay_segment(0).unwrap_err().to_string();
+        assert!(
+            error.contains("previous deferred device validation"),
+            "{error}"
+        );
+        assert_eq!(
+            ep.consume_device_validation_error(&caller, generation)
+                .unwrap(),
+            0,
+            "standalone owning replay must not submit into another caller's validation"
+        );
+        ep.unregister_device_validation_owner(&mut caller).unwrap();
+
+        assert!(ep.reset_owned_device_graph(token).unwrap());
+        drop(replay_section);
+        let (replacement, clean) = record(0);
+        let _replay_section = nxrt_cuda_memory::capture_gate::synchronizing_section().unwrap();
+        assert_ne!(replacement, token);
+        assert!(!executable.is_live());
+        assert!(executable.replay_segment(0).is_err());
+        clean.replay_segment(0).unwrap();
+        assert!(ep.reset_owned_device_graph(replacement).unwrap());
+        ep.retire_owned_device_graphs(owner).unwrap();
     }
 
     #[test]

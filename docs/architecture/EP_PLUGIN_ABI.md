@@ -90,6 +90,11 @@ zero segments and cannot replay a later capture in the same slot. Releasing
 the handle does not reset the installation. Keep the factory and loaded
 plugin alive until the release callback returns.
 
+For the synchronous CUDA plugin profile, the owning executable also retains
+its replay validation authority. Replay reports device validation flags
+before returning. If another validation submission is pending, replay
+refuses to launch rather than borrowing that submission's latch.
+
 ### Runtime Discovery for First-Party CUDA Plugin (`NXRT_CUDA_EP_LIB`)
 
 `nxrt_session::plugin_interop::cuda::discover_cuda_plugin_library()` locates `libnxrt_ep_cuda.so` / `nxrt_ep_cuda.dll` in deterministic order:
