@@ -681,7 +681,6 @@ impl HardPlacementConstraints<'_> {
         graph: &Graph,
         analyses: &HashMap<NodeId, NodeWorkloadAnalysis>,
     ) -> Result<HashMap<NodeId, (EpId, String)>> {
-        self.validate_source(graph)?;
         let mut pinned = HashMap::new();
         if !self.pins.is_empty() {
             for (index, node) in graph.topological_order()?.into_iter().enumerate() {
@@ -929,6 +928,7 @@ impl PlacementPlanner {
     pub(crate) fn host_cover_constraints(&self, graph: &Graph) -> Result<HostCoverConstraints<'_>> {
         self.validate_host_cover_control()?;
         let hard = self.hard_constraints()?;
+        hard.validate_source(graph)?;
         let pinned_nodes = if hard.pins.is_empty() {
             HashMap::new()
         } else {
@@ -955,6 +955,21 @@ impl PlacementPlanner {
         // Keep discovery in canonical source coordinates. The ordinary
         // session ingress and the selected provider still validate semantics.
         source.normalize_domains();
+        // Only a competing cover can use a separate Host allocation owner.
+        // Without a configured CPU slot that owner would be the ordinary CPU.
+        let can_compete = crate::session_build::hetero_placement_env_enabled(true)
+            && !crate::session_build::explicit_mixed_cpu_owner(providers).is_some_and(|owner| {
+                effective_budgets[&owner.ep].is_some()
+                    || has_governed_host_resources(owner.provider.as_ref())
+            });
+        if let Err(error) = hard.validate_source(&source) {
+            if can_compete {
+                return Err(error);
+            }
+            // Legacy function expansion can introduce the referenced ID.
+            tracing::trace!(%error, "leaving pin validation to legacy placement");
+            return Ok(None);
+        }
         let analyses =
             (!hard.pins.is_empty()).then(|| analyze_graph(&source, self.control.phase).nodes);
         let pinned = if let Some(analyses) = &analyses {
@@ -978,22 +993,15 @@ impl PlacementPlanner {
         let fixed_owner = owners
             .first()
             .copied()
-            .filter(|_| owners.len() == 1 && (!unpinned || self.candidates.len() > 1));
-        if fixed_owner.is_none() {
-            if owners.len() < 2
-                || (unpinned && !context.compare_unpinned_covers)
-                || !crate::session_build::hetero_placement_env_enabled(true)
-            {
-                return Ok(None);
-            }
-            // Only a mixed assignment can use the separate Host allocation
-            // owner. With no CPU slot, that owner is the ordinary CPU.
-            if crate::session_build::explicit_mixed_cpu_owner(providers).is_some_and(|owner| {
-                effective_budgets[&owner.ep].is_some()
-                    || has_governed_host_resources(owner.provider.as_ref())
-            }) {
-                return Ok(None);
-            }
+            .filter(|_| owners.len() == 1 && (fully_pinned || self.candidates.len() > 1));
+        if owners.is_empty() {
+            return Ok(None);
+        }
+        if fixed_owner.is_none()
+            && (!can_compete
+                || (unpinned && (!context.compare_unpinned_covers || owners.len() < 2)))
+        {
+            return Ok(None);
         }
         let candidates: HashMap<_, _> = self
             .candidates
