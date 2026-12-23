@@ -1390,12 +1390,18 @@ class DraftGraphTest(FloatWorkflowTest):
         self.assertEqual(loop["steps"][-1]["inputs"]["recurrent.1.hidden"], "verify.recurrent.1.hidden")
 
     def test_parallel_block_matches_dense_reference(self):
+        self._check_parallel_block("qwen3", 0)
+
+    def test_offset_norm_block_matches_dense_reference(self):
+        self._check_parallel_block("qwen3_5", 1)
+
+    def _check_parallel_block(self, model_type, offset):
         import ace_music_dspark as draft
         import onnx_ir as ir
 
         cfg = dict(
             hidden_size=4, intermediate_size=5, num_attention_heads=2, num_key_value_heads=1,
-            head_dim=2, num_hidden_layers=1, block_size=3, mask_token_id=7, markov_rank=2,
+            model_type=model_type, head_dim=2, num_hidden_layers=1, block_size=3, mask_token_id=7, markov_rank=2,
             vocab_size=11, rms_norm_eps=1e-6, attention_bias=False, hidden_act="silu",
             rope_parameters={"rope_theta": 10000, "rope_type": "default"},
             layer_types=["full_attention"], markov_head_type="vanilla",
@@ -1420,7 +1426,7 @@ class DraftGraphTest(FloatWorkflowTest):
             return ir.tensor(x if rows is None else x[rows])
 
         def norm(x, name):
-            return x / np.sqrt(np.mean(x**2, axis=-1, keepdims=True) + 1e-6) * (w[name] + 1)
+            return x / np.sqrt(np.mean(x**2, axis=-1, keepdims=True) + 1e-6) * (w[name] + offset)
 
         def rotary(x, pos, kind):
             x = norm(x, a + kind + "_norm")
@@ -1532,6 +1538,17 @@ class DraftGraphTest(FloatWorkflowTest):
                             table = literal.attributes["value"].as_tensor()
                             self.assertEqual(table.dtype, dtype)
                             np.testing.assert_array_equal(table.numpy(), fn(angles).astype(dtype.numpy()))
+
+            for override, message in (
+                ({"model_type": None}, "model_type"),
+                ({"model_type": "unknown"}, "model_type"),
+                ({"enable_qwen35_gated_q_proj": True}, "ungated"),
+                ({"model_type": "qwen3_5", "rope_parameters": {
+                    **cfg["rope_parameters"], "partial_rotary_factor": 0.25,
+                }}, "full-width"),
+            ):
+                with self.assertRaisesRegex(ValueError, message):
+                    draft.export_graphs(directory, {**cfg, **override}, taps, slice(4, 9), 16, tensor)
 
             for invalid in (0, -1, 4, True):
                 with self.assertRaisesRegex(ValueError, "draft width"):
