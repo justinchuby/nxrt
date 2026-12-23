@@ -11,8 +11,34 @@ pub struct KvTensorGraph {
 
 /// Lower an admitted native graph. Ordinary operands keep their IDs. Each
 /// independent append gets two distinct projections shared by all its readers.
-pub fn lower_kv(mut graph: Graph, inputs: &[NativeKvInput]) -> Result<KvTensorGraph, String> {
-    let (plan, geometry) = native::admit(&graph, inputs)?;
+pub fn lower_kv(graph: Graph, inputs: &[NativeKvInput]) -> Result<KvTensorGraph, String> {
+    NativeKvGraph::new(graph, inputs)?.lower()
+}
+
+/// Own an admitted graph and its exact plan together. Callers can resolve
+/// source names and constraints before consuming the graph for tensor export.
+pub struct NativeKvGraph {
+    graph: Graph,
+    plan: KvPlan,
+}
+
+impl NativeKvGraph {
+    pub fn new(graph: Graph, inputs: &[NativeKvInput]) -> Result<Self, String> {
+        let plan = inspect_kv(&graph, inputs)?;
+        Ok(Self { graph, plan })
+    }
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+    pub fn plan(&self) -> &KvPlan {
+        &self.plan
+    }
+    pub fn lower(self) -> Result<KvTensorGraph, String> {
+        project(self.graph, self.plan)
+    }
+}
+
+fn project(mut graph: Graph, plan: KvPlan) -> Result<KvTensorGraph, String> {
     let mut names: HashSet<_> = graph
         .values()
         .iter()
@@ -44,9 +70,13 @@ pub fn lower_kv(mut graph: Graph, inputs: &[NativeKvInput]) -> Result<KvTensorGr
                 state: KvSource::Native(id),
                 ..
             } => {
-                let dims = geometry[&id].map(|d| {
-                    d.map_or_else(|| Dim::Symbolic(graph.create_symbol(None)), Dim::Static)
-                });
+                let dims = plan
+                    .requirements(id)
+                    .expect("native input")
+                    .dimensions()
+                    .map(|d| {
+                        d.map_or_else(|| Dim::Symbolic(graph.create_symbol(None)), Dim::Static)
+                    });
                 shapes.insert(id, dims);
                 ports.insert(id, project(&mut graph, dims));
             }

@@ -9,6 +9,50 @@ pub struct NativeKvInput {
     pub capacity: NonZeroUsize,
 }
 
+/// Logical facts common to all descendants of one graph input. A graph
+/// that reads its input directly requires nonempty history at invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvRequirements {
+    pub batch: Option<usize>,
+    pub heads: Option<usize>,
+    pub key_width: Option<usize>,
+    pub value_width: Option<usize>,
+    pub reads_input: bool,
+}
+
+impl KvRequirements {
+    /// An empty history can be requested without further facts only when
+    /// the graph proves every extent and no reader observes the empty input.
+    pub fn empty_history(self) -> Option<KvHistory> {
+        let history = KvHistory {
+            batch: self.batch?,
+            heads: self.heads?,
+            length: 0,
+            key_width: self.key_width?,
+            value_width: self.value_width?,
+        };
+        self.accepts(history).then_some(history)
+    }
+
+    pub fn accepts(self, history: KvHistory) -> bool {
+        let observed = [
+            history.batch,
+            history.heads,
+            history.key_width,
+            history.value_width,
+        ];
+        (!self.reads_input || history.length > 0)
+            && self
+                .dimensions()
+                .into_iter()
+                .zip(observed)
+                .all(|(expected, actual)| actual > 0 && expected.is_none_or(|n| n == actual))
+    }
+    pub(super) fn dimensions(self) -> [Option<usize>; 4] {
+        [self.batch, self.heads, self.key_width, self.value_width]
+    }
+}
+
 /// Concrete geometry supplied by the owner of an immutable state version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvHistory {
@@ -73,14 +117,6 @@ pub fn validate_kv_schema(graph: &Graph) -> Result<(), String> {
 /// Check all state uses, including retained intermediates and extra outputs.
 /// A validated graph can still be declined by a particular EP.
 pub fn inspect_kv(graph: &Graph, inputs: &[NativeKvInput]) -> Result<KvPlan, String> {
-    admit(graph, inputs).map(|(plan, _)| plan)
-}
-
-// A lineage changes length only. Sibling appends and readers of an old
-// version constrain the same B, Hkv, Dk and Dv even without a concrete owner.
-type Geometry = HashMap<ValueId, [Option<usize>; 4]>;
-
-pub(super) fn admit(graph: &Graph, inputs: &[NativeKvInput]) -> Result<(KvPlan, Geometry), String> {
     if graph.opset_import(DOMAIN) != Some(VERSION) || graph.ir_version.is_none_or(|v| v < 14) {
         return Err(format!(
             "expected {DOMAIN} opset {VERSION} and IR >= 14, got {:?} and {:?}. Rebuild the model with native opaque KVCache inputs and outputs.",
@@ -221,9 +257,10 @@ pub(super) fn admit(graph: &Graph, inputs: &[NativeKvInput]) -> Result<(KvPlan, 
             )));
         }
     }
-    let plan = KvPlan::new(graph, ops)?;
+    let mut plan = KvPlan::new(graph, ops)?;
     let mut roots = HashMap::new();
-    let mut geometry = Geometry::new();
+    let mut geometry = HashMap::new();
+    let mut reads = HashSet::new();
     let dims = |id| {
         graph
             .value(id)
@@ -264,6 +301,7 @@ pub(super) fn admit(graph: &Graph, inputs: &[NativeKvInput]) -> Result<(KvPlan, 
                 output,
                 ..
             } => {
+                reads.insert(id);
                 let (q, y) = (dims(query), dims(output));
                 (
                     id,
@@ -303,5 +341,22 @@ pub(super) fn admit(graph: &Graph, inputs: &[NativeKvInput]) -> Result<(KvPlan, 
             )));
         }
     }
-    Ok((plan, geometry))
+    let mut requirements = geometry
+        .into_iter()
+        .map(|(input, [batch, heads, key_width, value_width])| {
+            (
+                input,
+                KvRequirements {
+                    batch,
+                    heads,
+                    key_width,
+                    value_width,
+                    reads_input: reads.contains(&input),
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    requirements.sort_unstable_by_key(|(id, _)| id.0);
+    plan.requirements = requirements.into_boxed_slice();
+    Ok(plan)
 }

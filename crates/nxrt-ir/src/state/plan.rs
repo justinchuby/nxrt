@@ -5,6 +5,7 @@ use super::*;
 #[derive(Debug)]
 pub struct KvPlan {
     effects: KvEffects<KvSource>,
+    pub(super) requirements: Box<[(ValueId, KvRequirements)]>,
     ports: HashMap<ValueId, Port>,
     offsets: HashMap<ValueId, (String, Dim)>,
 }
@@ -37,6 +38,14 @@ pub struct Binding<'a> {
 }
 
 impl KvPlan {
+    /// Inferred constraints on a native input, independent of placement.
+    pub fn requirements(&self, input: ValueId) -> Option<KvRequirements> {
+        self.requirements
+            .binary_search_by_key(&input.0, |(id, _)| id.0)
+            .ok()
+            .map(|i| self.requirements[i].1)
+    }
+
     pub fn operations(&self) -> &[KvOp<StateValueId>] {
         self.effects.operations()
     }
@@ -157,10 +166,11 @@ impl KvPlan {
         }
         let plan = Self {
             effects: KvEffects::resolve(ops)?,
+            requirements: Box::default(),
             ports,
             offsets,
         };
-        plan.check(|_| None, |_| None, false)?;
+        plan.check(|_| None, |_| None, false, |_, _| {})?;
         Ok(plan)
     }
 
@@ -250,7 +260,7 @@ impl KvPlan {
     /// Resolve dynamic lengths, GQA geometry and mask visibility before a
     /// provider sees any inputs. Never infer a request identity from its shape.
     pub fn bind<'a>(&self, inputs: impl Fn(&str) -> Option<Binding<'a>>) -> Result<(), String> {
-        self.check(inputs, |_| None, true)
+        self.check(inputs, |_| None, true, |_, _| {})
     }
 
     /// Validate the concrete logical history of each native input. No tensor
@@ -260,7 +270,21 @@ impl KvPlan {
         inputs: impl Fn(&str) -> Option<Binding<'a>>,
         histories: impl Fn(ValueId) -> Option<KvHistory>,
     ) -> Result<(), String> {
-        self.check(inputs, histories, true)
+        self.check(inputs, histories, true, |_, _| {})
+    }
+
+    /// Check concrete operands and return the expected geometry of each
+    /// native successor, including intermediate and sibling writes.
+    pub fn bind_successors<'a>(
+        &self,
+        inputs: impl Fn(&str) -> Option<Binding<'a>>,
+        histories: impl Fn(ValueId) -> Option<KvHistory>,
+    ) -> Result<HashMap<ValueId, KvHistory>, String> {
+        let mut outputs = HashMap::new();
+        self.check(inputs, histories, true, |id, history| {
+            outputs.insert(id, history);
+        })?;
+        Ok(outputs)
     }
 
     fn check<'a>(
@@ -268,6 +292,7 @@ impl KvPlan {
         inputs: impl Fn(&str) -> Option<Binding<'a>>,
         histories: impl Fn(ValueId) -> Option<KvHistory>,
         bound: bool,
+        mut successor: impl FnMut(ValueId, KvHistory),
     ) -> Result<(), String> {
         type Shape = [Option<usize>; 4];
         let mut facts = HashMap::new();
@@ -438,6 +463,27 @@ impl KvPlan {
                     for axis in [0, 1, 3] {
                         k[axis] = k[axis].or(nk[axis]);
                         v[axis] = v[axis].or(nv[axis]);
+                    }
+                    if bound && let KvSource::Native(id) = self.source(next) {
+                        let (
+                            [Some(batch), Some(heads), Some(length), Some(key_width)],
+                            Some(value_width),
+                        ) = (k, v[3])
+                        else {
+                            return Err(error(format!(
+                                "unresolved shape for KVAppend successor {id:?}"
+                            )));
+                        };
+                        successor(
+                            id,
+                            KvHistory {
+                                batch,
+                                heads,
+                                length,
+                                key_width,
+                                value_width,
+                            },
+                        );
                     }
                     if let KvSource::Tensors([key, value]) = self.source(next) {
                         for (id, expected) in [(key, k), (value, v)] {

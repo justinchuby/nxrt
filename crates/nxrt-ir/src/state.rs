@@ -6,9 +6,11 @@ mod conv;
 mod effects;
 mod fixed_prefix;
 mod lower;
-pub use lower::{KvTensorGraph, lower_kv};
+pub use lower::{KvTensorGraph, NativeKvGraph, lower_kv};
 mod native;
-pub use native::{KvHistory, NativeKvInput, inspect_kv, uses_state_domain, validate_kv_schema};
+pub use native::{
+    KvHistory, KvRequirements, NativeKvInput, inspect_kv, uses_state_domain, validate_kv_schema,
+};
 mod plan;
 mod projection;
 mod recognize;
