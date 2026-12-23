@@ -347,6 +347,33 @@ fn check_governed_rocm_pointwise(
         result,
         &expected.map(f32::to_ne_bytes).concat().repeat(len / 4)
     );
+    if !sealed_constants {
+        use nxrt_ep_api::abi::DeviceDispatchInput;
+        let resident = session.prepare_resident_invocation(&[PluginOutputDisposition::Resident])?;
+        let stream = resident.open_device_stream()?;
+        assert!(resident.supports_ordered_dispatch_on(&stream));
+        let mut calls = [
+            resident.prepare_bound_dispatch(
+                &stream,
+                &[&input],
+                &mut vec![stream.allocate(bytes.len())?],
+                &mut vec![],
+                None,
+            )?,
+            resident.prepare_sequence_dispatch(
+                &stream,
+                &[DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }],
+                &mut vec![stream.allocate(bytes.len())?],
+                &mut vec![],
+                None,
+            )?,
+        ];
+        let done = stream.run_certified_dispatches(&mut calls)?;
+        assert_eq!(done.len(), 2);
+        for call in done {
+            assert_eq!(stream.readback(&call.outputs[0])?, *result);
+        }
+    }
     drop(input);
     drop(invocation);
     assert_eq!(ledger.used(Tier::Device), weight_charge);
