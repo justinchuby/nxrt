@@ -198,10 +198,9 @@ let committed = ready.publish()?;
   `try_into_value`, then `into_values` in schema order. Each tensor must still
   pass `try_into_allocation` before reuse. Neither a shared pin nor a pending
   reader permits overwriting its storage.
-- An old pin retains readback even after the Session and plan drop. To move
-  to another plan, explicitly `download(&host_allocator)` the entire snapshot
-  and upload it under the same spec. This creates an independent device
-  bundle. It does not update another lineage automatically.
+- An old pin retains readback even after the Session and plan drop.
+  Use `download(&host_allocator)` for a full Host snapshot. For a lossless
+  change of Device plan use the explicit handoff below.
 
 [Tests](../../crates/nxrt-session/src/state/feedback/resident/tests.rs)
 use a compiled C plugin whose second result becomes valid only during Flush.
@@ -215,6 +214,71 @@ on Linux or macOS. For hardware qualification on Linux set
 `cargo test --locked -p nxrt-session --lib cuda_paired_history_reuses_fenced_outputs -- --ignored`.
 The local C callbacks test ordering and ownership. Actual CUDA overlap,
 device memory peaks and capture remain unverified.
+
+### Move a completed bundle between Device plans
+
+A second program may continue an iteration from the same logical version.
+For example, a solver can switch from a coarse step to a refinement step
+without advancing its position or velocity during the switch. Bind each
+program to the **same** `TensorStateSpec` and weight group. Each slot must
+also have matching concrete dimensions, even for bounded specs. The two
+programs may have different local port names or orders.
+
+```text
+pin version n on A ───► B.plan_handoff(pin)
+                               │
+                 same compiled runtime?
+                    /                  \
+       share immutable buffers       copy one slot at a time
+       no Host staging               A → Host staging → B
+                    \                  /
+                   private complete replica
+                               │
+                 recheck B and exact source
+                    /                  \
+            install at n          discard replica
+```
+
+```rust
+let old = head.pin()?;
+let plan = target.plan_handoff(&old)?;
+let route = plan.transfer(); // inspect before any transfer
+let ready = plan.stage(host_staging_limit)?;
+ready.install(&head)?;
+let current = head.pin()?;    // same version, destination bindings
+assert_eq!(old.version(), current.version());
+```
+
+- `Shared` requires the exact live plugin runtime. The new plan retains the
+  original allocations through read leases. Even a retired source cannot
+  recycle them while a destination reader remains. A second binding of the
+  same compiled partition can use this path.
+- `ViaHost` applies to independent runtimes, including separately compiled
+  Sessions on the same device. `bytes_per_direction` counts tensor payload
+  once for readback and once for upload. `peak_staging_bytes` is the largest
+  slot. The upload uses the readback allocation directly. Set the budget to
+  zero to forbid bridging. It covers temporary Host payload, excluding
+  plugin internals and destination storage. Both transfers are synchronous.
+  This API does not negotiate peer DMA, change precision or resize state.
+- A failed copy with uncertain completion quarantines the affected runtime
+  and its outstanding loans. Earlier successful slots remain unpublished.
+  A failed readback may make the original runtime unusable. Recover from a
+  separate checkpoint in that case. A failed destination upload leaves a
+  healthy source usable. Installation refuses a busy or quarantined target.
+- The [coordinator](../../crates/nxrt-session/src/state/publication.rs)
+  checks lineage, epoch and the exact source representation. A concurrent
+  commit or another installation invalidates the staged replica. An existing
+  writer retains its original input and can still commit a successor. Quiesce
+  writers to keep subsequent steps on B. Old pins, forks and any fixed cycles
+  stay bound to their original buffers. Prepare fresh bindings on B.
+
+[Handoff tests](../../crates/nxrt-session/src/state/feedback/resident/tests/handoff.rs)
+continue the two-slot recurrence after a direct share and after a bridge
+between independent plugin Sessions. The compiled C fixture checks copy
+counts and injects failures on the second upload and second readback. The optional
+`cuda_resident_handoff_shares_and_bridges` test uses the same CUDA setup as
+the preceding section. Local fixture results do not establish hardware
+latency or overlap.
 
 ### Reuse fixed device addresses across committed steps
 

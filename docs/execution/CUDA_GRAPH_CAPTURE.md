@@ -96,6 +96,19 @@ completion quarantines the bank. `truncate_fixed_prefix` can discard a
 suffix or reset to zero without moving buffers. It cannot restore discarded
 rows or recover a quarantined stream.
 
+For an admitted session call
+`session.execution_lane().bind_fixed_append([("pk", "nk"), ("pv", "nv")], 2)`
+with the actual state port names and maximum query width. Supply only ordinary
+inputs to `lane.run(RegionInputs::Tensors(...))`. The two private graph outputs
+are `None` in their original positions. A single compiled region can bind a
+symbolic query width. A mixed cover currently requires one static Device
+writer with external inputs, exclusive state ports and terminal state outputs.
+Its fenced Y readback can feed Host regions and graph outputs together.
+The session commits the new prefix only after every downstream region and
+output conversion succeeds. An ordinary downstream error leaves the old
+prefix valid for retry. Use `lane.truncate(rows)` for partial acceptance or
+`lane.truncate(0)` to reset.
+
 Use `configured_cuda_fixed_pair_appends_across_widths` in the command below
 to compare against `configured_cuda_fixed_pair_replays_flash_width_transition`.
 The append fixture first tests partial acceptance and reset, then runs the

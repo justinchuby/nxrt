@@ -16,6 +16,9 @@ use std::{rc::Rc, sync::Arc};
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests;
 
+mod handoff;
+pub use handoff::{ResidentHandoff, ResidentReplica, ResidentTransfer};
+
 struct Layout {
     // Keep explicit readback available to pins after the last plan drops.
     stream: PluginDeviceStream,
@@ -173,7 +176,7 @@ impl ResidentFeedbackSession {
 
     fn check(&self, state: &ResidentState) -> Result<()> {
         if !Rc::ptr_eq(&self.layout, &state.layout) {
-            return Err(rejected("foreign resident state, use its originating plan or explicitly download and upload the complete bundle".into()));
+            return Err(rejected("foreign resident state, use its originating plan or call plan_handoff on the destination".into()));
         }
         Ok(())
     }

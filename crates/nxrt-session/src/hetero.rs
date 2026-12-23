@@ -68,8 +68,10 @@ use crate::tensor::{DeviceIoBinding, ExternalMemorySpec, Tensor};
 
 mod transfers;
 use transfers::{TransferBatch, TransferRecovery};
+mod fixed_append;
+pub use fixed_append::FixedAppendLane;
 mod host_bindings;
-use host_bindings::{HostBindings, HostPorts, RegionBindings};
+use host_bindings::{BoundaryPorts, HostBindings, RegionBindings};
 
 /// Exhaustive source classification for a value with no producing node.
 ///
@@ -2829,7 +2831,7 @@ enum PartitionRunner {
 struct DeviceCall {
     invocation: nxrt_ep_api::abi::PreparedDeviceInvocation,
     ports: DevicePorts,
-    // Largest contiguous suffix starting here, before stream certification.
+    // Largest contiguous eager submission starting here, before stream certification.
     max_calls: usize,
 }
 
@@ -2921,6 +2923,8 @@ type RegionValues = HashMap<(ValueId, EpId), RegionValue>;
 enum RegionValue {
     Buffer(ResidentValue),
     Opaque(nxrt_ep_api::abi::PluginDeviceTensor),
+    // Already fenced by retained replay. Reuse this one download across consumers.
+    Readback(Vec<u8>),
     Strings(Tensor),
     FixedOutput {
         sequence_start: usize,
@@ -2945,10 +2949,17 @@ impl RegionValue {
     }
 }
 
-/// Keep the separately fenced Device peak. The next region must not
-/// stage an input early or delay the retirement of a Device allocation.
-fn can_share_fence(ep: EpId, release_after: &[(ValueId, EpId)], next: &[RegionInput]) -> bool {
-    !release_after.iter().any(|&(_, owner)| owner == ep)
+/// Do not stage an input early or delay a Device release. Fixed capture
+/// may retain only the private ingress bindings it already owns for refill.
+fn can_share_fence(
+    ep: EpId,
+    release_after: &[(ValueId, EpId)],
+    next: &[RegionInput],
+    retain_ingress: impl Fn((ValueId, EpId)) -> bool,
+) -> bool {
+    !release_after
+        .iter()
+        .any(|&key| key.1 == ep && !retain_ingress(key))
         && next
             .iter()
             .all(|input| input.owner == ep && matches!(input.source, InputSource::Resident))
@@ -3071,6 +3082,7 @@ fn plan_device_submissions(parts: &mut [PartitionExecutor]) {
                 current.partition.ep,
                 &current.release_after,
                 &following.input_feeds,
+                |_| false,
             )
         {
             call.max_calls = 1 + next_call.max_calls;
@@ -3117,7 +3129,7 @@ fn plan_releases(graph: &Graph, parts: &mut [PartitionExecutor]) {
 pub(crate) struct HeterogeneousExecutor {
     transfers: TransferRecovery,
     inputs: TensorInputPlan,
-    host_ports: std::sync::OnceLock<HostPorts>,
+    boundary_ports: std::sync::OnceLock<BoundaryPorts>,
     outputs: Box<[OutputSlot]>,
     first_device: Option<usize>,
     graph: Arc<Graph>,
@@ -3424,7 +3436,7 @@ impl HeterogeneousExecutor {
             shared,
             transfers: TransferRecovery::default(),
             inputs: TensorInputPlan::new(&graph),
-            host_ports: Default::default(),
+            boundary_ports: Default::default(),
             outputs: plan_outputs(&graph, &partition_executors)?,
             first_device: partition_executors
                 .iter()
@@ -3529,6 +3541,7 @@ impl HeterogeneousExecutor {
         consume: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<T> {
         match source {
+            RegionValue::Readback(bytes) => consume(bytes),
             RegionValue::Opaque(device) => lane
                 .stream
                 .as_ref()
@@ -3583,7 +3596,7 @@ impl HeterogeneousExecutor {
         })?;
         let source = match source {
             RegionValue::Buffer(source) => source,
-            RegionValue::Opaque(_) | RegionValue::FixedOutput { .. } => {
+            RegionValue::Readback(_) | RegionValue::Opaque(_) | RegionValue::FixedOutput { .. } => {
                 if !transfer.to.is_host_accessible() || !owner.device_id().is_host_accessible() {
                     return Err(SessionError::Internal(format!(
                         "selected Device value #{} requires a non-Host destination; this cover supports only Device-to-Host transfer edges",
@@ -4057,11 +4070,11 @@ impl HeterogeneousExecutor {
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
     ) -> usize {
         let front = &self.partitions[first];
-        let PartitionRunner::Device(call) = &front.runner else {
+        let PartitionRunner::Device(_) = &front.runner else {
             return 0;
         };
         let ingress = &front.input_feeds;
-        if call.max_calls < 2
+        if first + 1 == self.partitions.len()
             || !ingress.iter().all(|input| {
                 matches!(input.source, InputSource::External)
                     && self.inputs.feed(input.value, inputs).is_some()
@@ -4070,6 +4083,11 @@ impl HeterogeneousExecutor {
         {
             return 0;
         }
+        let ingress_keys: HashSet<_> = ingress
+            .iter()
+            .map(|input| (input.value, input.owner))
+            .collect();
+        let mut live_ingress = ingress_keys.clone();
 
         // Every Device reader of a retained output must be inside the actual
         // recording. A planned Host realization may outlive that recording.
@@ -4102,21 +4120,24 @@ impl HeterogeneousExecutor {
         }
         let mut count = 0;
         let mut required_end = first;
-        for (offset, part) in self.partitions[first..first + call.max_calls]
-            .iter()
-            .enumerate()
-        {
+        for (offset, part) in self.partitions[first..].iter().enumerate() {
             let PartitionRunner::Device(call) = &part.runner else {
                 break;
             };
-            if !call.invocation.supports_ordered_dispatch_on(stream)
+            if part.partition.ep != front.partition.ep
+                || (offset != 0
+                    && !can_share_fence(
+                        front.partition.ep,
+                        &self.partitions[first + offset - 1].release_after,
+                        &part.input_feeds,
+                        |key| ingress_keys.contains(&key),
+                    ))
+                || !call.invocation.supports_ordered_dispatch_on(stream)
                 || !part.input_feeds.iter().enumerate().all(|(slot, input)| {
                     call.ports
                         .forwarded(slot, first)
                         .is_some_and(|(producer, _)| producer < offset)
-                        || ingress
-                            .iter()
-                            .any(|first| first.value == input.value && first.owner == input.owner)
+                        || ingress_keys.contains(&(input.value, input.owner))
                 })
             {
                 break;
@@ -4135,11 +4156,10 @@ impl HeterogeneousExecutor {
                 break;
             };
             required_end = end;
-            if required_end <= first + offset + 1
-                && ingress
-                    .iter()
-                    .all(|input| part.release_after.contains(&(input.value, input.owner)))
-            {
+            for key in &part.release_after {
+                live_ingress.remove(key);
+            }
+            if required_end <= first + offset + 1 && live_ingress.is_empty() {
                 count = offset + 1;
             }
         }
@@ -4339,8 +4359,8 @@ impl HeterogeneousExecutor {
         let mut outputs = Vec::with_capacity(self.outputs.len());
         let target = Publication::Tensors(&mut outputs);
         match lane {
-            Some(lane) => self.execute_bound_plan(inputs, lane, target)?,
-            None => self.execute_bound_plan(inputs, &mut DeviceLane::default(), target)?,
+            Some(lane) => self.execute_bound_plan(inputs, lane, target, None)?,
+            None => self.execute_bound_plan(inputs, &mut DeviceLane::default(), target, None)?,
         }
         Ok(outputs)
     }
@@ -4356,6 +4376,7 @@ impl HeterogeneousExecutor {
             inputs,
             &mut DeviceLane::default(),
             Publication::Values(&mut outputs),
+            None,
         )?;
         Ok(outputs)
     }
@@ -4365,9 +4386,10 @@ impl HeterogeneousExecutor {
         inputs: RegionInputs<'_>,
         lane: &mut DeviceLane,
         mut publication: Publication<'_>,
+        mut append: Option<fixed_append::Submission<'_, '_>>,
     ) -> Result<()> {
         self.transfers.settle()?;
-        if self.first_device.is_some() && lane.stream.is_none() {
+        if append.is_none() && self.first_device.is_some() && lane.stream.is_none() {
             lane.stream = Some(self.open_cover_stream()?);
         }
 
@@ -4378,11 +4400,17 @@ impl HeterogeneousExecutor {
         let mut next = 0;
         while next < self.partitions.len() {
             let start = next;
-            next += match self.partitions[start].runner {
-                PartitionRunner::Device(_) => {
+            next += match (&self.partitions[start].runner, append.as_mut()) {
+                (PartitionRunner::Device(_), Some(binding)) => {
+                    let (value, bytes) = binding.run(&self.inputs, inputs)?;
+                    let owner = self.partitions[start].partition.ep;
+                    residents.insert((value, owner), RegionValue::Readback(bytes));
+                    1
+                }
+                (PartitionRunner::Device(_), None) => {
                     self.run_device_regions(start, inputs, &mut residents, lane)?
                 }
-                PartitionRunner::Native(_) => {
+                (PartitionRunner::Native(_), _) => {
                     self.run_native_partition(
                         start,
                         inputs,
@@ -4396,9 +4424,12 @@ impl HeterogeneousExecutor {
             // Retire only after the entire submission has completed.
             for (index, part) in self.partitions.iter().enumerate().take(next).skip(start) {
                 for &key @ (value, owner) in &part.release_after {
-                    if lane.fixed_sequences.as_ref().is_some_and(|sequences| {
-                        matches!(sequences.get(&start), Some(FixedSequence::Prepared { .. }))
-                    }) && owner == part.partition.ep
+                    let private_ingress = (append.is_some() && self.first_device == Some(index))
+                        || lane.fixed_sequences.as_ref().is_some_and(|sequences| {
+                            matches!(sequences.get(&start), Some(FixedSequence::Prepared { .. }))
+                        });
+                    if private_ingress
+                        && owner == part.partition.ep
                         && self.graph.value(value).producer().is_none()
                     {
                         // The fixed sequence owns this private input across
@@ -4484,7 +4515,9 @@ impl HeterogeneousExecutor {
                         *self.last_release_counts.entry((value, ep)).or_default() += 1;
                     }
                     match resident {
-                        source @ (RegionValue::Opaque(_) | RegionValue::FixedOutput { .. }) => {
+                        source @ (RegionValue::Readback(_)
+                        | RegionValue::Opaque(_)
+                        | RegionValue::FixedOutput { .. }) => {
                             let metadata = self.graph.value(value);
                             let shape =
                                 as_static_shape(metadata.shape()).expect("validated static shape");
