@@ -512,8 +512,9 @@ pub(super) struct DeviceBuffer {
 mod bound;
 mod replay;
 pub use bound::{
-    CompletedDeviceDispatch, DeviceDispatchInput, FixedDeviceSequence, PendingDeviceDispatch,
-    PluginDeviceAllocation, PluginDeviceStream, PreparedDeviceDispatch, PreparedDeviceWarmup,
+    CompletedDeviceDispatch, DeviceDispatchInput, FixedDeviceFeedback, FixedDeviceSequence,
+    PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceStream, PreparedDeviceDispatch,
+    PreparedDeviceWarmup,
 };
 pub(super) use bound::{DispatchWorkspace, prepare_dispatch};
 pub use replay::{
