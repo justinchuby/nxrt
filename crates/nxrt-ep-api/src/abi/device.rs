@@ -2238,6 +2238,7 @@ mod tests {
             static DUPLICATE_NEXT: Cell<bool> = const { Cell::new(false) };
             static LAST_STREAM: Cell<usize> = const { Cell::new(0) };
             static CERTIFIED_STREAM: Cell<usize> = const { Cell::new(0) };
+            static LAST_SYNC_DESTINATION: Cell<usize> = const { Cell::new(0) };
         }
         unsafe extern "C" fn certify_mock_compute(
             info: *const ort::OrtNodeComputeInfo,
@@ -2488,6 +2489,9 @@ mod tests {
                     dst_data.cast::<u8>(),
                     source.byte_len(),
                 );
+                if streams.is_null() {
+                    LAST_SYNC_DESTINATION.with(|destination| destination.set(dst_data.addr()));
+                }
                 if !streams.is_null()
                     && source.tensor.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
                 {
@@ -3704,6 +3708,10 @@ mod tests {
             let error = fixed.refill_input(0, 0, &changed).unwrap_err();
             assert!(error.to_string().contains("still owned outside"));
             let other_reader = prepare(&seed, vec![]);
+            let HostOrtValueStorage::Resident(buffer) = &seed.0.storage else {
+                panic!("expected resident input backing");
+            };
+            let input_address = buffer.token.addr();
             drop(seed);
             let error = fixed.refill_input(0, 0, &changed).unwrap_err();
             assert!(error.to_string().contains("still owned outside"));
@@ -3715,6 +3723,7 @@ mod tests {
             let copies = SYNCHRONOUS_COPIES.load(Relaxed);
             fixed.refill_input(0, 0, &changed).unwrap();
             assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 1);
+            assert_eq!(LAST_SYNC_DESTINATION.with(Cell::get), input_address);
             assert!(fixed.readback(2, 0).is_err());
             fixed.run().unwrap();
             assert_eq!(fixed.readback(0, 0).unwrap(), 12_u32.to_ne_bytes());
