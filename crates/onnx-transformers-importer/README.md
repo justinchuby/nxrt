@@ -598,12 +598,14 @@ not part of the graph.
 
 ## Vocoding
 
-`import_speecht5_vocoder_checkpoint` imports Float32 SpeechT5 HiFi-GAN
-generator weights from dense SafeTensors. It accepts both the current
-`speecht5_hifigan` and original `hifigan` config keys. Pass Float32
+`import_hifi_gan_checkpoint` imports Float32 SpeechT5 and FastSpeech2-Conformer
+HiFi-GAN generator weights from dense SafeTensors. It accepts current and
+original `hifigan` configs and can extract the vocoder from a paired
+`FastSpeech2ConformerWithHifiGan` checkpoint. Pass Float32
 `spectrogram` as `[batch, frames, mel_bins]` in the checkpoint's log-mel
-format. It returns `waveform` as `[batch, samples]`, with the checkpoint
-sample rate and sample-count geometry. The text-to-mel model and PyTorch
+format. It returns `waveform` as `[batch, samples]`, with exact sample-count
+geometry and the sample rate when specified by the checkpoint or its family
+default. The text-to-mel model and PyTorch
 `.bin` loading are outside this route.
 
 ## Encoder-decoder generation

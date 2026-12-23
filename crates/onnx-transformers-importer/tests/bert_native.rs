@@ -35,6 +35,8 @@ mod efficientnet;
 mod electra;
 #[path = "support/fnet_native.rs"]
 mod fnet;
+#[path = "support/hifi_gan_native.rs"]
+mod hifi_gan;
 #[path = "support/layoutlm_native.rs"]
 mod layoutlm;
 #[path = "support/levit_native.rs"]
@@ -79,8 +81,6 @@ mod siglip_classifier;
 mod siglip_joint;
 #[path = "support/siglip_text_native.rs"]
 mod siglip_text;
-#[path = "support/speecht5_vocoder_native.rs"]
-mod speecht5_vocoder;
 #[path = "support/squeezebert_native.rs"]
 mod squeezebert;
 #[path = "support/swin_native.rs"]

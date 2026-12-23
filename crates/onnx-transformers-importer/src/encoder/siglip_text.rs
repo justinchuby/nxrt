@@ -1,12 +1,11 @@
 //! SigLIP and SigLIP2 text features at Transformers 7c10499824af65dad91c0f7e0122ab6282d5994c.
 
-use super::{
-    clip_text::metadata_field,
-    contrastive_stack::{PreNormText, TOKENS},
-};
+use super::contrastive_stack::{PreNormText, TOKENS};
 use crate::{
-    CONFIG, ComponentArtifact, ImportOptions, bind_component, config::declared_dtype,
-    family_registry::FamilyRegistration, open_checkpoint_weights, read_checkpoint_metadata,
+    CONFIG, ComponentArtifact, ImportOptions, bind_component,
+    config::{checkpoint_metadata_field, declared_dtype},
+    family_registry::FamilyRegistration,
+    open_checkpoint_weights, read_checkpoint_metadata,
     resolver::checkpoint_identity,
 };
 use anyhow::{Context, Result, ensure};
@@ -131,7 +130,7 @@ pub(crate) struct Profile {
 }
 
 fn validate_metadata(fields: &BTreeMap<String, IgnoredAny>) -> Result<()> {
-    if let Some(key) = fields.keys().find(|key| !metadata_field(key)) {
+    if let Some(key) = fields.keys().find(|key| !checkpoint_metadata_field(key)) {
         anyhow::bail!(
             "SigLIP text config field {key:?} is unsupported; supply an original config without custom execution overrides"
         );

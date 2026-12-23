@@ -1,14 +1,14 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use onnx_transformers_importer::{
-    ImportOptions, import_checkpoint, import_speecht5_vocoder_checkpoint,
-};
+use onnx_transformers_importer::{ImportOptions, import_checkpoint, import_hifi_gan_checkpoint};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
 
 const BINS: usize = 2;
 const STAGES: [(usize, usize, usize); 2] = [(3, 4, 2), (2, 4, 1)];
 const BRANCHES: [(usize, &[usize]); 2] = [(3, &[1, 2]), (5, &[2])];
+const FAST_STAGES: [(usize, usize, usize); 4] = [(8, 16, 8), (8, 16, 4), (2, 4, 2), (2, 4, 1)];
+const FAST_BRANCHES: [(usize, &[usize]); 3] = [(3, &[1, 3, 5]), (5, &[1, 3, 5]), (7, &[1, 3, 5])];
 const SLOPE: f32 = 0.31;
 
 fn config(legacy: bool, normalize: bool) -> Value {
@@ -24,7 +24,7 @@ fn config(legacy: bool, normalize: bool) -> Value {
     })
 }
 
-fn fixture() -> Weights {
+fn fixture(stages: &[(usize, usize, usize)], branches: &[(usize, &[usize])]) -> Weights {
     let mut weights = Weights::new();
     let mut seed = 0xac2e_5815u32;
     let mut put = |name: String, shape: Vec<usize>| {
@@ -40,12 +40,12 @@ fn fixture() -> Weights {
         put(format!("{stem}.weight"), dims.to_vec());
         put(format!("{stem}.bias"), vec![out]);
     };
-    conv("conv_pre", [4, BINS, 7], 4);
-    let mut channels = 4;
-    for (i, (_, filter, out)) in STAGES.into_iter().enumerate() {
+    let mut channels = 2 * stages[0].2;
+    conv("conv_pre", [channels, BINS, 7], channels);
+    for (i, &(_, filter, out)) in stages.iter().enumerate() {
         conv(&format!("upsampler.{i}"), [channels, out, filter], out);
-        for (j, (kernel, dilations)) in BRANCHES.into_iter().enumerate() {
-            let block = i * BRANCHES.len() + j;
+        for (j, &(kernel, dilations)) in branches.iter().enumerate() {
+            let block = i * branches.len() + j;
             for k in 0..dilations.len() {
                 for tag in ["convs1", "convs2"] {
                     conv(
@@ -136,7 +136,13 @@ fn upsample(w: &Weights, name: &str, x: &[Vec<f32>], stride: usize) -> Rows {
     y
 }
 
-fn reference(w: &Weights, x: &[f32], normalize: bool) -> Vec<f32> {
+fn reference(
+    w: &Weights,
+    x: &[f32],
+    normalize: bool,
+    stages: &[(usize, usize, usize)],
+    branches: &[(usize, &[usize])],
+) -> Vec<f32> {
     let x: Rows = x
         .chunks_exact(BINS)
         .map(|row| {
@@ -153,11 +159,11 @@ fn reference(w: &Weights, x: &[f32], normalize: bool) -> Vec<f32> {
         })
         .collect();
     let mut x = filter(w, "conv_pre", &x, 1);
-    for (i, (stride, _, out)) in STAGES.into_iter().enumerate() {
+    for (i, &(stride, _, out)) in stages.iter().enumerate() {
         let original = upsample(w, &format!("upsampler.{i}"), &leaky(x, SLOPE), stride);
         let mut sum = vec![vec![0.; out]; original.len()];
-        for (j, (_, dilations)) in BRANCHES.into_iter().enumerate() {
-            let block = i * BRANCHES.len() + j;
+        for (j, &(_, dilations)) in branches.iter().enumerate() {
+            let block = i * branches.len() + j;
             let mut x = original.clone();
             for (k, &d) in dilations.iter().enumerate() {
                 let y = filter(
@@ -184,7 +190,7 @@ fn reference(w: &Weights, x: &[f32], normalize: bool) -> Vec<f32> {
         }
         sum.iter_mut()
             .flatten()
-            .for_each(|v| *v /= BRANCHES.len() as f32);
+            .for_each(|v| *v /= branches.len() as f32);
         x = sum;
     }
     filter(w, "conv_post", &leaky(x, 0.01), 1)
@@ -194,18 +200,15 @@ fn reference(w: &Weights, x: &[f32], normalize: bool) -> Vec<f32> {
 }
 
 #[test]
-fn speecht5_vocoder_matches_dilated_branches_and_exact_upsample_geometry() {
-    let w = fixture();
+fn hifi_gan_matches_dilated_branches_and_exact_upsample_geometry() {
+    let w = fixture(&STAGES, &BRANCHES);
     for (legacy, normalize) in [(true, true), (false, false)] {
         let root = tempfile::tempdir().unwrap();
         write(root.path(), &w, &config(legacy, normalize));
-        let imported = import_speecht5_vocoder_checkpoint(
-            root.path(),
-            Arc::new(Admission),
-            ImportOptions::default(),
-        )
-        .unwrap_or_else(|e| panic!("{e:#}"));
-        assert_eq!(imported.sampling_rate, 16000);
+        let imported =
+            import_hifi_gan_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+                .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(imported.sampling_rate, Some(16000));
         assert_eq!(
             (
                 imported.geometry.mel_bins,
@@ -270,7 +273,7 @@ fn speecht5_vocoder_matches_dilated_branches_and_exact_upsample_geometry() {
                 assert_eq!(audio.shape, [2, samples]);
                 let expected: Vec<_> = mel
                     .chunks_exact(frames * BINS)
-                    .flat_map(|x| reference(&w, x, normalize))
+                    .flat_map(|x| reference(&w, x, normalize, &STAGES, &BRANCHES))
                     .collect();
                 let actual = audio.to_vec_f32();
                 assert_eq!(actual.len(), expected.len());
@@ -286,9 +289,9 @@ fn speecht5_vocoder_matches_dilated_branches_and_exact_upsample_geometry() {
 }
 
 #[test]
-fn speecht5_vocoder_rejects_bad_geometry_or_invalid_mel_scale() {
+fn hifi_gan_rejects_bad_geometry_or_invalid_mel_scale() {
     let root = tempfile::tempdir().unwrap();
-    let mut w = fixture();
+    let mut w = fixture(&STAGES, &BRANCHES);
     w.get_mut("scale").unwrap().values[1] = 0.;
     for (rates, expected) in [
         (json!([5, 2]), "strides"),
@@ -297,11 +300,9 @@ fn speecht5_vocoder_rejects_bad_geometry_or_invalid_mel_scale() {
         let mut cfg = config(false, true);
         cfg["upsample_rates"] = rates;
         write(root.path(), &w, &cfg);
-        let Err(err) = import_speecht5_vocoder_checkpoint(
-            root.path(),
-            Arc::new(Admission),
-            ImportOptions::default(),
-        ) else {
+        let Err(err) =
+            import_hifi_gan_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+        else {
             panic!("bad vocoder geometry or original statistics must fail closed");
         };
         assert!(format!("{err:#}").contains(expected), "{err:#}");
@@ -311,7 +312,132 @@ fn speecht5_vocoder_rejects_bad_geometry_or_invalid_mel_scale() {
         panic!("vocoder is not a causal decoder");
     };
     assert!(
-        format!("{err:#}").contains("use import_speecht5_vocoder_checkpoint"),
+        format!("{err:#}").contains("use import_hifi_gan_checkpoint"),
         "{err:#}"
     );
+}
+
+fn fastspeech_config(paired: bool) -> Value {
+    let nested = json!({
+        "model_type": if paired { "hifigan" } else { "fastspeech2_conformer_hifigan" },
+        "architectures": if paired { Value::Null } else { json!(["FastSpeech2ConformerHifiGan"]) },
+        "torch_dtype": if paired { Value::Null } else { json!("float32") },
+        "model_in_dim": BINS, "upsample_initial_channel": 16,
+        "resblock_kernel_sizes": FAST_BRANCHES.map(|(k, _)| k),
+        "resblock_dilation_sizes": null, "normalize_before": !paired,
+        "leaky_relu_slope": SLOPE,
+        "sampling_rate": if paired { json!(22050) } else { Value::Null },
+        "tf_legacy_loss": false, "begin_suppress_tokens": null, "eos_token_id": null,
+        "pruned_heads": {}, "add_cross_attention": false
+    });
+    if paired {
+        json!({
+            "model_type":"fastspeech2_conformer_with_hifigan",
+            "architectures":["FastSpeech2ConformerWithHifiGan"], "torch_dtype":"float32",
+            "model_config":{"model_type":"fastspeech2_conformer"}, "vocoder_config":nested
+        })
+    } else {
+        nested
+    }
+}
+
+#[test]
+fn fastspeech2_hifi_gan_uses_family_defaults_and_admits_the_paired_namespace() {
+    let w = fixture(&FAST_STAGES, &FAST_BRANCHES);
+    for paired in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = fastspeech_config(paired);
+        let prefix = if paired { "vocoder." } else { "" };
+        let other: &[(&str, &[usize], &[f32])] = if paired {
+            &[("model.encoder.weight", &[1], &[0.2])]
+        } else {
+            &[]
+        };
+        write_mapped_checkpoint(
+            root.path(),
+            &w,
+            &cfg,
+            |name| Some(format!("{prefix}{name}")),
+            other,
+        );
+        let model =
+            import_hifi_gan_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+                .unwrap_or_else(|e| panic!("paired={paired}: {e:#}"));
+        assert_eq!(model.sampling_rate, paired.then_some(22050));
+        assert_eq!(model.geometry.samples_per_frame, 256);
+        assert_eq!(model.geometry.sample_offset, 0);
+        assert_eq!(model.graph.opset_import(""), Some(29));
+        assert!(
+            model
+                .graph
+                .nodes()
+                .values()
+                .all(|node| node.is_default_domain())
+        );
+        assert!(
+            model
+                .weights
+                .named_initializer("model.encoder.weight")
+                .is_none()
+        );
+        let weight = model
+            .weights
+            .named_initializer(&format!("{prefix}upsampler.0.weight"))
+            .unwrap();
+        assert_eq!(weight.weight().dims(), [16, 8, 16]);
+        assert!(
+            model
+                .weights
+                .external_mmap_provenance(weight.weight())
+                .is_some()
+        );
+
+        let mel: Vec<_> = (0..2 * BINS)
+            .map(|i| (i as f32 * 0.79).sin() - 0.2)
+            .collect();
+        let input = Tensor::from_f32(&[1, 2, BINS], &mel).unwrap();
+        let expected = reference(&w, &mel, !paired, &FAST_STAGES, &FAST_BRANCHES);
+        for opt in ["none", "all"] {
+            let mut session = InferenceSession::builder()
+                .model_graph(model.graph.clone(), model.weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", opt)
+                .build()
+                .unwrap();
+            let actual = session.run(&[("spectrogram", &input)]).unwrap();
+            assert_eq!(actual[0].shape, [1, 512]);
+            let actual = actual[0].to_vec_f32();
+            assert_eq!(actual.len(), expected.len());
+            for (i, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    (a - b).abs() < 3e-5,
+                    "paired={paired} {opt} {i}: Native={a} scalar={b}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fastspeech2_paired_vocoder_rejects_conflicting_dtype_and_sample_rate() {
+    let root = tempfile::tempdir().unwrap();
+    for (field, value, expected) in [
+        ("sampling_rate", json!(16_000), "disagrees with paired rate"),
+        (
+            "torch_dtype",
+            json!("float16"),
+            "explicitly declared original Float32 weights",
+        ),
+    ] {
+        let mut cfg = fastspeech_config(true);
+        cfg["vocoder_config"]["torch_dtype"] = json!("float32");
+        cfg[field] = value;
+        fs::write(root.path().join("config.json"), cfg.to_string()).unwrap();
+        let Err(err) =
+            import_hifi_gan_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+        else {
+            panic!("conflicting paired vocoder metadata must fail before loading weights");
+        };
+        assert!(format!("{err:#}").contains(expected), "{err:#}");
+    }
 }
