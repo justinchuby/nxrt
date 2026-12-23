@@ -378,3 +378,56 @@ cargo test --locked -p nxrt-engine --test state_kv_pages -- \
 cargo test --locked -p nxrt-ep-drift --no-default-features --lib -- \
     --ignored --exact attention::indexed::tests::metal_rebinds_across_invalid_and_negative_tables
 ```
+
+### Multiple KV heads on Metal
+
+The same reader can consume token-major multi-head pools. Gather gives
+`[batch, columns, rows, kv_heads, width]`. Reshape flattens columns and
+rows, then Transpose with `perm=[0,2,1,3]` moves heads before time. This
+permutation matters even when both dimensions have equal length. Only a
+singleton head or time dimension can skip the transpose. Drift proves
+these private edges separately for K and V, then computes the page and
+row in both attention shaders. Each query head uses its group's KV head.
+
+The test forks at 16 rows, binds branches of length 17 and 19, reverses
+their order, extends the shorter branch and restores it. The four binds
+write 800, 0, 80 and 40 live KV bytes respectively. The 1,964-byte replica
+holds three physical pages with two KV heads, key width two and value
+width three, plus indices. The reference is a CPU state program built
+from Mobius experimental v1. Both Native CPU and exclusive Drift Metal
+read the same logical histories through standard ONNX 29 and check every
+context component within 0.00003 of that reference.
+
+The following counts are per read on the M5 Ultra setup above. Each row
+covers four calls with independent queries supplied as inputs. The
+control disables partition compilation. Both the default and strict
+settings gave the indexed counts with the same graph and plugin.
+
+|Query heads|Control graph executions|Indexed graph executions|Control repacked bytes|Indexed repacked bytes|
+|---|---:|---:|---:|---:|
+|2 (MHA)|3|1|16 + 16 + 2,848|288|
+|4 (GQA)|3|1|16 + 16 + 2,880|320|
+
+The indexed graph has five inputs and three shader nodes. Remaining
+packing equals query plus mask bytes. These counters exclude replica
+writes and GPU memory traffic. Graph executions count calls into the
+backend, which can submit multiple command buffers per call. This small
+diagnostic does not establish model latency or throughput.
+
+Use the same locked debug build and backend setup above. The measured
+plugin SHA-256 was
+`cde38db308e8b344e9a94a75778e85d0cc96c8fc43610def71fcbcc090a96480`.
+Run each setting in a separate process under the Darwin host lock.
+
+```sh
+for mode in 0 default 1; do
+    if [ "$mode" = default ]; then
+        unset NXRT_DRIFT_COMPILE_PARTITION
+    else
+        export NXRT_DRIFT_COMPILE_PARTITION="$mode"
+    fi
+    NXRT_DRIFT_METAL_TIMING=1 NXRT_DRIFT_METAL_TRANSFER_TIMING=1 \
+    cargo test --locked -p nxrt-engine --test state_kv_pages -- \
+        --ignored --exact replica::shared_grouped_page_reads --nocapture || break
+done
+```
