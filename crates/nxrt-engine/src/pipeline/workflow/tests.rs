@@ -1216,12 +1216,13 @@ serving:
   state_service:
     groups:
       source:
-        kind: cross_attention
-        layout: source_frames
-        sequence_axis: 0
-        update: { kind: replace }
-        ports:
-          decoder: { memory: { input: memory, output: memory } }
+        binding:
+          kind: cross_attention
+          layout: source_frames
+          sequence_axis: 0
+          update: { kind: replace }
+          ports:
+            decoder: { memory: { input: memory, output: memory } }
 steps:
   - kind: invoke
     component: decoder
@@ -2700,14 +2701,15 @@ serving:
   state_service:
     groups:
       memory:
-        kind: recurrent
-        layout: scalar
-        update: { kind: replace }
-        ports:
-          prefill: { memory: { input: state, output: state } }
-          compact: { memory: { input: state, output: state } }
-          decode: { memory: { input: state, output: state } }
-          restore: { memory: { input: state, output: state } }
+        binding:
+          kind: recurrent
+          layout: scalar
+          update: { kind: replace }
+          ports:
+            prefill: { memory: { input: state, output: state } }
+            compact: { memory: { input: state, output: state } }
+            decode: { memory: { input: state, output: state } }
+            restore: { memory: { input: state, output: state } }
 steps:
   - kind: invoke
     component: prefill
@@ -2888,12 +2890,13 @@ serving:
   state_service:
     groups:
       memory:
-        kind: recurrent
-        layout: scalar
-        update: { kind: replace }
-        ports:
-          writer:
-            accumulator: { input: state, output: state }
+        binding:
+          kind: recurrent
+          layout: scalar
+          update: { kind: replace }
+          ports:
+            writer:
+              accumulator: { input: state, output: state }
 steps:
   - kind: branch
     predicate: choose

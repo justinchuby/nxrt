@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Keep state group management independent of graph bindings. Tensor axes, port templates and observable alias constraints belong to the tensor binding.
 - Declare branch authorization and directed recovery dependencies. Validate their closure and external effects. Live stores determine recoverable positions.
 - Keep the compiled workflow and its state plan consistent. Execution provider grouping and capture handles stay out of the metadata IR.
 - Model-independent proposal state, recurrence, port and rollback contracts. Model-specific graph recognition and metadata generation belong to Mobius. Never introduce an architecture-specific cache policy here.

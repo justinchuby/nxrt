@@ -8,12 +8,11 @@ use nxrt_ir::{DataType, Graph, TensorData, WeightRef};
 use nxrt_metadata::{
     BatchLayout, ComponentImplementation, ComponentPorts, InferenceMetadata, LiteralValue,
     OutputStage, PipelineSpec, ScalarValue, SemanticInputRole, SessionLeaseContract,
-    SessionMutationPolicy, ShapeRecurrence, StateAliasing, StateGroupContract, StateKind,
-    StateManagement, StatePortAccess, StatePortAlias, StatePortRole, StateRecovery,
-    StateReleaseBoundary, StateReuse, StateUpdate, TensorContract, WorkflowComponent,
-    WorkflowEmitMode, WorkflowInput, WorkflowInputSource, WorkflowOutput, WorkflowOutputFamily,
-    WorkflowOutputRole, WorkflowSpec, WorkflowStateCell, WorkflowStateClass, WorkflowStateScope,
-    WorkflowStep,
+    SessionMutationPolicy, ShapeRecurrence, StateAliasing, StateKind, StateManagement,
+    StatePortAccess, StatePortAlias, StatePortRole, StateRecovery, StateReleaseBoundary,
+    StateReuse, StateUpdate, TensorContract, TensorStateGroup, WorkflowComponent, WorkflowEmitMode,
+    WorkflowInput, WorkflowInputSource, WorkflowOutput, WorkflowOutputFamily, WorkflowOutputRole,
+    WorkflowSpec, WorkflowStateCell, WorkflowStateClass, WorkflowStateScope, WorkflowStep,
     schema::{ServingServiceContract, StateServiceContract},
 };
 
@@ -325,23 +324,25 @@ pub(crate) fn declare_inference_metadata(
             comp_ports.insert(component_name.clone(), g.ports);
             typed_groups.insert(
                 gname,
-                StateGroupContract {
-                    kind: g.settings.kind,
+                TensorStateGroup {
                     retention: None,
-                    compression: None,
                     extension: None,
-                    sequence_axis: g.settings.sequence_axis,
-                    layout: g.settings.layout,
-                    logical_lengths: None,
-                    aliasing: g.settings.aliasing,
-                    update: g.settings.update,
-                    total_length: None,
                     reuse: StateReuse::default(),
                     recovery: StateRecovery::default(),
                     checkpoint: None,
-                    quantization: None,
-                    ports: comp_ports,
-                    port_templates: BTreeMap::new(),
+                    binding: nxrt_metadata::TensorStateBinding {
+                        kind: g.settings.kind,
+                        compression: None,
+                        sequence_axis: g.settings.sequence_axis,
+                        layout: g.settings.layout,
+                        logical_lengths: None,
+                        aliasing: g.settings.aliasing,
+                        update: g.settings.update,
+                        total_length: None,
+                        quantization: None,
+                        ports: comp_ports,
+                        port_templates: BTreeMap::new(),
+                    },
                 },
             );
         }

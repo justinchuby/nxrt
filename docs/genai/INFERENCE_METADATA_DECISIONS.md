@@ -909,14 +909,6 @@ A state group declares **what the state means**, never where it lives:
 state_service:
   groups:
     decoder_cache:
-      kind: full_attention      # full_attention | sliding_attention
-                                # | multi_latent_attention | compressed_attention
-                                # | recurrent | cross_attention | encoder
-      sequence_axis: 2
-      layout: bnsh
-      logical_lengths: cache_lengths
-      aliasing: permitted       # forbidden (default) | permitted | required
-      total_length: ...
       reuse:
         prefix_reusable: true
         evictable_prefix: false
@@ -926,9 +918,18 @@ state_service:
       checkpoint:                 # optional; absence means private state
         adapter: onnx-genai.kv-checkpoint
         version: "1"
-      ports:
-        model:
-          cache_0: { input: past_key_values.0.key, output: present.0.key }
+      binding:
+        kind: full_attention      # full_attention | sliding_attention
+                                  # | multi_latent_attention | compressed_attention
+                                  # | recurrent | cross_attention | encoder
+        sequence_axis: 2
+        layout: bnsh
+        logical_lengths: cache_lengths
+        aliasing: permitted       # forbidden (default) | permitted | required
+        total_length: ...
+        ports:
+          model:
+            cache_0: { input: past_key_values.0.key, output: present.0.key }
 ```
 
 Metadata **MUST NOT** select `paged`, `shared_buffer`, or `separate` storage, a
@@ -997,20 +998,22 @@ serving:
   state_service:
     groups:
       linear_recurrence:
-        kind: recurrent
-        layout: bhkv
-        update: { kind: replace }
-        ports:
-          decoder:
-            accumulator:
-              { input: recurrent_state, output: updated_recurrent_state }
+        binding:
+          kind: recurrent
+          layout: bhkv
+          update: { kind: replace }
+          ports:
+            decoder:
+              accumulator:
+                { input: recurrent_state, output: updated_recurrent_state }
       conv_recurrence:
-        kind: recurrent
-        layout: bct
-        update: { kind: replace }
-        ports:
-          decoder:
-            history: { input: conv_state, output: updated_conv_state }
+        binding:
+          kind: recurrent
+          layout: bct
+          update: { kind: replace }
+          ports:
+            decoder:
+              history: { input: conv_state, output: updated_conv_state }
 ```
 
 The groups are separate because their shapes, graph ports, checkpoint
@@ -1036,24 +1039,25 @@ any other integer control input.
 state_service:
   groups:
     decoder_cache:
-      kind: full_attention
-      sequence_axis: 1
-      layout: bsh
-      logical_lengths: cache_lengths     # graph-visible valid prefix per row
-      aliasing: permitted
-      update:
-        kind: indexed_scatter            # append | replace | indexed_scatter
-        write_indices: write_indices     # a rank-1 semantic state cell, one slot per row
-        capacity: package.capacity       # a graph-visible integer scalar
-        write_indices_ports:             # which input port carries destinations
-          model: write_indices
-        kv_length_ports:                 # which input port carries the valid KV length
-          model: cache_lengths
       checkpoint: { adapter: onnx-genai.kv-checkpoint, version: "1" }
-      ports:
-        model:
-          key_cache:   { input: key_cache,   output: updated_key_cache,   role: key,   layer: 0 }
-          value_cache: { input: value_cache, output: updated_value_cache, role: value, layer: 0 }
+      binding:
+        kind: full_attention
+        sequence_axis: 1
+        layout: bsh
+        logical_lengths: cache_lengths     # graph-visible valid prefix per row
+        aliasing: permitted
+        update:
+          kind: indexed_scatter            # append | replace | indexed_scatter
+          write_indices: write_indices     # a rank-1 semantic state cell, one slot per row
+          capacity: package.capacity       # a graph-visible integer scalar
+          write_indices_ports:             # which input port carries destinations
+            model: write_indices
+          kv_length_ports:                 # which input port carries the valid KV length
+            model: cache_lengths
+        ports:
+          model:
+            key_cache:   { input: key_cache,   output: updated_key_cache,   role: key,   layer: 0 }
+            value_cache: { input: value_cache, output: updated_value_cache, role: value, layer: 0 }
 ```
 
 Each part earns its place:
@@ -1975,7 +1979,7 @@ Packages written against the previous contract migrate as follows:
 | contracts | add `equivalence` (defaults to `semantic`) |
 | state cells bound to a group | add `management: runtime` + `release_boundary` |
 | top-level `model.io` | declare port roles in `components.<c>.ports.roles` and cache ports in the owning `state_service` group |
-| `model.io.static_cache` | `state_service.groups.<g>.update` (`indexed_scatter`, `write_indices_ports`, `kv_length_ports`) plus `role`/`layer` on the group's port pairs |
+| `model.io.static_cache` | `state_service.groups.<g>.binding.update` (`indexed_scatter`, `write_indices_ports`, `kv_length_ports`) plus `role`/`layer` on the group's port pairs |
 | `pipeline.models.<c>.io` | deleted with the composite IR; use `components.<c>.ports` |
 | `config.json.speculator_config` / MTP sidecar | import once into versioned `speculative` proposer, verification, state, and weight bindings; legacy-only packages refuse before mutation |
 | inferred tool format / `supports_tools` | declare exact `package.tool_protocol.identity` and `.version`, or omit the section when tools are unsupported |
@@ -2053,10 +2057,11 @@ pipeline:
       state_service:
         groups:
           decoder_cache:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            aliasing: permitted
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: permitted
 ```
 
 ### A.2 Native grammar component
@@ -2128,17 +2133,20 @@ serving:
   state_service:
     groups:
       sliding:
-        kind: sliding_attention
-        sequence_axis: 2
-        layout: bnsh
+        binding:
+          kind: sliding_attention
+          sequence_axis: 2
+          layout: bnsh
       global:
-        kind: full_attention
-        sequence_axis: 2
-        layout: bnsh
+        binding:
+          kind: full_attention
+          sequence_axis: 2
+          layout: bnsh
       recurrent:
-        kind: recurrent
-        layout: bhkv
-        update: { kind: replace }
+        binding:
+          kind: recurrent
+          layout: bhkv
+          update: { kind: replace }
 ```
 
 Each cache-owning graph port binds to one cell in the appropriate group.

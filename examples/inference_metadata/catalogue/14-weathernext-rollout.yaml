@@ -236,12 +236,13 @@ pipeline:
       state_service:
         groups:
           atmosphere:
-            kind: recurrent
-            layout: bvlhw
-            update:
-              kind: replace
-            ports:
-              model:
-                atmosphere:
-                  input: atmosphere
-                  output: next_atmosphere
+            binding:
+              kind: recurrent
+              layout: bvlhw
+              update:
+                kind: replace
+              ports:
+                model:
+                  atmosphere:
+                    input: atmosphere
+                    output: next_atmosphere

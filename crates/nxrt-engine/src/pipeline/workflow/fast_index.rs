@@ -78,7 +78,7 @@ impl WorkflowFastIndex {
                 if let Some(StateUpdate::IndexedScatter {
                     write_indices_ports,
                     ..
-                }) = &group.update
+                }) = &group.binding.update
                 {
                     indexed_scatter_components.extend(write_indices_ports.keys().cloned());
                 }
@@ -93,7 +93,7 @@ impl WorkflowFastIndex {
             let mut dynamic_output_axes: HashMap<String, Vec<usize>> = HashMap::new();
             if let Some(serving) = workflow.serving.as_ref() {
                 for group in serving.state_service.groups.values() {
-                    if let Some(aliases) = group.ports.get(name) {
+                    if let Some(aliases) = group.binding.ports.get(name) {
                         for (cell_name, alias) in aliases {
                             if let Some(output) = &alias.output
                                 && let Some(state) = workflow.state.get(cell_name)
@@ -621,19 +621,20 @@ pipeline:
       state_service:
         groups:
           full_kv:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            aliasing: permitted
-            port_templates:
-              decoder:
-                - input: "past_key_values.{layer}.key"
-                  output: "present.{layer}.key"
-                  role: key
-                  contract: { dtype: float16, shape: [batch, heads, sequence, head_dim], batch_layout: { kind: request_aligned, axis: 0 } }
-                  initializer: package.state_seed
-                  recurrence: { kind: invariant }
-                  layers: { kind: range, start: 0, count: 2 }
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: permitted
+              port_templates:
+                decoder:
+                  - input: "past_key_values.{layer}.key"
+                    output: "present.{layer}.key"
+                    role: key
+                    contract: { dtype: float16, shape: [batch, heads, sequence, head_dim], batch_layout: { kind: request_aligned, axis: 0 } }
+                    initializer: package.state_seed
+                    recurrence: { kind: invariant }
+                    layers: { kind: range, start: 0, count: 2 }
     steps:
       - kind: loop
         continue_when: active

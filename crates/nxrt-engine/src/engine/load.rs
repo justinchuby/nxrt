@@ -4087,7 +4087,7 @@ mod decode_core_coverage_tests {
             metadata["pipeline"]["workflow"]["serving"]["state_service"]["groups"].as_mapping_mut()
         {
             for (_, group) in groups {
-                if let Some(ports) = group["ports"].as_mapping_mut()
+                if let Some(ports) = group["binding"]["ports"].as_mapping_mut()
                     && let Some(value) = ports.remove(serde_yaml::Value::String("decoder".into()))
                 {
                     ports.insert(serde_yaml::Value::String("actual_target".into()), value);

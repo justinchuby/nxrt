@@ -1598,6 +1598,7 @@ pub(super) fn validate_session_continuity(workflow: &WorkflowSpec, errors: &mut 
                 )),
                 Some(group) => {
                     let aliased = group
+                        .binding
                         .ports
                         .values()
                         .any(|component| component.contains_key(name));
@@ -1620,6 +1621,7 @@ pub(super) fn validate_session_continuity(workflow: &WorkflowSpec, errors: &mut 
                         && !carried.contains(name);
                     if group_is_the_carrier
                         && group
+                            .binding
                             .ports
                             .values()
                             .filter_map(|component| component.get(name))
@@ -1637,9 +1639,13 @@ pub(super) fn validate_session_continuity(workflow: &WorkflowSpec, errors: &mut 
                     if group_is_the_carrier {
                         let produced = workflow_step_produced_values(&workflow.steps);
                         for (component, alias) in
-                            group.ports.iter().filter_map(|(component, aliases)| {
-                                aliases.get(name).map(|alias| (component, alias))
-                            })
+                            group
+                                .binding
+                                .ports
+                                .iter()
+                                .filter_map(|(component, aliases)| {
+                                    aliases.get(name).map(|alias| (component, alias))
+                                })
                         {
                             match workflow_component_port_binding(
                                 &workflow.steps,

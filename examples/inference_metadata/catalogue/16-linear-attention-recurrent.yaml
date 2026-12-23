@@ -177,12 +177,13 @@ pipeline:
       state_service:
         groups:
           linear_accumulator:
-            kind: recurrent
-            layout: bhfv
-            update:
-              kind: replace
-            ports:
-              model:
-                linear_accumulator:
-                  input: accumulator
-                  output: next_accumulator
+            binding:
+              kind: recurrent
+              layout: bhfv
+              update:
+                kind: replace
+              ports:
+                model:
+                  linear_accumulator:
+                    input: accumulator
+                    output: next_accumulator

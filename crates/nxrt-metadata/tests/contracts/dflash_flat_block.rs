@@ -227,23 +227,25 @@ pipeline:
       state_service:
         groups:
           target_cache:
-            kind: full_attention
-            sequence_axis: 1
-            layout: bsh
-            update: {{ kind: append }}
             recovery: {{branch_access: allowed, coordinate_with: [draft_cache]}}
-            ports:
-              arbitrary_target_name:
-                target_cache: {{ input: past_target, output: present_target }}
+            binding:
+              kind: full_attention
+              sequence_axis: 1
+              layout: bsh
+              update: {{ kind: append }}
+              ports:
+                arbitrary_target_name:
+                  target_cache: {{ input: past_target, output: present_target }}
           draft_cache:
-            kind: full_attention
-            sequence_axis: 1
-            layout: bsh
-            update: {{ kind: append }}
             recovery: {{branch_access: allowed, coordinate_with: [target_cache]}}
-            ports:
-              arbitrary_drafter_name:
-                draft_cache: {{ input: past_draft, output: present_draft }}
+            binding:
+              kind: full_attention
+              sequence_axis: 1
+              layout: bsh
+              update: {{ kind: append }}
+              ports:
+                arbitrary_drafter_name:
+                  draft_cache: {{ input: past_draft, output: present_draft }}
 speculative:
   identity: onnx-genai.speculative
   version: "1"

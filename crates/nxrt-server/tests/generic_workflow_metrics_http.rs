@@ -238,14 +238,18 @@ fn assert_physical_trace(trace: &PhysicalTrace, widths: &[u64], past: &[u64]) {
         .0;
     let group =
         &metadata["pipeline"]["workflow"]["serving"]["state_service"]["groups"]["decoder_kv"];
-    let axis = group["sequence_axis"].as_u64().unwrap() as usize;
+    let axis = group["binding"]["sequence_axis"].as_u64().unwrap() as usize;
     let events = trace.lock().unwrap();
     assert_eq!(events.len(), widths.len());
     assert_eq!(widths.len(), past.len());
     for ((event, width), past) in events.iter().zip(widths).zip(past) {
         assert_eq!(event.component, "decoder");
         assert_eq!(event.input_shapes[sequence_port][1], *width as i64);
-        for alias in group["ports"]["decoder"].as_object().unwrap().values() {
+        for alias in group["binding"]["ports"]["decoder"]
+            .as_object()
+            .unwrap()
+            .values()
+        {
             let port = alias["input"].as_str().unwrap();
             assert_eq!(
                 event.input_shapes[port][axis], *past as i64,

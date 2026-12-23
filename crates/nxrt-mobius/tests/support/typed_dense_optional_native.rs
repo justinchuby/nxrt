@@ -312,7 +312,7 @@ fn canonical_seed_contracts(
             .groups()
             .find(|(key, _)| *key == name.as_str())
             .unwrap();
-        assert_eq!(group.update, StateUpdate::Append);
+        assert_eq!(group.binding.update, StateUpdate::Append);
         assert_eq!(group.reuse, reused);
     }
     assert_eq!(actual.reuse, reused);

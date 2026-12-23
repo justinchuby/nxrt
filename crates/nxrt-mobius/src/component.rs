@@ -429,15 +429,15 @@ impl ComponentArtifact {
                         authored.name
                     ))
                 })?;
-            if published.kind != authored.kind
+            if published.binding.kind != authored.kind
                 || published.retention != authored.retention
-                || published.compression != authored.compression
+                || published.binding.compression != authored.compression
                 || published.extension != authored.extension
-                || published.quantization != authored.quantization
-                || published.aliasing != authored.aliasing
-                || published.sequence_axis != authored.sequence_axis
-                || published.layout != authored.layout
-                || published.update != authored.update
+                || published.binding.quantization != authored.quantization
+                || published.binding.aliasing != authored.aliasing
+                || published.binding.sequence_axis != authored.sequence_axis
+                || published.binding.layout != authored.layout
+                || published.binding.update != authored.update
             {
                 return Err(invalid(format_args!(
                     "{name:?} state group {:?} disagrees with workflow kind, retention, compression, extension, quantization, layout, axis, aliasing or update",
@@ -454,7 +454,7 @@ impl ComponentArtifact {
                     published.recovery
                 )));
             }
-            let aliases = published.ports.get(name).ok_or_else(|| {
+            let aliases = published.binding.ports.get(name).ok_or_else(|| {
                 invalid(format_args!(
                     "{name:?} workflow lost port aliases for state group {:?}",
                     authored.name

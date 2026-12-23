@@ -53,13 +53,14 @@ pipeline:
       state_service:
         groups:
           cache:
-            kind: recurrent
-            layout: bnsh
-            update: {kind: replace}
             recovery: {branch_access: allowed}
-            ports:
-              target:
-                cache: {input: cache_in, output: cache_out, role: key, layer: 0}
+            binding:
+              kind: recurrent
+              layout: bnsh
+              update: {kind: replace}
+              ports:
+                target:
+                  cache: {input: cache_in, output: cache_out, role: key, layer: 0}
     steps:
     - kind: invoke
       component: proposer

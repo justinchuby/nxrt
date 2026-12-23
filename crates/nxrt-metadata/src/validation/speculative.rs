@@ -139,7 +139,7 @@ pub(super) fn validate_speculative_recurrences(
         .map(|serving| &serving.state_service.groups)
         .into_iter()
         .flat_map(|groups| groups.values())
-        .filter_map(|group| group.ports.get(&speculative.proposer))
+        .filter_map(|group| group.binding.ports.get(&speculative.proposer))
         .collect::<Vec<_>>();
     let mut states = BTreeSet::new();
     for binding in recurrent {
@@ -186,7 +186,7 @@ pub(super) fn validate_speculative_recurrences(
             None => errors.push(format!(
                 "speculative {profile} recurrent state '{}' has no state-service alias on \
                      proposer '{}'; a recurrence must resolve through \
-                     serving.state_service.groups.*.ports.{}",
+                     serving.state_service.groups.*.binding.ports.{}",
                 binding.state, speculative.proposer, speculative.proposer
             )),
             Some(alias) => {
@@ -1343,7 +1343,7 @@ pub(super) fn validate_masked_block(
         .map(|serving| &serving.state_service.groups);
     for component in [&speculative.proposer, &speculative.target] {
         for (group_name, group) in groups.into_iter().flat_map(|groups| groups.iter()) {
-            let Some(aliases) = group.ports.get(component) else {
+            let Some(aliases) = group.binding.ports.get(component) else {
                 continue;
             };
             for (cell, alias) in aliases {
@@ -1377,7 +1377,7 @@ pub(super) fn validate_masked_block(
         };
         match commit {
             MaskedBlockStateCommit::Sequence { source } => {
-                if group.sequence_axis.is_none() {
+                if group.binding.sequence_axis.is_none() {
                     errors.push(format!(
                         "Masked block fixed state '{cell}' cannot use sequence truncation; declare \
                          prefix_snapshots"
@@ -1398,7 +1398,7 @@ pub(super) fn validate_masked_block(
                 }
             }
             MaskedBlockStateCommit::PrefixSnapshots { source, axis } => {
-                if group.sequence_axis.is_some() {
+                if group.binding.sequence_axis.is_some() {
                     errors.push(format!(
                         "Masked block sequence state '{cell}' must use sequence truncation, not a \
                          second prefix-selection mechanism"

@@ -194,13 +194,13 @@ impl WorkflowExecutionObservation {
                 if let Some(serving) = &workflow.serving {
                     for group in serving.state_service.groups.values() {
                         if matches!(
-                            group.kind,
+                            group.binding.kind,
                             nxrt_metadata::StateKind::Encoder
                                 | nxrt_metadata::StateKind::CrossAttention
                         ) {
                             continue;
                         }
-                        if let Some(aliases) = group.ports.get(component) {
+                        if let Some(aliases) = group.binding.ports.get(component) {
                             for alias in aliases.values() {
                                 if let Some(output) =
                                     alias.output.as_ref().and_then(|port| outputs.get(port))
@@ -442,10 +442,13 @@ fn decoder_facts(
     let mut past = None;
     if let Some(serving) = &workflow.serving {
         for (name, group) in &serving.state_service.groups {
-            let Some(aliases) = group.ports.get(component) else {
+            let Some(aliases) = group.binding.ports.get(component) else {
                 continue;
             };
-            if matches!(group.kind, StateKind::Encoder | StateKind::CrossAttention) {
+            if matches!(
+                group.binding.kind,
+                StateKind::Encoder | StateKind::CrossAttention
+            ) {
                 continue;
             }
             let mut logical = None;
@@ -464,7 +467,7 @@ fn decoder_facts(
                     all_receipted = false;
                 }
             }
-            let valid = if let Some(lengths) = &group.logical_lengths {
+            let valid = if let Some(lengths) = &group.binding.logical_lengths {
                 let value = values.get(lengths).with_context(|| {
                     format!("state '{name}' valid-length cell '{lengths}' is unavailable")
                 })?;
@@ -485,13 +488,14 @@ fn decoder_facts(
                         .context("negative state valid length")?,
                 )
             } else if matches!(
-                group.kind,
+                group.binding.kind,
                 StateKind::FullAttention
                     | StateKind::SlidingAttention
                     | StateKind::MultiLatentAttention
-            ) && matches!(group.update, None | Some(StateUpdate::Append))
+            ) && matches!(group.binding.update, None | Some(StateUpdate::Append))
             {
                 let axis = group
+                    .binding
                     .sequence_axis
                     .with_context(|| format!("causal state '{name}' declares no sequence axis"))?;
                 let mut valid = None;
@@ -539,8 +543,8 @@ fn decoder_facts(
     for (port, _) in resolved {
         let role_known = declaration.ports.roles.contains_key(*port);
         let state_known=workflow.serving.as_ref().is_some_and(|serving|serving.state_service.groups.values().any(|group| {
-            group.ports.get(component).is_some_and(|aliases|aliases.values().any(|alias|alias.input==*port))
-            || matches!(&group.update,Some(StateUpdate::IndexedScatter{write_indices_ports,kv_length_ports,..}) if write_indices_ports.get(component).is_some_and(|name|name==port) || kv_length_ports.get(component).is_some_and(|name|name==port))
+            group.binding.ports.get(component).is_some_and(|aliases|aliases.values().any(|alias|alias.input==*port))
+            || matches!(&group.binding.update,Some(StateUpdate::IndexedScatter{write_indices_ports,kv_length_ports,..}) if write_indices_ports.get(component).is_some_and(|name|name==port) || kv_length_ports.get(component).is_some_and(|name|name==port))
         }));
         ensure!(
             role_known || state_known,
@@ -862,11 +866,12 @@ mod tests {
             .next()
             .unwrap()
             .clone();
-        let names =
-            workflow.serving.as_ref().unwrap().state_service.groups[&group_name].ports["decoder"]
-                .values()
-                .map(|alias| alias.input.clone())
-                .collect::<Vec<_>>();
+        let names = workflow.serving.as_ref().unwrap().state_service.groups[&group_name]
+            .binding
+            .ports["decoder"]
+            .values()
+            .map(|alias| alias.input.clone())
+            .collect::<Vec<_>>();
         let tokens = nxrt_model_io::Value::from_vec_i64(vec![4], &[1, 1]).unwrap();
         let capacity = nxrt_model_io::Value::from_vec_f32(vec![0.0; 16], &[1, 1, 16, 1]).unwrap();
         let mut resolved = vec![("input_ids", &tokens)];
@@ -893,9 +898,9 @@ mod tests {
                 .groups
                 .get_mut(&group_name)
                 .unwrap();
-            group.kind = kind;
-            group.update = Some(update);
-            group.logical_lengths = None;
+            group.binding.kind = kind;
+            group.binding.update = Some(update);
+            group.binding.logical_lengths = None;
             let error = decoder_facts(
                 &workflow,
                 "decoder",
@@ -920,6 +925,7 @@ mod tests {
                 .groups
                 .get_mut(&group_name)
                 .unwrap()
+                .binding
                 .logical_lengths = Some("actual.logical_context".into());
             values.insert(
                 "actual.logical_context".into(),
@@ -1015,9 +1021,9 @@ mod tests {
             .groups
             .get_mut(&group_name)
             .unwrap();
-        group.kind = StateKind::SlidingAttention;
-        group.update = Some(StateUpdate::Append);
-        group.logical_lengths = None;
+        group.binding.kind = StateKind::SlidingAttention;
+        group.binding.update = Some(StateUpdate::Append);
+        group.binding.logical_lengths = None;
         let emptied_window = nxrt_model_io::Value::from_vec_f32(Vec::new(), &[1, 1, 0, 1]).unwrap();
         let mut zero_window_inputs = vec![("input_ids", &tokens)];
         for port in &names {

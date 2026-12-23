@@ -11,7 +11,7 @@ fn with_checkpoint(adapter: &str, version: &str) -> String {
 }
 
 fn with_checkpoint_in(document: &str, adapter: &str, version: &str) -> String {
-    let marker = "            ports:";
+    let marker = "            binding:";
     let newline = if document.contains("\r\n") {
         "\r\n"
     } else {

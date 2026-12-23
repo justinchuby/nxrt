@@ -675,25 +675,27 @@ pipeline:
       state_service:
         groups:
           token_history:
-            kind: recurrent
-            layout: bt
-            update: {{ kind: replace }}
             recovery: {{branch_access: allowed, coordinate_with: [conv_history]}}
-            ports:
-              token_context:
-                token_history:
-                  input: token_history
-                  output: next_token_history
+            binding:
+              kind: recurrent
+              layout: bt
+              update: {{ kind: replace }}
+              ports:
+                token_context:
+                  token_history:
+                    input: token_history
+                    output: next_token_history
           conv_history:
-            kind: recurrent
-            layout: bch
-            update: {{ kind: replace }}
             recovery: {{branch_access: allowed}}
-            ports:
-              token_context:
-                conv_history:
-                  input: conv_history
-                  output: next_conv_history
+            binding:
+              kind: recurrent
+              layout: bch
+              update: {{ kind: replace }}
+              ports:
+                token_context:
+                  conv_history:
+                    input: conv_history
+                    output: next_conv_history
 "#,
         channels = geometry.channels(),
         context_len = geometry.context_len(),

@@ -31,8 +31,8 @@ use std::collections::BTreeMap;
 
 use crate::schema::{
     DecoderAbi, DecoderStateGroup, DecoderStateInitializer, DecoderStatePort, KvCacheLayout,
-    KvOwnership, LoopStatePair, PortRole, SequenceInputKind, StateGroupContract, StateKind,
-    StatePortRole, StateUpdate, StaticCacheIoSpec, WorkflowSpec,
+    KvOwnership, LoopStatePair, PortRole, SequenceInputKind, StateKind, StatePortRole, StateUpdate,
+    StaticCacheIoSpec, TensorStateGroup, WorkflowSpec,
 };
 
 #[derive(Clone)]
@@ -129,11 +129,12 @@ fn computed_empty_seed(
     workflow: &WorkflowSpec,
     sources: &BTreeMap<String, Option<ComputedInitializer>>,
     state: &crate::schema::WorkflowStateCell,
-    group: &crate::schema::StateGroupContract,
+    group: &crate::schema::TensorStateGroup,
 ) -> Option<DecoderStateInitializer> {
     use crate::schema::{LiteralValue, TensorDimension};
-    if group.kind != StateKind::FullAttention
+    if group.binding.kind != StateKind::FullAttention
         || group
+            .binding
             .update
             .as_ref()
             .is_some_and(|update| !matches!(update, StateUpdate::Append))
@@ -146,7 +147,7 @@ fn computed_empty_seed(
         return None;
     }
     let producer = sources.get(&state.initializer)?.as_ref()?;
-    let axis = group.sequence_axis?;
+    let axis = group.binding.sequence_axis?;
     let contract = &producer.contract;
     if !producer.empty_history
         || contract.dtype != state.contract.dtype
@@ -196,8 +197,8 @@ impl<'a> GroupPorts<'a> {
     /// Declared `layer` indices order the pairs; when a group binds at most one
     /// alias per role the index is unnecessary and map order is already the
     /// layer order.
-    fn collect(group: &'a StateGroupContract, component: &str) -> Option<Self> {
-        let bindings = group.ports.get(component)?;
+    fn collect(group: &'a TensorStateGroup, component: &str) -> Option<Self> {
+        let bindings = group.binding.ports.get(component)?;
         let mut aliases = bindings
             .iter()
             .enumerate()
@@ -253,12 +254,12 @@ pub(crate) fn is_self_attention(kind: StateKind) -> bool {
 pub(crate) fn groups_for<'a>(
     workflow: &'a WorkflowSpec,
     component: &str,
-) -> Vec<(&'a str, &'a StateGroupContract)> {
+) -> Vec<(&'a str, &'a TensorStateGroup)> {
     workflow
         .serving
         .iter()
         .flat_map(|serving| serving.state_service.groups.iter())
-        .filter(|(_, group)| group.ports.contains_key(component))
+        .filter(|(_, group)| group.binding.ports.contains_key(component))
         .map(|(name, group)| (name.as_str(), group))
         .collect()
 }
@@ -334,8 +335,8 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
         let Some(ports) = GroupPorts::collect(group, component) else {
             continue;
         };
-        if group.kind == StateKind::CompressedAttention {
-            let append = !matches!(group.update, Some(StateUpdate::Replace));
+        if group.binding.kind == StateKind::CompressedAttention {
+            let append = !matches!(group.binding.update, Some(StateUpdate::Replace));
             for (input, output) in ports.pairs() {
                 writes_attention_state = true;
                 if append {
@@ -348,23 +349,26 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
                     });
                 }
             }
-            aliasing = Some(match (aliasing, group.aliasing) {
+            aliasing = Some(match (aliasing, group.binding.aliasing) {
                 (None, declared) => declared,
                 (Some(current), declared) => strictest(current, declared),
             });
-        } else if is_self_attention(group.kind) {
+        } else if is_self_attention(group.binding.kind) {
             // A group whose update is `indexed_scatter` is a fixed-capacity
             // cache. Its buffers are fully described by the static-cache ABI, so
             // they must not *also* appear as growing past/present pairs: a
             // runtime that saw both would build a paged bridge over a buffer
             // that never grows and address it with the wrong discipline.
-            let scatter = matches!(group.update, Some(StateUpdate::IndexedScatter { .. }));
+            let scatter = matches!(
+                group.binding.update,
+                Some(StateUpdate::IndexedScatter { .. })
+            );
             for (input, output) in ports.pairs() {
                 // A pair exists only where the component writes a `present`
                 // back, which is exactly what "owns this state" means. A
                 // read-only sharer binds the group but yields no pairs.
                 writes_attention_state = true;
-                if matches!(group.update, Some(StateUpdate::Replace)) {
+                if matches!(group.binding.update, Some(StateUpdate::Replace)) {
                     state_pairs.push(LoopStatePair {
                         input: input.to_string(),
                         output: output.to_string(),
@@ -377,22 +381,22 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
             // The strictest aliasing any owning group declares governs the
             // component: a runtime may not alias one group's buffers on the
             // strength of another group's permission.
-            aliasing = Some(match (aliasing, group.aliasing) {
+            aliasing = Some(match (aliasing, group.binding.aliasing) {
                 (None, declared) => declared,
                 (Some(current), declared) => strictest(current, declared),
             });
             if kv_layout.is_none() {
-                kv_layout = named_state_kv_layout(&group.layout);
+                kv_layout = named_state_kv_layout(&group.binding.layout);
             }
             if let Some(derived) = derive_static_cache(group, component, &ports) {
                 static_cache = Some(derived);
             }
-        } else if group.kind == StateKind::CrossAttention {
+        } else if group.binding.kind == StateKind::CrossAttention {
             for (input, output) in ports.pairs() {
                 cross_kv_inputs.push(input.to_string());
                 cross_kv_outputs.push(output.to_string());
             }
-        } else if group.kind == StateKind::Recurrent {
+        } else if group.binding.kind == StateKind::Recurrent {
             for (input, output) in ports.pairs() {
                 state_pairs.push(LoopStatePair {
                     input: input.to_string(),
@@ -491,17 +495,17 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
                 .collect();
             Some(DecoderStateGroup {
                 name: (*name).to_string(),
-                kind: group.kind,
+                kind: group.binding.kind,
                 retention: group.retention,
-                compression: group.compression,
+                compression: group.binding.compression,
                 extension: group.extension.clone(),
-                sequence_axis: group.sequence_axis,
-                layout: group.layout.clone(),
-                aliasing: group.aliasing,
-                update: group.update.clone(),
+                sequence_axis: group.binding.sequence_axis,
+                layout: group.binding.layout.clone(),
+                aliasing: group.binding.aliasing,
+                update: group.binding.update.clone(),
                 reuse: group.reuse,
                 recovery: group.recovery.clone(),
-                quantization: group.quantization.clone(),
+                quantization: group.binding.quantization.clone(),
                 ports,
             })
         })
@@ -575,7 +579,7 @@ fn strictest(
 /// come from the group's own port bindings split by declared half. Nothing here
 /// reads a port's spelling.
 fn derive_static_cache(
-    group: &StateGroupContract,
+    group: &TensorStateGroup,
     component: &str,
     ports: &GroupPorts<'_>,
 ) -> Option<StaticCacheIoSpec> {
@@ -583,7 +587,7 @@ fn derive_static_cache(
         write_indices_ports,
         kv_length_ports,
         ..
-    } = group.update.as_ref()?
+    } = group.binding.update.as_ref()?
     else {
         return None;
     };

@@ -90,7 +90,7 @@ def _build(out, dest):
     service = root["serving"]["state_service"]
     group = service["groups"]["prelude_conv"]
     service["groups"] = {"prelude_conv": group}
-    port = group["port_templates"]["lm_prelude"][0]
+    port = group["binding"]["port_templates"]["lm_prelude"][0]
     port["contract"]["shape"] = ["batch", 1, 1]
     port["layers"]["indices"] = [0]
     loop = root["steps"][1]

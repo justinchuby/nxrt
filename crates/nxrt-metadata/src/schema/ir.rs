@@ -1726,24 +1726,55 @@ pub struct ServingServiceContract {
 #[serde(deny_unknown_fields)]
 pub struct StateServiceContract {
     #[serde(default)]
-    pub groups: BTreeMap<String, StateGroupContract>,
+    pub groups: BTreeMap<String, TensorStateGroup>,
 }
 
-/// One semantic group of model state sharing a kind, geometry, and graph ABI.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+/// Management facts shared by related slots. B describes the graph boundary
+/// independently of retention, reuse, recovery and portable checkpoint policy.
+/// A group is neither a physical allocation nor a transaction boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct StateGroupContract {
-    /// Semantic kind of the state in this group.
-    pub kind: StateKind,
+pub struct StateGroupContract<B> {
     /// Optional group-wide retention guarantee. Never infer eviction from a graph mask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention: Option<WindowRetention>,
-    /// Token-to-record progression shared by a compressed stream and its carries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compression: Option<CompressedRecordContract>,
     /// Required runtime service, admitted by exact identity and version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension: Option<Box<StateGroupExtension>>,
+    /// Prefix reuse and eviction semantics of this group.
+    #[serde(default)]
+    pub reuse: StateReuse,
+    /// Access policy and dependencies for coordinated recovery.
+    #[serde(default)]
+    pub recovery: StateRecovery,
+    /// The versioned checkpoint adapter through which this group's state may
+    /// leave the process portably.
+    ///
+    /// Absent means the group's state is private: it may still move between
+    /// processes, but only through a private runtime protocol that requires a
+    /// matching protocol and build on both ends (prefill/decode disaggregation,
+    /// encoder/decoder interchange). Those transfers are fast precisely because
+    /// they are not portable, and treating one as a portable export is how a
+    /// cluster silently corrupts state across a rolling upgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<StateCheckpointContract>,
+    /// The selected graph interface. No implicit tensor expansion.
+    pub binding: B,
+}
+
+/// A workflow group whose components exchange explicit state tensors.
+pub type TensorStateGroup = StateGroupContract<TensorStateBinding>;
+
+/// Observable tensor ABI. These constraints apply only to tensor ports.
+/// Device storage, packing and allocation decisions stay with the executor.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TensorStateBinding {
+    /// Semantic kind of the state in this group.
+    pub kind: StateKind,
+    /// Token-to-record progression shared by a compressed stream and its carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<CompressedRecordContract>,
     /// Axis whose extent represents logical sequence positions.
     ///
     /// Required for sequence-growing and indexed-scatter state. Fixed-size
@@ -1780,23 +1811,6 @@ pub struct StateGroupContract {
     /// Graph-visible total-length input, when the component reads one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_length: Option<String>,
-    /// Prefix reuse and eviction semantics of this group.
-    #[serde(default)]
-    pub reuse: StateReuse,
-    /// Access policy and dependencies for coordinated recovery.
-    #[serde(default)]
-    pub recovery: StateRecovery,
-    /// The versioned checkpoint adapter through which this group's state may
-    /// leave the process portably.
-    ///
-    /// Absent means the group's state is private: it may still move between
-    /// processes, but only through a private runtime protocol that requires a
-    /// matching protocol and build on both ends (prefill/decode disaggregation,
-    /// encoder/decoder interchange). Those transfers are fast precisely because
-    /// they are not portable, and treating one as a portable export is how a
-    /// cluster silently corrupts state across a rolling upgrade.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkpoint: Option<StateCheckpointContract>,
     /// Optional quantized state storage contract (e.g., FP8/INT8/INT4 KV cache
     /// storage for long-context or edge serving). Absent means the state uses
     /// the tensor contract's unquantized element dtype directly.
@@ -2127,7 +2141,7 @@ pub enum StateUpdate {
         /// Per-component input port that receives the destinations, keyed by
         /// component name.
         ///
-        /// The same class of fact as [`StateGroupContract::ports`]: which port
+        /// The same class of fact as [`TensorStateBinding::ports`]: which port
         /// of which component carries this group's ABI. A runtime cannot
         /// recover it from the step graph, because destinations are an ordinary
         /// integer vector and are shape-indistinguishable from every other
@@ -2460,15 +2474,15 @@ impl WorkflowSpec {
 
         let components = external_components.unwrap_or(&mut self.components);
 
-        // 1. Expand state_service.groups.<g>.port_templates.<component>[]
+        // 1. Expand state_service.groups.<g>.binding.port_templates.<component>[]
         if let Some(serving) = &mut self.serving {
             for (group_name, group) in &mut serving.state_service.groups {
-                let templates = std::mem::take(&mut group.port_templates);
+                let templates = std::mem::take(&mut group.binding.port_templates);
                 for (component_name, component_templates) in templates {
                     let component_exists = components.contains_key(&component_name);
                     if !component_exists {
                         return Err(format!(
-                            "state_service.groups.{group_name}.port_templates references undeclared \
+                            "state_service.groups.{group_name}.binding.port_templates references undeclared \
                              component '{component_name}'"
                         ));
                     }
@@ -2481,7 +2495,11 @@ impl WorkflowSpec {
                                     | ComponentImplementation::Graph
                             )
                     });
-                    let aliases = group.ports.entry(component_name.clone()).or_default();
+                    let aliases = group
+                        .binding
+                        .ports
+                        .entry(component_name.clone())
+                        .or_default();
                     let mut claimed_inputs: BTreeMap<String, String> = aliases
                         .iter()
                         .map(|(cell, alias)| (alias.input.clone(), cell.clone()))
@@ -2494,7 +2512,7 @@ impl WorkflowSpec {
                         .collect();
                     for (template_index, template) in component_templates.into_iter().enumerate() {
                         let path = format!(
-                            "state_service.groups.{group_name}.port_templates.{component_name}[{template_index}]"
+                            "state_service.groups.{group_name}.binding.port_templates.{component_name}[{template_index}]"
                         );
                         let layers = template.layers.resolve(&path)?;
                         let multiple = layers.len() > 1;
@@ -2672,7 +2690,7 @@ impl WorkflowSpec {
 
         fn expand_steps(
             steps: &mut [WorkflowStep],
-            serving_groups: &BTreeMap<String, StateGroupContract>,
+            serving_groups: &BTreeMap<String, TensorStateGroup>,
             group_cells: &BTreeMap<String, Vec<String>>,
         ) -> Result<(), String> {
             for step in steps {
@@ -2693,7 +2711,7 @@ impl WorkflowSpec {
                                     "workflow invoke of '{component}' references unknown state_group '{group_name}'"
                                 )
                             })?;
-                            let aliases = group.ports.get(component.as_str()).ok_or_else(|| {
+                            let aliases = group.binding.ports.get(component.as_str()).ok_or_else(|| {
                                 format!(
                                     "workflow invoke of '{component}' binds state_group '{group_name}', \
                                      but that group declares no ports for component '{component}'"
