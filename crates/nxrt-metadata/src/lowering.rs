@@ -4,7 +4,7 @@ use crate::schema::{
     EffectTransition, WorkflowBranchEffectMerge, WorkflowCarry, WorkflowLoopCarry,
     WorkflowLoopCarrySource, WorkflowLoopEffect, WorkflowNode, WorkflowSpec, WorkflowStep,
 };
-use crate::state_plan::{ResolvedStatePlan, StateCarrySourceKind, resolve_state_plan};
+use crate::state_plan::{ResolvedStatePlan, StateCarrySourceKind, resolve_with_slots};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledWorkflow {
@@ -36,11 +36,9 @@ impl CompiledWorkflow {
 pub fn compile_workflow(view: crate::WorkflowView<'_>) -> Result<CompiledWorkflow, String> {
     let resolved = view.resolved_program();
     let workflow = &resolved;
-    let state_plan = resolve_state_plan(workflow);
-    let slots = view.slot_bindings()?;
+    let state_plan = resolve_with_slots(workflow, view.resolve_slots()?);
     let mut compiler = Compiler {
         workflow,
-        slots: &slots,
         state_plan: &state_plan,
         next_token: 1,
     };
@@ -57,8 +55,9 @@ pub fn compile_workflow(view: crate::WorkflowView<'_>) -> Result<CompiledWorkflo
         domains.extend(component.effects.iter().cloned());
     }
     domains.extend(
-        workflow
-            .slot_groups
+        state_plan
+            .opaque_slots()
+            .groups()
             .values()
             .flat_map(|g| g.binding.slots.keys())
             .map(|id| format!("state:{id}")),
@@ -86,7 +85,6 @@ pub fn compile_workflow(view: crate::WorkflowView<'_>) -> Result<CompiledWorkflo
 
 struct Compiler<'a> {
     workflow: &'a WorkflowSpec,
-    slots: &'a crate::SlotBindings<'a>,
     state_plan: &'a ResolvedStatePlan,
     next_token: usize,
 }
@@ -126,22 +124,20 @@ impl Compiler<'_> {
                 }
                 // Order readers as well as writers. Effect tokens order access,
                 // only a selected successor publishes a new state version.
-                let slots = self.slots;
-                if let Some(bindings) = slots.get(component.as_str()) {
-                    for (id, binding) in bindings {
-                        if inputs.contains_key(&binding.input)
-                            || binding
-                                .successor
-                                .as_ref()
-                                .is_some_and(|p| outputs.contains_key(p))
-                        {
-                            return Err(format!(
-                                "invoke {component} also binds a managed port of slot {id} as a tensor"
-                            ));
-                        }
-                        let domain = format!("state:{id}");
-                        transitions.insert(domain.clone(), self.transition(&domain, effects)?);
+                let state_plan = self.state_plan;
+                for (id, binding) in state_plan.opaque_slots().bindings(component) {
+                    if inputs.contains_key(&binding.input)
+                        || binding
+                            .successor
+                            .as_ref()
+                            .is_some_and(|p| outputs.contains_key(p))
+                    {
+                        return Err(format!(
+                            "invoke {component} also binds a managed port of slot {id} as a tensor"
+                        ));
                     }
+                    let domain = format!("state:{id}");
+                    transitions.insert(domain.clone(), self.transition(&domain, effects)?);
                 }
                 Ok(WorkflowNode::Invoke {
                     component: component.clone(),

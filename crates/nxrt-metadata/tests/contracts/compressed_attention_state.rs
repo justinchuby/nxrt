@@ -535,13 +535,13 @@ fn compressed_records_and_carries_are_attention_state() {
         .workflow;
     let plan = resolve_state_plan(workflow);
 
-    let records = plan.group("compressed_records.0").unwrap();
+    let records = plan.tensor_group("compressed_records.0").unwrap();
     assert_eq!(
         records.binding.coordinate.unwrap().domain,
         StateCoordinateDomain::CompressedRecords
     );
     assert!(
-        plan.group("compressed_carries.0")
+        plan.tensor_group("compressed_carries.0")
             .unwrap()
             .binding
             .coordinate

@@ -32,7 +32,7 @@ impl WorkflowRuntime {
         let workflow = &self.plan.workflow;
         let plan = self.resolved_state_plan();
         let mut internal = Vec::new();
-        for (_, group) in plan.groups().filter(|(_, group)| {
+        for (_, group) in plan.tensor_groups().filter(|(_, group)| {
             group.binding.members.keys().any(|name| {
                 plan.cell(name).is_some_and(|cell| {
                     is_encoder_cell(cell) && cell.lifecycle.scope == WorkflowStateScope::Session
@@ -116,7 +116,7 @@ impl WorkflowRuntime {
         let plan = self.resolved_state_plan();
         let table = self.worker.session_state.borrow();
         let mut sources = BTreeMap::new();
-        for (name, group) in plan.groups().filter(|(_, group)| {
+        for (name, group) in plan.tensor_groups().filter(|(_, group)| {
             matches!(
                 group.binding.kind,
                 StateKind::Encoder | StateKind::CrossAttention
@@ -220,7 +220,7 @@ impl WorkflowRuntime {
             .resolved_state_plan()
             .cell(cell)
             .and_then(|cell| cell.service.as_ref())
-            .and_then(|service| self.resolved_state_plan().group(&service.group))
+            .and_then(|service| self.resolved_state_plan().tensor_group(&service.group))
             .context("encoder state cell lost its resolved source group")?;
         let axis = group
             .binding

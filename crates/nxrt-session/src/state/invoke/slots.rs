@@ -58,21 +58,108 @@ pub struct SlotResults {
     pub state: VersionPin<StateSlots>,
 }
 
+struct Candidate {
+    state: StateSlots,
+    outputs: HashMap<String, Tensor>,
+}
+
 /// Owned synchronous results stay private through cancellation and commit.
 #[must_use = "publish the complete bundle or drop to abort"]
 pub struct PendingInvocation {
     ticket: WriteTicket<StateSlots>,
-    candidate: StateSlots,
-    outputs: HashMap<String, Tensor>,
+    point: Candidate,
 }
 
 impl PendingInvocation {
     pub fn publish(self) -> Result<SlotResults> {
-        let state = self.ticket.publish_pinned(self.candidate)?;
+        self.point.publish(self.ticket)
+    }
+
+    /// Opt into retaining exact invocation boundaries under this reservation.
+    /// The first successful invocation counts against the caller's limit.
+    pub fn retain(self, limit: NonZeroUsize) -> SlotTrajectory {
+        SlotTrajectory {
+            ticket: self.ticket,
+            limit,
+            points: vec![self.point],
+        }
+    }
+}
+
+impl Candidate {
+    fn publish(self, ticket: WriteTicket<StateSlots>) -> Result<SlotResults> {
+        let state = ticket.publish_pinned(self.state)?;
         Ok(SlotResults {
             state,
             outputs: self.outputs,
         })
+    }
+}
+
+/// Exact post-invocation boundaries, each with all touched and untouched
+/// slots. No inference from tensor lengths. Dropping this object aborts the
+/// entire attempt, including every successful but unpublished invocation.
+#[must_use = "publish one retained boundary or drop to abort"]
+pub struct SlotTrajectory {
+    ticket: WriteTicket<StateSlots>,
+    limit: NonZeroUsize,
+    points: Vec<Candidate>,
+}
+
+impl SlotTrajectory {
+    pub fn cancellation(&self) -> crate::state::WriteCancellation<StateSlots> {
+        self.ticket.cancellation()
+    }
+
+    pub fn steps(&self) -> NonZeroUsize {
+        NonZeroUsize::new(self.points.len()).expect("the first point is always retained")
+    }
+
+    fn index(&self, step: NonZeroUsize) -> Result<usize> {
+        if step.get() > self.points.len() {
+            return Err(rejected(format!(
+                "requested invocation {step}, choose a retained boundary in 1..={} or drop the attempt",
+                self.steps()
+            )));
+        }
+        Ok(step.get() - 1)
+    }
+
+    /// Provisional outputs for the decision maker only. Never expose them
+    /// to consumers as committed results before publish succeeds.
+    pub fn inspect(&self, step: NonZeroUsize) -> Result<&HashMap<String, Tensor>> {
+        self.ticket.ensure_active()?;
+        Ok(&self.points[self.index(step)?].outputs)
+    }
+
+    /// Failure consumes the reservation. Even the earlier points cannot
+    /// accidentally escape after a failed provider call or budget check.
+    pub fn advance(
+        mut self,
+        next: &mut BoundInvocation,
+        tensors: &[(&str, &Tensor)],
+    ) -> Result<Self> {
+        if self.steps() >= self.limit {
+            return Err(rejected(format!(
+                "retained invocation limit {} reached, reduce the proposed sequence or reserve a larger limit",
+                self.limit
+            )));
+        }
+        self.points
+            .try_reserve(1)
+            .map_err(|e| rejected(format!("cannot retain another invocation boundary: {e}")))?;
+        let previous = &self.points.last().expect("nonempty trajectory").state;
+        let point = next.candidate(&self.ticket, previous, tensors)?;
+        self.points.push(point);
+        Ok(self)
+    }
+
+    /// Return the selected invocation's outputs only, after one epoch change.
+    pub fn publish(mut self, step: NonZeroUsize) -> Result<SlotResults> {
+        let index = self.index(step)?;
+        let point = self.points.swap_remove(index);
+        drop(self.points);
+        point.publish(self.ticket)
     }
 }
 
@@ -220,13 +307,22 @@ impl BoundInvocation {
         ticket: WriteTicket<StateSlots>,
         tensors: &[(&str, &Tensor)],
     ) -> Result<PendingInvocation> {
+        let point = self.candidate(&ticket, ticket.base().get(), tensors)?;
+        Ok(PendingInvocation { ticket, point })
+    }
+
+    fn candidate(
+        &mut self,
+        ticket: &WriteTicket<StateSlots>,
+        base: &StateSlots,
+        tensors: &[(&str, &Tensor)],
+    ) -> Result<Candidate> {
         if self.selected.is_empty() {
             return Err(rejected(
                 "read-only entrypoint, call read with a pinned version".into(),
             ));
         }
         ticket.ensure_active()?;
-        let base = ticket.base().get();
         let mut result = self.evaluate(base, tensors)?;
         ticket.ensure_active()?;
         let mut candidate = base.clone();
@@ -244,9 +340,8 @@ impl BoundInvocation {
                     .expect("resolved in evaluate") = value;
             }
         }
-        Ok(PendingInvocation {
-            ticket,
-            candidate,
+        Ok(Candidate {
+            state: candidate,
             outputs: result.tensors,
         })
     }

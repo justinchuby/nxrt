@@ -22,7 +22,9 @@ use projection::{Projection, Wider};
 mod shared_input;
 pub use shared_input::SharedStateInput;
 mod slots;
-pub use slots::{BoundInvocation, PendingInvocation, SlotBinding, SlotResults, StateSlots};
+pub use slots::{
+    BoundInvocation, PendingInvocation, SlotBinding, SlotResults, SlotTrajectory, StateSlots,
+};
 mod value;
 pub use value::{KvOwner, KvRowStore, RowAppend, StateValue, StoredKv};
 

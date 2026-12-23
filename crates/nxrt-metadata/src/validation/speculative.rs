@@ -844,28 +844,30 @@ pub(super) fn validate_speculative_rollback(
         }
         validate_speculative_recurrences(speculative, workflow, recurrent, "chained", errors);
     }
-    let declared_groups = workflow
-        .serving
-        .as_ref()
-        .map(|serving| &serving.state_service.groups);
     // The workflow names affected cells. A width N needs outcomes 0..=N.
     // Live participants may retain, select or recompute each cut differently.
     let proposal_width = speculative.max_proposal_width;
     let mut required_groups = BTreeSet::new();
     for cell_name in &speculative.rollback_state {
-        let Some(cell) = workflow.state.get(cell_name) else {
+        if let Some(cell) = workflow.state.get(cell_name) {
+            if let Some(group) = &cell.service_group {
+                required_groups.insert(group.clone());
+            }
+        } else if let Some((group, _)) = workflow
+            .slot_groups
+            .iter()
+            .find(|(_, g)| g.binding.slots.contains_key(cell_name))
+        {
+            required_groups.insert(group.clone());
+        } else {
             errors.push(format!(
                 "speculative.rollback_state references unknown workflow state '{cell_name}'"
             ));
-            continue;
-        };
-        if let Some(group) = &cell.service_group {
-            required_groups.insert(group.clone());
         }
     }
     if let Err(group) =
         crate::state_plan::recovery_closure(required_groups.iter().map(String::as_str), |name| {
-            declared_groups?.get(name).map(|g| &g.recovery)
+            workflow.group_recovery(name)
         })
     {
         errors.push(format!(
