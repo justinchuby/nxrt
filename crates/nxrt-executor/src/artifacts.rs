@@ -24,7 +24,9 @@ fn allocate_non_reusable_identity(counter: &AtomicU64, exhausted: &'static str) 
         .map_err(|_| EpError::KernelFailed(exhausted.to_string()).into())
 }
 
-fn issue_executor_instance_id() -> Result<ExecutorInstanceId> {
+/// Issue a process-unique identity for a Native session plan or an executor
+/// within it. Coordinators share the allocator but own no provider artifacts.
+pub fn issue_executor_instance_id() -> Result<ExecutorInstanceId> {
     allocate_non_reusable_identity(
         &NEXT_EXECUTOR_INSTANCE,
         "executor instance id space exhausted; refusing to wrap and create an ABA collision",

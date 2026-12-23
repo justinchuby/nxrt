@@ -90,7 +90,7 @@ impl<'a> ExternalTensorBinding<'a> {
         matches!(self.access, Access::Write(_) | Access::Host(None, _))
     }
 
-    fn memory_spec(&mut self, session: &InferenceSession) -> Result<ExternalMemorySpec> {
+    fn memory_spec(&mut self, device: nxrt_ir::DeviceId) -> Result<ExternalMemorySpec> {
         Ok(match &mut self.access {
             Access::Read(owner) => {
                 ExternalMemorySpec::dense_input(self.name, self.dtype, self.shape, *owner)
@@ -99,9 +99,7 @@ impl<'a> ExternalTensorBinding<'a> {
                 ExternalMemorySpec::dense_output(self.name, self.dtype, self.shape, *owner)
             }
             Access::Host(present, state) => {
-                if state.device() != session.device_id()
-                    || !state.layout.is_contiguous(&state.shape)
-                {
+                if state.device() != device || !state.layout.is_contiguous(&state.shape) {
                     return Err(crate::SessionError::Internal(format!(
                         "state '{}' must be contiguous and allocated on the session device",
                         self.name
@@ -152,12 +150,17 @@ impl InferenceSession {
         inputs: &[(&str, &Tensor)],
         external: &mut [ExternalTensorBinding<'_>],
     ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
+        // Refuse before requesting unique access to any caller-owned state.
+        let exec = self
+            .exec
+            .require_persistent_mut("execution with persistent device bindings/state")?;
         let mut bindings = Vec::with_capacity(external.len());
         for binding in external {
             // SAFETY: the owners remain borrowed and the caller guarantees device,
             // alignment and synchronous completion for all of these allocations.
-            let mut loan =
-                unsafe { self.device_binding_from_external_memory(binding.memory_spec(self)?) }?;
+            let mut loan = unsafe {
+                exec.device_binding_from_external_memory(binding.memory_spec(exec.device_id())?)
+            }?;
             if let Access::Host(Some(_), state) = &binding.access
                 && let Some(owner) = state.retained_host_owner()
             {
@@ -167,12 +170,7 @@ impl InferenceSession {
             }
             bindings.push(loan);
         }
-        self.exec
-            .require_persistent("execution with persistent device bindings/state")?;
-        let outputs = self
-            .exec
-            .core_mut()
-            .run_with_scoped_device_bindings(inputs, &mut bindings)?;
+        let outputs = exec.run_with_scoped_device_bindings(inputs, &mut bindings)?;
         let stats = bindings
             .iter()
             .map(|binding| binding.transfer_stats())
