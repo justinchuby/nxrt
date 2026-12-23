@@ -9827,6 +9827,103 @@ fn ordered_session_uses_compiled_host_offers_after_whole_provider_declines() {
 }
 
 #[test]
+fn ordered_session_keeps_host_region_cover_after_discrete_decline() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let nodes = graph.topological_order().unwrap();
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    for (fallback, fail_compile) in [
+        (None, false),
+        (None, true),
+        (Some(cpu_slot(3).provider), false),
+    ] {
+        let mut device = AcceleratorEp::new(vec![]);
+        device.device = DeviceId::new(DeviceType::Custom(42), 0);
+        let host_providers: Vec<_> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| {
+                let node = graph.node(id);
+                let mut host = AcceleratorEp::new(vec![]);
+                host.host_model_paths = Some(ModelPathLog::default());
+                host.host_offers = Some(vec![SourceRegionClaim {
+                    node_ids: vec![id],
+                    input_values: node.input_values().collect(),
+                    output_values: node.output_values().collect(),
+                    lowered_work: None,
+                }]);
+                host.return_host_artifact = !fail_compile || i == 0;
+                Arc::new(host)
+            })
+            .collect();
+        let order = host_providers.iter().fold(
+            crate::ExecutionProviderOrder::new(Arc::new(device)),
+            |order, host| order.then(host.clone()),
+        );
+        let built = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights(),
+            order,
+            false,
+            true,
+            fallback.clone(),
+            None,
+            &OnnxLoadLimits::default(),
+        );
+        if fail_compile {
+            let error = built
+                .err()
+                .expect("an accepted Host Compile failure is terminal");
+            assert!(
+                error.to_string().contains("recorded model source path"),
+                "{error}"
+            );
+            assert_eq!(
+                host_providers[1].compiled_host_claims.lock().unwrap().len(),
+                1
+            );
+            continue;
+        }
+        let mut session = built
+            .expect("a declined discrete candidate must not hide a complete Host region cover");
+        if let Some(fallback) = &fallback {
+            assert!(Arc::ptr_eq(session.allocation_provider(), fallback));
+            assert!(session.routing().is_none());
+            for host in &host_providers {
+                assert!(
+                    host.host_model_paths
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        } else {
+            let routes = session.routing().expect("retain the declared Host regions");
+            let [first, second] = routes.program.plan.partitions.as_slice() else {
+                panic!("expected exactly two Host regions");
+            };
+            for (i, region) in [first, second].into_iter().enumerate() {
+                assert_eq!(region.ep, EpId(i as u32 + 1));
+                assert_eq!(region.nodes, [nodes[i]]);
+                assert!(matches!(
+                    region.execution,
+                    PartitionExecution::CompiledHost(_)
+                ));
+                assert_eq!(
+                    host_providers[i].compiled_host_claims.lock().unwrap().len(),
+                    1
+                );
+            }
+        }
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [1., 0., 3., 0.]
+        );
+    }
+}
+
+#[test]
 fn ordered_host_cover_prefers_a_valid_whole_offer_over_its_fragments() {
     let mut graph = build_chain(&["Neg", "Relu", "Tanh"]);
     let nodes = graph.topological_order().unwrap();

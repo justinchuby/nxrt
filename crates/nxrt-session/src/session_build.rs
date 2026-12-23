@@ -645,6 +645,7 @@ fn build_ordered_with_policy(
             }
         }
     }
+    let primary_has_legacy_whole_fallback = primary.device_type() == DeviceType::Cuda;
     let mut use_configured_whole_fallback = false;
     if split_eligible && hetero_enabled {
         let cpu = resolve_cpu_fallback(selected.fallback_ep.as_ref())?;
@@ -657,21 +658,48 @@ fn build_ordered_with_policy(
                 provider,
             })
             .collect::<Vec<_>>();
-        if !preserve_single_opset
-            && selected.shared_weights.is_none()
-            && let Some(exec) = mixed::try_build_ordered_host_cover(
+        let compiled_host_eligible = !preserve_single_opset && selected.shared_weights.is_none();
+        let try_host_cover = |slots| {
+            mixed::try_build_ordered_host_cover(
                 &graph,
                 &weights,
-                &slots,
+                slots,
                 &cpu,
                 preparation,
                 log_growing_symbols,
                 &selected,
-            )?
-        {
+            )
+        };
+        if compiled_host_eligible && let Some(exec) = try_host_cover(&slots)? {
             return Ok(exec);
         }
-        let mixed = match crate::hetero::classify_ordered_mixed_placement(&graph, &slots, limits) {
+        let discovery = crate::hetero::classify_ordered_mixed_placement(&graph, &slots, limits);
+        if compiled_host_eligible
+            && !primary_has_legacy_whole_fallback
+            && selected.fallback_ep.is_none()
+            && selected.execution_resources.is_none()
+            && matches!(
+                &discovery,
+                Ok(PlacementDecision::SingleProvider(ep))
+                    if slots.last().is_some_and(|completion| completion.ep == *ep)
+            )
+            && slots
+                .iter()
+                .any(|slot| !slot.provider.device_id().is_host_accessible())
+        {
+            // Legacy discovery found only the completion-only CPU, which
+            // cannot win by itself. Try the Host slots before reporting the
+            // original decline, without displacing an existing fallback.
+            let hosts: Vec<_> = slots
+                .iter()
+                .filter(|slot| slot.provider.device_id().is_host_accessible())
+                .cloned()
+                .collect();
+            if let Some(exec) = try_host_cover(&hosts)? {
+                return Ok(exec);
+            }
+        }
+        let mixed = match discovery {
             Ok(PlacementDecision::Heterogeneous(plan))
                 if plan.transfers.iter().all(|transfer| {
                     (transfer.from.is_host_accessible() && transfer.to.is_host_accessible())
@@ -708,7 +736,7 @@ fn build_ordered_with_policy(
         }
     }
 
-    if primary.device_type() == DeviceType::Cuda && !use_configured_whole_fallback {
+    if primary_has_legacy_whole_fallback && !use_configured_whole_fallback {
         // Preserve the legacy CUDA placement report on whole-session fallback.
         // Going directly to the single executor also avoids the automatic
         // host-string split for graphs known to be outside the split subset.
