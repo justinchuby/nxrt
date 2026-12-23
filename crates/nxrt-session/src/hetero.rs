@@ -4807,7 +4807,7 @@ impl SessionPlan {
         let program = Arc::new(RegionProgram {
             inputs: TensorInputPlan::new(&graph),
             boundary_ports: Default::default(),
-            shared: SharedBoundaryPlan::plan(&graph, &plan, &provider_by_ep)?,
+            shared: SharedBoundaryPlan::plan(&graph, &plan, &provider_by_ep, &steps)?,
             build,
             outputs,
             first_device: steps

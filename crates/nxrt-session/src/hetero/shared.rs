@@ -1,7 +1,7 @@
 //! Physical backing for private values shared by compiled Host regions.
 use super::{
-    DataType, DeviceBuffer, EpId, ExecutionProvider, Graph, HeterogeneousPlan, ResidentValue,
-    Result, SessionError, TensorLayout, ValueId,
+    DataType, DeviceBuffer, EpId, ExecutionProvider, Graph, HeterogeneousPlan, RegionRelease,
+    RegionStep, RegionTarget, ResidentValue, Result, SessionError, TensorLayout, ValueId,
 };
 use crate::{DeviceIoBinding, PersistentInputBacking, tensor::DeviceBindingSpec};
 use nxrt_ep_api::{
@@ -104,6 +104,20 @@ struct Slot {
 }
 
 impl Slot {
+    fn new(allocator: &Arc<Allocator>, dtype: DataType, dims: &[nxrt_ir::Dim]) -> Option<Self> {
+        let shape = nxrt_ir::as_static_shape(dims)?;
+        let bytes = nxrt_ir::checked_expected_bytes(dtype, &shape)?;
+        if bytes == 0 || bytes > isize::MAX as usize || !allocator.supports(dtype, bytes) {
+            return None;
+        }
+        Some(Self {
+            allocator: allocator.clone(),
+            dtype,
+            shape,
+            bytes,
+        })
+    }
+
     fn acquire(&self, class: ResourceClass) -> Result<Option<Arc<SharedBacking>>> {
         let (storage, funding) = match self.allocator.as_ref() {
             Allocator::External { storage, funding } => (storage, funding),
@@ -191,7 +205,10 @@ pub(super) fn private_edges(
 /// Immutable allocator negotiation and geometry, ordered by source value.
 /// A second context uses this exact contract without probing providers again.
 #[derive(Default)]
-pub(super) struct SharedBoundaryPlan(Box<[(ValueId, Slot)]>);
+pub(super) struct SharedBoundaryPlan {
+    assignments: Box<[(ValueId, usize)]>,
+    slots: Box<[Slot]>,
+}
 
 /// Empty until explicit warmup. Each context owns its own aligned storage.
 #[derive(Default)]
@@ -208,43 +225,84 @@ impl SharedBoundaryPlan {
         graph: &Graph,
         plan: &HeterogeneousPlan,
         providers: &HashMap<EpId, Arc<dyn ExecutionProvider>>,
+        steps: &[RegionStep],
     ) -> Result<Self> {
         if plan.shared_host_boundaries.is_empty() {
             return Ok(Self::default());
         }
-        let mut slots = Vec::new();
+        let peers = private_edges(graph, plan);
         let mut allocators = HashMap::new();
-        for (value, (from, to)) in private_edges(graph, plan) {
-            // Managed backing belongs to the producer, so direction matters.
-            let pair = (from, to);
-            let allocator = match allocators.entry(pair) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => e.insert(
+        for &pair in peers.values() {
+            if let std::collections::hash_map::Entry::Vacant(entry) = allocators.entry(pair) {
+                entry.insert(
                     Allocator::for_pair(&providers[&pair.0], &providers[&pair.1])?.map(Arc::new),
-                ),
-            };
-            let Some(allocator) = allocator else { continue };
-            let metadata = graph.value(value);
-            let dtype = metadata.dtype();
-            let Some(shape) = nxrt_ir::as_static_shape(metadata.shape()) else {
-                continue;
-            };
-            if let Some(bytes @ 1..) = nxrt_ir::checked_expected_bytes(dtype, &shape)
-                && bytes <= isize::MAX as usize
-                && allocator.supports(dtype, bytes)
-            {
-                slots.push((
-                    value,
-                    Slot {
-                        allocator: allocator.clone(),
-                        dtype,
-                        shape,
-                        bytes,
-                    },
-                ));
+                );
             }
         }
-        Ok(Self(slots.into_boxed_slice()))
+        Ok(Self::schedule(graph, steps, &peers, |pair| {
+            allocators[&pair].as_ref()
+        }))
+    }
+
+    /// Assign outputs before retiring inputs. A reader and its writer can
+    /// never alias in the same call, even for identical storage geometry.
+    fn schedule<'a>(
+        graph: &Graph,
+        steps: &[RegionStep],
+        peers: &BTreeMap<ValueId, (EpId, EpId)>,
+        allocator: impl Fn((EpId, EpId)) -> Option<&'a Arc<Allocator>>,
+    ) -> Self {
+        if peers.is_empty() {
+            return Self::default();
+        }
+        let mut slots = Vec::new();
+        let mut assignments = BTreeMap::new();
+        let mut free = HashMap::new();
+        let key = |value| {
+            let &pair = peers.get(&value)?;
+            let port = graph.value(value);
+            Some((pair, port.dtype(), port.shape()))
+        };
+        for step in steps {
+            // A Device batch may overlap later Host work. Only a completed
+            // synchronous Host reader can recycle shared storage here.
+            if !matches!(step.runner, RegionTarget::Native(_)) {
+                continue;
+            }
+            for &value in &step.output_values {
+                let Some(geometry @ (pair, dtype, dims)) = key(value) else {
+                    continue;
+                };
+                let Some(allocator) = allocator(pair) else {
+                    continue;
+                };
+                let available = free.entry(geometry).or_insert_with(Vec::new);
+                let index = if let Some(index) = available.pop() {
+                    index
+                } else {
+                    let Some(slot) = Slot::new(allocator, dtype, dims) else {
+                        continue;
+                    };
+                    let index = slots.len();
+                    slots.push(slot);
+                    index
+                };
+                assignments.insert(value, index);
+            }
+            for &release in &step.release_after {
+                if let RegionRelease::Resident(value, owner) = release
+                    && let Some(&index) = assignments.get(&value)
+                    && let Some(geometry @ ((producer, _), _, _)) = key(value)
+                    && producer == owner
+                {
+                    free.entry(geometry).or_default().push(index);
+                }
+            }
+        }
+        Self {
+            assignments: assignments.into_iter().collect(),
+            slots: slots.into_boxed_slice(),
+        }
     }
 
     /// Stage both sets before installing either. Optional refusals leave a
@@ -257,11 +315,11 @@ impl SharedBoundaryPlan {
     ) -> Result<()> {
         let mut pending = Vec::new();
         for leases in std::iter::once(primary).chain(verify) {
-            if leases.0.len() == self.0.len() && leases.0.iter().all(Option::is_some) {
+            if leases.0.len() == self.slots.len() && leases.0.iter().all(Option::is_some) {
                 continue;
             }
-            let mut next = Vec::with_capacity(self.0.len());
-            for (index, (_, slot)) in self.0.iter().enumerate() {
+            let mut next = Vec::with_capacity(self.slots.len());
+            for (index, slot) in self.slots.iter().enumerate() {
                 next.push(match leases.0.get(index) {
                     Some(Some(backing)) => Some(backing.clone()),
                     _ => slot.acquire(ResourceClass::SessionWorkspace)?,
@@ -283,10 +341,11 @@ impl SharedBoundaryPlan {
         shape: Vec<usize>,
         owner: Arc<dyn ExecutionProvider>,
     ) -> Result<ResidentValue> {
-        let Ok(index) = self.0.binary_search_by_key(&value, |(id, _)| *id) else {
+        let Ok(position) = self.assignments.binary_search_by_key(&value, |(id, _)| *id) else {
             return ResidentValue::allocate(dtype, shape, owner);
         };
-        let slot = &self.0[index].1;
+        let index = self.assignments[position].1;
+        let slot = &self.slots[index];
         if slot.dtype != dtype || slot.shape != shape {
             return Err(SessionError::Internal(format!(
                 "shared boundary #{} expected {:?} {:?}, received {dtype:?} {shape:?}; rebuild the region plan",
@@ -363,7 +422,7 @@ mod tests {
     // SAFETY: each allocation yields a fresh CPU block without a second grant.
     unsafe impl SharedHostAllocator for Storage {
         fn supports_dtype(&self, dtype: DataType) -> bool {
-            dtype == DataType::Float32
+            matches!(dtype, DataType::Float32 | DataType::Int32)
         }
 
         fn allocate(
@@ -372,10 +431,109 @@ mod tests {
             shape: &[usize],
         ) -> nxrt_ep_api::Result<Box<dyn ExternalDeviceAllocation + Send + Sync>> {
             assert!(self.supports_dtype(dtype));
-            assert_eq!(shape, [16]);
+            assert_eq!(nxrt_ir::checked_expected_bytes(dtype, shape), Some(64));
             self.0.fetch_add(1, Ordering::Relaxed);
             Ok(Box::new(Allocation(Mutex::new(Box::new(Block([0; 64]))))))
         }
+    }
+
+    fn governed_host() -> (
+        ProcessMemoryManager,
+        Arc<dyn ExecutionProvider>,
+        ResourceFunding,
+    ) {
+        let manager = ProcessMemoryManager::new().unwrap();
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            1 << 20,
+            0,
+        )));
+        let memory = CpuMemoryResources::default()
+            .with_buffer_memory(CpuBufferMemory::governed(&manager, books).unwrap())
+            .unwrap();
+        let owner: Arc<dyn ExecutionProvider> =
+            Arc::new(CpuExecutionProvider::initialized_with_resources(memory).unwrap());
+        let funding = owner
+            .resource_domain()
+            .unwrap()
+            .funding(DeviceKey::HOST)
+            .unwrap();
+        (manager, owner, funding)
+    }
+
+    #[test]
+    fn reuse_follows_last_reader_and_exact_provider_pair_and_geometry() {
+        use super::super::{InputSource, NativeRegionId, RegionInput, plan_releases};
+        use nxrt_ir::static_shape;
+        let mut g = Graph::new();
+        let ty = DataType::Float32;
+        let [a, b, c, d, reverse] = ["a", "b", "c", "d", "reverse"]
+            .map(|name| g.create_named_value(name, ty, static_shape([16])));
+        let matrix = g.create_named_value("matrix", ty, static_shape([4, 4]));
+        let int = g.create_named_value("int", DataType::Int32, static_shape([16]));
+        let (p, q) = (EpId(0), EpId(1));
+        let mut peers: BTreeMap<_, _> = [a, b, c, d, matrix, int].map(|id| (id, (p, q))).into();
+        peers.insert(reverse, (q, p));
+        let region = |ep, reads: &[ValueId], writes: &[ValueId]| RegionStep {
+            ep,
+            input_feeds: reads
+                .iter()
+                .map(|&value| RegionInput {
+                    value,
+                    owner: peers[&value].0,
+                    source: InputSource::Resident,
+                    name: String::new(),
+                })
+                .collect(),
+            output_values: writes.to_vec(),
+            runner: RegionTarget::Native(NativeRegionId(0)),
+            release_after: Vec::new(),
+        };
+        let mut steps = [
+            region(p, &[], &[a]),
+            region(q, &[a], &[]),
+            region(p, &[a], &[b]),
+            region(q, &[b], &[reverse]),
+            region(p, &[reverse], &[matrix, int, c, d]),
+            region(q, &[matrix, int, c, d], &[]),
+        ];
+        plan_releases(&[], &mut steps);
+        let (manager, owner, funding) = governed_host();
+        let storage = Arc::new(Storage::default());
+        let allocator = Arc::new(Allocator::External {
+            storage: storage.clone(),
+            funding,
+        });
+        let plan = SharedBoundaryPlan::schedule(&g, &steps, &peers, |_| Some(&allocator));
+        let ids: BTreeMap<_, _> = plan.assignments.iter().copied().collect();
+        assert_eq!(plan.slots.len(), 5);
+        assert_ne!(
+            ids[&a], ids[&b],
+            "last reader cannot overwrite its own input"
+        );
+        assert_eq!(
+            HashSet::from([ids[&a], ids[&b]]),
+            HashSet::from([ids[&c], ids[&d]])
+        );
+        assert_eq!(ids.values().copied().collect::<HashSet<_>>().len(), 5);
+
+        let mut leases = BoundaryLeases::default();
+        plan.warmup(&mut leases, None).unwrap();
+        let acquire = |leases: &mut BoundaryLeases, id| {
+            plan.resident(leases, id, ty, vec![16], owner.clone())
+        };
+        let first = acquire(&mut leases, a).unwrap();
+        let address = first.buffer().as_ptr();
+        let next = if ids[&a] == ids[&c] { c } else { d };
+        assert!(acquire(&mut leases, next).is_err());
+        first.release().unwrap();
+        let reused = acquire(&mut leases, next).unwrap();
+        assert_eq!(reused.buffer().as_ptr(), address);
+        reused.release().unwrap();
+        assert_eq!(storage.0.load(Ordering::Relaxed), 5);
+        drop(leases);
+        assert_eq!(manager.process_used(nxrt_memory_api::Tier::Host), 0);
     }
 
     #[cfg(unix)]
@@ -410,7 +568,10 @@ mod tests {
             bytes: page,
         };
         let a = ValueId(1);
-        let plan = SharedBoundaryPlan(Box::new([(a, slot())]));
+        let plan = SharedBoundaryPlan {
+            assignments: Box::new([(a, 0)]),
+            slots: Box::new([slot()]),
+        };
         let mut first = BoundaryLeases::default();
         let mut second = BoundaryLeases::default();
         let mut third = BoundaryLeases::default();
@@ -446,23 +607,7 @@ mod tests {
 
     #[test]
     fn prepared_boundary_reuses_one_address_only_after_release() {
-        let manager = ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
-            DeviceKey::HOST,
-            0,
-            1 << 20,
-            0,
-        )));
-        let memory = CpuMemoryResources::default()
-            .with_buffer_memory(CpuBufferMemory::governed(&manager, books).unwrap())
-            .unwrap();
-        let owner: Arc<dyn ExecutionProvider> =
-            Arc::new(CpuExecutionProvider::initialized_with_resources(memory).unwrap());
-        let funding = owner
-            .resource_domain()
-            .unwrap()
-            .funding(DeviceKey::HOST)
-            .unwrap();
+        let (manager, owner, funding) = governed_host();
         let pressure = funding
             .reserve(ResourceClass::SessionWorkspace, (1 << 20) - 64)
             .unwrap();
@@ -478,7 +623,10 @@ mod tests {
             shape: vec![16],
             bytes: 64,
         };
-        let plan = SharedBoundaryPlan(Box::new([(value, slot)]));
+        let plan = SharedBoundaryPlan {
+            assignments: Box::new([(value, 0)]),
+            slots: Box::new([slot]),
+        };
         let mut slots = BoundaryLeases::default();
         let mut verify = BoundaryLeases::default();
         // The optional external allocator can fund only the primary.

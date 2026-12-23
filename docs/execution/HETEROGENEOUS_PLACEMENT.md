@@ -538,12 +538,16 @@ storage. An unavailable optional grant also leaves the ordinary path intact.
 
 A fresh shared allocation holds a step workspace grant through its last
 reader. Explicit session warmup can instead retain a fixed allocation and
-one session workspace grant per eligible value and execution context.
+one session workspace grant per physical slot and execution context.
+The planner reuses a slot only after the last synchronous reader releases
+the producer's allocation. Both values must have the same ordered provider
+pair, dtype and static shape. A region receives all its outputs before it
+releases inputs. An overlapping Device submission cannot retire a Host slot.
 The program negotiates allocator and geometry once. Decode and verification
 keep independent leases whether verification is enabled before or after
 warmup. A later warmup retries missing grants and preserves retained addresses.
 An allocation error unwinds both sets of new leases. An optional budget
-refusal leaves only that port without a lease. A new writer requires
+refusal leaves only that slot without a lease. A new writer requires
 exclusive access. A failed run never publishes the private bytes. A shared
 Host address alone does not guarantee direct GPU binding. The backend can
 still stage an incompatible layout.
