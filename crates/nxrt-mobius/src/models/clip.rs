@@ -133,8 +133,12 @@ pub struct ResamplerWeights {
 
 #[derive(Clone, Debug)]
 pub enum VisionProjector {
-    /// Affine classifier over the final class token, not over raster patches.
-    ClassTokenLinear(LinearWeights),
+    /// Return the complete final token sequence, including any class token.
+    EncoderTokens,
+    Classifier {
+        pooling: ClassifierPooling,
+        projection: LinearWeights,
+    },
     /// Two-layer MLP with optional spatial patch merging (pixel-unshuffle) and optional pre-norm.
     /// Covers CLIP/LLaVA, Phi4, Janus-Pro, InternVL, Qwen2VL, Qwen2.5VL, Qwen3VL, LFM2, LFM3VL,
     /// D1-Omni, GLM4V/5V, KimiVL/K2.5, HunyuanVL, PaddleOCR, DotsOCR, DeepSeek4V, Nemotron-VL,
@@ -204,6 +208,12 @@ pub enum VisionProjector {
         second: LinearWeights,
         activation: Activation,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassifierPooling {
+    ClassToken,
+    ClassAndMeanPatches,
 }
 
 #[derive(Clone, Debug)]
@@ -616,17 +626,31 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
     let trunk_out_width = d.hidden * tap_mult;
 
     let (output_tokens, projected) = match &d.projector {
-        VisionProjector::ClassTokenLinear(projection) => {
+        VisionProjector::EncoderTokens => (positions, trunk_out_width),
+        VisionProjector::Classifier {
+            pooling,
+            projection,
+        } => {
             require(
                 "classifier",
                 has_cls,
                 "class-token classification requires a declared class token",
             )?;
             let (labels, input) = validate_linear(&d, projection, &mut used)?;
+            let pooled_width = if *pooling == ClassifierPooling::ClassAndMeanPatches {
+                trunk_out_width.checked_mul(2).ok_or_else(|| {
+                    bad(
+                        "classifier",
+                        "pooled width overflows; restore the original vision geometry",
+                    )
+                })?
+            } else {
+                trunk_out_width
+            };
             require(
                 "classifier",
-                input == trunk_out_width && labels > 0,
-                "classifier must map the final class-token width to a positive label count",
+                input == pooled_width && labels > 0,
+                "classifier must map its pooled feature width to a positive label count",
             )?;
             (1, labels)
         }
@@ -2153,8 +2177,10 @@ enum AvgPoolProj {
 
 #[derive(Clone)]
 enum ProjectorModule {
-    ClassTokenLinear {
+    EncoderTokens,
+    Classifier {
         index: i64,
+        pooling: ClassifierPooling,
         projection: Linear,
     },
     Mlp {
@@ -2241,14 +2267,8 @@ impl ProjectorModule {
         runtime_merged_grid: Option<&RuntimeGrid>,
     ) -> Result<Value> {
         match self {
-            Self::ClassTokenLinear { index, projection } => {
-                let cls = op.onnx(
-                    "Gather",
-                    &[Input::Value(&x), Input::I64(*index)],
-                    &[("axis", Attribute::Int(1))],
-                )?;
-                projection.forward(op, cls)
-            }
+            Self::EncoderTokens => Ok(x),
+            Self::Classifier { projection, .. } => projection.forward(op, x),
             Self::Mlp {
                 pre_norm,
                 mlp,
@@ -2664,12 +2684,17 @@ impl ClipModel {
         let in_channels = d.hidden * tap_mult;
 
         let projector = match &d.projector {
-            VisionProjector::ClassTokenLinear(projection) => ProjectorModule::ClassTokenLinear {
+            VisionProjector::EncoderTokens => ProjectorModule::EncoderTokens,
+            VisionProjector::Classifier {
+                pooling,
+                projection,
+            } => ProjectorModule::Classifier {
                 index: if matches!(d.class_token, ClassTokenPlacement::Suffix(_)) {
                     -1
                 } else {
                     0
                 },
+                pooling: *pooling,
                 projection: affine_module(d, projection)?,
             },
             VisionProjector::Mlp {
@@ -3165,16 +3190,34 @@ impl ClipModel {
             }
             _ => None,
         };
-        let mut projected = self.projector.forward(
-            op,
-            if matches!(self.projector, ProjectorModule::ClassTokenLinear { .. }) {
-                features.encoder_features.clone()
-            } else {
-                features.patch_features.clone()
-            },
-            self.encoder.grid,
-            merged.as_ref(),
-        )?;
+        let projector_input = match &self.projector {
+            ProjectorModule::EncoderTokens => features.encoder_features.clone(),
+            ProjectorModule::Classifier { index, pooling, .. } => {
+                let cls = op.onnx(
+                    "Gather",
+                    &[Input::Value(&features.encoder_features), Input::I64(*index)],
+                    &[("axis", Attribute::Int(1))],
+                )?;
+                if *pooling == ClassifierPooling::ClassAndMeanPatches {
+                    let mean = op.onnx(
+                        "ReduceMean",
+                        &[Input::Value(&features.patch_features), Input::Ints(&[1])],
+                        &[("keepdims", Attribute::Int(0))],
+                    )?;
+                    op.onnx(
+                        "Concat",
+                        &[(&cls).into(), (&mean).into()],
+                        &[("axis", Attribute::Int(1))],
+                    )?
+                } else {
+                    cls
+                }
+            }
+            _ => features.patch_features.clone(),
+        };
+        let mut projected =
+            self.projector
+                .forward(op, projector_input, self.encoder.grid, merged.as_ref())?;
         if let Some(separator) = &self.row_break {
             let ProjectorModule::PatchMergerMlp { spatial_merge, .. } = &self.projector else {
                 return Err(bad("row separator", "requires a spatial patch-merger MLP"));
@@ -3303,13 +3346,15 @@ impl VisionTask {
             .then(|| RuntimeGrid::from_pixels(&mut op, &input, model.encoder.patch_size))
             .transpose()?;
         let features = model.forward_with_grid(&mut op, input, grid.as_ref())?;
-        let projected = graph
-            .ops()
-            .reshape_to(&features.image_features, &[-1, model.projected as i64])?;
-        let output = if matches!(model.projector, ProjectorModule::ClassTokenLinear { .. }) {
-            "logits"
-        } else {
-            "image_features"
+        let (output, projected) = match &model.projector {
+            ProjectorModule::EncoderTokens => ("hidden_states", features.image_features),
+            ProjectorModule::Classifier { .. } => ("logits", features.image_features),
+            _ => (
+                "image_features",
+                graph
+                    .ops()
+                    .reshape_to(&features.image_features, &[-1, model.projected as i64])?,
+            ),
         };
         graph.output(output, &projected)?;
         if self.observations {

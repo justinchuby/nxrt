@@ -7,6 +7,8 @@ use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
 #[path = "support/albert_native.rs"]
 mod albert;
+#[path = "support/dinov2_native.rs"]
+mod dinov2;
 #[path = "support/masked_lm_native.rs"]
 mod masked_lm;
 #[path = "support/modernbert_native.rs"]
@@ -431,7 +433,12 @@ fn reference_blocks_with_layout(
                         }
                     }
                 }
-                let branch = linear(weights, &role("attention.output.dense"), &attended);
+                let mut branch = linear(weights, &role("attention.output.dense"), &attended);
+                if let Some(scale) = weights.get(&role("ls1")) {
+                    for (value, factor) in branch.iter_mut().zip(&scale.values) {
+                        *value *= factor;
+                    }
+                }
                 let residual = add(&state[token], &branch);
                 if pre_norm {
                     residual
@@ -459,7 +466,12 @@ fn reference_blocks_with_layout(
                 for value in &mut hidden {
                     *value = activation(*value);
                 }
-                let branch = linear(weights, &role("output.dense"), &hidden);
+                let mut branch = linear(weights, &role("output.dense"), &hidden);
+                if let Some(scale) = weights.get(&role("ls2")) {
+                    for (value, factor) in branch.iter_mut().zip(&scale.values) {
+                        *value *= factor;
+                    }
+                }
                 let residual = add(x, &branch);
                 if pre_norm {
                     residual

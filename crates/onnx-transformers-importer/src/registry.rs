@@ -9,7 +9,7 @@ use crate::{
     bloom, falcon, gpt, gpt_neo, gpt_neox, mpt, opt,
     resolver::PreparedDecoder,
     t5::{self, PreparedEncoderDecoder},
-    vision::{PreparedVisionClassifier, vit},
+    vision::{PreparedVision, VisionKind, dinov2, vit},
 };
 use anyhow::Result;
 use nxrt_mobius::models::dense::RotaryLayout;
@@ -453,11 +453,12 @@ pub(crate) fn causal_prepare(model_type: &str) -> Option<CausalPrepare> {
         .map(|(_, prepare)| *prepare)
 }
 
-type VisionPrepare = fn(&[u8]) -> Result<PreparedVisionClassifier>;
-const IMAGE_CLASSIFIERS: &[(&str, VisionPrepare)] = &[("vit", vit::prepare)];
+type VisionPrepare = fn(&[u8], VisionKind) -> Result<PreparedVision>;
+const VISION_PREPARERS: &[(&str, VisionPrepare)] =
+    &[("vit", vit::prepare), ("dinov2", dinov2::prepare)];
 
-pub(crate) fn image_classifier(model_type: &str) -> Option<VisionPrepare> {
-    IMAGE_CLASSIFIERS
+pub(crate) fn vision_prepare(model_type: &str) -> Option<VisionPrepare> {
+    VISION_PREPARERS
         .iter()
         .find(|(key, _)| *key == model_type)
         .map(|(_, prepare)| *prepare)

@@ -7,13 +7,13 @@ use onnx_transformers_importer::{ImportOptions, import_image_classification_chec
 use serde_json::json;
 use std::sync::Arc;
 
-const IMAGE: usize = 4;
-const PATCH: usize = 2;
-const CHANNELS: usize = 3;
-const POSITIONS: usize = 5;
-const LABELS: usize = 3;
+pub(super) const IMAGE: usize = 4;
+pub(super) const PATCH: usize = 2;
+pub(super) const CHANNELS: usize = 3;
+pub(super) const POSITIONS: usize = 5;
+pub(super) const LABELS: usize = 3;
 
-fn fixture(qkv_bias: bool) -> Weights {
+pub(super) fn fixture(qkv_bias: bool) -> Weights {
     let mut w = weights();
     w.retain(|name, _| name.starts_with("encoder.layer."));
     if !qkv_bias {
@@ -82,7 +82,7 @@ fn source_name(name: &str, current: bool) -> Option<String> {
     }
 }
 
-fn reference(w: &Weights, pixels: &[f32]) -> Vec<f32> {
+pub(super) fn reference_tokens(w: &Weights, pixels: &[f32]) -> Vec<Vec<f32>> {
     let positions = &w["positions"].values;
     let cls = w["cls"]
         .values
@@ -121,7 +121,9 @@ fn reference(w: &Weights, pixels: &[f32]) -> Vec<f32> {
         (gelu_exact, |_, _, _| 0.),
         true,
     );
-    linear(w, "classifier", &norm(w, "final_norm", &rows[0], EPSILON))
+    rows.iter()
+        .map(|x| norm(w, "final_norm", x, EPSILON))
+        .collect()
 }
 
 #[test]
@@ -188,7 +190,11 @@ fn vit_preserves_patch_coordinates_and_classifies_the_final_cls_token() {
                     .is_some()
             );
         }
-        let expected = reference(&weights, &pixels);
+        let expected = linear(
+            &weights,
+            "classifier",
+            &reference_tokens(&weights, &pixels)[0],
+        );
         let input = Tensor::from_f32(&shape, &pixels).unwrap();
         for opt in ["none", "all"] {
             let mut runtime = InferenceSession::builder()
