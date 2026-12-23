@@ -1,4 +1,4 @@
-"""Check the three graphs emitted by the Mobius state_kv example with ONNX 1.24."""
+"""Check Mobius state_kv graphs and an independent Attention control with ONNX 1.24."""
 
 from __future__ import annotations
 
@@ -94,8 +94,20 @@ def verify(directory: Path, vectors: Path | None) -> None:
     assert {n.op_type for n in explicit.graph.node if n.domain == DOMAIN} == {
         "KVImport", "KVAppend", "KVAttention", "KVExport"
     }
-    for variant in ("explicit", "portable", "expanded"):
-        model = onnx.load(directory / f"{variant}.onnx")
+    for variant in ("explicit", "portable", "expanded", "direct"):
+        if variant == "direct":
+            # Independent control using the same public ABI. Do not infer
+            # equivalence of arbitrary Concat graphs from this fixture.
+            model = onnx.load(directory / "portable.onnx")
+            del model.graph.node[:]
+            model.graph.node.append(onnx.helper.make_node(
+                "Attention",
+                ["query", "key", "value", "", "past_key_values.0.key", "past_key_values.0.value"],
+                [port.name for port in model.graph.output],
+                is_causal=0,
+            ))
+        else:
+            model = onnx.load(directory / f"{variant}.onnx")
         if variant == "explicit":
             runner = ReferenceEvaluator(model, new_ops=[KVImport, KVAppend, KVExport, KVAttention])
         else:

@@ -56,8 +56,8 @@ ExperimentalV1                          |
   successor or unproven writer declines the request. Before dispatch, each
   pair is checked against its own capacity. Other tensor computation remains
   intact. Use `nxrt_ir::state::recognize_kv` to probe without consuming the graph.
-  This recognizes either paired Concats feeding full Attention or a single
-  noncausal Attention with both past inputs and both present outputs.
+  This recognizes chains of paired Concats, with or without a full Attention
+  reader, and noncausal Attention with both past inputs and both present outputs.
   The latter keeps the fused source node while describing the same two logical
   operations. Causal masking, score outputs and custom scales require separate
   proofs. A miss leaves ordinary execution available. Names never establish identity.
@@ -198,12 +198,13 @@ uv run --no-project --with onnx==1.24.0 python scripts/verify_state_kv.py target
 ```
 
 The Rust suite checks branches, invalid inputs and retries on Native CPU.
-ONNX checks all three files structurally. NXRT owns custom schema validation.
-The Python check uses strict shape inference on both standard files. ONNX
-ReferenceEvaluator runs all three models, using local Python operators for
-the experimental one. It checks five steps against a separate FP64 NumPy
+Python adds a fourth control graph using standard Attention's past and
+present ports directly. ONNX checks all four graphs structurally and runs
+strict shape inference on the three standard graphs. NXRT owns custom
+schema validation. ONNX ReferenceEvaluator runs all four models using
+local Python operators for the experimental one. It checks five steps against a separate FP64 NumPy
 reference, then verifies explicit capacity rejection. The optional vectors
-directory contains three ONNX backend-test cases with five datasets each.
+directory contains four ONNX backend-test cases with five datasets each.
 The Python operators illustrate execution on this fixture. The full version,
 type and binding checks live in NXRT.
 K and V must match exactly. Context uses absolute and relative tolerance 2e-5.

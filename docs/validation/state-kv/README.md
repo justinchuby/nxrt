@@ -61,6 +61,25 @@ export NXRT_ML_DRIFT_BACKEND_LIBRARY="$DRIFT/libnxrt_drift_metal.dylib"
     "$DRIFT/libnxrt_ep_drift_plugin.dylib"
 ```
 
+### Does folding the two appends save a transfer?
+
+The independent control in `scripts/verify_state_kv.py` replaces the entire
+example with one standard noncausal Attention using its past and present
+ports. Run the debug probe with `backend/test_kv_direct/model.onnx`, one
+warm iteration and the same tracing options. CPU and exclusive Drift Metal
+both passed. Both traced Metal calls repacked 356 input bytes and staged
+364 output bytes for a host copy. Neither reported any KV reuse. The graph
+still submitted three command buffers. The expanded graph of the same
+shape wrote those 364 bytes directly.
+
+The probe deliberately reuses a 15-row input, so a 17-row output cannot be
+reused as its next input. This isolates the cost of staging when reuse
+misses. It does not measure a steady stream of cache hits. Drift's
+[boundary pairs](../../../crates/nxrt-ep-drift/src/drift/graph.rs) retain
+staged Attention outputs for possible reuse after an exact byte comparison.
+This is different from removing a device-side layout conversion. Keep the
+ordinary Concat expansion available without forcing additional staging.
+
 ## CPU to Metal to CPU handoff
 
 The [handoff example](../../../crates/nxrt-mobius/examples/state_kv_probe/handoff.rs)
@@ -135,7 +154,7 @@ Run the [example and vector generator](../../architecture/STATE_OPERATORS.md#rep
 Each directory contains a model and five datasets ordered by graph input
 and output. Use the same inputs for each model. Expected outputs come from
 a separate FP64 softmax reference rounded to FP32. The explicit model
-requires the supplied Python operators or an implementing runtime. Both
+requires the supplied Python operators or an implementing runtime. All three
 standard models run with the stock ONNX reference evaluator. Shape checks
 on standard models cannot enforce a caller's maximum history length.
 
