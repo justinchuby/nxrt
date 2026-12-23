@@ -224,12 +224,33 @@ the actual scratch requests and keep the resulting loans. After fencing each
 subsequent dispatch, it can reuse those same loans without guessing scratch
 sizes from source operators. The observed workspace is not guaranteed for
 different geometry or value-dependent requests.
+The caller can also recover an output's original allocation after completion.
+Recovery fails without consuming the resident if a prepared or submitted
+reader still owns it. A completed input can likewise be reclaimed and
+refilled on the exact runtime without changing its Device address. Refill
+is a synchronous Host upload outside capture, not part of graph replay.
 Enqueue does not allocate Device backing, stage tensors, or flush the stream
 in the Native bridge; the caller explicitly finishes the submission before
 using any output. An undersized workspace fails rather than falling back to
 allocation. An abandoned submission or unproven fence quarantines the
-runtime and retains all in-flight owners. This is not capture admission or
-ordinary mixed-session scheduling.
+runtime and retains all in-flight owners. A caller that can certify same-stream
+ordering and independent in-flight lifetimes for its compiled kernels can
+submit prebound calls on the exact same stream with `run_dispatches`. A call
+can borrow an earlier output as immutable Device input within that sequence
+when the source and destination port metadata match exactly. The bridge
+enqueues in order and fences once. It stops before submitting a consumer if
+the producer fails or does not acquire all its outputs. No output is published
+unless the whole sequence succeeds. This is not capture admission or ordinary
+mixed-session scheduling.
+
+`run_certified_dispatches` admits the same sequence without a caller override.
+It uses the size-negotiated `CAP_ORDERED_DEVICE_COMPUTE_V1` callback from the
+pinned image to check every live `ComputeInfo` on the exact native stream.
+The host limits this route to prebound, static strict Device invocations.
+A missing or declined certificate leaves all preparations usable with
+individual fences. A certified call needs no host-provided Device scratch.
+The certificate does not promise that backend initialization never synchronizes.
+It is independent of Compile-batch ownership and capture support.
 
 An explicitly trusted plugin that supports successive independent `Compile`
 calls on the same EP can compile selected disjoint regions into one Device

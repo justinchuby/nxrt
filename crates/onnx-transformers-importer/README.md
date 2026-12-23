@@ -310,6 +310,19 @@ All profiles return Float32 `hidden_states`. As with the decoder importer, an
 original Float32 checkpoint requires an explicit `dtype` or `torch_dtype`
 declaration.
 
+FNet supports features, masked-language logits, and sequence, token and
+span prediction. It takes `input_ids` and `token_type_ids` without an
+attention mask: all positions, including padding, participate in the
+two-axis Fourier transform. The graph uses standard `DFT`, then selects
+the real part before the original residual normalization.
+
+The convolution-free DeBERTa-v2/v3 profile supports features, masked-language
+logits and sequence, token and span classification. It retains the original
+relative embeddings and uses standard ONNX operations for content-to-position
+and position-to-content attention, including signed logarithmic buckets.
+Its attention mask covers both queries and keys. This profile requires
+unprojected word embeddings, no segment table, and matching per-head widths.
+
 XLM-RoBERTa-XL and RoBERTa-PreLayerNorm normalize before attention and
 feed-forward branches and after the last encoder layer. RoBERTa-PreLayerNorm
 also preserves its original embedding LayerNorm.
@@ -370,11 +383,14 @@ include pooler and sentence weights even when declared as `BertForMaskedLM`.
 The importer preserves the original affine pair and omits the unused head
 for masked-language logits or features.
 
-`import_bert_pretraining_checkpoint` supports `BertForPreTraining` and
-`MegatronBertForPreTraining`, returning `prediction_logits` followed by
-`seq_relationship_logits`. `import_next_sentence_prediction_checkpoint`
+`import_bert_pretraining_checkpoint` supports `BertForPreTraining`,
+`MegatronBertForPreTraining`, and `FNetForPreTraining`. It returns
+`prediction_logits` followed by `seq_relationship_logits`.
+`import_next_sentence_prediction_checkpoint`
 returns only the raw `[1, 2]` sentence logits from a pretraining checkpoint
 or the corresponding `ForNextSentencePrediction` class.
+`import_albert_pretraining_checkpoint` supports `AlbertForPreTraining` and
+returns `prediction_logits` followed by the raw `[1, 2]` `sop_logits`.
 
 `import_sequence_classification_checkpoint` selects raw `[1, num_labels]`
 `logits` for the supported `ForSequenceClassification` architectures. It
@@ -383,7 +399,7 @@ projection, and validates the checkpoint's label count and index mappings.
 ALBERT uses its original pooler followed by tanh.
 
 `import_token_classification_checkpoint` selects `ForTokenClassification`
-checkpoints for ALBERT, BERT, MegatronBERT, DistilBERT, ELECTRA, RemBERT,
+checkpoints for ALBERT, BERT, MegatronBERT, DistilBERT, ELECTRA, RemBERT, MPNet,
 RoBERTa (including PreLayerNorm), XLM-R, XLM-R XL, CamemBERT, and Data2VecText.
 It applies the original classifier
 directly to each encoder row and returns raw Float32 `[1, sequence, num_labels]`

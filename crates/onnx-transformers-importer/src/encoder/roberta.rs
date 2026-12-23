@@ -1,8 +1,8 @@
 use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
     absolute::{
-        AbsoluteEncoder, AbsoluteNormalization, BERT_LAYERS, LayerRoles, hidden_states_head, omit,
-        qualified,
+        AbsoluteEncoder, AbsoluteNormalization, BERT_LAYERS, LayerLayout, LayerRoles,
+        hidden_states_head, omit, qualified,
     },
     checkpoint_head,
     classification::{ClassifierRoles, span_prediction, task_labels, token_classifier},
@@ -284,7 +284,6 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
             hidden,
             intermediate: config.intermediate_size,
             layers: config.num_hidden_layers,
-            heads: config.num_attention_heads,
             vocab,
             positions: config.max_position_embeddings,
             context,
@@ -292,8 +291,14 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
             epsilon: config.layer_norm_eps,
             activation,
         };
-        let model =
-            encoder.definition(source, dtype, profile.layers, |roles, prefix, embedding| {
+        let model = encoder.definition(
+            source,
+            dtype,
+            LayerLayout::Attention {
+                roles: profile.layers,
+                heads: config.num_attention_heads,
+            },
+            |roles, prefix, embedding| {
                 if task == EncoderTask::MaskedLanguage {
                     return HEAD.bind(
                         roles,
@@ -330,7 +335,8 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
                     HEAD.omit(roles, &encoder)?;
                 }
                 Ok(hidden_states_head(hidden))
-            })?;
+            },
+        )?;
         Ok((
             model,
             EncoderPositions::PaddingOffset {

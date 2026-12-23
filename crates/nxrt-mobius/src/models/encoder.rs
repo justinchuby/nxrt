@@ -1,6 +1,10 @@
 //! Shared non-causal bidirectional encoder, T5 encoder-decoder, and masked
 //! diffusion Transformer builders. All weights and geometry arrive as explicit
 //! typed definitions; container frontends supply already interpreted roles.
+mod disentangled;
+
+pub use disentangled::{DisentangledPosition, RelativeProjection};
+
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -83,6 +87,7 @@ pub enum EncoderPosEncoding {
         layout: RotaryLayout,
         rotate_value: bool,
     },
+    Disentangled(Box<DisentangledPosition>),
     SymmetricAlibi {
         max_bias: f32,
     },
@@ -159,6 +164,27 @@ pub struct EncoderLayerDefinition {
 }
 
 #[derive(Clone, Debug)]
+pub enum EncoderLayer {
+    Attention(Box<EncoderLayerDefinition>),
+    Fourier(Box<FourierEncoderLayer>),
+}
+
+impl From<EncoderLayerDefinition> for EncoderLayer {
+    fn from(layer: EncoderLayerDefinition) -> Self {
+        Self::Attention(Box::new(layer))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FourierEncoderLayer {
+    pub mix_norm: NormSpec,
+    pub up: LinearWeights,
+    pub down: LinearWeights,
+    pub activation: Activation,
+    pub output_norm: NormSpec,
+}
+
+#[derive(Clone, Debug)]
 pub struct PerLayerEmbedInput {
     pub model_proj: LinearWeights,
     pub proj_norm: NormSpec,
@@ -176,7 +202,7 @@ pub enum EncoderHead {
     /// Emit per-token vocabulary logits after the checkpoint's masked-language transform.
     MaskedLanguageModel(Box<MaskedLanguageHead>),
     /// Emit both per-token vocabulary logits and the first-token sentence relationship logits.
-    BertPretraining(Box<BertPretrainingHead>),
+    Pretraining(Box<EncoderPretrainingHead>),
     /// Emit one vector of raw scores from the first token of the sequence.
     SequenceClassification(Box<SequenceClassificationHead>),
     /// Apply a task-selected projection, optionally after a normalized transform.
@@ -199,9 +225,25 @@ pub struct MaskedLanguageHead {
 }
 
 #[derive(Clone, Debug)]
-pub struct BertPretrainingHead {
+pub struct EncoderPretrainingHead {
     pub masked: MaskedLanguageHead,
     pub sentence: SequenceClassificationHead,
+    pub objective: SentenceObjective,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SentenceObjective {
+    NextSentence,
+    SentenceOrder,
+}
+
+impl SentenceObjective {
+    fn output_name(self) -> &'static str {
+        match self {
+            Self::NextSentence => "seq_relationship_logits",
+            Self::SentenceOrder => "sop_logits",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -297,9 +339,11 @@ pub struct EncoderDefinition {
     pub token_types: Option<String>,
     pub position_embedding: Option<String>,
     pub embedding_norm: Option<NormSpec>,
+    /// Apply the numeric input mask to normalized embedding rows before the first layer.
+    pub mask_embeddings: bool,
     pub norm_placement: EncoderNormPlacement,
     pub per_layer_input: Option<PerLayerEmbedInput>,
-    pub layers: Vec<EncoderLayerDefinition>,
+    pub layers: Vec<EncoderLayer>,
     pub final_norm: Option<NormSpec>,
     pub head: EncoderHead,
     pub pooling: EncoderPooling,
@@ -440,6 +484,48 @@ impl NonCausalEncoder {
         let x = self.make_linear(&transform.dense)?.forward(op, x)?;
         let x = transform.activation.forward(op, x)?;
         self.apply_norm(op, &transform.norm, x)
+    }
+
+    fn encoder_attention_output(
+        &self,
+        op: &mut OpBuilder<'_>,
+        layer: &EncoderLayerDefinition,
+        ctx: Value,
+    ) -> Result<Value> {
+        let ctx = op.transpose(&ctx, &[0, 2, 1, 3])?;
+        let ctx = op.reshape_to(&ctx, &[1, -1, (layer.heads * layer.head_width) as i64])?;
+        self.make_linear(&layer.attn_out)?.forward(op, ctx)
+    }
+
+    fn fourier_layer(
+        &self,
+        op: &mut OpBuilder<'_>,
+        layer: &FourierEncoderLayer,
+        x: &Value,
+    ) -> Result<Value> {
+        let complex = op.onnx("Unsqueeze", &[x.into(), Input::Ints(&[-1])], &[])?;
+        let hidden_freq = op.onnx(
+            "DFT",
+            &[(&complex).into(), Input::Missing, Input::I64(2)],
+            &[],
+        )?;
+        let mixed = op.onnx(
+            "DFT",
+            &[(&hidden_freq).into(), Input::Missing, Input::I64(1)],
+            &[],
+        )?;
+        let real = op.onnx(
+            "Gather",
+            &[(&mixed).into(), Input::I64(0)],
+            &[("axis", Attribute::Int(-1))],
+        )?;
+        let residual = op.add(x, &real)?;
+        let x = self.apply_norm(op, &layer.mix_norm, residual)?;
+        let up = self.make_linear(&layer.up)?.forward(op, x.clone())?;
+        let activated = layer.activation.forward(op, up)?;
+        let down = self.make_linear(&layer.down)?.forward(op, activated)?;
+        let residual = op.add(&x, &down)?;
+        self.apply_norm(op, &layer.output_norm, residual)
     }
 
     fn masked_language_logits(
@@ -803,6 +889,15 @@ impl NonCausalEncoder {
             })?
         };
 
+        if self.def.mask_embeddings
+            && let Some(mask) = &attention_mask
+        {
+            let mut op = graph.ops();
+            let mask = op.cast(mask, DataType::Float32)?;
+            let mask = op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[-1])], &[])?;
+            x = op.mul(&x, &mask)?;
+        }
+
         // Optional EmbeddingGemma2 per-layer input projection: [1, seq, n_layer, n_embd_per_layer]
         let per_layer_all = if let Some(ple) = &self.def.per_layer_input {
             let val = graph.ops().with_scope("encoder/per_layer_input", |scope| {
@@ -833,6 +928,10 @@ impl NonCausalEncoder {
 
         for (i, layer) in self.def.layers.iter().enumerate() {
             x = graph.ops().with_scope(format!("encoder/layers/{i}"), |lscope| {
+                let layer = match layer {
+                    EncoderLayer::Attention(layer) => layer,
+                    EncoderLayer::Fourier(layer) => return self.fourier_layer(lscope, layer, &x),
+                };
                 // 1. Attention sublayer
                 let residual_attn = x.clone();
                 let attn_in = match self.def.norm_placement {
@@ -948,6 +1047,12 @@ impl NonCausalEncoder {
                     let mut attn_bias: Option<Value> = None;
                     match &layer.positional {
                         EncoderPosEncoding::None => {}
+                        EncoderPosEncoding::Disentangled(spec) => {
+                            let ctx = self.disentangled_context(
+                                ascope, layer, spec, [&q, &k, &v], &positions_1d, padding_mask.as_ref(),
+                            )?;
+                            return self.encoder_attention_output(ascope, layer, ctx);
+                        }
                         EncoderPosEncoding::Rotary {
                             base,
                             scale,
@@ -1110,14 +1215,7 @@ impl NonCausalEncoder {
                             ("scale", Attribute::Float(layer.attention_scale)),
                         ],
                     )?;
-                    let ctx = ascope.onnx(
-                        "Transpose",
-                        &[(&ctx).into()],
-                        &[("perm", Attribute::Ints(vec![0, 2, 1, 3]))],
-                    )?;
-                    let ctx = ascope
-                        .reshape_to(&ctx, &[1, -1, (layer.heads * layer.head_width) as i64])?;
-                    self.make_linear(&layer.attn_out)?.forward(ascope, ctx)
+                    self.encoder_attention_output(ascope, layer, ctx)
                 })?;
 
                 let post_attn = match self.def.norm_placement {
@@ -1282,11 +1380,11 @@ impl NonCausalEncoder {
                             Some(head.vocab_size),
                         ))
                     }
-                    EncoderHead::BertPretraining(head) => {
+                    EncoderHead::Pretraining(head) => {
                         if head.sentence.labels != 2 {
                             return Err(bad(format!(
-                                "BERT sentence relationship requires two output rows, got {}; restore the original sentence head",
-                                head.sentence.labels
+                                "{} requires two output rows, got {}; restore the original sentence head",
+                                head.objective.output_name(), head.sentence.labels
                             )));
                         }
                         let sentence = self.sequence_classification_logits(scope, &head.sentence, &x)?;
@@ -1294,7 +1392,7 @@ impl NonCausalEncoder {
                         Ok((HeadValues::Pair {
                             primary: masked,
                             secondary: sentence,
-                            secondary_name: "seq_relationship_logits",
+                            secondary_name: head.objective.output_name(),
                         }, "prediction_logits", head.masked.vocab_size, false, Some(head.masked.vocab_size)))
                     }
                     EncoderHead::SequenceClassification(head) => {

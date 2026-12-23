@@ -2,8 +2,10 @@ mod absolute;
 pub(crate) mod albert;
 pub(crate) mod bert;
 mod classification;
+pub(crate) mod deberta_v2;
 pub(crate) mod distilbert;
 pub(crate) mod electra;
+pub(crate) mod fnet;
 mod masked_lm;
 pub(crate) mod modernbert;
 pub(crate) mod mpnet;
@@ -39,6 +41,7 @@ pub(crate) enum EncoderTask {
     ReplacedTokenDetection,
     BertPretraining,
     NextSentencePrediction,
+    AlbertPretraining,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,7 +94,10 @@ impl EncoderTask {
                 "{architecture} is not declared as a replaced-token detection checkpoint; use an ELECTRA ForPreTraining checkpoint"
             ),
             Self::BertPretraining | Self::NextSentencePrediction => anyhow::bail!(
-                "{architecture} is not declared as a BERT sentence-relationship checkpoint; use BertForPreTraining, MegatronBertForPreTraining or the corresponding ForNextSentencePrediction class"
+                "{architecture} is not declared as a BERT-style sentence-relationship checkpoint; use a supported ForPreTraining or ForNextSentencePrediction class"
+            ),
+            Self::AlbertPretraining => anyhow::bail!(
+                "{architecture} is not declared as a sentence-order pretraining checkpoint; use AlbertForPreTraining"
             ),
             Self::Features => {}
         }
@@ -199,6 +205,21 @@ pub fn import_next_sentence_prediction_checkpoint(
         admission,
         options,
         EncoderTask::NextSentencePrediction,
+    )
+}
+
+/// Build ALBERT pretraining inference with `prediction_logits` and `sop_logits`.
+/// Training losses are not part of the graph.
+pub fn import_albert_pretraining_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedEncoderCheckpoint> {
+    import_encoder_task(
+        directory,
+        admission,
+        options,
+        EncoderTask::AlbertPretraining,
     )
 }
 

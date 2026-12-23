@@ -569,6 +569,12 @@ impl PreparedDeviceInvocation {
         super::device::PluginDeviceStream::new(&self.kernel.shared)
     }
 
+    /// Whether this exact compiled invocation certifies prebound dispatch on
+    /// the supplied stream without an intervening host fence or host scratch.
+    pub fn supports_ordered_dispatch_on(&self, stream: &super::PluginDeviceStream) -> bool {
+        self.host_slots.is_empty() && stream.certifies_ordered_call(&self.kernel.shared)
+    }
+
     /// Bind one invocation with completed resident inputs and the caller's
     /// exclusive outputs and ordered whole-allocation scratch loans. Prepare
     /// outside graph capture. Validation or busy rejection leaves the loans
@@ -583,7 +589,29 @@ impl PreparedDeviceInvocation {
     ) -> Result<super::PreparedDeviceDispatch> {
         self.prepare_dispatch_with_workspace(
             stream,
-            inputs,
+            inputs
+                .iter()
+                .map(|&input| super::DeviceDispatchInput::Resident(input)),
+            outputs,
+            super::device::DispatchWorkspace::Loans(scratch),
+            extents,
+        )
+    }
+
+    /// Prepare a call that may read a prior output in `run_dispatches`.
+    /// Earlier outputs are resolved and checked only when the complete
+    /// ordered sequence is admitted, not published as resident tensors.
+    pub fn prepare_sequence_dispatch(
+        &self,
+        stream: &super::PluginDeviceStream,
+        inputs: &[super::DeviceDispatchInput<'_>],
+        outputs: &mut Vec<super::PluginDeviceAllocation>,
+        scratch: &mut Vec<super::PluginDeviceAllocation>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PreparedDeviceDispatch> {
+        self.prepare_dispatch_with_workspace(
+            stream,
+            inputs.iter().copied(),
             outputs,
             super::device::DispatchWorkspace::Loans(scratch),
             extents,
@@ -604,7 +632,9 @@ impl PreparedDeviceInvocation {
     ) -> Result<super::PreparedDeviceWarmup> {
         self.prepare_dispatch_with_workspace(
             stream,
-            inputs,
+            inputs
+                .iter()
+                .map(|&input| super::DeviceDispatchInput::Resident(input)),
             outputs,
             super::device::DispatchWorkspace::Warmup {
                 byte_limit: scratch_byte_limit,
@@ -614,10 +644,10 @@ impl PreparedDeviceInvocation {
         .map(super::PreparedDeviceWarmup::new)
     }
 
-    fn prepare_dispatch_with_workspace(
+    fn prepare_dispatch_with_workspace<'a>(
         &self,
         stream: &super::PluginDeviceStream,
-        inputs: &[&super::PluginDeviceTensor],
+        inputs: impl ExactSizeIterator<Item = super::DeviceDispatchInput<'a>>,
         outputs: &mut Vec<super::PluginDeviceAllocation>,
         workspace: super::device::DispatchWorkspace<'_>,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
@@ -779,13 +809,47 @@ impl PreparedDeviceInvocation {
         bytes: &[u8],
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
     ) -> Result<super::PluginDeviceTensor> {
+        self.upload_input_with_storage(
+            slot,
+            bytes,
+            super::device::ResidentUploadStorage::Allocate,
+            extents,
+        )
+    }
+
+    /// Synchronously upload a nonempty input into exact caller-owned Device
+    /// backing without allocating a new Device buffer. Validation or busy
+    /// rejection keeps the loan. Once a transfer starts, a failed completion
+    /// quarantines the backing instead of making it writable again.
+    pub fn upload_input_into(
+        &self,
+        slot: usize,
+        bytes: &[u8],
+        allocation: &mut Option<super::PluginDeviceAllocation>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PluginDeviceTensor> {
+        self.upload_input_with_storage(
+            slot,
+            bytes,
+            super::device::ResidentUploadStorage::Caller(allocation),
+            extents,
+        )
+    }
+
+    fn upload_input_with_storage(
+        &self,
+        slot: usize,
+        bytes: &[u8],
+        storage: super::device::ResidentUploadStorage<'_>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PluginDeviceTensor> {
         let shared = &self.kernel.shared;
         let contract = shared
             .device_contract
             .as_ref()
             .expect("prepared Device invocation")
             .invocation_partition(extents)?;
-        super::device::upload_resident_input(shared, &contract, slot, bytes)
+        super::device::upload_resident_input(shared, &contract, slot, bytes, storage)
     }
 
     /// Run with Host seeds or read-only residents in compiled input order.

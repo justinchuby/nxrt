@@ -2867,6 +2867,154 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
 }
 
 #[test]
+fn linked_cpu_host_work_prices_only_supported_private_bodies() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 13);
+    let shape = static_shape([4]);
+    let [a, b, sum] = ["a", "b", "sum"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, shape.clone()));
+    graph.set_inputs(vec![a, b]);
+    graph.set_outputs(vec![sum]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(a), Some(b)],
+        vec![sum],
+    ));
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let candidates: Vec<_> = [(0, 1.0e6), (1, 2.0e6)]
+        .into_iter()
+        .map(|(ep, rate)| {
+            let mut profile = DeviceProfile::new("synthetic host profile");
+            profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, rate)]);
+            profile.compute_throughput.set(DataType::Float32, rate);
+            EpCandidate::new(
+                EpId(ep),
+                linked_compile_only_cpu(&weights, limits),
+                EpHardwareProfile::from_device_profile(profile)
+                    .with_dispatch_overhead(Duration::ZERO),
+            )
+        })
+        .collect();
+    let snapshot =
+        HostRegionOffers::query(&graph, weights.clone(), None, candidates.clone(), &limits)
+            .unwrap();
+    for offer in snapshot.offers() {
+        let [work] = offer
+            .claim()
+            .lowered_work
+            .as_deref()
+            .expect("dense FP32 CPU Add work")
+        else {
+            panic!("expected exactly one modeled kernel");
+        };
+        assert_eq!(work.bytes_moved, 48);
+        assert_eq!(work.flops, Some(4));
+        assert_eq!(work.launch_count, 0);
+    }
+    let fast = snapshot
+        .search(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            |_| Ok(true),
+        )
+        .unwrap();
+    assert_eq!(fast.plan().partitions[0].ep, EpId(1));
+    let mut session = fast.into_session().unwrap();
+    let left = Tensor::from_f32(&[4], &[1., -2., 3., 4.]).unwrap();
+    let right = Tensor::from_f32(&[4], &[2., 2., -2., 1.]).unwrap();
+    assert_eq!(
+        session.run(&[("a", &left), ("b", &right)]).unwrap()[0].to_vec_f32(),
+        [3., 0., 1., 5.]
+    );
+    assert_eq!(session.graph().opset_import(""), Some(13));
+
+    graph.value_mut(b).set_shape(static_shape([1]));
+    let broadcast =
+        HostRegionOffers::query(&graph, weights.clone(), None, candidates.clone(), &limits)
+            .unwrap();
+    assert!(
+        broadcast
+            .offers()
+            .iter()
+            .all(|offer| offer.claim().lowered_work.is_none())
+    );
+    let chosen = broadcast
+        .search(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            |_| Ok(true),
+        )
+        .unwrap();
+    assert_eq!(chosen.plan().partitions[0].ep, EpId(0));
+    let relu = HostRegionOffers::query(
+        &build_chain(&["Relu"]),
+        weights.clone(),
+        None,
+        candidates.clone(),
+        &limits,
+    )
+    .unwrap();
+    let work = relu.offers()[0].claim().lowered_work.as_deref().unwrap();
+    assert_eq!(work[0].bytes_moved, 32);
+    assert_eq!(work[0].flops, Some(4));
+    graph.value_mut(b).set_shape(static_shape([4]));
+    let activated = graph.create_named_value("activated", DataType::Float32, static_shape([4]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(sum)],
+        vec![activated],
+    ));
+    graph.set_outputs(vec![activated]);
+    let block = HostRegionOffers::query(&graph, weights.clone(), None, candidates.clone(), &limits)
+        .unwrap();
+    assert_eq!(block.offers().len(), 2);
+    for offer in block.offers() {
+        assert_eq!(offer.claim().node_ids.len(), 2);
+        let [add, relu] = offer.claim().lowered_work.as_deref().unwrap() else {
+            panic!("the complete block must describe both kernels");
+        };
+        assert_eq!((add.bytes_moved, relu.bytes_moved), (48, 32));
+        assert_eq!((add.flops, relu.flops), (Some(4), Some(4)));
+        assert_eq!((add.launch_count, relu.launch_count), (0, 0));
+    }
+    let fast = block
+        .search(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            |_| Ok(true),
+        )
+        .unwrap();
+    assert_eq!(fast.plan().partitions.len(), 1);
+    assert_eq!(fast.plan().partitions[0].ep, EpId(1));
+    let mut session = fast.into_session().unwrap();
+    let right = Tensor::from_f32(&[4], &[2., -2., -2., 1.]).unwrap();
+    assert_eq!(
+        session.run(&[("a", &left), ("b", &right)]).unwrap()[0].to_vec_f32(),
+        [3., 0., 1., 5.]
+    );
+    assert_eq!(session.graph().opset_import(""), Some(13));
+
+    let unmodeled = HostRegionOffers::query(
+        &build_chain(&["Relu", "Neg"]),
+        weights,
+        None,
+        candidates,
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(unmodeled.offers().len(), 2);
+    assert!(
+        unmodeled
+            .offers()
+            .iter()
+            .all(|offer| offer.claim().node_ids.len() == 2 && offer.claim().lowered_work.is_none())
+    );
+}
+
+#[test]
 fn host_cover_search_limits_resource_admission_trials() {
     let graph = primitive_add_relu_graph();
     let mut host = AcceleratorEp::new(vec!["Add", "Relu"]);
@@ -2969,10 +3117,16 @@ fn host_cover_search_backtracks_without_splitting_an_unschedulable_offer() {
 fn selected_host_offers_keep_their_lowered_work_after_topological_ordering() {
     use crate::placement::{EpCandidate, PlacementPlanner};
 
-    fn slot(id: u32, op: &'static str, work_bytes: Option<u64>) -> ProviderPlacement {
+    fn slot(
+        id: u32,
+        op: &'static str,
+        work_bytes: Option<u64>,
+        shared_with: Option<Arc<dyn ExecutionProvider>>,
+    ) -> ProviderPlacement {
         let mut provider = AcceleratorEp::new(vec![op]);
         provider.device = DeviceId::cpu();
         provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_buffer_fallback = shared_with;
         provider.host_lowered_work = work_bytes.map(|bytes| {
             Arc::from([KernelStructure::from_bytes(bytes)
                 .with_flops(0)
@@ -2985,8 +3139,8 @@ fn selected_host_offers_keep_their_lowered_work_after_topological_ordering() {
     }
 
     let graph = primitive_add_relu_graph();
-    let add = slot(0, "Add", Some(100));
-    let relu = slot(1, "Relu", Some(50));
+    let add = slot(0, "Add", Some(100), None);
+    let relu = slot(1, "Relu", Some(50), None);
     // Discover the consumer first, then order the cover for execution.
     let providers = [relu, add.clone()];
     let plan = plan_with_host_region_discovery(&graph, &providers, &weights(), &Default::default())
@@ -3035,7 +3189,36 @@ fn selected_host_offers_keep_their_lowered_work_after_topological_ordering() {
         Some(PlacementCost::estimate(Duration::from_micros(135), 166)),
     );
 
-    let unknown = [slot(1, "Relu", None), add];
+    let sharing = [
+        slot(1, "Relu", Some(50), Some(add.provider.clone())),
+        add.clone(),
+    ];
+    let candidates_with_sharing = candidates(&sharing);
+    let offers = HostRegionOffers::query(
+        &graph,
+        weights(),
+        None,
+        candidates_with_sharing.clone(),
+        &Default::default(),
+    )
+    .unwrap();
+    let selected = offers
+        .search(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            |plan| Ok(plan.transfers.is_empty()),
+        )
+        .unwrap();
+    let shared = selected.plan();
+    assert!(shared.transfers.is_empty());
+    assert_eq!(
+        PlacementPlanner::new(candidates_with_sharing)
+            .estimate_lowered_cover(&graph, shared)
+            .unwrap(),
+        Some(PlacementCost::estimate(Duration::from_micros(116), 150)),
+    );
+
+    let unknown = [slot(1, "Relu", None, None), add];
     let replaced = PlacementPlanner::new(candidates(&unknown)).with_cost_model(model.clone());
     let error = replaced.estimate_lowered_cover(&graph, &plan).unwrap_err();
     assert!(error.to_string().contains("offering provider"));
@@ -3247,6 +3430,120 @@ fn compiled_host_split_passes_the_source_path_and_optimization_limit() {
         [Some(model_path.clone()), Some(model_path)],
     );
     assert_eq!(*host.compiled_host_folding_only.lock().unwrap(), [true]);
+}
+
+#[test]
+fn compiled_host_cover_keeps_data_dependent_shapes_inside_the_offer() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let count = graph.intern_symbol("nonzero_count");
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+    let coords = graph.create_named_value(
+        "coords",
+        DataType::Int64,
+        vec![nxrt_ir::Dim::Static(1), nxrt_ir::Dim::Symbolic(count)],
+    );
+    let dimensions = graph.create_named_value("dimensions", DataType::Int64, static_shape([2]));
+    let y = graph.create_named_value("y", DataType::Int64, static_shape([2]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let nonzero = graph.insert_node(Node::new(NodeId(0), "NonZero", vec![Some(x)], vec![coords]));
+    let shape = graph.insert_node(Node::new(
+        NodeId(0),
+        "Shape",
+        vec![Some(coords)],
+        vec![dimensions],
+    ));
+    let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(dimensions)], vec![y]));
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let providers = [EpId(0), EpId(1)].map(|ep| ProviderPlacement {
+        ep,
+        provider: linked_compile_only_cpu(&weights, limits),
+    });
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let mut seeds = SourceRegionClaim::query_with_retained_regions(
+        providers[0].provider.as_ref(),
+        &graph,
+        &resolver,
+        None,
+        &[&[neg]],
+    )
+    .unwrap();
+    assert_eq!(seeds.len(), 1);
+    let seed = seeds.pop().unwrap();
+    assert_eq!(seed.node_ids, [nonzero, shape]);
+    let plan = plan_with_selected_host_regions(
+        &graph,
+        &providers,
+        vec![(EpId(0), seed)],
+        &weights,
+        None,
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(plan.partitions.len(), 2);
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(plan.transfers[0].value, dimensions);
+    let mut executor =
+        HeterogeneousExecutor::build(plan, &graph, &weights, &providers, None, &limits).unwrap();
+    for (input, expected) in [([1., 0., 3., 0.], [-1_i64, -2]), ([1.; 4], [-1, -4])] {
+        let x = Tensor::from_f32(&[4], &input).unwrap();
+        let outputs = executor.run(&[("x", &x)]).unwrap();
+        assert_eq!(
+            outputs[0].as_bytes(),
+            expected.map(i64::to_ne_bytes).concat(),
+        );
+    }
+
+    let plan_split = |graph: &Graph, members: [&[NodeId]; 2]| {
+        let cache = source_view_cache(graph).unwrap();
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let claims = members
+            .into_iter()
+            .zip(&providers)
+            .map(|(nodes, slot)| {
+                let nodes: Vec<_> = nodes
+                    .iter()
+                    .map(|&id| view.node_index(id).unwrap())
+                    .collect();
+                let claim =
+                    SourceRegionClaim::from_membership(&view, &nodes, |node| nodes.contains(&node));
+                (slot.ep, claim)
+            })
+            .collect();
+        plan_with_selected_host_regions(graph, &providers, claims, &weights, None, &limits)
+    };
+    // The same coordinates need a fixed shape if the cover exposes them.
+    let error = plan_split(&graph, [&[nonzero], &[shape, neg]]).unwrap_err();
+    assert!(error.to_string().contains("(coords)"), "{error}");
+    assert!(error.to_string().contains("fixed shapes"), "{error}");
+
+    let other_coords = graph.create_named_value(
+        "other_coords",
+        DataType::Int64,
+        vec![nxrt_ir::Dim::Static(1), nxrt_ir::Dim::Symbolic(count)],
+    );
+    let other_output = graph.create_named_value("other_output", DataType::Int64, static_shape([2]));
+    let other_nonzero = graph.insert_node(Node::new(
+        NodeId(0),
+        "NonZero",
+        vec![Some(x)],
+        vec![other_coords],
+    ));
+    let other_shape = graph.insert_node(Node::new(
+        NodeId(0),
+        "Shape",
+        vec![Some(other_coords)],
+        vec![other_output],
+    ));
+    graph.add_output(other_output);
+    let error = plan_split(
+        &graph,
+        [&[nonzero, shape, neg], &[other_nonzero, other_shape]],
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("spans Host regions"), "{error}");
 }
 
 #[test]

@@ -56,6 +56,13 @@ An unmeasured dispatch or launch cost yields a lower bound, not a point
 estimate for choosing a cover. Legacy leaf ranking is unchanged; finalized
 placement summaries price the physical copies that were actually selected.
 
+For required-only explicit Host covers, the linked CPU provider reports
+modeled tensor traffic and work for privately prepared bodies consisting only
+of dense FP32 `Add` and `Relu`, which the required CPU passes do not fuse.
+The report lists each kernel in execution order with no Device launches.
+Broadcasting, unknown geometry, or an unmodeled kernel leaves the entire
+offer unpriced.
+
 `HostRegionOffers::query` binds discovery to a source snapshot, its model
 path and initializer store, and the configured provider instances.
 `HostRegionOffers::plan` compares complete covers of those offers after
@@ -85,7 +92,7 @@ The native priority adapter keeps already selected regions intact when forming
 later leaf-backed offers. It leaves later regions split if grouping them would
 create a cycle in the selected execution graph.
 
-For static Host graphs, `hetero::plan_with_selected_host_regions` accepts
+For Host graphs with fixed ports, `hetero::plan_with_selected_host_regions` accepts
 whole offers from providers exposing a Host region compiler. It keeps those
 providers restricted to their selected offers, then asks other providers for
 closed regions around them. Only providers without a Host compiler use the
@@ -94,11 +101,14 @@ before execution. The mixed executor confirms each selected offer against
 discovery before compiling it, then runs the artifact through the same
 partition executor and transfer plan. Call `hetero::plan_with_host_region_discovery`
 to select whole Host offers in provider priority order instead of supplying
-them explicitly. Discovery uses the original static graph and its weight store,
+them explicitly. Discovery uses the original graph and its weight store,
 without expanding model-local functions. The first compatible offer wins;
 missing boundary ports, overlaps, and cycles leave the affected nodes eligible
-for later offers or leaf providers.
-Default Native sessions can use this runner for static numeric graphs
+for later offers or leaf providers. A fully compiled Host cover may keep a
+symbolic or data-dependent tensor inside a region. Its shape relations must
+stay private to that region. Graph I/O and region ports still need fixed
+shapes; covers with legacy leaf regions still need a fully static graph.
+Default Native sessions can use this runner for numeric graphs with fixed ports
 when the Host compiler opts into automatic placement with a CPU fallback.
 Absent offers and offers below the configured cost cutoff go to CPU. The
 cutoff uses the source offers before isolated preparation, and the session
@@ -116,13 +126,14 @@ offer or its ordered ports. Model-local calls, export, governed resources,
 and general cost-aware placement do not use this automatic Host path yet.
 For an ordered list of explicitly configured Host compilers, the session
 tries the normal whole-provider candidates first. If they decline, eligible
-static graphs can use a complete compiled Host cover in the caller's provider
+graphs with fixed ports can use a complete compiled Host cover in the caller's provider
 order before the legacy leaf planner is considered. This explicit order does
 not use the automatic Host-offer cost cutoff. Compile failures are not retried.
-When the Host compiler certifies that it shares its allocator with the exact
-CPU fallback, partition inputs borrow the producer's immutable buffer. Other
-provider pairs still copy across the boundary, even if they report the same
-device ID.
+In both automatic and explicit Host covers, a crossing borrows the producer's
+immutable buffer when either Host compiler certifies sharing with the exact
+peer. The planner excludes those edges from transfer cost and rechecks the
+allocator proof before compiling. Other provider pairs still copy across the
+boundary, even if they report the same device ID.
 
 ### Supported graph subset
 

@@ -679,25 +679,28 @@ pub(crate) fn resolve(
             None
         };
 
-        layers.push(EncoderLayerDefinition {
-            heads,
-            kv_heads,
-            head_width,
-            attention_scale,
-            qkv,
-            qk_norm,
-            attn_out,
-            positional,
-            symmetric_window: is_swa_layer.then_some(swa_window).flatten(),
-            attn_norm,
-            attn_post_norm,
-            attn_norm_2,
-            ffn_norm,
-            ffn_post_norm,
-            ffn_pre_dwconv,
-            ffn,
-            per_layer_embed,
-        });
+        layers.push(
+            EncoderLayerDefinition {
+                heads,
+                kv_heads,
+                head_width,
+                attention_scale,
+                qkv,
+                qk_norm,
+                attn_out,
+                positional,
+                symmetric_window: is_swa_layer.then_some(swa_window).flatten(),
+                attn_norm,
+                attn_post_norm,
+                attn_norm_2,
+                ffn_norm,
+                ffn_post_norm,
+                ffn_pre_dwconv,
+                ffn,
+                per_layer_embed,
+            }
+            .into(),
+        );
     }
 
     let final_norm = if is_post_norm_bert || is_cohere_asr {
@@ -953,6 +956,7 @@ pub(crate) fn resolve(
             token_types,
             position_embedding,
             embedding_norm,
+            mask_embeddings: false,
             norm_placement,
             per_layer_input,
             layers,

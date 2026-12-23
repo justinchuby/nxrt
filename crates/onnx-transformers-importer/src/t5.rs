@@ -387,34 +387,37 @@ fn definition(
     let mut layers = Vec::with_capacity(config.num_layers);
     for i in 0..config.num_layers {
         let block = format!("encoder.block.{i}");
-        layers.push(EncoderLayerDefinition {
-            heads: config.num_heads,
-            kv_heads: config.num_heads,
-            head_width: config.d_kv,
-            attention_scale: 1.,
-            qkv: qkv(&mut roles, &format!("{block}.layer.0.SelfAttention"))?,
-            qk_norm: EncoderQkNorm::None,
-            attn_out: roles.linear(
-                &format!("{block}.layer.0.SelfAttention.o"),
-                hidden,
-                width,
-                false,
-            )?,
-            positional: EncoderPosEncoding::T5RelativeBias {
-                table: encoder_bias.clone(),
-                num_buckets: profile.buckets,
-                max_distance: profile.distance,
-            },
-            symmetric_window: None,
-            attn_norm: Some(norm(&mut roles, &format!("{block}.layer.0.layer_norm"))?),
-            attn_post_norm: None,
-            attn_norm_2: None,
-            ffn_norm: Some(norm(&mut roles, &format!("{block}.layer.1.layer_norm"))?),
-            ffn_post_norm: None,
-            ffn_pre_dwconv: None,
-            ffn: ffn(&mut roles, &format!("{block}.layer.1.DenseReluDense"))?,
-            per_layer_embed: None,
-        });
+        layers.push(
+            EncoderLayerDefinition {
+                heads: config.num_heads,
+                kv_heads: config.num_heads,
+                head_width: config.d_kv,
+                attention_scale: 1.,
+                qkv: qkv(&mut roles, &format!("{block}.layer.0.SelfAttention"))?,
+                qk_norm: EncoderQkNorm::None,
+                attn_out: roles.linear(
+                    &format!("{block}.layer.0.SelfAttention.o"),
+                    hidden,
+                    width,
+                    false,
+                )?,
+                positional: EncoderPosEncoding::T5RelativeBias {
+                    table: encoder_bias.clone(),
+                    num_buckets: profile.buckets,
+                    max_distance: profile.distance,
+                },
+                symmetric_window: None,
+                attn_norm: Some(norm(&mut roles, &format!("{block}.layer.0.layer_norm"))?),
+                attn_post_norm: None,
+                attn_norm_2: None,
+                ffn_norm: Some(norm(&mut roles, &format!("{block}.layer.1.layer_norm"))?),
+                ffn_post_norm: None,
+                ffn_pre_dwconv: None,
+                ffn: ffn(&mut roles, &format!("{block}.layer.1.DenseReluDense"))?,
+                per_layer_embed: None,
+            }
+            .into(),
+        );
     }
     let output_norm = norm(&mut roles, "encoder.final_layer_norm")?;
     let mut decoder_layers = Vec::with_capacity(profile.decoder_layers);
@@ -475,6 +478,7 @@ fn definition(
             token_embd_proj: None,
             token_types: None,
             position_embedding: None,
+            mask_embeddings: false,
             embedding_norm: None,
             norm_placement: EncoderNormPlacement::PreNorm,
             per_layer_input: None,

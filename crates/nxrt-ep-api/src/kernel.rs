@@ -1813,6 +1813,14 @@ pub trait Kernel: Send + KernelType {
         true
     }
 
+    /// Certify that prebound Device execution can be queued on this exact
+    /// native stream with no intervening fence. Reads of forwarded operands
+    /// must follow their queued producers, and private backing must outlive
+    /// all uses, including on an error path. This is not capture admission.
+    fn orders_device_dispatch_on(&self, _native_stream: std::num::NonZeroUsize) -> bool {
+        false
+    }
+
     /// Output slots describe the views this kernel receives, after any graph
     /// lowering, and preserve positions marked absent by that caller. Unknown geometry must
     /// remain Unresolved. Return Deferred when values or storage origins are
