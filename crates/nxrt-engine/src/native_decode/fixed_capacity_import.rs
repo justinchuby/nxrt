@@ -12,6 +12,7 @@ use producer::{Contract, Transfer, TransferPlan};
 struct Member {
     session: NativeDecodeSession,
     contract: Contract,
+    producer_limit: usize,
 }
 
 struct Growth {
@@ -57,8 +58,9 @@ impl FixedCapacityHostDecoder {
         );
         let sources = sources.to_vec();
         Self::from_builder(initial, ceiling, move |capacity| {
-            let (model, weights) = producer::produce(&sources, options, types, capacity)
+            let (fixed, weights) = producer::produce(&sources, options, types, capacity)
                 .map_err(anyhow::Error::msg)?;
+            let model = fixed.model;
             let contract = Contract::new(&model).map_err(anyhow::Error::msg)?;
             let mut graph = model.graph;
             arithmetic.stamp_model_metadata(&mut graph);
@@ -78,7 +80,11 @@ impl FixedCapacityHostDecoder {
                 builder.build()?,
                 Some(scope.clone()),
             )?;
-            Ok(Member { session, contract })
+            Ok(Member {
+                session,
+                contract,
+                producer_limit: fixed.producer_limit,
+            })
         })
     }
 
@@ -99,6 +105,13 @@ impl FixedCapacityHostDecoder {
     /// Currently active slot count.
     pub fn capacity(&self) -> usize {
         self.active.contract.capacity
+    }
+
+    /// Inclusive upper bound from the prepared context and the producer's
+    /// fixed attention profile. A destination still needs graph, state and memory
+    /// admission through `prepare_growth`.
+    pub fn capacity_limit(&self) -> usize {
+        self.ceiling.min(self.active.producer_limit)
     }
 
     /// Materialized token count, excluding any unsubmitted token.
@@ -127,6 +140,11 @@ impl FixedCapacityHostDecoder {
             larger.get() <= self.ceiling,
             "fixed-capacity Host growth {current} -> {larger} exceeds the prepared context ceiling {}. Prepare the model with a context limit of at least {larger}, or request a smaller destination within this ceiling",
             self.ceiling
+        );
+        let limit = self.capacity_limit();
+        anyhow::ensure!(
+            larger.get() <= limit,
+            "fixed-capacity Host growth {current} -> {larger} exceeds the fixed attention capacity limit {limit}. Choose a capacity at most {limit} or replay the prefix on the standard decoder"
         );
         let target = (self.build)(larger)?;
         let transfer = self
@@ -694,6 +712,7 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
             Ok(Member {
                 contract: Contract::new(model).map_err(anyhow::Error::msg)?,
                 session: fixture_bind(model, weights)?,
+                producer_limit: 16,
             })
         })?
     };
@@ -1154,17 +1173,30 @@ fn exclusive_growth_keeps_other_owners_and_rejects_the_old_checkpoint() -> anyho
 
     let prepared = prepare(2052)?;
     let mut bounded = prepared.open_fixed_capacity_host_decoder(initial)?;
+    assert_eq!(bounded.capacity_limit(), 2051);
     bounded.decode(&[0, 1])?;
     let version = bounded.active.session.past.version().unwrap();
     let err = bounded
         .prepare_growth(NonZeroUsize::new(2052).unwrap())
         .unwrap_err();
-    assert!(format!("{err:#}").contains("pooled history"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("fixed attention capacity limit 2051"),
+        "{err:#}"
+    );
     assert_eq!(bounded.pending_capacity(), None);
     assert!(version.matches(&bounded.active.session.past));
     bounded.prepare_growth(larger)?;
     bounded.grow()?;
     assert_eq!((bounded.capacity(), bounded.current_len()), (16, 2));
+    assert_eq!(bounded.capacity_limit(), 2051);
+    let limit = NonZeroUsize::new(bounded.capacity_limit()).unwrap();
+    bounded.prepare_growth(limit)?;
+    bounded.grow()?;
+    assert_eq!((bounded.capacity(), bounded.current_len()), (2051, 2));
+    let mut oracle = prepared.open_fixed_capacity_host_decoder(limit)?;
+    oracle.decode(&[0, 1])?;
+    assert_eq!(bounded.decode(&[2])?, oracle.decode(&[2])?);
+    drop(oracle);
     drop(bounded);
     drop(prepared);
 

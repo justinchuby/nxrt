@@ -861,19 +861,20 @@ impl Module for HybridBackbone {
     }
 }
 impl HybridBackbone {
-    pub fn fixed_qsa_eligible(&self, ceiling: usize) -> bool {
-        let indexers: Vec<_> = self
-            .layers
+    /// Largest contiguous context for which every indexed layer can omit
+    /// its index history. A backbone without indexed layers has no QSA profile.
+    pub fn fixed_qsa_limit(&self) -> Option<usize> {
+        self.layers
             .iter()
             .filter_map(|layer| match &layer.mixer.inner {
-                Mixer::Indexed(module) => Some(&module.attention),
+                Mixer::Indexed(module) => Some(module.attention.all_visible_limit()),
                 _ => None,
             })
-            .collect();
-        !indexers.is_empty()
-            && indexers
-                .iter()
-                .all(|attention| attention.all_groups_visible(ceiling))
+            .min()
+    }
+
+    pub fn fixed_qsa_eligible(&self, ceiling: usize) -> bool {
+        self.fixed_qsa_limit().is_some_and(|limit| ceiling <= limit)
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_with_options(
