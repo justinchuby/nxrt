@@ -71,8 +71,9 @@ pub use vision::{
     import_image_classification_checkpoint, import_image_feature_checkpoint,
 };
 pub use waveform::{
-    ImportedWaveformCtc, ImportedWaveformFeatures, WaveformGeometry, WaveformMask,
-    import_hubert_checkpoint, import_wav2vec2_checkpoint, import_waveform_ctc_checkpoint,
+    ImportedWaveformClassifier, ImportedWaveformCtc, ImportedWaveformFeatures, WaveformGeometry,
+    WaveformMask, import_hubert_checkpoint, import_wav2vec2_checkpoint,
+    import_waveform_classification_checkpoint, import_waveform_ctc_checkpoint,
 };
 pub use whisper::{
     ImportedWhisperCheckpoint, ImportedWhisperEncoder, import_whisper_checkpoint,

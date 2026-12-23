@@ -17,7 +17,8 @@ pub(crate) mod swin;
 pub(crate) mod vit;
 
 use crate::{
-    CONFIG, ImportOptions, open_checkpoint_weights, read_checkpoint_metadata, registry, resolver,
+    CONFIG, ImportOptions, config::label_rows, open_checkpoint_weights, read_checkpoint_metadata,
+    registry, resolver,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::Graph;
@@ -34,7 +35,7 @@ use nxrt_mobius::models::{
     spatial_conv::SpatialProjection,
 };
 use serde::Deserialize;
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 pub(crate) enum VisionDefinition {
     Transformer(Box<ClipDefinition>),
@@ -107,27 +108,6 @@ pub(super) fn square_patch_grid(
         .filter(|&n| i64::try_from(n).is_ok())
         .with_context(|| format!("{model} patch grid and positioned prefix exceed ONNX Int64; restore the original image geometry"))?;
     Ok((image, patch, positions))
-}
-
-pub(super) fn label_rows(
-    model: &str,
-    declared: Option<usize>,
-    id2label: Option<&BTreeMap<usize, String>>,
-    label2id: Option<&BTreeMap<String, usize>>,
-) -> Result<usize> {
-    let labels = declared
-        .or_else(|| id2label.map(BTreeMap::len))
-        .unwrap_or(2);
-    ensure!(
-        labels > 0
-            && i64::try_from(labels).is_ok()
-            && id2label.is_none_or(|map| map.keys().copied().eq(0..labels))
-            && label2id.is_none_or(|map| map.iter().all(|(name, &id)| {
-                id < labels && id2label.is_none_or(|reverse| reverse.get(&id) == Some(name))
-            })),
-        "{model} label metadata must describe {labels} positive contiguous classifier rows; restore the original label indices"
-    );
-    Ok(labels)
 }
 
 pub(super) fn layer_norm(
