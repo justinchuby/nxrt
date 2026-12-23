@@ -42,12 +42,14 @@ def target_taps(config, layout, depth):
 
 def export_graphs(
     out, config, taps, music_ids, max_pos, tensor, *, sample=None, sample_history=None, draft_width=None,
-    stop_rows=(), stop_sample=None,
+    stop_rows=(), stop_sample=None, music_only_proposals=False,
 ):
     """The tensor callback returns source views, including contiguous vocabulary slices.
 
     A proposal sampler must declare how many preceding tokens it reads.
     The callback receives a window-local index and matching random draws.
+    Set music_only_proposals when anchors and sampled IDs are restricted to
+    music_ids and stop_rows. Standalone block and condition accept any ID.
     """
     if sample is not None and (type(sample_history) is not int or sample_history < 0):
         raise ValueError(f"Set sample_history to the sampler's nonnegative lookback, got {sample_history}")
@@ -146,8 +148,20 @@ def export_graphs(
             value.shape = ir.Shape(shape)
             gb.add_output(value, port)
 
+        def lookup(key, ids, channels, *, include_mask=False):
+            # Keep global token IDs at graph boundaries. A single contiguous
+            # source view also covers stop tokens sampled mid-proposal.
+            if music_only_proposals and name in ("draft_features", "draft_propose", "stop_draft_propose"):
+                first = min((music_ids.start, *stop_rows))
+                end = music_ids.stop
+                if include_mask:
+                    first, end = min(first, mask), max(end, mask + 1)
+                table = weight(key, (end - first, channels), slice(first, end))
+                return op.Gather(table, op.Sub(ids, [first]) if first else ids)
+            return op.Gather(weight(key, (vocab, channels)), ids)
+
         def condition(previous, base):
-            row = op.Gather(weight("markov_head.markov_w1.weight", (vocab, rank)), previous)
+            row = lookup("markov_head.markov_w1.weight", previous, rank)
             bias = project_scores(row, "markov_head.markov_w2", rank)
             return op.Add(base, bias)
 
@@ -248,7 +262,7 @@ def export_graphs(
                 if block > 1:
                     masks = op.Expand([mask], op.Concat(op.Shape(anchor, start=0, end=1), [block-1], axis=0))
                     ids = op.Concat(anchor, masks, axis=1)
-                hidden = op.Gather(weight("embed_tokens.weight", (vocab, width)), ids)
+                hidden = lookup("embed_tokens.weight", ids, width, include_mask=True)
                 key_positions = op.Slice(positions, [0], [1], [1])
             hidden = norm(hidden, "hidden_norm")
             for layer in range(layers):
