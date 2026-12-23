@@ -1389,6 +1389,72 @@ fn exclusive_host_placement_uses_declared_regions_without_leaf_admission() {
 }
 
 #[test]
+fn exclusive_host_placement_reports_only_lowered_work_matching_compile_policy() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let mut profile = DeviceProfile::new("calibrated Host memory");
+    profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+    let mut model = PlacementCostModel::new();
+    model.set_device_profile(DeviceKey::cpu(), profile);
+    for (level, tail_work, total_micros) in [
+        ("none", Some(57), Some(180)),
+        ("none", None, None),
+        ("basic", Some(57), None),
+        ("all", Some(57), None),
+    ] {
+        let bytes = [Some(123), tail_work];
+        let mut provider = AcceleratorEp::new(vec![]);
+        provider.device = DeviceId::cpu();
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.return_host_artifact = true;
+        provider.host_offers = Some(
+            graph
+                .nodes()
+                .iter()
+                .zip(bytes)
+                .map(|((id, node), work)| SourceRegionClaim {
+                    node_ids: vec![id],
+                    input_values: node.input_values().collect(),
+                    output_values: node.output_values().collect(),
+                    lowered_work: work.map(|bytes| {
+                        Arc::from([KernelStructure::from_bytes(bytes)
+                            .with_flops(0)
+                            .with_launch_count(0)])
+                    }),
+                })
+                .collect(),
+        );
+        let session = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(cpu_slot(0).provider).then(Arc::new(provider)),
+            )
+            .option("optimization", level)
+            .placement_cost_model(model.clone())
+            .placement_control(PlacementControl::new().require_exclusive(EpId(1)))
+            .build()
+            .unwrap();
+        let plan = session.placement_plan().unwrap();
+        assert!(plan.heterogeneous.is_compiled_host_cover());
+        assert_eq!(
+            plan.partitions
+                .iter()
+                .map(|record| record.estimated_compute_cost)
+                .collect::<Vec<_>>(),
+            bytes.map(|work| work
+                .filter(|_| level == "none")
+                .map(|bytes| PlacementCost::lower_bound(Duration::from_micros(bytes), bytes))),
+            "{level}, tail work {tail_work:?}"
+        );
+        assert_eq!(
+            plan.total_estimated_time,
+            total_micros.map(Duration::from_micros),
+            "{level}, tail work {tail_work:?}"
+        );
+        assert_eq!(plan.has_lower_bound_estimates, level == "none", "{level}");
+    }
+}
+
+#[test]
 fn exclusive_host_placement_applies_a_phase_pin_without_splitting_an_offer() {
     let graph = build_chain(&["Neg", "Relu"]);
     let nodes = graph.topological_order().unwrap();
