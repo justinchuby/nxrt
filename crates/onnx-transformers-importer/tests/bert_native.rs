@@ -33,6 +33,8 @@ mod dinov3_vit;
 mod efficientnet;
 #[path = "support/electra_native.rs"]
 mod electra;
+#[path = "support/encodec_native.rs"]
+mod encodec;
 #[path = "support/fnet_native.rs"]
 mod fnet;
 #[path = "support/hifi_gan_native.rs"]

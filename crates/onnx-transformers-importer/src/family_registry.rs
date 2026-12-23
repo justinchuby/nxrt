@@ -1,5 +1,5 @@
 use crate::{
-    absolute_seq2seq, bloom, clip,
+    absolute_seq2seq, bloom, clip, encodec,
     encoder::{
         EncoderTask, PreparedEncoder, albert, bert, bert_generation, clip_text, convbert, deberta,
         distilbert, electra, fnet, layoutlm, longformer, modernbert, mpnet, roberta, roformer,
@@ -135,6 +135,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("distilbert").with_encoder(distilbert::prepare, true),
     efficientnet::REGISTRATION,
     FamilyRegistration::new("electra").with_encoder(electra::prepare, true),
+    encodec::REGISTRATION,
     FamilyRegistration::new("falcon").with_causal(|bytes, _| falcon::prepare(bytes)),
     hifi_gan::FASTSPEECH2_REGISTRATION,
     hifi_gan::FASTSPEECH2_PAIRED,

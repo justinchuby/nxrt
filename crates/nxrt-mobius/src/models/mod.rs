@@ -16,6 +16,7 @@ pub mod dflash2;
 pub mod dsa_mhc;
 pub mod eagle3;
 pub mod embedding;
+pub mod encodec;
 pub mod encoder;
 mod fixed_attention;
 pub mod grid_rotary_vision;
