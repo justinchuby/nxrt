@@ -11,10 +11,10 @@ use onnx_transformers_importer::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-const EMBED: usize = 3;
+pub(super) const EMBED: usize = 3;
 const PROJECTION: &str = "encoder.embedding_hidden_mapping_in";
 
-fn albert_weights() -> Weights {
+pub(super) fn albert_weights() -> Weights {
     let mut w = weights();
     for (name, tensor) in &mut w {
         if name.starts_with("embeddings.") {
@@ -88,7 +88,7 @@ fn config(class: &str, depth: usize, groups: usize, inner: usize) -> Value {
     })
 }
 
-fn reference_inputs(weights: &Weights, ids: &[i64], types: &[i64]) -> Vec<Vec<f32>> {
+pub(super) fn reference_inputs(weights: &Weights, ids: &[i64], types: &[i64]) -> Vec<Vec<f32>> {
     let row = |name: &str, i| &weights[name].values[i * EMBED..(i + 1) * EMBED];
     ids.iter()
         .enumerate()

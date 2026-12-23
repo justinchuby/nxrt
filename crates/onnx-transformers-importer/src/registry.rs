@@ -510,6 +510,12 @@ static ENCODERS: &[EncoderProfile] = &[
         token_type_ids: true,
     },
     EncoderProfile {
+        model_type: "rembert",
+        prepare: bert::prepare_rembert,
+        attention_mask: true,
+        token_type_ids: true,
+    },
+    EncoderProfile {
         model_type: "distilbert",
         prepare: distilbert::prepare,
         attention_mask: true,
