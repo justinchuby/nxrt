@@ -444,3 +444,156 @@ fn beit_rejects_mismatched_table_or_unsupported_route_and_geometry() {
     write_mapped_checkpoint(root.path(), &w, &config, |key| Some(key.into()), &[]);
     assert!(error(root.path()).contains("use_mask_token=true"));
 }
+
+fn data2vec_config(profile: Profile) -> Value {
+    let mut cfg = profile.config();
+    cfg["model_type"] = json!("data2vec-vision");
+    cfg["architectures"] = json!(["Data2VecVisionForImageClassification"]);
+    cfg["is_decoder"] = json!(false);
+    cfg
+}
+
+fn data2vec_tensor_name(key: &str) -> String {
+    key.strip_prefix("beit.").map_or_else(
+        || key.to_owned(),
+        |relative| format!("data2vec_vision.{relative}"),
+    )
+}
+
+#[test]
+fn data2vec_vision_classifier_binds_original_namespace_and_pooling() {
+    let shape = [1, CHANNELS, IMAGE, IMAGE];
+    let pixels: Vec<_> = (0..shape.iter().product())
+        .map(|i| (i as f32 * 0.37).sin() - 0.61)
+        .collect();
+    for profile in [
+        LOCAL,
+        Profile {
+            mean: false,
+            local: false,
+            shared: true,
+            absolute: true,
+            ..LOCAL
+        },
+    ] {
+        let w = fixture(profile);
+        let dir = tempfile::tempdir().unwrap();
+        write_mapped_checkpoint(
+            dir.path(),
+            &w,
+            &data2vec_config(profile),
+            |key| Some(data2vec_tensor_name(key)),
+            &[],
+        );
+        let model = import_image_classification_checkpoint(
+            dir.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{profile:?}: {e:#}"));
+        assert_eq!(model.graph.opset_import(""), Some(29));
+        assert!(
+            model
+                .graph
+                .nodes()
+                .values()
+                .all(|node| node.is_default_domain())
+        );
+        for key in [
+            EMBEDDING.to_owned() + ".weight",
+            profile.pool_norm().to_owned() + ".weight",
+            if profile.local {
+                profile.local_key(&profile.stem(0))
+            } else {
+                profile.shared_key()
+            },
+        ] {
+            let weight = model
+                .weights
+                .named_initializer(&data2vec_tensor_name(&key))
+                .unwrap();
+            let expected: Vec<_> = w[&key]
+                .values
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect();
+            assert_eq!(
+                model.weights.bytes(weight.weight()).unwrap(),
+                expected.as_slice()
+            );
+            assert!(
+                model
+                    .weights
+                    .external_mmap_provenance(weight.weight())
+                    .is_some()
+            );
+        }
+        let expected: Vec<_> = pixels
+            .chunks_exact(CHANNELS * IMAGE * IMAGE)
+            .flat_map(|row| scalar_logits(&w, profile, row))
+            .collect();
+        let input = Tensor::from_f32(&shape, &pixels).unwrap();
+        for optimization in ["none", "all"] {
+            let mut session = InferenceSession::builder()
+                .model_graph(model.graph.clone(), model.weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", optimization)
+                .build()
+                .unwrap();
+            let out = session.run(&[("pixel_values", &input)]).unwrap();
+            assert_eq!(out[0].shape, [1, LABELS]);
+            for (a, b) in out[0].to_vec_f32().into_iter().zip(&expected) {
+                assert!(
+                    (a - b).abs() < 5e-4,
+                    "{profile:?} ({optimization}): {a} != {b}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn data2vec_vision_rejects_non_classifier_and_unrecognized_layouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = fixture(LOCAL);
+    for (field, value, renamed, expected) in [
+        (
+            "architectures",
+            json!(["Data2VecVisionModel"]),
+            true,
+            "Data2VecVisionForImageClassification",
+        ),
+        ("is_decoder", json!(true), true, "is_decoder=true"),
+        ("head_dim", json!(3), true, "does not use head_dim=3"),
+        (
+            "is_decoder",
+            json!(false),
+            false,
+            "data2vec_vision.embeddings.patch_embeddings.projection.weight",
+        ),
+    ] {
+        let mut cfg = data2vec_config(LOCAL);
+        cfg[field] = value;
+        write_mapped_checkpoint(
+            dir.path(),
+            &w,
+            &cfg,
+            |key| {
+                Some(if renamed {
+                    data2vec_tensor_name(key)
+                } else {
+                    key.into()
+                })
+            },
+            &[],
+        );
+        let Err(err) = import_image_classification_checkpoint(
+            dir.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        ) else {
+            panic!("accepted unsupported Data2Vec Vision source: {expected}");
+        };
+        assert!(format!("{err:#}").contains(expected), "{err:#}");
+    }
+}
