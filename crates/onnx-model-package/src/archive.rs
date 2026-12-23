@@ -239,6 +239,15 @@ impl<R: Read + Seek> PackageArchive<R> {
             .ok_or_else(|| context(name, "member not found, check the package reference"))
     }
 
+    pub fn contains(&self, name: &str) -> bool {
+        self.members.contains_key(name)
+    }
+
+    /// The stored interval for a complete member. This checks structure only.
+    pub fn stored_range_unverified_full(&self, name: &str) -> Result<Range<u64>> {
+        self.stored_range_unverified(name, 0..self.member(name)?.size)
+    }
+
     /// Translate a logical byte range to the same backing object. Does not verify content.
     pub fn stored_range_unverified(&self, name: &str, range: Range<u64>) -> Result<Range<u64>> {
         let m = self.member(name)?;

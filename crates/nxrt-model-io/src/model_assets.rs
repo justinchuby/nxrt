@@ -550,21 +550,40 @@ pub struct PipelineModelDirectory {
     pub tokenizer_assets: PipelineTokenizerAssets,
 }
 
-impl PipelineModelDirectory {
-    /// Select a native workflow by declaration alone. Never probe neighboring
-    /// models, variant manifests or tokenizer filenames. The caller must keep
-    /// the admitted directory immutable while its assets are in use.
+impl crate::PipelineAssets {
+    /// Load a native workflow and its declared tokenizer without probing
+    /// neighboring graphs or caches. Keep the package immutable while in use.
     pub fn load_entrypoint(
         root: &Path,
         entrypoint: Option<&str>,
         limits: &nxrt_loader::OnnxLoadLimits,
-    ) -> Result<Self> {
+    ) -> Result<(Self, nxrt_loader::PackageRoot)> {
+        use crate::package_members::Members;
+        use nxrt_loader::{PackageMembers, PackageRoot};
         use std::io::Read;
+        use std::sync::Arc;
         let invalid = ModelIoError::InvalidArgument;
         let root = root.canonicalize()?;
-        let mut names = nxrt_metadata::METADATA_FILE_NAMES
-            .into_iter()
-            .filter(|name| root.join(name).is_file());
+        let archive = if root.is_dir() {
+            None
+        } else if root.is_file() {
+            Some(Arc::new(Members::open(std::fs::File::open(&root)?)?))
+        } else {
+            return Err(invalid(format!(
+                "expected a model directory or .nxpkg at {}",
+                root.display()
+            )));
+        };
+        let mut declared = Vec::new();
+        for name in nxrt_metadata::METADATA_FILE_NAMES {
+            if match &archive {
+                Some(source) => source.contains(name)?,
+                None => root.join(name).is_file(),
+            } {
+                declared.push(name);
+            }
+        }
+        let mut names = declared.into_iter();
         let name = names.next().ok_or_else(|| {
             invalid(format!(
                 "package '{}' needs an inference_metadata.yaml or .json declaration",
@@ -582,15 +601,31 @@ impl PipelineModelDirectory {
                     "{field} {location:?} must use package-relative path segments"
                 )));
             }
+            if let Some(source) = &archive {
+                if !source.contains(location)? {
+                    return Err(invalid(format!(
+                        "missing {field} member {location:?}, include it in the package"
+                    )));
+                }
+                return Ok(root.join(location));
+            }
             nxrt_metadata::resolve_package_artifact(&root, location, field)
                 .map_err(|e| invalid(e.to_string()))
         };
         let metadata_path = artifact(name, "inference metadata")?;
-        let mut text = String::new();
         let max = limits.text_bytes.get();
-        std::fs::File::open(&metadata_path)?
-            .take(max.saturating_add(1) as u64)
-            .read_to_string(&mut text)?;
+        let text = if let Some(source) = &archive {
+            let bytes = source
+                .read(Path::new(name), max as u64)
+                .map_err(|e| invalid(format!("{name} under text_bytes limit {max}: {e}")))?;
+            String::from_utf8(bytes).map_err(|e| invalid(format!("{name} requires UTF-8: {e}")))?
+        } else {
+            let mut text = String::new();
+            std::fs::File::open(&metadata_path)?
+                .take(max.saturating_add(1) as u64)
+                .read_to_string(&mut text)?;
+            text
+        };
         if text.len() > max {
             return Err(invalid(format!(
                 "{name} exceeds the text_bytes limit {max}, reduce the document or raise the load limit"
@@ -622,11 +657,40 @@ impl PipelineModelDirectory {
                     "component {id} needs a packaged ONNX artifact, select a graph-only workflow"
                 )));
             };
+            if archive.is_some() && metadata.graph_weights.contains_key(path) {
+                return Err(invalid(format!(
+                    "keyed graph_weights for {id:?} require directory storage, use ONNX external data for archive members"
+                )));
+            }
             model_paths.insert(id.clone(), artifact(path, &format!("component {id}"))?);
         }
         let shared =
             resolve_declared_tokenizer(&metadata, |path| artifact(path, "package tokenizer"))?;
-        Ok(Self {
+        let (package, tokenizer) = if let Some(source) = archive {
+            let tokenizer = shared.as_ref().map(|asset| {
+                if !asset.format.is_standalone_json() {
+                    return Err(invalid(
+                        "include a standalone JSON tokenizer in the archive, or use directory storage for GGUF".into()
+                    ));
+                }
+                let member = asset.path.strip_prefix(&root).map_err(|e| invalid(e.to_string()))?;
+                let bytes = source.read(member,max as u64).map_err(|e| invalid(e.to_string()))?;
+                crate::Tokenizer::from_json_bytes(&bytes,&asset.path.display().to_string())
+            }).transpose()?;
+            (
+                PackageRoot::Members {
+                    label: root.clone().into(),
+                    source,
+                },
+                tokenizer,
+            )
+        } else {
+            (
+                PackageRoot::Directory(root.clone().into()),
+                shared.as_ref().map(TokenizerAsset::load).transpose()?,
+            )
+        };
+        let directory = PipelineModelDirectory {
             root,
             metadata_path: Some(metadata_path),
             spec: PipelineSpec {
@@ -641,9 +705,12 @@ impl PipelineModelDirectory {
                 shared,
                 per_component: Default::default(),
             },
-        })
+        };
+        Ok((Self::hosted(directory, *limits, tokenizer), package))
     }
+}
 
+impl PipelineModelDirectory {
     /// Resolve a pipeline only when the package structurally declares one.
     ///
     /// Only native inference metadata declares an executable workflow.

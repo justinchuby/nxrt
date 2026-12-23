@@ -124,11 +124,42 @@ fn inputs(delta: f32) -> anyhow::Result<nxrt_engine::PipelineTensors> {
 
 #[test]
 fn moved_package_matches_explicit_calls_and_shares_external_weights() -> anyhow::Result<()> {
+    compare_packaged_calls(false)?;
+    compare_packaged_calls(true)
+}
+
+fn pack(root: &Path, path: &Path) -> anyhow::Result<()> {
+    let mut writer = onnx_model_package::archive::PackageWriter::new(fs::File::create_new(path)?);
+    let mut paths = fs::read_dir(root)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<Result<Vec<_>, _>>()?;
+    paths.sort();
+    for path in paths {
+        let file = fs::File::open(&path)?;
+        writer = writer.add_file(
+            path.file_name().unwrap().to_str().unwrap(),
+            file.metadata()?.len(),
+            file,
+        )?;
+    }
+    writer.finish()?;
+    Ok(())
+}
+
+fn compare_packaged_calls(zip: bool) -> anyhow::Result<()> {
     let source = tempfile::tempdir()?;
     let clean = tempfile::tempdir()?;
     let root = clean.path().join("moved");
-    write_package(&source.path().join("original"))?;
-    fs::rename(source.path().join("original"), &root)?;
+    let original = source.path().join("original");
+    write_package(&original)?;
+    let root = if zip {
+        let target = root.with_extension("nxpkg");
+        pack(&original, &target)?;
+        target
+    } else {
+        fs::rename(&original, &root)?;
+        root
+    };
     source.close()?;
     let grants = Arc::new(Mappings::default());
     let mut opts = options(grants.clone())?;
@@ -137,19 +168,13 @@ fn moved_package_matches_explicit_calls_and_shares_external_weights() -> anyhow:
         "left".into(),
         KvOwner::with_store(16.try_into()?, Arc::new(pool.clone())),
     );
-    let mut program = ManagedWorkflow::open_directory(&root, None, opts)?;
+    let mut program = ManagedWorkflow::open_package(&root, None, opts)?;
     assert_eq!(grants.0.load(Ordering::Relaxed), 1);
     let mut state = program.start(&[])?;
 
     let owner = KvOwner::dense(16.try_into()?);
-    let (graph, weights) =
-        nxrt_loader::load_model_ir_with_weights(root.join("populate.onnx"), &Default::default())?;
-    let mut writer = InvocationSession::new(
-        graph,
-        weights,
-        cpu()?,
-        &[("a", owner.clone()), ("b", owner.clone())],
-    )?;
+    // The explicit reference has no dependency on a packaged file or mapping.
+    let mut writer = pair(&owner)?;
     let mut reader = reader_session(owner)?;
     let mut a = writer.empty("a")?;
     let mut b = writer.empty("b")?;
@@ -159,7 +184,7 @@ fn moved_package_matches_explicit_calls_and_shares_external_weights() -> anyhow:
         for _ in 0..2 {
             acc[0] += delta + 0.5;
             acc[1] += delta + 1.;
-            let x = Tensor::from_f32(&[1, 1, 1, 2], &acc)?;
+            let x = Tensor::from_f32(&[1, 1, 1, 2], &[acc[0] + 0.5, acc[1] + 1.])?;
             let out = writer.invoke(&[("x", &x)], &[("a", &a), ("b", &b)])?;
             a = out.state("a_out")?.clone();
             b = out.state("b_out")?.clone();
@@ -178,6 +203,7 @@ fn moved_package_matches_explicit_calls_and_shares_external_weights() -> anyhow:
         }
     }
     assert_eq!(state.turn(), 3);
+    assert_eq!(fs::read_dir(clean.path())?.count(), 1);
     drop(state);
     assert_eq!(pool.live_page_counts()?, (0, 0));
     Ok(())
@@ -191,7 +217,7 @@ fn required_initial_history_is_checked_before_the_first_turn() -> anyhow::Result
     doc["pipeline"]["workflow"]["slot_groups"]["history"]["binding"]["slots"]["left"]["initializer"] =
         json!("required");
     save(&root, &doc)?;
-    let mut program = ManagedWorkflow::open_directory(&root, None, options(Default::default())?)?;
+    let mut program = ManagedWorkflow::open_package(&root, None, options(Default::default())?)?;
     assert!(program.start(&[]).is_err());
     let pair = || -> anyhow::Result<_> {
         Ok([
@@ -216,7 +242,7 @@ fn required_initial_history_is_checked_before_the_first_turn() -> anyhow::Result
 }
 
 fn refuses(root: &Path, entry: Option<&str>, opts: ManagedLoadOptions, expected: &str) {
-    let error = ManagedWorkflow::open_directory(root, entry, opts)
+    let error = ManagedWorkflow::open_package(root, entry, opts)
         .err()
         .expect("package must fail");
     assert!(format!("{error:#}").contains(expected), "{error:#}");
@@ -243,7 +269,7 @@ fn explicit_entrypoint_limits_and_bad_bindings_fail_closed() -> anyhow::Result<(
     selected.as_object_mut().unwrap().remove("components");
     doc["pipeline"]["additional_workflows"] = json!({"other":selected});
     save(&root, &doc)?;
-    let _ = ManagedWorkflow::open_directory(&root, Some("other"), opts()?)?;
+    let _ = ManagedWorkflow::open_package(&root, Some("other"), opts()?)?;
     doc["pipeline"]["workflow"]["slot_groups"]["history"]["binding"]["slots"]["left"]["bindings"]
         ["inspect"]["input"] = json!("missing_bank");
     save(&root, &doc)?;
@@ -311,7 +337,7 @@ fn selected_graphs_only_and_declared_tensor_contracts_are_checked() -> anyhow::R
     components["alternate_sum"] = components["sum"].clone();
     components["alternate_sum"]["implementation"]["artifact"] = json!("absent.onnx");
     save(&root, &doc)?;
-    let _ = ManagedWorkflow::open_directory(&root, None, options(Default::default())?)?;
+    let _ = ManagedWorkflow::open_package(&root, None, options(Default::default())?)?;
     refuses(
         &root,
         Some("alternate"),
@@ -322,5 +348,103 @@ fn selected_graphs_only_and_declared_tensor_contracts_are_checked() -> anyhow::R
     *ports = json!({"inputs":{"query":{"dtype":"float32","shape":[1,2,3,2]}},"outputs":{"result":{"dtype":"float32","shape":[1,2,1,2]}}});
     save(&root, &doc)?;
     refuses(&root, None, options(Default::default())?, "axis 2");
+    Ok(())
+}
+
+#[test]
+fn corrupt_zip_weights_are_rejected_before_first_dispatch() -> anyhow::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("original");
+    write_package(&root)?;
+    let path = temp.path().join("fixture.nxpkg");
+    pack(&root, &path)?;
+    let offset = {
+        let package = onnx_model_package::archive::PackageArchive::open(
+            fs::File::open(&path)?,
+            Default::default(),
+        )?;
+        package.stored_range_unverified("bias.bin", 0..1)?.start
+    };
+    let mut file = fs::OpenOptions::new().write(true).open(&path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(&[0xff])?;
+    drop(file);
+    refuses(&path, None, options(Default::default())?, "bias.bin");
+    Ok(())
+}
+
+#[test]
+fn zip_weight_window_cannot_read_into_the_next_member() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    write_package(&root)?;
+    let path = root.join("populate.onnx");
+    let mut model = nxrt_loader::proto::onnx::ModelProto::decode(fs::read(&path)?.as_slice())?;
+    let bias = model
+        .graph
+        .as_mut()
+        .unwrap()
+        .initializer
+        .iter_mut()
+        .find(|t| t.name == "offset")
+        .unwrap();
+    bias.external_data.push(StringStringEntryProto {
+        key: "offset".into(),
+        value: "4".into(),
+    });
+    fs::write(&path, model.encode_to_vec())?;
+    let package = temp.path().join("bad-window.nxpkg");
+    pack(&root, &package)?;
+    refuses(&package, None, options(Default::default())?, "exceeds file");
+    Ok(())
+}
+
+#[test]
+fn zip_cannot_fall_back_to_adjacent_files() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    write_package(&root)?;
+    fs::rename(root.join("bias.bin"), temp.path().join("bias.bin"))?;
+    let path = temp.path().join("incomplete.nxpkg");
+    pack(&root, &path)?;
+    let grants = Arc::new(Mappings::default());
+    refuses(&path, None, options(grants.clone())?, "bias.bin");
+    assert_eq!(grants.0.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+// Keep the package open across replacement of its directory entry. A path
+// lookup during graph loading or mmap would return the new initializer.
+#[cfg(unix)]
+#[test]
+fn zip_selection_pins_payload_identity_across_replacement() -> anyhow::Result<()> {
+    use nxrt_loader::PackageGraphs;
+    use nxrt_model_io::PipelineAssets;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    write_package(&root)?;
+    let path = temp.path().join("model.nxpkg");
+    pack(&root, &path)?;
+    let limits = Default::default();
+    let (assets, pinned) = PipelineAssets::load_entrypoint(&path, None, &limits)?;
+    fs::rename(&path, temp.path().join("first.nxpkg"))?;
+    fs::write(root.join("bias.bin"), [0; 8])?;
+    pack(&root, &path)?;
+    let (_, replacement) = PipelineAssets::load_entrypoint(&path, None, &limits)?;
+    let graph = assets.directory.root.join("populate.onnx");
+    let load = |root| -> anyhow::Result<_> {
+        let mut loader = PackageGraphs::new(root, None);
+        let (_, store) = loader.source(&graph, &[], &limits)?;
+        Ok(store.named_initializer("offset").unwrap())
+    };
+    let old = load(pinned)?;
+    let new = load(replacement)?;
+    let expected = [0.5f32, 1.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect::<Vec<_>>();
+    assert_eq!(old.bytes().unwrap(), expected);
+    assert_eq!(new.bytes().unwrap(), [0; 8]);
     Ok(())
 }
