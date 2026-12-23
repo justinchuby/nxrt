@@ -300,9 +300,11 @@ only chooses when to request a whole program. The whole source can contain
 disconnected components; ordinary mixed-region discovery still partitions them
 separately. Symbolic dimensions, initializer defaults, tensor
 control flow, and portable state for top-level or nested random streams
-remain part of the session interface. It adopts the compiled executor as the
-session root instead of wrapping it as an opaque node, preserving graph inspection,
-bindings, and sibling executors. If the offer lacks coverage, the original
+remain part of the session interface. Straight-line roots may also keep
+fixed-width tensor sequences and optionals private; public ports must still
+be tensors. The session adopts the compiled executor as its root instead of
+wrapping it as an opaque node, preserving graph inspection, bindings, and
+sibling executors. If the offer lacks coverage, the original
 standalone single-provider build runs unchanged; the root probe does not
 try partial regions. Flat root programs also support managed string tensor
 ports through the ordinary executor. Strings in nested graphs, container
