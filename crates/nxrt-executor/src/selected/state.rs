@@ -1478,10 +1478,30 @@ struct WorkspaceOutputBinding {
 }
 
 impl WorkspaceOutputBindings {
-    pub(super) fn from_external(external: &ExternalBindings<'_>) -> Self {
-        let mut outputs = external
-            .outputs
-            .iter()
+    // A routed region acquires its dense output allocation only at run
+    // time. An exact view of the declared output adds no planning facts.
+    // Keep unknown ranks, subshapes and physical stride overrides in the key.
+    fn overrides<'a>(
+        graph: &'a Graph,
+        external: &'a ExternalBindings<'_>,
+    ) -> impl Iterator<Item = (&'a ValueId, &'a ExternalValue)> {
+        external.outputs.iter().filter(|&(&id, bound)| {
+            let port = graph.value(id);
+            bound.accepts_subshape
+                || bound.strides.is_some()
+                || bound.fixed_stride_shape.is_some()
+                || bound.dtype != port.dtype()
+                || port.tensor_shape().is_none_or(|declared| {
+                    !declared
+                        .iter()
+                        .copied()
+                        .eq(bound.shape.iter().copied().map(Dim::Static))
+                })
+        })
+    }
+
+    pub(super) fn from_external(graph: &Graph, external: &ExternalBindings<'_>) -> Self {
+        let mut outputs = Self::overrides(graph, external)
             .map(|(&value, bound)| WorkspaceOutputBinding {
                 value,
                 dtype: bound.dtype,
@@ -1495,8 +1515,11 @@ impl WorkspaceOutputBindings {
         Self(outputs)
     }
 
-    pub(super) fn matches(&self, external: &ExternalBindings<'_>) -> bool {
-        self.0.len() == external.outputs.len()
+    pub(super) fn matches(&self, graph: &Graph, external: &ExternalBindings<'_>) -> bool {
+        // If every binding was already an override, the exact comparisons
+        // below prove the entire set without looking up graph metadata.
+        (self.0.len() == external.outputs.len()
+            || self.0.len() == Self::overrides(graph, external).count())
             && self.0.iter().all(|output| {
                 external.outputs.get(&output.value).is_some_and(|bound| {
                     output.dtype == bound.dtype

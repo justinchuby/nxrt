@@ -718,6 +718,15 @@ running it. Preparation validates the feeds and bound ports, reserves known
 workspace and leaves outputs untouched. The report sums the capacity bounds
 of independently funded lanes. A later preparation after pressure must
 readmit physical allocations even if kernel metadata still matches.
+Each context refills its peak table on preparation. It stages only changed
+metadata and publishes those changes after all owners admit their peaks.
+
+For a static region with no child graphs, preparation and execution share
+the same workspace metadata. Binding a dense output with exactly its declared
+type and shape leaves the metadata unchanged. Prefix views, physical strides
+and unresolved output extents remain part of the cache key. A deferred site
+still needs its live inputs. Estimates involving symbolic bounds or child
+graphs cannot replace exact execution queries.
 
 A session call reports Device scratch as deferred. Preparing on a retained
 execution lane can open its stream and check the scratch-free declaration
