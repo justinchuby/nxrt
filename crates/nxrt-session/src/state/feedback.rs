@@ -152,6 +152,11 @@ impl TensorStateSpec {
 
     /// Move owned initial tensors into a new independent lineage.
     pub fn start(&self, initial: Vec<(&str, Tensor)>) -> Result<StateHandle<TensorState>> {
+        Ok(StateHandle::new(self.initial(initial)?))
+    }
+
+    /// Construct a complete initial value for a larger transaction domain.
+    pub fn initial(&self, initial: Vec<(&str, Tensor)>) -> Result<TensorState> {
         let mut values: Vec<_> = self.0.slots.iter().map(|_| None).collect();
         for (name, tensor) in initial {
             let i = self.index(name)?;
@@ -165,7 +170,7 @@ impl TensorStateSpec {
                 )));
             }
         }
-        Ok(StateHandle::new(self.assemble(values)?))
+        self.assemble(values)
     }
 
     fn index(&self, name: &str) -> Result<usize> {
@@ -250,6 +255,14 @@ pub struct FeedbackSession {
     spec: TensorStateSpec,
     inputs: Vec<(IoMeta, usize)>,
     outputs: Vec<Option<usize>>,
+}
+
+/// Private output of a synchronous transition. The enclosing writer owns
+/// the publication decision, including all other resources in its bundle.
+#[must_use]
+pub struct StagedFeedback {
+    pub outputs: Vec<Tensor>,
+    pub state: TensorState,
 }
 
 pub struct PublishedStep {
@@ -361,7 +374,31 @@ impl FeedbackSession {
         decide: impl FnOnce(&[Tensor]) -> Result<StateDecision>,
     ) -> Result<Option<PublishedStep>> {
         ticket.ensure_active()?;
-        let base = ticket.base().get();
+        let result = self.evaluate(ticket.base().get(), inputs)?;
+        ticket.ensure_active()?;
+        if matches!(decide(&result)?, StateDecision::Abort) {
+            return Ok(None);
+        }
+        let staged = self.collect_feedback(result)?;
+        let state = ticket.publish_pinned(staged.state)?;
+        Ok(Some(PublishedStep {
+            outputs: staged.outputs,
+            state,
+        }))
+    }
+
+    /// Compose feedback with other work under one outer write ticket. This
+    /// computes an owned successor without publishing any intermediate head.
+    pub fn stage(
+        &mut self,
+        base: &TensorState,
+        inputs: &[(&str, &Tensor)],
+    ) -> Result<StagedFeedback> {
+        let result = self.evaluate(base, inputs)?;
+        self.collect_feedback(result)
+    }
+
+    fn evaluate(&mut self, base: &TensorState, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
         if !Arc::ptr_eq(&self.spec.0, &base.spec.0) {
             return Err(rejected(
                 "foreign state spec, use the same authorized spec across sibling sessions".into(),
@@ -402,10 +439,10 @@ impl FeedbackSession {
                 self.spec.0.slots[i].check_profile(port, value)?;
             }
         }
-        ticket.ensure_active()?;
-        if matches!(decide(&result)?, StateDecision::Abort) {
-            return Ok(None);
-        }
+        Ok(result)
+    }
+
+    fn collect_feedback(&self, result: Vec<Tensor>) -> Result<StagedFeedback> {
         let mut outputs = Vec::with_capacity(result.len() - self.inputs.len());
         let mut next: Vec<_> = self.inputs.iter().map(|_| None).collect();
         for (value, slot) in result.into_iter().zip(&self.outputs) {
@@ -415,8 +452,10 @@ impl FeedbackSession {
                 outputs.push(value);
             }
         }
-        let state = ticket.publish_pinned(self.spec.assemble(next)?)?;
-        Ok(Some(PublishedStep { outputs, state }))
+        Ok(StagedFeedback {
+            outputs,
+            state: self.spec.assemble(next)?,
+        })
     }
 }
 

@@ -580,6 +580,62 @@ This API is for independent single-layer FP32 KV histories. It provides
 no fused batch kernel or cross-request atomic commit. Keep coupled groups
 such as recurrence, sampler and KV under a single publication boundary.
 
+### Dependent KV layers and recurrent feedback
+
+Suppose a second attention layer consumes a recurrent graph's output,
+which depends on the first layer's context. Its inputs only exist after
+the first attention has read the new row. Publishing that first row now
+would expose a half-finished token if the graph or the last layer failed.
+
+```text
+committed (KV₀, KV₁, h) at P
+          │ one ticket, one private page-table fork
+          ▼
+  reserve position P once
+  KV₀ append + read ──► feedback(h, context) ──► KV₁ append + read
+          │                     │                         │
+          └─────────────────────┴─────────────────────────┘
+                         seal private token
+                              │ repeat for each proposal
+                              ▼
+       accept k ──► publish (KV₀, KV₁, h) at P+k once
+       abort    ──► keep the entire committed version at P
+```
+
+`PagedKvStore::bind_layers` takes one selected `KvRowRegion` program per
+physical K/V pair in order. Readers sharing one pair stay in that program.
+Each layer binds its own geometry and visibility at dispatch. The example
+below leaves model-specific tensor construction to the caller.
+
+```rust
+let stack = store.bind_layers(vec![first, second])?;
+let head = stack.start(spec.initial(initial)?)?;
+let ticket = head.reserve(&head.version()?)?;
+let pending = stack.stage(ticket, &tokens, |step, carry, token| {
+    let context = step.run(0, first_rows(token))?;
+    let delta = make_delta(&context)?;
+    let feedback = recurrent.stage(carry, &[("delta", &delta)])?;
+    let output = step.run(1, second_rows(token, &feedback.state))?;
+    Ok((feedback.state, output))
+})?;
+let accepted = choose_nonzero_prefix(pending.outputs())?;
+let pin = pending.publish_prefix(accepted)?;
+```
+
+The callback must return a complete, immutable successor and keep external
+effects out of the proposal. Use `()` for pure KV. `FeedbackSession::stage`
+returns owned values without publishing an inner version. A missing,
+reordered or failed layer invalidates the token. Drop the pending value to
+reject all proposals. Fork or restore a whole pin to resume at an older
+boundary. The bundle exposes no independent KV rewind.
+
+This synchronous FP32 page path retains one carry per proposed token, so
+the extra carry storage scales with chunk length. It trims only the private
+KV suffix and selects the matching carry on partial acceptance. It does
+not derive earlier recurrent values from a final value. The sibling-session
+test in `crates/nxrt-engine/tests/state_kv_pages/layers.rs` compares every
+retained row and the next recurrent update with a sequential reference.
+
 ## Accepting only part of a candidate
 
 The Mobius test `speculative_cuts_replay_hybrid_state_and_keep_the_decision_draws`

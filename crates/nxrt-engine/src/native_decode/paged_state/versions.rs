@@ -2,9 +2,11 @@
 //! Never expose sequence IDs through this API. A lineage fork initially owns
 //! the same version, and only a staged append creates another page sequence.
 mod batch;
+mod layers;
 pub use batch::{BoundPagedBatch, PagedChunk, PagedChunkOutcome, PendingPagedChunk};
+pub use layers::{PagedBundle, PagedLayerStep, PagedLayers, PendingPagedLayers};
 
-use super::{PagedKvStep, geometry};
+use super::PagedKvStep;
 use anyhow::{Result, ensure};
 use nxrt_ir::state::{KvRowInputs, KvRowRegion};
 use nxrt_kv::{KvCacheOps, MaterializedKv, PagedKvCache, SequenceId};
@@ -52,7 +54,7 @@ impl Drop for Loan<'_> {
 impl PagedKvStore {
     /// Take ownership of an empty FP32 pool, including any governor lease.
     pub fn new(cache: PagedKvCache) -> Result<Self> {
-        geometry(&cache)?;
+        super::geometries(&cache)?;
         ensure!(
             cache.page_table.sequences.is_empty(),
             "paged state store requires an empty cache, retire existing sequences before transferring ownership"
@@ -76,12 +78,16 @@ impl PagedKvStore {
     }
 
     pub fn start(&self) -> Result<StateHandle<PagedHistory>> {
+        Ok(StateHandle::new(self.empty_history()?))
+    }
+
+    fn empty_history(&self) -> Result<PagedHistory> {
         let sequence = self.borrow()?.cache().create_sequence();
-        Ok(StateHandle::new(PagedHistory {
+        Ok(PagedHistory {
             store: self.clone(),
             sequence,
             length: 0,
-        }))
+        })
     }
 
     pub fn bind(&self, program: StateProgram<KvRowRegion>) -> PagedKvSession {
@@ -109,6 +115,15 @@ pub struct PagedHistory {
 impl PagedHistory {
     pub fn rows(&self) -> usize {
         self.length
+    }
+
+    /// Trim an unpublished private candidate only.
+    fn trim(&mut self, cut: usize) -> Result<()> {
+        if cut != self.length {
+            self.store.borrow()?.cache().rewind_to(self.sequence, cut)?;
+            self.length = cut;
+        }
+        Ok(())
     }
 
     fn prefix(&self, rows: usize) -> Result<Self> {

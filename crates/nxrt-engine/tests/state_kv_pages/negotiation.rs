@@ -508,3 +508,17 @@ fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> any
     assert_eq!(store.live_page_counts()?, (0, 0));
     Ok(())
 }
+
+pub(super) fn fail_after_append(
+    graph: &nxrt_ir::Graph,
+) -> anyhow::Result<StateProgram<KvRowRegion>> {
+    let ep = Mock {
+        inner: CpuExecutionProvider::new()?,
+        fault: Fault::AfterAppend,
+        pause: None,
+    };
+    let proof = KvRowRegion::probe(graph, None)
+        .map_err(anyhow::Error::msg)?
+        .unwrap();
+    Ok(StateProgram::select(proof, &[&ep])?.program.unwrap())
+}

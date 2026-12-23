@@ -131,9 +131,9 @@ mod load;
 mod paged_gqa;
 mod paged_state;
 pub use paged_state::{
-    BoundPagedBatch, PagedChunk, PagedChunkOutcome, PagedHistory, PagedKvSession, PagedKvStep,
-    PagedKvStore, PagedStepResult, PagedStoreBusy, PendingPagedChunk, PendingPagedStep,
-    StagedKvStep,
+    BoundPagedBatch, PagedBundle, PagedChunk, PagedChunkOutcome, PagedHistory, PagedKvSession,
+    PagedKvStep, PagedKvStore, PagedLayerStep, PagedLayers, PagedStepResult, PagedStoreBusy,
+    PendingPagedChunk, PendingPagedLayers, PendingPagedStep, StagedKvStep,
 };
 mod parameter_bindings;
 mod prefix_window;

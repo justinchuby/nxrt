@@ -5,8 +5,8 @@
 //! Providers must retain each in-flight use until completion, even on abort.
 mod feedback;
 pub use feedback::{
-    FeedbackSession, GraphStateBinding, PublishedStep, StateDecision, StateExtent, TensorSlot,
-    TensorState, TensorStateSpec,
+    FeedbackSession, GraphStateBinding, PublishedStep, StagedFeedback, StateDecision, StateExtent,
+    TensorSlot, TensorState, TensorStateSpec,
 };
 mod region;
 pub use region::{StateDecline, StateProgram, StateSelection};

@@ -50,6 +50,155 @@ pub struct PagedKvCache {
     next_seq_id: SequenceId,
 }
 
+impl LayerKv<'_> {
+    fn check(&self, geom: LayerTensorConfig) -> Result<(), KvError> {
+        if self.key.len() != geom.f32_len_per_token(KvKind::Key)
+            || self.value.len() != geom.f32_len_per_token(KvKind::Value)
+        {
+            return Err(KvError::InvalidTensorShape(
+                "layer key/value length must be num_kv_heads times the corresponding component width",
+            ));
+        }
+        Ok(())
+    }
+
+    fn write(
+        &self,
+        page: &mut crate::Page,
+        size: usize,
+        offset: usize,
+        index: usize,
+        geom: LayerTensorConfig,
+    ) -> Result<(), KvError> {
+        for (component, data, width) in [
+            (index * 2, self.key, geom.key_width),
+            (index * 2 + 1, self.value, geom.value_width),
+        ] {
+            for (head, row) in data.chunks_exact(width).enumerate() {
+                page.write_head_token(size, component, head, offset, row)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Exclusive reservation of one physical slot. A later layer can depend on
+/// an earlier attention result. No sequence length changes until finish.
+#[must_use = "finish the whole token or drop to discard the reservation"]
+pub struct TokenAppend<'a> {
+    cache: &'a mut PagedKvCache,
+    seq: SequenceId,
+    position: usize,
+    index: usize,
+    offset: usize,
+    old: Option<PageId>,
+    page: PageId,
+    written: usize,
+    finished: bool,
+}
+
+impl TokenAppend<'_> {
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    pub fn written(&self) -> usize {
+        self.written
+    }
+
+    pub fn next_geometry(&self) -> Option<LayerTensorConfig> {
+        self.cache
+            .page_table
+            .layer_configs
+            .get(self.written)
+            .copied()
+    }
+
+    pub fn append_layer(&mut self, data: LayerKv<'_>) -> Result<(), KvError> {
+        let geom = self.next_geometry().ok_or(KvError::InvalidTensorShape(
+            "all layers already written, finish this token before appending another",
+        ))?;
+        data.check(geom)?;
+        let table = &mut self.cache.page_table;
+        let page = table
+            .pages
+            .get_mut(&self.page)
+            .ok_or(KvError::PageNotFound(self.page))?;
+        data.write(page, table.page_size, self.offset, self.written, geom)?;
+        self.written += 1;
+        Ok(())
+    }
+
+    /// Borrow only the last completed layer, including its tentative new row.
+    pub fn head_token_row(
+        &self,
+        kind: KvKind,
+        head: usize,
+        position: usize,
+    ) -> Result<Option<&[f32]>, KvError> {
+        let layer = self
+            .written
+            .checked_sub(1)
+            .ok_or(KvError::InvalidTensorShape(
+                "append a layer before reading its KV rows",
+            ))?;
+        if position != self.position {
+            return self
+                .cache
+                .head_token_row(self.seq, layer, kind, head, position);
+        }
+        let table = &self.cache.page_table;
+        if head >= table.layer_configs[layer].num_kv_heads {
+            return Err(KvError::InvalidTensorShape(
+                "KV head outside the appended layer, check the head count",
+            ));
+        }
+        let component = layer * 2 + usize::from(kind == KvKind::Value);
+        let page = table
+            .pages
+            .get(&self.page)
+            .ok_or(KvError::PageNotFound(self.page))?;
+        Ok(page.head_token_f32(table.page_size, component, head, self.offset))
+    }
+
+    pub fn finish(mut self) -> Result<(), KvError> {
+        let table = &mut self.cache.page_table;
+        if self.written != table.layer_configs.len() {
+            return Err(KvError::InvalidTensorShape(
+                "incomplete token, append every declared KV layer before finishing",
+            ));
+        }
+        let page = table
+            .pages
+            .get_mut(&self.page)
+            .ok_or(KvError::PageNotFound(self.page))?;
+        page.filled = page.filled.max(self.offset + 1);
+        table.touch(self.page);
+        table.set_sequence_len(self.seq, self.position + 1);
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for TokenAppend<'_> {
+    fn drop(&mut self) {
+        if self.finished || self.old == Some(self.page) {
+            // Writes to an unshared tail were outside the committed length.
+            return;
+        }
+        let table = &mut self.cache.page_table;
+        if let Some(old) = self.old {
+            // COW requires another live owner, protected by the cache loan.
+            let retained = table.retain(old);
+            debug_assert!(retained);
+            table.replace_page(self.seq, self.index, old);
+        } else if let Some(pages) = table.sequences.get_mut(&self.seq) {
+            pages.pop();
+        }
+        table.free(self.page);
+    }
+}
+
 impl PagedKvCache {
     pub fn new(page_size: usize, num_gpu_pages: usize) -> Self {
         Self {
@@ -203,6 +352,42 @@ impl PagedKvCache {
         crate::PagedIndexPlan::build(&self.page_table, requests)
     }
 
+    /// Reserve once for a sequential stack of dependent layers. A dropped
+    /// reservation releases any new page and restores a shared tail.
+    pub fn begin_token(&mut self, seq: SequenceId) -> Result<TokenAppend<'_>, KvError> {
+        if self.page_table.layer_configs.is_empty() {
+            return Err(KvError::TensorStorageNotConfigured);
+        }
+        let position = self.len(seq)?;
+        if position == usize::MAX || self.page_table.page_size == 0 {
+            return Err(KvError::InvalidTensorShape(
+                "token append requires a positive page size and room for one more position",
+            ));
+        }
+        let retained = self.buffer_index(seq, position)?;
+        let index = retained / self.page_table.page_size;
+        let offset = retained % self.page_table.page_size;
+        let old = self
+            .page_table
+            .get_sequence(seq)
+            .and_then(|pages| pages.get(index))
+            .copied();
+        let page = self.ensure_page_for_write(seq, index)?;
+        let token = TokenAppend {
+            cache: self,
+            seq,
+            position,
+            index,
+            offset,
+            old,
+            page,
+            written: 0,
+            finished: false,
+        };
+        token.cache.page_table.promote_to_hot(page)?;
+        Ok(token)
+    }
+
     /// Append one token of per-layer K/V tensors at the sequence tail.
     pub fn append_token_kv(
         &mut self,
@@ -260,15 +445,13 @@ impl PagedKvCache {
                 .get_mut(&page_id)
                 .ok_or(KvError::PageNotFound(page_id))?;
             for (layer_idx, layer) in layers.iter().enumerate() {
-                let geom = self.page_table.layer_configs[layer_idx];
-                for (component, data, width) in [
-                    (layer_idx * 2, layer.key, geom.key_width),
-                    (layer_idx * 2 + 1, layer.value, geom.value_width),
-                ] {
-                    for (head, row) in data.chunks_exact(width).enumerate() {
-                        page.write_head_token(page_size, component, head, token_offset, row)?;
-                    }
-                }
+                layer.write(
+                    page,
+                    page_size,
+                    token_offset,
+                    layer_idx,
+                    self.page_table.layer_configs[layer_idx],
+                )?;
             }
             page.filled = page.filled.max(token_offset + 1);
         }
@@ -659,13 +842,7 @@ impl PagedKvCache {
             return Err(KvError::InvalidTensorShape("wrong number of layers"));
         }
         for (layer, geom) in layers.iter().zip(layer_configs) {
-            if layer.key.len() != geom.f32_len_per_token(KvKind::Key)
-                || layer.value.len() != geom.f32_len_per_token(KvKind::Value)
-            {
-                return Err(KvError::InvalidTensorShape(
-                    "layer key/value length must be num_kv_heads times the corresponding component width",
-                ));
-            }
+            layer.check(*geom)?;
         }
         Ok(())
     }
@@ -678,8 +855,7 @@ impl PagedKvCache {
         let current_pages = self
             .page_table
             .get_sequence(seq)
-            .ok_or(KvError::SequenceNotFound(seq))?
-            .to_vec();
+            .ok_or(KvError::SequenceNotFound(seq))?;
 
         if let Some(&page_id) = current_pages.get(page_index) {
             let is_shared = self
@@ -1523,6 +1699,76 @@ mod tests {
             LayerTensorConfig::with_widths(2, 3, 5),
             LayerTensorConfig::with_widths(3, 4, 2),
         ]
+    }
+
+    #[test]
+    fn dependent_layers_reserve_one_slot_and_abort_without_detaching_the_prefix() {
+        let configs = asymmetric_layers();
+        let mut cache =
+            PagedKvCache::new_with_layer_tensor_configs(2, KvDType::F32, configs.clone(), 3);
+        let parent = cache.create_sequence();
+        let first = hetero_token(&configs, 0);
+        let next = hetero_token(&configs, 1);
+        let last = hetero_token(&configs, 2);
+        cache
+            .append_token_kv(parent, &borrowed_layers(&first))
+            .unwrap();
+        let child = cache.fork(parent, 1).unwrap();
+        let original = cache.materialize_sequence(parent).unwrap();
+        let pages = cache.page_table.get_sequence(parent).unwrap().to_vec();
+        let mut token = cache.begin_token(child).unwrap();
+        assert_eq!(token.position(), 1);
+        assert!(token.head_token_row(KvKind::Key, 0, 0).is_err());
+        token
+            .append_layer(borrowed_layers(&next).remove(0))
+            .unwrap();
+        assert_eq!(
+            token.head_token_row(KvKind::Value, 1, 1).unwrap().unwrap(),
+            &next[0].1[5..]
+        );
+        assert!(token.head_token_row(KvKind::Key, 2, 1).is_err());
+        assert!(token.head_token_row(KvKind::Key, 0, 2).is_err());
+        assert!(
+            token
+                .append_layer(borrowed_layers(&next).remove(0))
+                .is_err()
+        );
+        assert!(token.finish().is_err());
+        assert_eq!(cache.page_table.get_sequence(child).unwrap(), pages);
+        assert_eq!(cache.page_table.live_page_counts(), (1, 1));
+        assert_eq!(cache.materialize_sequence(child).unwrap(), original);
+
+        let mut token = cache.begin_token(child).unwrap();
+        for (index, data) in borrowed_layers(&last).into_iter().enumerate() {
+            assert_eq!(token.next_geometry(), Some(configs[index]));
+            token.append_layer(data).unwrap();
+            let width = configs[index].key_width;
+            assert_eq!(
+                token.head_token_row(KvKind::Key, 0, 0).unwrap().unwrap(),
+                &first[index].0[..width]
+            );
+            assert_eq!(
+                token.head_token_row(KvKind::Key, 0, 1).unwrap().unwrap(),
+                &last[index].0[..width]
+            );
+        }
+        assert_eq!(token.next_geometry(), None);
+        token.finish().unwrap();
+        assert_eq!(cache.len(child).unwrap(), 2);
+        assert_eq!(cache.page_table.live_page_counts(), (2, 0));
+        assert_eq!(cache.materialize_sequence(parent).unwrap(), original);
+        let expected = cache.materialize_sequence(child).unwrap();
+        let mut token = cache.begin_token(child).unwrap();
+        token
+            .append_layer(borrowed_layers(&next).remove(0))
+            .unwrap();
+        drop(token);
+        assert_eq!(cache.page_table.live_page_counts(), (2, 0));
+        assert_eq!(cache.materialize_sequence(child).unwrap(), expected);
+        cache
+            .append_token_kv(parent, &borrowed_layers(&last))
+            .unwrap();
+        assert_eq!(cache.materialize_sequence(parent).unwrap(), expected);
     }
 
     #[test]
