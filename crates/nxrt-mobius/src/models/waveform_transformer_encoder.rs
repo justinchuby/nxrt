@@ -38,6 +38,20 @@ pub struct PositionConv {
     pub groups: usize,
 }
 
+pub struct PositionConvLayer {
+    pub weight: String,
+    pub bias: String,
+}
+
+pub enum PositionEmbedding {
+    WeightNormalized(PositionConv),
+    LayerNormalizedStack {
+        layers: Vec<PositionConvLayer>,
+        groups: usize,
+        epsilon: f32,
+    },
+}
+
 pub struct TransformerLayer {
     pub query: LinearWeights,
     pub key: LinearWeights,
@@ -54,7 +68,7 @@ pub struct WaveformTransformerEncoder {
     pub stem_activation: Activation,
     pub feature_norm: Option<AffineNorm>,
     pub feature_projection: LinearWeights,
-    pub position: PositionConv,
+    pub position: PositionEmbedding,
     pub normalization: EncoderNormalization,
     pub heads: usize,
     pub layers: Vec<TransformerLayer>,
@@ -284,7 +298,53 @@ impl WaveformTransformerEncoder {
     }
 
     fn position(&self, op: &mut OpBuilder<'_>, input: &Value, width: usize) -> Result<Value> {
-        let position = &self.position;
+        match &self.position {
+            PositionEmbedding::WeightNormalized(position) => {
+                self.weight_normalized_position(op, input, width, position)
+            }
+            PositionEmbedding::LayerNormalizedStack {
+                layers,
+                groups,
+                epsilon,
+            } => {
+                if layers.is_empty() {
+                    return Err(invalid(
+                        "positional convolution stack must contain at least one layer",
+                    ));
+                }
+                let norm = LayerNorm::without_affine(*epsilon, DTYPE)?;
+                let mut x = op.transpose(input, &[0, 2, 1])?;
+                for (i, layer) in layers.iter().enumerate() {
+                    x = op.with_scope(format!("position/{i}"), |op| {
+                        let weight = self.parameter(&layer.weight, None)?;
+                        let (out, kernel) = Self::conv_shape(&weight, width, *groups)?;
+                        if out != width {
+                            return Err(invalid(format!(
+                                "positional convolution {:?} must preserve hidden width {width}, got {out}",
+                                layer.weight
+                            )));
+                        }
+                        let weight = read_parameter(op, &weight, DTYPE)?;
+                        let bias = read_parameter(op, &self.parameter(&layer.bias, Some(&[width]))?, DTYPE)?;
+                        let x = Self::same_position_conv(op, &x, &weight, &bias, kernel, *groups)?;
+                        let x = op.transpose(&x, &[0, 2, 1])?;
+                        let x = norm.forward(op, x)?;
+                        let x = op.transpose(&x, &[0, 2, 1])?;
+                        self.stem_activation.forward(op, x)
+                    })?;
+                }
+                op.transpose(&x, &[0, 2, 1])
+            }
+        }
+    }
+
+    fn weight_normalized_position(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: &Value,
+        width: usize,
+        position: &PositionConv,
+    ) -> Result<Value> {
         let direction = self.parameter(&position.direction, None)?;
         let (out, kernel) = Self::conv_shape(&direction, width, position.groups)?;
         if out != width {
@@ -304,23 +364,34 @@ impl WaveformTransformerEncoder {
         )?;
         let scale = op.div(&magnitude, &l2)?;
         let weight = op.mul(&direction, &scale)?;
-        let bct = op.transpose(input, &[0, 2, 1])?;
-        // An even kernel removes its last output, equivalent to one less right pad.
-        let conv = conv(
+        let x = op.transpose(input, &[0, 2, 1])?;
+        let x = Self::same_position_conv(op, &x, &weight, &bias, kernel, position.groups)?;
+        let x = self.stem_activation.forward(op, x)?;
+        op.transpose(&x, &[0, 2, 1])
+    }
+
+    fn same_position_conv(
+        op: &mut OpBuilder<'_>,
+        x: &Value,
+        weight: &Value,
+        bias: &Value,
+        kernel: usize,
+        groups: usize,
+    ) -> Result<Value> {
+        // Even kernels trim the final convolution row, equivalent to one less right pad.
+        conv(
             op,
-            &bct,
-            &weight,
-            Some(&bias),
+            x,
+            weight,
+            Some(bias),
             ConvGeometry {
                 strides: &[1],
                 dilations: &[1],
                 pads_begin: &[(kernel / 2) as i64],
                 pads_end: &[((kernel - 1) / 2) as i64],
-                groups: position.groups as i64,
+                groups: groups as i64,
             },
-        )?;
-        let activated = self.stem_activation.forward(op, conv)?;
-        op.transpose(&activated, &[0, 2, 1])
+        )
     }
 
     fn layer(
