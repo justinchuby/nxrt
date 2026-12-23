@@ -1,17 +1,18 @@
 use crate::{
-    bloom,
+    bart, bloom,
     encoder::{
         EncoderTask, PreparedEncoder, albert, bert, bert_generation, deberta, distilbert, electra,
-        fnet, modernbert, mpnet, roberta, roformer,
+        fnet, layoutlm, modernbert, mpnet, roberta, roformer, xlm,
     },
     falcon, gpt, gpt_neo, gpt_neox, mpt, openai_gpt, opt, qwen3_5,
     resolver::{PreparedComponentDecoder, PreparedDecoder},
     t5::{self, PreparedEncoderDecoder},
     vision::{
         PreparedVision, VisionKind, beit, clip_classifier, convnext, dinov2, dinov3_vit,
-        efficientnet, levit, mobilenet, mobilevit, poolformer, regnet, resnet, segformer,
-        siglip_classifier, swin, vit,
+        efficientnet, levit, mobilenet, mobilevit, poolformer, qwen2_vl_tower, regnet, resnet,
+        segformer, siglip_classifier, swin, vit,
     },
+    wav2vec2, whisper,
 };
 use anyhow::Result;
 use std::num::NonZeroUsize;
@@ -40,6 +41,7 @@ pub(crate) struct FamilyRegistration {
     pub causal: Option<CausalPrepare>,
     pub encoder_decoder: Option<EncoderDecoderPrepare>,
     pub vision: Option<VisionPrepare>,
+    pub explicit_component: Option<&'static str>,
 }
 
 impl FamilyRegistration {
@@ -50,6 +52,7 @@ impl FamilyRegistration {
             causal: None,
             encoder_decoder: None,
             vision: None,
+            explicit_component: None,
         }
     }
 
@@ -80,10 +83,16 @@ impl FamilyRegistration {
         self.vision = Some(prepare);
         self
     }
+
+    pub const fn with_explicit_component(mut self, entry_point: &'static str) -> Self {
+        self.explicit_component = Some(entry_point);
+        self
+    }
 }
 
 pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("albert").with_encoder(albert::prepare, true),
+    bart::REGISTRATION,
     beit::REGISTRATION,
     FamilyRegistration::new("bert").with_encoder(bert::prepare, true),
     bert_generation::REGISTRATION,
@@ -110,6 +119,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("gpt_neox").with_causal(|bytes, _| gpt_neox::prepare(bytes)),
     FamilyRegistration::new("gptj").with_causal(|bytes, _| gpt::prepare_gptj(bytes)),
     FamilyRegistration::new("ijepa").with_vision(vit::prepare_ijepa),
+    layoutlm::REGISTRATION,
     levit::REGISTRATION,
     FamilyRegistration::new("megatron-bert").with_encoder(bert::prepare_megatron, true),
     FamilyRegistration::new("mobilenet_v2").with_vision(mobilenet::prepare),
@@ -121,6 +131,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("openai-gpt").with_causal(|bytes, _| openai_gpt::prepare(bytes)),
     FamilyRegistration::new("opt").with_causal(|bytes, _| opt::prepare(bytes)),
     FamilyRegistration::new("poolformer").with_vision(poolformer::prepare),
+    qwen2_vl_tower::REGISTRATION,
     qwen3_5::REGISTRATION,
     qwen3_5::TEXT_REGISTRATION,
     regnet::REGISTRATION,
@@ -136,6 +147,9 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("t5").with_encoder_decoder(t5::prepare),
     FamilyRegistration::new("vit").with_vision(vit::prepare),
     FamilyRegistration::new("vit_msn").with_vision(vit::prepare_msn),
+    wav2vec2::REGISTRATION,
+    whisper::REGISTRATION,
+    xlm::REGISTRATION,
     FamilyRegistration::new("xlm-roberta").with_encoder(roberta::prepare_xlm, true),
     FamilyRegistration::new("xlm-roberta-xl").with_encoder(roberta::prepare_xlm_xl, true),
 ];
@@ -148,6 +162,14 @@ fn lookup(model_type: &str) -> Option<&'static FamilyRegistration> {
 
 pub(crate) fn encoder(model_type: &str) -> Option<&'static EncoderProfile> {
     lookup(model_type)?.encoder.as_ref()
+}
+
+pub(crate) fn registered(model_type: &str) -> bool {
+    lookup(model_type).is_some()
+}
+
+pub(crate) fn explicit_component(model_type: &str) -> Option<&'static str> {
+    lookup(model_type)?.explicit_component
 }
 
 pub(crate) fn causal_prepare(model_type: &str) -> Option<CausalPrepare> {

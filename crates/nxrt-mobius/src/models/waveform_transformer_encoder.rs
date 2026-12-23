@@ -1,0 +1,463 @@
+//! Valid-strided waveform stem, frame projection, and a post-norm Transformer.
+use crate::{
+    MobiusError, Result,
+    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
+    component::{LinearWeights, TensorBinding},
+    functional::{ConvGeometry, SdpaLayout, SdpaOptions, conv, sdpa},
+    nn::{Activation, LayerNorm, Linear, Mlp, read_parameter},
+};
+use nxrt_ir::{Attribute, DataType, Graph};
+use std::collections::BTreeMap;
+
+const DTYPE: DataType = DataType::Float32;
+
+pub struct AffineNorm {
+    pub scale: String,
+    pub bias: String,
+    pub epsilon: f32,
+}
+
+pub enum StemNorm {
+    None,
+    AcrossChannels(AffineNorm),
+    AcrossTime(AffineNorm),
+}
+
+pub struct StemConv {
+    pub weight: String,
+    pub bias: Option<String>,
+    pub stride: usize,
+    pub norm: StemNorm,
+}
+
+/// Grouped position convolution with weight normalization retaining the kernel axis.
+pub struct PositionConv {
+    pub magnitude: String,
+    pub direction: String,
+    pub bias: String,
+    pub groups: usize,
+}
+
+pub struct TransformerLayer {
+    pub query: LinearWeights,
+    pub key: LinearWeights,
+    pub value: LinearWeights,
+    pub output: LinearWeights,
+    pub attention_norm: AffineNorm,
+    pub expand: LinearWeights,
+    pub contract: LinearWeights,
+    pub output_norm: AffineNorm,
+}
+
+pub struct WaveformTransformerEncoder {
+    pub stem: Vec<StemConv>,
+    pub stem_activation: Activation,
+    pub feature_norm: AffineNorm,
+    pub feature_projection: LinearWeights,
+    pub position: PositionConv,
+    pub input_norm: AffineNorm,
+    pub heads: usize,
+    pub layers: Vec<TransformerLayer>,
+    pub ffn_activation: Activation,
+    pub tensors: BTreeMap<String, TensorBinding>,
+}
+
+pub struct Ports<'a> {
+    pub waveform: &'a str,
+    /// Optional Int64 mask on the waveform axis, with binary right padding.
+    pub attention_mask: Option<&'a str>,
+    pub hidden: &'a str,
+    pub features: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaveformGeometry {
+    receptive_field: usize,
+    stride: usize,
+    single_batch_min: usize,
+}
+
+impl WaveformGeometry {
+    /// Minimum number of valid (unpadded) samples per row.
+    pub fn receptive_field(self) -> usize {
+        self.receptive_field
+    }
+
+    pub fn stride(self) -> usize {
+        self.stride
+    }
+
+    /// Minimum total waveform width; the batch itself must be nonempty.
+    pub fn minimum_samples(self, batch: usize) -> usize {
+        if batch == 1 {
+            self.single_batch_min.max(self.receptive_field)
+        } else {
+            self.receptive_field
+        }
+    }
+
+    /// Compute the number of frames for a total or valid sample length.
+    pub fn frames(self, samples: usize) -> Option<usize> {
+        samples
+            .checked_sub(self.receptive_field)
+            .map(|extra| extra / self.stride + 1)
+    }
+
+    fn append(&mut self, kernel: usize, stride: usize, time_norm: bool) -> Result<()> {
+        let add_field = |field: usize, step: usize, count: usize| {
+            step.checked_mul(count)
+                .and_then(|n| field.checked_add(n))
+                .filter(|&n| i64::try_from(n).is_ok())
+                .ok_or_else(|| invalid("stem receptive field exceeds ONNX Int64"))
+        };
+        self.receptive_field = add_field(self.receptive_field, self.stride, kernel - 1)?;
+        self.stride = self
+            .stride
+            .checked_mul(stride)
+            .filter(|&n| i64::try_from(n).is_ok())
+            .ok_or_else(|| invalid("stem stride product exceeds ONNX Int64"))?;
+        if time_norm {
+            self.single_batch_min =
+                self.single_batch_min
+                    .max(add_field(self.receptive_field, self.stride, 1)?);
+        }
+        Ok(())
+    }
+}
+
+fn invalid(message: impl std::fmt::Display) -> MobiusError {
+    MobiusError::InvalidArgument(format!(
+        "waveform Transformer encoder: {message}; supply matching waveform topology and weights"
+    ))
+}
+
+impl WaveformTransformerEncoder {
+    fn parameter(&self, name: &str, shape: Option<&[usize]>) -> Result<Parameter> {
+        let binding = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| invalid(format!("missing parameter {name:?}")))?;
+        if binding.storage_dtype != DTYPE
+            || binding.packed_format.is_some()
+            || shape.is_some_and(|shape| binding.logical_shape != shape)
+        {
+            return Err(invalid(format!(
+                "{name:?} requires original dense {DTYPE:?} storage and shape {shape:?}; got {:?} {:?}",
+                binding.storage_dtype, binding.logical_shape
+            )));
+        }
+        Ok(Parameter::new(binding.clone()))
+    }
+
+    fn linear(&self, weights: &LinearWeights) -> Result<Linear> {
+        if weights.scale.is_some() {
+            return Err(invalid(format!(
+                "linear parameter {:?} must be dense, without a separate scale",
+                weights.weight
+            )));
+        }
+        Linear::new(
+            self.parameter(&weights.weight, None)?,
+            weights
+                .bias
+                .as_deref()
+                .map(|name| self.parameter(name, None))
+                .transpose()?,
+            DTYPE,
+        )
+    }
+
+    fn norm(&self, norm: &AffineNorm, width: usize) -> Result<LayerNorm> {
+        LayerNorm::new(
+            self.parameter(&norm.scale, Some(&[width]))?,
+            Some(self.parameter(&norm.bias, Some(&[width]))?),
+            norm.epsilon,
+            DTYPE,
+        )
+    }
+
+    fn conv_shape(weight: &Parameter, channels: usize, groups: usize) -> Result<(usize, usize)> {
+        if let [out, inp, kernel] = *weight.binding().logical_shape.as_slice()
+            && groups > 0
+            && out > 0
+            && out.is_multiple_of(groups)
+            && channels.is_multiple_of(groups)
+            && inp == channels / groups
+            && kernel > 0
+            && i64::try_from(kernel).is_ok()
+        {
+            return Ok((out, kernel));
+        }
+        Err(invalid(format!(
+            "{:?} has shape {:?}, expected [out, {channels}/{groups}, kernel] with positive kernel and group-compatible channels",
+            weight.binding().name,
+            weight.binding().logical_shape
+        )))
+    }
+
+    fn stem_layer(
+        &self,
+        op: &mut OpBuilder<'_>,
+        layer: &StemConv,
+        input: &Value,
+        channels: usize,
+        geometry: &mut WaveformGeometry,
+    ) -> Result<(Value, usize)> {
+        let weight = self.parameter(&layer.weight, None)?;
+        let (out, kernel) = Self::conv_shape(&weight, channels, 1)?;
+        let stride = i64::try_from(layer.stride)
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "{:?} requires a positive Int64 stride",
+                    layer.weight
+                ))
+            })?;
+        geometry.append(
+            kernel,
+            layer.stride,
+            matches!(&layer.norm, StemNorm::AcrossTime(_)),
+        )?;
+        let weight = read_parameter(op, &weight, DTYPE)?;
+        let bias = layer
+            .bias
+            .as_deref()
+            .map(|name| read_parameter(op, &self.parameter(name, Some(&[out]))?, DTYPE))
+            .transpose()?;
+        let conv = conv(
+            op,
+            input,
+            &weight,
+            bias.as_ref(),
+            ConvGeometry {
+                strides: &[stride],
+                dilations: &[1],
+                pads_begin: &[0],
+                pads_end: &[0],
+                groups: 1,
+            },
+        )?;
+        let normed = match &layer.norm {
+            StemNorm::None => conv,
+            StemNorm::AcrossChannels(norm) => {
+                let frames = op.transpose(&conv, &[0, 2, 1])?;
+                let frames = self.norm(norm, out)?.forward(op, frames)?;
+                op.transpose(&frames, &[0, 2, 1])?
+            }
+            StemNorm::AcrossTime(norm) => {
+                if !norm.epsilon.is_finite() || norm.epsilon <= 0. {
+                    return Err(invalid(
+                        "temporal normalization requires finite positive epsilon",
+                    ));
+                }
+                let scale = read_parameter(op, &self.parameter(&norm.scale, Some(&[out]))?, DTYPE)?;
+                let bias = read_parameter(op, &self.parameter(&norm.bias, Some(&[out]))?, DTYPE)?;
+                op.onnx(
+                    "InstanceNormalization",
+                    &[(&conv).into(), (&scale).into(), (&bias).into()],
+                    &[("epsilon", Attribute::Float(norm.epsilon))],
+                )?
+            }
+        };
+        Ok((self.stem_activation.forward(op, normed)?, out))
+    }
+
+    fn position(&self, op: &mut OpBuilder<'_>, input: &Value, width: usize) -> Result<Value> {
+        let position = &self.position;
+        let direction = self.parameter(&position.direction, None)?;
+        let (out, kernel) = Self::conv_shape(&direction, width, position.groups)?;
+        if out != width {
+            return Err(invalid("position convolution must preserve hidden width"));
+        }
+        let direction = read_parameter(op, &direction, DTYPE)?;
+        let magnitude = read_parameter(
+            op,
+            &self.parameter(&position.magnitude, Some(&[1, 1, kernel]))?,
+            DTYPE,
+        )?;
+        let bias = read_parameter(op, &self.parameter(&position.bias, Some(&[width]))?, DTYPE)?;
+        let l2 = op.onnx(
+            "ReduceL2",
+            &[(&direction).into(), Input::Ints(&[0, 1])],
+            &[],
+        )?;
+        let scale = op.div(&magnitude, &l2)?;
+        let weight = op.mul(&direction, &scale)?;
+        let bct = op.transpose(input, &[0, 2, 1])?;
+        // An even kernel removes its last output, equivalent to one less right pad.
+        let conv = conv(
+            op,
+            &bct,
+            &weight,
+            Some(&bias),
+            ConvGeometry {
+                strides: &[1],
+                dilations: &[1],
+                pads_begin: &[(kernel / 2) as i64],
+                pads_end: &[((kernel - 1) / 2) as i64],
+                groups: position.groups as i64,
+            },
+        )?;
+        let activated = self.stem_activation.forward(op, conv)?;
+        op.transpose(&activated, &[0, 2, 1])
+    }
+
+    fn layer(
+        &self,
+        op: &mut OpBuilder<'_>,
+        layer: &TransformerLayer,
+        residual: Value,
+        mask: Option<&Value>,
+        width: usize,
+    ) -> Result<Value> {
+        let project = |op: &mut OpBuilder<'_>, weights: &LinearWeights, input: Value| {
+            let linear = self.linear(weights)?;
+            if linear.input_width() != width || linear.output_width() != width {
+                return Err(invalid(format!(
+                    "attention projection {:?} must be {width} by {width}",
+                    weights.weight
+                )));
+            }
+            linear.forward(op, input)
+        };
+        let query = project(op, &layer.query, residual.clone())?;
+        let key = project(op, &layer.key, residual.clone())?;
+        let value = project(op, &layer.value, residual.clone())?;
+        let heads = self.heads as i64;
+        let attended = sdpa(
+            op,
+            &query,
+            &key,
+            &value,
+            SdpaOptions {
+                layout: SdpaLayout::Packed {
+                    query_heads: heads,
+                    kv_heads: heads,
+                },
+                mask,
+                scale: None,
+                right_aligned_causal: None,
+            },
+        )?;
+        let attended = project(op, &layer.output, attended)?;
+        let x = op.add(&residual, &attended)?;
+        let x = self.norm(&layer.attention_norm, width)?.forward(op, x)?;
+        let expand = self.linear(&layer.expand)?;
+        let contract = self.linear(&layer.contract)?;
+        if expand.input_width() != width || contract.output_width() != width {
+            return Err(invalid(
+                "feed-forward projections must start and end at hidden width",
+            ));
+        }
+        let y = Mlp::new(expand, contract, self.ffn_activation)?.forward(op, x.clone())?;
+        let y = op.add(&x, &y)?;
+        self.norm(&layer.output_norm, width)?.forward(op, y)
+    }
+
+    /// The masking boundary is after feature projection, not before waveform
+    /// convolution/normalization. A present mask gates positions and attention
+    /// keys, but neither returned tensor is forced to zero at padded queries.
+    pub fn build(&self, limits: Limits, ports: Ports<'_>) -> Result<(Graph, WaveformGeometry)> {
+        if self.stem.is_empty() || self.layers.is_empty() || self.heads == 0 {
+            return Err(invalid(
+                "a nonempty stem and encoder with positive head count are required",
+            ));
+        }
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("waveform_batch")?;
+        let samples = graph.symbol("waveform_samples")?;
+        let shape = vec![batch, samples];
+        let wave = graph.input(ports.waveform, DTYPE, shape.clone())?;
+        let mask = ports
+            .attention_mask
+            .map(|name| graph.input(name, DataType::Int64, shape))
+            .transpose()?;
+        let mut geometry = WaveformGeometry {
+            receptive_field: 1,
+            stride: 1,
+            single_batch_min: 1,
+        };
+        let (hidden, features) = graph.ops().with_scope("waveform_encoder", |op| {
+            let mut x = op.onnx("Unsqueeze", &[(&wave).into(), Input::Ints(&[1])], &[])?;
+            let mut channels = 1;
+            for (i, layer) in self.stem.iter().enumerate() {
+                (x, channels) = op.with_scope(format!("stem/{i}"), |op| {
+                    self.stem_layer(op, layer, &x, channels, &mut geometry)
+                })?;
+            }
+            let features = op.transpose(&x, &[0, 2, 1])?;
+            let features = self.norm(&self.feature_norm, channels)?.forward(op, features)?;
+            let projection = self.linear(&self.feature_projection)?;
+            let width = projection.output_width();
+            if projection.input_width() != channels
+                || width == 0
+                || !width.is_multiple_of(self.heads)
+                || i64::try_from(width).is_err()
+            {
+                return Err(invalid(format!(
+                    "feature projection must connect {channels} stem channels to a positive hidden width evenly split across {} heads",
+                    self.heads
+                )));
+            }
+            let x = projection.forward(op, features.clone())?;
+            let (x, mask) = if let Some(mask) = mask.as_ref() {
+                let mask = frame_mask(op, mask, &features, geometry)?;
+                let keep = op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[2])], &[])?;
+                let x = op.onnx("Where", &[(&keep).into(), (&x).into(), Input::F32(0.)], &[])?;
+                let keys = op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[1, 2])], &[])?;
+                (x, Some(keys))
+            } else {
+                (x, None)
+            };
+            let position = self.position(op, &x, width)?;
+            let x = op.add(&x, &position)?;
+            let mut x = self.norm(&self.input_norm, width)?.forward(op, x)?;
+            for (i, layer) in self.layers.iter().enumerate() {
+                x = op.with_scope(format!("transformer/{i}"), |op| {
+                    self.layer(op, layer, x, mask.as_ref(), width)
+                })?;
+            }
+            Ok((x, features))
+        })?;
+        graph.output(ports.hidden, &hidden)?;
+        graph.output(ports.features, &features)?;
+        Ok((graph.finish()?, geometry))
+    }
+}
+
+fn frame_mask(
+    op: &mut OpBuilder<'_>,
+    sample_mask: &Value,
+    features: &Value,
+    geometry: WaveformGeometry,
+) -> Result<Value> {
+    let lengths = op.onnx(
+        "ReduceSum",
+        &[sample_mask.into(), Input::Ints(&[1])],
+        &[("keepdims", Attribute::Int(1))],
+    )?;
+    // Frame i is valid iff its last required sample (exclusive) is in the
+    // valid prefix. This is equivalent to all strided Conv length reductions.
+    let shape = op.shape(features)?;
+    let frames = op.onnx("Gather", &[(&shape).into(), Input::I64(1)], &[])?;
+    let indices = op.onnx(
+        "Range",
+        &[Input::I64(0), (&frames).into(), Input::I64(1)],
+        &[],
+    )?;
+    let offsets = op.onnx(
+        "Mul",
+        &[(&indices).into(), Input::I64(geometry.stride as i64)],
+        &[],
+    )?;
+    let ends = op.onnx(
+        "Add",
+        &[
+            (&offsets).into(),
+            Input::I64(geometry.receptive_field as i64),
+        ],
+        &[],
+    )?;
+    op.onnx("LessOrEqual", &[(&ends).into(), (&lengths).into()], &[])
+}

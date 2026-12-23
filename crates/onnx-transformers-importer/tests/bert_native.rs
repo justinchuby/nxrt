@@ -7,6 +7,8 @@ use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
 #[path = "support/albert_native.rs"]
 mod albert;
+#[path = "support/bart_native.rs"]
+mod bart;
 #[path = "support/beit_native.rs"]
 mod beit;
 #[path = "support/bert_generation_native.rs"]
@@ -27,6 +29,8 @@ mod efficientnet;
 mod electra;
 #[path = "support/fnet_native.rs"]
 mod fnet;
+#[path = "support/layoutlm_native.rs"]
+mod layoutlm;
 #[path = "support/levit_native.rs"]
 mod levit;
 #[path = "support/masked_lm_native.rs"]
@@ -45,6 +49,8 @@ mod poolformer;
 mod pretraining;
 #[path = "support/qa_native.rs"]
 mod qa;
+#[path = "support/qwen2_vl_tower_native.rs"]
+mod qwen2_vl_tower;
 #[path = "support/regnet_native.rs"]
 mod regnet;
 #[path = "support/rembert_native.rs"]
@@ -65,6 +71,12 @@ mod swin;
 mod t5;
 #[path = "support/vit_native.rs"]
 mod vit;
+#[path = "support/wav2vec2_native.rs"]
+mod wav2vec2;
+#[path = "support/whisper_native.rs"]
+mod whisper;
+#[path = "support/xlm_native.rs"]
+mod xlm;
 
 const HIDDEN: usize = 4;
 const INTERMEDIATE: usize = 6;

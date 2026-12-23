@@ -1,7 +1,9 @@
 //! Shared model topologies selected by explicit input frontends.
+pub mod absolute_seq2seq;
 pub mod attention_subsample_vision;
 pub mod audio_codec;
 pub mod audio_mmproj;
+pub mod bounding_box_encoder;
 pub mod causal_audio;
 mod causal_stack;
 pub mod clip;
@@ -16,6 +18,7 @@ pub mod eagle3;
 pub mod embedding;
 pub mod encoder;
 mod fixed_attention;
+pub mod grid_rotary_vision;
 pub mod grouped_bottleneck_vision;
 pub mod hybrid;
 pub mod mobilenet;
@@ -33,6 +36,8 @@ pub mod squeeze_excited_mbconv;
 pub mod decoder;
 pub mod hybrid_causal;
 pub mod hybrid_mtp;
+pub mod language_embedding_encoder;
+pub mod mel_transformer_encoder;
 
 pub mod gemma4;
 pub mod lfm3;
@@ -40,4 +45,5 @@ pub mod nemochonk;
 mod proposal_facts;
 pub mod rwkv;
 pub mod sequential_hybrid;
+pub mod waveform_transformer_encoder;
 pub mod wavtokenizer;
