@@ -122,6 +122,61 @@ cover different session lifetimes, paged forks, a tensor-only provider,
 alternating dynamic chunk sizes, nonzero read-only inputs and page limits.
 Ordinary tensor-only applications continue using `InferenceSession::run`.
 
+## Managed slots in memory
+
+A caller can also give a session the right to advance a specific slot.
+The slot name survives changes to graph port names. Both sessions must
+agree on the owner and accept the concrete history. The binding names
+one successor descended from the exact input. An identically shaped
+sibling of another input cannot substitute for that successor.
+
+```rust
+// producer and consumer are InvocationSessions built with the same owner.
+let mut a = producer.bind_slots(&[SlotBinding {
+    slot: "history", input: "old", successor: Some("updated"),
+}])?;
+let mut b = consumer.bind_slots(&[SlotBinding {
+    slot: "history", input: "past", successor: Some("present"),
+}])?;
+let head = StateSlots::start(&[("history", a.session().empty("old")?)])?;
+let first = a.run(head.reserve(&head.version()?)?, &prompt)?;
+let branch = first.state.fork();
+let ticket = head.reserve(first.state.version())?;
+let pending = b.stage(ticket, &step)?;
+let committed = pending.publish()?;
+// branch still starts at the first call. committed.state pins the second.
+```
+
+```text
+   pin of {history, auxiliary} ──────────► reader or independent fork
+              │
+       reserve once
+              │
+   invoke with both original values
+              │
+   stage selected successors privately ──► cancel / drop / error
+              │                              old head remains
+       publish once
+              │
+     new pin + named tensors
+```
+
+One handle defines the atomic publication scope. An entrypoint may
+touch a subset of its slots. Unchanged members keep their original
+versions. A tensor projection may compute all branches, but imports
+only the selected state results into the store. Use raw `invoke` to
+keep more than one successor of an input. A read-only binding uses
+`successor: None` and requires no update of that input in the plan.
+When all bindings are read-only, call `read(&pin, &inputs)` even while
+a writer is active. No epoch advances. A managed writer uses `run` or
+`stage` and `publish`. Keep the ticket's cancellation handle or receipt
+before moving it into the call. State and tensor results become visible
+together on success.
+
+See the [multi-slot tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots.rs)
+for rollback on a second-slot allocation failure, read-only access,
+cross-session forks and explicit branch selection with a one-page budget.
+
 ## Version semantics
 
 A stateful computation describes a transition. For instance, two decoders can

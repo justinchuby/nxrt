@@ -19,6 +19,8 @@ use std::{
 
 mod projection;
 use projection::{Projection, Wider};
+mod slots;
+pub use slots::{BoundInvocation, PendingInvocation, SlotBinding, SlotResults, StateSlots};
 mod value;
 pub use value::{KvOwner, KvRowStore, RowAppend, StateValue, StoredKv};
 
@@ -239,6 +241,12 @@ impl InvocationSession {
         ))
     }
 
+    fn plan(&self) -> &KvPlan {
+        match &self.execution {
+            Execution::Rows { program, .. } => program.region().plan(),
+            Execution::Tensor(p) => &p.plan,
+        }
+    }
     pub fn inputs(&self) -> &[InvocationPort] {
         &self.inputs
     }
@@ -333,6 +341,18 @@ impl InvocationSession {
         tensors: &[(&str, &Tensor)],
         states: &[(&str, &StateValue)],
     ) -> Result<InvocationOutputs> {
+        self.invoke_selected(tensors, states, None)
+    }
+
+    // Raw callers retain all graph results. Managed callers only need
+    // backing for explicitly selected state outputs. A closed row claim
+    // always has exactly one successor, required by bind_slots.
+    fn invoke_selected(
+        &mut self,
+        tensors: &[(&str, &Tensor)],
+        states: &[(&str, &StateValue)],
+        selected: Option<&HashSet<ValueId>>,
+    ) -> Result<InvocationOutputs> {
         let mut seen = HashSet::new();
         let mut feeds = HashMap::new();
         let mut values = HashMap::new();
@@ -387,10 +407,7 @@ impl InvocationSession {
                 missing.name, missing.kind
             )));
         }
-        let plan = match &self.execution {
-            Execution::Rows { program, .. } => program.region().plan(),
-            Execution::Tensor(p) => &p.plan,
-        };
+        let plan = self.plan();
         let expected = plan
             .bind_successors(
                 |name| {
@@ -420,10 +437,10 @@ impl InvocationSession {
                     })?;
                     wider
                         .prepare()?
-                        .invoke(&self.outputs, tensors, &values, &expected)
+                        .invoke(&self.outputs, tensors, &values, &expected, selected)
                 }
             }
-            Execution::Tensor(p) => p.invoke(&self.outputs, tensors, &values, &expected),
+            Execution::Tensor(p) => p.invoke(&self.outputs, tensors, &values, &expected, selected),
         }
     }
 }
