@@ -373,6 +373,18 @@ This removes intermediate Host copies while preserving the Device transfer
 and completion boundary. An unresolved submission keeps its destination
 quarantined along with the other live bindings.
 
+The session owns one ordered store of Native executors. A direct program
+uses its inline slot and needs no routing table. Source covers add a table
+with port bindings, Native executor indices and opaque Device calls. Device
+calls do not consume Native indices. A cover containing only Device calls
+has no Native executor, and a single routed partition can still reorder
+ports or forward outputs. Session allocation ownership stays independent
+of the first region and its provider.
+
+Workspace pinning applies to every Native region of the main session.
+It leaves sibling sessions and the Device lane's private capture bindings
+alone. The pin query returns false for an entirely opaque cover.
+
 The opt-in `InferenceSession::try_from_device_regions` entry point discovers Device
 offers first and asks the Host compiler to cover remaining source nodes.
 The Native governed plugin can report partial proposals on a query-only

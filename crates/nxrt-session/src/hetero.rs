@@ -66,6 +66,7 @@ use nxrt_loader::WeightStore;
 use crate::error::{Result, SessionError};
 use crate::executor::{Executor, executor_owns_node};
 use crate::placement::{EpCandidate, LoweredCoverCost, PlacementControl, PlacementPlanner};
+use crate::session_plan::SessionPlan;
 use crate::tensor::{DeviceIoBinding, ExternalMemorySpec, Tensor};
 
 mod transfers;
@@ -694,7 +695,7 @@ pub fn plan_with_selected_host_regions(
 /// fenced scratch loans within each region's budget. Dropping it releases
 /// these loans and captures before the stream and session.
 pub struct SessionExecutionLane<'a> {
-    plan: &'a mut crate::session_plan::SessionPlan,
+    plan: &'a mut SessionPlan,
     device: DeviceLane,
 }
 
@@ -704,7 +705,11 @@ impl SessionExecutionLane<'_> {
     /// separately admit ordered dispatch and capture. If it declines capture,
     /// keep the bindings for ordinary dispatch.
     pub fn enable_fixed_sequence_capture(&mut self) -> Result<()> {
-        if !matches!(&*self.plan, crate::session_plan::SessionPlan::Mixed { execution, .. } if execution.first_device.is_some())
+        if self
+            .plan
+            .routing()
+            .and_then(|routes| routes.first_device)
+            .is_none()
         {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: "fixed-sequence capture requires mixed Device regions; use try_capture_with_device_bindings for a single Device program".into(),
@@ -767,12 +772,11 @@ impl SessionExecutionLane<'_> {
     }
 
     fn fixed_sequence_at(&mut self, first_region: usize) -> Result<Option<&mut FixedSequence>> {
-        let valid = matches!(
-            &*self.plan,
-            crate::session_plan::SessionPlan::Mixed { execution, .. }
-                if execution.partitions.get(first_region)
-                    .is_some_and(|part| matches!(part.runner, PartitionRunner::Device(_)))
-        );
+        let valid = self
+            .plan
+            .routing()
+            .and_then(|r| r.partitions.get(first_region))
+            .is_some_and(|part| matches!(part.runner, PartitionRunner::Device(_)));
         if !valid {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
@@ -846,10 +850,7 @@ impl crate::InferenceSession {
     /// Source placement for a region plan, including a full Device cover.
     /// A selected executor without a source cover returns `None`.
     pub fn heterogeneous_plan(&self) -> Option<&HeterogeneousPlan> {
-        match &self.exec {
-            crate::session_plan::SessionPlan::Mixed { execution, .. } => Some(&execution.plan),
-            crate::session_plan::SessionPlan::Selected(_) => None,
-        }
+        self.exec.routing().map(|routes| &routes.plan)
     }
 
     /// Compile a complete cover on a governed strict Device plugin and
@@ -878,8 +879,8 @@ impl crate::InferenceSession {
         scratch_bytes_per_region: usize,
         limits: &OnnxLoadLimits,
     ) -> Result<Self> {
-        let (providers, device_id) = HeterogeneousExecutor::device_cover_providers(
-            host,
+        let (providers, device_id) = SessionPlan::device_cover_providers(
+            host.clone(),
             device.clone(),
             device.as_ref(),
             DeviceCoverPolicy::SuppliedHostCompiler,
@@ -925,10 +926,11 @@ impl crate::InferenceSession {
         }
         // SAFETY: the caller certifies repeated Compile on this exact provider.
         let execution = unsafe {
-            HeterogeneousExecutor::compile_cover(
+            SessionPlan::compile_cover(
                 graph,
                 weights,
                 &providers,
+                &host,
                 device_id,
                 partitions,
                 DeviceSelection::Batch(offers),
@@ -936,7 +938,7 @@ impl crate::InferenceSession {
                 &DeviceBuild::explicit(limits),
             )?
         };
-        Self::from_device_execution(execution, &providers[0].provider)
+        Ok(Self::from_region_plan(execution))
     }
 
     fn exact_device_claims(
@@ -1031,26 +1033,17 @@ impl crate::InferenceSession {
         // SAFETY: this public entry point supplies the same repeated-Compile
         // authorization as the session integration.
         let execution = unsafe {
-            HeterogeneousExecutor::build_automatic_for_session(
+            SessionPlan::build_automatic_for_session(
                 graph,
                 weights,
-                host.clone(),
+                host,
                 device,
                 scratch_bytes_per_region,
                 &DeviceBuild::explicit(limits),
                 DeviceCoverPolicy::SuppliedHostCompiler,
             )?
         };
-        execution
-            .map(|exec| Self::from_device_execution(exec, &host))
-            .transpose()
-    }
-
-    fn from_device_execution(
-        execution: HeterogeneousExecutor,
-        host: &Arc<dyn ExecutionProvider>,
-    ) -> Result<Self> {
-        crate::session_plan::SessionPlan::mixed(execution, host).map(Self::from_region_plan)
+        Ok(execution.map(Self::from_region_plan))
     }
 }
 
@@ -1097,7 +1090,7 @@ enum DeviceSelection<'a> {
     Batch(Vec<crate::plugin_interop::StrictDeviceRegionOffer<'a>>),
 }
 
-impl HeterogeneousExecutor {
+impl SessionPlan {
     #[allow(
         clippy::too_many_arguments,
         reason = "The session supplies its existing provider and preparation policies without changing default explicit-cover behavior"
@@ -1119,8 +1112,10 @@ impl HeterogeneousExecutor {
             .ok_or_else(|| SessionError::Internal(format!(
                 "provider '{}' is not a Native Device plugin; select a compatible governed plugin", device.name(),
             )))?;
+        // Host discovery may replace the compiler slot with a private
+        // fork. The session's allocation owner remains the supplied Host.
         let (mut providers, device_id) =
-            Self::device_cover_providers(host, device.clone(), plugin, policy)?;
+            Self::device_cover_providers(host.clone(), device.clone(), plugin, policy)?;
         match validate_region_source(graph, &providers, limits)
             .and_then(|()| validate_device_source(graph, plugin))
         {
@@ -1174,6 +1169,7 @@ impl HeterogeneousExecutor {
                 graph,
                 weights,
                 &providers,
+                &host,
                 device_id,
                 partitions,
                 offers,
@@ -1276,6 +1272,7 @@ impl HeterogeneousExecutor {
         graph: &Graph,
         weights: &Arc<WeightStore>,
         providers: &[ProviderPlacement; 2],
+        memory_owner: &Arc<dyn ExecutionProvider>,
         device_id: Option<DeviceId>,
         mut partitions: Vec<Partition>,
         selection: DeviceSelection<'_>,
@@ -1337,6 +1334,7 @@ impl HeterogeneousExecutor {
             graph,
             weights,
             providers,
+            memory_owner,
             build.resources.clone(),
             build.log_growing_symbols,
             build.preparation,
@@ -3354,12 +3352,11 @@ struct PartitionExecutor {
     release_after: Vec<(ValueId, EpId)>,
 }
 
-#[allow(
-    clippy::large_enum_variant,
-    reason = "Keep the ordinary partition executor inline, as in the native-only path"
-)]
+#[derive(Clone, Copy)]
+struct NativeRegionId(usize);
+
 enum PartitionRunner {
-    Native(Executor),
+    Native(NativeRegionId),
     Device(DeviceCall),
 }
 
@@ -3377,6 +3374,7 @@ struct DeviceCall {
 /// Host result separate until the Device receipt arrives. A CPU failure must
 /// neither abandon an unfenced stream nor invalidate a healthy capture.
 struct DeviceRun<'a, 'input> {
+    native: &'a mut [Executor],
     extents: &'a HashMap<nxrt_ir::SymbolId, usize>,
     inputs: RegionInputs<'input>,
     residents: &'a mut RegionValues,
@@ -3385,7 +3383,7 @@ struct DeviceRun<'a, 'input> {
 }
 
 impl DeviceRun<'_, '_> {
-    fn advance(&mut self, executor: &mut HeterogeneousExecutor, next: usize) {
+    fn advance(&mut self, executor: &mut RegionRouting, next: usize) {
         let PartitionRunner::Device(last) = &executor.partitions[next - 1].runner else {
             unreachable!("last submitted Device call");
         };
@@ -3409,7 +3407,7 @@ impl DeviceRun<'_, '_> {
             });
         for index in next..next + count {
             let result = executor
-                .run_native_partition(index, self.inputs, self.residents, None, None)
+                .run_native_partition(self.native, index, self.inputs, self.residents, None, None)
                 .and_then(|()| {
                     executor.retire_regions(index, index + 1, false, self.residents, None)
                 });
@@ -3708,9 +3706,13 @@ fn plan_releases(outputs: &[OutputSlot], parts: &mut [PartitionExecutor]) {
     }
 }
 
-/// Persistent executor for an ordered cover. Individual regions may use the
-/// native executor or a compiled plugin. Both use the same boundary lifetimes.
-pub(crate) struct HeterogeneousExecutor {
+/// Port routing, opaque Device calls and cross-region lifetime information.
+/// Native regions live in the session in execution order, even for an
+/// unrouted singleton. No executor is embedded in a routing entry.
+pub(crate) struct RegionRouting {
+    pub(crate) instance: nxrt_ep_api::executor_artifacts::ExecutorInstanceId,
+    pub(crate) memory_owner: Arc<dyn ExecutionProvider>,
+    pub(crate) workspace_locations: std::sync::OnceLock<Box<[String]>>,
     transfers: TransferRecovery,
     inputs: TensorInputPlan,
     boundary_ports: std::sync::OnceLock<BoundaryPorts>,
@@ -3731,7 +3733,7 @@ pub(crate) struct HeterogeneousExecutor {
     device_scratch_bytes: usize,
 }
 
-impl HeterogeneousExecutor {
+impl RegionRouting {
     /// A single compiled region may still omit unused inputs or forward
     /// outputs outside Compute. Independent invocations cannot route those.
     pub(crate) fn whole_device_kernel(
@@ -3766,12 +3768,15 @@ impl HeterogeneousExecutor {
             .downcast_ref()?;
         Some((owner, call.invocation.kernel()))
     }
+}
 
+impl SessionPlan {
     pub(crate) fn build(
         plan: HeterogeneousPlan,
         graph: &Graph,
         weights: &Arc<WeightStore>,
         providers: &[ProviderPlacement],
+        memory_owner: &Arc<dyn ExecutionProvider>,
         execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
         limits: &OnnxLoadLimits,
     ) -> Result<Self> {
@@ -3780,6 +3785,7 @@ impl HeterogeneousExecutor {
             graph,
             weights,
             providers,
+            memory_owner,
             execution_resources,
             false,
             crate::PreparationOptions::DISABLED,
@@ -3798,6 +3804,7 @@ impl HeterogeneousExecutor {
         graph: &Graph,
         weights: &Arc<WeightStore>,
         providers: &[ProviderPlacement],
+        memory_owner: &Arc<dyn ExecutionProvider>,
         execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
         log_growing_symbols: bool,
         preparation: crate::PreparationOptions,
@@ -3817,6 +3824,7 @@ impl HeterogeneousExecutor {
             graph,
             weights,
             providers,
+            memory_owner,
             execution_resources,
             log_growing_symbols,
             preparation,
@@ -3837,6 +3845,7 @@ impl HeterogeneousExecutor {
         graph: &Graph,
         weights: &Arc<WeightStore>,
         providers: &[ProviderPlacement],
+        memory_owner: &Arc<dyn ExecutionProvider>,
         execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
         log_growing_symbols: bool,
         preparation: crate::PreparationOptions,
@@ -4000,6 +4009,9 @@ impl HeterogeneousExecutor {
         }
 
         let mut copies = HashSet::new();
+        let mut native = smallvec::SmallVec::with_capacity(
+            plan.partitions.len().saturating_sub(device_kernels.len()),
+        );
         let mut partition_executors = Vec::with_capacity(plan.partitions.len());
         let mut device_ports = HashMap::new();
         let mut device_disposition = None;
@@ -4082,7 +4094,11 @@ impl HeterogeneousExecutor {
                     })
                     .collect::<Result<_>>()?,
                 output_values,
-                runner: PartitionRunner::Native(executor),
+                runner: {
+                    let index = NativeRegionId(native.len());
+                    native.push(executor);
+                    PartitionRunner::Native(index)
+                },
                 release_after: Vec::new(),
             });
         }
@@ -4093,7 +4109,10 @@ impl HeterogeneousExecutor {
             plan_device_submissions(&mut partition_executors);
         }
         let shared = SharedBoundaries::plan(&graph, &plan, &provider_by_ep)?;
-        Ok(Self {
+        let routes = RegionRouting {
+            instance: nxrt_executor::issue_executor_instance_id()?,
+            memory_owner: Arc::clone(memory_owner),
+            workspace_locations: Default::default(),
             shared,
             transfers: TransferRecovery::default(),
             inputs: TensorInputPlan::new(&graph),
@@ -4116,9 +4135,16 @@ impl HeterogeneousExecutor {
             #[cfg(test)]
             last_release_counts: HashMap::new(),
             device_scratch_bytes,
-        })
+        };
+        eprintln!(
+            "[onnx-genai-info] heterogeneous placement: {}",
+            routes.placement_report()
+        );
+        Ok(Self::routed(native, routes))
     }
+}
 
+impl RegionRouting {
     pub(crate) fn warmup_boundaries(&mut self) -> Result<()> {
         self.transfers.settle()?;
         self.shared.warmup()
@@ -4178,24 +4204,6 @@ impl HeterogeneousExecutor {
 
     pub(super) fn set_host_output_allocator(&mut self, allocator: crate::HostTensorAllocator) {
         self.host_output_allocator = Some(allocator);
-    }
-
-    pub(crate) fn native_regions(&self) -> impl Iterator<Item = &Executor> {
-        self.partitions
-            .iter()
-            .filter_map(|part| match &part.runner {
-                PartitionRunner::Native(exec) => Some(exec),
-                PartitionRunner::Device(_) => None,
-            })
-    }
-
-    pub(crate) fn native_regions_mut(&mut self) -> impl Iterator<Item = &mut Executor> {
-        self.partitions
-            .iter_mut()
-            .filter_map(|part| match &mut part.runner {
-                PartitionRunner::Native(exec) => Some(exec),
-                PartitionRunner::Device(_) => None,
-            })
     }
 
     #[cfg(test)]
@@ -4370,6 +4378,7 @@ impl HeterogeneousExecutor {
 
     fn run_native_partition(
         &mut self,
+        native: &mut [Executor],
         partition_index: usize,
         inputs: RegionInputs<'_>,
         residents: &mut RegionValues,
@@ -4377,9 +4386,10 @@ impl HeterogeneousExecutor {
         mut caller: Option<&mut RegionBindings>,
     ) -> Result<()> {
         let part = &mut self.partitions[partition_index];
-        let PartitionRunner::Native(child) = &mut part.runner else {
+        let PartitionRunner::Native(index) = part.runner else {
             unreachable!("expected native partition runner");
         };
+        let child = &mut native[index.0];
         let ep = part.partition.ep;
         let owner = self
             .providers
@@ -5175,23 +5185,19 @@ impl HeterogeneousExecutor {
         }
     }
 
-    pub(crate) fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
-        RegionOutputs::tensors(self.outputs.len(), "run", |outputs| {
-            self.execute_inputs(RegionInputs::Tensors(inputs), None, outputs)
-        })
-    }
-
     pub(crate) fn execute_inputs(
         &mut self,
+        native: &mut [Executor],
         inputs: RegionInputs<'_>,
         lane: Option<&mut DeviceLane>,
         outputs: RegionOutputs<'_>,
     ) -> Result<()> {
         if matches!(inputs, RegionInputs::ScopedHost(_)) {
-            self.require_host_schedule()?;
+            self.require_host_schedule(native)?;
         }
         let extents = self.inputs.bind_extents(inputs, |_| false)?;
         self.dispatch(
+            native,
             inputs,
             &extents,
             lane,
@@ -5204,6 +5210,7 @@ impl HeterogeneousExecutor {
 
     fn dispatch(
         &mut self,
+        native: &mut [Executor],
         inputs: RegionInputs<'_>,
         extents: &HashMap<nxrt_ir::SymbolId, usize>,
         lane: Option<&mut DeviceLane>,
@@ -5211,6 +5218,7 @@ impl HeterogeneousExecutor {
     ) -> Result<()> {
         let Some(lane) = lane else {
             return self.execute_bound_plan(
+                native,
                 inputs,
                 extents,
                 &mut DeviceLane::default(),
@@ -5221,7 +5229,7 @@ impl HeterogeneousExecutor {
         if self.first_device.is_some() {
             lane.workspace.get_or_insert_default();
         }
-        let result = self.execute_bound_plan(inputs, extents, lane, target, None);
+        let result = self.execute_bound_plan(native, inputs, extents, lane, target, None);
         if result.is_err() {
             // Submitted, unfenced loans belong to runtime quarantine.
             // Only previously completed loans can still be here.
@@ -5267,6 +5275,7 @@ impl HeterogeneousExecutor {
 
     fn execute_bound_plan(
         &mut self,
+        native: &mut [Executor],
         inputs: RegionInputs<'_>,
         extents: &HashMap<nxrt_ir::SymbolId, usize>,
         lane: &mut DeviceLane,
@@ -5295,6 +5304,7 @@ impl HeterogeneousExecutor {
                 }
                 (PartitionRunner::Device(_), None) => {
                     let mut run = DeviceRun {
+                        native,
                         extents,
                         inputs,
                         residents: &mut residents,
@@ -5306,6 +5316,7 @@ impl HeterogeneousExecutor {
                 }
                 (PartitionRunner::Native(_), _) => {
                     self.run_native_partition(
+                        native,
                         start,
                         inputs,
                         &mut residents,
@@ -5445,7 +5456,7 @@ impl HeterogeneousExecutor {
 }
 
 /// Build and execute one heterogeneous plan. Session integration stores the
-/// persistent `HeterogeneousExecutor`; this wrapper remains for focused tests.
+/// persistent `SessionPlan`; this wrapper remains for focused tests.
 pub fn execute(
     plan: &HeterogeneousPlan,
     graph: &Graph,
@@ -5454,7 +5465,20 @@ pub fn execute(
     inputs: &[(&str, &Tensor)],
     limits: &OnnxLoadLimits,
 ) -> Result<Vec<Tensor>> {
-    HeterogeneousExecutor::build(plan.clone(), graph, weights, providers, None, limits)?.run(inputs)
+    let owner = match providers.first() {
+        Some(slot) => Arc::clone(&slot.provider),
+        None => crate::session_build::auto_detect_cpu_ep()?,
+    };
+    SessionPlan::build(
+        plan.clone(),
+        graph,
+        weights,
+        providers,
+        &owner,
+        None,
+        limits,
+    )?
+    .run(inputs)
 }
 
 #[cfg(test)]
