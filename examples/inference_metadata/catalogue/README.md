@@ -143,10 +143,13 @@ by all proposals, excluding a terminal token from the numerator.
 Its `codes_per_round` includes the correction or bonus code and excludes
 the first code sampled during prefill. Undefined ratios are JSON null.
 
-For the ten-song reference workload, export with `--planning --steps 15
---lm-positions 24576`. Use the published `suite-v2.json` and `examples.json`
-from ACE-Music-V1-Flash. The runner checks the original digest before loading
-the model and writes a partial `results.json` after each song.
+For the ACE-Music reference workload, export with `--planning --steps 15
+--lm-positions 24576`. Use the published ten-song `suite-v2.json` or the
+[four-song suite-v3.json](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/main/acemusic/profile/suite-v3.json)
+with matching `examples.json`. The runner checks the prompts, seeds and order
+against the selected suite digest before loading the model. It records the
+version and digest in `results.json` and updates the file after each song.
+Reusing scores requires the same suite.
 
 ```shell
 python scripts/benchmark_ace_music.py "$MODEL" "$SUITE" "$EXAMPLES" out/ten --mapped-plugin ml_drift:metal "$DRIFT_PLUGIN"
@@ -169,7 +172,12 @@ complete PCM file. Per-song `wall_seconds` includes WAV writing. The overall
 wall timer also includes the spectrum checks.
 
 The summary divides total audio seconds by total generation seconds for
-`realtime` and reports the inverse as `rtf`. Stage rates use the worker's
+`realtime` and reports the inverse as `rtf`. For the
+[ACE profile](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/main/docs/PROFILE.md)
+single-request metric, `mean_rtf` gives each song equal weight and
+`single_request_realtime` is its reciprocal. Sample standard deviations for
+duration, completion time and RTF are null until two songs finish.
+Stage rates use the worker's
 active run time. The music rate is available when sampling and rendering
 are separate. Buffered results do not measure streaming first-audio latency.
 The report records external weight types, stage times, raw PCM peak and RMS,
