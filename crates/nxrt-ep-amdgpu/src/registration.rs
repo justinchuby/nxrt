@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex};
 use crate::AmdGpuExecutionProvider;
 use nxrt_ep_api::ExecutionProvider;
 use nxrt_ep_api::abi::extensions::{
-    CAP_CREATE_CONFIGURED_FACTORY_V1, CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1,
-    CAP_RETAIN_MODEL_FUNCTION_V1, NxrtEpExtensionsV1, respond_extensions_v1,
+    CAP_CREATE_CONFIGURED_FACTORY_V1, CAP_INDEPENDENT_COMPUTE_INFOS_V1,
+    CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1, CAP_RETAIN_MODEL_FUNCTION_V1, NxrtEpExtensionsV1,
+    respond_extensions_v1,
 };
 use nxrt_ep_api::abi::{ForeignDeviceGovernor, GovernedDeviceV1};
 use nxrt_ep_plugin::device::DeviceSupport;
@@ -345,13 +346,20 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
             capacity,
             NxrtEpExtensionsV1 {
                 capabilities: CAP_CREATE_CONFIGURED_FACTORY_V1
+                    | CAP_INDEPENDENT_COMPUTE_INFOS_V1
                     | CAP_RETAIN_MODEL_FUNCTION_V1
                     | CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1,
                 create_configured_factory: Some(create_configured),
                 retain_model_function: Some(retain_model_function),
                 retain_configured_model_function: Some(retain_configured_model_function),
+                independent_compute_infos: Some(independent_compute_infos),
                 ..NxrtEpExtensionsV1::default()
             },
         )
     }
+}
+
+extern "C" fn independent_compute_infos() -> u8 {
+    // The Native adapter allocates and releases each Compile batch separately.
+    1
 }

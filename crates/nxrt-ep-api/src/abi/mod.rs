@@ -589,6 +589,16 @@ impl PluginLibrary {
         self.image.extensions().capabilities
     }
 
+    /// Whether this image certifies independent ComputeInfo batches for
+    /// governed Device registrations. This does not certify stream support
+    /// or admit a particular region.
+    pub fn supports_independent_compute_infos(&self) -> bool {
+        self.image
+            .extensions()
+            .independent_compute_infos
+            .is_some_and(|check| check() == 1)
+    }
+
     /// Probe whether device `ordinal` is available when this plugin advertises
     /// [`extensions::CAP_DEVICE_PROBE_V1`].
     #[must_use]
