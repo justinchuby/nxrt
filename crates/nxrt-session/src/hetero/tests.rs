@@ -19,7 +19,7 @@ mod workspace_tests;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use nxrt_cost_model::{
@@ -73,6 +73,7 @@ struct AcceleratorEp {
     handles_ep_context: bool,
     host_buffer_fallback: Option<Arc<dyn ExecutionProvider>>,
     automatic_host_fallback: Option<Arc<dyn ExecutionProvider>>,
+    automatic_self_fallback: Option<Weak<Self>>,
     host_root_probes: Option<Arc<AtomicUsize>>,
     host_root_rewrite_limits: Mutex<Vec<(bool, bool)>>,
     host_root_output_arities: Mutex<Vec<Vec<usize>>>,
@@ -125,6 +126,7 @@ impl AcceleratorEp {
             handles_ep_context: false,
             host_buffer_fallback: None,
             automatic_host_fallback: None,
+            automatic_self_fallback: None,
             host_root_probes: None,
             host_root_rewrite_limits: Mutex::default(),
             host_root_output_arities: Mutex::default(),
@@ -500,7 +502,12 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
     }
 
     fn automatic_host_fallback(&self) -> Option<Arc<dyn ExecutionProvider>> {
-        self.automatic_host_fallback.clone()
+        self.automatic_host_fallback.clone().or_else(|| {
+            self.automatic_self_fallback
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .map(|provider| -> Arc<dyn ExecutionProvider> { provider })
+        })
     }
 
     fn shares_host_buffers_with(&self, fallback: &Arc<dyn ExecutionProvider>) -> bool {
@@ -11301,12 +11308,13 @@ fn automatic_host_placement_reuses_the_configured_compiling_cpu() {
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     let cpu: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
+    let other_cpu: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
     assert!(cpu.host_region_compiler().is_some());
 
     for (enabled, configured, expect_cover) in [
         (true, Some(cpu.clone()), true),
         (true, None, true),
-        (true, Some(cpu_slot(1).provider), false),
+        (true, Some(other_cpu), false),
         (false, Some(cpu.clone()), false),
     ] {
         let mut primary = AcceleratorEp::new(vec![]);
@@ -11371,6 +11379,94 @@ fn automatic_host_placement_reuses_the_configured_compiling_cpu() {
         assert_eq!(
             plan.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
             [11., 18., 33., 36.]
+        );
+    }
+}
+
+#[test]
+fn automatic_host_placement_does_not_discover_a_self_fallback() {
+    let queries = ModelPathLog::default();
+    let provider = Arc::new_cyclic(|this| {
+        let mut provider = AcceleratorEp::new(vec!["Neg"]);
+        provider.device = DeviceId::cpu();
+        provider.host_model_paths = Some(queries.clone());
+        provider.automatic_self_fallback = Some(this.clone());
+        provider
+    });
+    let mut session = crate::session_build::build_ordered_with_mode(
+        build_chain(&["Neg"]),
+        weights(),
+        crate::ExecutionProviderOrder::new(provider.clone()),
+        false,
+        true,
+        None,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    assert!(session.single().is_some());
+    assert!(queries.lock().unwrap().is_empty());
+    assert!(provider.compiled_host_claims.lock().unwrap().is_empty());
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [1., -2., 3., -4.]
+    );
+}
+
+#[test]
+fn installed_cpu_compiler_decline_preserves_the_legacy_split() {
+    let graph = build_chain(&["Neg", "RandomUniformLike"]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    for opt_in in [false, true] {
+        let mut fallback = AcceleratorEp::new(vec!["RandomUniformLike"]);
+        fallback.device = DeviceId::cpu();
+        let fallback_queries = ModelPathLog::default();
+        fallback.host_model_paths = Some(fallback_queries.clone());
+        fallback.host_offers = Some(vec![]);
+        let fallback = Arc::new(fallback);
+
+        let mut primary = AcceleratorEp::new(vec!["Neg"]);
+        let primary_queries = ModelPathLog::default();
+        primary.host_model_paths = Some(primary_queries.clone());
+        primary.return_host_artifact = true;
+        if opt_in {
+            primary.automatic_host_fallback = Some(fallback.clone());
+        }
+        let primary = Arc::new(primary);
+        let mut session = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            crate::ExecutionProviderOrder::new(primary.clone()),
+            false,
+            true,
+            Some(fallback.clone()),
+            None,
+            &limits,
+        )
+        .unwrap_or_else(|error| panic!("compiler opt-in={opt_in}: {error}"));
+        let plan = &session.routing().unwrap().program.plan;
+        assert_eq!(plan.partitions.len(), 2);
+        assert!(
+            plan.partitions
+                .iter()
+                .all(|region| region.execution == PartitionExecution::Extracted)
+        );
+        assert_eq!(primary_queries.lock().unwrap().len(), usize::from(opt_in));
+        assert_eq!(fallback_queries.lock().unwrap().len(), usize::from(opt_in));
+        assert!(primary.compiled_host_claims.lock().unwrap().is_empty());
+        assert!(fallback.compiled_host_claims.lock().unwrap().is_empty());
+        let owner: Arc<dyn ExecutionProvider> = fallback;
+        assert!(Arc::ptr_eq(session.allocation_provider(), &owner));
+        let outputs = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(outputs[0].shape, [4]);
+        assert!(
+            outputs[0]
+                .to_vec_f32()
+                .iter()
+                .all(|sample| (0.0..1.0).contains(sample))
         );
     }
 }
