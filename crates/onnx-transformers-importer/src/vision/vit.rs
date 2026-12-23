@@ -1,4 +1,6 @@
-use super::{PreparedVision, Size, VisionKind, label_rows, layer_norm, square_patch_grid};
+use super::{
+    PreparedVision, Size, VisionDefinition, VisionKind, label_rows, layer_norm, square_patch_grid,
+};
 use crate::{Roles, config::declared_dtype};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
@@ -167,6 +169,7 @@ fn prepare_profile(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<P
     };
     Ok(Box::new(move |source| {
         definition(c, geometry, dtype, kind, source)
+            .map(|d| VisionDefinition::Transformer(Box::new(d)))
     }))
 }
 

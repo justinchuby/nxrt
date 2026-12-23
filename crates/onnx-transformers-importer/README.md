@@ -240,6 +240,11 @@ add the original register rows after CLS without adding position embeddings
 to them. Feature output includes those rows; classification excludes them
 from the patch mean.
 
+`ResNetForImageClassification` accepts symbolic image height and width.
+It preserves the original convolutions and inference BatchNorm statistics
+for basic and bottleneck stages, then globally averages the final feature
+map before returning raw classifier logits.
+
 ## Feature extraction
 
 `import_encoder_checkpoint` exports the encoder trunk from local `AlbertModel`,

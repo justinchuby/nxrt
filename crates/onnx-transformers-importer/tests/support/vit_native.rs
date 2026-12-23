@@ -175,7 +175,7 @@ fn vit_preserves_patch_coordinates_and_classifies_the_final_cls_token() {
             ImportOptions::default(),
         )
         .unwrap_or_else(|error| panic!("{error:#}"));
-        assert_eq!(imported.pixel_dimensions, (IMAGE, IMAGE));
+        assert_eq!(imported.pixel_dimensions, Some((IMAGE, IMAGE)));
         assert_eq!(imported.num_labels, LABELS);
         assert_eq!(imported.graph.opset_import(""), Some(29));
         let features = import_image_feature_checkpoint(

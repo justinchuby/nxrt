@@ -1,4 +1,6 @@
-use super::{PreparedVision, Size, VisionKind, label_rows, layer_norm, square_patch_grid};
+use super::{
+    PreparedVision, Size, VisionDefinition, VisionKind, label_rows, layer_norm, square_patch_grid,
+};
 use crate::{Roles, config::declared_dtype};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
@@ -183,6 +185,7 @@ fn prepare_variant(bytes: &[u8], kind: VisionKind, with_registers: bool) -> Resu
     };
     Ok(Box::new(move |source| {
         definition(c, geometry, dtype, kind, namespace, source)
+            .map(|d| VisionDefinition::Transformer(Box::new(d)))
     }))
 }
 

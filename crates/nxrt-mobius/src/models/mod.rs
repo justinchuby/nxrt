@@ -14,6 +14,7 @@ pub mod embedding;
 pub mod encoder;
 mod fixed_attention;
 pub mod hybrid;
+pub mod resnet;
 
 pub mod decoder;
 pub mod hybrid_causal;

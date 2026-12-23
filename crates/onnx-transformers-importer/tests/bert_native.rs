@@ -15,6 +15,8 @@ mod masked_lm;
 mod modernbert;
 #[path = "support/mpnet_native.rs"]
 mod mpnet;
+#[path = "support/resnet_native.rs"]
+mod resnet;
 #[path = "support/sequence_classification_native.rs"]
 mod sequence_classification;
 #[path = "support/t5_native.rs"]

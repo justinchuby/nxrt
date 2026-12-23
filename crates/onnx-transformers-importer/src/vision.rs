@@ -1,4 +1,5 @@
 pub(crate) mod dinov2;
+pub(crate) mod resnet;
 pub(crate) mod vit;
 
 use crate::{
@@ -8,13 +9,19 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ir::Graph;
 use nxrt_loader::{AdmittedSafeTensors, WeightStore, bind_graph_keyed_weights};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::models::clip::{
-    self, ClipDefinition, ClipModel, NormKind, NormWeights, VisionTask,
+use nxrt_mobius::models::{
+    clip::{self, ClipDefinition, ClipModel, NormKind, NormWeights, VisionTask},
+    resnet::ResNetClassifier,
 };
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
-pub(crate) type PreparedVision = Box<dyn FnOnce(&AdmittedSafeTensors) -> Result<ClipDefinition>>;
+pub(crate) enum VisionDefinition {
+    Transformer(Box<ClipDefinition>),
+    Residual(Box<ResNetClassifier>),
+}
+
+pub(crate) type PreparedVision = Box<dyn FnOnce(&AdmittedSafeTensors) -> Result<VisionDefinition>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VisionKind {
@@ -104,8 +111,8 @@ pub(super) fn layer_norm(
 pub struct ImportedImageClassifier {
     pub graph: Graph,
     pub weights: Arc<WeightStore>,
-    /// Width and height in pixels in the original checkpoint configuration.
-    pub pixel_dimensions: (usize, usize),
+    /// Fixed `(width, height)` if required by the model; otherwise both axes are symbolic.
+    pub pixel_dimensions: Option<(usize, usize)>,
     pub num_labels: usize,
 }
 
@@ -148,14 +155,16 @@ pub fn import_image_feature_checkpoint(
     Ok(ImportedImageFeatures {
         graph,
         weights,
-        pixel_dimensions: built.pixel_dimensions,
+        pixel_dimensions: built
+            .pixel_dimensions
+            .context("image feature profile must declare fixed pixel dimensions")?,
         sequence_length: built.patch_rows,
         hidden_size: built.projected_width,
     })
 }
 
 struct VisionGeometry {
-    pixel_dimensions: (usize, usize),
+    pixel_dimensions: Option<(usize, usize)>,
     patch_rows: usize,
     projected_width: usize,
 }
@@ -168,7 +177,7 @@ fn import_vision(
 ) -> Result<(VisionGeometry, Graph, Arc<WeightStore>)> {
     ensure!(
         options.context_limit.is_none(),
-        "image import uses the original fixed pixel dimensions; omit the text context_limit"
+        "image import does not take a text context_limit; omit that option"
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let identity = resolver::checkpoint_identity(&bytes)?;
@@ -178,24 +187,39 @@ fn import_vision(
     let define = prepare(&bytes, kind)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let definition = define(&source)?;
-    let resolved = clip::resolve(definition, 512, 16_384)
-        .context("resolve vision geometry and original weight roles")?;
-    let model = ClipModel::new(resolved)?;
-    let built = VisionTask::default().build(&model, options.graph_limits)?;
-    let (graph, _) = built.artifact.into_parts();
+    let (geometry, graph) = match definition {
+        VisionDefinition::Transformer(definition) => {
+            let resolved = clip::resolve(*definition, 512, 16_384)
+                .context("resolve vision geometry and original weight roles")?;
+            let model = ClipModel::new(resolved)?;
+            let built = VisionTask::default().build(&model, options.graph_limits)?;
+            let (graph, _) = built.artifact.into_parts();
+            (
+                VisionGeometry {
+                    pixel_dimensions: Some(built.pixel_dimensions),
+                    patch_rows: built.patch_rows,
+                    projected_width: built.projected_width,
+                },
+                graph,
+            )
+        }
+        VisionDefinition::Residual(definition) => {
+            let (graph, labels) = definition.build(options.graph_limits)?;
+            (
+                VisionGeometry {
+                    pixel_dimensions: None,
+                    patch_rows: 0,
+                    projected_width: labels,
+                },
+                graph,
+            )
+        }
+    };
     let (graph, weights) = bind_graph_keyed_weights(
         graph,
         &source.keyed_files(),
         Some(admission),
         &Default::default(),
     )?;
-    Ok((
-        VisionGeometry {
-            pixel_dimensions: built.pixel_dimensions,
-            patch_rows: built.patch_rows,
-            projected_width: built.projected_width,
-        },
-        graph,
-        weights,
-    ))
+    Ok((geometry, graph, weights))
 }
