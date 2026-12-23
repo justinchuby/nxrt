@@ -202,7 +202,8 @@ done
 
 The [ONNX feedback discussion draft](onnx-feedback.md) gives a terminal-state
 counterexample, an opset-29 recovery graph and a reproducible comparison
-of eight models and 80 datasets on Native CPU and the ONNX reference evaluator.
+of nine models and 85 Native CPU datasets. The draft identifies the two
+empty scans that the ONNX reference evaluator could not execute.
 
 For KV specifically, run the [example and vector generator](../../architecture/STATE_OPERATORS.md#reproduce-the-checks).
 Each directory contains a model and five datasets ordered by graph input

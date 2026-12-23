@@ -753,6 +753,38 @@ carry the input forward without a draw. Normal samples use FP32 transcendental
 operations with provider-dependent rounding. The stream itself is exact.
 The caller chooses how to couple a separate sampler stream to model state.
 
+### Cancel and replay a graph loop
+
+An ONNX `Loop` can carry the latent and the six stream words together.
+The [denoising fixture](../../crates/nxrt-mobius/src/state/tests/conformance/denoising.rs)
+exposes the raw draws as a scan output so a test can observe the whole
+sequence. The initial condition and the body determine the draw count.
+
+```text
+reserve (latent₀, counter 0)     trip limit 7
+          │
+          ▼
+      draw block 0 ──► (latent₁, counter 1)   continue
+      draw block 1 ──► (latent₂, counter 2)   stop
+                              │
+                 ┌────────────┴────────────┐
+              publish                    cancel
+                 │                         │
+         next draw is 2           retry starts at 0
+```
+
+The [transaction test](../../crates/nxrt-mobius/src/state/tests/conformance/rng_loop.rs)
+cancels after the last draw and before publication, drops the executor and
+retries on a fresh sibling. Two one-step calls on an independent fork give
+the same state and scan rows. A zero trip limit or false entry condition
+leaves both inputs unchanged. Only a complete invocation can publish here.
+
+A seeded `RandomUniformLike` inside a body still owns a hidden cursor.
+Ordinary execution can preserve it across calls. Tensor feedback rejects
+the [implicit stream](../../crates/nxrt-session/tests/nested_execution_state.rs)
+at binding, even before the first iteration. The diagnostic identifies the
+subgraph path and codec. Use explicit loop-carried inputs for exact retry.
+
 ### Test a portable draw in a second implementation
 
 The [RNG example](../../crates/nxrt-mobius/examples/state_rng.rs) deliberately
@@ -770,8 +802,8 @@ precision Box-Muller reference. These tests use public constants as inputs.
 NXRT_ORT_LIB=/nonexistent/nxrt-no-ort cargo test --locked -p nxrt-mobius --lib state::tests
 cargo run --locked -p nxrt-mobius --example state_kv -- target/state-kv
 uv run --no-project --with onnx==1.24.0 python scripts/verify_state_kv.py target/state-kv --vectors target/state-kv/backend
-cargo run --locked -p nxrt-mobius --example state_rng -- target/state-kv/rng.onnx
-uv run --no-project --with onnx==1.24.0 python scripts/verify_state_rng.py target/state-kv/rng.onnx --vectors target/state-kv/backend
+cargo run --locked -p nxrt-mobius --example state_rng -- target/state-kv/rng.onnx target/state-kv/rng_loop.onnx
+uv run --no-project --with onnx==1.24.0 python scripts/verify_state_rng.py target/state-kv/rng.onnx target/state-kv/rng_loop.onnx --vectors target/state-kv/backend
 ```
 
 The Rust suite checks branches, invalid inputs and retries on Native CPU.

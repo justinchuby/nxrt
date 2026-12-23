@@ -2,20 +2,27 @@
 //! The samples are intentionally correlated. Use separate states for independent draws.
 use nxrt_ir::DataType;
 use nxrt_loader::{Model, encode_model};
-use nxrt_mobius::builder::{GraphBuilder, Limits};
+use nxrt_mobius::builder::{GraphBuilder, Input, Limits, OpBuilder, Value};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{error::Error, path::PathBuf};
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let file = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .ok_or("provide an output .onnx path")?,
-    );
-    let mut g = GraphBuilder::new(Limits {
+#[path = "../src/state/tests/conformance/denoising.rs"]
+mod denoising;
+
+fn builder() -> GraphBuilder {
+    GraphBuilder::new(Limits {
         max_nodes: 1000,
         max_inline_bytes: 4096,
-    });
+    })
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let file = PathBuf::from(args.next().ok_or("provide an output .onnx path")?);
+    if let Some(loop_file) = args.next() {
+        std::fs::write(loop_file, denoising::model(builder())?)?;
+    }
+    let mut g = builder();
     let input = g.rng_input("noise", "state", "next")?;
     let mut op = g.ops();
     let (raw, _) = op.rng_draw_block(&input)?;
