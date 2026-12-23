@@ -83,6 +83,8 @@ struct AcceleratorEp {
     host_compiler_forks: Option<Arc<AtomicUsize>>,
     host_compiler_fork_failure: Option<&'static str>,
     host_lowered_work: Option<Arc<[KernelStructure]>>,
+    host_required_work: Option<Arc<[KernelStructure]>>,
+    host_work_queries: AtomicUsize,
     host_work_failure: Option<&'static str>,
     hardware_profile: Option<EpHardwareProfile>,
     host_offers: Option<Vec<SourceRegionClaim>>,
@@ -131,6 +133,8 @@ impl AcceleratorEp {
             host_compiler_forks: None,
             host_compiler_fork_failure: None,
             host_lowered_work: None,
+            host_required_work: None,
+            host_work_queries: AtomicUsize::new(0),
             host_work_failure: None,
             hardware_profile: None,
             host_offers: None,
@@ -470,9 +474,10 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
         _: &Graph,
         _: &SourceRegionClaim,
     ) -> EpResult<Option<Arc<[KernelStructure]>>> {
+        self.host_work_queries.fetch_add(1, Ordering::Relaxed);
         match self.host_work_failure {
             Some(message) => Err(nxrt_ep_api::EpError::KernelFailed(message.into())),
-            None => Ok(None),
+            None => Ok(self.host_required_work.clone()),
         }
     }
 
@@ -3924,6 +3929,7 @@ fn private_control_flow_resource_admission_compares_only_exact_whole_offers() {
     let mut denied = AcceleratorEp::new(vec![]);
     denied.host_model_paths = Some(ModelPathLog::default());
     denied.host_offers = Some(vec![whole]);
+    denied.host_work_failure = Some("resource-declined control-flow offer was priced");
     let denied = Arc::new(denied);
     let visits = Arc::new(Mutex::new(Vec::new()));
     let admissions = visits.clone();
@@ -3962,13 +3968,22 @@ fn private_control_flow_resource_admission_compares_only_exact_whole_offers() {
             .is_empty()
     );
 
+    let Err(error) = builder()
+        .compiled_host_placement(|_| Err(SessionError::Internal("resource check failed".into())))
+        .build()
+    else {
+        panic!("resource admission errors must stop Host cover selection");
+    };
+    assert!(matches!(error, SessionError::Internal(message) if message == "resource check failed"));
+
+    let outputs = graph.outputs().to_vec();
     let mut session = builder()
         .compiled_host_placement(move |cover| {
             let [region] = cover.partitions.as_slice() else {
                 panic!("private control flow must remain in one region");
             };
             assert_eq!(region.nodes, nodes);
-            assert_eq!(region.outputs, graph.outputs());
+            assert_eq!(region.outputs, outputs);
             assert!(cover.transfers.is_empty());
             admissions.lock().unwrap().push(region.ep);
             Ok(region.ep == EpId(2))
@@ -3976,6 +3991,7 @@ fn private_control_flow_resource_admission_compares_only_exact_whole_offers() {
         .build()
         .unwrap();
     assert_eq!(*visits.lock().unwrap(), [EpId(1), EpId(2)]);
+    assert_eq!(denied.host_work_queries.load(Ordering::Relaxed), 0);
     assert!(denied.compiled_host_claims.lock().unwrap().is_empty());
     assert!(
         session
@@ -3989,6 +4005,17 @@ fn private_control_flow_resource_admission_compares_only_exact_whole_offers() {
         .run(&[("condition", &condition), ("x", &x)])
         .unwrap();
     assert_eq!(actual[0].to_vec_f32(), [0., 2., 0., 4.]);
+
+    let Err(error) = builder().compiled_host_placement(|_| Ok(true)).build() else {
+        panic!("a failed estimation for an admitted offer must not retry a different cover");
+    };
+    assert!(matches!(
+        error,
+        SessionError::Ep(nxrt_ep_api::EpError::KernelFailed(message))
+            if message == "resource-declined control-flow offer was priced"
+    ));
+    assert_eq!(denied.host_work_queries.load(Ordering::Relaxed), 1);
+    assert!(denied.compiled_host_claims.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -5488,6 +5515,104 @@ fn whole_host_search_skips_mixed_prefixes_before_spending_trials() {
 }
 
 #[test]
+fn session_builder_reuses_work_for_an_offer_in_multiple_admitted_covers() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let mut profile = DeviceProfile::new("admitted Host covers");
+    profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+    let mut model = PlacementCostModel::new();
+    model.set_transfer_profile(
+        DeviceKey::cpu(),
+        DeviceKey::cpu(),
+        TransferProfile {
+            latency_base: Some(Duration::ZERO),
+            pageable_bandwidth: Some(1.0e6),
+            ..Default::default()
+        },
+    );
+    let provider = |op, bytes| {
+        let mut provider = AcceleratorEp::new(vec![op]);
+        provider.device = DeviceId::cpu();
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_required_work = Some(Arc::from([KernelStructure::from_bytes(bytes)
+            .with_flops(0)
+            .with_launch_count(0)]));
+        provider.hardware_profile = Some(
+            EpHardwareProfile::from_device_profile(profile.clone())
+                .with_dispatch_overhead(Duration::ZERO),
+        );
+        provider.return_host_artifact = true;
+        Arc::new(provider)
+    };
+    let prefix = provider("Neg", 16);
+    let slow = provider("Relu", 1_000);
+    let fast = provider("Relu", 8);
+    let slots = crate::ExecutionProviderOrder::new(prefix.clone())
+        .then(slow.clone())
+        .then(fast.clone());
+    let providers = [prefix.clone(), slow.clone(), fast.clone()];
+    let mut trials = 0;
+    let result = crate::InferenceSession::builder()
+        .model_graph(graph, weights())
+        .execution_providers(slots)
+        .option("optimization", "none")
+        .placement_cost_model(model)
+        .compiled_host_placement(move |plan| {
+            let [first, second] = plan.partitions.as_slice() else {
+                panic!("expected the common prefix and one suffix");
+            };
+            assert_eq!(first.ep, EpId(0));
+            assert_eq!(second.ep, EpId(1 + trials));
+            assert_eq!(
+                providers[0].host_work_queries.load(Ordering::Relaxed),
+                trials as usize
+            );
+            assert_eq!(
+                providers[1].host_work_queries.load(Ordering::Relaxed),
+                trials as usize
+            );
+            assert_eq!(providers[2].host_work_queries.load(Ordering::Relaxed), 0);
+            assert!(
+                providers
+                    .iter()
+                    .all(|provider| { provider.compiled_host_claims.lock().unwrap().is_empty() })
+            );
+            trials += 1;
+            Ok(true)
+        })
+        .build();
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        let Err(error) = result else {
+            panic!("disabled mixed placement must not split");
+        };
+        assert!(error.to_string().contains("NXRT_HETERO=0"), "{error}");
+        for provider in [prefix, slow, fast] {
+            assert_eq!(provider.host_work_queries.load(Ordering::Relaxed), 0);
+        }
+        return;
+    }
+
+    let mut session = result.unwrap();
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(plan.partitions[1].ep, EpId(2));
+    assert!(
+        session
+            .lowered_cover_cost()
+            .unwrap()
+            .total
+            .is_some_and(|cost| !cost.is_lower_bound)
+    );
+    for provider in [&prefix, &slow, &fast] {
+        assert_eq!(provider.host_work_queries.load(Ordering::Relaxed), 1);
+    }
+    assert!(slow.compiled_host_claims.lock().unwrap().is_empty());
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
+}
+
+#[test]
 fn session_builder_executes_a_compiled_host_cover_with_caller_policy_and_metadata() {
     let graph = primitive_add_relu_graph();
     let nodes = graph.topological_order().unwrap();
@@ -6070,8 +6195,8 @@ fn host_cover_search_skips_mixed_offers_from_an_exclusive_provider() {
             &graph,
             &providers,
             vec![
-                (first.ep(), first.claim.clone()),
-                (last.ep(), last.claim.clone()),
+                (first.ep(), first.claim().clone()),
+                (last.ep(), last.claim().clone()),
             ],
             &weights,
             None,
@@ -6213,7 +6338,7 @@ fn host_cover_search_backtracks_without_splitting_an_unschedulable_offer() {
                 HostRegionOffer {
                     provider,
                     closed: OrtGraphView::new(&view).closed_source_ports(&claim),
-                    claim,
+                    claim: Arc::new(claim),
                 },
             )
         })
@@ -6226,6 +6351,7 @@ fn host_cover_search_backtracks_without_splitting_an_unschedulable_offer() {
         offers,
         limits: OnnxLoadLimits::default(),
         preparation: crate::PreparationOptions::DISABLED,
+        required_work_collected: true,
     };
     let mut admitted = 0;
     let plan = snapshot

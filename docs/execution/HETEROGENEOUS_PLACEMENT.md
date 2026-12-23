@@ -269,7 +269,9 @@ The builder uses `placement_control` and `placement_cost_model`, retains the
 model's metadata, and exposes the result through `heterogeneous_plan()` and
 `lowered_cover_cost()` rather than the legacy `placement_plan()`. It checks
 prepared resource domains before discovery and calls `admit_resources` before
-pricing each eligible cover. It honors `NXRT_HETERO=0` without spending search
+requesting missing lowered-work estimates or pricing a cover. It reuses any
+estimate collected for the same offer during the search. It honors
+`NXRT_HETERO=0` without spending search
 trials on mixed covers and never retries a failed accepted compile on another
 cover.
 
