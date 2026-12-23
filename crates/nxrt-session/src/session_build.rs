@@ -691,6 +691,10 @@ fn build_ordered_with_policy(
                 )
                 .map(Some)
             }
+            Err(error @ SessionError::UnsupportedOp { .. }) if selected.fallback_ep.is_some() => {
+                tracing::trace!(%error, "letting the configured whole fallback prepare an unclaimed source");
+                Ok(None)
+            }
             Ok(_) => Ok(None),
             Err(error) => Err(error),
         };

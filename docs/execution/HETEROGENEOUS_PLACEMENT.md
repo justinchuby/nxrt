@@ -69,6 +69,9 @@ providers, the runtime keeps the ordinary whole-provider policy.
 For automatic CUDA fallback, a raw-source coverage decline in that case does
 not veto required CPU graph preparation. A viable mixed placement still
 cannot silently run whole CPU.
+After all ordered providers decline, an unsupported raw-source operator also
+does not veto an explicitly configured whole fallback. Failures building a
+selected mixed plan remain terminal.
 Automatic and ordered Host covers retain the same source graph and
 initializer store from discovery through compilation. A declined cover
 returns the untouched source to ordinary placement.
