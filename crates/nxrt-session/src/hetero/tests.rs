@@ -86,6 +86,7 @@ struct AcceleratorEp {
     host_required_work: Option<Arc<[KernelStructure]>>,
     host_work_queries: AtomicUsize,
     host_work_failure: Option<&'static str>,
+    host_work_failure_for: Option<Vec<NodeId>>,
     hardware_profile: Option<EpHardwareProfile>,
     host_offers: Option<Vec<SourceRegionClaim>>,
     host_retained_offers: Option<Vec<SourceRegionClaim>>,
@@ -136,6 +137,7 @@ impl AcceleratorEp {
             host_required_work: None,
             host_work_queries: AtomicUsize::new(0),
             host_work_failure: None,
+            host_work_failure_for: None,
             hardware_profile: None,
             host_offers: None,
             host_retained_offers: None,
@@ -472,12 +474,19 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
     fn required_host_work(
         &self,
         _: &Graph,
-        _: &SourceRegionClaim,
+        claim: &SourceRegionClaim,
     ) -> EpResult<Option<Arc<[KernelStructure]>>> {
         self.host_work_queries.fetch_add(1, Ordering::Relaxed);
         match self.host_work_failure {
-            Some(message) => Err(nxrt_ep_api::EpError::KernelFailed(message.into())),
-            None => Ok(self.host_required_work.clone()),
+            Some(message)
+                if self
+                    .host_work_failure_for
+                    .as_ref()
+                    .is_none_or(|members| *members == claim.node_ids) =>
+            {
+                Err(nxrt_ep_api::EpError::KernelFailed(message.into()))
+            }
+            _ => Ok(self.host_required_work.clone()),
         }
     }
 
@@ -1815,6 +1824,114 @@ fn fully_pinned_mixed_host_placement_uses_closed_offers_and_prices_the_real_copy
             session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
             [1., 0., 3., 0.]
         );
+    }
+}
+
+#[test]
+fn pinned_host_placement_does_not_estimate_offers_after_an_unpriced_winner() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let nodes = graph.topological_order().unwrap();
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let members: Vec<_> = view.nodes().collect();
+    let mut offers: Vec<_> = members
+        .iter()
+        .map(|&id| SourceRegionClaim::from_membership(&view, &[id], |n| n == id))
+        .collect();
+    offers.push(SourceRegionClaim::from_membership(&view, &members, |_| {
+        true
+    }));
+
+    let mut provider = AcceleratorEp::new(vec![]);
+    provider.device = DeviceId::cpu();
+    provider.host_model_paths = Some(ModelPathLog::default());
+    provider.host_offers = Some(offers);
+    provider.host_work_failure = Some("unvisited whole alternative was estimated");
+    provider.host_work_failure_for = Some(nodes.clone());
+    provider.return_host_artifact = true;
+    let provider = Arc::new(provider);
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, weights())
+        .execution_provider(provider.clone())
+        .option("optimization", "none")
+        .placement_control(PlacementControl::new().pin_region(
+            crate::RegionSelector::Nodes(nodes.iter().copied().collect()),
+            EpId(0),
+        ))
+        .build()
+        .unwrap();
+    let plan = session.placement_plan().unwrap();
+    assert!(plan.heterogeneous.is_compiled_host_cover());
+    assert_eq!(plan.heterogeneous.partitions.len(), 2);
+    assert!(plan.total_estimated_time.is_none());
+    assert_eq!(provider.host_work_queries.load(Ordering::Relaxed), 2);
+    let compiled = provider.compiled_host_claims.lock().unwrap();
+    assert_eq!(compiled.len(), 2);
+    assert_eq!(compiled[0].node_ids, nodes[..1]);
+    assert_eq!(compiled[1].node_ids, nodes[1..]);
+    drop(compiled);
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
+}
+
+#[test]
+fn pinned_host_placement_reports_deferred_work_and_propagates_reached_work_errors() {
+    let graph = build_chain(&["Relu"]);
+    let node = graph.topological_order().unwrap()[0];
+    let mut profile = DeviceProfile::new("deferred pinned Host work");
+    profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+    let mut model = PlacementCostModel::new();
+    model.set_device_profile(DeviceKey::cpu(), profile.clone());
+    for failure in [None, Some("work estimation failed for the reached offer")] {
+        let mut provider = AcceleratorEp::new(vec!["Relu"]);
+        provider.device = DeviceId::cpu();
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_work_failure = failure;
+        provider.host_required_work = Some(Arc::from([KernelStructure::from_bytes(16)
+            .with_flops(0)
+            .with_launch_count(0)]));
+        provider.hardware_profile = Some(
+            EpHardwareProfile::from_device_profile(profile.clone())
+                .with_dispatch_overhead(Duration::ZERO),
+        );
+        provider.return_host_artifact = true;
+        let provider = Arc::new(provider);
+        let result = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights())
+            .execution_provider(provider.clone())
+            .option("optimization", "none")
+            .placement_cost_model(model.clone())
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([node].into()), EpId(0)),
+            )
+            .build();
+        assert_eq!(provider.host_work_queries.load(Ordering::Relaxed), 1);
+        let compiled = provider.compiled_host_claims.lock().unwrap();
+        if let Some(message) = failure {
+            let Err(error) = result else {
+                panic!("a reached work error must not retry legacy placement");
+            };
+            assert!(matches!(
+                error,
+                SessionError::Ep(nxrt_ep_api::EpError::KernelFailed(actual)) if actual == message
+            ));
+            assert!(compiled.is_empty());
+        } else {
+            let session = result.unwrap();
+            let plan = session.placement_plan().unwrap();
+            assert!(plan.heterogeneous.is_compiled_host_cover());
+            assert_eq!(plan.total_estimated_time, Some(Duration::from_micros(16)));
+            assert!(!plan.has_lower_bound_estimates);
+            assert_eq!(compiled.len(), 1);
+            assert_eq!(
+                compiled[0].lowered_work.as_deref().unwrap()[0].bytes_moved,
+                16
+            );
+        }
     }
 }
 

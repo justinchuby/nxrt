@@ -2165,7 +2165,7 @@ impl HostRegionOffers {
         })
     }
 
-    pub(crate) fn populate_required_work(&mut self) -> Result<()> {
+    fn populate_required_work(&mut self) -> Result<()> {
         if self.preparation.level == crate::OptimizationLevel::None {
             for offer in &mut self.offers {
                 if offer.closed

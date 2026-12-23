@@ -1079,7 +1079,7 @@ impl PlacementPlanner {
                     })
             },
         );
-        let mut offers = match result {
+        let offers = match result {
             Ok(offers) => offers,
             Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. }) => {
                 tracing::trace!(%error, "declining Host offer discovery");
@@ -1110,7 +1110,6 @@ impl PlacementPlanner {
                 }
             }
         }
-        offers.populate_required_work()?;
         match offers
             .search_with_constraints(self, &constraints, fixed_owner.is_none(), |_| Ok(true))
         {

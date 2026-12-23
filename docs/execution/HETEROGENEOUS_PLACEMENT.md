@@ -169,6 +169,9 @@ requirements. When multiple providers compete for a partially pinned graph,
 independent closed offers must preserve every hardware-eligible assignment
 before the planner compares larger covers. An incomplete cover or missing
 independent offer leaves the existing planner in charge.
+Under `optimization=none`, the controlled search requests missing lowered
+work only after a complete, schedulable cover clears admission. An unpriced
+priority cover does not trigger work queries for lower-priority alternatives.
 Unpinned Host graphs can also use this comparison when explicit placement
 supplies a cost model and requests `optimization=none`. The complete cover
 must have a calibrated estimate, not just a lower bound; otherwise the
@@ -220,6 +223,7 @@ path and initializer store, and the configured provider instances.
 It preserves the original offers. If a candidate claims across preferred
 higher-priority cuts with fixed ports and private shape relations, discovery
 also asks it once for offers around those cuts.
+The public query collects missing required-only work as part of this snapshot.
 For example, linked CPU can offer both the whole graph and the residual after
 an accelerator region, letting the same search price either cover.
 When using hard placement controls, `query_with_control` applies them to
