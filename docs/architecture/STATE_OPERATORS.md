@@ -1001,7 +1001,7 @@ let placement = StateProgram::select(region, &[gpu.as_ref(), &cpu])?;
 This is an opt-in Rust entry point. Dynamic plugins keep their existing
 tensor ABI. The requested backend name must match the loaded library.
 `ml_drift` reports Host ports even when Metal computes the signal.
-Each stage uses one synchronous host call. Chronological history is
+A standalone filter uses one synchronous host call. Chronological history is
 borrowed directly at that boundary. A wrapped ring needs one reusable
 FP32 staging buffer of B × C × H samples. Backend transfers and internal
 storage are separate. The compiled program retains its library and can
@@ -1013,7 +1013,7 @@ wrapped rows, bias and SiLU. The chain test starts on CPU, cancels a
 completed GPU candidate, verifies five cuts against one-sample CPU steps,
 then resumes on CPU after releasing the GPU program. To reproduce, set
 `NXRT_ML_DRIFT_BACKEND_LIBRARY` to a trusted Metal backend and run
-`cargo test --locked -p nxrt-ep-drift --no-default-features --lib causal_conv::state::tests -- --include-ignored --test-threads=1`.
+`cargo test --locked -p nxrt-ep-drift --no-default-features --lib causal_conv::state::tests -- --include-ignored --skip probe:: --test-threads=1`.
 
 ### One signal through several filters
 
@@ -1052,11 +1052,45 @@ let committed = ticket.publish_pinned(step.state)?;
 consume(step.signal, committed);
 ```
 
-One provider must accept every stage before compilation starts. A decline
-can move the whole chain to the next provider. A compile or execution error
-ends the attempt. Inspect `selected.declines` and `chain.programs()` for
-placement. The generic argument in `StateSelection<P>` names the selected
-program, such as `StateProgram<ConvRegion>` or `ConvChain`.
+Try each provider in caller order. If it has a `conv_chain_compiler`,
+offer the entire proven sequence first. On a miss, probe all its individual
+filters before compiling any. Only when both paths decline does selection
+move to the next provider. A compile, execution or completion error ends the
+attempt. This preserves CPU-first placement even when a later GPU can fuse.
+Inspect `selected.declines` by profile, `chain.provider()`, `chain.device()`,
+`chain.is_fused()` and `chain.regions()` to see what was chosen.
+
+```text
+                       one cut per invocation
+                                 │
+Host input ─────┌────────────────┼────────────────┐
+                │     filter A ───────→ filter B  │── final signal
+Host histories →│        │       │         │      │
+                └────────┼───────┴─────────┼──────┘
+                         ▼                 ▼
+                     raw at cut    filtered at cut
+                         └──── one candidate ────┘
+```
+
+The [chain profile](../../crates/nxrt-ep-api/src/state_region/chain.rs)
+binds one input signal plus the taps, optional bias and past history of
+each stage. It checks each port against the proven dimensions. Completion
+returns the full final signal and all chronological histories at the
+chosen cut. For each row and stage use the last H values of
+`past ++ stage_input[..accepted]`. Zero accepted leaves the row intact.
+Check the signal extent, history count and each width before exposing the
+candidate. A provider never publishes.
+
+[Drift](../../crates/nxrt-ep-drift/src/operators/causal_conv/state/chain.rs)
+compiles two or more supported filters into one synchronous executable.
+A shader reads the cut from one shared integer port, so changing that
+value never requires another compilation. It writes the new history
+while computing its signal. Empty histories retain their logical positions
+and use no native ports. When every history is empty the cut port also
+disappears. Setting `NXRT_DRIFT_COMPILE_PARTITION=0` selects the separate
+filter control. The whole-chain path keeps intermediate signals inside
+the backend. Final results and histories still cross Host ports. See
+the [matched transfer and timing measurements](../validation/state-kv/README.md#whole-chain-comparison).
 
 The [session](../../crates/nxrt-session/src/state/conv_chain.rs) resolves
 each distinct initializer port once against the supplied store. The weight
@@ -1069,7 +1103,8 @@ matching batch, ordered parameters, dilation and activation.
 Choose the accepted length before staging. Each filter runs the full chunk.
 Causality lets the caller keep exactly the requested prefix of each output
 row and advance **every** raw history to that cut. Staging covers one new
-history per filter and at most two simultaneous full signal payloads.
+history per filter and one full signal for the whole-chain path.
+Separate stages may need two simultaneous signal payloads.
 Input, committed history, provider workspace and allocation overhead are
 separate. This adapter materializes chronological histories for handoff.
 For direct ring access or a decision after computation, use the single

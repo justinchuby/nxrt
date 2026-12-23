@@ -16,7 +16,7 @@ fn compile(g: &Graph, group: &SharedWeightGroup) -> ConvChain {
     let selected =
         ConvChain::select(plan, &[&cpu], &WeightStore::new(), group, WEIGHT_BYTES).unwrap();
     let chain = selected.program.unwrap();
-    assert_eq!(chain.programs().len(), 2);
+    assert_eq!(chain.regions().len(), 2);
     chain
 }
 

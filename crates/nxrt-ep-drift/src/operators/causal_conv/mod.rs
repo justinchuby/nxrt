@@ -370,7 +370,11 @@ impl Spec {
             bias.is_some(),
             flat_past.is_some(),
             self.silu,
-            fused_history,
+            if fused_history {
+                shader::HistoryOutput::Full
+            } else {
+                shader::HistoryOutput::None
+            },
             channel_weights,
             parts,
             part_norms,

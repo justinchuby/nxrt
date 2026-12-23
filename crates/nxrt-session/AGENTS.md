@@ -10,7 +10,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Plan explicit, lossless handoffs of completed resident feedback. Check the exact spec, shape and physical source before changing a representation without advancing its version.
 - Select fixed Device feedback by the ticket’s actual input bank. Preserve explicit publication after a synchronous replay and keep branch overflow policy with the caller.
 - Bind invariant tensor feedback on strict Device partitions. Keep reservations separate from submitted stream loans. Fence before exposing candidates and preserve the plugin runtime's quarantine on ambiguous completion.
-- Compose proven causal convolution regions on one provider, share immutable decoded parameters and stage all chronological feedback at a common caller-selected cut. Leave publication and stream policy to the caller.
+- Select an entire causal convolution chain or its separate stages in provider order, share immutable decoded parameters and stage all chronological feedback at a common caller-selected cut. Leave publication and stream policy to the caller.
 - Select complete typed state regions in provider order. Check invocation provenance and synchronous completion before exposing a candidate.
 - Coordinate opt-in in-process publication of versioned state bundles across executors. Bind explicit tensor feedback to compatible sibling sessions and preserve admission guards. Keep store-specific payloads, device events and application policy with their owners.
 - Admit experimental state through the explicit guarded API. Check concrete bindings before dispatch and offer tensor decomposition to ordinary providers.

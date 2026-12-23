@@ -55,7 +55,7 @@ pub(super) fn compile(api: &Api, descriptor: [i32; 10]) -> Result<crate::drift::
         bias != 0,
         past != 0,
         activation == 1,
-        false,
+        HistoryOutput::None,
         false,
         None,
         None,
@@ -75,13 +75,19 @@ pub(super) fn compile(api: &Api, descriptor: [i32; 10]) -> Result<crate::drift::
     )
 }
 
+pub(super) enum HistoryOutput {
+    None,
+    Full,
+    Prefix,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn convolution(
     [channels, length, taps, history, dilation]: [i32; 5],
     bias: bool,
     past: bool,
     silu: bool,
-    present: bool,
+    present: HistoryOutput,
     channel_weights: bool,
     parts: Option<[[i32; 2]; 3]>,
     part_norms: Option<[u32; 2]>,
@@ -99,7 +105,11 @@ pub(super) fn convolution(
     };
     // Only the final row offset fits the checked signal extent. Subtract
     // history before adding the base in both reads to avoid signed overflow.
-    let save_history = if present {
+    let save_history = if !matches!(present, HistoryOutput::None) {
+        let accepted = match present {
+            HistoryOutput::Prefix => "clamp(args.cut.Read(0, 0, 0).x, 0, length)",
+            _ => "length",
+        };
         format!(
             r#"
   if (slice < args.present.Slices()) {{
@@ -108,7 +118,7 @@ pub(super) fn convolution(
       int index = slice * 4 + lane;
       if (index >= args.present.Channels()) continue;
       int row = index / history;
-      int position = length + index % history;
+      int position = {accepted} + index % history;
       float value = 0.0f;
       if (position >= history) {{
         int current = row * length + (position - history);

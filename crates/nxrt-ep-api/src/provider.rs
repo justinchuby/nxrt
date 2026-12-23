@@ -2005,6 +2005,13 @@ pub trait ExecutionProvider: Send + Sync {
         None
     }
 
+    /// One signal path with a caller-selected cut for every raw history.
+    fn conv_chain_compiler(
+        &self,
+    ) -> Option<&dyn crate::state_region::StateCompiler<nxrt_ir::state::ConvChainRegion>> {
+        None
+    }
+
     /// Synchronous FP32 causal convolution over borrowed raw history.
     fn conv_chunk_compiler(
         &self,
