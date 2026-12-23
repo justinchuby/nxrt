@@ -8,7 +8,13 @@ use serde::Deserialize;
 pub(crate) enum AttentionBias {
     Forbidden,
     DeclaredAll,
-    DeclaredQkv { default: bool },
+    DeclaredQkv {
+        default: bool,
+    },
+    Independent {
+        qkv_default: bool,
+        out_default: bool,
+    },
     QkvBiasField,
     RequiredQkv,
     RequiredAll,
@@ -135,6 +141,11 @@ impl Config {
             profile.attention_bias == AttentionBias::QkvBiasField || self.qkv_bias.is_none(),
             "qkv_bias is not part of {class}; restore its original attention config"
         );
+        ensure!(
+            matches!(profile.attention_bias, AttentionBias::Independent { .. })
+                || self.attention_out_bias.is_none(),
+            "attention_out_bias is not part of {class}; restore its original attention config"
+        );
         Ok(match profile.attention_bias {
             AttentionBias::Forbidden => {
                 ensure!(
@@ -147,6 +158,13 @@ impl Config {
             AttentionBias::DeclaredQkv { default } => {
                 (self.attention_bias.unwrap_or(default), false)
             }
+            AttentionBias::Independent {
+                qkv_default,
+                out_default,
+            } => (
+                self.attention_bias.unwrap_or(qkv_default),
+                self.attention_out_bias.unwrap_or(out_default),
+            ),
             AttentionBias::QkvBiasField => {
                 ensure!(
                     self.attention_bias.is_none(),
