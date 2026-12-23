@@ -226,6 +226,59 @@ The [recovery tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/
 compare every choice against serial execution with native page access and
 tensor lowering, including a secondary slot with a different initial length.
 
+### Running a mixed workflow
+
+Use `nxrt_engine::managed::ManagedWorkflow` when the **workflow** chooses
+the order of calls. For example, a loop can add a delta to a running tensor,
+append the new value to two opaque histories, then read one of them after
+the loop. Publishing each graph call independently would let a failing reader
+leave both histories ahead of the accumulator. The unit of publication is one
+complete workflow turn.
+
+```text
+committed tensor cells                  immutable slot map
+         |                                     |
+   interpreter carries                 private Arc on write
+         |                                     |
+         +--- loop { Add -> append } -> read --+
+                            |
+                   validate emitted values
+                   race with cancellation
+                            |
+               one exclusive commit and return
+```
+
+```rust,ignore
+let mut program = ManagedWorkflow::bind(
+    workflow.view(), opaque_sessions, tensor_sessions, allocator, scope,
+)?;
+let mut state = program.start(&[])?; // all slots declare empty
+let output = program.run_tensors(&mut state, inputs)?;
+let mut branch = program.fork(&state)?;
+let alternative = program.run_tensors(&mut branch, other_inputs)?;
+```
+
+Bind one `InvocationSession` per graph using slots and one ordinary
+`InferenceSession` per remaining invoked graph. The caller supplies the
+sessions and their funding. The plan validates port names, slot types and
+owners before starting. Tensor values cross the Host bridge. Opaque values
+stay with their owners. Each state owns its interpreter worker, while the
+program reuses the compiled plan and graph sessions serially. Fork copies
+committed tensor state and output cursors and shares immutable slot values.
+Every group must allow the fork.
+
+Use `run` with a generation control for cancellation. The state already
+identifies the session. A failed graph, invalid output or cancellation before
+commit drops the private frame. The final slot swap is infallible and runs
+under exclusive access before delivery. This entry point supports one logical
+request, whole slots, fixed graphs, explicit tensor carries and commit-only
+output. It excludes row selection, private tensor kernel state, artifact
+feeds, external effects and groups requiring storage services.
+
+The [mixed workflow tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow.rs)
+check same-turn visibility, page release, cancellation, capacity exhaustion,
+isolation and independent forks.
+
 ## Version semantics
 
 A stateful computation describes a transition. For instance, two decoders can

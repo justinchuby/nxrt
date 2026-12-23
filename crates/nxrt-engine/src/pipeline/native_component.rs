@@ -121,6 +121,43 @@ pub(crate) fn value_to_native_tensor(
     host_value_to_tensor(component, port, value, allocator)
 }
 
+/// Use the same synchronous Host borrowing boundary for caller-bound sessions.
+/// Device and heterogeneous sessions keep owned inputs through completion.
+pub(crate) fn run_managed_tensor(
+    component: &str,
+    session: &mut nxrt_session::InferenceSession,
+    inputs: &[(&str, &Value)],
+    allocator: &nxrt_session::HostTensorAllocator,
+) -> anyhow::Result<Vec<nxrt_session::Tensor>> {
+    if session.device_id().is_host_accessible()
+        && session.heterogeneous_placement_report().is_none()
+    {
+        let feeds = inputs
+            .iter()
+            .map(|&(port, value)| HostFeed::new(component, port, value))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let views = feeds
+            .iter()
+            .map(|feed| feed.view(component))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        return Ok(session.run_host_inputs(&views)?);
+    }
+    let owned = inputs
+        .iter()
+        .map(|&(port, value)| {
+            Ok((
+                port,
+                value_to_native_tensor(component, port, value, allocator)?,
+            ))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let feeds = owned
+        .iter()
+        .map(|(port, value)| (*port, value))
+        .collect::<Vec<_>>();
+    Ok(session.run(&feeds)?)
+}
+
 /// Keep the converted shape with its source. A borrowed view cannot outlive
 /// either the workflow value or this invocation's shape storage.
 struct HostFeed<'a> {

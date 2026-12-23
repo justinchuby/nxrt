@@ -11,6 +11,7 @@ pub struct CompiledWorkflow {
     initial_effects: BTreeMap<String, String>,
     graph: WorkflowNode,
     state_plan: ResolvedStatePlan,
+    session_state: crate::SessionStateFacts,
 }
 
 impl CompiledWorkflow {
@@ -24,6 +25,12 @@ impl CompiledWorkflow {
     #[must_use]
     pub fn graph(&self) -> &WorkflowNode {
         &self.graph
+    }
+
+    /// Session carriers derived from the same resolved program as the graph.
+    #[must_use]
+    pub fn session_state(&self) -> &crate::SessionStateFacts {
+        &self.session_state
     }
 
     /// Resolved state plan paired with [`Self::graph`].
@@ -79,6 +86,7 @@ pub fn compile_workflow(view: crate::WorkflowView<'_>) -> Result<CompiledWorkflo
     Ok(CompiledWorkflow {
         initial_effects,
         graph,
+        session_state: crate::session_state::classify_resolved(&state_plan),
         state_plan,
     })
 }

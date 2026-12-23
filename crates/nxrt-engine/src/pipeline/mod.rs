@@ -21,8 +21,10 @@ use nxrt_model_io::PipelineModelDirectory;
 use nxrt_model_io::Tokenizer;
 use nxrt_model_io::Value;
 mod component_cache;
+mod managed;
 mod models;
 use crate::engine::LoadOptions;
+pub(crate) use managed::ManagedPlan;
 pub(crate) use models::WorkflowModels;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -50,8 +52,8 @@ mod native_component;
 pub(crate) use native_component::native_tensor_to_value;
 #[cfg(test)]
 pub(crate) use native_component::observe_host_allocations;
-pub(crate) use native_component::value_to_native_tensor;
 pub(crate) use native_component::{NativeComponentGraph, NativeProgramSources};
+pub(crate) use native_component::{run_managed_tensor, value_to_native_tensor};
 mod encoder_source;
 mod output;
 mod row_state;
@@ -1503,32 +1505,53 @@ impl WorkflowRuntime {
             WorkflowExecutionAdmission::from_speculative(speculative.as_ref(), Some(&workflow));
         execution_admission.require_supported()?;
         let compiled_workflow = compile_tensor_workflow(&workflow)?;
+        let plan = Self::hosted_plan(
+            package_root,
+            workflow,
+            compiled_workflow,
+            decode_backend,
+            memory_strategy_plan,
+            speculative,
+            execution_admission,
+        );
+        Ok(Self {
+            plan,
+            worker: runtime_state::WorkerRuntimeState::new(session_allocation_scope),
+            backend: runtime_state::WorkerBackend::new(models, None),
+        })
+    }
+
+    fn hosted_plan(
+        package_root: std::path::PathBuf,
+        workflow: WorkflowSpec,
+        compiled_workflow: nxrt_metadata::lowering::CompiledWorkflow,
+        decode_backend: EngineDecodeBackend,
+        memory_strategy_plan: MemoryStrategyPlan,
+        speculative: Option<nxrt_metadata::SpeculativeContract>,
+        execution_admission: WorkflowExecutionAdmission,
+    ) -> Arc<runtime_state::WorkflowPlan> {
         let row_wise_outputs = workflow::workflow_row_wise_outputs(compiled_workflow.graph());
         let movable_emit_values =
             workflow::compile_movable_emit_values(compiled_workflow.graph(), &workflow);
         let fast_index = workflow::WorkflowFastIndex::build(&workflow, &compiled_workflow);
-        Ok(Self {
-            plan: Arc::new(runtime_state::WorkflowPlan {
-                dense_prefix_axes: Default::default(),
-                package_root,
-                #[cfg(feature = "workflow-test-support")]
-                provider_test_observer: None,
-                workflow,
-                compiled_workflow,
-                fast_index,
-                row_wise_outputs,
-                movable_emit_values,
-                memory_strategy_plan,
-                audio_memory: None,
-                audio_decode_limits: nxrt_preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY,
-                decode_backend,
-                execution_admission,
-                adapter_service: None,
-                preprocessing: None,
-                speculative,
-            }),
-            worker: runtime_state::WorkerRuntimeState::new(session_allocation_scope),
-            backend: runtime_state::WorkerBackend::new(models, None),
+        Arc::new(runtime_state::WorkflowPlan {
+            dense_prefix_axes: Default::default(),
+            package_root,
+            #[cfg(feature = "workflow-test-support")]
+            provider_test_observer: None,
+            workflow,
+            compiled_workflow,
+            fast_index,
+            row_wise_outputs,
+            movable_emit_values,
+            memory_strategy_plan,
+            audio_memory: None,
+            audio_decode_limits: nxrt_preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY,
+            decode_backend,
+            execution_admission,
+            adapter_service: None,
+            preprocessing: None,
+            speculative,
         })
     }
 
