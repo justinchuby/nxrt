@@ -1899,7 +1899,8 @@ fn built_in_cuda_batches_only_liveness_safe_device_pairs() -> Result<(), Box<dyn
             .build()?;
         let report = session
             .heterogeneous_placement_report()
-            .expect("mixed CUDA and CPU cover");
+            .expect("mixed CUDA and CPU cover")
+            .to_owned();
         assert!(report.contains("3 partition(s)"), "{report}");
         assert!(report.contains("ai.onnx::Sqrt"), "{report}");
         let x = Tensor::from_f32(&[2], &[-1., 1.])?;
