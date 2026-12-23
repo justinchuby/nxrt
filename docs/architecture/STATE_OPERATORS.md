@@ -1170,6 +1170,10 @@ page, even when only three rows in a 16-row page are live. With a spare
 slot, reserve one temporary snapshot for restoring that slot on failure.
 The read-only source needs no extra copy. If the pool must grow or evict
 a page, budget the replacement, displaced storage and migration separately.
+For both an aligned append and a split, reserve new backing before
+evicting a hot page. An ordinary allocation adds its grant to the pool
+after migration succeeds. A split holds the grant until the copy commits.
+Free pages retain their backing and grant for reuse until pool drop.
 These are pool payload charges. They exclude allocator and provider scratch.
 
 A mask belongs to a read. It never changes the stored history. For

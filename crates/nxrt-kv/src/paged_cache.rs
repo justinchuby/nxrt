@@ -870,16 +870,8 @@ impl PagedKvCache {
                 return Ok(page_id);
             }
 
-            let mut checkpoint = self
-                .page_table
-                .allocation_checkpoint(page_id, Device::Gpu(0))?;
-            let new_page_id =
-                self.page_table
-                    .allocate(Device::Gpu(0))
-                    .ok_or_else(|| KvError::OutOfMemory {
-                        needed: 1,
-                        available: self.page_table.free_count(Device::Gpu(0)),
-                    })?;
+            let (new_page_id, mut checkpoint) =
+                self.page_table.allocate_for_copy(Device::Gpu(0))?;
             if let Err(copy_error) = self.page_table.copy_page_for_write(page_id, new_page_id) {
                 self.page_table
                     .rollback_allocation(&mut checkpoint, new_page_id)?;
@@ -2716,6 +2708,69 @@ mod tests {
         assert_eq!(observed_drop.load(Ordering::Relaxed), 0);
         assert_eq!(ledger.used(Tier::Host), baseline);
         assert_eq!(cache.len(forked).unwrap(), 1);
+    }
+
+    #[test]
+    fn boundary_appends_charge_each_new_page_until_pool_drop() {
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+
+        // One hot slot. Each new backing needs a lasting grant, plus
+        // temporary space for the previous page's migration.
+        let bytes = 2 * 4 * size_of::<f32>() as u64;
+        let ledger = LeaseLedger::new(0, bytes * 4, 0);
+        let governor = LedgerGovernor::new(Arc::clone(&ledger));
+        let mut cache = PagedKvCache::new_leased(
+            1,
+            KvDType::F32,
+            vec![LayerTensorConfig::new(1, 4)],
+            1,
+            &governor,
+            Tier::Host,
+            HolderId::new(104),
+        )
+        .unwrap();
+        let seq = cache.create_sequence();
+        let data = small_layers([1., 2., 3., 4.]);
+        let rows = borrowed_layers(&data);
+        for count in 1..=3 {
+            cache.append_token_kv(seq, &rows).unwrap();
+            assert_eq!(cache.page_table.pool_bytes(), bytes * count);
+            assert_eq!(cache.pool_lease_bytes(), Some(bytes * count));
+            assert_eq!(ledger.used(Tier::Host), bytes * count);
+        }
+        let stats = cache.page_table.stats();
+        assert!(matches!(
+            cache.append_token_kv(seq, &rows),
+            Err(KvError::OutOfMemory { .. })
+        ));
+        assert_eq!(cache.len(seq).unwrap(), 3);
+        assert_eq!(cache.page_table.stats().hot_evictions, stats.hot_evictions);
+        assert_eq!(
+            cache.page_table.stats().allocation_failures,
+            stats.allocation_failures + 1
+        );
+        assert_eq!(cache.page_table.pool_bytes(), bytes * 3);
+        assert_eq!(ledger.used(Tier::Host), bytes * 3);
+
+        // Moving the victim separately releases its temporary credit.
+        // The last page can now be admitted without a concurrent migration.
+        cache.page_table.evict_lru_hot(None).unwrap();
+        cache.append_token_kv(seq, &rows).unwrap();
+        assert_eq!(cache.pool_lease_bytes(), Some(bytes * 4));
+        assert_eq!(ledger.used(Tier::Host), bytes * 4);
+        assert!(cache.append_token_kv(seq, &rows).is_err());
+        assert_eq!(cache.len(seq).unwrap(), 4);
+        assert_eq!(cache.page_table.pool_bytes(), bytes * 4);
+
+        // Even at the hard limit an existing free slot needs no new grant.
+        cache.remove(seq).unwrap();
+        let other = cache.create_sequence();
+        cache.append_token_kv(other, &rows).unwrap();
+        assert_eq!(cache.page_table.total_pages(), 4);
+        assert_eq!(ledger.used(Tier::Host), bytes * 4);
+        drop(cache);
+        assert_eq!(ledger.used(Tier::Host), 0);
     }
 
     #[test]
