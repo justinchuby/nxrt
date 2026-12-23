@@ -444,3 +444,100 @@ fn portable_download_index_paths_share_asset_rules_without_allowing_escape() {
         .insert(format!("sha256:{digest}"), "../outside".into());
     assert!(index.portable_reference(&reference).is_err());
 }
+
+#[test]
+fn prepared_plans_require_exact_targets_and_independent_host_approval() {
+    use onnx_model_package::{PreparedArtifact, PreparedSelection, PreparedTarget};
+    let dir = scratch("prepared-target");
+    let target = PreparedTarget {
+        graph: "graph-1".into(),
+        weights: "weights-1".into(),
+        semantics: "full-attention-v1".into(),
+        provider_abi: "ep-1".into(),
+        compiler_abi: "compiler-1".into(),
+        runtime_abi: "runtime-1".into(),
+        device: "target-1".into(),
+        precision: "fp32".into(),
+        shape: "1x16".into(),
+        capacity: "64".into(),
+        options: "default".into(),
+    };
+    let candidate = PreparedArtifact {
+        target: target.clone(),
+        file: "compiled.bin".into(),
+    };
+    let manifest = |plans: Vec<PreparedArtifact>| {
+        let doc = serde_json::json!({"schema_version":"1.0","components":{"model":{
+            "component_name":"model","variants":{"portable":{"variant_directory":"cpu",
+            "executor_info":{"nxrt":{"model_file":"model.onnx","prepared_v1":plans}}}}
+        }}});
+        write(&dir.join("manifest.json"), &doc.to_string());
+        ModelPackage::open(&dir).unwrap()
+    };
+    write(&dir.join("cpu/model.onnx"), "portable");
+    let select = |p: &ModelPackage| p.select("model", &SelectionRequest::default()).unwrap();
+    let package = manifest(vec![candidate.clone()]);
+    let index = package
+        .select_index("model", &SelectionRequest::default())
+        .unwrap();
+    assert!(
+        package.validate().is_err(),
+        "full validation needs even unselected files"
+    );
+    let original = serde_json::to_value(&target).unwrap();
+    for key in original.as_object().unwrap().keys() {
+        let mut edited = original.clone();
+        edited[key] = "incompatible".into();
+        let other = serde_json::from_value(edited).unwrap();
+        assert_eq!(
+            index
+                .load_prepared(&other, 4, |_, _| panic!("unmatched plan read"))
+                .unwrap(),
+            PreparedSelection::Incompatible,
+            "{key}"
+        );
+    }
+    assert_eq!(fs::read(select(&package).model_path).unwrap(), b"portable");
+    assert!(
+        index.load_prepared(&target, 4, |_, _| true).is_err(),
+        "selected file missing"
+    );
+    let path = dir.join("cpu/compiled.bin");
+    write(&path, "plan");
+    package.validate().unwrap();
+    assert!(
+        index
+            .load_prepared(&target, 3, |_, _| panic!("oversized artifact offered"))
+            .is_err()
+    );
+    let verify = |profile: &PreparedTarget, bytes: &[u8]| *profile == target && bytes == b"plan";
+    let admitted = index.load_prepared(&target, 4, verify).unwrap();
+    write(&path, "oops");
+    assert_eq!(admitted, PreparedSelection::Admitted(b"plan".to_vec()));
+    assert!(
+        index
+            .load_prepared(&target, 4, verify)
+            .unwrap_err()
+            .to_string()
+            .contains("host rejected")
+    );
+    let duplicated = manifest(vec![candidate.clone(), candidate]);
+    let index = duplicated
+        .select_index("model", &SelectionRequest::default())
+        .unwrap();
+    assert!(
+        index
+            .load_prepared(&target, 4, verify)
+            .unwrap_err()
+            .to_string()
+            .contains("ambiguous")
+    );
+    let empty = manifest(vec![]);
+    let index = empty
+        .select_index("model", &SelectionRequest::default())
+        .unwrap();
+    assert_eq!(
+        index.load_prepared(&target, 4, verify).unwrap(),
+        PreparedSelection::Absent
+    );
+}

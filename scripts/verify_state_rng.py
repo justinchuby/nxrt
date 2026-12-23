@@ -1,0 +1,56 @@
+"""Check the portable Mobius Philox example with stock ONNX and known raw blocks."""
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+import onnx
+from onnx.reference import ReferenceEvaluator
+
+from verify_state_kv import backend_case
+
+
+def verify(path: Path, vectors: Path | None) -> None:
+    model = onnx.load(path)
+    assert {op.domain: op.version for op in model.opset_import} == {"": 29}
+    assert all(not n.domain and not n.op_type.startswith("Random") for n in model.graph.node)
+    onnx.checker.check_model(model, full_check=True)
+    inferred = onnx.shape_inference.infer_shapes(model, check_type=True, strict_mode=True)
+    runner = ReferenceEvaluator(inferred)
+    if vectors:
+        target = vectors / "test_philox_block"
+        target.mkdir(parents=True, exist_ok=True)
+        onnx.save(model, target / "model.onnx")
+
+    # Random123 Philox4x32-10 zero and all-ones vectors, plus the second
+    # block of stream zero. The counter occupies only the first two words.
+    limit = (1 << 32) - 1
+    for index, (words, block, successor) in enumerate((
+        ([0] * 6, [0x6627E8D5, 0xE169C58D, 0xBC57AC4C, 0x9B00DBD8], [1, 0] + [0] * 4),
+        ([1] + [0] * 5, [0xF8E4CCA4, 0x5CB200DB, 0xB1A574EB, 0x097EFF67], [2, 0] + [0] * 4),
+        ([limit] * 6, [0x408F276D, 0x41C83B0E, 0xA20BC7C6, 0x6D5451FD], [0, 0] + [limit] * 4),
+    )):
+        feeds = {"state": np.array(words, dtype=np.uint32)}
+        raw, uniform, normal, state = runner.run(None, feeds)
+        expected = np.array(block, dtype=np.uint32)
+        next_state = np.array(successor, dtype=np.uint32)
+        unit = ((expected >> 8) / 2**24).astype(np.float32)
+        mid = ((expected >> 9) + 0.5) / 2**23
+        radius = np.sqrt(-2 * np.log(mid[::2]))
+        angle = 2 * np.pi * mid[1::2]
+        gaussian = np.column_stack((radius * np.cos(angle), radius * np.sin(angle)))
+        gaussian = gaussian.ravel().astype(np.float32)
+        for actual, want in ((raw, expected), (uniform, unit), (state, next_state)):
+            np.testing.assert_array_equal(actual, want, strict=True)
+        np.testing.assert_allclose(normal, gaussian, atol=2e-6, rtol=2e-6, strict=True)
+        if vectors:
+            backend_case(target, model, index, feeds, [expected, unit, gaussian, next_state])
+    print("Philox4x32-10 passed 3 blocks including wraparound")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", type=Path)
+    parser.add_argument("--vectors", type=Path, help="write optional ONNX backend test cases")
+    args = parser.parse_args()
+    verify(args.model, args.vectors)

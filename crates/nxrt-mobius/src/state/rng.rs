@@ -1,4 +1,4 @@
-//! Portable Philox4x32-10 raw blocks, with no hidden generator or seed-only ONNX ops.
+//! Portable Philox4x32-10 blocks and FP32 distribution transforms.
 use super::{Edge, Port, group, invalid};
 use crate::{
     Result,
@@ -184,5 +184,61 @@ impl OpBuilder<'_> {
             }
         }
         Ok((words(self, &counter)?, RngState(state.0.successor([next]))))
+    }
+
+    /// Four FP32 values in [0,1) using the high 24 bits of each Philox lane.
+    /// Consumes exactly one block. Slicing the output discards unused lanes.
+    pub fn rng_uniform_block(&mut self, state: &RngState) -> Result<(Value, RngState)> {
+        let (raw, next) = self.rng_draw_block(state)?;
+        let bits = self.cast(&raw, DataType::Uint64)?;
+        let shift = scalar(self, 8)?;
+        let top = high(self, &bits, &shift)?;
+        let values = self.cast(&top, DataType::Float32)?;
+        let unit = self.onnx(
+            "Mul",
+            &[(&values).into(), Input::F32(1.0 / 16_777_216.0)],
+            &[],
+        )?;
+        Ok((unit, next))
+    }
+
+    /// Four standard normal FP32 samples, one block, no retained variates.
+    /// Box-Muller uses adjacent lanes as radius and angle. Transcendentals
+    /// may differ in the last bits across providers. State advance is exact.
+    pub fn rng_normal_block(&mut self, state: &RngState) -> Result<(Value, RngState)> {
+        let (raw, next) = self.rng_draw_block(state)?;
+        let bits = self.cast(&raw, DataType::Uint64)?;
+        let shift = scalar(self, 9)?;
+        let top = high(self, &bits, &shift)?;
+        let values = self.cast(&top, DataType::Float32)?;
+        // All 23-bit bin midpoints are exact in FP32 and strictly inside
+        // (0,1), including the first and last bin. No rejection or log(0).
+        let mid = self.onnx("Add", &[(&values).into(), Input::F32(0.5)], &[])?;
+        let u = self.onnx("Mul", &[(&mid).into(), Input::F32(1.0 / 8_388_608.0)], &[])?;
+        let r = self.onnx("Gather", &[(&u).into(), Input::Ints(&[0, 2])], &[])?;
+        let theta = self.onnx("Gather", &[(&u).into(), Input::Ints(&[1, 3])], &[])?;
+        let log = self.unary("Log", &r)?;
+        let squared = self.onnx("Mul", &[(&log).into(), Input::F32(-2.)], &[])?;
+        let radius = self.unary("Sqrt", &squared)?;
+        let angle = self.onnx(
+            "Mul",
+            &[(&theta).into(), Input::F32(std::f32::consts::TAU)],
+            &[],
+        )?;
+        let cos = self.unary("Cos", &angle)?;
+        let sin = self.unary("Sin", &angle)?;
+        let x = self.mul(&radius, &cos)?;
+        let y = self.mul(&radius, &sin)?;
+        let parts = self.onnx(
+            "Concat",
+            &[(&x).into(), (&y).into()],
+            &[("axis", Attribute::Int(0))],
+        )?;
+        let samples = self.onnx(
+            "Gather",
+            &[(&parts).into(), Input::Ints(&[0, 2, 1, 3])],
+            &[],
+        )?;
+        Ok((samples, next))
     }
 }

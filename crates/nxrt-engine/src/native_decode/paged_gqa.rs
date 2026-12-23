@@ -686,6 +686,33 @@ pub(super) fn paged_gqa_decode_step_with_sinks(
         debug_assert_eq!(appended, past_len + t);
     }
 
+    read_paged_gqa(
+        cache,
+        seq,
+        cfg,
+        q,
+        q_seq,
+        past_len,
+        sink_tokens,
+        out,
+        &mut key_row[..d],
+    )
+}
+
+/// A read never appends. Multiple readers of a staged successor share its pages.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn read_paged_gqa(
+    cache: &PagedKvCache,
+    seq: SequenceId,
+    cfg: &PagedGqaConfig,
+    q: &[f32],
+    q_seq: usize,
+    past_len: usize,
+    sink_tokens: usize,
+    out: &mut [f32],
+    scratch: &mut [f32],
+) -> Result<()> {
+    let d = cfg.head_dim;
     // Attend: each query row reads its KV window straight from the pages.
     let group = cfg.group();
     for qh in 0..cfg.num_heads {
@@ -721,7 +748,7 @@ pub(super) fn paged_gqa_decode_step_with_sinks(
                 // agreement.
                 None,
                 out_row,
-                &mut key_row[..d],
+                scratch,
             )?;
         }
     }
