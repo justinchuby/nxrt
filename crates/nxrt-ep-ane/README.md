@@ -97,8 +97,14 @@ use FP16 arithmetic and range, so their rounding can differ from BF16.
 It supports last-axis RMSNormalization and depthwise CausalConvWithState
 with optional bias, history, SiLU and a raw input history output.
 
-Single-output
-inference Dropout supports the legacy ratio attribute at opsets 7–11
+RotaryEmbedding supports packed and head-major inputs with per-token
+sine and cosine tables, including partial and interleaved rotation. Static
+rank-two Gather indices select rows or columns from immutable matrices at
+compile time. Grouped Attention accepts explicit zero softcap and internal
+FP16 or BF16 projections with matching operand types. Positive softcap and
+runtime position IDs remain unsupported.
+
+Single-output inference Dropout supports the legacy ratio attribute at opsets 7–11
 and an optional immutable scalar ratio input at opset 12 and later.
 Training and non-spatial normalization are excluded.
 

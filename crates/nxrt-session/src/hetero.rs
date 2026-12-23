@@ -37,7 +37,7 @@
 //! dynamic boundary shapes, partition-level CUDA-graph capture, and multi-GPU
 //! peer copies fail closed before execution.
 
-use nxrt_cost_model::PlacementCostModel;
+use nxrt_cost_model::{Cost, PlacementCostModel};
 use nxrt_loader::OnnxLoadLimits;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1095,12 +1095,24 @@ pub struct HostRegionOffers {
     limits: OnnxLoadLimits,
 }
 
-type RankedHostCover = (Option<std::time::Duration>, HeterogeneousPlan);
+struct RankedHostCover {
+    plan: HeterogeneousPlan,
+    estimated_cost: Option<Cost>,
+}
+
+impl RankedHostCover {
+    fn comparable_time(&self) -> Option<std::time::Duration> {
+        self.estimated_cost
+            .filter(|cost| !cost.is_lower_bound)
+            .map(|cost| cost.time)
+    }
+}
 
 /// An admitted Host cover and the exact source, weights and providers that
 /// issued its offers. Its execution plan is inspectable but not mutable.
 pub struct SelectedHostCover {
     plan: HeterogeneousPlan,
+    estimated_cost: Option<Cost>,
     weights: Arc<WeightStore>,
     providers: Vec<ProviderPlacement>,
     limits: OnnxLoadLimits,
@@ -1119,6 +1131,13 @@ impl std::fmt::Debug for SelectedHostCover {
 impl SelectedHostCover {
     pub fn plan(&self) -> &HeterogeneousPlan {
         &self.plan
+    }
+
+    /// Cost of the selected lowered work and planned boundary copies, not
+    /// measured latency or admitted storage. Unknown work or rates return
+    /// `None`; lower bounds are retained but cannot displace priority.
+    pub fn estimated_cost(&self) -> Option<Cost> {
+        self.estimated_cost
     }
 
     /// Compile the selected offers once into a reusable Native session.
@@ -1252,7 +1271,7 @@ impl HostRegionOffers {
             self.consider_cover(&planner, &mut best, candidate)
                 .map_err(context)?;
         }
-        let (_, plan) = best.ok_or_else(|| match first_decline {
+        let selected = best.ok_or_else(|| match first_decline {
             Some((index, reason)) => SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
                     "no complete Host cover satisfies the placement constraints; alternative #{index}: {reason}. Supply compatible whole offers or relax the constraints"
@@ -1262,15 +1281,15 @@ impl HostRegionOffers {
                 "Host cover comparison requires at least one complete cover in provider priority order".into(),
             ),
         })?;
-        Ok(self.bind_plan(plan))
+        Ok(self.bind_plan(selected))
     }
 
     /// Search this snapshot for complete covers, keeping each offer intact.
     /// At each uncovered source node, try offers in provider and discovery
     /// order. Search allows one trial per source node plus a bounded number
     /// of additional trials, including overlapping offers. A result is not a
-    /// proof of global optimality. An unpriced first admitted cover ends the
-    /// search because priority cannot be displaced.
+    /// proof of global optimality. A first admitted cover with unknown or
+    /// lower-bound cost ends the search because priority cannot be displaced.
     ///
     /// `admit_resources` checks memory and residency on a complete plan before
     /// it is priced. It must not compile, mutate providers, or reserve resources
@@ -1340,8 +1359,10 @@ impl HostRegionOffers {
             if admit_resources(&candidate)? {
                 self.consider_cover(&planner, &mut best, candidate)?;
             }
-            // An unpriced priority winner can never be displaced.
-            Ok(!matches!(best, Some((None, _))))
+            // An unpriced or lower-bound winner can never be displaced.
+            Ok(best
+                .as_ref()
+                .is_none_or(|winner| winner.comparable_time().is_some()))
         })?;
         if limit_reached {
             tracing::debug!(
@@ -1349,7 +1370,7 @@ impl HostRegionOffers {
                 "Host cover search reached its trial limit"
             );
         }
-        best.map(|(_, plan)| self.bind_plan(plan)).ok_or_else(|| {
+        best.map(|selected| self.bind_plan(selected)).ok_or_else(|| {
             let reason = if limit_reached { "within its trial limit" } else { "from the available offers" };
             SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
@@ -1374,23 +1395,32 @@ impl HostRegionOffers {
         best: &mut Option<RankedHostCover>,
         candidate: HeterogeneousPlan,
     ) -> Result<()> {
-        if matches!(best, Some((None, _))) {
+        if best
+            .as_ref()
+            .is_some_and(|winner| winner.comparable_time().is_none())
+        {
             return Ok(());
         }
-        let time = planner
-            .estimate_lowered_cover(&self.source, &candidate)?
-            .filter(|cost| !cost.is_lower_bound)
-            .map(|cost| cost.time);
-        if best.as_ref().is_none_or(|(best_time, _)| {
-            time.zip(*best_time)
+        let candidate = RankedHostCover {
+            estimated_cost: planner.estimate_lowered_cover(&self.source, &candidate)?,
+            plan: candidate,
+        };
+        if best.as_ref().is_none_or(|winner| {
+            candidate
+                .comparable_time()
+                .zip(winner.comparable_time())
                 .is_some_and(|(new, current)| new < current)
         }) {
-            *best = Some((time, candidate));
+            *best = Some(candidate);
         }
         Ok(())
     }
 
-    fn bind_plan(&self, mut plan: HeterogeneousPlan) -> SelectedHostCover {
+    fn bind_plan(&self, selected: RankedHostCover) -> SelectedHostCover {
+        let RankedHostCover {
+            mut plan,
+            estimated_cost,
+        } = selected;
         plan.host_model_path = self.model_path.clone();
         plan.host_offer_weights = Some(Arc::downgrade(&self.weights));
         let selected_eps: HashSet<_> = plan
@@ -1400,6 +1430,7 @@ impl HostRegionOffers {
             .collect();
         SelectedHostCover {
             plan,
+            estimated_cost,
             weights: self.weights.clone(),
             providers: self
                 .candidates
