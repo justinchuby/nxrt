@@ -97,19 +97,16 @@ suffix or reset to zero without moving buffers. It cannot restore discarded
 rows or recover a quarantined stream.
 
 For an admitted session call
-`session.execution_lane().bind_fixed_append([("pk", "nk"), ("pv", "nv")], 2)`
-with the actual state port names and maximum query width. Supply only ordinary
-inputs to `lane.run(RegionInputs::Tensors(...))`. The two private graph outputs
-are `None` in their original positions. A single compiled region can bind a
-symbolic query width. A mixed cover currently requires one static Device
-writer with exclusive external state inputs and terminal state outputs.
-Other inputs may come from the caller or a completed Host region. The
-writer uses the same planned uploads as ordinary execution. Its fenced Y
-readback can feed Host regions and graph outputs together.
-The session commits the new prefix only after every downstream region and
-output conversion succeeds. An ordinary downstream error leaves the old
-prefix valid for retry. Use `lane.truncate(rows)` for partial acceptance or
-`lane.truncate(0)` to reset.
+`session.execution_lane().bind_fixed_append(&[[("pk", "nk"), ("pv", "nv")]], 2)`
+with one key/value pair group per Device writer and the maximum query width.
+Supply only ordinary inputs to `lane.run(RegionInputs::Tensors(...))`.
+Private outputs remain `None` in graph order. A whole compiled region can
+bind a symbolic query width. A mixed cover requires static Device writers
+with exclusive external state inputs and terminal state outputs. Other
+inputs may come from the caller or a stateless Host region. Each writer
+needs its own fresh uploads. Its fenced Y readback can feed Host regions
+and graph outputs together. See [mixed state publication](HETEROGENEOUS_PLACEMENT.md#fixed-device-append)
+for multiple writers, retry and truncation.
 
 Use `configured_cuda_fixed_pair_appends_across_widths` in the command below
 to compare against `configured_cuda_fixed_pair_replays_flash_width_transition`.
@@ -256,8 +253,13 @@ The eight balanced samples per arm time synchronous calls through output
 publication and drop, not individual GPU kernels. A final repeat exposes
 drift. The paired warm recapture/no-record runs time the whole invocation
 following retirement, not recording alone. Report the ledger's retained
-Device bytes separately from driver overhead or peak memory. This probe does
-not justify enabling capture by default for a model.
+Device bytes separately from driver overhead or peak memory. The default
+retained lane tries capture once after warming a single certified eager
+batch that covers all Device work. This probe does not justify extending
+that default to larger cuts or generalizing the timings to models.
+Use `SessionExecutionLane::enable_fixed_sequence_reuse()` before recording
+to keep these bindings without capture. Lane policy is separate from the
+decoder-level setting above.
 
 On one NVIDIA H200 (driver 580.196.07, CUDA 13.5.79), the release
 probe on runtime revision `282954ddf` gave the following synchronous

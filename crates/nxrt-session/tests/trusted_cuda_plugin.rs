@@ -1130,7 +1130,7 @@ fn check_configured_fixed_pair_replay(
         let y = out_slot("y");
         let mut lane = gpu
             .execution_lane()
-            .bind_fixed_append([("pk", "nk"), ("pv", "nv")], 2)?;
+            .bind_fixed_append(&[[("pk", "nk"), ("pv", "nv")]], 2)?;
         for (step, (uk, uv, q, position, expected)) in session_checks.into_iter().enumerate() {
             if step == 2 {
                 lane.truncate(1)?;
@@ -2236,14 +2236,16 @@ fn mixed_cuda_replay_refills_from_published_host_output() -> Result<(), Box<dyn 
     assert_eq!(plan.transfers[0].value, a);
     let baseline = ledger.used(nxrt_memory_api::Tier::Device);
     let mut lane = session.execution_lane();
-    lane.enable_fixed_sequence_capture()?;
     let mut snapshots = Vec::new();
-    for values in [[-3., 1.], [2., -4.], [-7., -2.]] {
+    for (round, values) in [[-3., 1.], [2., -4.], [-7., -2.]].into_iter().enumerate() {
         let x = Tensor::from_f32(&[2], &values)?;
         let feeds = [("x", &x)];
         let expected = cpu.run(&feeds)?;
         let outputs = lane.run(&feeds)?;
-        assert_eq!(lane.captured_device_sequence_count(), 1);
+        assert_eq!(
+            lane.captured_device_sequence_count(),
+            usize::from(round > 0)
+        );
         assert_eq!(outputs[0].to_vec_f32(), expected[0].to_vec_f32());
         assert_eq!(outputs[1].to_vec_f32(), expected[1].to_vec_f32());
         snapshots.push(outputs);
@@ -2283,15 +2285,16 @@ fn mixed_cuda_independent_host_runs_before_eager_and_replay_fences()
                 && entry.args.as_ref().unwrap()["calls"].as_u64() == Some(2)
         }));
         let retained = ledger.used(nxrt_memory_api::Tier::Device);
-        lane.enable_fixed_sequence_capture()?;
-        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), retained);
-        assert_eq!(lane.captured_device_sequence_count(), 0);
         assert!(
             !lane.request_fixed_sequence_recapture(0)?,
             "initial recording is already scheduled"
         );
-        assert_eq!(lane.run(&[("x", &input)])?[1].to_vec_f32(), [0., 2.]);
+        let changed = Tensor::from_f32(&[2], &[3., -2.])?;
+        assert_eq!(lane.run(&[("x", &changed)])?[1].to_vec_f32(), [3., 0.]);
         assert_eq!(lane.captured_device_sequence_count(), 1);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), retained);
+        lane.enable_fixed_sequence_capture()?;
+        assert_eq!(lane.run(&[("x", &input)])?[1].to_vec_f32(), [0., 2.]);
     }
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), baseline);
     let (trace, events) = nxrt_tracer::TraceContext::in_memory();
@@ -2769,7 +2772,7 @@ fn selected_mixed_cuda_lane_retains_early_released_private_bindings()
     for (public_intermediate, public_tail, late_reader, recorded_calls) in [
         (true, true, None, 3),
         (false, true, None, 3),
-        (false, false, None, 0), // The tail needs an eager Host readback and reads Tanh.
+        (false, false, None, 3), // The private tail has a planned Host mirror.
         (true, true, Some("x"), 0),
         (false, true, Some("sigmoid"), 0),
     ] {
@@ -2917,11 +2920,11 @@ fn selected_mixed_cuda_lane_retains_early_released_private_bindings()
                 .filter(|event| event.name == "session.captured_device_readback")
                 .count(),
             if captured {
-                2 * (1 + usize::from(public_intermediate) + usize::from(public_tail))
+                2 * (2 + usize::from(public_intermediate))
             } else {
                 0
             },
-            "only captured public Device outputs are read back, reusing the planned Host mirror"
+            "read back public outputs and the Host consumer's tail once per run"
         );
         if !public_intermediate && recorded_calls == 3 {
             assert!(ledger.used(Tier::Device) > baseline);

@@ -84,13 +84,25 @@ fn circular_kv_keeps_physical_presents_and_rotates_only_visibility() -> Result<(
             .to_string()
             .contains("linear storage")
     );
+    let old = op.kv_indexed_attention(&q, &ring, window, Some(&mask))?;
     let next = op.kv_indexed_update(&ring, &k, &v, &start)?;
     let read = op.kv_indexed_attention(&q, &next, window, Some(&mask))?;
     let all = op.kv_indexed_attention(&q, &next, window, None)?;
     g.output("read", &read)?;
     g.output("all", &all)?;
     g.kv_output(&ring, &next)?;
-    let artifact = g.finish_component()?;
+    g.output("old", &old)?;
+    let explicit = g.finish_component_with_encoding(StateEncoding::ExperimentalV1)?;
+    let weights = Arc::new(WeightStore::new());
+    let cpu = || InferenceSession::builder().device(DevicePreference::Cpu);
+    let mut typed = cpu()
+        .build_state_graph(explicit.graph().clone(), weights.clone())
+        .unwrap();
+    let (artifact, _) = explicit.expand_kv()?;
+    let feedback = artifact.kv_feedback()?;
+    let mut recognized = cpu()
+        .build_kv_graph(artifact.graph().clone(), weights, &feedback)
+        .unwrap();
     assert_eq!(
         artifact.state_groups()[0].update,
         Some(StateUpdate::Replace)
@@ -129,19 +141,27 @@ fn circular_kv_keeps_physical_presents_and_rotates_only_visibility() -> Result<(
                     offsets: [i64; 4],
                     origins: [i64; 4],
                     lengths: [i64; 4]| {
-        session
-            .run(&[
-                ("past_state.0.key", pk),
-                ("past_state.0.value", pv),
-                ("q", &query),
-                ("k", &float(&[4, 1, delta.len() / 4, 1], delta)),
-                ("v", &float(&[4, 1, delta.len() / 4, 2], &pairs(delta))),
-                ("start", &int(&[4], &offsets)),
-                ("oldest", &int(&[4], &origins)),
-                ("valid", &int(&[4], &lengths)),
-                ("mask", &mask),
-            ])
-            .unwrap()
+        let inputs = [
+            ("past_state.0.key", pk),
+            ("past_state.0.value", pv),
+            ("q", &query),
+            ("k", &float(&[4, 1, delta.len() / 4, 1], delta)),
+            ("v", &float(&[4, 1, delta.len() / 4, 2], &pairs(delta))),
+            ("start", &int(&[4], &offsets)),
+            ("oldest", &int(&[4], &origins)),
+            ("valid", &int(&[4], &lengths)),
+            ("mask", &mask),
+        ];
+        let expected = session.run(&inputs).unwrap();
+        for guarded in [&mut typed, &mut recognized] {
+            let actual = guarded.run(&inputs).unwrap();
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(&expected) {
+                assert_eq!(a.shape, b.shape);
+                assert_eq!(a.as_bytes(), b.as_bytes());
+            }
+        }
+        expected
     };
     let first = step(
         &pk,
@@ -152,6 +172,10 @@ fn circular_kv_keeps_physical_presents_and_rotates_only_visibility() -> Result<(
         [2, 3, 2, 3],
     );
     let physical = [21., 2., 20., 4., 30., 31., 7., 40., 41., 50., 51., 12.];
+    assert_eq!(
+        first[4].to_vec_f32(),
+        pairs(&[3., 1., 4., 5.5, 8., 9., 12., 10.5])
+    );
     assert_eq!(first[2].to_vec_f32(), physical);
     assert_eq!(first[3].to_vec_f32(), pairs(&physical));
     assert_eq!(
@@ -192,5 +216,181 @@ fn circular_kv_keeps_physical_presents_and_rotates_only_visibility() -> Result<(
     );
     assert_eq!(first[3].to_vec_f32(), pairs(&physical));
     assert_eq!(pv.to_vec_f32(), pairs(&cache));
+    Ok(())
+}
+
+fn bank_graph(mode: IndexedMode, encoding: StateEncoding) -> Result<ComponentArtifact> {
+    let mut g = builder();
+    let spec = KvSpec {
+        batch: 2.into(),
+        capacity: nz(3),
+        value_width: nz(2),
+        ..spec()
+    };
+    let bank = g.indexed_kv_input(
+        "bank",
+        0,
+        match mode {
+            IndexedMode::Linear => spec.into(),
+            IndexedMode::Circular => spec.circular_slots(),
+        },
+        StateAliasing::Forbidden,
+    )?;
+    let t = g.symbol("t")?;
+    let key = g.input(
+        "k",
+        DataType::Float32,
+        vec![2.into(), 1.into(), t, 1.into()],
+    )?;
+    let value = g.input(
+        "v",
+        DataType::Float32,
+        vec![2.into(), 1.into(), t, 2.into()],
+    )?;
+    let start = g.input("start", DataType::Int64, vec![2.into()])?;
+    let next = g.ops().kv_indexed_update(&bank, &key, &value, &start)?;
+    g.kv_output(&bank, &next)?;
+    g.finish_component_with_encoding(encoding)
+}
+
+#[test]
+fn indexed_writes_roundtrip_and_guard_each_lane_on_every_call() -> Result<()> {
+    use nxrt_ir::state::{KvRowRegion, recognize_kv};
+    for mode in [IndexedMode::Linear, IndexedMode::Circular] {
+        let explicit = bank_graph(mode, StateEncoding::ExperimentalV1)?;
+        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(explicit.graph())).unwrap();
+        let loaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+        let portable = bank_graph(mode, StateEncoding::Portable)?;
+        let feedback = portable.kv_feedback()?;
+        assert_eq!(feedback.len(), 1);
+        assert_eq!(feedback[0].capacity.get(), 3);
+        assert!(KvRowRegion::probe(&loaded, None).unwrap().is_none());
+        assert!(
+            KvRowRegion::probe(portable.graph(), Some(feedback[0]))
+                .unwrap()
+                .is_none()
+        );
+        let plan = recognize_kv(portable.graph(), &feedback).unwrap();
+        assert!(
+            matches!(plan.operations(), [KvOp::Import {..}, KvOp::Update {write: KvWrite::Indexed {mode: m,..},..}] if *m == mode)
+        );
+        let cpu = || InferenceSession::builder().device(DevicePreference::Cpu);
+        let weights = Arc::new(WeightStore::new());
+        let (expanded, _) = explicit.expand_kv()?;
+        let mut sessions = [
+            cpu().build_state_graph(loaded, weights.clone()).unwrap(),
+            cpu()
+                .build_kv_graph(portable.into_parts().0, weights.clone(), &feedback)
+                .unwrap(),
+            cpu()
+                .build_kv_graph(expanded.graph().clone(), weights, &expanded.kv_feedback()?)
+                .unwrap(),
+        ];
+        let pk = float(&[2, 1, 3, 1], &[1., 2., 3., 4., 5., 6.]);
+        let pairs = |v: &[f32]| v.iter().flat_map(|&x| [x, -x]).collect::<Vec<_>>();
+        let pv = float(&[2, 1, 3, 2], &pairs(&pk.to_vec_f32()));
+        let k = float(&[2, 1, 2, 1], &[7., 8., 9., 10.]);
+        let v = float(&[2, 1, 2, 2], &pairs(&k.to_vec_f32()));
+        for s in &mut sessions {
+            let mut run = |offsets: [i64; 2]| {
+                s.run(&[
+                    ("past_state.0.key", &pk),
+                    ("past_state.0.value", &pv),
+                    ("k", &k),
+                    ("v", &v),
+                    ("start", &int(&[2], &offsets)),
+                ])
+                .map_err(|e| e.to_string())
+            };
+            let first = run([0, 1]).unwrap();
+            assert_eq!(first[0].to_vec_f32(), [7., 8., 3., 4., 9., 10.]);
+            // Same shape and dtype. Only the last write address changed.
+            let bad = if mode == IndexedMode::Linear { 2 } else { -1 };
+            let err = run([0, bad]).unwrap_err();
+            assert!(err.contains("KVUpdate") && err.contains("lane 1"), "{err}");
+            let (offsets, expected) = match mode {
+                IndexedMode::Linear => ([1, 0], [1., 7., 8., 9., 10., 6.]),
+                IndexedMode::Circular => ([2, i64::MAX], [8., 2., 7., 4., 9., 10.]),
+            };
+            let next = run(offsets).unwrap();
+            assert_eq!(next[0].to_vec_f32(), expected);
+            assert_eq!(next[1].to_vec_f32(), pairs(&expected));
+            assert_eq!(pk.to_vec_f32(), [1., 2., 3., 4., 5., 6.]);
+            assert_eq!(first[0].to_vec_f32(), [7., 8., 3., 4., 9., 10.]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn indexed_recognition_requires_exact_paired_writes_and_a_full_bank() -> Result<()> {
+    use nxrt_ir::state::{inspect_kv, recognize_kv};
+    let portable = bank_graph(IndexedMode::Linear, StateEncoding::Portable)?;
+    let [f] = portable.kv_feedback()?[..] else {
+        panic!("one bank")
+    };
+    let graph = portable.graph();
+    let [a, b] = f.present.map(|id| graph.value(id).producer().unwrap());
+    let mut canonical = graph.clone();
+    canonical.node_mut(a).attributes_mut().clear();
+    canonical
+        .node_mut(b)
+        .attributes_mut()
+        .insert("axis".into(), Attribute::Int(-2));
+    assert!(recognize_kv(&canonical, &[f]).is_some());
+    for capacity in [2, 4] {
+        assert!(
+            recognize_kv(
+                graph,
+                &[nxrt_ir::state::KvFeedback {
+                    capacity: nz(capacity),
+                    ..f
+                }]
+            )
+            .is_none()
+        );
+    }
+    for (key, attr) in [
+        ("axis", Attribute::Int(1)),
+        ("mode", Attribute::String(b"circular".to_vec())),
+        ("other", Attribute::Int(1)),
+    ] {
+        let mut wrong = graph.clone();
+        wrong.node_mut(a).attributes_mut().insert(key.into(), attr);
+        assert!(recognize_kv(&wrong, &[f]).is_none());
+    }
+    let mut wrong = graph.clone();
+    let other = wrong.create_value(DataType::Int64, vec![2.into()]);
+    wrong.value_mut(other).set_name(Some("other".into()));
+    wrong.add_input(other);
+    let mut scatter = wrong.node(a).clone();
+    scatter.set_input(2, Some(other));
+    wrong.replace_node(a, scatter);
+    assert!(recognize_kv(&wrong, &[f]).is_none());
+    let explicit = bank_graph(IndexedMode::Circular, StateEncoding::ExperimentalV1)?;
+    let graph = explicit.graph();
+    let id = graph
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "KVUpdate")
+        .unwrap()
+        .id();
+    let start = graph.node(id).inputs()[3].unwrap();
+    let mut wrong = graph.clone();
+    wrong.value_mut(start).set_dtype(DataType::Int32);
+    assert!(inspect_kv(&wrong).unwrap_err().contains("Int64"));
+    let mut wrong = graph.clone();
+    wrong.value_mut(start).set_dim(0, 1.into());
+    assert!(inspect_kv(&wrong).unwrap_err().contains("offset per lane"));
+    let mut wrong = graph.clone();
+    wrong
+        .node_mut(id)
+        .attributes_mut()
+        .insert("mode".into(), Attribute::String(b"append".to_vec()));
+    assert!(
+        inspect_kv(&wrong)
+            .unwrap_err()
+            .contains("linear or circular")
+    );
     Ok(())
 }

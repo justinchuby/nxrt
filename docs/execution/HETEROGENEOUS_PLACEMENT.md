@@ -335,6 +335,38 @@ separate next-state tensor with `output_host` and commit it only after success.
 An optimization that copies a smaller interval cannot authorize rollback.
 That requires an explicit write-range guarantee across success and failure.
 
+### Fixed Device append
+
+For two static writers separated by a stateless Host region, bind both on
+the same session lane. The group order is independent of execution order.
+
+```rust
+let mut lane = session.execution_lane().bind_fixed_append(
+    &[
+        [("past_k0", "k0"), ("past_v0", "v0")],
+        [("past_k1", "k1"), ("past_v1", "v1")],
+    ],
+    1,
+)?;
+let outputs = lane.run(RegionInputs::Tensors(&feeds))?;
+```
+
+Each compiled Device writer must authorize private, in-place updates of
+both buffers. Omit past tensors from the feeds. Each writer checks its own
+positions against its committed length. Supply the same contiguous range to
+each. The lane rejects uncovered writers, shared Device inputs (including a
+single positions port planned for reuse), and unknown or mutable Native
+state. It never duplicates a planned upload or inserts an extra Host bridge.
+
+Only after all regions, fences and output conversions succeed does the
+lane publish a common prefix. A failed step can leave bytes in the private
+suffix. Retry at the previous committed length to overwrite them.
+`lane.truncate(rows)` checks every writer before discarding a suffix.
+Zero starts a new request. Unconfirmed completion quarantines the affected
+writer and prevents reuse of the group.
+
+### Region inputs and transfers
+
 Once the regions are ordered, preparation resolves each input to the
 caller's current input, a resident value, or a planned transfer. Only the
 first consumer on a destination requests a copy. A shared Host edge keeps
@@ -440,16 +472,20 @@ the copy path. Caller inputs and initializers retain their original owners.
 - Retained lanes automatically reuse fixed bindings when one eligible
   certified eager batch already contains all Device work. This doesn't
   lengthen the eager submission or allocate a second set of ports.
+  The first successful run warms those bindings. The next valid run attempts
+  graph capture once; a clean backend decline keeps prepared eager dispatch.
+  The recording call runs a fenced warmup before recording and defers
+  independent Host work. Later replays can overlap that work again.
   Other plans keep liveness-scheduled eager dispatch. A one-shot session run
   doesn't retain these bindings. Use `disable_fixed_sequences` on a lane to
   force ordinary eager dispatch. An externally bound run also ends automatic
   reuse on that lane, rather than rebuilding fixed storage between bound runs.
-- A Device lane can opt into `enable_fixed_sequence_reuse` to retain fixed
-  bindings and submit an ordered sequence with one fence, without recording
-  a graph, including eligible cuts that cross an earlier eager release.
-  `enable_fixed_sequence_capture` additionally schedules an initial
-  recording for eligible sequences, preserving any already prepared
-  bindings. Both use a nonempty prefix of a liveness-safe
+- `enable_fixed_sequence_reuse` cancels a pending default recording and
+  keeps fixed eager execution, including eligible cuts that cross an earlier
+  eager release. It does not retire already captured graphs.
+  `enable_fixed_sequence_capture` also schedules an initial recording for
+  eligible sequences that have not tried recording, preserving any already
+  prepared bindings. Both use a nonempty prefix of a liveness-safe
   ordered sequence.
   A single compiled call can represent the entire graph. It must pass the
   same stream, scratch and lifetime checks as a longer sequence.
@@ -471,8 +507,8 @@ the copy path. Caller inputs and initializers retain their original owners.
   fence, including on internal edges. This same copy can serve publication.
   The lane refills inputs in place, owns private Device storage, and releases
   captures on drop. Ineligible sequences
-  keep their ordinary placement. When capture is enabled, the first eligible
-  run warms the sequence and attempts recording. A clean recording decline
+  keep their ordinary placement. Explicit capture can warm and attempt
+  recording on the first eligible run. A clean recording decline
   publishes the completed warmup once. Later calls refill the same buffers
   and submit the certified sequence with one fence. Only successful captures count toward
   `captured_device_sequence_count`. A failed submission, recording or replay

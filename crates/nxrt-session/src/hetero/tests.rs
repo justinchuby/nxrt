@@ -10751,17 +10751,34 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
 
         {
             let mut lane = session.execution_lane();
-            if !automatic {
-                lane.enable_fixed_sequence_reuse().unwrap();
-            }
             assert_byte_identical(&lane.run(&[("x", &first)]).unwrap(), &reference);
             assert!(matches!(
                 lane.device.fixed_sequences.as_ref().unwrap().starts.get(&0),
                 Some(FixedSequence::Prepared { calls: 1, .. })
             ));
+            assert_eq!(
+                lane.captured_device_sequence_count(),
+                0,
+                "the first run warms"
+            );
+            if !automatic {
+                lane.enable_fixed_sequence_reuse().unwrap();
+            }
             assert!(!lane.request_fixed_sequence_recapture(0).unwrap());
             assert_eq!(lane.run(&[("x", &second)]).unwrap()[0].to_vec_f32(), [9.]);
-            assert_eq!(lane.captured_device_sequence_count(), 0);
+            assert_eq!(
+                lane.captured_device_sequence_count(),
+                usize::from(automatic)
+            );
+            if automatic {
+                assert!(lane.retire_fixed_sequence_capture(0).unwrap());
+                assert_byte_identical(&lane.run(&[("x", &first)]).unwrap(), &reference);
+                assert_eq!(
+                    lane.captured_device_sequence_count(),
+                    0,
+                    "retirement stays in effect"
+                );
+            }
             assert!(ledger.used(Tier::Device) > 0);
         }
         assert_eq!(ledger.used(Tier::Device), 0);
@@ -10795,6 +10812,67 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
         drop(lane);
         assert_eq!(ledger.used(Tier::Device), 0);
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn retained_device_lane_does_not_repeat_a_default_capture_decline() {
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "default-capture-decline",
+        "plugin_ordered_regions.c",
+    );
+    let (mut session, ledger, _) = deferred_region_session(path, "ordered", false);
+    let (trace, events) = nxrt_tracer::TraceContext::in_memory();
+    trace.set_enabled(true);
+    let _span = trace.span("test.default_capture_decline", "test");
+    let mut lane = session.execution_lane();
+    let a = Tensor::from_f32(&[1], &[4.]).unwrap();
+    let past = Tensor::from_f32(&[1], &[5.]).unwrap();
+    let run = |lane: &mut SessionExecutionLane<'_>, value, index| {
+        let x = Tensor::from_f32(&[1], &[value]).unwrap();
+        let idx = Tensor::from_i64(&[1], &[index]).unwrap();
+        lane.run(&[("x", &x), ("a", &a), ("idx", &idx), ("past", &past)])
+    };
+    for value in [3., 8.] {
+        assert_eq!(
+            run(&mut lane, value, 0).unwrap()[1].to_vec_f32(),
+            [value + 1.]
+        );
+        assert_eq!(lane.captured_device_sequence_count(), 0);
+    }
+    assert!(ledger.used(Tier::Device) > 0);
+    let error = run(&mut lane, 1., 1).unwrap_err().to_string();
+    assert!(error.contains("out of"), "{error}");
+    assert_eq!(ledger.used(Tier::Device), 0);
+    let fixed_runs = || {
+        events
+            .events()
+            .iter()
+            .filter(|entry| entry.name == "session.fixed_device_sequence_run")
+            .count()
+    };
+    let before_recovery = fixed_runs();
+    for (step, value) in [5., 6., 7.].into_iter().enumerate() {
+        if step == 2 {
+            lane.enable_fixed_sequence_capture().unwrap();
+        }
+        assert_eq!(
+            run(&mut lane, value, 0).unwrap()[1].to_vec_f32(),
+            [value + 1.]
+        );
+        assert_eq!(lane.captured_device_sequence_count(), 0);
+    }
+    assert_eq!(fixed_runs() - before_recovery, 3);
+    let events = events.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|entry| entry.name == "session.fixed_device_sequence_prepare")
+            .map(|entry| entry.args.as_ref().unwrap()["captured"].as_bool().unwrap())
+            .collect::<Vec<_>>(),
+        [false]
+    );
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -10958,9 +11036,6 @@ fn fixed_sequence_refills_from_the_current_host_region_before_replay() {
     let device = plan.partitions[1].ep;
     let mut lane = session.execution_lane();
     for (round, value) in [-3., -7., -4., -9.].into_iter().enumerate() {
-        if round == 2 {
-            lane.enable_fixed_sequence_capture().unwrap();
-        }
         let before = stats();
         let x = Tensor::from_f32(&[1], &[value]).unwrap();
         let out = if round % 2 == 0 {
@@ -10980,7 +11055,7 @@ fn fixed_sequence_refills_from_the_current_host_region_before_replay() {
         ));
         assert_eq!(
             lane.captured_device_sequence_count(),
-            usize::from(round >= 2)
+            usize::from(round > 0)
         );
         let routes = lane.plan.routing().unwrap();
         assert_eq!(routes.last_transfer_count(), 2);
