@@ -1356,9 +1356,9 @@ mod tests {
 
     #[test]
     fn base_v1_prefix_size_negotiates_cleanly_in_both_directions() {
-        // Older 72-byte V1 host querying a newer 104-byte V1 plugin receives
-        // only the base prefix with trailing capability bits stripped.
-        #[repr(C, align(8))]
+        // A base-prefix host receives only complete slots, excluding any
+        // trailing struct padding on the target C ABI.
+        #[repr(C)]
         struct BaseV1 {
             struct_size: u32,
             version: u32,
@@ -1366,7 +1366,7 @@ mod tests {
             slots: [usize; 7],
         }
         assert_eq!(
-            std::mem::size_of::<BaseV1>() as u32,
+            (std::mem::offset_of!(BaseV1, slots) + std::mem::size_of::<[usize; 7]>()) as u32,
             EP_EXTENSIONS_V1_BASE_SIZE
         );
         let mut host_buf = BaseV1 {
@@ -1393,7 +1393,7 @@ mod tests {
         assert_eq!(host_buf.struct_size, EP_EXTENSIONS_V1_BASE_SIZE);
         assert_eq!(host_buf.capabilities, CAP_CONFIGURE_V1);
 
-        // Newer host validating an older 72-byte plugin response succeeds for
+        // A newer host validating a base-prefix plugin response succeeds for
         // base capabilities and rejects trailing capabilities.
         let old_plugin = NxrtEpExtensionsV1 {
             struct_size: EP_EXTENSIONS_V1_BASE_SIZE,
