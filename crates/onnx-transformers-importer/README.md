@@ -761,8 +761,8 @@ preprocessing, language/task prompts, timestamp policy, and token selection.
 Explicit position overrides for long-form decoding are not supported.
 
 `import_absolute_seq2seq_checkpoint` imports tied Float32 conditional-generation
-checkpoints for BART, mBART, BlenderBot, BlenderBot Small, and Pegasus as an
-encoder and cached decoder. It retains each family's embedding normalization
+checkpoints for BART, mBART, PLBART, prompt-free MVP, BlenderBot, BlenderBot
+Small, and Pegasus as an encoder and cached decoder. It retains each family's embedding normalization
 order and original position tables, including the frozen sinusoidal tables
 in Pegasus. The same API accepts tied Float32 `M2M100ForConditionalGeneration`
 checkpoints, including dense NLLB with `model_type: "m2m_100"`. M2M100 has
@@ -779,6 +779,8 @@ with standard ONNX only when the checkpoint omits it.
 
 If a config does not specify a decoder start token and the
 architecture has no default, the caller supplies the start sequence.
+For PLBART translation, supply the target-language token when no start
+token is configured. Learned MVP prompts are not supported.
 Pass the original encoder
 attention mask alongside its hidden states. The target mask spans the cached
 prefix and new tokens; the decoder exposes typed self-attention K/V feedback

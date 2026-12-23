@@ -59,6 +59,7 @@ impl Vocabulary {
 #[derive(Clone, Copy)]
 struct Layout {
     pre_norm: bool,
+    scale_embedding: bool,
     position_offset: usize,
     embedding: [Embedding; 2],
     sinusoidal: bool,
@@ -69,6 +70,7 @@ struct Layout {
 
 const BART: Layout = Layout {
     pre_norm: false,
+    scale_embedding: true,
     position_offset: 2,
     embedding: [Embedding::NormalizeSum; 2],
     sinusoidal: false,
@@ -326,8 +328,13 @@ fn stack(
         .iter()
         .enumerate()
         .map(|(i, &id)| {
+            let scale = if layout.scale_embedding {
+                (HIDDEN as f32).sqrt()
+            } else {
+                1.
+            };
             let token: Vec<_> = (0..HIDDEN)
-                .map(|j| tokens[id as usize * HIDDEN + j] * (HIDDEN as f32).sqrt())
+                .map(|j| tokens[id as usize * HIDDEN + j] * scale)
                 .collect();
             let generated;
             let pos = if let Some(pad) = layout.counted_pad {
@@ -439,6 +446,31 @@ fn close(actual: &[f32], expected: &[f32]) {
 #[test]
 fn bart_native_masked_encoder_and_prefix_decoder_match_scalar() {
     check_cache_parity(&config(), BART, Some(2));
+}
+
+#[test]
+fn plbart_and_prompt_free_mvp_preserve_distinct_defaults_and_cached_logits() {
+    let mut plbart = config();
+    plbart["model_type"] = json!("plbart");
+    plbart["architectures"] = json!(["PLBartForConditionalGeneration"]);
+    plbart.as_object_mut().unwrap().remove("scale_embedding");
+    check_cache_parity(&plbart, BART, None);
+
+    let mut mvp = config();
+    mvp["model_type"] = json!("mvp");
+    mvp["architectures"] = json!(["MvpForConditionalGeneration"]);
+    mvp["use_prompt"] = json!(false);
+    mvp["prompt_length"] = json!(100);
+    mvp["prompt_mid_dim"] = json!(800);
+    mvp.as_object_mut().unwrap().remove("scale_embedding");
+    check_cache_parity(
+        &mvp,
+        Layout {
+            scale_embedding: false,
+            ..BART
+        },
+        Some(2),
+    );
 }
 
 fn mbart_config() -> Value {
