@@ -7929,7 +7929,7 @@ fn persistent_region_reservation_and_dispatch_reclaim_ports_after_failure() {
     bindings[1].write_bytes(0, tensor(2.).as_bytes()).unwrap();
     bindings[2].write_bytes(0, tensor(3.).as_bytes()).unwrap();
     let capacity = |session: &crate::InferenceSession| {
-        let scratch = &session.exec.routing().unwrap().scratch_bound_ports;
+        let scratch = &session.exec.routing().unwrap().scratch_bindings.bound;
         assert!(scratch.is_empty());
         scratch.capacity()
     };
@@ -7995,6 +7995,79 @@ fn persistent_region_reservation_and_dispatch_reclaim_ports_after_failure() {
         tensor(11.).as_bytes()
     );
     assert_eq!(capacity(&mixed), warm);
+}
+
+#[test]
+fn persistent_region_groups_release_callers_and_reuse_only_capacity() {
+    use crate::{ExternalTensorBinding, RegionInputs};
+    let [_, mut session] = persistent_state_sessions();
+    let tensor = |n| Tensor::from_f32(&[4], &[n; 4]).unwrap();
+    let mut x = session
+        .allocate_device_binding("x", None::<String>, DataType::Float32, vec![4], vec![4])
+        .unwrap();
+    x.write_bytes(0, tensor(2.).as_bytes()).unwrap();
+    let mut y = session
+        .allocate_device_output_binding("present", DataType::Float32, vec![4], vec![4])
+        .unwrap();
+    let parked =
+        |s: &crate::InferenceSession| s.exec.routing().unwrap().scratch_bindings.parked_groups();
+    let mut out = tensor(71.);
+    for step in 0..2 {
+        // Partial projection on an error must leave no borrowed ports.
+        let mut bindings = [x, y];
+        let err = session
+            .run_with_device_bindings(&[], &mut bindings)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("missing required graph input 'past'"),
+            "{err}"
+        );
+        let groups = parked(&session);
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|g| g.0 > 0));
+        [x, y] = bindings;
+
+        let past = tensor(3.);
+        let outputs = session
+            .run_with_device_bindings(&[("past", &past)], std::slice::from_mut(&mut x))
+            .unwrap();
+        assert_eq!(
+            outputs[0].as_ref().unwrap().as_bytes(),
+            tensor(5.).as_bytes()
+        );
+        assert_eq!(parked(&session), groups);
+
+        let input = tensor(6. + step as f32);
+        let feeds = [("past", &past), ("x", &input)];
+        // SAFETY: the terminal synchronous writer exclusively borrows out.
+        let (outputs, stats) = unsafe {
+            session.run_with_external_tensor_bindings(
+                RegionInputs::Tensors(&feeds),
+                &mut [ExternalTensorBinding::output_host("present", &mut out)],
+            )
+        }
+        .unwrap();
+        assert!(outputs[0].is_none() && outputs[2].is_none());
+        assert_eq!(out.as_bytes(), tensor(9. + step as f32).as_bytes());
+        assert_eq!(stats.len(), 1);
+        let after = parked(&session);
+        assert_eq!(after[0], groups[0]);
+        assert_eq!(after[1].0, groups[1].0);
+        assert!(after[1].1 > 0 && after[1].2 > 0);
+        if step == 1 {
+            assert_eq!(after, groups);
+        }
+        session
+            .run_with_device_bindings(
+                &[("x", &past), ("past", &past)],
+                std::slice::from_mut(&mut y),
+            )
+            .unwrap();
+        assert_eq!(y.read_bytes().unwrap(), tensor(6.).as_bytes());
+        assert_eq!(out.as_bytes(), tensor(9. + step as f32).as_bytes());
+        assert_eq!(parked(&session), after);
+    }
 }
 
 #[test]
