@@ -44,6 +44,7 @@ type ModelPathLog = Arc<Mutex<Vec<Option<PathBuf>>>>;
 /// a graph must be split across it and the CPU EP.
 struct AcceleratorEp {
     inner: CpuExecutionProvider,
+    frees: AtomicUsize,
     allowed: Vec<&'static str>,
     must_not_probe: Vec<&'static str>,
     probes: Option<ProbeLog>,
@@ -64,6 +65,7 @@ impl AcceleratorEp {
         inner.initialize(&EpConfig::default()).unwrap();
         Self {
             inner,
+            frees: AtomicUsize::new(0),
             allowed,
             must_not_probe: Vec::new(),
             probes: None,
@@ -201,6 +203,7 @@ impl ExecutionProvider for AcceleratorEp {
         if buffer.is_borrowed() {
             return Ok(());
         }
+        self.frees.fetch_add(1, Ordering::Relaxed);
         self.inner.deallocate(buffer)
     }
     fn copy(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> EpResult<()> {
@@ -4621,6 +4624,87 @@ fn mixed_inputs_fail_before_first_dispatch_and_remain_replaceable() {
     for feeds in [[("x", &x), ("late", &other)], [("late", &x), ("x", &other)]] {
         assert_byte_identical(&executor.run(&feeds).unwrap(), &reference(&graph, &feeds));
     }
+}
+
+#[test]
+fn completed_host_output_moves_its_exact_buffer_and_retires_once() {
+    let mut provider = AcceleratorEp::new(vec![]);
+    provider.device = DeviceId::cpu();
+    let owner = Arc::new(provider);
+    let mut value =
+        ResidentValue::allocate(EpId(0), DataType::Float32, vec![1], owner.clone()).unwrap();
+    owner
+        .copy_from_host(&3.5f32.to_le_bytes(), value.buffer_mut())
+        .unwrap();
+    let ptr = value.buffer().as_ptr();
+    // SAFETY: the synchronous copy initialized the only element, with no other bindings.
+    let output = unsafe { value.publish() }.unwrap();
+    assert_eq!(output.device_ptr(), ptr);
+    assert_eq!(output.to_vec_f32(), [3.5]);
+    assert_eq!(owner.frees.load(Ordering::Relaxed), 0);
+    drop(output);
+    assert_eq!(owner.frees.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn borrowed_host_output_is_copied_before_publication() {
+    let mut bytes = 9.5f32.to_le_bytes();
+    let owner = cpu_slot(0).provider;
+    // SAFETY: the initialized bytes outlive the borrowed handle and remain read-only.
+    let borrowed = unsafe {
+        DeviceBuffer::from_borrowed_parts(
+            bytes.as_mut_ptr().cast(),
+            owner.device_id(),
+            bytes.len(),
+            1,
+        )
+    };
+    let value = ResidentValue {
+        owner,
+        buffer: Some(borrowed),
+        dtype: DataType::Float32,
+        shape: vec![1],
+    };
+    // SAFETY: no producers or consumers remain in flight.
+    let output = unsafe { value.publish() }.unwrap();
+    assert_ne!(output.device_ptr(), bytes.as_ptr().cast());
+    bytes.fill(0);
+    assert_eq!(output.to_vec_f32(), [9.5]);
+}
+
+#[test]
+fn repeated_results_are_independent_and_keep_the_first_output_position() {
+    let mut graph = build_chain(&["Relu", "Abs"]);
+    let x = graph.inputs()[0];
+    let y = graph.outputs()[0];
+    graph.set_outputs(vec![y, x, y, y, x]);
+    let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
+    let limits = OnnxLoadLimits::default();
+    let plan = plan(&graph, &providers, &limits).unwrap();
+    let mut executor =
+        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits).unwrap();
+    assert_eq!(
+        &*executor.outputs,
+        &[
+            OutputSlot::Resident(y, EpId(1)),
+            OutputSlot::Forward(x),
+            OutputSlot::Repeat(0),
+            OutputSlot::Repeat(0),
+            OutputSlot::Repeat(1)
+        ]
+    );
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let mut outputs = executor.run(&[("x", &input)]).unwrap();
+    let next = Tensor::from_f32(&[4], &[5., 6., 7., 8.]).unwrap();
+    let second = executor.run(&[("x", &next)]).unwrap();
+    drop(executor);
+    outputs[0].unique_host_bytes_mut().unwrap().fill(0);
+    outputs[1].unique_host_bytes_mut().unwrap().fill(0);
+    assert_eq!(outputs[2].to_vec_f32(), [0., 2., 0., 4.]);
+    assert_eq!(outputs[3].to_vec_f32(), [0., 2., 0., 4.]);
+    assert_eq!(outputs[4].to_vec_f32(), [-1., 2., -3., 4.]);
+    assert_eq!(input.to_vec_f32(), [-1., 2., -3., 4.]);
+    assert_eq!(second[0].to_vec_f32(), [5., 6., 7., 8.]);
 }
 
 #[test]
