@@ -1,5 +1,14 @@
 use super::*;
 
+const SHARE: ResidentTransferLimits = ResidentTransferLimits {
+    host_staging: 0,
+    device_inputs: 0,
+};
+const BRIDGE: ResidentTransferLimits = ResidentTransferLimits {
+    host_staging: 4,
+    device_inputs: 8,
+};
+
 fn initial(plan: &ResidentFeedbackSession) -> StateHandle<ResidentState> {
     let host = plan
         .layout
@@ -38,13 +47,13 @@ fn same_runtime(plugin: StrictDevicePluginSpec) {
     let old = head.pin().unwrap();
     let route = to.plan_handoff(&old).unwrap();
     assert_eq!(route.transfer(), ResidentTransfer::Shared { bytes: 8 });
-    let late = to.plan_handoff(&old).unwrap().stage(0).unwrap();
-    let orphan = to.plan_handoff(&old).unwrap().stage(0).unwrap();
+    let late = to.plan_handoff(&old).unwrap().stage(&head, SHARE).unwrap();
+    let orphan = to.plan_handoff(&old).unwrap().stage(&head, SHARE).unwrap();
     assert!(matches!(
         orphan.install(&old.fork()),
         Err(SessionError::StateConflict(StateConflict::Foreign))
     ));
-    route.stage(0).unwrap().install(&head).unwrap();
+    route.stage(&head, SHARE).unwrap().install(&head).unwrap();
     assert!(matches!(
         late.install(&head),
         Err(SessionError::StateConflict(StateConflict::Replaced))
@@ -87,7 +96,18 @@ fn siblings(source: StrictDevicePluginSpec, target: StrictDevicePluginSpec) {
         }
     );
     for limit in [0, 3] {
-        let e = to.plan_handoff(&old).unwrap().stage(limit).err().unwrap();
+        let e = to
+            .plan_handoff(&old)
+            .unwrap()
+            .stage(
+                &head,
+                ResidentTransferLimits {
+                    host_staging: limit,
+                    ..BRIDGE
+                },
+            )
+            .err()
+            .unwrap();
         assert!(e.to_string().contains("4 Host staging bytes"), "{e}");
     }
     assert!(
@@ -95,7 +115,7 @@ fn siblings(source: StrictDevicePluginSpec, target: StrictDevicePluginSpec) {
             .import_resident(to.stream(), old.get().get("v").unwrap(), 0)
             .is_err()
     );
-    let replica = plan.stage(4).unwrap();
+    let replica = plan.stage(&head, BRIDGE).unwrap();
     drop((session2, provider2));
     replica.install(&head).unwrap();
     assert_eq!(head.version().unwrap(), *old.version());
@@ -123,7 +143,12 @@ fn failed_second_upload_quarantines_only_destination_and_never_installs_a_partia
     let to = bind_pair(&provider, &session, &spec, false);
     let head = initial(&from);
     let old = head.pin().unwrap();
-    let e = to.plan_handoff(&old).unwrap().stage(4).err().unwrap();
+    let e = to
+        .plan_handoff(&old)
+        .unwrap()
+        .stage(&head, BRIDGE)
+        .err()
+        .unwrap();
     let message = e.to_string();
     assert!(
         message.contains("slot \"v\"")
@@ -161,14 +186,20 @@ fn migration_racing_writer_and_revocation_cannot_replace_newer_data() {
     let head = StateHandle::new(from.upload(&seed(&spec)).unwrap());
     let old = head.pin().unwrap();
     assert!(bind(&schema(&group)).plan_handoff(&old).is_err());
-    let stage = || to.plan_handoff(&old).unwrap().stage(0);
+    let stage = || to.plan_handoff(&old).unwrap().stage(&head, SHARE);
     let stale = stage().unwrap();
     let moved = stage().unwrap();
     let writer = reserve(&head);
     moved.install(&head).unwrap();
     let pending = submit(&from, writer, 7);
+    assert!(matches!(
+        stage(),
+        Err(SessionError::StateConflict(StateConflict::Replaced))
+    ));
     assert!(
-        stage()
+        to.plan_handoff(&head.pin().unwrap())
+            .unwrap()
+            .stage(&head, SHARE)
             .err()
             .unwrap()
             .to_string()
@@ -183,7 +214,7 @@ fn migration_racing_writer_and_revocation_cannot_replace_newer_data() {
     let replica = to
         .plan_handoff(&head.pin().unwrap())
         .unwrap()
-        .stage(0)
+        .stage(&head, SHARE)
         .unwrap();
     head.revoke();
     assert!(matches!(
@@ -215,7 +246,7 @@ fn quarantined_after_staging_cannot_displace_a_healthy_source() {
     let to = bind(&b);
     let head = StateHandle::new(from.upload(&seed(&spec)).unwrap());
     let old = head.pin().unwrap();
-    let replica = to.plan_handoff(&old).unwrap().stage(4).unwrap();
+    let replica = to.plan_handoff(&old).unwrap().stage(&head, BRIDGE).unwrap();
     let other = StateHandle::new(to.upload(&seed(&spec)).unwrap());
     assert!(submit(&to, reserve(&other), 14).finish().is_err());
     let error = replica.install(&head).unwrap_err();
@@ -266,7 +297,12 @@ fn lost_second_readback_quarantines_source_and_allows_independent_target_recover
     let to = bind_pair(&provider, &session, &spec, false);
     let head = initial(&from);
     let old = head.pin().unwrap();
-    let e = to.plan_handoff(&old).unwrap().stage(4).err().unwrap();
+    let e = to
+        .plan_handoff(&old)
+        .unwrap()
+        .stage(&head, BRIDGE)
+        .err()
+        .unwrap();
     assert!(
         matches!(&e, SessionError::ResidentHandoff { slot, .. } if slot == "v"),
         "{e}"

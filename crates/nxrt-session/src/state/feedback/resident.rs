@@ -17,9 +17,31 @@ use std::{rc::Rc, sync::Arc};
 mod tests;
 
 mod growth;
-pub use growth::{ResidentGrowth, ResidentGrowthCost, ResidentGrowthLimits, StagedResidentGrowth};
+pub use growth::{ResidentGrowth, ResidentGrowthCost, StagedResidentGrowth};
 mod handoff;
-pub use handoff::{ResidentHandoff, ResidentReplica, ResidentTransfer};
+pub use handoff::{ResidentHandoff, ResidentPrefetch, ResidentReplica, ResidentTransfer};
+
+/// Per-transfer payload ceilings in bytes. The default permits sharing
+/// existing buffers only. Provider-private storage is outside these counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResidentTransferLimits {
+    /// Maximum simultaneous Host staging, reused between slots.
+    pub host_staging: usize,
+    /// Total new Device input bytes across the entire destination.
+    pub device_inputs: usize,
+}
+
+impl ResidentTransferLimits {
+    fn check(self, operation: &str, peak: usize, total: usize) -> Result<()> {
+        if peak > self.host_staging || total > self.device_inputs {
+            return Err(rejected(format!(
+                "resident {operation} needs {peak} Host staging bytes and {total} new Device input bytes, limits {} and {}. Increase the budgets or choose a smaller profile",
+                self.host_staging, self.device_inputs
+            )));
+        }
+        Ok(())
+    }
+}
 
 struct Layout {
     // Keep explicit readback available to pins after the last plan drops.

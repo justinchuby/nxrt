@@ -102,8 +102,10 @@ with the actual state port names and maximum query width. Supply only ordinary
 inputs to `lane.run(RegionInputs::Tensors(...))`. The two private graph outputs
 are `None` in their original positions. A single compiled region can bind a
 symbolic query width. A mixed cover currently requires one static Device
-writer with external inputs, exclusive state ports and terminal state outputs.
-Its fenced Y readback can feed Host regions and graph outputs together.
+writer with exclusive external state inputs and terminal state outputs.
+Other inputs may come from the caller or a completed Host region. The
+writer uses the same planned uploads as ordinary execution. Its fenced Y
+readback can feed Host regions and graph outputs together.
 The session commits the new prefix only after every downstream region and
 output conversion succeeds. An ordinary downstream error leaves the old
 prefix valid for retry. Use `lane.truncate(rows)` for partial acceptance or
@@ -244,6 +246,11 @@ tq run bash scripts/hostlock.sh run --owner "$USER" --reason "mixed CUDA capture
       mixed_cuda_capture_cost_probe -- --exact --ignored --nocapture
 '
 ```
+
+For a correctness check on the same setup, replace the test filter with
+`mixed_cuda_replay_refills_from_published_host_output`. It checks the
+Host-to-Device edge, captured execution on changed inputs, parity with Native
+CPU and the first Host output's lifetime after dropping the lane.
 
 The eight balanced samples per arm time synchronous calls through output
 publication and drop, not individual GPU kernels. A final repeat exposes

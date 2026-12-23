@@ -6054,11 +6054,11 @@ fn fan_out_boundary_transfer_is_deduplicated() {
     .unwrap();
     assert_eq!(
         executor.routing().unwrap().partitions[1].release_after,
-        [(y, EpId(0))]
+        [RegionRelease::Resident(y, EpId(0))]
     );
     assert_eq!(
         executor.routing().unwrap().partitions[2].release_after,
-        [(y, EpId(1))]
+        [RegionRelease::Resident(y, EpId(1))]
     );
     for data in [[-1., 2., -3., 4.], [7., -5., 3., 0.]] {
         let x_val = Tensor::from_f32(&[4], &data).unwrap();
@@ -6104,20 +6104,23 @@ fn ordered_dispatch_needs_resident_inputs_and_no_early_device_release() {
         value: ValueId(0),
         source: InputSource::Resident,
     };
-    let check = |input: &RegionInput, releases: &[(ValueId, EpId)]| {
+    let check = |input: &RegionInput, releases: &[RegionRelease]| {
         can_share_fence(device, releases, std::slice::from_ref(input), |_| false)
     };
     assert!(check(&input, &[]));
-    assert!(check(&input, &[(ValueId(1), EpId(0))]));
-    assert!(!check(&input, &[(ValueId(1), device)]));
-    let private = (ValueId(1), device);
+    assert!(check(
+        &input,
+        &[RegionRelease::Resident(ValueId(1), EpId(0))]
+    ));
+    assert!(!check(&input, &[RegionRelease::Upload(ValueId(1), device)]));
+    let private = RegionRelease::Upload(ValueId(1), device);
     let next = std::slice::from_ref(&input);
-    assert!(can_share_fence(device, &[private], next, |key| key == private));
+    assert!(can_share_fence(device, &[private], next, |key| key == private.key()));
     assert!(!can_share_fence(
         device,
-        &[private, (ValueId(2), device)],
+        &[private, RegionRelease::Resident(ValueId(2), device)],
         next,
-        |key| key == private
+        |key| key == private.key()
     ));
     input.source = InputSource::External;
     assert!(!check(&input, &[]));
@@ -6555,7 +6558,7 @@ fn returned_boundary_survives_its_last_consumer_and_failed_invocations() {
     );
     assert_eq!(
         executor.routing().unwrap().partitions[1].release_after,
-        [(y, EpId(1))]
+        [RegionRelease::Resident(y, EpId(1))]
     );
     for data in [[-1., 2., -3., 4.], [7., -5., 3., 0.]] {
         let missing = executor.run(&[]).unwrap_err();
@@ -9504,11 +9507,17 @@ fn deferred_region_session(
         assert_eq!(writer.independent_cpu, 2);
     }
     assert_eq!(execution.outputs[1], OutputSlot::Resident(y, published));
-    assert_eq!(execution.partitions[0].release_after, [(x, device)]);
+    assert_eq!(
+        execution.partitions[0].release_after,
+        [RegionRelease::Upload(x, device)]
+    );
     assert!(execution.partitions[1].release_after.is_empty());
     if host_reads_y {
         // The Host mirror serves both the Add and publication.
-        assert_eq!(execution.partitions[2].release_after, [(y, device)]);
+        assert_eq!(
+            execution.partitions[2].release_after,
+            [RegionRelease::Resident(y, device)]
+        );
     } else {
         assert!(execution.partitions[2].release_after.is_empty());
     }
@@ -10892,6 +10901,91 @@ fn device_only_cuts_preserve_resident_edges_and_refuse_incomplete_placement() {
         assert_eq!(after[0] - before[0], if value == 2. { 4 } else { 0 });
         assert_eq!(ledger.used(Tier::Device), 24);
         assert_eq!(lane.captured_device_sequence_count(), 0);
+    }
+    drop(lane);
+    assert_eq!(ledger.used(Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn fixed_sequence_refills_from_the_current_host_region_before_replay() {
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "host-fed-replay",
+        "plugin_ordered_regions.c",
+    );
+    let (provider, ledger, stats) = deferred_region_provider(path, "record");
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("fixture", 1);
+    let [x, a, b, y] = ["x", "a", "b", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
+    graph.add_input(x);
+    let head = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![a]));
+    let mut node = Node::new(NodeId(0), "Deferred", vec![Some(a)], vec![b]);
+    node.set_domain("fixture");
+    let device = graph.insert_node(node);
+    let tail = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(b)], vec![y]));
+    graph.set_outputs(vec![y]);
+    let limits = OnnxLoadLimits::default();
+    let weights = weights();
+    let host = linked_compile_only_cpu(&weights, limits);
+    let offers = [(head, x, a), (tail, b, y)].map(|(node, input, output)| SourceRegionClaim {
+        node_ids: vec![node],
+        input_values: vec![input],
+        output_values: vec![output],
+        lowered_work: None,
+    });
+    // SAFETY: the local fixture certifies one Deferred compute info. The
+    // recorder stores the private Device pointers until lane teardown.
+    let mut session = unsafe {
+        crate::InferenceSession::from_selected_device_regions(
+            &graph,
+            &weights,
+            host,
+            offers.into(),
+            provider,
+            Some(&[&[device]]),
+            64 << 10,
+            &limits,
+        )
+    }
+    .unwrap();
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(plan.partitions.len(), 3);
+    assert_eq!(plan.transfers.len(), 2);
+    let host = plan.partitions[0].ep;
+    let device = plan.partitions[1].ep;
+    let mut lane = session.execution_lane();
+    for (round, value) in [-3., -7., -4., -9.].into_iter().enumerate() {
+        if round == 2 {
+            lane.enable_fixed_sequence_capture().unwrap();
+        }
+        let before = stats();
+        let x = Tensor::from_f32(&[1], &[value]).unwrap();
+        let out = if round % 2 == 0 {
+            lane.run(&[("x", &x)]).unwrap()
+        } else {
+            lane.run_host_inputs(&[("x", x.borrow_host().unwrap())])
+                .unwrap()
+        };
+        assert_eq!(out[0].to_vec_f32(), [value - 1.]);
+        let after = stats();
+        assert_eq!(after[0] - before[0], if round == 0 { 2 } else { 0 });
+        assert_eq!((after[1] - before[1], after[2] - before[2]), (4, 4));
+        assert_eq!(ledger.used(Tier::Device), 8);
+        assert!(matches!(
+            lane.fixed_sequence_at(1).unwrap(),
+            Some(FixedSequence::Prepared { .. })
+        ));
+        assert_eq!(
+            lane.captured_device_sequence_count(),
+            usize::from(round >= 2)
+        );
+        let routes = lane.plan.routing().unwrap();
+        assert_eq!(routes.last_transfer_count(), 2);
+        assert_eq!(routes.last_release_count(a, host), 1);
+        assert_eq!(routes.last_release_count(b, device), 1);
     }
     drop(lane);
     assert_eq!(ledger.used(Tier::Device), 0);

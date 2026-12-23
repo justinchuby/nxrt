@@ -266,6 +266,45 @@ fn transfer_checks_both_source_version_and_representation() {
 }
 
 #[test]
+fn racing_replica_installation_never_moves_a_committed_writer_back() {
+    for i in 1..=64 {
+        let head = StateHandle::new(vec![0u8]);
+        let original = head.pin().unwrap();
+        let old = Arc::downgrade(&original.value);
+        let writer = head.reserve(original.version()).unwrap();
+        let receipt = writer.receipt();
+        let start = Barrier::new(2);
+        let (commit, installation) = std::thread::scope(|s| {
+            let worker = s.spawn(|| {
+                let replica = original.get().clone();
+                start.wait();
+                head.install_replica(&original, replica)
+            });
+            start.wait();
+            let commit = writer.publish(vec![i]).unwrap();
+            (commit, worker.join().unwrap())
+        });
+        // A copy installed first does not invalidate a reserved writer.
+        // If the writer won, the replica must have failed its last check.
+        assert!(matches!(
+            installation,
+            Ok(())
+                | Err(StateConflict::Stale {
+                    expected: 0,
+                    actual: 1
+                })
+        ));
+        let current = head.pin().unwrap();
+        assert_eq!(current.version(), &commit);
+        assert_eq!(current.get(), &[i]);
+        assert_eq!(receipt.outcome(), Some(&WriteOutcome::Published(commit)));
+        assert_eq!(original.get(), &[0]);
+        drop(original);
+        assert!(old.upgrade().is_none());
+    }
+}
+
+#[test]
 fn abandoned_attempts_and_epoch_exhaustion_do_not_strand_a_writer() {
     let state = StateHandle::new(3);
     let v = state.version().unwrap();
