@@ -1,0 +1,407 @@
+//! Post-normalized encoder and cached decoder with learned absolute positions.
+use crate::{
+    MobiusError, Result,
+    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
+    component::{ComponentArtifact, LinearWeights, TensorBinding},
+    nn::{Activation, LayerNorm, Linear, read_parameter, read_parameter_rows},
+    state::KvSpec,
+};
+use nxrt_ir::{Attribute, DataType, Graph};
+use std::{collections::BTreeMap, num::NonZeroUsize};
+
+const FLOAT: DataType = DataType::Float32;
+
+pub struct AffineNorm {
+    pub scale: String,
+    pub bias: String,
+}
+
+pub struct AttentionWeights {
+    pub query: LinearWeights,
+    pub key: LinearWeights,
+    pub value: LinearWeights,
+    pub output: LinearWeights,
+    pub norm: AffineNorm,
+}
+
+pub struct TokenInput {
+    pub positions: String,
+    pub norm: AffineNorm,
+    pub heads: usize,
+}
+
+pub struct PostNormLayer {
+    pub self_attention: AttentionWeights,
+    pub expand: LinearWeights,
+    pub contract: LinearWeights,
+    pub final_norm: AffineNorm,
+}
+
+pub struct CrossDecoderLayer {
+    pub core: PostNormLayer,
+    pub cross_attention: AttentionWeights,
+}
+
+pub struct AbsoluteSeq2Seq {
+    pub hidden: usize,
+    pub embedding: String,
+    pub embedding_scale: f32,
+    pub position_offset: i64,
+    pub norm_epsilon: f32,
+    pub activation: Activation,
+    pub encoder_input: TokenInput,
+    pub encoder_layers: Vec<PostNormLayer>,
+    pub decoder_input: TokenInput,
+    pub decoder_layers: Vec<CrossDecoderLayer>,
+    pub output: LinearWeights,
+    /// Optional broadcast logits bias, separate from the output projection.
+    pub logits_bias: Option<String>,
+    pub tensors: BTreeMap<String, TensorBinding>,
+}
+
+fn invalid(detail: impl std::fmt::Display) -> MobiusError {
+    MobiusError::InvalidArgument(format!("absolute encoder-decoder: {detail}"))
+}
+
+fn dimension(op: &mut OpBuilder<'_>, value: &Value, axis: i64) -> Result<Value> {
+    let shape = op.shape(value)?;
+    op.onnx(
+        "Gather",
+        &[(&shape).into(), Input::I64(axis)],
+        &[("axis", Attribute::Int(0))],
+    )
+}
+
+fn sequence_positions(op: &mut OpBuilder<'_>, ids: &Value) -> Result<Value> {
+    let length = dimension(op, ids, 1)?;
+    op.onnx(
+        "Range",
+        &[Input::I64(0), (&length).into(), Input::I64(1)],
+        &[],
+    )
+}
+
+fn unsqueeze(op: &mut OpBuilder<'_>, value: &Value, axes: &[i64]) -> Result<Value> {
+    op.onnx("Unsqueeze", &[value.into(), Input::Ints(axes)], &[])
+}
+
+fn key_visibility(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
+    let keep = op.cast(mask, DataType::Bool)?;
+    unsqueeze(op, &keep, &[1, 2])
+}
+
+fn additive_mask(op: &mut OpBuilder<'_>, keep: &Value) -> Result<Value> {
+    // The finite minimum preserves eager Softmax behavior for fully masked rows.
+    op.onnx(
+        "Where",
+        &[keep.into(), Input::F32(0.), Input::F32(f32::MIN)],
+        &[],
+    )
+}
+
+impl AbsoluteSeq2Seq {
+    /// `input_ids` and Int64 `attention_mask` have shape `[batch, source_sequence]`.
+    /// `encoder_hidden_states` has shape `[batch, source_sequence, hidden]`.
+    pub fn build_encoder(&self, limits: Limits) -> Result<Graph> {
+        let geometry = self.geometry(self.encoder_input.heads)?;
+        let mut graph = GraphBuilder::new(limits);
+        graph.set_name("absolute_seq2seq_encoder");
+        let batch = graph.symbol("batch")?;
+        let seq = graph.symbol("source_sequence")?;
+        let ids = graph.input("input_ids", DataType::Int64, vec![batch, seq])?;
+        let mask = graph.input("attention_mask", DataType::Int64, vec![batch, seq])?;
+        let mut op = graph.ops();
+        let positions = sequence_positions(&mut op, &ids)?;
+        let keep = key_visibility(&mut op, &mask)?;
+        let bias = additive_mask(&mut op, &keep)?;
+        let mut x = self.embed(&mut op, &ids, &positions, &self.encoder_input)?;
+        for (i, layer) in self.encoder_layers.iter().enumerate() {
+            x = op.with_scope(format!("encoder/layers/{i}"), |op| {
+                let context = geometry.attend(self, op, &x, &x, &bias, &layer.self_attention)?;
+                self.feed_forward(op, context, layer)
+            })?;
+        }
+        graph.output("encoder_hidden_states", &x)?;
+        graph.finish()
+    }
+
+    /// Append to each layer's typed self-attention state. The decoder key mask
+    /// covers cached and current tokens; cross-attention reads encoder outputs.
+    pub fn build_decoder(
+        &self,
+        capacity: NonZeroUsize,
+        limits: Limits,
+    ) -> Result<ComponentArtifact> {
+        let geometry = self.geometry(self.decoder_input.heads)?;
+        let mut graph = GraphBuilder::new(limits);
+        graph.set_name("absolute_seq2seq_cached_decoder");
+        let batch = graph.symbol("batch")?;
+        let target = graph.symbol("target_sequence")?;
+        let past = graph.symbol("past_sequence")?;
+        let total = graph.symbol("total_target_sequence")?;
+        let source = graph.symbol("source_sequence")?;
+        let ids = graph.input("decoder_input_ids", DataType::Int64, vec![batch, target])?;
+        let self_mask = graph.input(
+            "decoder_attention_mask",
+            DataType::Int64,
+            vec![batch, total],
+        )?;
+        let enc = graph.input(
+            "encoder_hidden_states",
+            FLOAT,
+            vec![batch, source, self.hidden.into()],
+        )?;
+        let cross_mask = graph.input(
+            "encoder_attention_mask",
+            DataType::Int64,
+            vec![batch, source],
+        )?;
+        let heads = NonZeroUsize::new(self.decoder_input.heads)
+            .ok_or_else(|| invalid("declare a positive decoder head count"))?;
+        let width = NonZeroUsize::new(self.hidden / heads.get())
+            .ok_or_else(|| invalid("declare a positive decoder head width"))?;
+        let spec = KvSpec {
+            batch,
+            heads,
+            key_width: width,
+            value_width: width,
+            capacity,
+        };
+        let caches = (0..self.decoder_layers.len())
+            .map(|index| {
+                graph.decoder_kv_input(&format!("decoder_kv.{index}"), index, spec, past, true)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let first = caches
+            .first()
+            .ok_or_else(|| invalid("declare at least one decoder layer"))?;
+        let mut op = graph.ops();
+        let cached = dimension(&mut op, &first.operands()[0], 2)?;
+        let chunk = dimension(&mut op, &ids, 1)?;
+        let size = op.add(&cached, &chunk)?;
+        let positions = op.onnx(
+            "Range",
+            &[(&cached).into(), (&size).into(), Input::I64(1)],
+            &[],
+        )?;
+        let key_positions = op.onnx(
+            "Range",
+            &[Input::I64(0), (&size).into(), Input::I64(1)],
+            &[],
+        )?;
+        let query = unsqueeze(&mut op, &positions, &[1])?;
+        let key = unsqueeze(&mut op, &key_positions, &[0])?;
+        let causal = op.onnx("LessOrEqual", &[(&key).into(), (&query).into()], &[])?;
+        let causal = unsqueeze(&mut op, &causal, &[0, 1])?;
+        let keep = key_visibility(&mut op, &self_mask)?;
+        let keep = op.onnx("And", &[(&causal).into(), (&keep).into()], &[])?;
+        let self_bias = additive_mask(&mut op, &keep)?;
+        let keep = key_visibility(&mut op, &cross_mask)?;
+        let cross_bias = additive_mask(&mut op, &keep)?;
+        let mut x = self.embed(&mut op, &ids, &positions, &self.decoder_input)?;
+        let mut successors = Vec::with_capacity(caches.len());
+        for (i, (layer, cache)) in self.decoder_layers.iter().zip(&caches).enumerate() {
+            let (next, state) = op.with_scope(format!("decoder/layers/{i}"), |op| {
+                let weights = &layer.core.self_attention;
+                let [key, value] = geometry.project_kv(self, op, &x, weights)?;
+                let state = op.kv_append(cache, &key, &value)?;
+                let x =
+                    geometry.attend_bank(self, op, &x, state.operands(), &self_bias, weights)?;
+                let x = geometry.attend(self, op, &x, &enc, &cross_bias, &layer.cross_attention)?;
+                Ok((self.feed_forward(op, x, &layer.core)?, state))
+            })?;
+            x = next;
+            successors.push(state);
+        }
+        let logits = self.linear(&self.output)?.forward(&mut op, x)?;
+        let logits = match &self.logits_bias {
+            Some(key) => {
+                let bias = read_parameter(&mut op, &self.parameter(key)?, FLOAT)?;
+                op.add(&logits, &bias)?
+            }
+            None => op.onnx("Add", &[(&logits).into(), Input::F32(0.)], &[])?,
+        };
+        graph.output("logits", &logits)?;
+        for (input, next) in caches.iter().zip(&successors) {
+            graph.kv_output(input, next)?;
+        }
+        graph.finish_component()
+    }
+
+    fn parameter(&self, name: &str) -> Result<Parameter> {
+        self.tensors
+            .get(name)
+            .filter(|binding| {
+                binding.storage_dtype == FLOAT
+                    && binding.packed_format.is_none()
+                    && binding.logical_shape == binding.storage_shape
+            })
+            .cloned()
+            .map(Parameter::new)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "parameter {name:?} must have an original unpacked Float32 binding"
+                ))
+            })
+    }
+
+    fn linear(&self, weights: &LinearWeights) -> Result<Linear> {
+        if weights.scale.is_some() {
+            return Err(invalid(format!(
+                "projection {:?} does not accept a separate weight scale",
+                weights.weight
+            )));
+        }
+        Linear::new(
+            self.parameter(&weights.weight)?,
+            weights
+                .bias
+                .as_deref()
+                .map(|name| self.parameter(name))
+                .transpose()?,
+            FLOAT,
+        )
+    }
+
+    fn norm(&self, op: &mut OpBuilder<'_>, x: Value, weights: &AffineNorm) -> Result<Value> {
+        LayerNorm::new(
+            self.parameter(&weights.scale)?,
+            Some(self.parameter(&weights.bias)?),
+            self.norm_epsilon,
+            FLOAT,
+        )?
+        .forward(op, x)
+    }
+
+    fn embed(
+        &self,
+        op: &mut OpBuilder<'_>,
+        ids: &Value,
+        positions: &Value,
+        input: &TokenInput,
+    ) -> Result<Value> {
+        let token = read_parameter_rows(op, &self.parameter(&self.embedding)?, ids, FLOAT)?;
+        let token = op.onnx(
+            "Mul",
+            &[(&token).into(), Input::F32(self.embedding_scale)],
+            &[],
+        )?;
+        let positions = op.onnx(
+            "Add",
+            &[positions.into(), Input::I64(self.position_offset)],
+            &[],
+        )?;
+        let pos = read_parameter_rows(op, &self.parameter(&input.positions)?, &positions, FLOAT)?;
+        let x = op.add(&token, &pos)?;
+        self.norm(op, x, &input.norm)
+    }
+
+    fn feed_forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        residual: Value,
+        layer: &PostNormLayer,
+    ) -> Result<Value> {
+        let x = self.linear(&layer.expand)?.forward(op, residual.clone())?;
+        let x = self.activation.forward(op, x)?;
+        let x = self.linear(&layer.contract)?.forward(op, x)?;
+        let x = op.add(&residual, &x)?;
+        self.norm(op, x, &layer.final_norm)
+    }
+
+    fn geometry(&self, heads: usize) -> Result<HeadGeometry> {
+        if heads == 0
+            || self.hidden == 0
+            || !self.hidden.is_multiple_of(heads)
+            || i64::try_from(self.hidden).is_err()
+            || self.position_offset < 0
+            || !self.embedding_scale.is_finite()
+            || self.embedding_scale <= 0.
+        {
+            return Err(invalid(format!(
+                "invalid hidden width {}, head count {heads}, position offset {}, or embedding scale {}; check stack geometry",
+                self.hidden, self.position_offset, self.embedding_scale,
+            )));
+        }
+        Ok(HeadGeometry {
+            heads: heads as i64,
+            width: self.hidden as i64 / heads as i64,
+        })
+    }
+}
+
+struct HeadGeometry {
+    heads: i64,
+    width: i64,
+}
+
+impl HeadGeometry {
+    fn split(&self, op: &mut OpBuilder<'_>, projected: &Value) -> Result<Value> {
+        let x = op.reshape_to(projected, &[0, 0, self.heads, self.width])?;
+        op.transpose(&x, &[0, 2, 1, 3])
+    }
+
+    fn attend(
+        &self,
+        model: &AbsoluteSeq2Seq,
+        op: &mut OpBuilder<'_>,
+        residual: &Value,
+        source: &Value,
+        additive_bias: &Value,
+        weights: &AttentionWeights,
+    ) -> Result<Value> {
+        let bank = self.project_kv(model, op, source, weights)?;
+        self.attend_bank(model, op, residual, &bank, additive_bias, weights)
+    }
+
+    fn project_kv(
+        &self,
+        model: &AbsoluteSeq2Seq,
+        op: &mut OpBuilder<'_>,
+        source: &Value,
+        weights: &AttentionWeights,
+    ) -> Result<[Value; 2]> {
+        let k = model.linear(&weights.key)?.forward(op, source.clone())?;
+        let k = self.split(op, &k)?;
+        let v = model.linear(&weights.value)?.forward(op, source.clone())?;
+        let v = self.split(op, &v)?;
+        Ok([k, v])
+    }
+
+    fn attend_bank(
+        &self,
+        model: &AbsoluteSeq2Seq,
+        op: &mut OpBuilder<'_>,
+        residual: &Value,
+        [k, v]: &[Value; 2],
+        additive_bias: &Value,
+        weights: &AttentionWeights,
+    ) -> Result<Value> {
+        let q = model
+            .linear(&weights.query)?
+            .forward(op, residual.clone())?;
+        let q = self.split(op, &q)?;
+        let k = op.transpose(k, &[0, 1, 3, 2])?;
+        let scores = op.matmul(&q, &k)?;
+        let scores = op.onnx(
+            "Mul",
+            &[
+                (&scores).into(),
+                Input::F32((self.width as f64).sqrt().recip() as f32),
+            ],
+            &[],
+        )?;
+        let scores = op.add(&scores, additive_bias)?;
+        let probabilities = op.onnx(
+            "Softmax",
+            &[(&scores).into()],
+            &[("axis", Attribute::Int(-1))],
+        )?;
+        let x = op.matmul(&probabilities, v)?;
+        let x = op.transpose(&x, &[0, 2, 1, 3])?;
+        let x = op.reshape_to(&x, &[0, 0, self.heads * self.width])?;
+        let x = model.linear(&weights.output)?.forward(op, x)?;
+        let x = op.add(residual, &x)?;
+        model.norm(op, x, &weights.norm)
+    }
+}

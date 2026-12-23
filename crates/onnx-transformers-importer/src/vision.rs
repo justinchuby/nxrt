@@ -8,6 +8,7 @@ pub(crate) mod levit;
 pub(crate) mod mobilenet;
 pub(crate) mod mobilevit;
 pub(crate) mod poolformer;
+pub(crate) mod qwen2_vl_tower;
 pub(crate) mod regnet;
 pub(crate) mod resnet;
 pub(crate) mod segformer;

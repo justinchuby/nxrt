@@ -7,11 +7,13 @@ pub(crate) mod deberta;
 pub(crate) mod distilbert;
 pub(crate) mod electra;
 pub(crate) mod fnet;
+pub(crate) mod layoutlm;
 mod masked_lm;
 pub(crate) mod modernbert;
 pub(crate) mod mpnet;
 pub(crate) mod roberta;
 pub(crate) mod roformer;
+pub(crate) mod xlm;
 
 use crate::{
     CONFIG, ImportOptions, open_checkpoint_weights, read_checkpoint_metadata, registry, resolver,

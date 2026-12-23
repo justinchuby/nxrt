@@ -425,7 +425,7 @@ pub(crate) fn built_in(model_type: &str) -> Option<&'static ModelProfile> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::family_registry::REGISTRATIONS;
+    use crate::family_registry::{REGISTRATIONS, explicit_component};
     use std::{collections::BTreeSet, num::NonZeroU32};
 
     #[test]
@@ -451,7 +451,8 @@ mod tests {
                 family.encoder.is_some()
                     || family.causal.is_some()
                     || family.encoder_decoder.is_some()
-                    || family.vision.is_some(),
+                    || family.vision.is_some()
+                    || family.explicit_component.is_some(),
                 "model family {key} has no task"
             );
             assert_eq!(encoder(key).is_some(), family.encoder.is_some(), "{key}");
@@ -470,6 +471,7 @@ mod tests {
                 family.vision.is_some(),
                 "{key}"
             );
+            assert_eq!(explicit_component(key), family.explicit_component, "{key}");
             assert!(
                 resolvers
                     .register(key, NonZeroU32::MIN, |_, _| unreachable!())
