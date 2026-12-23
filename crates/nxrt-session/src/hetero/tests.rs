@@ -4467,17 +4467,83 @@ fn fan_out_boundary_transfer_is_deduplicated() {
     assert_eq!(y_to_cpu[0].from, mlx);
     assert_eq!(plan.transfers.iter().filter(|t| t.value == x).count(), 0);
 
-    let x_val = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
-    let out = execute(
-        &plan,
+    let mut missing_transfer = plan.clone();
+    missing_transfer.transfers.clear();
+    let mut missing_owner = plan.clone();
+    missing_owner
+        .node_placement
+        .remove(&graph.value(y).producer().unwrap());
+    for (invalid, problem) in [
+        (missing_transfer, "missing planned transfer"),
+        (missing_owner, "has no selected provider"),
+    ] {
+        let error = HeterogeneousExecutor::build(
+            invalid,
+            &graph,
+            &weights(),
+            &providers,
+            None,
+            &OnnxLoadLimits::default(),
+        )
+        .err()
+        .expect("invalid boundary rejected at preparation");
+        assert!(error.to_string().contains(problem), "{error}");
+    }
+    let mut executor = HeterogeneousExecutor::build(
+        plan,
         &graph,
         &weights(),
         &providers,
-        &[("x", &x_val)],
+        None,
         &OnnxLoadLimits::default(),
     )
     .unwrap();
-    assert_byte_identical(&out, &reference(&graph, &[("x", &x_val)]));
+    assert_eq!(executor.partitions[1].release_after, [(y, EpId(0))]);
+    assert_eq!(executor.partitions[2].release_after, [(y, EpId(1))]);
+    for data in [[-1., 2., -3., 4.], [7., -5., 3., 0.]] {
+        let x_val = Tensor::from_f32(&[4], &data).unwrap();
+        let out = executor.run(&[("x", &x_val)]).unwrap();
+        assert_byte_identical(&out, &reference(&graph, &[("x", &x_val)]));
+        assert_eq!(executor.last_transfer_count(), 1);
+        for owner in [EpId(0), EpId(1)] {
+            assert_eq!(executor.last_release_count(y, owner), 1);
+        }
+    }
+}
+
+#[test]
+fn returned_boundary_survives_its_last_consumer_and_failed_invocations() {
+    let mut graph = build_chain(&["Relu", "Abs"]);
+    let y = graph
+        .values()
+        .iter()
+        .find_map(|(id, value)| (value.name.as_deref() == Some("t0")).then_some(id))
+        .unwrap();
+    graph.add_output(y);
+    let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
+    let limits = OnnxLoadLimits::default();
+    let plan = plan(&graph, &providers, &limits).unwrap();
+    let mut executor =
+        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits).unwrap();
+    assert!(
+        executor
+            .partitions
+            .iter()
+            .all(|part| part.release_after.iter().all(|&(id, _)| id != y))
+    );
+    for data in [[-1., 2., -3., 4.], [7., -5., 3., 0.]] {
+        let missing = executor.run(&[]).unwrap_err();
+        assert!(
+            missing.to_string().contains("missing required"),
+            "{missing}"
+        );
+        let x = Tensor::from_f32(&[4], &data).unwrap();
+        let feeds = [("x", &x)];
+        assert_byte_identical(&executor.run(&feeds).unwrap(), &reference(&graph, &feeds));
+        for owner in [EpId(0), EpId(1)] {
+            assert_eq!(executor.last_release_count(y, owner), 1);
+        }
+    }
 }
 
 #[test]
