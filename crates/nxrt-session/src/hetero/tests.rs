@@ -3153,6 +3153,21 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
             assert_eq!(plan.plan().partitions[0].ep, EpId(1));
             let bound = nxrt_cost_model::Cost::lower_bound(Duration::from_micros(81), 66);
             assert_eq!(plan.estimated_cost(), Some(bound));
+            let breakdown = plan.cost_breakdown();
+            assert_eq!(
+                breakdown.regions,
+                [
+                    Some(PlacementCost::estimate(Duration::from_micros(50), 40)),
+                    Some(PlacementCost::estimate(Duration::from_micros(15), 10)),
+                ],
+            );
+            assert_eq!(
+                breakdown.transfers,
+                [Some(PlacementCost::lower_bound(
+                    Duration::from_micros(16),
+                    16
+                ))],
+            );
             let mut visits = 0;
             let searched = offers
                 .search(
@@ -3165,6 +3180,7 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
                 )
                 .unwrap();
             assert_eq!(searched.estimated_cost(), Some(bound));
+            assert_eq!(searched.cost_breakdown(), breakdown);
             assert_eq!(visits, 1, "a lower-bound winner keeps priority");
         }
     }
@@ -3177,6 +3193,8 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
         .unwrap();
     assert_eq!(no_baseline_price.plan().partitions[0].ep, EpId(3));
     assert_eq!(no_baseline_price.estimated_cost(), None);
+    assert_eq!(no_baseline_price.cost_breakdown().regions, [None]);
+    assert!(no_baseline_price.cost_breakdown().transfers.is_empty());
     let incomplete = offers
         .plan(
             [vec![offer(3)], vec![offer(1)]],
@@ -3372,6 +3390,68 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
         ]
     );
     assert!(whole.compiled_host_claims.lock().unwrap().is_empty());
+}
+
+#[test]
+fn host_cover_breakdown_keeps_components_when_the_total_overflows() {
+    let candidates = [
+        (vec!["Add"], u64::MAX),
+        (vec!["Relu"], 1),
+        (vec!["Add", "Relu"], 1),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (ops, bytes))| {
+        let mut provider = AcceleratorEp::new(ops);
+        provider.device = DeviceId::cpu();
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_lowered_work = Some(Arc::from([KernelStructure::from_bytes(bytes)
+            .with_flops(0)
+            .with_launch_count(0)]));
+        let mut profile = DeviceProfile::new("cover overflow");
+        profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+        EpCandidate::new(
+            EpId(index as u32),
+            Arc::new(provider),
+            EpHardwareProfile::from_device_profile(profile).with_dispatch_overhead(Duration::ZERO),
+        )
+    })
+    .collect();
+    let graph = primitive_add_relu_graph();
+    let snapshot =
+        HostRegionOffers::query(&graph, weights(), None, candidates, &Default::default()).unwrap();
+    let mut model = PlacementCostModel::new();
+    model.set_transfer_profile(
+        DeviceKey::cpu(),
+        DeviceKey::cpu(),
+        TransferProfile {
+            latency_base: Some(Duration::ZERO),
+            pageable_bandwidth: Some(1.0e6),
+            ..Default::default()
+        },
+    );
+    let selected = snapshot
+        .search(model, PlacementControl::default(), |_| Ok(true))
+        .unwrap();
+    assert_eq!(
+        selected.plan().partitions.len(),
+        2,
+        "an unpriced priority cover cannot be displaced"
+    );
+    let breakdown = selected.cost_breakdown();
+    assert_eq!(
+        breakdown
+            .regions
+            .iter()
+            .map(|price| price.unwrap().memory_bytes)
+            .collect::<Vec<_>>(),
+        [u64::MAX, 1],
+    );
+    assert_eq!(
+        breakdown.transfers,
+        [Some(PlacementCost::estimate(Duration::from_micros(16), 16))]
+    );
+    assert_eq!(selected.estimated_cost(), None);
 }
 
 #[test]
@@ -4136,10 +4216,10 @@ fn selected_host_offers_keep_their_lowered_work_after_topological_ordering() {
             .collect()
     };
     let uncalibrated = PlacementPlanner::new(candidates(&providers));
-    assert_eq!(
-        uncalibrated.estimate_lowered_cover(&graph, &plan).unwrap(),
-        None
-    );
+    let unpriced_copy = uncalibrated.lowered_cover_cost(&graph, &plan).unwrap();
+    assert!(unpriced_copy.regions.iter().all(Option::is_some));
+    assert_eq!(unpriced_copy.transfers, [None]);
+    assert_eq!(unpriced_copy.total, None);
 
     let mut model = PlacementCostModel::new();
     model.set_transfer_profile(
@@ -4179,6 +4259,7 @@ fn selected_host_offers_keep_their_lowered_work_after_topological_ordering() {
         .unwrap();
     let shared = selected.plan();
     assert!(shared.transfers.is_empty());
+    assert!(selected.cost_breakdown().transfers.is_empty());
     assert_eq!(
         PlacementPlanner::new(candidates_with_sharing)
             .estimate_lowered_cover(&graph, shared)

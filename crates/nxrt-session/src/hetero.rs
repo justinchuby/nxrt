@@ -65,7 +65,7 @@ use nxrt_loader::WeightStore;
 
 use crate::error::{Result, SessionError};
 use crate::executor::{Executor, executor_owns_node};
-use crate::placement::{EpCandidate, PlacementControl, PlacementPlanner};
+use crate::placement::{EpCandidate, LoweredCoverCost, PlacementControl, PlacementPlanner};
 use crate::tensor::{DeviceIoBinding, ExternalMemorySpec, Tensor};
 
 mod transfers;
@@ -1416,12 +1416,13 @@ pub struct HostRegionOffers {
 
 struct RankedHostCover {
     plan: HeterogeneousPlan,
-    estimated_cost: Option<Cost>,
+    cost: LoweredCoverCost,
 }
 
 impl RankedHostCover {
     fn comparable_time(&self) -> Option<std::time::Duration> {
-        self.estimated_cost
+        self.cost
+            .total
             .filter(|cost| !cost.is_lower_bound)
             .map(|cost| cost.time)
     }
@@ -1431,7 +1432,7 @@ impl RankedHostCover {
 /// issued its offers. Its execution plan is inspectable but not mutable.
 pub struct SelectedHostCover {
     plan: HeterogeneousPlan,
-    estimated_cost: Option<Cost>,
+    cost: LoweredCoverCost,
     weights: Arc<WeightStore>,
     providers: Vec<ProviderPlacement>,
     limits: OnnxLoadLimits,
@@ -1456,7 +1457,13 @@ impl SelectedHostCover {
     /// measured latency or admitted storage. Unknown work or rates return
     /// `None`; lower bounds are retained but cannot displace priority.
     pub fn estimated_cost(&self) -> Option<Cost> {
-        self.estimated_cost
+        self.cost.total
+    }
+
+    /// The region and copy estimates used for comparison, in plan order.
+    /// Inspecting the breakdown does not query providers or reprice the cover.
+    pub fn cost_breakdown(&self) -> &LoweredCoverCost {
+        &self.cost
     }
 
     /// Compile the selected offers once into a reusable Native session.
@@ -1874,7 +1881,7 @@ impl HostRegionOffers {
             return Ok(());
         }
         let candidate = RankedHostCover {
-            estimated_cost: planner.estimate_lowered_cover(&self.source, &candidate)?,
+            cost: planner.lowered_cover_cost(&self.source, &candidate)?,
             plan: candidate,
         };
         if best.as_ref().is_none_or(|winner| {
@@ -1889,10 +1896,7 @@ impl HostRegionOffers {
     }
 
     fn bind_plan(&self, selected: RankedHostCover) -> SelectedHostCover {
-        let RankedHostCover {
-            mut plan,
-            estimated_cost,
-        } = selected;
+        let RankedHostCover { mut plan, cost } = selected;
         plan.host_model_path = self.model_path.clone();
         plan.host_offer_weights = Some(Arc::downgrade(&self.weights));
         let selected_eps: HashSet<_> = plan
@@ -1902,7 +1906,7 @@ impl HostRegionOffers {
             .collect();
         SelectedHostCover {
             plan,
-            estimated_cost,
+            cost,
             weights: self.weights.clone(),
             providers: self
                 .candidates

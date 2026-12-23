@@ -133,13 +133,7 @@ impl BoundCall {
     }
 
     fn compute_outputs(&mut self) -> Result<&[HostOrtValue]> {
-        let shared = &self.state.shared;
-        invoke_device_compute(
-            &mut self.context,
-            &shared.runtime,
-            shared.index,
-            |context| unsafe { (shared.compute)(shared.info, self.state.raw, context) },
-        )?;
+        self.state.compute(&mut self.context)?;
         if let Some(scratch) = self.context.device_scratch() {
             scratch.borrow().require_complete()?;
         }
@@ -386,7 +380,7 @@ impl DeviceBoundary {
     fn try_transaction(&self) -> Result<std::sync::MutexGuard<'_, DeviceTransaction>> {
         self.transaction.try_lock().map_err(|error| match error {
             std::sync::TryLockError::WouldBlock => kernel_error(
-                "Device transaction is inside another callback; retry after that invocation returns",
+                "Device transaction is changing state; retry after the active submission returns",
             ),
             std::sync::TryLockError::Poisoned(_) => kernel_error(
                 "Device transaction lock is poisoned; recreate the runtime before submitting",
@@ -398,26 +392,47 @@ impl DeviceBoundary {
 impl<'a> DispatchReservation<'a> {
     pub(super) fn acquire(boundary: &'a DeviceBoundary, phase: DeviceTransaction) -> Result<Self> {
         let mut guard = boundary.try_transaction()?;
-        if *guard == DeviceTransaction::Quarantined {
-            return Err(kernel_error(
+        match *guard {
+            DeviceTransaction::Idle => {
+                *guard = phase;
+                Ok(Self(Some(boundary)))
+            }
+            DeviceTransaction::Quarantined => Err(kernel_error(
                 "Device runtime is Quarantined because a previous submission has no completion receipt. Restart the process before retrying",
-            ));
+            )),
+            DeviceTransaction::Acquiring => Err(kernel_error(
+                "Device invocation is reserved by an external producer; retry after its acquisition completes",
+            )),
+            DeviceTransaction::PreparingDispatch | DeviceTransaction::PendingDispatch => {
+                Err(kernel_error(format!(
+                    "Device runtime is {:?}; finish the active submission before retrying",
+                    *guard,
+                )))
+            }
         }
-        if *guard != DeviceTransaction::Idle {
-            return Err(kernel_error(format!(
-                "Device runtime is {:?}; finish the active submission before retrying",
-                *guard,
-            )));
-        }
-        *guard = phase;
-        Ok(Self(Some(boundary)))
+    }
+
+    // The reservation remains exclusive during external acquisition. No
+    // transaction guard may cross an allocator, producer, Compute or Flush.
+    pub(super) fn acquire_external<T>(&mut self, acquire: impl FnOnce() -> T) -> T {
+        let boundary = self.0.expect("active Device reservation");
+        let set_phase = |phase| {
+            *boundary
+                .transaction
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = phase;
+        };
+        set_phase(DeviceTransaction::Acquiring);
+        let result = acquire();
+        set_phase(DeviceTransaction::PendingDispatch);
+        result
     }
 
     fn leave_pending(mut self) {
         self.0 = None;
     }
 
-    fn quarantine(mut self, owners: impl Sized, error: EpError) -> EpError {
+    pub(super) fn quarantine(mut self, owners: impl Sized, error: EpError) -> EpError {
         self.quarantine_active(owners, error)
     }
 
@@ -453,7 +468,7 @@ impl PluginDeviceStream {
         };
         let allocator = DeviceAllocator::create(runtime, boundary.info)?;
         Ok(Some(Self {
-            stream: Rc::new(stream),
+            stream,
             allocator,
             transfers: Rc::default(),
         }))
@@ -606,7 +621,7 @@ impl PluginDeviceStream {
             })?;
             if !matches!(
                 &call.context.stream,
-                Some(ComputeStream::Shared(stream)) if Rc::ptr_eq(stream, &self.stream)
+                Some(stream) if Rc::ptr_eq(stream, &self.stream)
             ) {
                 return Err(kernel_error(format!(
                     "Device dispatch sequence call {index} uses a different stream; prepare every call on this exact stream"
@@ -1460,9 +1475,7 @@ fn bind_call(
     queued: Option<(&PluginDeviceStream, DispatchWorkspace<'_>)>,
     forwarded: Vec<ForwardedInput>,
 ) -> BoundCall {
-    let stream = queued
-        .as_ref()
-        .map(|(s, _)| ComputeStream::Shared(s.stream.clone()));
+    let stream = queued.as_ref().map(|(s, _)| s.stream.clone());
     let scratch = queued.map(|(stream, workspace)| DeviceScratch {
         info: state
             .shared
@@ -1613,18 +1626,8 @@ impl<C: AsRef<[BoundCall]>> PendingCalls<C> {
         let fence = stream.flush(shared.index);
         let (calls, submitted) = self.submitted.take().expect("fenced Device calls");
         let reservation = DispatchReservation(Some(boundary));
-        if let Err(fence) = fence {
-            let error = match submitted {
-                Err(error) => kernel_error(format!(
-                    "{error}; fencing the failed Device dispatch also failed: {fence}"
-                )),
-                Ok(()) => fence,
-            };
-            return Err(reservation.quarantine(calls, error));
-        }
-        if let Err(error) = submitted {
-            drop(calls);
-            return Err(error);
+        if let Err(failure) = after_fence(submitted, fence) {
+            return Err(failure.resolve(reservation, calls));
         }
         Ok(publish(calls))
     }

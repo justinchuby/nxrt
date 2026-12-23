@@ -48,9 +48,9 @@ pub use nxrt_ep_api::{
     WeightId,
 };
 pub use placement::{
-    EpCandidate, EpResourceSummary, KvPlacementPreference, PartitionPlacementRecord,
-    PhasePlacementOverride, PlacementControl, PlacementPlan, PlacementPlanner, PlacementRationale,
-    RegionSelector,
+    EpCandidate, EpResourceSummary, KvPlacementPreference, LoweredCoverCost,
+    PartitionPlacementRecord, PhasePlacementOverride, PlacementControl, PlacementPlan,
+    PlacementPlanner, PlacementRationale, RegionSelector,
 };
 pub mod diagnostics {
     //! Process-wide executor profiling, dense-weight prefetch telemetry, and
