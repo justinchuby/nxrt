@@ -1769,7 +1769,7 @@ fn governed_cuda_schedules_mixed_device_cover() -> Result<(), Box<dyn std::error
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
     let provider = governed_legacy_provider(ledger.clone(), PluginDeviceGeometry::Static)?;
     // SAFETY: the first-party CUDA factory retains independent ComputeInfos on one CUDA context.
-    unsafe { mixed_device_cover::check(provider, ledger) }
+    unsafe { mixed_device_cover::check(provider, ledger, false) }
 }
 
 #[test]

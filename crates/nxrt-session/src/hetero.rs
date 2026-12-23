@@ -613,38 +613,12 @@ impl SelectedDeviceCover {
         scratch_bytes_per_region: usize,
         limits: &OnnxLoadLimits,
     ) -> Result<Self> {
-        use nxrt_ep_api::abi::{NativePluginProfile, PluginDeviceFactory, PluginDeviceGeometry};
-        let NativePluginProfile::StrictDevice {
-            factory: PluginDeviceFactory::Governed(memory),
-            geometry: PluginDeviceGeometry::Static,
-        } = device.spec().profile()
-        else {
-            return Err(SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary: "the selected mixed Device path requires a governed strict Device registration with static geometry".into(),
-            });
-        };
-        if host.device_type() != DeviceType::Cpu || host_offers.is_empty() {
+        let (providers, device_id) = Self::device_cover_providers(host, device.clone())?;
+        if host_offers.is_empty() {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: "select at least one complete region from a caller-buffer CPU compiler for the Host part of the mixed cover".into(),
             });
         }
-        let device_id = DeviceId::new(device.spec().device_type(), memory.ordinal());
-        if device_id.is_host_accessible() {
-            return Err(SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary:
-                    "the selected strict Device provider must declare a non-Host device".into(),
-            });
-        }
-        let providers = [
-            ProviderPlacement {
-                ep: EpId(0),
-                provider: host,
-            },
-            ProviderPlacement {
-                ep: EpId(1),
-                provider: device.clone(),
-            },
-        ];
         validate_source_for_host_regions(graph, &providers, limits)?;
         let cache = source_view_cache(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
@@ -658,7 +632,7 @@ impl SelectedDeviceCover {
                 invalid.node_ids,
             )));
         }
-        let mut partitions = selected_host_partitions(
+        let partitions = selected_host_partitions(
             &providers,
             host_offers
                 .into_iter()
@@ -676,6 +650,122 @@ impl SelectedDeviceCover {
                 placement_summary: "the strict Device plugin offered none of the remaining regions; choose a different complete cover".into(),
             });
         }
+        // SAFETY: the caller certifies repeated Compile on this exact provider.
+        unsafe {
+            Self::compile_cover(
+                graph,
+                weights,
+                &providers,
+                device_id,
+                partitions,
+                offers,
+                scratch_bytes_per_region,
+                limits,
+            )
+        }
+    }
+
+    /// Opt in to Device-first placement: prefer a whole Device program,
+    /// otherwise use closed Host offers for the remaining nodes. Return
+    /// `None` without compiling when a bounded search finds no complete mixed
+    /// cover or the source is outside the static mixed subset, so the caller
+    /// can keep its existing whole-provider selection.
+    ///
+    /// # Safety
+    /// The configured Device plugin must preserve earlier ComputeInfos across
+    /// subsequent GetCapability and Compile callbacks, including failure.
+    pub unsafe fn build_automatic(
+        graph: &Graph,
+        weights: &Arc<WeightStore>,
+        host: Arc<dyn ExecutionProvider>,
+        device: Arc<crate::PluginExecutionProvider>,
+        scratch_bytes_per_region: usize,
+        limits: &OnnxLoadLimits,
+    ) -> Result<Option<Self>> {
+        let (providers, device_id) = Self::device_cover_providers(host, device.clone())?;
+        match validate_source_for_host_regions(graph, &providers, limits) {
+            Ok(()) => {}
+            Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
+                tracing::trace!(%placement_summary, "declining automatic static mixed Device cover");
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+        let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+        let offers = device.automatic_device_offers(graph, &resolver)?;
+        let occupied: HashSet<_> = offers
+            .iter()
+            .flat_map(|offer| offer.claim().node_ids.iter().copied())
+            .collect();
+        if occupied.is_empty() || occupied.len() == graph.num_nodes() {
+            return Ok(None);
+        }
+        let retained: Vec<_> = offers
+            .iter()
+            .map(|offer| offer.claim().node_ids.as_slice())
+            .collect();
+        let host_offers = SourceRegionClaim::query_with_retained_regions(
+            providers[0].provider.as_ref(),
+            graph,
+            &resolver,
+            None,
+            &retained,
+        )?;
+        let cache = source_view_cache(graph)?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let ports = OrtGraphView::new(&view);
+        let host_offers: Vec<_> = host_offers
+            .into_iter()
+            .filter(|offer| ports.exact_source_ports(offer))
+            .collect();
+        let retained: Vec<_> = offers
+            .iter()
+            .map(|offer| partition_from_offer(&providers[1], offer.claim().clone()))
+            .collect();
+        let selected = select_host_offers(&ports, &retained, &occupied, &host_offers);
+        if occupied.len()
+            + selected
+                .iter()
+                .map(|claim| claim.node_ids.len())
+                .sum::<usize>()
+            != graph.num_nodes()
+        {
+            return Ok(None);
+        }
+        let partitions = selected
+            .into_iter()
+            .map(|claim| compiled_host_partition(&providers[0], claim.clone(), None))
+            .collect();
+        // SAFETY: the caller certifies repeated Compile on this exact provider.
+        unsafe {
+            Self::compile_cover(
+                graph,
+                weights,
+                &providers,
+                device_id,
+                partitions,
+                offers,
+                scratch_bytes_per_region,
+                limits,
+            )
+        }
+        .map(Some)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The shared build receives the checked source, provider placements, offers, and allocation limits"
+    )]
+    unsafe fn compile_cover(
+        graph: &Graph,
+        weights: &Arc<WeightStore>,
+        providers: &[ProviderPlacement; 2],
+        device_id: DeviceId,
+        mut partitions: Vec<Partition>,
+        offers: Vec<crate::plugin_interop::StrictDeviceRegionOffer<'_>>,
+        scratch_bytes_per_region: usize,
+        limits: &OnnxLoadLimits,
+    ) -> Result<Self> {
         let mut bindings = Vec::with_capacity(offers.len());
         for offer in &offers {
             let mut partition = partition_from_offer(&providers[1], offer.claim().clone());
@@ -703,7 +793,7 @@ impl SelectedDeviceCover {
                 plan,
                 graph,
                 weights,
-                &providers,
+                providers,
                 None,
                 false,
                 crate::PreparationOptions::DISABLED,
@@ -713,6 +803,51 @@ impl SelectedDeviceCover {
                 scratch_bytes_per_region,
             )?,
         })
+    }
+
+    fn device_cover_providers(
+        host: Arc<dyn ExecutionProvider>,
+        device: Arc<crate::PluginExecutionProvider>,
+    ) -> Result<([ProviderPlacement; 2], DeviceId)> {
+        use nxrt_ep_api::abi::{NativePluginProfile, PluginDeviceFactory, PluginDeviceGeometry};
+        let NativePluginProfile::StrictDevice {
+            factory: PluginDeviceFactory::Governed(memory),
+            geometry: PluginDeviceGeometry::Static,
+        } = device.spec().profile()
+        else {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: "the selected mixed Device path requires a governed strict Device registration with static geometry".into(),
+            });
+        };
+        if host.device_type() != DeviceType::Cpu {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary:
+                    "select a caller-buffer CPU compiler for the Host part of the mixed cover"
+                        .into(),
+            });
+        }
+        let device_id = DeviceId::new(device.spec().device_type(), memory.ordinal());
+        if device_id.is_host_accessible() {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary:
+                    "the selected strict Device provider must declare a non-Host device".into(),
+            });
+        }
+        let host = ProviderPlacement {
+            ep: EpId(0),
+            provider: host,
+        };
+        require_host_region_compiler(&host)?;
+        Ok((
+            [
+                host,
+                ProviderPlacement {
+                    ep: EpId(1),
+                    provider: device,
+                },
+            ],
+            device_id,
+        ))
     }
 
     pub fn plan(&self) -> &HeterogeneousPlan {

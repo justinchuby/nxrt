@@ -1216,6 +1216,26 @@ unsafe extern "C" fn factory_create_ep(
                 Ok(enabled) => exported_ep.staged_device_partitions = enabled,
                 Err(status) => return status,
             }
+            match native_session_marker(
+                session_options,
+                nxrt_ep_api::abi::DEVICE_REGION_PROPOSALS_ONLY,
+                false,
+            ) {
+                Ok(true)
+                    if compile_only
+                        && !exported_ep.staged_device_partitions
+                        && !exported_ep.host_accessible =>
+                {
+                    exported_ep.device_region_proposals_only = true;
+                }
+                Ok(true) => {
+                    return fail_status(
+                        "CreateEp: Device source proposals require a strict Native Device registration; do not combine this marker with staged or Host execution",
+                    );
+                }
+                Ok(false) => {}
+                Err(status) => return status,
+            }
         }
         exported_ep.operator_exclusions = exported.operator_exclusions;
 
