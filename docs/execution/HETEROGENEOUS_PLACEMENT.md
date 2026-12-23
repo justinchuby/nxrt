@@ -171,6 +171,12 @@ partially executed request.
 
 ## Ownership and transfer semantics
 
+Whole and mixed plans use the same input-name indexing, dense-layout checks,
+dimension checks and duplicate detection. A mixed run validates the full
+tensor boundary before opening an automatic Device stream or running a region.
+Only argument positions survive in reusable scratch. Each call resolves the
+current tensors again, including any input returned directly as an output.
+
 Once the regions are ordered, preparation resolves each input to the
 caller's current input, a resident value, or a planned transfer. Only the
 first consumer on a destination requests a copy. A shared Host edge keeps
