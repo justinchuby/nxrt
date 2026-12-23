@@ -499,6 +499,12 @@ static ENCODERS: &[EncoderProfile] = &[
         token_type_ids: true,
     },
     EncoderProfile {
+        model_type: "roberta-prelayernorm",
+        prepare: roberta::prepare_prelayernorm,
+        attention_mask: true,
+        token_type_ids: true,
+    },
+    EncoderProfile {
         model_type: "camembert",
         prepare: roberta::prepare_camembert,
         attention_mask: true,

@@ -1,7 +1,7 @@
 use super::{
-    Admission, EPSILON, HIDDEN, INTERMEDIATE, LAYERS, POSITIONS, VOCAB, Weights, config,
-    distilbert_weight_key, gelu_exact, reference_encoder_with_layout, tanh_gelu, weights,
-    write_mapped_checkpoint,
+    Admission, EPSILON, HIDDEN, INTERMEDIATE, LAYERS, POSITIONS, SourceTensor, VOCAB, Weights,
+    config, distilbert_weight_key, gelu_exact, reference_encoder_with_layout, tanh_gelu, weights,
+    write_mapped_checkpoint_with_positions,
 };
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
@@ -16,13 +16,17 @@ pub(super) enum Family {
     Roberta,
     XlmRoberta,
     XlmRobertaXl,
+    RobertaPreLayerNorm,
     Camembert,
 }
 
 impl Family {
     pub(super) fn fixture(self) -> Weights {
         let mut weights = weights();
-        if matches!(self, Self::Camembert | Self::XlmRobertaXl) {
+        if matches!(
+            self,
+            Self::Camembert | Self::XlmRobertaXl | Self::RobertaPreLayerNorm
+        ) {
             let segments = weights
                 .get_mut("embeddings.token_type_embeddings.weight")
                 .unwrap();
@@ -37,11 +41,28 @@ impl Family {
                 weights.insert(format!("encoder.LayerNorm.{suffix}"), value);
             }
         }
+        if matches!(self, Self::RobertaPreLayerNorm) {
+            for (suffix, values) in [
+                ("weight", vec![0.8, 1.2, 0.6, 1.1]),
+                ("bias", vec![0.18, -0.07, 0.04, -0.22]),
+            ] {
+                weights.insert(
+                    format!("encoder.LayerNorm.{suffix}"),
+                    SourceTensor {
+                        shape: vec![HIDDEN],
+                        values,
+                    },
+                );
+            }
+        }
         weights
     }
 
     pub(super) fn segment_ids(self) -> [i64; 3] {
-        if matches!(self, Self::Camembert | Self::XlmRobertaXl) {
+        if matches!(
+            self,
+            Self::Camembert | Self::XlmRobertaXl | Self::RobertaPreLayerNorm
+        ) {
             [0; 3]
         } else {
             [0, 1, 1]
@@ -51,14 +72,18 @@ impl Family {
     pub(super) fn padding_offset(self) -> bool {
         matches!(
             self,
-            Self::Roberta | Self::XlmRoberta | Self::XlmRobertaXl | Self::Camembert
+            Self::Roberta
+                | Self::XlmRoberta
+                | Self::XlmRobertaXl
+                | Self::Camembert
+                | Self::RobertaPreLayerNorm
         )
     }
 
     pub(super) fn encoder_activation(self) -> fn(f32) -> f32 {
         if matches!(
             self,
-            Self::DistilBert | Self::Camembert | Self::XlmRobertaXl
+            Self::DistilBert | Self::Camembert | Self::XlmRobertaXl | Self::RobertaPreLayerNorm
         ) {
             gelu_exact
         } else {
@@ -84,7 +109,8 @@ impl Family {
             if distil { 1e-12 } else { EPSILON },
             (
                 self.encoder_activation(),
-                matches!(self, Self::XlmRobertaXl),
+                matches!(self, Self::XlmRobertaXl | Self::RobertaPreLayerNorm),
+                !matches!(self, Self::XlmRobertaXl),
             ),
         )
     }
@@ -101,11 +127,18 @@ impl Family {
                     "max_position_embeddings":POSITIONS, "activation":"gelu", "torch_dtype":"float32"
                 });
             }
-            Self::Roberta | Self::XlmRoberta | Self::XlmRobertaXl | Self::Camembert => {
+            Self::Roberta
+            | Self::XlmRoberta
+            | Self::XlmRobertaXl
+            | Self::Camembert
+            | Self::RobertaPreLayerNorm => {
                 let (model, class) = match self {
                     Self::Roberta => ("roberta", "RobertaForMaskedLM"),
                     Self::XlmRoberta => ("xlm-roberta", "XLMRobertaForMaskedLM"),
                     Self::XlmRobertaXl => ("xlm-roberta-xl", "XLMRobertaXLForMaskedLM"),
+                    Self::RobertaPreLayerNorm => {
+                        ("roberta-prelayernorm", "RobertaPreLayerNormForMaskedLM")
+                    }
                     Self::Camembert => ("camembert", "CamembertForMaskedLM"),
                     _ => unreachable!(),
                 };
@@ -120,6 +153,11 @@ impl Family {
                 if matches!(self, Self::XlmRobertaXl) {
                     cfg["type_vocab_size"] = json!(1);
                     cfg["tokenizer_class"] = json!("XLMRobertaTokenizer");
+                    cfg["hidden_act"] = json!("gelu");
+                }
+                if matches!(self, Self::RobertaPreLayerNorm) {
+                    cfg["type_vocab_size"] = json!(1);
+                    cfg["position_embedding_type"] = json!("absolute");
                     cfg["hidden_act"] = json!("gelu");
                 }
             }
@@ -140,6 +178,12 @@ impl Family {
                     ".attention.self_attn_layer_norm."
                 )
                 .replace(".output.LayerNorm.", ".LayerNorm.")
+            )),
+            Self::RobertaPreLayerNorm => Some(format!(
+                "roberta_prelayernorm.{}",
+                key.replace(".attention.output.LayerNorm.", ".attention.LayerNorm.")
+                    .replace(".output.LayerNorm.", ".intermediate.LayerNorm.")
+                    .replace("encoder.LayerNorm.", "LayerNorm.")
             )),
         }
     }
@@ -165,7 +209,11 @@ impl Family {
                 "vocab_projector.weight",
                 &["vocab_projector.bias"],
             ),
-            Self::Roberta | Self::XlmRoberta | Self::XlmRobertaXl | Self::Camembert => (
+            Self::Roberta
+            | Self::XlmRoberta
+            | Self::XlmRobertaXl
+            | Self::Camembert
+            | Self::RobertaPreLayerNorm => (
                 "lm_head.dense",
                 "lm_head.layer_norm",
                 "lm_head.decoder.weight",
@@ -230,12 +278,17 @@ impl HeadWeights {
         for &alias in bias {
             extras.push((alias, &[VOCAB], &self.logits_bias));
         }
-        write_mapped_checkpoint(
+        let positions: Vec<_> = (0..POSITIONS as i64).collect();
+        write_mapped_checkpoint_with_positions(
             root,
             weights,
             &family.config(tied),
             |key| family.key(key),
             &extras,
+            matches!(family, Family::RobertaPreLayerNorm).then_some((
+                "roberta_prelayernorm.embeddings.position_ids",
+                positions.as_slice(),
+            )),
         );
     }
 
@@ -285,6 +338,7 @@ fn masked_lm_exports_logits_with_original_tied_or_independent_decoders() {
         (Family::Roberta, false, false),
         (Family::XlmRoberta, true, false),
         (Family::XlmRobertaXl, true, false),
+        (Family::RobertaPreLayerNorm, true, false),
         (Family::Camembert, true, false),
     ] {
         let weights = family.fixture();

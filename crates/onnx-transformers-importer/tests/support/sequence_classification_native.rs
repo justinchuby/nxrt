@@ -62,6 +62,12 @@ fn classifiers_use_first_token_original_projection_and_source_activation() {
             "classifier.out_proj",
         ),
         (
+            Family::RobertaPreLayerNorm,
+            "RobertaPreLayerNormForSequenceClassification",
+            "classifier.dense",
+            "classifier.out_proj",
+        ),
+        (
             Family::Camembert,
             "CamembertForSequenceClassification",
             "classifier.dense",
@@ -211,6 +217,10 @@ fn token_classifiers_project_all_rows_without_pooling_or_activation() {
         (Family::Roberta, "RobertaForTokenClassification"),
         (Family::XlmRoberta, "XLMRobertaForTokenClassification"),
         (Family::XlmRobertaXl, "XLMRobertaXLForTokenClassification"),
+        (
+            Family::RobertaPreLayerNorm,
+            "RobertaPreLayerNormForTokenClassification",
+        ),
         (Family::Camembert, "CamembertForTokenClassification"),
     ] {
         let weights = family.fixture();

@@ -266,7 +266,7 @@ fn reference_encoder(
         positions,
         keep,
         epsilon,
-        (activation, false),
+        (activation, false, true),
     )
 }
 
@@ -277,7 +277,7 @@ fn reference_encoder_with_layout(
     positions: Option<&[usize]>,
     keep: &[i64],
     epsilon: f32,
-    (activation, pre_norm): (impl Fn(f32) -> f32, bool),
+    (activation, pre_norm, embedding_norm): (impl Fn(f32) -> f32, bool, bool),
 ) -> Vec<f32> {
     let row = |table: &str, row: usize| &weights[table].values[row * HIDDEN..(row + 1) * HIDDEN];
     let state: Vec<_> = ids
@@ -295,10 +295,10 @@ fn reference_encoder_with_layout(
             } else {
                 add(word, position)
             };
-            if pre_norm {
-                embedding
-            } else {
+            if embedding_norm {
                 norm(weights, "embeddings.LayerNorm", &embedding, epsilon)
+            } else {
+                embedding
             }
         })
         .collect();

@@ -83,6 +83,7 @@ const CLASSIFIER: ClassifierRoles = ClassifierRoles {
 struct Profile {
     namespace: &'static str,
     class_stem: &'static str,
+    weight_prefix: &'static str,
     layers: &'static LayerRoles,
     normalization: AbsoluteNormalization,
 }
@@ -92,6 +93,7 @@ impl Profile {
         Self {
             namespace,
             class_stem,
+            weight_prefix: "roberta",
             layers: &BERT_LAYERS,
             normalization: AbsoluteNormalization::PostResidual,
         }
@@ -101,6 +103,12 @@ impl Profile {
 const XLM_XL_LAYERS: LayerRoles = LayerRoles {
     attention_norm: "attention.self_attn_layer_norm",
     ffn_norm: "LayerNorm",
+    ..BERT_LAYERS
+};
+
+const PRELAYERNORM_LAYERS: LayerRoles = LayerRoles {
+    attention_norm: "attention.LayerNorm",
+    ffn_norm: "intermediate.LayerNorm",
     ..BERT_LAYERS
 };
 
@@ -123,10 +131,28 @@ pub(crate) fn prepare_xlm_xl(bytes: &[u8], task: EncoderTask) -> Result<Prepared
         Profile {
             namespace: "xlm-roberta-xl",
             class_stem: "XLMRobertaXL",
+            weight_prefix: "roberta",
             layers: &XLM_XL_LAYERS,
             normalization: AbsoluteNormalization::PreResidual {
                 embedding: None,
                 final_norm: "encoder.LayerNorm",
+            },
+        },
+    )
+}
+
+pub(crate) fn prepare_prelayernorm(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
+    prepare_profile(
+        bytes,
+        task,
+        Profile {
+            namespace: "roberta-prelayernorm",
+            class_stem: "RobertaPreLayerNorm",
+            weight_prefix: "roberta_prelayernorm",
+            layers: &PRELAYERNORM_LAYERS,
+            normalization: AbsoluteNormalization::PreResidual {
+                embedding: Some("embeddings.LayerNorm"),
+                final_norm: "LayerNorm",
             },
         },
     )
@@ -233,7 +259,7 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
             relative_bias: None,
             normalization: profile.normalization,
             namespace,
-            weight_prefix: "roberta",
+            weight_prefix: profile.weight_prefix,
             hidden,
             intermediate: config.intermediate_size,
             layers: config.num_hidden_layers,

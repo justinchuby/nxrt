@@ -222,6 +222,7 @@ registry reserves all built-in keys from custom registration.
 `BertForMaskedLM`, `DistilBertModel`, `DistilBertForMaskedLM`, `RobertaModel`,
 `RobertaForMaskedLM`, `XLMRobertaModel`, `XLMRobertaForMaskedLM`, `CamembertModel`, `CamembertForMaskedLM`,
 `XLMRobertaXLModel`, `XLMRobertaXLForMaskedLM`,
+`RobertaPreLayerNormModel`, `RobertaPreLayerNormForMaskedLM`,
 `ModernBertModel`, `ModernBertForMaskedLM`, `MPNetModel`, and `MPNetForMaskedLM` checkpoints,
 without their pooler or language model head. Their opset-29 graphs take
 batch-one Int64 `input_ids` and `attention_mask` (nonzero marks a visible key).
@@ -232,8 +233,9 @@ All profiles return Float32 `hidden_states`. As with the decoder importer, an
 original Float32 checkpoint requires an explicit `dtype` or `torch_dtype`
 declaration.
 
-XLM-RoBERTa-XL normalizes before its attention and feed-forward branches and
-after the last encoder layer. It does not apply an embedding LayerNorm.
+XLM-RoBERTa-XL and RoBERTa-PreLayerNorm normalize before attention and
+feed-forward branches and after the last encoder layer. RoBERTa-PreLayerNorm
+also preserves its original embedding LayerNorm.
 
 ALBERT sums and normalizes its original narrow word, position and segment
 embeddings before the learned hidden-width projection. Its encoder reuses
@@ -263,7 +265,8 @@ projection, and validates the checkpoint's label count and index mappings.
 ALBERT uses its original pooler followed by tanh.
 
 `import_token_classification_checkpoint` selects `ForTokenClassification`
-checkpoints for ALBERT, BERT, DistilBERT, RoBERTa, XLM-R, XLM-R XL, and CamemBERT.
+checkpoints for ALBERT, BERT, DistilBERT, RoBERTa (including PreLayerNorm),
+XLM-R, XLM-R XL, and CamemBERT.
 It applies the original classifier
 directly to each encoder row and returns raw Float32 `[1, sequence, num_labels]`
 `logits` in checkpoint label order. The attention mask controls key visibility;
