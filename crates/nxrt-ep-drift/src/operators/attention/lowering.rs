@@ -587,6 +587,7 @@ pub(super) enum CacheLayout<P> {
         table: P,
         pages: super::indexed::Pages,
         batches: i32,
+        kv_heads: i32,
     },
     Flat([i32; 4], super::FlatCache),
     Append {
@@ -619,14 +620,19 @@ impl<P> CacheLayout<P> {
                 table,
                 pages,
                 batches,
+                kv_heads,
             } => {
                 inputs.push((c"blocks", table));
                 let size = pages.size;
                 let cols = pages.columns;
-                let index = format!("({head} * {cols} + {position} / {size})");
+                // The shader head already accounts for query grouping. The
+                // batch selects the table row, the local KV head selects
+                // the interleaved vector within each physical token.
+                let index = format!("({head} / {kv_heads} * {cols} + {position} / {size})");
                 let page = format!("args.blocks.Read(0, 0, {index} / 4, 0)[{index} % 4]");
-                let read = format!("args.{tensor}.Read({position} % {size}, {page}, {slice}, 0)");
-                return ([1, batches, cols * size, shape[3]], Some(read));
+                let row = format!("({position} % {size}) * {kv_heads} + {head} % {kv_heads}");
+                let read = format!("args.{tensor}.Read({row}, {page}, {slice}, 0)");
+                return ([1, batches * kv_heads, cols * size, shape[3]], Some(read));
             }
             Self::Flat(full, kind) => {
                 shape = full;
@@ -3132,8 +3138,8 @@ pub(super) fn compile_with_pages(
     let (q, mut k, mut v) = if let Some(pages) = pages {
         (
             bind(&mut builder, qh, queries, depth)?,
-            builder.float_input([1, pages.count, pages.size, depth])?,
-            builder.float_input([1, pages.count, pages.size, value_depth])?,
+            builder.float_input([1, pages.count, pages.size * kh, depth])?,
+            builder.float_input([1, pages.count, pages.size * kh, value_depth])?,
         )
     } else if packed {
         let input =
@@ -3203,6 +3209,7 @@ pub(super) fn compile_with_pages(
             table,
             pages,
             batches: batch,
+            kv_heads: kh,
         },
         None => CacheLayout::Dense,
     };
