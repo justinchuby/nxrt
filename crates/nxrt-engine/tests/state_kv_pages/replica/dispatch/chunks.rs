@@ -12,20 +12,14 @@ fn metal_ragged_cuts_match_sequential_attention() -> anyhow::Result<()> {
 }
 
 fn exercise(ep: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
-    for encoding in [StateEncoding::Portable, StateEncoding::ExperimentalV1] {
-        for bound in [false, true] {
-            check(encoding, ep.clone(), bound)?;
-        }
+    for bound in [false, true] {
+        check(ep.clone(), bound)?;
     }
     Ok(())
 }
 
-fn check(
-    encoding: StateEncoding,
-    ep: Option<Arc<PluginExecutionProvider>>,
-    bound: bool,
-) -> anyhow::Result<()> {
-    let (store, cpu, mut reader) = setup_reader(encoding, ep, bound, 4)?;
+fn check(ep: Option<Arc<PluginExecutionProvider>>, bound: bool) -> anyhow::Result<()> {
+    let (store, cpu, mut reader) = setup_reader(ep, bound, 4)?;
     let a = store.start()?;
     let query = [1., 0., 0., 1., -1., 1., 0.5, -0.5];
     let other = [-1., 0., 1., 1., 0.5, 0., 0., -1.];
@@ -145,7 +139,7 @@ fn metal_nineteen_rows_publish_only_the_chosen_prefix() -> anyhow::Result<()> {
 }
 
 fn boundary(ep: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
-    let (store, cpu, mut reader) = setup_reader(StateEncoding::Portable, ep, false, 19)?;
+    let (store, cpu, mut reader) = setup_reader(ep, false, 19)?;
     let zero = store.start()?;
     let values: [_; 19] = std::array::from_fn(|i| [i as f32 + 1.; 6]);
     let inputs = values.each_ref().map(|v| {
@@ -213,10 +207,8 @@ fn boundary(ep: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
 #[test]
 fn reject_invalid_chunks_before_mutation_and_release_every_ticket() -> anyhow::Result<()> {
     let (store, _) = setup()?;
-    let graph = fixture_with_geometry(StateEncoding::ExperimentalV1, 64, 2)?;
-    let proof = KvRowRegion::probe(&graph, None)
-        .map_err(anyhow::Error::msg)?
-        .unwrap();
+    let graph = fixture_with_geometry(64, 2)?;
+    let proof = KvRowRegion::probe(&graph, fixture_binding(&graph, 64)).unwrap();
     let mut reader = store
         .host_replica(LAYOUT, &HostTensorAllocator::standalone())?
         .compile_rows(

@@ -123,12 +123,15 @@ fn hand_off_standard_feedback_to_a_guarded_session() {
     let dir = PathBuf::from(std::env::var_os("MOBIUS_CONFORMANCE_ARTIFACTS").unwrap());
     let cpu = || InferenceSession::builder().device(DevicePreference::Cpu);
     let mut prefill = cpu().model(dir.join("feedback.onnx")).build().unwrap();
-    let (graph, weights) = nxrt_loader::load_model_ir_with_weights(
-        dir.join("feedback-state.onnx"),
-        &Default::default(),
-    )
-    .unwrap();
-    let mut decode = cpu().build_state_graph(graph, weights).unwrap();
+    let (graph, weights) =
+        nxrt_loader::load_model_ir_with_weights(dir.join("feedback.onnx"), &Default::default())
+            .unwrap();
+    let feedback = nxrt_session::state::KvFeedback {
+        past: graph.inputs()[..2].try_into().unwrap(),
+        present: graph.outputs()[1..].try_into().unwrap(),
+        capacity: 2.try_into().unwrap(),
+    };
+    let mut decode = cpu().build_kv_graph(graph, weights, &[feedback]).unwrap();
     let data = |v: &[f32]| Tensor::from_f32(&[1, 1, v.len(), 1], v).unwrap();
     let q = data(&[0.]);
     let k = data(&[2.]);

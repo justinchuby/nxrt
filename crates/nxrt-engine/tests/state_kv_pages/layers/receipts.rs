@@ -20,7 +20,7 @@ fn operation<T>(head: &StateHandle<T>, number: u64, inputs: &[u8]) -> OperationK
 #[test]
 fn lost_reply_survives_another_commit_and_teardown_without_reexecuting() -> anyhow::Result<()> {
     let pool = store(8, 2)?;
-    let layers = stack(&pool, StateEncoding::ExperimentalV1)?;
+    let layers = stack(&pool)?;
     let head = layers.start(0u32)?;
     let mut window = OperationWindow::new(2.try_into()?);
     let first = operation(&head, 1, b"two-layer-fp32/v1;rows=1,3,5;accept=2");
@@ -226,7 +226,7 @@ fn memory_waiter_revalidates_its_original_version_after_another_call_commits() -
 {
     // Ten two-row commits fill ten pages. Another request temporarily owns the last two.
     let pool = store(12, 0)?;
-    let layers = stack_with_capacity(&pool, StateEncoding::Portable, 32)?;
+    let layers = stack_with_capacity(&pool, 32)?;
     let head = layers.start(0u32)?;
     for _ in 0..10 {
         append(&layers, head.reserve(&head.version()?)?, &[1, 1])?;
@@ -284,7 +284,7 @@ fn memory_waiter_revalidates_its_original_version_after_another_call_commits() -
 #[test]
 fn delayed_tool_result_needs_its_original_cut_even_after_slot_reuse() -> anyhow::Result<()> {
     let pool = store(4, 2)?;
-    let layers = stack(&pool, StateEncoding::ExperimentalV1)?;
+    let layers = stack(&pool)?;
     let mut slot = layers.start(0u32)?;
     let retained = append(&layers, slot.reserve(&slot.version()?)?, &[1])?;
     let request = operation(&slot, 42, b"two-layer-fp32/v1;tool-result=9");

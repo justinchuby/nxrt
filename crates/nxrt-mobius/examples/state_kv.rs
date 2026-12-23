@@ -1,14 +1,14 @@
-//! Emit equivalent standalone graphs for independent ONNX checker and runtime tests.
-use nxrt_ir::{DataType, Graph, state::expand_kv};
+//! Emit portable tensor graphs for independent ONNX checker and runtime tests.
+use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{Model, encode_model};
 use nxrt_metadata::StateAliasing;
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits},
-    state::{IndexedKvRead, KvSpec, StateEncoding},
+    state::{IndexedKvRead, KvSpec},
 };
 use std::{error::Error, num::NonZeroUsize, path::PathBuf};
 
-fn model(encoding: StateEncoding) -> Result<Graph, Box<dyn Error>> {
+fn model() -> Result<Graph, Box<dyn Error>> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 32,
         max_inline_bytes: 1024,
@@ -37,10 +37,10 @@ fn model(encoding: StateEncoding) -> Result<Graph, Box<dyn Error>> {
     let y = g.ops().kv_attention(&q, &next, None)?;
     g.output("context", &y)?;
     g.kv_output(&parent, &next)?;
-    Ok(g.finish_component_with_encoding(encoding)?.into_parts().0)
+    Ok(g.finish_component()?.into_parts().0)
 }
 
-fn indexed(circular: bool, encoding: StateEncoding) -> Result<Graph, Box<dyn Error>> {
+fn indexed(circular: bool) -> Result<Graph, Box<dyn Error>> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 64,
         max_inline_bytes: 1024,
@@ -93,7 +93,7 @@ fn indexed(circular: bool, encoding: StateEncoding) -> Result<Graph, Box<dyn Err
     let y = g.ops().kv_indexed_attention(&q, &next, read, Some(&mask))?;
     g.output("context", &y)?;
     g.kv_output(&cache, &next)?;
-    Ok(g.finish_component_with_encoding(encoding)?.into_parts().0)
+    Ok(g.finish_component()?.into_parts().0)
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -107,18 +107,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         std::fs::write(dir.join(name), encode_model(&Model::new(g))?)?;
         Ok(())
     };
-    write("portable.onnx", &model(StateEncoding::Portable)?)?;
+    write("portable.onnx", &model()?)?;
     for (mode, circular) in [("linear", false), ("circular", true)] {
-        write(
-            &format!("{mode}.onnx"),
-            &indexed(circular, StateEncoding::Portable)?,
-        )?;
-        let explicit = indexed(circular, StateEncoding::ExperimentalV1)?;
-        write(&format!("{mode}_explicit.onnx"), &explicit)?;
-        write(&format!("{mode}_expanded.onnx"), &expand_kv(explicit)?.0)?;
+        write(&format!("{mode}.onnx"), &indexed(circular)?)?;
     }
-    let explicit = model(StateEncoding::ExperimentalV1)?;
-    write("explicit.onnx", &explicit)?;
-    let (expanded, _) = expand_kv(explicit)?;
-    write("expanded.onnx", &expanded)
+    Ok(())
 }

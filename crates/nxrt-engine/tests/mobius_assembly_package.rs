@@ -295,11 +295,11 @@ fn kv_variant() -> anyhow::Result<ComponentArtifact> {
     let result = g.ops().add(&y, &bias)?;
     g.output("out", &result)?;
     g.kv_output(&cache, &next)?;
-    Ok(g.finish_component_with_encoding(nxrt_mobius::state::StateEncoding::ExperimentalV1)?)
+    Ok(g.finish_component()?)
 }
 
 #[test]
-fn portable_and_explicit_kv_variants_share_packaged_projection_and_bias() -> anyhow::Result<()> {
+fn ordinary_and_guarded_sessions_share_packaged_projection_and_bias() -> anyhow::Result<()> {
     use nxrt_session::{DevicePreference, InferenceSession, Tensor};
     use onnx_model_package::{ModelPackage, SelectionRequest};
     let source = tempfile::tempdir()?;
@@ -310,7 +310,7 @@ fn portable_and_explicit_kv_variants_share_packaged_projection_and_bias() -> any
     fs::create_dir(&shared)?;
     let locations = [(original.canonicalize()?, WEIGHTS.to_owned())].into();
     {
-        let (explicit, owner) = kv_variant()?.bind_weights(|g| -> anyhow::Result<_> {
+        let (portable, owner) = kv_variant()?.bind_weights(|g| -> anyhow::Result<_> {
             Ok(bind_graph_keyed_weights(
                 g,
                 &[KeyedWeightFile::safetensors(&original)],
@@ -326,8 +326,7 @@ fn portable_and_explicit_kv_variants_share_packaged_projection_and_bias() -> any
             )?;
             Ok(())
         };
-        write("state.onnx", &explicit)?;
-        let (portable, plan) = explicit.expand_kv()?;
+        let plan = portable.kv_plan()?.unwrap();
         assert_eq!(plan.operations().len(), 3);
         assert_eq!(portable.parameters().len(), 2);
         assert_eq!(portable.kv_feedback()?.len(), 1);
@@ -366,19 +365,16 @@ fn portable_and_explicit_kv_variants_share_packaged_projection_and_bias() -> any
         dir.path().join("manifest.json"),
         serde_json::to_vec(&serde_json::json!({
             "schema_version":"1.0","components":{"model":{"component_name":"model",
-                "variants":{"portable":variant("portable.onnx",vec![other]),"state":variant("state.onnx",vec![])}}}
+                "variants":{"portable":variant("portable.onnx",vec![other])}}}
         }))?,
     )?;
     let package = ModelPackage::open(dir.path())?;
     let cpu = || InferenceSession::builder().device(DevicePreference::Cpu);
-    let state = package.select_index("model", &SelectionRequest::named("state"))?;
-    assert_eq!(
-        state.load_prepared(&target, 128, |_, _| unreachable!())?,
-        PreparedSelection::Absent
-    );
-    let state = state.resolve()?;
-    let (explicit, owner) =
-        nxrt_loader::load_model_ir_with_weights(state.model_path, &Default::default())?;
+    let selected = package
+        .select_index("model", &SelectionRequest::default())?
+        .resolve()?;
+    let (imported, owner) =
+        nxrt_loader::load_model_ir_with_weights(selected.model_path, &Default::default())?;
     let identities = |g: &Graph, weights: &nxrt_loader::WeightStore| -> anyhow::Result<_> {
         let mut keys = Vec::new();
         for (name, _, values) in stateless_linear::parameters(true) {
@@ -399,10 +395,15 @@ fn portable_and_explicit_kv_variants_share_packaged_projection_and_bias() -> any
         assert_ne!(keys[0].1, keys[1].1);
         Ok(keys)
     };
-    let identity = identities(&explicit, &owner)?;
+    let identity = identities(&imported, &owner)?;
     let mut mappings = nxrt_loader::WeightStore::new();
     mappings.seed_shared_external_mappings_from(&owner);
-    let mut guarded = cpu().build_state_graph(explicit, owner)?;
+    let feedback = nxrt_ir::state::KvFeedback {
+        past: imported.inputs()[..2].try_into().unwrap(),
+        present: imported.outputs()[1..].try_into().unwrap(),
+        capacity: 8.try_into().unwrap(),
+    };
+    let mut guarded = cpu().build_kv_graph(imported, owner, &[feedback])?;
     let portable = package.select_index("model", &SelectionRequest::default())?;
     assert_eq!(
         portable.load_prepared(&target, 128, |_, _| unreachable!())?,
@@ -419,7 +420,7 @@ fn portable_and_explicit_kv_variants_share_packaged_projection_and_bias() -> any
             &std::sync::Mutex::new(mappings),
             &Default::default(),
         )?;
-    assert!(graph.opset_import(nxrt_ir::state::DOMAIN).is_none());
+    assert!(graph.nodes().values().all(|n| n.is_default_domain()));
     assert_eq!(identities(&graph, &owner)?, identity);
     let mut plain = cpu().model_graph(graph, owner).build()?;
     drop(package);

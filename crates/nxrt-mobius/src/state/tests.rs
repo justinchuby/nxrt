@@ -433,10 +433,14 @@ fn ordinary_component_has_no_state_domain_and_rng_refuses_experimental_kv_export
         .unwrap();
     stateful.output("draw", &samples).unwrap();
     stateful.rng_output(&state, &next).unwrap();
-    assert!(matches!(
-        stateful.finish_component_with_encoding(StateEncoding::ExperimentalV1),
-        Err(MobiusError::UnsupportedStateExport(_))
-    ));
+    assert!(
+        stateful
+            .finish_component()
+            .unwrap()
+            .kv_plan()
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

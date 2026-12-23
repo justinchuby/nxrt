@@ -34,29 +34,18 @@ fn store(pages: usize, scratch_pages: usize) -> anyhow::Result<PagedKvStore> {
 #[path = "layers/sparse.rs"]
 mod sparse;
 
-fn stack(pool: &PagedKvStore, encoding: StateEncoding) -> anyhow::Result<PagedLayers> {
-    stack_with_capacity(pool, encoding, 16)
+fn stack(pool: &PagedKvStore) -> anyhow::Result<PagedLayers> {
+    stack_with_capacity(pool, 16)
 }
 
 pub(super) fn stack_with_capacity(
     pool: &PagedKvStore,
-    encoding: StateEncoding,
     capacity: usize,
 ) -> anyhow::Result<PagedLayers> {
     let cpu = CpuExecutionProvider::new()?;
     let program = |dv| -> anyhow::Result<_> {
-        let graph = fixture_with_geometry(encoding, capacity, dv)?;
-        let feedback = graph
-            .opset_import(nxrt_ir::state::DOMAIN)
-            .is_none()
-            .then(|| nxrt_ir::state::KvFeedback {
-                past: graph.inputs()[..2].try_into().unwrap(),
-                present: graph.outputs()[2..].try_into().unwrap(),
-                capacity: capacity.try_into().unwrap(),
-            });
-        let proof = KvRowRegion::probe(&graph, feedback)
-            .map_err(anyhow::Error::msg)?
-            .unwrap();
+        let graph = fixture_with_geometry(capacity, dv)?;
+        let proof = KvRowRegion::probe(&graph, fixture_binding(&graph, capacity)).unwrap();
         Ok(StateProgram::select(proof, &[&cpu])?.program.unwrap())
     };
     pool.bind_layers(vec![program(2)?, program(3)?])
@@ -155,8 +144,8 @@ fn check(pin: &VersionPin<PagedBundle<TensorState>>, xs: &[f32]) -> anyhow::Resu
 #[test]
 fn hybrid_siblings_accept_a_joint_cut_fork_cancel_and_restore() -> anyhow::Result<()> {
     let pool = store(10, 2)?;
-    let first = stack(&pool, StateEncoding::Portable)?;
-    let second = stack(&pool, StateEncoding::ExperimentalV1)?;
+    let first = stack(&pool)?;
+    let second = stack(&pool)?;
     let group = SharedWeightGroup::new("hybrid");
     let spec = TensorStateSpec::new(
         &group,
@@ -251,10 +240,10 @@ fn hybrid_siblings_accept_a_joint_cut_fork_cancel_and_restore() -> anyhow::Resul
 fn late_layer_failure_or_incomplete_stack_cannot_publish_any_group() -> anyhow::Result<()> {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     let pool = store(4, 2)?;
-    let good = stack(&pool, StateEncoding::Portable)?;
-    let graph = fixture_with_geometry(StateEncoding::ExperimentalV1, 16, 3)?;
+    let good = stack(&pool)?;
+    let graph = fixture_with_geometry(16, 3)?;
     let failing = pool.bind_layers(vec![
-        super::versions::program(StateEncoding::Portable)?,
+        super::versions::program()?,
         super::negotiation::fail_after_append(&graph)?,
     ])?;
     assert!(pool.bind_layers(vec![]).is_err());
@@ -321,7 +310,7 @@ fn late_layer_failure_or_incomplete_stack_cannot_publish_any_group() -> anyhow::
         .stage(reserve(), &[()], run)?
         .publish_prefix(2.try_into()?);
     assert!(invalid.is_err());
-    let other = stack(&store(4, 2)?, StateEncoding::Portable)?;
+    let other = stack(&store(4, 2)?)?;
     let foreign = other.stage(reserve(), &[()], run).err().unwrap();
     assert_eq!(
         foreign.downcast_ref::<StateConflict>(),
@@ -352,7 +341,7 @@ fn late_layer_failure_or_incomplete_stack_cannot_publish_any_group() -> anyhow::
 #[test]
 fn late_pool_exhaustion_releases_the_whole_chunk() -> anyhow::Result<()> {
     let pool = store(1, 0)?;
-    let layers = stack(&pool, StateEncoding::Portable)?;
+    let layers = stack(&pool)?;
     let head = layers.start(())?;
     let version = head.version()?;
     let run = |step: &mut PagedLayerStep<'_>, _: &(), _: &()| {

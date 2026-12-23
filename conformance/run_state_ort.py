@@ -155,11 +155,10 @@ def main():
     args = parser.parse_args()
     if not __debug__:
         parser.error("run Python without -O to enable conformance assertions")
-    standard = {k: n for k, n in CASES.items() if not k.endswith("_explicit")}
-    for name, count in standard.items():
+    for name, count in CASES.items():
         replay(args.backend / f"test_{name}", count)
     print(
-        f"ORT {ort.__version__} CPU passed {sum(standard.values())} converted datasets at opset 28"
+        f"ORT {ort.__version__} CPU passed {sum(CASES.values())} converted datasets at opset 28"
     )
 
 

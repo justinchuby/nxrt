@@ -27,7 +27,7 @@ use crate::{
     component::ComponentArtifact,
     nn::SlidingWindowMask,
 };
-use nxrt_ir::state::{IndexedMode, KvOp, KvWrite};
+use nxrt_ir::state::IndexedMode;
 use nxrt_ir::{Attribute, DataType, Dim, Shape, ValueId};
 use nxrt_metadata::{
     BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin,
@@ -42,19 +42,9 @@ fn invalid(detail: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("component state: {detail}"))
 }
 
-/// Wire encoding is independent of whether the component authors explicit state.
-#[derive(Clone, Copy, Debug, Default)]
-pub enum StateEncoding {
-    #[default]
-    Portable,
-    ExperimentalV1,
-}
-
 #[derive(Default)]
 pub(crate) struct Declarations {
     groups: Vec<Declaration>,
-    // IDs already issued by the typed builder. No graph search or second forward.
-    kv: Vec<KvOp<nxrt_ir::state::Pair>>,
 }
 
 impl Declarations {
@@ -387,53 +377,11 @@ impl GraphBuilder {
     }
 
     /// Validate and freeze the graph and its local state contract together.
-    pub fn finish_component(self) -> Result<ComponentArtifact> {
-        self.finish_component_with_encoding(StateEncoding::Portable)
-    }
-
-    pub fn finish_component_with_encoding(
-        mut self,
-        encoding: StateEncoding,
-    ) -> Result<ComponentArtifact> {
-        let Declarations {
-            groups: declarations,
-            kv,
-        } = std::mem::take(&mut self.states);
-        let explicit =
-            matches!(encoding, StateEncoding::ExperimentalV1) && !declarations.is_empty();
-        if explicit {
-            // Each import adds one node. Update and projection replace two
-            // tensor writes, and each read replaces one Attention.
-            self.check_extra_nodes(
-                kv.iter()
-                    .filter(|op| matches!(op, KvOp::Import { .. }))
-                    .count(),
-            )?;
-            let successors: std::collections::HashSet<_> = kv
-                .iter()
-                .filter_map(|op| match op {
-                    KvOp::Update { next, .. } => Some(*next),
-                    _ => None,
-                })
-                .collect();
-            if declarations.iter().any(|d| {
-                d.outputs
-                    .as_deref()
-                    .is_none_or(|out| !matches!(out, [k,v] if successors.contains(&[*k,*v])))
-            }) {
-                return Err(MobiusError::UnsupportedStateExport(
-                    "pkg.nxrt.state v1 requires a bounded KV input and a kv_append or kv_indexed_update successor for each feedback group; use Portable for other transitions",
-                ));
-            }
-        }
+    pub fn finish_component(mut self) -> Result<ComponentArtifact> {
+        let declarations = std::mem::take(&mut self.states.groups);
         let origin = self.origin();
         let parameters = self.parameter_requirements();
         let graph = self.finish_graph()?;
-        let graph = if explicit {
-            nxrt_ir::state::encode_kv(graph, &kv).map_err(invalid)?
-        } else {
-            graph
-        };
         let groups = declarations
             .into_iter()
             .map(|decl| {
@@ -866,13 +814,6 @@ impl GraphBuilder {
                 port("value", StatePortRole::Value, spec.value_width),
             ],
         )?;
-        if matches!(update, KvUpdate::Append | KvUpdate::Indexed(_)) {
-            let [k, v] = &edge.values;
-            self.states.kv.push(KvOp::Import {
-                state: [self.check(k)?, self.check(v)?],
-                capacity: spec.capacity.get(),
-            });
-        }
         Ok(KvCache(KvVersion::Feedback(DeclaredKv {
             edge,
             update,
@@ -979,12 +920,6 @@ impl OpBuilder<'_> {
         let [pk, pv] = past.operands();
         let k = append_component(self, pk, key)?;
         let v = append_component(self, pv, value)?;
-        self.builder.states.kv.push(KvOp::Update {
-            write: KvWrite::Append,
-            past: [self.builder.check(pk)?, self.builder.check(pv)?],
-            step: [self.builder.check(key)?, self.builder.check(value)?],
-            next: [self.builder.check(&k)?, self.builder.check(&v)?],
-        });
         Ok(past.successor([k, v]))
     }
 
@@ -1104,15 +1039,6 @@ impl OpBuilder<'_> {
         self.kv_control(start, &batch, "write offsets")?;
         let k = indexed_component(self, pk, key, start, mode)?;
         let v = indexed_component(self, pv, value, start, mode)?;
-        self.builder.states.kv.push(KvOp::Update {
-            write: KvWrite::Indexed {
-                start: self.builder.check(start)?,
-                mode,
-            },
-            past: [self.builder.check(pk)?, self.builder.check(pv)?],
-            step: [self.builder.check(key)?, self.builder.check(value)?],
-            next: [self.builder.check(&k)?, self.builder.check(&v)?],
-        });
         Ok(past.successor([k, v]))
     }
 
@@ -1186,16 +1112,7 @@ impl OpBuilder<'_> {
         let state = state.declared()?;
         self.builder.check_edge(&state.edge)?;
         let [key, value] = &state.edge.values;
-        let result = self.kv_read(query, key, value, mask)?;
-        if state.update == KvUpdate::Append {
-            self.builder.states.kv.push(KvOp::Attention {
-                state: [self.builder.check(key)?, self.builder.check(value)?],
-                query: self.builder.check(query)?,
-                mask: mask.map(|v| self.builder.check(v)).transpose()?,
-                output: self.builder.check(&result)?,
-            });
-        }
-        Ok(result)
+        self.kv_read(query, key, value, mask)
     }
 
     /// Read a valid prefix or a circular window. The optional Bool

@@ -1,4 +1,5 @@
 use super::*;
+use nxrt_ir::state::{KvOp, KvWrite};
 
 #[test]
 fn circular_kv_keeps_physical_presents_and_rotates_only_visibility() -> Result<()> {
@@ -92,13 +93,10 @@ fn circular_kv_keeps_physical_presents_and_rotates_only_visibility() -> Result<(
     g.output("all", &all)?;
     g.kv_output(&ring, &next)?;
     g.output("old", &old)?;
-    let explicit = g.finish_component_with_encoding(StateEncoding::ExperimentalV1)?;
+    let artifact = g.finish_component()?;
     let weights = Arc::new(WeightStore::new());
     let cpu = || InferenceSession::builder().device(DevicePreference::Cpu);
-    let mut typed = cpu()
-        .build_state_graph(explicit.graph().clone(), weights.clone())
-        .unwrap();
-    let (artifact, _) = explicit.expand_kv()?;
+    assert!(artifact.kv_plan()?.is_some());
     let feedback = artifact.kv_feedback()?;
     let mut recognized = cpu()
         .build_kv_graph(artifact.graph().clone(), weights, &feedback)
@@ -153,7 +151,8 @@ fn circular_kv_keeps_physical_presents_and_rotates_only_visibility() -> Result<(
             ("mask", &mask),
         ];
         let expected = session.run(&inputs).unwrap();
-        for guarded in [&mut typed, &mut recognized] {
+        {
+            let guarded = &mut recognized;
             let actual = guarded.run(&inputs).unwrap();
             assert_eq!(actual.len(), expected.len());
             for (a, b) in actual.iter().zip(&expected) {
@@ -219,7 +218,7 @@ fn circular_kv_keeps_physical_presents_and_rotates_only_visibility() -> Result<(
     Ok(())
 }
 
-fn bank_graph(mode: IndexedMode, encoding: StateEncoding) -> Result<ComponentArtifact> {
+fn bank_graph(mode: IndexedMode) -> Result<ComponentArtifact> {
     let mut g = builder();
     let spec = KvSpec {
         batch: 2.into(),
@@ -250,40 +249,37 @@ fn bank_graph(mode: IndexedMode, encoding: StateEncoding) -> Result<ComponentArt
     let start = g.input("start", DataType::Int64, vec![2.into()])?;
     let next = g.ops().kv_indexed_update(&bank, &key, &value, &start)?;
     g.kv_output(&bank, &next)?;
-    g.finish_component_with_encoding(encoding)
+    g.finish_component()
 }
 
 #[test]
 fn indexed_writes_roundtrip_and_guard_each_lane_on_every_call() -> Result<()> {
     use nxrt_ir::state::{KvRowRegion, recognize_kv};
     for mode in [IndexedMode::Linear, IndexedMode::Circular] {
-        let explicit = bank_graph(mode, StateEncoding::ExperimentalV1)?;
-        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(explicit.graph())).unwrap();
+        let portable = bank_graph(mode)?;
+        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(portable.graph())).unwrap();
         let loaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
-        let portable = bank_graph(mode, StateEncoding::Portable)?;
         let feedback = portable.kv_feedback()?;
         assert_eq!(feedback.len(), 1);
         assert_eq!(feedback[0].capacity.get(), 3);
-        assert!(KvRowRegion::probe(&loaded, None).unwrap().is_none());
-        assert!(
-            KvRowRegion::probe(portable.graph(), Some(feedback[0]))
-                .unwrap()
-                .is_none()
-        );
+        let binding = nxrt_ir::state::KvFeedback {
+            past: loaded.inputs()[..2].try_into().unwrap(),
+            present: loaded.outputs().try_into().unwrap(),
+            capacity: feedback[0].capacity,
+        };
+        assert!(KvRowRegion::probe(&loaded, binding).is_none());
         let plan = recognize_kv(portable.graph(), &feedback).unwrap();
         assert!(
             matches!(plan.operations(), [KvOp::Import {..}, KvOp::Update {write: KvWrite::Indexed {mode: m,..},..}] if *m == mode)
         );
         let cpu = || InferenceSession::builder().device(DevicePreference::Cpu);
         let weights = Arc::new(WeightStore::new());
-        let (expanded, _) = explicit.expand_kv()?;
         let mut sessions = [
-            cpu().build_state_graph(loaded, weights.clone()).unwrap(),
             cpu()
-                .build_kv_graph(portable.into_parts().0, weights.clone(), &feedback)
+                .build_kv_graph(loaded, weights.clone(), &[binding])
                 .unwrap(),
             cpu()
-                .build_kv_graph(expanded.graph().clone(), weights, &expanded.kv_feedback()?)
+                .build_kv_graph(portable.into_parts().0, weights.clone(), &feedback)
                 .unwrap(),
         ];
         let pk = float(&[2, 1, 3, 1], &[1., 2., 3., 4., 5., 6.]);
@@ -324,8 +320,8 @@ fn indexed_writes_roundtrip_and_guard_each_lane_on_every_call() -> Result<()> {
 
 #[test]
 fn indexed_recognition_requires_exact_paired_writes_and_a_full_bank() -> Result<()> {
-    use nxrt_ir::state::{inspect_kv, recognize_kv};
-    let portable = bank_graph(IndexedMode::Linear, StateEncoding::Portable)?;
+    use nxrt_ir::state::recognize_kv;
+    let portable = bank_graph(IndexedMode::Linear)?;
     let [f] = portable.kv_feedback()?[..] else {
         panic!("one bank")
     };
@@ -367,30 +363,27 @@ fn indexed_recognition_requires_exact_paired_writes_and_a_full_bank() -> Result<
     scatter.set_input(2, Some(other));
     wrong.replace_node(a, scatter);
     assert!(recognize_kv(&wrong, &[f]).is_none());
-    let explicit = bank_graph(IndexedMode::Circular, StateEncoding::ExperimentalV1)?;
-    let graph = explicit.graph();
+    let circular = bank_graph(IndexedMode::Circular)?;
+    let graph = circular.graph();
+    let feedback = circular.kv_feedback()?;
     let id = graph
         .nodes()
         .values()
-        .find(|n| n.op_type == "KVUpdate")
+        .find(|n| n.op_type == "TensorScatter")
         .unwrap()
         .id();
-    let start = graph.node(id).inputs()[3].unwrap();
+    let start = graph.node(id).inputs()[2].unwrap();
     let mut wrong = graph.clone();
     wrong.value_mut(start).set_dtype(DataType::Int32);
-    assert!(inspect_kv(&wrong).unwrap_err().contains("Int64"));
+    assert!(recognize_kv(&wrong, &feedback).is_none());
     let mut wrong = graph.clone();
     wrong.value_mut(start).set_dim(0, 1.into());
-    assert!(inspect_kv(&wrong).unwrap_err().contains("offset per lane"));
+    assert!(recognize_kv(&wrong, &feedback).is_none());
     let mut wrong = graph.clone();
     wrong
         .node_mut(id)
         .attributes_mut()
         .insert("mode".into(), Attribute::String(b"append".to_vec()));
-    assert!(
-        inspect_kv(&wrong)
-            .unwrap_err()
-            .contains("linear or circular")
-    );
+    assert!(recognize_kv(&wrong, &feedback).is_none());
     Ok(())
 }

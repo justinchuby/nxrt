@@ -309,7 +309,7 @@ with ordinary feedback needs no registration in the metadata crate.
 An equal tensor shape does not establish semantic interchangeability. Share
 only through explicitly identified workflow cells and compatible component
 bindings. The model graph remains part of the identity of any reusable state.
-Portable exports use ONNX feedback ports. See [experimental state operators](STATE_OPERATORS.md) for opt-in bounded FP32 KV export and its invocation guards.
+Portable exports use ONNX feedback ports. See [state operators](STATE_OPERATORS.md) for native KV ports and tensor lowering.
 
 ## Final model assembly
 
@@ -452,28 +452,23 @@ The shared dense decoder now has four explicit optional typed normalization slot
 
 ## Sharing a package across execution profiles
 
-When distributing both KV encodings, author the forward once. Finish
-with `StateEncoding::ExperimentalV1`, bind external weights once and write
-that component. Then consume it with `ComponentArtifact::expand_kv` and
-write the resulting portable component with the same weight owner. The
-conversion preserves public ports, roles and parameter IDs. A portable-only
-export still uses `finish_component()` directly.
+Use `finish_component()` for current portable builders. For a native
+KV graph, use the [state operators](STATE_OPERATORS.md) contract. Project
+state to tensor ports only where needed. Rebind the projected ports using
+the lowering map before packaging a separate tensor export.
 
 `ComponentArtifact::kv_feedback()` resolves the final input/output IDs and
 per-layer capacities from bounded append declarations or the fixed
 sequence extent of indexed replacement banks. It pairs Key and
-Value by role within a layer, independent of declaration order. Assembly
-and expansion check these bindings against the experimental graph. A
-mismatched writer or bound must be corrected at the source. The returned
+Value by role within a layer, independent of declaration order. Use
+`kv_plan()` for structural recognition. A miss leaves the portable graph
+available to ordinary tensor consumers. The returned
 IDs are local to that graph and must be resolved again after a reload.
 
-Resolve the semantic variant first. A portable graph and its experimental
-state graph can share the same external ranges. They still require independent
-graph validation. The [state operators](STATE_OPERATORS.md) example tests
-handoff after dropping the producer and reopening the two variants from a
-single package. The loader test runs two steps with a value projection and
-an output bias. It checks identical backing IDs, offsets, lengths and dtypes
-for each parameter across variants after deleting the original checkpoint. A provider can still make its own packed copy.
+Validate each graph independently even when the external weight ranges
+are identical. The package test reopens a portable graph after deleting
+the original checkpoint and uses separate sessions for its two steps.
+A provider can still make its own packed copy.
 
 Applications may serialize an array of `onnx_model_package::PreparedArtifact`
 as `executor_info.nxrt.prepared_v1`. Use `ModelPackage::select_index` and

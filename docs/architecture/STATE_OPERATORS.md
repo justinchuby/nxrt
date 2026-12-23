@@ -50,9 +50,10 @@ Delivery order and acceptance gates
    and ZIP loading offline, chat and non-language workflows, isolated requests,
    streaming and cancellation. Leave adaptive compression deferred.
 
-The initial implementation resolves logical version edges for existing KV
-plans. The tensor-boundary v1 examples below describe the implementation
-being replaced. Do not use them as the target for new operators.
+The initial native profile covers bounded FP32 append and attention. Its
+schema, shared plan, CPU page dispatch and tensor lowering are available.
+The general named invocation API, managed package bindings and migration
+of the Mobius tensor builders are separate delivery steps.
 
 ## Version semantics
 
@@ -63,13 +64,13 @@ The caller retains the old version until it chooses a successful successor.
 A model never obtains a writable pointer, a session identity or a page table.
 
 ```text
-                     s0 = KVImport(past K, past V)
+                     s0 = graph input KVCache
                       |           |              |
                 append A      append B      read old
                       |           |              |
                      sA          sB              Y0
                     /  \        /  \
-                 read export  read export ------> present K,V
+                 read return  read return ------> named state outputs
                    |            |
                    YA           YB
 ```
@@ -708,8 +709,8 @@ The fixture is a correctness check. It provides no evidence of GPU speedup.
 
 Each transition consumes an explicit input and produces a candidate. A
 caller may publish, branch or discard it. No model file carries live state.
-Mobius can express all six families in standard ONNX. Only the bounded KV
-profile has an additional experimental encoding.
+Mobius currently expresses all six families in standard ONNX. The native
+KV schema below also accepts a history directly at the graph boundary.
 
 |Mobius operation|What crosses the call boundary|What a reader can recover|
 |---|---|---|
@@ -730,33 +731,16 @@ fork and reset, and measures the cost against ordinary tensor feedback.
 A successful export does not grant
 a provider permission to mutate or publish any of these results.
 
-## How to opt in
+## Two graph entry points
 
-```text
-Mobius typed builder                 External standard ONNX
-   |            |                       | + caller's KvFeedback
-   |            +-- Portable            |   paired Concat or Attention feedback
-   |                (default)           |
-ExperimentalV1                          |
-   | validated domain v1                |
-   +--------------------+---------------+
-                        v
-                 KvPlan + tensor graph
-                        |
-                concrete binding checks
-                        |
-            ordinary EP preparation and run
-                        |
-                caller-owned candidates
-```
-
-- `GraphBuilder::finish_component()` emits standard ONNX opset 29.
-  `finish_component_with_encoding(StateEncoding::ExperimentalV1)` records the
-  author's exact operand IDs and validates them against the completed graph.
-  An unsupported state transition fails the explicit request. A stateless
-  component needs no domain import.
-- For an experimental graph use `SessionBuilder::build_state_graph`. For a
-  portable graph use ordinary `model_graph`, or request additional checks with
+- For native KV, load the graph once. Supply a positive logical capacity
+  per opaque input via `NativeKvInput`. Call `inspect_kv` to validate the
+  graph without changing it. `KvPlan::bind_with_states` checks the actual
+  history dimensions, lengths and tensor operands before use. A read of
+  the parent still observes the old length, even after another consumer
+  appends. A read-only graph needs no successor.
+- For tensor feedback, `GraphBuilder::finish_component()` emits opset 29.
+  Run this graph using ordinary `model_graph`, or request guards with
   `build_kv_graph` and a nonempty slice of `KvFeedback` declarations. Supply
   exact past and present pairs and a positive bound for each group. All
   requested pairs must match in a single traversal. A repeated port, swapped
@@ -772,36 +756,38 @@ ExperimentalV1                          |
 - `StateSession::run` checks actual bindings before provider execution. One
   session can service unrelated histories. Passing returned tensors to another
   session requires compatible model semantics and an explicit caller choice.
-  This path expands once and uses ordinary tensor kernels. It offers no implicit
-  publication, in-place mutation, paged storage or physical sharing guarantee.
-- Tools may call `nxrt_ir::state::expand_kv` directly. Keep the returned plan
-  for guarded execution. A standalone ONNX graph is equivalent on the admitted
-  input domain. Standard Concat alone cannot enforce an application capacity.
-  Plan IDs are local to the source graph and cannot identify optimized nodes.
+  This tensor path offers no implicit publication, in-place mutation,
+  paged storage or physical sharing guarantee.
+- For fallback, reference or export, call `nxrt_ir::state::lower_kv`.
+  The returned map projects each source state ID onto two tensor IDs.
+  Bind by this map. Names are generated to avoid collisions. The result
+  carries the native plan because ordinary Concat cannot enforce a logical
+  capacity or guarantee nonempty visibility. Keep the guards on invocation.
+  The mapping is local to this rewrite. Resolve names before serialization.
 
 ## Wire contract
 
-Flat ONNX IR 14 or newer, standard opset 29 and `pkg.nxrt.state` opset 1.
+Flat ONNX IR 14 or newer, standard opset 29 and `pkg.nxrt.state` opset 2.
 Guarded execution requires model precision. An explicit FP16 decoder
 rewrite is rejected even where it would currently be a no-op. Ordinary
 sessions reject the domain before optimization, including a node missing
 its opset import and uses in nested graphs or local functions.
-Only internal SSA edges may have `Opaque(pkg.nxrt.state, KVCache)` type.
-All public ports remain tensors. Functions, control flow, unknown operators
-in the experimental domain, additional domains and overloads are outside this
-profile. Every write has one lossless projection. Any number of readers
-may consume a version. Concrete shapes must agree with all declared symbols.
+State inputs, intermediate versions and returned successors have type
+`opaque(pkg.nxrt.state, KVCache)`. The caller supplies live values. The graph
+stores no pages, owners, capacities or initializers for these ports. Both
+operators have one result and no attributes. Reject v1, unknown state
+operators, local functions, control flow, extra domains and state overloads.
+Concrete shapes must agree with all declared symbols.
 
 |Operation|Contract|Standard expansion|
 |---|---|---|
-|`KVImport(K0,V0) → S`|Positive INT64 `capacity`. FP32 inputs [B,H,P,D] and [B,H,P,Dv]. P may be zero.|Pair of input edges|
+|Graph input S|Caller supplies an immutable history. P may be zero.|FP32 K,V inputs [B,H,P,D] and [B,H,P,Dv]|
 |`KVAppend(S,K,V) → S'`|FP32 step tensors with T positive rows. Checked P+T ≤ capacity. B,H,D,Dv agree with the parent.|Two past-first Concat operations on axis 2|
-|`KVUpdate(S,K,V,start) → S'`|Full bank P = capacity, FP32 rows 1 ≤ T ≤ P, contiguous Host Int64 start[B]. Required `mode` is `linear` or `circular`. Preserve all unwritten cells.|Two TensorScatter operations with the same start and mode on axis 2|
 |`KVAttention(Q,S,mask?) → Y`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional contiguous host Boolean [B,1,U,L] with at least one visible key per row. Y [B,Hq,U,Dv].|Attention on complete K,V, default scaling and precision, is_causal=0|
-|`KVExport(S') → K',V'`|Lossless projection of the successor. Public and internal tensor readers retain their SSA values.|Use both tensor write results|
+|Graph output S'|Return a version without publishing it.|Return the corresponding K,V pair|
 
-Batch, head counts, widths and query length must be positive. Past K/V
-and any explicit KVAttention masks are public inputs. Quantized caches,
+Batch, head counts, widths and query length must be positive. Masks
+are public inputs. Indexed banks, quantized caches,
 recurrent tuples, windows and RNG retain their standard tensor paths.
 See [Mobius modeling](MOBIUS_MODELING.md) for the broader authoring API.
 
@@ -838,7 +824,7 @@ Batch and row count therefore come from the actual hidden input. The
 runtime can reject an oversized append before running Gemm. A change to
 the permutation or an overridable split vector invalidates the proof even
 if the graph retains the original shape annotations. The standard path
-remains available on recognition miss. An explicit graph must pass admission.
+remains available on recognition miss. Native graphs must pass admission.
 
 ```rust
 let next = g.ops().kv_append(&past, &k, &v)?;
@@ -866,14 +852,12 @@ feedback. The graph carries the address mode. The runtime has no ring
 layout to infer from a group name or a tensor shape.
 
 ```text
-KVImport ───┬──────────────────────────► old tensor readers via original pair
-            └─ KVUpdate(K, V, start) ──► KVExport ──► new tensor readers
-                           │                   └───► complete K,V feedback
-                   linear or circular
+past K,V ───┬───────────────────────────────► old readers
+            └─ paired TensorScatter writes ──► new readers and full K,V
+                      linear or circular
 ```
 
-An experimental export records the update directly. A portable graph
-can obtain the same guarded write plan when both standard TensorScatter
+A tensor graph obtains the guarded indexed write plan when both TensorScatter
 nodes use sequence axis 2 (also −2 or the default), identical addressing
 and the same start input. The plan checks every offset on every call,
 including identical input shapes. A mode mismatch, different offset
@@ -1044,16 +1028,13 @@ uv run --no-project --with onnx==1.24.0 python scripts/verify_state_rng.py targe
 
 The Rust suite checks branches, invalid inputs and retries on Native CPU.
 Python adds a control graph using standard Attention's past and
-present ports directly. ONNX checks all ten KV graphs structurally and runs
-strict shape inference on the seven standard graphs. NXRT owns custom
-schema validation. ONNX ReferenceEvaluator runs all ten models using
-local Python operators for the three experimental graphs. It checks five steps against a separate FP64 NumPy
-reference, then verifies explicit capacity rejection. The optional vectors
-directory contains ten KV backend-test cases with five datasets each
-and three Philox cases covering three known blocks, five loop invocations
-and six symbolic tensor draws.
-The Python operators illustrate execution on this fixture. The full version,
-type and binding checks live in NXRT.
+present ports directly. ONNX checks all four tensor KV graphs structurally
+and runs strict shape inference. ReferenceEvaluator runs five steps per graph
+against an independent FP64 NumPy reference. The optional vectors include
+these twenty datasets plus three Philox cases covering three known blocks,
+five loop invocations and six symbolic tensor draws. Native schema validation,
+direct page execution and tensor lowering have separate Rust tests in
+[the engine suite](../../crates/nxrt-engine/tests/state_kv_pages.rs).
 K and V must match exactly. Context uses absolute and relative tolerance 2e-5.
 The [CPU and Metal probe](../validation/state-kv/README.md) records placement,
 latency, memory and transfer counters. Invocations without value guards may reuse
@@ -1302,12 +1283,12 @@ also covers an unaligned file range and failure after loading the taps.
 
 ## Opt-in CPU page execution
 
-`nxrt_ir::state::KvRowRegion::probe` borrows the source graph.
-Pass `None` for an experimental graph or a declared `KvFeedback` for the
-standard graph. A declined region leaves the tensor path available. The
+Use `KvRowRegion::native` for a typed graph and `KvRowRegion::probe` with
+`KvFeedback` for tensor inputs. Both borrow the graph. A malformed native
+graph is an error. A declined region leaves tensor execution available. The
 probe grants no access to a cache. It accepts only a closed single-layer
 append followed by one or more reads of its successor. All context
-outputs precede the two state outputs. No extra computation may be skipped.
+outputs precede the opaque successor or the projected K,V pair. No extra computation may be skipped.
 
 ```text
 committed parent ── fork ── append one row ── read Q1, Q2, ...
@@ -1320,7 +1301,7 @@ committed parent ── fork ── append one row ── read Q1, Q2, ...
 ```
 
 ```rust
-let region = KvRowRegion::probe(&graph, feedback)
+let region = KvRowRegion::native(&graph, binding)
     .map_err(anyhow::Error::msg)?.expect("closed KV step");
 let selection = StateProgram::select(region, &[&provider])?;
 // Inspect selection.declines before choosing a tensor fallback on a miss.
@@ -1578,7 +1559,7 @@ The engine appends each row to a private fork. It can then serve every
 reader from one frozen replica without computing CPU attention first.
 
 ```text
-standard graph + feedback    experimental v1
+standard graph + feedback    native opaque ports
               └───────┬─────────┘
                   KvRowRegion
                       │   reserve expected versions

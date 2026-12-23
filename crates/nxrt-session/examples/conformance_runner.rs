@@ -17,19 +17,15 @@ const MAGIC: &[u8; 8] = b"NXRTCF01";
 enum Mode {
     Cpu,
     Cuda,
-    State,
 }
 
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     let (mode, model, case_dir) = match args.as_slice() {
-        [_, model, case_dir] if model != "--cuda" && model != "--state" => {
-            (Mode::Cpu, model, case_dir)
-        }
+        [_, model, case_dir] if model != "--cuda" => (Mode::Cpu, model, case_dir),
         [_, flag, model, case_dir] if flag == "--cuda" => (Mode::Cuda, model, case_dir),
-        [_, flag, model, case_dir] if flag == "--state" => (Mode::State, model, case_dir),
         _ => {
-            eprintln!("usage: conformance_runner [--cuda|--state] MODEL.onnx CASE_DIR");
+            eprintln!("usage: conformance_runner [--cuda] MODEL.onnx CASE_DIR");
             std::process::exit(64);
         }
     };
@@ -73,32 +69,6 @@ fn run(model: &Path, case_dir: &Path, mode: Mode) -> Result<usize, RunnerError> 
     let runtime_policy = SessionRuntimePolicy::default()
         .with_require_cuda(cuda)
         .with_log_growing_symbols(log_growing_symbols_from_env());
-    if mode == Mode::State {
-        let (graph, weights) = nxrt_loader::load_model_ir_with_weights(model, &Default::default())
-            .map_err(SessionError::from)
-            .map_err(RunnerError::Session)?;
-        let names = graph
-            .inputs()
-            .iter()
-            .map(|&id| {
-                graph.value(id).name.clone().ok_or_else(|| {
-                    RunnerError::UnsupportedFixture(format!(
-                        "state input {id:?} needs a name for binding"
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut session = InferenceSession::builder()
-            .device(DevicePreference::Cpu)
-            .runtime_policy(runtime_policy)
-            .build_state_graph(graph, weights)
-            .map_err(RunnerError::Session)?;
-        return run_bound(case_dir, names, false, |feeds| {
-            session
-                .run(feeds)
-                .map(|outputs| outputs.into_iter().map(SessionOutput::Tensor).collect())
-        });
-    }
     let mut session = if cuda {
         check_fixture_io(model)?;
         InferenceSession::builder()

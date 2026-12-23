@@ -135,15 +135,13 @@ fn dense_graph(prefix: usize) -> Graph {
 }
 
 fn proof() -> anyhow::Result<KvRowRegion> {
-    let graph = fixture_with_heads(StateEncoding::Portable, 64, 3, [None, None], 2, 4)?;
+    let graph = fixture_with_heads(64, 3, [None, None], 2, 4)?;
     let feedback = nxrt_ir::state::KvFeedback {
         past: graph.inputs()[..2].try_into().unwrap(),
         present: graph.outputs()[2..].try_into().unwrap(),
         capacity: 64.try_into()?,
     };
-    Ok(KvRowRegion::probe(&graph, Some(feedback))
-        .map_err(anyhow::Error::msg)?
-        .unwrap())
+    Ok(KvRowRegion::probe(&graph, feedback).unwrap())
 }
 
 struct Work {

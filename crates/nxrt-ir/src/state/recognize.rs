@@ -14,10 +14,7 @@ pub struct KvFeedback {
 /// binding declines the whole request. Reader fan-out, sibling writes and
 /// old-version reads are allowed. Unrelated tensor users retain their IDs.
 pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
-    if feedback.is_empty()
-        || g.opset_import(DOMAIN).is_some()
-        || g.nodes().values().any(|n| n.domain() == DOMAIN)
-    {
+    if feedback.is_empty() || uses_state_domain(g) {
         return None;
     }
     require_scope(g).ok()?;
@@ -41,7 +38,7 @@ pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
         }
         versions.roots.insert(past, past);
         versions.ops.push(KvOp::Import {
-            state: past,
+            state: KvSource::Tensors(past),
             capacity: capacity.get(),
         });
     }
@@ -78,7 +75,7 @@ pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
             }
             versions.update(past, [*k, *v], next, KvWrite::Append)?;
             versions.ops.push(KvOp::Attention {
-                state: next,
+                state: KvSource::Tensors(next),
                 query: *query,
                 mask: *mask,
                 output: *output,
@@ -101,7 +98,7 @@ pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
             return None;
         }
         versions.ops.push(KvOp::Attention {
-            state,
+            state: KvSource::Tensors(state),
             query: *query,
             mask: tail.first().copied().flatten(),
             output: *output,
@@ -122,7 +119,7 @@ struct Versions {
     roots: HashMap<Pair, Pair>,
     projected: HashSet<ValueId>,
     indexed: HashSet<Pair>,
-    ops: Vec<KvOp<Pair>>,
+    ops: Vec<KvOp<KvSource>>,
 }
 
 impl Versions {
@@ -136,9 +133,9 @@ impl Versions {
             self.indexed.extend([past, next]);
         }
         self.ops.push(KvOp::Update {
-            past,
+            past: KvSource::Tensors(past),
             step,
-            next,
+            next: KvSource::Tensors(next),
             write,
         });
         Some(())

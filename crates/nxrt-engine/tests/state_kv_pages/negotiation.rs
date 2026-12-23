@@ -156,13 +156,8 @@ impl StateKernel<KvRowRegion> for Fault {
 
 #[test]
 fn one_masked_reader_requires_whole_region_support() -> anyhow::Result<()> {
-    let graph = fixture_with_masks(
-        StateEncoding::ExperimentalV1,
-        16,
-        2,
-        [Some("visible"), None],
-    )?;
-    let proof = || KvRowRegion::probe(&graph, None).unwrap().unwrap();
+    let graph = fixture_with_masks(16, 2, [Some("visible"), None])?;
+    let proof = || KvRowRegion::probe(&graph, fixture_binding(&graph, 16)).unwrap();
     let ep = Mock {
         inner: CpuExecutionProvider::new()?,
         fault: Fault::Compile,
@@ -184,8 +179,8 @@ fn one_masked_reader_requires_whole_region_support() -> anyhow::Result<()> {
 #[test]
 fn only_a_decline_allows_fallback_and_every_failed_stage_retains_its_parent() -> anyhow::Result<()>
 {
-    let g = fixture(StateEncoding::ExperimentalV1)?;
-    let proof = || KvRowRegion::probe(&g, None).unwrap().unwrap();
+    let g = fixture()?;
+    let proof = || KvRowRegion::probe(&g, fixture_binding(&g, 16)).unwrap();
     let cpu = CpuExecutionProvider::new()?;
     let mut ep = Mock {
         inner: CpuExecutionProvider::new()?,
@@ -266,16 +261,14 @@ fn only_a_decline_allows_fallback_and_every_failed_stage_retains_its_parent() ->
 
 #[test]
 fn query_sized_context_is_rejected_after_private_append() -> anyhow::Result<()> {
-    let g = fixture_with_geometry(StateEncoding::ExperimentalV1, 16, 3)?;
+    let g = fixture_with_geometry(16, 3)?;
     let ep = Mock {
         inner: CpuExecutionProvider::new()?,
         fault: Fault::QueryWidth,
         fail_upload: None,
         pause: None,
     };
-    let proof = KvRowRegion::probe(&g, None)
-        .map_err(anyhow::Error::msg)?
-        .unwrap();
+    let proof = KvRowRegion::probe(&g, fixture_binding(&g, 16)).unwrap();
     let step = PagedKvStep::new(StateProgram::select(proof, &[&ep])?.program.unwrap());
     let mut cache = PagedKvCache::new_with_layer_tensor_configs(
         4,
@@ -414,8 +407,8 @@ impl StateKernel<KvRowRegion> for Pause {
 fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> anyhow::Result<()> {
     use nxrt_engine::native_decode::{PagedChunk, PagedKvStore, PagedStoreBusy};
     use nxrt_session::state::{StateConflict, WriteOutcome};
-    let g = fixture(StateEncoding::ExperimentalV1)?;
-    let proof = || KvRowRegion::probe(&g, None).unwrap().unwrap();
+    let g = fixture()?;
+    let proof = || KvRowRegion::probe(&g, fixture_binding(&g, 16)).unwrap();
     let cpu = CpuExecutionProvider::new()?;
     let (started, rx) = std::sync::mpsc::channel();
     let (tx, released) = std::sync::mpsc::channel();
@@ -542,9 +535,7 @@ pub(super) fn fail_after_append(
         fail_upload: None,
         pause: None,
     };
-    let proof = KvRowRegion::probe(graph, None)
-        .map_err(anyhow::Error::msg)?
-        .unwrap();
+    let proof = KvRowRegion::probe(graph, fixture_binding(graph, 16)).unwrap();
     Ok(StateProgram::select(proof, &[&ep])?.program.unwrap())
 }
 

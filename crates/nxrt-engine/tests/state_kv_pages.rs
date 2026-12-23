@@ -9,35 +9,38 @@ use nxrt_ir::{
 use nxrt_kv::{KvCacheOps, KvDType, LayerKv, PageTensorConfig, PagedKvCache};
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits},
-    state::{KvSpec, StateEncoding},
+    state::KvSpec,
 };
 use nxrt_session::state::StateProgram;
 use nxrt_session::{InferenceSession, Tensor};
 use std::{num::NonZeroUsize, sync::Arc};
 
-fn fixture(encoding: StateEncoding) -> anyhow::Result<nxrt_ir::Graph> {
-    fixture_with_geometry(encoding, 16, 2)
+// The test graph ABI declares two past ports and two exports after both reads.
+fn fixture_binding(g: &nxrt_ir::Graph, capacity: usize) -> nxrt_ir::state::KvFeedback {
+    nxrt_ir::state::KvFeedback {
+        past: g.inputs()[..2].try_into().unwrap(),
+        present: g.outputs()[2..4].try_into().unwrap(),
+        capacity: capacity.try_into().unwrap(),
+    }
 }
 
-fn fixture_with_geometry(
-    encoding: StateEncoding,
-    capacity: usize,
-    value_width: usize,
-) -> anyhow::Result<nxrt_ir::Graph> {
-    fixture_with_masks(encoding, capacity, value_width, [None, None])
+fn fixture() -> anyhow::Result<nxrt_ir::Graph> {
+    fixture_with_geometry(16, 2)
+}
+
+fn fixture_with_geometry(capacity: usize, value_width: usize) -> anyhow::Result<nxrt_ir::Graph> {
+    fixture_with_masks(capacity, value_width, [None, None])
 }
 
 fn fixture_with_masks(
-    encoding: StateEncoding,
     capacity: usize,
     value_width: usize,
     masks: [Option<&str>; 2],
 ) -> anyhow::Result<nxrt_ir::Graph> {
-    fixture_with_heads(encoding, capacity, value_width, masks, 1, 2)
+    fixture_with_heads(capacity, value_width, masks, 1, 2)
 }
 
 fn fixture_with_heads(
-    encoding: StateEncoding,
     capacity: usize,
     value_width: usize,
     masks: [Option<&str>; 2],
@@ -89,53 +92,50 @@ fn fixture_with_heads(
     g.output("context", &y)?;
     g.output("second", &z)?;
     g.kv_output(&past, &next)?;
-    Ok(g.finish_component_with_encoding(encoding)?.into_parts().0)
+    Ok(g.finish_component()?.into_parts().0)
 }
 
 #[test]
 fn closed_proof_never_skips_an_export_or_assumes_port_order() -> anyhow::Result<()> {
-    let mut g = fixture(StateEncoding::ExperimentalV1)?;
+    let mut g = fixture()?;
+    let binding = fixture_binding(&g, 16);
     let mut outputs = g.outputs().to_vec();
     outputs.swap(2, 3);
     g.set_outputs(outputs.clone());
-    assert!(
-        KvRowRegion::probe(&g, None)
-            .map_err(anyhow::Error::msg)?
-            .is_none()
-    );
+    assert!(KvRowRegion::probe(&g, binding).is_none());
     outputs.swap(2, 3);
     g.set_outputs(outputs);
-    assert!(
-        KvRowRegion::probe(&g, None)
-            .map_err(anyhow::Error::msg)?
-            .is_some()
-    );
+    assert!(KvRowRegion::probe(&g, binding).is_some());
     g.add_output(g.inputs()[2]);
-    assert!(
-        KvRowRegion::probe(&g, None)
-            .map_err(anyhow::Error::msg)?
-            .is_none()
-    );
+    assert!(KvRowRegion::probe(&g, binding).is_none());
     Ok(())
 }
 
+#[path = "state_kv_pages/native.rs"]
+mod native;
+
 #[test]
 fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::Result<()> {
-    let g = fixture(StateEncoding::ExperimentalV1)?;
+    let (g, binding) = native::reload()?;
     let cpu = CpuExecutionProvider::new()?;
     let tensor_only = CpuExecutionProvider::for_ort_plugin()?;
-    let region = KvRowRegion::probe(&g, None)
+    let region = KvRowRegion::native(&g, binding)
         .map_err(anyhow::Error::msg)?
         .unwrap();
+    assert_eq!(g.num_nodes(), 3);
+    assert!(
+        g.nodes()
+            .values()
+            .all(|n| n.domain() == nxrt_ir::state::DOMAIN)
+    );
     assert_eq!(region.nodes().len(), g.num_nodes());
     let selection = StateProgram::select(region, &[&tensor_only, &cpu])?;
     assert_eq!(selection.declines.len(), 1);
     let program = selection.program.unwrap();
     assert_eq!(program.device(), nxrt_ir::DeviceId::cpu());
     let direct = PagedKvStep::new(program);
-    // A tensor-only provider can still execute the original guarded graph
-    // after it declines state placement. No weakening of the graph contract.
-    let fallback = KvRowRegion::probe(&g, None)
+    // The tensor-only backend declines the same graph before any rewrite.
+    let fallback = KvRowRegion::native(&g, binding)
         .map_err(anyhow::Error::msg)?
         .unwrap();
     assert!(
@@ -143,26 +143,24 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
             .program
             .is_none()
     );
+    let next = g.outputs()[2];
+    let lowered = nxrt_ir::state::lower_kv(g, &[binding]).map_err(anyhow::Error::msg)?;
+    let g = lowered.graph;
+    let feedback = nxrt_ir::state::KvFeedback {
+        past: lowered.ports[&binding.input],
+        present: lowered.ports[&next],
+        capacity: binding.capacity,
+    };
+    let [pk_name, pv_name] = feedback.past.map(|id| g.value(id).name.clone().unwrap());
+    assert!(g.opset_import(nxrt_ir::state::DOMAIN).is_none());
+    assert!(g.nodes().values().all(|n| n.is_default_domain()));
+    let recognized = KvRowRegion::probe(&g, feedback).unwrap();
+    assert_eq!(recognized.plan().operations(), lowered.plan.operations());
+    let recognized = PagedKvStep::new(StateProgram::select(recognized, &[&cpu])?.program.unwrap());
     let mut oracle = InferenceSession::builder()
         .execution_provider(Arc::new(tensor_only))
-        .build_state_graph(g, Arc::new(nxrt_loader::WeightStore::new()))?;
-    let g = fixture(StateEncoding::Portable)?;
-    assert!(
-        KvRowRegion::probe(&g, None)
-            .map_err(anyhow::Error::msg)?
-            .is_none()
-    );
-    let feedback = nxrt_ir::state::KvFeedback {
-        past: g.inputs()[..2].try_into().unwrap(),
-        present: g.outputs()[2..].try_into().unwrap(),
-        capacity: NonZeroUsize::new(16).unwrap(),
-    };
-    let region = KvRowRegion::probe(&g, Some(feedback))
-        .map_err(anyhow::Error::msg)?
-        .unwrap();
-    let recognized = PagedKvStep::new(StateProgram::select(region, &[&cpu])?.program.unwrap());
+        .build_kv_graph(g, Arc::new(nxrt_loader::WeightStore::new()), &[feedback])?;
     drop(cpu);
-    drop(g);
     let q2 = [0.125, 0., -0.75, 1.];
     let second = Tensor::from_f32(&[1, 2, 1, 2], &q2)?;
     let q = [0.75, -1.25, 0.25, 0.5];
@@ -201,8 +199,8 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
             let dk = Tensor::from_f32(&[1, 1, 1, 2], &k)?;
             let dv = Tensor::from_f32(&[1, 1, 1, 2], &v)?;
             let expected = oracle.run(&[
-                ("past_key_values.0.key", &key),
-                ("past_key_values.0.value", &value),
+                (pk_name.as_str(), &key),
+                (pv_name.as_str(), &value),
                 ("q", &query),
                 ("q2", &second),
                 ("k", &dk),
@@ -238,8 +236,8 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
                 // Continue the actual returned state, not an independently
                 // rebuilt prefix. Check the next invocation and both exports.
                 let again = oracle.run(&[
-                    ("past_key_values.0.key", &expected[2]),
-                    ("past_key_values.0.value", &expected[3]),
+                    (pk_name.as_str(), &expected[2]),
+                    (pv_name.as_str(), &expected[3]),
                     ("q", &query),
                     ("q2", &second),
                     ("k", &dk),
@@ -313,10 +311,8 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
 
 #[test]
 fn rejection_and_page_exhaustion_do_not_publish_or_leak_candidates() -> anyhow::Result<()> {
-    let g = fixture(StateEncoding::ExperimentalV1)?;
-    let region = KvRowRegion::probe(&g, None)
-        .map_err(anyhow::Error::msg)?
-        .unwrap();
+    let g = fixture()?;
+    let region = KvRowRegion::probe(&g, fixture_binding(&g, 16)).unwrap();
     let plan = PagedKvStep::new(
         StateProgram::select(region, &[&CpuExecutionProvider::new()?])?
             .program
@@ -392,30 +388,19 @@ mod batch;
 
 #[test]
 fn a_shared_query_obeys_each_output_mask_even_after_reordering() -> anyhow::Result<()> {
-    let mut graph = fixture_with_masks(
-        StateEncoding::ExperimentalV1,
-        16,
-        2,
-        [Some("old"), Some("new")],
-    )?;
+    let mut graph = fixture_with_masks(16, 2, [Some("old"), Some("new")])?;
     let first = graph.value(graph.outputs()[0]).producer().unwrap();
     let second = graph.value(graph.outputs()[1]).producer().unwrap();
     let q = graph.node(first).inputs()[0].unwrap();
     let other = graph.node(second).inputs()[0].unwrap();
     graph.replace_all_uses(other, q);
     // A whole-program claim must not drop an unconsumed public port.
-    assert!(
-        KvRowRegion::probe(&graph, None)
-            .map_err(anyhow::Error::msg)?
-            .is_none()
-    );
+    assert!(KvRowRegion::probe(&graph, fixture_binding(&graph, 16)).is_none());
     graph.retain_inputs(|id| id != other);
     let mut outputs = graph.outputs().to_vec();
     outputs.swap(0, 1);
     graph.set_outputs(outputs);
-    let proof = KvRowRegion::probe(&graph, None)
-        .map_err(anyhow::Error::msg)?
-        .unwrap();
+    let proof = KvRowRegion::probe(&graph, fixture_binding(&graph, 16)).unwrap();
     let cpu = CpuExecutionProvider::new()?;
     let step = PagedKvStep::new(StateProgram::select(proof, &[&cpu])?.program.unwrap());
     let mut cache = PagedKvCache::new_with_layer_tensor_configs(
