@@ -555,14 +555,7 @@ pub fn plan_with_host_region_discovery(
     weights: &WeightStore,
     limits: &OnnxLoadLimits,
 ) -> Result<HeterogeneousPlan> {
-    let regions = discover_host_region_cover(
-        graph,
-        providers,
-        weights,
-        limits,
-        None,
-        HostDiscoveryMode::Explicit,
-    )?;
+    let regions = discover_host_region_cover(graph, providers, weights, limits, None, false)?;
     plan_host_cover(graph.clone(), regions, |ep| host_provider(providers, ep))
 }
 
@@ -573,14 +566,7 @@ pub(crate) fn plan_automatic_host_split(
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
 ) -> Result<Option<HeterogeneousPlan>> {
-    let regions = discover_host_region_cover(
-        graph,
-        providers,
-        weights,
-        limits,
-        model_path,
-        HostDiscoveryMode::Automatic,
-    )?;
+    let regions = discover_host_region_cover(graph, providers, weights, limits, model_path, true)?;
     let primary = providers[0].ep;
     if !regions.iter().any(|region| {
         region.ep == primary && matches!(region.execution, PartitionExecution::CompiledHost(_))
@@ -600,14 +586,7 @@ pub(crate) fn plan_ordered_host_split(
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
 ) -> Result<Option<HeterogeneousPlan>> {
-    let regions = discover_host_region_cover(
-        graph,
-        providers,
-        weights,
-        limits,
-        model_path,
-        HostDiscoveryMode::Ordered,
-    )?;
+    let regions = discover_host_region_cover(graph, providers, weights, limits, model_path, false)?;
     if !regions
         .iter()
         .any(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
@@ -618,15 +597,9 @@ pub(crate) fn plan_ordered_host_split(
         return Ok(None);
     }
     let mut plan = plan_host_cover(graph.clone(), regions, |ep| host_provider(providers, ep))?;
+    validate_ordered_extracted_claims(graph, &plan, providers)?;
     plan.host_model_path = model_path.map(Path::to_path_buf);
     Ok(Some(plan))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HostDiscoveryMode {
-    Explicit,
-    Automatic,
-    Ordered,
 }
 
 fn discover_host_region_cover(
@@ -635,23 +608,15 @@ fn discover_host_region_cover(
     weights: &WeightStore,
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
-    mode: HostDiscoveryMode,
+    automatic: bool,
 ) -> Result<Vec<Partition>> {
     validate_source_for_host_regions(graph, providers, limits)?;
-    if mode == HostDiscoveryMode::Ordered {
-        validate_ordered_legacy_claims(
-            graph,
-            providers
-                .iter()
-                .filter(|slot| slot.provider.host_region_compiler().is_none()),
-        )?;
-    }
     let cache = source_view_cache(graph)?;
     let resolver = nxrt_executor::WeightStoreInitializerResolver(weights);
     let discovery = HostOfferDiscovery {
         initializers: &resolver,
         model_path,
-        automatic: mode == HostDiscoveryMode::Automatic,
+        automatic,
     };
     Ok(
         select_priority_regions(graph, &cache, providers, Vec::new(), Some(discovery))?
@@ -2135,21 +2100,47 @@ pub(crate) fn classify_ordered_mixed_placement(
     limits: &OnnxLoadLimits,
 ) -> Result<PlacementDecision> {
     validate_execution_subset(graph)?;
-    validate_ordered_legacy_claims(graph, providers)?;
-    classify_placement(graph, providers, limits)
+    let decision = classify_placement(graph, providers, limits)?;
+    if let PlacementDecision::Heterogeneous(plan) = &decision {
+        validate_ordered_extracted_claims(graph, plan, providers)?;
+    }
+    Ok(decision)
 }
 
-fn validate_ordered_legacy_claims<'a>(
+fn validate_ordered_extracted_claims(
     graph: &Graph,
-    providers: impl IntoIterator<Item = &'a ProviderPlacement>,
+    plan: &HeterogeneousPlan,
+    providers: &[ProviderPlacement],
 ) -> Result<()> {
-    for slot in providers {
-        let claims = nxrt_ep_api::GraphKernelClaims::query(slot.provider.as_ref(), graph)?;
-        if graph.nodes().iter().any(|(id, _)| claims.contains(id)) {
+    let graph = plan.legalized_graph.as_deref().unwrap_or(graph);
+    let mut claims = HashMap::new();
+    for region in &plan.partitions {
+        if region.execution != PartitionExecution::Extracted {
+            continue;
+        }
+        let provider = host_provider(providers, region.ep).ok_or_else(|| {
+            SessionError::Internal(format!(
+                "selected extracted region references missing EpId({}); rebuild the cover with its offering providers",
+                region.ep.0
+            ))
+        })?;
+        let provider_claims = match claims.entry(region.ep) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+                nxrt_ep_api::GraphKernelClaims::query(provider.as_ref(), graph)?,
+            ),
+        };
+        if let Some(&node) = region
+            .nodes
+            .iter()
+            .find(|&&node| provider_claims.contains(node))
+        {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
-                    "provider '{}' uses graph-backed claims that cannot be carried into extracted partitions",
-                    slot.provider.name(),
+                    "provider '{}' has a graph-backed claim for selected source node #{} ({}); use a closed compiled offer or keep the graph on one provider",
+                    provider.name(),
+                    node.0,
+                    graph.node(node).op_type,
                 ),
             });
         }
