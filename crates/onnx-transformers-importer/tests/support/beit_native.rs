@@ -5,7 +5,8 @@ use super::{
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
-    ImportOptions, import_image_classification_checkpoint, import_image_feature_checkpoint,
+    ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
+    import_image_feature_checkpoint,
 };
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
@@ -220,7 +221,7 @@ fn fixture(profile: Profile) -> Weights {
     w
 }
 
-fn scalar_logits(weights: &Weights, profile: Profile, pixels: &[f32]) -> Vec<f32> {
+fn scalar_tokens(weights: &Weights, profile: Profile, pixels: &[f32]) -> Vec<Vec<f32>> {
     let mut tokens = vec![weights[CLASS].values.clone()];
     for top in (0..IMAGE).step_by(PATCH) {
         for left in (0..IMAGE).step_by(PATCH) {
@@ -305,6 +306,11 @@ fn scalar_logits(weights: &Weights, profile: Profile, pixels: &[f32]) -> Vec<f32
             }
         }
     }
+    tokens
+}
+
+fn scalar_logits(weights: &Weights, profile: Profile, pixels: &[f32]) -> Vec<f32> {
+    let tokens = scalar_tokens(weights, profile, pixels);
     let pooled = if profile.mean {
         (0..HIDDEN)
             .map(|d| tokens[1..].iter().map(|x| x[d]).sum::<f32>() / (TOKENS - 1) as f32)
@@ -433,8 +439,8 @@ fn beit_rejects_mismatched_table_or_unsupported_route_and_geometry() {
     let feature =
         import_image_feature_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
             .err()
-            .expect("BEiT feature import must reject the classifier-only profile");
-    assert!(format!("{feature:#}").contains("classifier logits only"));
+            .expect("BEiT feature import must also reject the malformed table");
+    assert!(format!("{feature:#}").contains(&table), "{feature:#}");
 
     config["image_size"] = json!([IMAGE, IMAGE + PATCH]);
     write_mapped_checkpoint(root.path(), &w, &config, |key| Some(key.into()), &[]);
@@ -595,5 +601,153 @@ fn data2vec_vision_rejects_non_classifier_and_unrecognized_layouts() {
             panic!("accepted unsupported Data2Vec Vision source: {expected}");
         };
         assert!(format!("{err:#}").contains(expected), "{err:#}");
+    }
+}
+
+#[test]
+fn relative_bias_features_keep_final_rows_and_omit_unused_weights() {
+    let shape = [1, CHANNELS, IMAGE, IMAGE];
+    let pixels: Vec<_> = (0..shape.iter().product())
+        .map(|i| (i as f32 * 0.39).cos())
+        .collect();
+    for (profile, data2vec, classifier, include_pooler) in [
+        (
+            Profile {
+                legacy: true,
+                head_dim: HIDDEN / HEADS,
+                ..SHARED
+            },
+            true,
+            false,
+            false,
+        ),
+        (LOCAL, true, false, false),
+        (LOCAL, false, false, true),
+        (LOCAL, false, true, true),
+    ] {
+        let mut cfg = if data2vec {
+            data2vec_config(profile)
+        } else {
+            profile.config()
+        };
+        if !classifier {
+            cfg["architectures"] = if data2vec {
+                json!(["Data2VecVisionModel"])
+            } else {
+                json!(["BeitModel"])
+            };
+        }
+        let mask_token = !classifier && profile.mean;
+        if mask_token {
+            cfg["use_mask_token"] = json!(true);
+        }
+        let mut w = fixture(profile);
+        if mask_token {
+            tensor(
+                &mut w,
+                "beit.embeddings.mask_token",
+                &[1, 1, HIDDEN],
+                2.,
+                0.13,
+            );
+        }
+        let source_key = |key: &str| {
+            if !classifier {
+                key.strip_prefix("beit.").unwrap_or(key).to_owned()
+            } else if data2vec {
+                data2vec_tensor_name(key)
+            } else {
+                key.to_owned()
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        write_mapped_checkpoint(
+            dir.path(),
+            &w,
+            &cfg,
+            |key| {
+                ((classifier || !key.starts_with("classifier."))
+                    && (include_pooler || !key.starts_with("beit.pooler.")))
+                .then(|| source_key(key))
+            },
+            &[],
+        );
+        let model = import_image_feature_checkpoint(
+            dir.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| {
+            panic!("{profile:?}, data2vec={data2vec}, classifier={classifier}: {e:#}")
+        });
+        assert_eq!(model.pixel_dimensions, Some((IMAGE, IMAGE)));
+        assert_eq!(
+            model.layout,
+            ImageFeatureLayout::Tokens {
+                sequence_length: TOKENS,
+                hidden_size: HIDDEN
+            }
+        );
+        assert_eq!(model.graph.opset_import(""), Some(29));
+        assert!(
+            model
+                .graph
+                .nodes()
+                .values()
+                .all(|node| node.is_default_domain())
+        );
+        for key in [
+            "classifier.weight",
+            "beit.pooler.layernorm.weight",
+            "beit.embeddings.mask_token",
+        ] {
+            assert!(
+                model.weights.named_initializer(&source_key(key)).is_none(),
+                "{key}"
+            );
+        }
+        let stem_name = source_key(&format!("{EMBEDDING}.weight"));
+        let stem = model.weights.named_initializer(&stem_name).unwrap();
+        assert!(
+            model
+                .weights
+                .external_mmap_provenance(stem.weight())
+                .is_some()
+        );
+        assert_eq!(
+            model
+                .weights
+                .named_initializer(&source_key("beit.layernorm.weight"))
+                .is_some(),
+            !profile.mean,
+        );
+        let mut expected = scalar_tokens(&w, profile, &pixels);
+        if !profile.mean {
+            for row in &mut expected {
+                *row = norm(&w, profile.pool_norm(), row, EPSILON);
+            }
+        }
+        let input = Tensor::from_f32(&shape, &pixels).unwrap();
+        for optimization in ["none", "all"] {
+            let mut session = InferenceSession::builder()
+                .model_graph(model.graph.clone(), model.weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", optimization)
+                .build()
+                .unwrap();
+            assert_eq!(session.outputs()[0].name, "hidden_states");
+            let out = session.run(&[("pixel_values", &input)]).unwrap();
+            assert_eq!(out[0].shape, [1, TOKENS, HIDDEN]);
+            for (a, b) in out[0]
+                .to_vec_f32()
+                .into_iter()
+                .zip(expected.iter().flatten())
+            {
+                assert!(
+                    (a - b).abs() < 5e-4,
+                    "{profile:?} ({optimization}): {a} != {b}"
+                );
+            }
+        }
     }
 }
