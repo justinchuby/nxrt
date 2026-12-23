@@ -3,6 +3,7 @@
 use nxrt_ir::DataType;
 use nxrt_loader::{Model, encode_model};
 use nxrt_mobius::builder::{GraphBuilder, Input, Limits, OpBuilder, Value};
+use nxrt_mobius::state::RngDistribution;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{error::Error, path::PathBuf};
 
@@ -16,24 +17,41 @@ fn builder() -> GraphBuilder {
     })
 }
 
+fn samples(dynamic: bool) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut g = builder();
+    let input = g.rng_input("noise", "state", "next")?;
+    let like = if dynamic {
+        let shape = vec![g.symbol("height")?, g.symbol("width")?];
+        Some(g.input("like", DataType::Float32, shape)?)
+    } else {
+        None
+    };
+    let mut op = g.ops();
+    let mut draw = |kind| match &like {
+        Some(x) => op.rng_draw_like(&input, x, kind),
+        None => op.rng_draw(&input, &[4], kind),
+    };
+    let (raw, _) = draw(RngDistribution::Raw)?;
+    let (uniform, _) = draw(RngDistribution::Uniform)?;
+    let (normal, next) = draw(RngDistribution::Normal)?;
+    g.output("raw", &raw)?;
+    g.output("uniform", &uniform)?;
+    g.output("normal", &normal)?;
+    g.rng_output(&input, &next)?;
+    let component = g.finish_component()?;
+    Ok(encode_model(&Model::new(component.graph()))?)
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
     let file = PathBuf::from(args.next().ok_or("provide an output .onnx path")?);
     if let Some(loop_file) = args.next() {
         std::fs::write(loop_file, denoising::model(builder())?)?;
     }
-    let mut g = builder();
-    let input = g.rng_input("noise", "state", "next")?;
-    let mut op = g.ops();
-    let (raw, _) = op.rng_draw_block(&input)?;
-    let (uniform, _) = op.rng_uniform_block(&input)?;
-    let (normal, next) = op.rng_normal_block(&input)?;
-    g.output("raw", &raw)?;
-    g.output("uniform", &uniform)?;
-    g.output("normal", &normal)?;
-    g.rng_output(&input, &next)?;
-    let component = g.finish_component()?;
-    std::fs::write(&file, encode_model(&Model::new(component.graph()))?)?;
+    if let Some(tensor_file) = args.next() {
+        std::fs::write(tensor_file, samples(true)?)?;
+    }
+    std::fs::write(&file, samples(false)?)?;
     let mut s = InferenceSession::builder()
         .device(DevicePreference::Cpu)
         .model_bytes(std::fs::read(file)?)

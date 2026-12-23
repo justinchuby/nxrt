@@ -10,7 +10,7 @@ pub use hidden::{
     HiddenState, HiddenStateSpec, RecurrentCell, RecurrentDirection, RecurrentInputs,
     RecurrentLayout, RecurrentOptions, RecurrentOutput,
 };
-pub use rng::{PhiloxSeed, RngState};
+pub use rng::{PhiloxSeed, RngDistribution, RngState};
 pub(crate) use sequence::{CompressionTail, PooledKeyTable, QsaIndexHistory};
 pub use sequence::{
     ConvHistory, ConvHistorySpec, GatedDeltaState, LinearAttentionInputs, LinearAttentionOptions,

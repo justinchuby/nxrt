@@ -1,6 +1,6 @@
 //! Shared model fixture for the example, serialized backend cases and
 //! transactional tests. Iteration and draw consumption stay in ONNX.
-use super::{GraphBuilder, Input, OpBuilder, Value};
+use super::{GraphBuilder, Input, OpBuilder, RngDistribution, Value};
 use nxrt_ir::{DataType, Dim, Graph, Node, NodeId, static_shape};
 use nxrt_loader::{Model, encode_model};
 use std::error::Error;
@@ -28,7 +28,7 @@ pub(super) fn model(mut g: GraphBuilder) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut op = g.ops();
     // Stop after the second iteration even if the requested bound is higher.
     let keep = op.onnx("Less", &[(&iter).into(), Input::I64(1)], &[])?;
-    let (bits, next) = op.rng_draw_block(&rng)?;
+    let (bits, next) = op.rng_draw(&rng, &[4], RngDistribution::Raw)?;
     let (denoised, _) = denoise(&mut op, &latent, &bits)?;
     g.output("keep", &keep)?;
     g.output("denoised", &denoised)?;
