@@ -202,6 +202,57 @@ fn whole_host_compilation_preserves_private_leaf_and_default_boundaries() {
 }
 
 #[test]
+fn whole_host_offer_declines_unproven_source_tensor_metadata() {
+    use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
+
+    let weights = Arc::new(WeightStore::new());
+    let cpu = provider(weights.clone());
+    let compiler = NativeGraphCompiler::new(weights, Default::default());
+    let context = nxrt_ir::graph_rewrite::PassContext::new();
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, hidden, y] = ["x", "hidden", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![hidden]));
+    graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(hidden)], vec![y]));
+
+    let mut unknown_rank = graph.clone();
+    unknown_rank.value_mut(x).clear_shape();
+    let mut unknown_private_dtype = graph.clone();
+    unknown_private_dtype.value_mut(hidden).clear_dtype();
+    let leaf = cpu.fork_for_native_execution().unwrap();
+    for (source, accepted) in [
+        (unknown_rank, false),
+        (unknown_private_dtype, false),
+        (graph, true),
+    ] {
+        let compiled = cpu
+            .compile_whole_host_program(&source, &compiler, &context)
+            .unwrap();
+        assert_eq!(compiled.is_some(), accepted);
+        let direct = compiler
+            .compile_root_host_program(
+                TensorBodyRequest {
+                    initializer_resolver: None,
+                    execution_resources: None,
+                    output_storage: TensorBodyOutputStorage::KernelOwned,
+                    scope: GraphKernelScope::Unscoped,
+                    graph: &source,
+                    nodes: &source.topological_order().unwrap(),
+                    inputs: source.inputs(),
+                    outputs: source.outputs(),
+                },
+                leaf.clone(),
+                &context,
+            )
+            .unwrap();
+        assert_eq!(direct.is_some(), accepted);
+    }
+}
+
+#[test]
 fn native_compiler_executes_arbitrary_if_bodies_and_rebinds_dynamic_inputs() {
     let weights = Arc::new(WeightStore::new());
     let ep = provider(weights.clone());
