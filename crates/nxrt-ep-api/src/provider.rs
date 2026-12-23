@@ -2005,6 +2005,13 @@ pub trait ExecutionProvider: Send + Sync {
         None
     }
 
+    /// Synchronous FP32 causal convolution over borrowed raw history.
+    fn conv_chunk_compiler(
+        &self,
+    ) -> Option<&dyn crate::state_region::StateCompiler<nxrt_ir::state::ConvRegion>> {
+        None
+    }
+
     /// Rewrite this private native candidate before kernel selection. The
     /// default preserves the source. The host always calls this with the
     /// provider's own private graph, even when optional optimization is

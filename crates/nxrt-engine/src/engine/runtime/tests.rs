@@ -306,6 +306,19 @@ fn check_resident_named_turn(growing: bool) -> anyhow::Result<()> {
     let mut engine = tiny_native_cold_engine()?;
     let (_directory, decoder) =
         crate::native_decode::resident::fixture_decoder(engine.governor(), growing)?;
+    if !growing {
+        let session = decoder.inference_session();
+        let plan = session
+            .heterogeneous_plan()
+            .expect("one static decoder region");
+        assert_eq!(plan.partitions.len(), 1);
+        assert_eq!(
+            plan.partitions[0].device,
+            nxrt_ir::DeviceId::new(nxrt_ir::DeviceType::Custom(42), 7)
+        );
+        assert_eq!(plan.partitions[0].nodes.len(), session.graph().num_nodes());
+        assert!(plan.transfers.is_empty());
+    }
     engine.native_session = Some(decoder);
     exercise_resident_named_turn(&mut engine, growing)
 }
@@ -399,15 +412,16 @@ fn explicit_native_cuda_resolves_and_runs_a_named_decoder() -> anyhow::Result<()
     )?);
     let session = engine.native_session.as_ref().unwrap().inference_session();
     assert!(session.execution_provider_fallback_report().is_none());
+    let plan = session
+        .heterogeneous_plan()
+        .expect("one static CUDA decoder region");
+    assert_eq!(plan.partitions.len(), 1);
     assert_eq!(
-        session
-            .graph()
-            .nodes()
-            .values()
-            .map(|node| node.op_type.as_str())
-            .collect::<Vec<_>>(),
-        ["NativePluginFused"]
+        plan.partitions[0].device,
+        nxrt_ir::DeviceId::new(nxrt_ir::DeviceType::Cuda, 0)
     );
+    assert_eq!(plan.partitions[0].nodes.len(), session.graph().num_nodes());
+    assert!(plan.transfers.is_empty());
     exercise_resident_named_turn(&mut engine, false)?;
     assert!(authority.used_bytes() > 0);
     Ok(())

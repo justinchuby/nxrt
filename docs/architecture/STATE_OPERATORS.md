@@ -911,6 +911,65 @@ repeat across programs. A synchronous kernel must finish all accesses
 before returning on success or failure. Asynchronous devices require
 a separate completion contract. Legacy plugin ABI support remains unchanged.
 
+## Opt-in CPU convolution over a ring
+
+Consider a microphone delivering uneven chunks. A filter needs the last
+`H = (K - 1) * dilation` raw samples per channel. The history can wrap in
+the middle of the filter's receptive field. Reordering the entire input
+history before each short call would move the same samples repeatedly.
+
+```text
+physical ring   [c d a b]   oldest = 2       proposed [e f g]
+                      │                               │
+logical input        [a b] [c d] ───────────────── [e f g]
+                            │                         │
+                     read two spans           compute three outputs
+                            └───────────┬─────────────┘
+                              accept two samples
+                         history [c d e f] + carry at f
+                                      │
+                           publish once or discard
+```
+
+Use the standard opset 29 `CausalConvWithState` graph. The
+[proof](../../crates/nxrt-ir/src/state/conv.rs) requires one node with
+explicit past and present ports, FP32 inputs in schema order, fixed B, C
+and K, and fixed or symbolic length L. Weights and optional bias are
+inputs. Other graphs, including embedded initializers, stay on the tensor
+path. The standalone CPU compiler supports dilation and optional SiLU.
+
+```rust
+// Probe and select once. A miss at either step permits ordinary execution.
+let Some(region) = ConvRegion::probe(&graph, [past, present]) else {
+    return run_tensor_graph();
+};
+let Some(program) = StateProgram::select(region, &providers)?.program else {
+    return run_tensor_graph();
+};
+
+// Each call borrows the pinned ring and this chunk's inputs.
+let call = ConvDispatch::bind(program.region(), chunk, &base.samples, base.oldest)?;
+let y = program.dispatch(call)?;
+let accepted = decide(&y)?;
+let rows = call.history_after(accepted)?;
+```
+
+The [binding](../../crates/nxrt-ep-api/src/state_region/conv.rs) exposes
+each history row as two chronological spans. All rows share an offset.
+The kernel returns only the signal output. The caller can read the exact
+raw successor as up to three borrowed spans per row, even when L exceeds
+H. For a public present tensor, concatenate these spans at the full cut
+in batch and channel order. For partial acceptance, keep only the first
+accepted samples **of each output row**, construct an owned history and
+stage all coupled state at the same cut. Publish via the original ticket.
+Never overwrite a pinned ring. A cancelled ticket leaves it unchanged.
+
+The [tests](../../crates/nxrt-session/src/state/region/conv.rs) compare
+split chunks with uninterrupted Native tensor execution, check each
+possible cut against raw input slices and retry a cancelled two-of-three
+decision with a separate program and a caller-owned recurrent filter.
+This profile is synchronous and does not change the wire format.
+
 ## Opt-in CPU page execution
 
 `nxrt_ir::state::KvRowRegion::probe` borrows the source graph.
@@ -1089,7 +1148,9 @@ replica-local indices. Never write to the slots or interpret table padding
 as a live block. The source page size must be a power of two of at least 16.
 
 The store checks identity, allocation generation and visible row count
-before skipping a copy. It clears vacated slots and unused tails. Updating
+before skipping a copy. Host and shared tensors start fully zeroed. When
+a slot changes, write its live rows and clear only previously live rows
+past the new end. A lost residency map requires a full refresh. Updating
 the replica never publishes model state. The view borrows the replica
 exclusively until its last use. The source may retire after binding because
 the projection owns its backing. No raw buffer may escape for asynchronous
@@ -1190,7 +1251,10 @@ the current context. A failed execution or download discards every private
 fork and requires rebuilding the reader. The caller retains the original
 committed versions. Inspect `binding_transfers()`, `capture_decline()` and
 `captured_segments()` separately. A provider may still gather dense KV
-internally. See the [binding checks](../validation/state-kv/README.md#persistent-reader-bindings).
+internally. Stable Host addresses can still require packing on every
+read. When the provider accepts a shared pool directly, consider
+`shared_replica` with `compile_rows` and compare the provider's transfer
+counters. See the [binding checks](../validation/state-kv/README.md#persistent-reader-bindings).
 
 ### Independent paged chunks
 

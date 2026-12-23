@@ -3,7 +3,7 @@ use crate::hetero::{
     DeviceCoverPolicy, HeterogeneousExecutor, HeterogeneousPlan, PlacementDecision,
     ProviderPlacement,
 };
-use crate::plugin_provider::MixedDeviceMemory;
+use crate::plugin_provider::DevicePlacement;
 use nxrt_ep_api::EpId;
 
 pub(crate) fn compiled_host_fallback(
@@ -247,7 +247,7 @@ pub(super) fn build_with_placement(
 
 struct CertifiedDevice<'a> {
     plugin: &'a crate::PluginExecutionProvider,
-    memory: MixedDeviceMemory,
+    memory: DevicePlacement,
     policy: DeviceCoverPolicy,
 }
 
@@ -272,12 +272,16 @@ fn certified_device_settings<'a>(
     else {
         return Ok(None);
     };
-    let Some(memory) = plugin.certified_mixed_device_memory()? else {
+    let Some(memory) = plugin.device_placement()? else {
         return Ok(None);
     };
     // A shared weight group cannot acquire unregistered Host children.
     // Strict placement still uses the region lane for a complete program.
-    let policy = if mode.require_cuda || !mode.hetero_enabled || selected.shared_weights.is_some() {
+    let policy = if matches!(memory, DevicePlacement::Whole)
+        || mode.require_cuda
+        || !mode.hetero_enabled
+        || selected.shared_weights.is_some()
+    {
         DeviceCoverPolicy::WholeDevice
     } else {
         DeviceCoverPolicy::AllowHostCompilerFork
@@ -348,8 +352,8 @@ fn build_exclusive(
     // operator validation ahead of the first GetCapability, as in selection.
     nxrt_loader::validate_native_operators(&graph)?;
     let plan = |device, scratch_bytes, policy| {
-        // SAFETY: certified_device_settings checked independent Compile
-        // batches on this pinned image. The probed factory retains it too.
+        // SAFETY: whole-only placement compiles once. Splitting requires
+        // independent Compile batches on this exact pinned image.
         unsafe {
             HeterogeneousExecutor::build_automatic_for_session(
                 &graph,
@@ -369,9 +373,10 @@ fn build_exclusive(
         )))
     };
     let cover = match memory {
-        MixedDeviceMemory::Governed(scratch_bytes) => plan(ep.clone(), scratch_bytes, policy)?,
+        DevicePlacement::Whole => plan(ep.clone(), usize::MAX, policy)?,
+        DevicePlacement::Governed(scratch_bytes) => plan(ep.clone(), scratch_bytes, policy)?,
         #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
-        MixedDeviceMemory::Probe { ordinal } => {
+        DevicePlacement::Probe { ordinal } => {
             // The standard factory owns its allocations and may support kernels
             // absent from the governed profile. Only a discovery decline can
             // authorize a second factory, never a Compile or binding failure.

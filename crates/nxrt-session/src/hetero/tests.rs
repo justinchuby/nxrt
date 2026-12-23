@@ -4771,6 +4771,14 @@ fn mixed_session_owns_its_identity_and_borrows_no_region_for_bookkeeping() {
     }
     assert!(Arc::ptr_eq(first.weights(), &weights));
     assert!(std::ptr::addr_eq(first.memory_owner(), owner.as_ref()));
+    let session = crate::InferenceSession::from_region_plan(second);
+    let owners = Arc::strong_count(&owner);
+    let allocator = session.host_tensor_allocator().unwrap();
+    assert_eq!(Arc::strong_count(&owner), owners + 1);
+    drop(session);
+    let payload = allocator.from_f32(&[1], &[7.]).unwrap();
+    drop(allocator);
+    assert_eq!(payload.to_vec_f32(), [7.]);
     assert!(first.require_persistent_mut("test").is_err());
     assert!(first.reset_device_graph().is_err());
     let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
@@ -7836,7 +7844,7 @@ fn session_lanes_validate_and_rebind_without_device_resources_on_host() {
                 .run_scoped_host_inputs(&[("x", input.borrow_host().unwrap())])
                 .unwrap();
             assert_byte_identical(&scoped, &expected);
-            assert!(lane.device.stream.is_none());
+            assert!(lane.device.submission.is_none());
             assert!(lane.device.workspace.is_none());
             assert!(lane.device.fixed_sequences.is_none());
         }
@@ -8419,6 +8427,16 @@ fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
             .model_graph(graph, Default::default())
             .execution_provider(Arc::new(device))
             .build();
+        // SAFETY: the fixture synchronously fills three counters in this array.
+        let mut counts = [0usize; 3];
+        unsafe {
+            fixture
+                .get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0")
+                .unwrap()(counts.as_mut_ptr());
+        }
+        if !split {
+            assert_eq!(counts, [1, 1, 1], "one factory, capability and Compile");
+        }
         let retry = split && crate::session_build::hetero_placement_env_enabled(true);
         assert_eq!(unsafe { probes() }, usize::from(retry));
         if split && !retry {

@@ -57,11 +57,15 @@ impl SessionPlan {
 
     // Session-level grants belong to the original allocation domain. A region
     // may use a different provider or a fork with a different allocation pool.
-    pub(crate) fn memory_owner(&self) -> &dyn ExecutionProvider {
+    pub(crate) fn allocation_provider(&self) -> &Arc<dyn ExecutionProvider> {
         match self {
-            Self::Selected(exec) => exec.provider().as_ref(),
-            Self::Mixed { memory_owner, .. } => memory_owner.as_ref(),
+            Self::Selected(exec) => exec.provider(),
+            Self::Mixed { memory_owner, .. } => memory_owner,
         }
+    }
+
+    pub(crate) fn memory_owner(&self) -> &dyn ExecutionProvider {
+        self.allocation_provider().as_ref()
     }
 
     pub(crate) fn workspace_node_locations(&self) -> &[String] {

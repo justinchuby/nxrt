@@ -1,4 +1,4 @@
-//! One synchronous, closed FP32 row transition. All attention readers see
+//! Synchronous, closed FP32 transitions. All attention readers see
 //! the same staged successor. The store retains page and publication policy.
 use crate::{
     CpuExecutionProvider,
@@ -6,9 +6,29 @@ use crate::{
 };
 use nxrt_ep_api::{
     EpError, Result,
-    state_region::{KvRowDispatch, KvRowReader, StateCompiler, StateKernel, StateSupport},
+    state_region::{
+        ConvDispatch, KvRowDispatch, KvRowReader, StateCompiler, StateKernel, StateSupport,
+    },
 };
-use nxrt_ir::state::KvRowRegion;
+use nxrt_ir::state::{ConvRegion, KvRowRegion};
+
+impl StateCompiler<ConvRegion> for CpuExecutionProvider {
+    fn probe(&self, _: &ConvRegion) -> StateSupport {
+        StateSupport::Whole
+    }
+
+    fn compile(&self, _: &ConvRegion) -> Result<Box<dyn StateKernel<ConvRegion>>> {
+        Ok(Box::new(ChunkConvolution))
+    }
+}
+
+struct ChunkConvolution;
+
+impl StateKernel<ConvRegion> for ChunkConvolution {
+    fn run(&self, call: &mut ConvDispatch<'_>) -> Result<Vec<f32>> {
+        crate::kernels::causal_conv::run_chunk(call)
+    }
+}
 
 impl StateCompiler<KvRowRegion> for CpuExecutionProvider {
     fn probe(&self, _: &KvRowRegion) -> StateSupport {

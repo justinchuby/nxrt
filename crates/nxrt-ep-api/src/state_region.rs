@@ -1,6 +1,9 @@
 //! Opt-in synchronous Rust EP extension. A profile fixes the entire access,
 //! guard, export and recovery contract. No partial region offers in v1.
 //! Ordinary tensor dispatch and the plugin ABI do not use this extension.
+mod conv;
+pub use conv::{ConvChunk, ConvDispatch, ConvRow};
+
 use crate::{EpError, ExecutionProvider, Result};
 use nxrt_ir::{
     NodeId,

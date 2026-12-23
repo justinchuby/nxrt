@@ -1671,10 +1671,18 @@ fn submit(
         }
     }
     let stream = InvocationStream::create(runtime, boundary)?;
-    if stream.is_none() && (!legacy_readback || contract.output_count() > 1) {
-        return Err(kernel_error(
-            "resident or multiple-output execution requires a stream-aware plugin with Flush",
-        ));
+    if stream.is_none() {
+        // Single Host readback with staged inputs has the same synchronous
+        // lifetime as the TensorView entry point. No Device value may escape.
+        let host_only = matches!(&completion, SubmissionCompletion::Selective(slots) if slots.len() == 1)
+            && inputs
+                .iter()
+                .all(|input| matches!(input, SubmissionInput::Staged(_) | SubmissionInput::Empty));
+        if contract.output_count() > 1 || !(legacy_readback || host_only) {
+            return Err(kernel_error(
+                "resident or multiple-output execution requires a stream-aware plugin with Flush",
+            ));
+        }
     }
     let allocator = DeviceAllocator::create(runtime, boundary.info)?;
     let mut uploads = Vec::new();

@@ -307,18 +307,8 @@ fn check_governed_rocm_pointwise(
     assert_eq!(session.graph().inputs(), [x]);
     assert_eq!(session.graph().opset_import(""), Some(opset));
     assert!(session.execution_provider_fallback_report().is_none());
-    assert_eq!(session.graph().num_nodes(), 1);
-    let artifact = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("HIP must own this claim");
-    let invocation = artifact
-        .kernel()
-        .prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    assert_whole_rocm(&session);
+    let invocation = session.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
     let bytes = [-3_f32, 2., -1., 5.]
         .map(f32::to_ne_bytes)
         .concat()

@@ -363,24 +363,29 @@ Referenced provider-owned initializers stay in the Compile projection, not in
 the invocation input list. Unused initializers are not projected or uploaded.
 The plugin still routes its internal kernel slots.
 
-Ordinary single-provider Native sessions use this search for governed static
-Device registrations explicitly certified with
-`CAP_INDEPENDENT_COMPUTE_INFOS_V1` from the exact pinned plugin image and
-configured with `PluginExecutionProvider::with_mixed_device_placement`.
-The planner checks a complete claim first. On acceptance, the session keeps
-the source graph and binds the one compiled Device region on the same execution
-lane as a split graph. The configured CPU context supplies Host memory. The
-planner requests a Host compiler only for uncovered source nodes. A malformed
-complete boundary, failed capability callback or failed Compile ends construction.
-A coverage miss permits a search for cuts, never an all-CPU fallback.
+Ordinary strict Device sessions with static tensor graphs compile a complete
+claim on one factory. The session retains the source graph and declared
+ports. The plugin can register its own device during
+construction. A preassigned ordinal must match the compiled program.
+Single-region execution requires no repeated-Compile guarantee.
+
+Only a typed coverage miss permits split discovery. A malformed claim or
+failed capability or Compile callback ends construction. A split requires
+a governed factory, `CAP_INDEPENDENT_COMPUTE_INFOS_V1` on the pinned image
+and permission to split, for example via
+`PluginExecutionProvider::with_mixed_device_placement`. Native requests a
+Host compiler only for uncovered nodes. Both whole and split plans retain
+their original allocation provider for `host_tensor_allocator()`.
 
 A session with a shared weight group accepts only the complete
 Device claim. It retains the original group guard. Preparing that invocation
 proves the plugin's semantic inventory is stateless, so explicit feedback can
 use the normal publication protocol. Plans with other participants retain
-their state inventory restrictions. Older plugins, a different caller
-fallback or advanced execution resources keep the original exclusive path.
-The built-in governed CUDA selector requests this placement by default and
+their state inventory restrictions. Symbolic profiles, model-local functions,
+export, a different caller fallback or advanced execution resources keep
+the original exclusive path.
+
+The built-in governed CUDA selector permits split discovery by default and
 uses the existing Device memory envelope as the maximum scratch allowance for
 one region. A plugin that does not advertise the guarantee remains strict. The
 session exposes the actual assignment through `heterogeneous_plan()` even for
@@ -388,6 +393,8 @@ one region. The source graph need not contain a synthetic plugin node.
 For a whole Device program with the original session port order,
 `InferenceSession::prepare_resident_invocation` prepares an independent call
 against the compiled kernel. It does not publish session state.
+`PluginExecutionProvider::resident_program_source` checks the same owner
+and port order before exposing the program source for inspection.
 
 Built-in ROCm uses the same single-region lane with its standard factory,
 including provider-owned weights and scratch allocation. The compiled
@@ -395,16 +402,19 @@ ordinal must match the requested device. Only a coverage decline with
 splitting enabled permits a retry. A supporting image reports the ordinal's free
 physical memory through `CAP_PROBE_DEVICE_MEMORY_V1`; the same pinned image
 then uses a governed factory funded by that snapshot for the mixed retry.
-An older ROCm image without the probe keeps its original strict path.
+An older ROCm image without the probe remains whole-only.
 Disabling heterogeneous placement with `NXRT_HETERO=0` or requiring CUDA
 prevents a split. An eligible complete program still uses the
 single-region lane. Explicit and automatic placement produce the same session type. `from_selected_device_regions` can discover
 the remaining Device regions or confirm exact proposed Device cuts. Exact
 cuts must form a complete disjoint, acyclic cover with the Host offers;
-each cut is admitted privately before any region compiles. For mixed Device
-plans, ordinary `run` opens
-a stream after input validation and before the first region executes.
-`InferenceSession::execution_lane` retains that stream on the calling thread
+each cut is admitted privately before any region compiles.
+
+Ordinary `run` opens a submission lane after input validation and before the
+first region executes. A synchronous plugin without a stream may consume
+Host inputs and return one Host result for a complete region. It cannot
+forward Device tensors. Failure to open an advertised stream propagates.
+For stream-aware plugins, `InferenceSession::execution_lane` retains the stream on the calling thread
 across invocations. Only `enable_fixed_sequence_capture` requests capture.
 The plugin must admit the ordered sequence and capture separately, including
 when one call covers the whole graph. Dropping

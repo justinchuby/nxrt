@@ -555,7 +555,17 @@ impl PreparedDeviceInvocation {
 
     /// Open an explicit submission stream for this exact strict Device runtime.
     pub fn open_device_stream(&self) -> Result<super::PluginDeviceStream> {
-        super::device::PluginDeviceStream::new(&self.kernel.shared)
+        self.try_open_device_stream()?.ok_or_else(|| {
+            super::device::kernel_error(
+                "prebound dispatch requires a stream-aware Device plugin with Flush",
+            )
+        })
+    }
+
+    /// A synchronous factory can execute one Host-to-Host call without a
+    /// stream. Failure to create an advertised stream always returns an error.
+    pub fn try_open_device_stream(&self) -> Result<Option<super::PluginDeviceStream>> {
+        super::device::PluginDeviceStream::try_open(&self.kernel.shared)
     }
 
     /// Whether this exact compiled invocation certifies prebound dispatch on
