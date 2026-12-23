@@ -20,7 +20,7 @@ use nxrt_mobius::{
     component::ComponentArtifact,
     state::{
         LinearAttentionInputs, LinearAttentionOptions, LinearAttentionUpdate, RecurrentStateSpec,
-        StateNames,
+        RngDistribution, StateNames,
     },
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
@@ -600,7 +600,10 @@ fn explicit_random_state_is_not_given_a_legacy_zero_seed() {
     let input = builder
         .rng_input("random", "rng_input", "rng_next")
         .unwrap();
-    let (samples, next) = builder.ops().rng_draw_block(&input).unwrap();
+    let (samples, next) = builder
+        .ops()
+        .rng_draw(&input, &[4], RngDistribution::Raw)
+        .unwrap();
     builder.output("samples", &samples).unwrap();
     builder.rng_output(&input, &next).unwrap();
     let component = builder.finish_component().unwrap();

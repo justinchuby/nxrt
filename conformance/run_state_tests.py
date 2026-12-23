@@ -21,6 +21,7 @@ CASES = {
     "kv_expanded": 5,
     "kv_explicit": 5,
     "philox_block": 3,
+    "philox_tensor": 6,
     "philox_loop": 5,
     "state_verify": 2,
     "state_select": 29,
@@ -43,7 +44,7 @@ def generate(output: Path) -> Path:
         destination = output / "rng.onnx" if example == "state_rng" else output
         models = [destination]
         if example == "state_rng":
-            models.append(output / "rng_loop.onnx")
+            models.extend([output / "rng_loop.onnx", output / "rng_tensor.onnx"])
         subprocess.run(
             [
                 "cargo",

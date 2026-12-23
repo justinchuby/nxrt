@@ -8,6 +8,7 @@ use nxrt_ir::{TensorData, WeightRef};
 
 mod denoising;
 mod rng_loop;
+mod rng_tensor;
 mod stream;
 
 fn assert_replacement(group: &nxrt_metadata::DecoderStateGroup) {
@@ -727,7 +728,7 @@ fn stochastic_denoising_advances_explicit_stream_and_replays_checkpoint() {
         let mut noise = None;
         let mut op = g.ops();
         for _ in 0..steps {
-            let (bits, successor) = op.rng_draw_block(&next).unwrap();
+            let (bits, successor) = op.rng_draw(&next, &[4], RngDistribution::Raw).unwrap();
             next = successor;
             let (denoised, draw) = denoising::denoise(&mut op, &latent, &bits).unwrap();
             latent = denoised;
@@ -847,10 +848,19 @@ fn narrow_linear_attention_output_does_not_round_the_recurrence_or_cut() {
 fn philox_distributions_advance_whole_blocks_and_abort_keeps_the_parent() {
     let mut g = builder();
     let stream = g.rng_input("stream", "rng", "next").unwrap();
-    let (uniform, second) = g.ops().rng_uniform_block(&stream).unwrap();
-    let (normal, third) = g.ops().rng_normal_block(&second).unwrap();
+    let (uniform, second) = g
+        .ops()
+        .rng_draw(&stream, &[4], RngDistribution::Uniform)
+        .unwrap();
+    let (normal, third) = g
+        .ops()
+        .rng_draw(&second, &[4], RngDistribution::Normal)
+        .unwrap();
     // Unused samples must not cause the live successor to lose one advance.
-    let (_, end) = g.ops().rng_uniform_block(&third).unwrap();
+    let (_, end) = g
+        .ops()
+        .rng_draw(&third, &[4], RngDistribution::Uniform)
+        .unwrap();
     g.output("uniform", &uniform).unwrap();
     g.output("normal", &normal).unwrap();
     g.rng_output(&stream, &end).unwrap();
@@ -966,7 +976,7 @@ fn speculative_cuts_replay_hybrid_state_and_keep_the_decision_draws() -> Result<
     };
     let mut g = builder();
     let rng = g.rng_input("sampler", "stream", "next")?;
-    let (sample, next) = g.ops().rng_draw_block(&rng)?;
+    let (sample, next) = g.ops().rng_draw(&rng, &[4], RngDistribution::Raw)?;
     g.output("draw", &sample)?;
     g.rng_output(&rng, &next)?;
     let mut sampler = session(g.finish_component()?.into_parts().0);
@@ -1024,11 +1034,8 @@ fn logical_streams_survive_worker_reordering_and_odd_sample_counts() {
         let mut g = builder();
         let rng = g.rng_input("noise", "rng", "next").unwrap();
         let mut op = g.ops();
-        let (u, state) = op.rng_uniform_block(&rng).unwrap();
-        let three = op
-            .onnx("Gather", &[(&u).into(), Input::Ints(&[0, 1, 2])], &[])
-            .unwrap();
-        let (z, next) = op.rng_normal_block(&state).unwrap();
+        let (three, state) = op.rng_draw(&rng, &[3], RngDistribution::Uniform).unwrap();
+        let (z, next) = op.rng_draw(&state, &[4], RngDistribution::Normal).unwrap();
         g.output("uniform", &three).unwrap();
         g.output("normal", &z).unwrap();
         g.rng_output(&rng, &next).unwrap();
