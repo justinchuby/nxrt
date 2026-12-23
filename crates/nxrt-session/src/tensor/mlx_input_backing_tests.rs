@@ -1695,6 +1695,68 @@ fn mlx_mixed_tensor_scatter_reuses_bound_state() {
             expected[head * 32..head * 32 + rows * 4].fill(2.);
         }
         assert_eq!(distinct.to_vec_f32(), expected);
+
+        // Allocate through the compiled writer. An invalid slot between
+        // successful calls must leave every byte of the prior state intact.
+        assert!(
+            session
+                .prepare_host_alias("data", "present", "start", 2, 3 - rows as u32)
+                .is_err()
+        );
+        assert!(
+            session
+                .allocate_device_binding(
+                    "data",
+                    Some("present"),
+                    DataType::Float32,
+                    shape.to_vec(),
+                    shape.to_vec()
+                )
+                .is_err()
+        );
+        session
+            .prepare_host_alias("data", "present", "start", 2, rows as u32)
+            .unwrap();
+        let mut persistent = session
+            .allocate_device_binding(
+                "data",
+                Some("present"),
+                DataType::Float32,
+                shape.to_vec(),
+                shape.to_vec(),
+            )
+            .unwrap();
+        persistent.write_bytes(0, distinct.as_bytes()).unwrap();
+        let address = persistent.device_ptr();
+        let mut lane = session.execution_lane();
+        for offset in [rows, 9 - rows, 2 * rows] {
+            let start = Tensor::from_i64(&[1], &[offset as i64]).unwrap();
+            let inputs = [
+                ("raw", raw.borrow_host().unwrap()),
+                ("start", start.borrow_host().unwrap()),
+            ];
+            let result = lane.run_with_device_bindings(
+                crate::RegionInputs::ScopedHost(&inputs),
+                std::slice::from_mut(&mut persistent),
+            );
+            if offset + rows > shape[2] {
+                let failure = result.unwrap_err();
+                assert!(failure.to_string().contains("TensorScatter"), "{failure}");
+            } else {
+                let outputs = result.unwrap();
+                assert!(outputs[0].is_none());
+                assert_eq!(outputs[1].as_ref().unwrap().as_bytes(), raw.as_bytes());
+                for head in 0..2 {
+                    let begin = head * 32 + offset * 4;
+                    expected[begin..begin + rows * 4].fill(2.);
+                }
+            }
+            assert_eq!(persistent.device_ptr(), address);
+            assert_eq!(
+                persistent.read_bytes().unwrap(),
+                Tensor::from_f32(&shape, &expected).unwrap().as_bytes()
+            );
+        }
     }
     let events: Vec<serde_json::Value> =
         serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
@@ -1707,6 +1769,7 @@ fn mlx_mixed_tensor_scatter_reuses_bound_state() {
     for count in [32, 64] {
         expected.extend([(Some(count), None); 4]);
         expected.push((None, Some(256)));
+        expected.extend([(Some(count), None); 2]);
     }
     assert_eq!(bytes, expected);
 }

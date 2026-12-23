@@ -3327,6 +3327,10 @@ impl InferenceSession {
     /// Run with persistent device allocations supplying graph inputs and,
     /// optionally, aliasing graph outputs. Bound outputs are returned as `None`
     /// because their bytes remain resident in the caller-owned allocation.
+    /// On a routed plan, allocate each binding through this session. Inputs
+    /// must have a single consuming Host region and outputs must be terminal.
+    /// An alias in that region requires [Self::prepare_host_alias]. Each binding needs
+    /// its full static extent and stays borrowed until the region completes.
     pub fn run_with_device_bindings(
         &mut self,
         inputs: &[(&str, &Tensor)],
@@ -3339,7 +3343,7 @@ impl InferenceSession {
     /// caller-owned device I/O allocations (including in-place KV). Captures of
     /// loaned inputs share their borrow; misaligned/movable-output inputs use
     /// owned staging. Temporary addresses never enter graph capture signatures
-    /// or survive return/error/unwind. Requires one Host EP.
+    /// or survive return/error/unwind. Requires a synchronous Host schedule.
     pub fn run_host_inputs_with_device_bindings(
         &mut self,
         inputs: &[(&str, HostTensorRef<'_>)],
@@ -3683,7 +3687,8 @@ impl InferenceSession {
             .unwrap_or(0)
     }
 
-    /// Allocate a persistent buffer on this session's execution device.
+    /// Allocate through the region that consumes this input. See
+    /// [Self::run_with_device_bindings] for restrictions on routed plans.
     pub fn allocate_device_binding(
         &self,
         input_name: impl Into<String>,
@@ -3692,12 +3697,18 @@ impl InferenceSession {
         physical_shape: Vec<usize>,
         logical_shape: Vec<usize>,
     ) -> Result<DeviceIoBinding> {
-        let exec = self
-            .exec
-            .require_persistent("persistent device-binding allocation")?;
+        let input_name = input_name.into();
+        let output_name = output_name.map(Into::into);
+        let exec = self.exec.binding_executor(
+            Some(input_name.as_str()),
+            output_name.as_deref(),
+            dtype,
+            &physical_shape,
+            &logical_shape,
+        )?;
         Ok(exec.allocate_device_binding(
-            input_name.into(),
-            output_name.map(Into::into),
+            input_name,
+            output_name,
             dtype,
             physical_shape,
             logical_shape,
@@ -3715,12 +3726,18 @@ impl InferenceSession {
         physical_shape: Vec<usize>,
         logical_shape: Vec<usize>,
     ) -> Result<DeviceIoBinding> {
-        let exec = self
-            .exec
-            .require_persistent("fixed-stride persistent device-binding allocation")?;
+        let input_name = input_name.into();
+        let output_name = output_name.into();
+        let exec = self.exec.binding_executor(
+            (!input_name.is_empty()).then_some(input_name.as_str()),
+            Some(output_name.as_str()),
+            dtype,
+            &physical_shape,
+            &logical_shape,
+        )?;
         Ok(exec.allocate_device_binding_fixed_strides(
-            input_name.into(),
-            output_name.into(),
+            input_name,
+            output_name,
             dtype,
             physical_shape,
             logical_shape,
@@ -3745,12 +3762,18 @@ impl InferenceSession {
         allocation_bytes: usize,
         committed_ranges: Vec<std::ops::Range<usize>>,
     ) -> Result<DeviceIoBinding> {
-        let exec = self
-            .exec
-            .require_persistent("persistent committed device-binding allocation")?;
+        let input_name = input_name.into();
+        let output_name = output_name.map(Into::into);
+        let exec = self.exec.binding_executor(
+            Some(input_name.as_str()),
+            output_name.as_deref(),
+            dtype,
+            &physical_shape,
+            &logical_shape,
+        )?;
         Ok(exec.allocate_device_binding_committed(
-            input_name.into(),
-            output_name.map(Into::into),
+            input_name,
+            output_name,
             dtype,
             physical_shape,
             logical_shape,
@@ -3783,9 +3806,13 @@ impl InferenceSession {
         &self,
         spec: crate::tensor::ExternalMemorySpec,
     ) -> Result<DeviceIoBinding> {
-        let exec = self
-            .exec
-            .require_persistent("persistent external-memory device binding")?;
+        let exec = self.exec.binding_executor(
+            spec.bind_input.then_some(spec.input_name.as_str()),
+            spec.output_name.as_deref(),
+            spec.dtype,
+            &spec.physical_shape,
+            &spec.logical_shape,
+        )?;
         // SAFETY: delegated to this function's contract.
         unsafe { Ok(exec.device_binding_from_external_memory(spec)?) }
     }
@@ -3799,11 +3826,16 @@ impl InferenceSession {
         physical_shape: Vec<usize>,
         logical_shape: Vec<usize>,
     ) -> Result<DeviceIoBinding> {
-        let exec = self
-            .exec
-            .require_persistent("persistent output device-binding allocation")?;
+        let output_name = output_name.into();
+        let exec = self.exec.binding_executor(
+            None,
+            Some(output_name.as_str()),
+            dtype,
+            &physical_shape,
+            &logical_shape,
+        )?;
         Ok(exec.allocate_device_output_binding(
-            output_name.into(),
+            output_name,
             dtype,
             physical_shape,
             logical_shape,

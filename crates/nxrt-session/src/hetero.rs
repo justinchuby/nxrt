@@ -33,9 +33,9 @@
 //!
 //! Mixed plans require tensor-only DAGs with fixed boundary shapes.
 //! Fully compiled Host plans may have private dynamic intermediates.
-//! Persistent state bindings, control flow, sequences, cross-region aliases,
-//! dynamic boundary shapes, partition-level CUDA-graph capture, and multi-GPU
-//! peer copies fail closed before execution.
+//! Persistent Host bindings require an exclusive reader or terminal writer.
+//! Control flow, sequences, aliases spanning regions, dynamic boundary shapes
+//! and multi-GPU peer copies fail closed before execution.
 
 use nxrt_cost_model::{Cost, PlacementCostModel};
 use nxrt_loader::OnnxLoadLimits;
@@ -899,6 +899,17 @@ impl SessionExecutionLane<'_> {
     pub fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
         self.plan
             .run_inputs(RegionInputs::Tensors(inputs), Some(&mut self.device))
+    }
+
+    /// Run with the session's persistent bindings and this lane's workspace.
+    /// Routed plans borrow the original bindings only through completion.
+    pub fn run_with_device_bindings(
+        &mut self,
+        inputs: RegionInputs<'_>,
+        bindings: &mut [DeviceIoBinding],
+    ) -> Result<crate::DeviceBindingOutputs> {
+        self.plan
+            .run_bound(inputs, bindings, Some(&mut self.device))
     }
 
     /// Use the session's external binding contract with this lane's Device
@@ -3541,7 +3552,7 @@ struct DeviceRun<'a, 'input> {
     extents: &'a HashMap<nxrt_ir::SymbolId, usize>,
     inputs: RegionInputs<'input>,
     residents: &'a mut RegionValues,
-    bound: Option<&'a HostBindings>,
+    bound: Option<&'a HostBindings<'a>>,
     cpu: Result<usize>,
 }
 
@@ -3786,8 +3797,8 @@ enum OutputSlot {
 
 /// Binding routes are local to the cover. Output representation and
 /// repeated-slot ownership are shared with a single Native region.
-struct Publication<'a> {
-    bindings: Option<&'a mut HostBindings>,
+struct Publication<'a, 'ports> {
+    bindings: Option<&'a mut HostBindings<'ports>>,
     outputs: RegionOutputs<'a>,
 }
 
@@ -4625,7 +4636,7 @@ impl RegionRouting {
         inputs: RegionInputs<'_>,
         residents: &mut RegionValues,
         lane: Option<&DeviceLane>,
-        mut caller: Option<&mut RegionBindings>,
+        mut caller: Option<&mut RegionBindings<'_>>,
     ) -> Result<()> {
         let part = &mut self.partitions[partition_index];
         let PartitionRunner::Native(index) = part.runner else {
@@ -4785,7 +4796,11 @@ impl RegionRouting {
             bindings.push(unsafe { child.device_binding_from_external_memory(spec)? });
         }
 
-        let returned = child.run_region(&normal_inputs, &loans, &mut bindings)?;
+        let regional = caller
+            .as_deref_mut()
+            .map(|ports| ports.persistent.as_mut_slice())
+            .unwrap_or_default();
+        let returned = child.run_region(&normal_inputs, &loans, &mut bindings, regional)?;
         batch.completed();
         // Retire all interior descriptors before their residents move.
         bindings.truncate(caller_count);
@@ -5523,7 +5538,7 @@ impl RegionRouting {
         inputs: RegionInputs<'_>,
         extents: &HashMap<nxrt_ir::SymbolId, usize>,
         lane: Option<&mut DeviceLane>,
-        target: Publication<'_>,
+        target: Publication<'_, '_>,
     ) -> Result<()> {
         let Some(lane) = lane else {
             return self.execute_bound_plan(
@@ -5606,7 +5621,7 @@ impl RegionRouting {
         inputs: RegionInputs<'_>,
         extents: &HashMap<nxrt_ir::SymbolId, usize>,
         lane: &mut DeviceLane,
-        mut publication: Publication<'_>,
+        mut publication: Publication<'_, '_>,
         mut append: Option<fixed_append::Submission<'_, '_>>,
     ) -> Result<()> {
         self.transfers.settle()?;

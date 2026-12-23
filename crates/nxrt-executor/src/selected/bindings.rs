@@ -1,5 +1,52 @@
 use super::*;
 
+/// A region-local port projection. The caller keeps the original allocation,
+/// validation registration and retained input owner throughout the run.
+pub struct RegionBinding<'a> {
+    pub(super) binding: &'a mut DeviceIoBinding,
+    input: String,
+    output: Option<String>,
+}
+
+impl<'a> RegionBinding<'a> {
+    pub fn new(
+        binding: &'a mut DeviceIoBinding,
+        input: Option<String>,
+        output: Option<String>,
+    ) -> Result<Self> {
+        if input.is_some() != binding.binds_input()
+            || output.is_some() != binding.output_name().is_some()
+        {
+            return Err(RuntimeError::Internal(format!(
+                "region port projection for '{}' must preserve the binding's original read and write roles",
+                binding.input_name()
+            )));
+        }
+        Ok(Self {
+            binding,
+            input: input.unwrap_or_default(),
+            output,
+        })
+    }
+}
+
+/// View the two sets in the same order used for backing lookup. Interior
+/// ports already carry local names. Projected ports keep their source names
+/// on the original binding, including on failure and unwind.
+fn ports<'a>(
+    bindings: &'a [DeviceIoBinding],
+    regional: &'a [RegionBinding<'_>],
+) -> impl Iterator<Item = (&'a DeviceIoBinding, &'a str, Option<&'a str>)> {
+    bindings
+        .iter()
+        .map(|b| (b, b.input_name(), b.output_name()))
+        .chain(
+            regional
+                .iter()
+                .map(|p| (&*p.binding, p.input.as_str(), p.output.as_deref())),
+        )
+}
+
 /// Cold metadata identity includes the provider context and collection policy.
 #[derive(Clone, Copy)]
 struct WorkspaceMetadataQuery {
@@ -1808,7 +1855,7 @@ impl Executor {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<crate::DeviceBindingOutputs> {
-        self.run_device_bindings(inputs, bindings, RunBindingLifetime::Persistent)
+        self.run_device_bindings(inputs, bindings, &mut [], RunBindingLifetime::Persistent)
     }
 
     /// Temporary bindings and any borrowed inputs share a single completion
@@ -1820,10 +1867,10 @@ impl Executor {
     ) -> Result<crate::DeviceBindingOutputs> {
         match inputs {
             RegionInputs::Tensors(values) => {
-                self.run_device_bindings(values, bindings, RunBindingLifetime::Scoped)
+                self.run_device_bindings(values, bindings, &mut [], RunBindingLifetime::Scoped)
             }
             RegionInputs::Host(values) => {
-                self.run_device_bindings(values, bindings, RunBindingLifetime::Scoped)
+                self.run_device_bindings(values, bindings, &mut [], RunBindingLifetime::Scoped)
             }
             RegionInputs::ScopedHost(values) => {
                 self.run_scoped_host_inputs_with_device_bindings(values, bindings)
@@ -1837,22 +1884,30 @@ impl Executor {
         inputs: &[(&str, RegionFeed<'_>)],
         loans: &[(&str, crate::HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
+        regional: &mut [RegionBinding<'_>],
     ) -> Result<crate::DeviceBindingOutputs> {
         if !loans.is_empty() {
-            return self.run_scoped_bound_outputs(loans, inputs, bindings, HashMap::new());
+            return self.run_scoped_bound_outputs(
+                loans,
+                inputs,
+                bindings,
+                regional,
+                HashMap::new(),
+            );
         }
-        self.run_device_bindings(inputs, bindings, RunBindingLifetime::Scoped)
+        self.run_device_bindings(inputs, bindings, regional, RunBindingLifetime::Scoped)
     }
 
     fn run_device_bindings<I: RunInput>(
         &mut self,
         inputs: &[(&str, I)],
         bindings: &mut [DeviceIoBinding],
+        regional: &mut [RegionBinding<'_>],
         lifetime: RunBindingLifetime,
     ) -> Result<crate::DeviceBindingOutputs> {
         let validation_submission =
-            self.begin_device_validation_submission_for_bindings(bindings)?;
-        let mut external = self.prepare_external_bindings(bindings)?;
+            self.begin_device_validation_submission_for_bindings(bindings, regional)?;
+        let mut external = self.prepare_region_bindings(bindings, regional)?;
         external.lifetime = lifetime;
         let result = self.execute_bound_region(inputs, &external, validation_submission);
         self.scratch_external_bindings = external.into_scratch();
@@ -2059,7 +2114,7 @@ impl Executor {
                 .provider_artifacts
                 .acquire_use(Some(exact_requirement))?;
             let mut validation_submission =
-                self.begin_device_validation_submission_for_bindings(bindings)?;
+                self.begin_device_validation_submission_for_bindings(bindings, &mut [])?;
             let replay = match &self.cap().device_graph_executable {
                 Some(executable) => executable.replay_segment(0),
                 None => self.ep.replay_owned_device_graph(token),
@@ -2092,7 +2147,7 @@ impl Executor {
         }
         let artifact_requirement = exact_requirement.clone();
         let validation_submission =
-            self.begin_device_validation_submission_for_bindings(bindings)?;
+            self.begin_device_validation_submission_for_bindings(bindings, &mut [])?;
         let external = self.prepare_external_bindings(bindings)?;
         let mut outputs = crate::DeviceBindingOutputs::with_capacity(self.graph.outputs().len());
         let result = self.run_scoped_mode::<&Tensor>(
@@ -2406,8 +2461,16 @@ impl Executor {
         &mut self,
         bindings: &'input mut [DeviceIoBinding],
     ) -> Result<ExternalBindings<'input>> {
+        self.prepare_region_bindings(bindings, &mut [])
+    }
+
+    pub(super) fn prepare_region_bindings<'input>(
+        &mut self,
+        bindings: &'input mut [DeviceIoBinding],
+        regional: &'input mut [RegionBinding<'_>],
+    ) -> Result<ExternalBindings<'input>> {
         let external = std::mem::take(&mut self.scratch_external_bindings);
-        self.refill_external_bindings(external, bindings, false)
+        self.refill_external_bindings(external, bindings, regional, false)
     }
 
     /// As [`Self::prepare_external_bindings`], but when `plan_capacity` is set the
@@ -2434,28 +2497,33 @@ impl Executor {
         bindings: &'input mut [DeviceIoBinding],
         plan_capacity: bool,
     ) -> Result<ExternalBindings<'input>> {
-        self.refill_external_bindings(ExternalBindings::default(), bindings, plan_capacity)
+        self.refill_external_bindings(
+            ExternalBindings::default(),
+            bindings,
+            &mut [],
+            plan_capacity,
+        )
     }
 
     fn refill_external_bindings<'input>(
         &self,
         mut external: ExternalBindings<'input>,
         bindings: &'input mut [DeviceIoBinding],
+        regional: &'input mut [RegionBinding<'_>],
         plan_capacity: bool,
     ) -> Result<ExternalBindings<'input>> {
         external.lifetime = RunBindingLifetime::Persistent;
         let mut seen_inputs: FastSet<&str> =
-            FastSet::with_capacity_and_hasher(bindings.len(), Default::default());
+            FastSet::with_capacity_and_hasher(bindings.len() + regional.len(), Default::default());
         let mut seen_outputs: FastSet<&str> =
-            FastSet::with_capacity_and_hasher(bindings.len(), Default::default());
-        for binding in bindings.iter() {
-            if binding.binds_input() && !seen_inputs.insert(binding.input_name()) {
+            FastSet::with_capacity_and_hasher(bindings.len() + regional.len(), Default::default());
+        for (binding, input, output) in ports(bindings, regional) {
+            if binding.binds_input() && !seen_inputs.insert(input) {
                 return Err(RuntimeError::Internal(format!(
-                    "duplicate device input binding '{}'",
-                    binding.input_name()
+                    "duplicate device input binding '{input}'"
                 )));
             }
-            if let Some(output) = binding.output_name()
+            if let Some(output) = output
                 && !seen_outputs.insert(output)
             {
                 return Err(RuntimeError::Internal(format!(
@@ -2483,14 +2551,21 @@ impl Executor {
         }
         drop(seen_inputs);
         drop(seen_outputs);
-        for binding in bindings.iter() {
+        for (binding, _, _) in ports(bindings, regional) {
             binding.require_usable()?;
         }
-        for (binding_index, binding) in bindings.iter_mut().enumerate() {
+        let local = bindings.iter_mut().map(|binding| (binding, None));
+        let mapped = regional.iter_mut().map(|p| {
+            (
+                &mut *p.binding,
+                Some((p.input.as_str(), p.output.as_deref())),
+            )
+        });
+        for (binding_index, (binding, names)) in local.chain(mapped).enumerate() {
             let ptr = binding.device_ptr_mut();
-            let input_name = binding.input_name();
+            let (input_name, output_name) =
+                names.unwrap_or_else(|| (binding.input_name(), binding.output_name()));
             let bind_input = binding.binds_input();
-            let output_name = binding.output_name();
             let dtype = binding.dtype;
             let len = binding.allocation_bytes();
             let alignment = binding.allocation_alignment();
@@ -2621,19 +2696,17 @@ impl Executor {
         // capacity-exposing peers to their logical shape so `bind_symbols` does
         // not fail with `SymbolConflict`.
         if !plan_capacity
-            && bindings
-                .iter()
-                .any(|b| b.binds_input() && b.exposes_logical_input_shape())
-            && bindings
-                .iter()
-                .any(|b| b.binds_input() && !b.exposes_logical_input_shape())
+            && ports(bindings, regional)
+                .any(|(b, _, _)| b.binds_input() && b.exposes_logical_input_shape())
+            && ports(bindings, regional)
+                .any(|(b, _, _)| b.binds_input() && !b.exposes_logical_input_shape())
         {
             let mut logical_symbols = std::collections::HashSet::new();
-            for binding in bindings.iter() {
+            for (binding, input, _) in ports(bindings, regional) {
                 if !binding.binds_input() || !binding.exposes_logical_input_shape() {
                     continue;
                 }
-                if let Some(&vid) = self.input_index.get(binding.input_name())
+                if let Some(&vid) = self.input_index.get(input)
                     && let Some(Some(shape)) = self.value_shapes.get(&vid)
                 {
                     for dim in shape.iter().skip(1) {
@@ -2644,11 +2717,11 @@ impl Executor {
                 }
             }
             if !logical_symbols.is_empty() {
-                for binding in bindings.iter() {
+                for (binding, input, _) in ports(bindings, regional) {
                     if !binding.binds_input() || binding.exposes_logical_input_shape() {
                         continue;
                     }
-                    if let Some(&vid) = self.input_index.get(binding.input_name())
+                    if let Some(&vid) = self.input_index.get(input)
                         && !self
                             .input_binding_shape_policies
                             .get(&vid)
@@ -2666,6 +2739,7 @@ impl Executor {
             }
         }
         external.device_bindings = bindings;
+        external.regional = regional;
         Ok(external)
     }
 }

@@ -94,6 +94,29 @@ fn fixture() -> Fixture {
 }
 
 #[test]
+fn persistent_region_preserves_owners_after_direct_ports_and_releases_scratch() {
+    let Fixture {
+        mut executor,
+        mut bindings,
+        identities,
+        values,
+        ..
+    } = fixture();
+    let (direct, projected) = bindings.split_at_mut(1);
+    let mut ports = [RegionBinding::new(&mut projected[0], Some("other".into()), None).unwrap()];
+    let mut external = executor
+        .prepare_region_bindings(direct, &mut ports)
+        .unwrap();
+    external.lifetime = RunBindingLifetime::Scoped;
+    for (id, identity) in values.into_iter().zip(identities) {
+        assert_eq!(external.input_backing(id).unwrap().identity(), identity);
+    }
+    let scratch = external.into_scratch();
+    assert!(scratch.device_bindings.is_empty());
+    assert!(scratch.regional.is_empty());
+}
+
+#[test]
 fn rebinding_swapped_slots_resolves_current_owners_and_scratch_does_not_pin_them() {
     let Fixture {
         mut executor,
