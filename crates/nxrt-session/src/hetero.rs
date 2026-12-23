@@ -543,7 +543,7 @@ pub fn plan(
     let (graph, legalized) = legalize_for_placement(graph, providers, limits, executor_owns_node)?;
     validate_execution_subset(&graph)?;
     let cache = source_view_cache(&graph)?;
-    let regions = select_priority_regions(&graph, &cache, providers, Vec::new(), None)?
+    let regions = select_priority_regions(&graph, &cache, providers, Vec::new(), None, None)?
         .into_cover(&graph, &cache);
     plan_selected_regions(graph, legalized, regions)
 }
@@ -558,7 +558,7 @@ pub fn plan_with_host_region_discovery(
     weights: &WeightStore,
     limits: &OnnxLoadLimits,
 ) -> Result<HeterogeneousPlan> {
-    let regions = discover_host_region_cover(graph, providers, weights, limits, None, false)?;
+    let regions = discover_host_region_cover(graph, providers, weights, limits, None, false, None)?;
     plan_host_cover(graph.clone(), regions, |ep| host_provider(providers, ep))
 }
 
@@ -569,11 +569,13 @@ pub(crate) fn plan_automatic_host_split(
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
 ) -> Result<Option<HeterogeneousPlan>> {
-    let regions = discover_host_region_cover(graph, providers, weights, limits, model_path, true)?;
+    let regions =
+        discover_host_region_cover(graph, providers, weights, limits, model_path, true, None)?;
     let primary = providers[0].ep;
-    if !regions.iter().any(|region| {
-        region.ep == primary && matches!(region.execution, PartitionExecution::CompiledHost(_))
-    }) || !regions.iter().any(|region| region.ep != primary)
+    if regions.len() < 2
+        || !regions.iter().any(|region| {
+            region.ep == primary && matches!(region.execution, PartitionExecution::CompiledHost(_))
+        })
     {
         return Ok(None);
     }
@@ -581,21 +583,49 @@ pub(crate) fn plan_automatic_host_split(
     plan.host_model_path = model_path.map(Path::to_path_buf);
     Ok(Some(plan))
 }
+
+pub(crate) type PrepareHostFallback<'a> =
+    dyn Fn() -> Result<Option<Arc<dyn ExecutionProvider>>> + 'a;
 
 pub(crate) fn plan_ordered_host_split(
     graph: &Graph,
-    providers: &[ProviderPlacement],
+    providers: &mut [ProviderPlacement],
     weights: &WeightStore,
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
+    compile_fallback: Option<&PrepareHostFallback<'_>>,
 ) -> Result<Option<HeterogeneousPlan>> {
-    let regions = discover_host_region_cover(graph, providers, weights, limits, model_path, false)?;
-    if !regions
-        .iter()
-        .any(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
-        || regions
-            .first()
-            .is_none_or(|first| regions.iter().all(|region| region.ep == first.ep))
+    let prepared = std::cell::OnceCell::new();
+    let prepare = || {
+        let compile = compile_fallback.expect("only called with a fallback compiler");
+        let slot = providers.last().expect("validated provider list");
+        let provider = compile()?.ok_or_else(|| SessionError::HeterogeneousExecutionUnsupported {
+            placement_summary: format!(
+                "provider '{}' cannot compile the unclaimed Host regions; configure a compiling Host fallback or use whole-graph placement",
+                slot.provider.name(),
+            ),
+        })?;
+        Ok(prepared.get_or_init(|| ProviderPlacement {
+            ep: slot.ep,
+            provider,
+        }))
+    };
+    let regions = discover_host_region_cover(
+        graph,
+        providers,
+        weights,
+        limits,
+        model_path,
+        false,
+        compile_fallback.map(|_| &prepare as &_),
+    )?;
+    if let Some(slot) = prepared.into_inner() {
+        *providers.last_mut().expect("validated provider list") = slot;
+    }
+    if regions.len() < 2
+        || !regions
+            .iter()
+            .any(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
     {
         return Ok(None);
     }
@@ -604,13 +634,14 @@ pub(crate) fn plan_ordered_host_split(
     Ok(Some(plan))
 }
 
-fn discover_host_region_cover(
+fn discover_host_region_cover<'a>(
     graph: &Graph,
-    providers: &[ProviderPlacement],
+    providers: &'a [ProviderPlacement],
     weights: &WeightStore,
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
     automatic: bool,
+    prepare_fallback: Option<&dyn Fn() -> Result<&'a ProviderPlacement>>,
 ) -> Result<Vec<Partition>> {
     validate_source_for_host_regions(graph, providers, limits)?;
     let cache = source_view_cache(graph)?;
@@ -620,10 +651,15 @@ fn discover_host_region_cover(
         model_path,
         automatic,
     };
-    Ok(
-        select_priority_regions(graph, &cache, providers, Vec::new(), Some(discovery))?
-            .into_cover(graph, &cache),
-    )
+    Ok(select_priority_regions(
+        graph,
+        &cache,
+        providers,
+        Vec::new(),
+        Some(discovery),
+        prepare_fallback,
+    )?
+    .into_cover(graph, &cache))
 }
 
 fn validate_host_offer_path(model_path: Option<&Path>) -> Result<()> {
@@ -676,6 +712,7 @@ pub fn plan_with_selected_host_regions(
                 model_path,
                 automatic: false,
             }),
+            None,
         )?
         .into_cover(&source, &cache)
     };
@@ -2323,6 +2360,7 @@ fn select_priority_regions<'a>(
     providers: &'a [ProviderPlacement],
     mut regions: Vec<Partition>,
     host_discovery: Option<HostOfferDiscovery<'_>>,
+    prepare_fallback: Option<&dyn Fn() -> Result<&'a ProviderPlacement>>,
 ) -> Result<PriorityRegionSelection<'a>> {
     let view = nxrt_ir::GraphView::new(graph, cache);
     let offer_view = OrtGraphView::new(&view);
@@ -2333,6 +2371,12 @@ fn select_priority_regions<'a>(
         if covered.len() == graph.num_nodes() {
             break;
         }
+        let last = index + 1 == providers.len();
+        let slot = if last && let Some(prepare) = prepare_fallback {
+            prepare()?
+        } else {
+            slot
+        };
         if let Some(discovery) = &host_discovery
             && let Some(compiler) = slot.provider.host_region_compiler()
         {
@@ -2363,7 +2407,7 @@ fn select_priority_regions<'a>(
                 &regions,
                 &covered,
                 offers.iter(),
-                (index + 1 == providers.len()).then_some((graph, slot)),
+                last.then_some((graph, slot)),
             )?;
             for offer in selected {
                 for id in &offer.node_ids {
@@ -2857,7 +2901,7 @@ pub fn classify_placement(
 ) -> Result<PlacementDecision> {
     let (graph, legalized) = legalize_for_placement(graph, providers, limits, executor_owns_node)?;
     let cache = source_view_cache(&graph)?;
-    let selection = select_priority_regions(&graph, &cache, providers, Vec::new(), None)?;
+    let selection = select_priority_regions(&graph, &cache, providers, Vec::new(), None, None)?;
     match &selection {
         PriorityRegionSelection::Whole(slot)
             if slot.provider.device_id().is_host_accessible()

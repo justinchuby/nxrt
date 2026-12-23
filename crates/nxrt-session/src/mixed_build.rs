@@ -77,19 +77,27 @@ pub(super) fn try_build_ordered_host_split(
     {
         return Ok(None);
     }
-    let Some(compiler) = compiled_host_fallback(cpu, weights, limits)? else {
-        return Ok(None);
-    };
-    let mut providers = requested.to_vec();
-    providers.push(ProviderPlacement {
-        ep: fallback.ep,
-        provider: compiler,
-    });
+    let mut providers = slots.to_vec();
+    let compile_fallback = || compiled_host_fallback(cpu, weights, limits);
     let plan = match crate::hetero::plan_ordered_host_split(
-        graph, &providers, weights, limits, model_path,
+        graph,
+        &mut providers,
+        weights,
+        limits,
+        model_path,
+        Some(&compile_fallback),
     ) {
-        Ok(Some(plan)) => plan,
-        Ok(None)
+        // The appended fallback can complete a cover, not replace all
+        // ordered providers. Keep whole-session fallback policy unchanged.
+        Ok(Some(plan))
+            if plan
+                .partitions
+                .iter()
+                .any(|region| region.ep != fallback.ep) =>
+        {
+            plan
+        }
+        Ok(_)
         | Err(
             SessionError::UnsupportedOp { .. }
             | SessionError::HeterogeneousExecutionUnsupported { .. },
@@ -124,27 +132,45 @@ fn build_host_candidate(
     preparation: crate::PreparationOptions,
     selected: &BuildEnvironment,
 ) -> Result<Option<SessionPlan>> {
-    // Ordered placement can append an ungoverned CPU that wins no region.
-    // Keep the normal Host owner for automatic placement and explicit CPUs.
-    let owner = match &selected.execution_resources {
-        Some(resources)
-            if selected.fallback_ep.is_none()
-                && !cpu
-                    .resource_domain()
-                    .is_some_and(|domain| resources.uses_domain(domain)) =>
-        {
-            &providers[0].provider
+    let winner = if let [first, rest @ ..] = plan.partitions.as_slice()
+        && rest.iter().all(|region| region.ep == first.ep)
+    {
+        Some(providers.iter().find(|slot| slot.ep == first.ep).ok_or_else(|| {
+            SessionError::Internal(format!(
+                "compiled Host cover selected unknown EpId({}); rebuild it with the original provider list",
+                first.ep.0,
+            ))
+        })?)
+    } else {
+        None
+    };
+    let owner = if let Some(slot) = winner {
+        &slot.provider
+    } else {
+        // An appended, unused CPU need not join the caller's resource domain.
+        match &selected.execution_resources {
+            Some(resources)
+                if selected.fallback_ep.is_none()
+                    && !cpu
+                        .resource_domain()
+                        .is_some_and(|domain| resources.uses_domain(domain)) =>
+            {
+                &providers[0].provider
+            }
+            _ => cpu,
         }
-        _ => cpu,
     };
     if let Some(resources) = &selected.execution_resources {
         resources.validate_provider(owner.as_ref())?;
     }
+    let allocator = winner
+        .map(|_| crate::HostTensorAllocator::new(Arc::clone(owner)))
+        .transpose()?;
     match SessionPlan::build_with_logging(
         plan,
         graph,
         weights,
-        providers,
+        winner.map_or(providers, std::slice::from_ref),
         owner,
         selected.execution_resources.clone(),
         log_growing_symbols,
@@ -153,7 +179,12 @@ fn build_host_candidate(
         None,
         Some(cpu),
     ) {
-        Ok(execution) => Ok(Some(execution)),
+        Ok(mut execution) => {
+            if let (Some((routes, _)), Some(allocator)) = (execution.routed_mut(), allocator) {
+                routes.set_host_output_allocator(allocator);
+            }
+            Ok(Some(execution))
+        }
         Err(SessionError::LegacyHostBoundaryDeclined { reason }) => {
             // Ordinary placement may select different boundaries. No accepted
             // Host offer has been compiled in this abandoned attempt.

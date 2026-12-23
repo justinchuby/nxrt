@@ -275,7 +275,10 @@ impl ExecutionProvider for AcceleratorEp {
                 output_layouts: vec![TensorLayout::contiguous(); op.outputs().len()],
             };
         }
-        if self.host_compiler_forks.is_some() || self.allowed.contains(&op.op_type.as_str()) {
+        if self.host_compiler_forks.is_some()
+            || (self.return_host_artifact && op.has_runtime_artifact())
+            || self.allowed.contains(&op.op_type.as_str())
+        {
             self.inner
                 .supports_op(op, opset, shapes, input_dtypes, layouts)
         } else {
@@ -4395,7 +4398,7 @@ fn ordered_host_completion_backtracks_without_replacing_priority_regions() {
         }
         tail.host_offers = Some(offers);
         let tail = Arc::new(tail);
-        let providers = [
+        let mut providers = [
             ProviderPlacement {
                 ep: EpId(0),
                 provider: primary.clone(),
@@ -4405,7 +4408,7 @@ fn ordered_host_completion_backtracks_without_replacing_priority_regions() {
                 provider: tail.clone(),
             },
         ];
-        let plan = plan_ordered_host_split(&graph, &providers, &weights, &limits, None);
+        let plan = plan_ordered_host_split(&graph, &mut providers, &weights, &limits, None, None);
         if !symbolic || compatible_alternative {
             let plan = plan.unwrap().expect("complete Host cover");
             let selected: Vec<_> = plan
@@ -7095,6 +7098,123 @@ fn ordered_executor_uses_explicit_fallback_for_an_unsplittable_sequence_graph() 
 #[test]
 fn ordered_session_uses_compiled_host_offers_after_whole_provider_declines() {
     check_ordered_host_offers(None, Default::default());
+}
+
+#[test]
+fn session_keeps_a_complete_multi_region_host_cover_on_one_provider() {
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    let manager = ProcessMemoryManager::new().unwrap();
+    let ledger = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        1 << 20,
+        0,
+    )));
+    let memory = CpuMemoryResources::default()
+        .with_buffer_memory(CpuBufferMemory::governed(&manager, ledger).unwrap())
+        .unwrap();
+    let mut graph = build_chain(&["Neg", "Relu"]);
+    graph.add_output(graph.inputs()[0]);
+    let offers: Vec<_> = graph
+        .nodes()
+        .iter()
+        .map(|(id, node)| SourceRegionClaim {
+            node_ids: vec![id],
+            input_values: node.input_values().collect(),
+            output_values: node.output_values().collect(),
+            lowered_work: None,
+        })
+        .collect();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    for ordered in [false, true] {
+        let mut fallback = AcceleratorEp::new(vec!["Neg", "Relu"]);
+        fallback.device = DeviceId::cpu();
+        let fallback: Arc<dyn ExecutionProvider> = Arc::new(fallback);
+        // This provider can compile the two source offers, but does not
+        // accept them as a whole graph or as standalone leaf kernels.
+        let mut provider = AcceleratorEp::new(vec![]);
+        provider.inner = CpuExecutionProvider::initialized_with_resources(memory.clone()).unwrap();
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_offers = Some(offers.clone());
+        provider.return_host_artifact = true;
+        provider.automatic_host_fallback = Some(fallback.clone());
+        let provider = Arc::new(provider);
+        let order = if ordered {
+            let mut declined = AcceleratorEp::new(vec![]);
+            declined.device = DeviceId::new(DeviceType::Mlx, 1);
+            crate::ExecutionProviderOrder::new(Arc::new(declined)).then(provider.clone())
+        } else {
+            crate::ExecutionProviderOrder::new(provider.clone())
+        };
+        let build = |hetero_enabled| {
+            crate::session_build::build_ordered_with_mode(
+                graph.clone(),
+                weights.clone(),
+                order.clone(),
+                false,
+                hetero_enabled,
+                Some(fallback.clone()),
+                None,
+                &limits,
+            )
+        };
+        if ordered {
+            let direct =
+                build(false).expect("disabled split should use the whole-session fallback");
+            assert!(direct.single().is_some());
+            assert!(Arc::ptr_eq(direct.allocation_provider(), &fallback));
+        } else {
+            drop(build(false));
+        }
+        assert!(provider.compiled_host_claims.lock().unwrap().is_empty());
+        let mut plan = build(true).unwrap_or_else(|error| panic!("ordered={ordered}: {error}"));
+        let routes = plan.routing().expect("retain the selected Host regions");
+        assert_eq!(routes.plan.partitions.len(), 2);
+        assert!(routes.plan.transfers.is_empty());
+        assert!(routes.plan.partitions.iter().all(|region| {
+            region.ep == EpId(u32::from(ordered))
+                && matches!(region.execution, PartitionExecution::CompiledHost(_))
+        }));
+        assert_eq!(plan.device_id(), provider.device_id());
+        assert_eq!(*provider.compiled_host_claims.lock().unwrap(), offers);
+        let owner: Arc<dyn ExecutionProvider> = provider;
+        assert!(Arc::ptr_eq(plan.allocation_provider(), &owner));
+        let output = plan.run(&[("x", &input)]).unwrap();
+        assert_eq!(output[0].to_vec_f32(), [1., 0., 3., 0.]);
+        assert_eq!(output[1].to_vec_f32(), input.to_vec_f32());
+        assert!(output[1].managed_allocation_identity().is_some());
+    }
+
+    // The appended fallback's own offers must not win the ordered split
+    // search by themselves; the ordinary whole-session fallback still works.
+    let mut fallback = AcceleratorEp::new(vec!["Neg", "Relu"]);
+    fallback.device = DeviceId::cpu();
+    fallback.host_model_paths = Some(ModelPathLog::default());
+    fallback.host_offers = Some(offers);
+    let fallback = Arc::new(fallback);
+    let ordered = crate::ExecutionProviderOrder::new(Arc::new(AcceleratorEp::new(vec![])))
+        .then(Arc::new(AcceleratorEp::new(vec![])));
+    let mut plan = crate::session_build::build_ordered_with_mode(
+        graph,
+        weights,
+        ordered,
+        false,
+        true,
+        Some(fallback.clone()),
+        None,
+        &limits,
+    )
+    .unwrap();
+    assert!(plan.single().is_some());
+    assert!(fallback.compiled_host_claims.lock().unwrap().is_empty());
+    assert_eq!(
+        plan.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
 }
 
 #[test]
