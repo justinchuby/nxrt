@@ -1117,8 +1117,9 @@ impl OpBuilder<'_> {
     }
 
     /// Write one physical slot per query row, not a contiguous slice at a start
-    /// offset. The caller supplies in-bounds positions for each batch lane.
-    pub(crate) fn kv_indexed_update_positions(
+    /// offset. Supply distinct Int64 [B,T] slots in each lane. Negative
+    /// positions count from the end, so -1 aliases the last physical slot.
+    pub fn kv_indexed_update_positions(
         &mut self,
         past: &KvCache,
         key: &Value,
@@ -1127,11 +1128,7 @@ impl OpBuilder<'_> {
     ) -> Result<KvCache> {
         self.kv_write_check(past, key, value, KvUpdate::Indexed(IndexedMode::Linear))?;
         let current = rank4(self, key, "indexed KV updates")?;
-        if current.shape != rank4(self, value, "indexed KV values")?.shape {
-            return Err(invalid(
-                "indexed KV physical positions share one index grid; match key and value update shapes",
-            ));
-        }
+        let share_grid = current.shape == rank4(self, value, "indexed KV values")?.shape;
         if !self.type_info(positions)?.is_some_and(|ty| {
             ty.dtype == DataType::Int64
                 && ty.rank() == 2
@@ -1142,20 +1139,36 @@ impl OpBuilder<'_> {
                 "indexed KV physical positions require Int64 [batch, query] matching the updates",
             ));
         }
-        let positions = self.onnx("Unsqueeze", &[positions.into(), Input::Ints(&[1, 3])], &[])?;
-        let shape = self.shape(key)?;
-        let indices = self.onnx("Expand", &[(&positions).into(), (&shape).into()], &[])?;
-        let scatter = |op: &mut Self, past: &Value, current: &Value| {
+        let view = self.onnx("Unsqueeze", &[positions.into(), Input::Ints(&[1, 3])], &[])?;
+        let grid = |op: &mut Self, rows: &Value| {
+            let shape = op.shape(rows)?;
+            op.onnx("Expand", &[(&view).into(), (&shape).into()], &[])
+        };
+        let ki = grid(self, key)?;
+        let vi = if share_grid {
+            ki.clone()
+        } else {
+            grid(self, value)?
+        };
+        let scatter = |op: &mut Self, past: &Value, indices: &Value, current: &Value| {
             op.onnx(
                 "ScatterElements",
-                &[past.into(), (&indices).into(), current.into()],
+                &[past.into(), indices.into(), current.into()],
                 &[("axis", Attribute::Int(2))],
             )
         };
         let [pk, pv] = past.operands();
-        let key = scatter(self, pk, key)?;
-        let value = scatter(self, pv, value)?;
-        Ok(past.successor([key, value]))
+        let k = scatter(self, pk, &ki, key)?;
+        let v = scatter(self, pv, &vi, value)?;
+        self.builder.states.kv.push(KvOp::Update {
+            write: KvWrite::Positions {
+                positions: self.builder.check(positions)?,
+            },
+            past: [self.builder.check(pk)?, self.builder.check(pv)?],
+            step: [self.builder.check(key)?, self.builder.check(value)?],
+            next: [self.builder.check(&k)?, self.builder.check(&v)?],
+        });
+        Ok(past.successor([k, v]))
     }
 
     /// Read a specific version with standard Attention. The caller supplies any

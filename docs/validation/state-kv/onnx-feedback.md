@@ -105,6 +105,7 @@ admission rejects each experimental graph before invoking it with `--state`.
 |KV portable, direct Attention and expanded|15|[Independent softmax](../../../scripts/verify_state_kv.py), five successive calls per graph from empty past through length 64|
 |Experimental KV v1|5|Local Python operators in ReferenceEvaluator and guarded Native expansion, same explicit tensor expectations|
 |Linear and circular KV, portable, explicit and expanded|30|[Fixed banks](../../architecture/STATE_OPERATORS.md#linear-and-circular-kv-snapshots), per-row offsets, overwrite, wrap, unequal lengths, chronological masks and exact physical outputs|
+|Whole-row KV assignments, portable, explicit and expanded|15|Per-lane [B,T] positions, negative slots, permutations, asymmetric widths and exact physical outputs|
 |Philox|3|[Known blocks](../../../scripts/verify_state_rng.py), including counter wraparound|
 |Philox tensor|6|[Symbolic draws](onnx-rng.md) with independent NumPy expectations for whole, odd, empty and split draws|
 |Philox in Loop|5|Two successive calls, an early exit at two of seven iterations and two empty scans with a nonzero input counter|
@@ -114,10 +115,10 @@ admission rejects each experimental graph before invoking it with `--state`.
 |RNN, GRU and LSTM|15|[NumPy gate equations](../../../scripts/verify_state_stream.py), unequal lengths, reordered lanes, reset and inactive carries|
 |Window with Drop or ZeroPad|22|Absolute slices of the original signal, split and whole pushes, repeated flush and invalid checkpoints|
 
-All 158 datasets passed on Native CPU with ORT unavailable, using Python
+All 173 datasets passed on Native CPU with ORT unavailable, using Python
 3.12.16, ONNX 1.24.0 and NumPy 2.5.5 on macOS arm64. Stock ONNX
-ReferenceEvaluator exercises all 18 standard graphs with the limitations
-below. The three custom graphs need
+ReferenceEvaluator exercises all 20 standard graphs with the limitations
+below. The four custom graphs need
 the supplied Python definitions. The recovery check clears exported output
 types and intermediate annotations before strict shape inference. It then
 compares each inferred output type and shape to the declaration.
@@ -177,16 +178,16 @@ python conformance/run_state_ort.py target/state-conformance/backend
 ```
 
 On macOS arm64, the default ORT 1.32.0 CPU session rejected all
-18 unchanged standard opset 29 graphs at load time. Its diagnostic
+20 unchanged standard opset 29 graphs at load time. Its diagnostic
 reported support through opset 28. The [independent replay](../../../conformance/run_state_ort.py)
 uses the ONNX version converter on in-memory graphs and the original
 serialized tensors. The same output checks apply to both runners.
 
 |Route to ORT CPU|Datasets passed|What this checks|
 |---|---:|---|
-|ONNX converter alone|115|Seven KV graphs, raw and tensor Philox, the five Loop cases including both empty scans, selection at all tested cuts, three recurrent cells and two window policies|
+|ONNX converter alone|125|Nine KV graphs, raw and tensor Philox, the five Loop cases including both empty scans, selection at all tested cuts, three recurrent cells and two window policies|
 |Expand the recovery fixture, then convert|28|Two verification cases and 26 one-step continuations including the distinguishing query|
-|Experimental v1|Excluded|All three standard expansions are among the seven KV graphs. ORT never executes the private operators here.|
+|Experimental v1|Excluded|All four standard expansions are among the nine KV graphs. ORT never executes the private operators here.|
 
 Direct conversion of the recovery graphs rejects dilation 2. The example
 also uses separate value-head counts and requests every recurrent state
@@ -201,10 +202,10 @@ For fixed KV, the graph maps logical mask bits to physical columns.
 The independent oracle gathers the valid keys and values in chronological
 order before computing FP64 softmax. The two lanes use five slots, key
 width two and value width three. ORT reported a full 80-byte key copy
-and a 120-byte value copy on each of the twenty invocations. These are ORT
+and a 120-byte value copy on each of the twenty TensorScatter invocations. These are ORT
 diagnostics for this fixture. Native copy costs require separate measurement.
 
-All 143 converted datasets passed. This demonstrates a decomposition for
+All 153 converted datasets passed. This demonstrates a decomposition for
 these fixed examples. Native still receives the original opset 29 graphs and
 the explicitly admitted v1 graphs with ORT disabled. No conversion happens
 in production or during the default conformance check.

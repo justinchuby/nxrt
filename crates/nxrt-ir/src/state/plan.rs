@@ -6,7 +6,14 @@ use super::*;
 pub struct KvPlan {
     pub(super) ops: Vec<KvOp>,
     ports: HashMap<ValueId, Port>,
-    offsets: HashMap<ValueId, (String, Dim)>,
+    offsets: HashMap<ValueId, IndexPort>,
+}
+
+#[derive(Debug)]
+struct IndexPort {
+    name: String,
+    batch: Dim,
+    rows: Option<Dim>,
 }
 
 #[derive(Debug)]
@@ -89,32 +96,34 @@ impl KvPlan {
                 KvOp::Update {
                     step, next, write, ..
                 } => {
-                    if let KvWrite::Indexed { start, .. } = write {
+                    if let Some((id, mode)) = write.control() {
                         let v = g
-                            .try_value(start)
-                            .ok_or_else(|| error(format!("unknown KVUpdate start {start:?}")))?;
-                        let Some([batch]) = v.tensor_shape().map(|s| s.as_slice()) else {
-                            return Err(error(format!(
-                                "KVUpdate start {start:?} must be an Int64 [B] vector"
-                            )));
+                            .try_value(id)
+                            .ok_or_else(|| error(format!("unknown KVUpdate indices {id:?}")))?;
+                        let (batch, rows) = match (write, v.tensor_shape().map(Vec::as_slice)) {
+                            (KvWrite::Indexed { .. }, Some([batch])) => (*batch, None),
+                            (KvWrite::Positions { .. }, Some([batch, rows])) => {
+                                (*batch, Some(*rows))
+                            }
+                            _ => {
+                                return Err(error(format!(
+                                    "KVUpdate {mode} indices {id:?} require Int64 [B] for starts or [B,T] for positions"
+                                )));
+                            }
                         };
                         if !v.is_graph_input()
-                            || g.is_initializer(start)
+                            || g.is_initializer(id)
                             || v.tensor_dtype() != Some(DataType::Int64)
                         {
                             return Err(error(format!(
-                                "KVUpdate start {start:?} must be an Int64 graph input without an initializer"
+                                "KVUpdate indices {id:?} must be an Int64 graph input without an initializer"
                             )));
                         }
-                        offsets.insert(
-                            start,
-                            (
-                                v.name.clone().ok_or_else(|| {
-                                    error(format!("unnamed KVUpdate start {start:?}"))
-                                })?,
-                                *batch,
-                            ),
-                        );
+                        let name = v
+                            .name
+                            .clone()
+                            .ok_or_else(|| error(format!("unnamed KVUpdate indices {id:?}")))?;
+                        offsets.insert(id, IndexPort { name, batch, rows });
                     }
                     for id in step {
                         add(id, DataType::Float32, Role::Row)?;
@@ -339,15 +348,27 @@ impl KvPlan {
                         )));
                     }
                     let length = match write {
-                        KvWrite::Indexed { start, mode } => {
-                            let (name, dim) = &self.offsets[&start];
-                            if !agree(k[2], Some(capacity))
-                                || !agree(v[2], Some(capacity))
-                                || !agree(k[0], dim.as_static())
-                            {
+                        KvWrite::Indexed { start: id, .. }
+                        | KvWrite::Positions { positions: id } => {
+                            let index = &self.offsets[&id];
+                            if !agree(k[2], Some(capacity)) || !agree(v[2], Some(capacity)) {
                                 return Err(error(format!(
-                                    "KVUpdate {next:?} requires a full bank of {capacity} rows and one offset per lane in {name:?}"
+                                    "KVUpdate {next:?} requires a full bank of {capacity} rows"
                                 )));
+                            }
+                            for (dim, actual) in [(Some(index.batch), k[0]), (index.rows, nk[2])] {
+                                if let (Some(dim), Some(extent)) = (dim, actual) {
+                                    let expected = match dim {
+                                        Dim::Static(n) => n,
+                                        Dim::Symbolic(s) => *symbols.entry(s).or_insert(extent),
+                                    };
+                                    if extent != expected {
+                                        return Err(error(format!(
+                                            "KVUpdate {:?} requires one offset per lane for starts or one position per row, expected extent {extent}, declared {expected}",
+                                            index.name
+                                        )));
+                                    }
+                                }
                             }
                             if bound {
                                 let (Some(batch), Some(rows)) = (k[0], nk[2]) else {
@@ -355,14 +376,14 @@ impl KvPlan {
                                         "unresolved KVUpdate geometry for {next:?}"
                                     )));
                                 };
-                                if let Dim::Symbolic(symbol) = dim
-                                    && *symbols.entry(*symbol).or_insert(batch) != batch
-                                {
-                                    return Err(error(format!(
-                                        "KVUpdate offset {name:?} violates batch symbol {symbol:?}, expected {batch}"
-                                    )));
-                                }
-                                check_offsets(name, inputs(name), mode, batch, rows, capacity)?;
+                                check_offsets(
+                                    &index.name,
+                                    inputs(&index.name),
+                                    write,
+                                    batch,
+                                    rows,
+                                    capacity,
+                                )?;
                             }
                             Some(capacity)
                         }
@@ -442,23 +463,57 @@ impl KvPlan {
 fn check_offsets(
     name: &str,
     feed: Option<Binding<'_>>,
-    mode: IndexedMode,
+    write: KvWrite,
     batch: usize,
     rows: usize,
     capacity: usize,
 ) -> Result<(), String> {
+    let shape = [batch, rows];
+    let expected = match write {
+        KvWrite::Indexed { .. } => &shape[..1],
+        KvWrite::Positions { .. } => &shape[..],
+        KvWrite::Append => unreachable!("append has no write indices"),
+    };
     let bytes = feed
-        .filter(|v| v.dtype == DataType::Int64 && v.shape == [batch])
+        .filter(|v| v.dtype == DataType::Int64 && v.shape == expected)
         .and_then(|v| v.data)
-        .filter(|data| batch.checked_mul(8) == Some(data.len()))
+        .filter(|data| {
+            expected.iter().try_fold(8usize, |n, &d| n.checked_mul(d)) == Some(data.len())
+        })
         .ok_or_else(|| {
             error(format!(
-                "KVUpdate requires readable Int64 [{batch}] offsets in {name:?}"
+                "KVUpdate requires readable Int64 {expected:?} indices in {name:?}"
             ))
         })?;
+    let words = bytes.as_chunks::<8>().0;
+    let KvWrite::Indexed { mode, .. } = write else {
+        // A lane owns independent slots. Bound the duplicate check by T,
+        // independent of the bank capacity or the number of heads.
+        let capacity = capacity as i64;
+        let mut seen = HashSet::new();
+        for (lane, indices) in words.chunks_exact(rows).enumerate() {
+            seen.clear();
+            for (row, &word) in indices.iter().enumerate() {
+                let index = i64::from_ne_bytes(word);
+                if !(-capacity..capacity).contains(&index) {
+                    return Err(error(format!(
+                        "KVUpdate {name:?} lane {lane} row {row} position {index} outside [{}, {capacity}), supply in-bounds physical slots",
+                        -capacity
+                    )));
+                }
+                let slot = if index < 0 { index + capacity } else { index };
+                if rows > 1 && !seen.insert(slot) {
+                    return Err(error(format!(
+                        "KVUpdate {name:?} lane {lane} row {row} repeats slot {slot}, assign distinct positions within each lane"
+                    )));
+                }
+            }
+        }
+        return Ok(());
+    };
     // Row count was checked against the bound. Compare to the last legal
     // start so even INT64_MAX plus a multi-row chunk cannot overflow.
-    for (lane, &word) in bytes.as_chunks::<8>().0.iter().enumerate() {
+    for (lane, &word) in words.iter().enumerate() {
         let offset = i64::from_ne_bytes(word);
         if offset < 0 || (mode == IndexedMode::Linear && offset > (capacity - rows) as i64) {
             return Err(error(format!(

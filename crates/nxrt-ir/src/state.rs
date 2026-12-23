@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 mod conv;
 mod fixed_prefix;
 mod plan;
+mod positions;
 mod projection;
 mod recognize;
 mod rows;
@@ -48,7 +49,24 @@ impl IndexedMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvWrite {
     Append,
-    Indexed { start: ValueId, mode: IndexedMode },
+    Indexed {
+        start: ValueId,
+        mode: IndexedMode,
+    },
+    /// One distinct physical slot per row. Negative indices count from the end.
+    Positions {
+        positions: ValueId,
+    },
+}
+
+impl KvWrite {
+    fn control(self) -> Option<(ValueId, &'static str)> {
+        match self {
+            Self::Append => None,
+            Self::Indexed { start, mode } => Some((start, mode.as_str())),
+            Self::Positions { positions } => Some((positions, "positions")),
+        }
+    }
 }
 
 /// Author-provided provenance, or a proven match on an external tensor graph.
@@ -196,7 +214,7 @@ pub fn encode_kv(mut g: Graph, ops: &[KvOp]) -> Result<Graph, String> {
                 let parent = get(past)?;
                 let (nodes, base, rows, kind) = paired_write(&g, next).ok_or_else(|| {
                     error(format!(
-                        "expected paired Concat or TensorScatter producers for {next:?}"
+                        "expected paired Concat, TensorScatter or whole-row ScatterElements producers for {next:?}"
                     ))
                 })?;
                 if (base, rows, kind) != (past, step, write) {
@@ -206,18 +224,22 @@ pub fn encode_kv(mut g: Graph, ops: &[KvOp]) -> Result<Graph, String> {
                 }
                 let s = version(&mut g);
                 let mut inputs = vec![Some(parent), Some(step[0]), Some(step[1])];
-                let node = match write {
-                    KvWrite::Append => wire("KVAppend", inputs, vec![s]),
-                    KvWrite::Indexed { start, mode } => {
-                        inputs.push(Some(start));
-                        let mut n = wire("KVUpdate", inputs, vec![s]);
-                        n.attributes
-                            .insert("mode".into(), Attribute::String(mode.as_str().into()));
-                        n
-                    }
+                let grids = matches!(write, KvWrite::Positions { .. })
+                    .then(|| nodes.map(|id| g.node(id).inputs()[1]));
+                let node = if let Some((control, mode)) = write.control() {
+                    inputs.push(Some(control));
+                    let mut n = wire("KVUpdate", inputs, vec![s]);
+                    n.attributes
+                        .insert("mode".into(), Attribute::String(mode.into()));
+                    n
+                } else {
+                    wire("KVAppend", inputs, vec![s])
                 };
                 g.replace_node(nodes[0], node);
                 g.replace_node(nodes[1], wire("KVExport", vec![Some(s)], next.to_vec()));
+                if let Some([Some(k), Some(v)]) = grids {
+                    positions::retire_grids(&mut g, [k, v]);
+                }
                 versions.insert(next, s);
             }
             KvOp::Attention {
@@ -336,15 +358,17 @@ fn decode(g: &Graph) -> Result<(KvPlan, Vec<Action>), String> {
             ) => {
                 let write = match (op, tail) {
                     ("KVAppend", []) => KvWrite::Append,
+                    ("KVUpdate", [Some(positions)]) if n.attr("mode").and_then(Attribute::as_str) == Some("positions") =>
+                        KvWrite::Positions { positions: *positions },
                     ("KVUpdate", [Some(start)]) => KvWrite::Indexed {
                         start: *start,
                         mode: IndexedMode::parse(n.attr("mode")).ok_or_else(|| {
-                            error(format!("{id:?} KVUpdate requires mode linear or circular"))
+                            error(format!("{id:?} KVUpdate requires mode linear or circular for starts, or positions for rows"))
                         })?,
                     },
                     _ => {
                         return Err(error(format!(
-                            "{id:?} {op} requires state, K, V and only KVUpdate takes a start vector"
+                            "{id:?} {op} requires state, K, V and only KVUpdate takes a write index input"
                         )));
                     }
                 };
@@ -433,24 +457,39 @@ pub fn expand_kv(mut g: Graph) -> Result<(Graph, KvPlan), String> {
                 },
                 Action::Update(id, export, s),
             ) => {
-                let tensor_write = |i: usize| {
-                    let mut inputs = vec![Some(past[i]), Some(step[i])];
-                    let mut n = match write {
-                        KvWrite::Append => Node::new(NodeId(0), "Concat", inputs, vec![next[i]]),
-                        KvWrite::Indexed { start, mode } => {
-                            inputs.push(Some(start));
-                            let mut n =
-                                Node::new(NodeId(0), "TensorScatter", inputs, vec![next[i]]);
-                            n.attributes
-                                .insert("mode".into(), Attribute::String(mode.as_str().into()));
-                            n
-                        }
-                    };
+                let build = |i: usize, op: &str, inputs| {
+                    let mut n = Node::new(NodeId(0), op, inputs, vec![next[i]]);
                     n.attributes.insert("axis".into(), Attribute::Int(2));
                     n
                 };
-                g.replace_node(export, tensor_write(1));
-                g.replace_node(id, tensor_write(0));
+                let lanes = [0, 1];
+                let [k, v] = match write {
+                    KvWrite::Append => {
+                        lanes.map(|i| build(i, "Concat", vec![Some(past[i]), Some(step[i])]))
+                    }
+                    KvWrite::Positions { positions } => {
+                        let grids = positions::expand_grids(&mut g, positions, step);
+                        lanes.map(|i| {
+                            build(
+                                i,
+                                "ScatterElements",
+                                vec![Some(past[i]), Some(grids[i]), Some(step[i])],
+                            )
+                        })
+                    }
+                    KvWrite::Indexed { start, mode } => lanes.map(|i| {
+                        let mut n = build(
+                            i,
+                            "TensorScatter",
+                            vec![Some(past[i]), Some(step[i]), Some(start)],
+                        );
+                        n.attributes
+                            .insert("mode".into(), Attribute::String(mode.as_str().into()));
+                        n
+                    }),
+                };
+                g.replace_node(export, v);
+                g.replace_node(id, k);
                 dead.push(s);
             }
             (

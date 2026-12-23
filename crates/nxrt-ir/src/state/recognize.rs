@@ -53,7 +53,7 @@ pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
     for f in feedback {
         if matches!(
             paired_write(g, f.present),
-            Some((_, _, _, KvWrite::Indexed { .. }))
+            Some((_, _, _, KvWrite::Indexed { .. } | KvWrite::Positions { .. }))
         ) {
             versions.resolve(g, f.present)?;
         }
@@ -132,7 +132,7 @@ impl Versions {
             return None;
         }
         self.roots.insert(next, self.roots[&past]);
-        if matches!(write, KvWrite::Indexed { .. }) {
+        if write.control().is_some() {
             self.indexed.extend([past, next]);
         }
         self.ops.push(KvOp::Update {
@@ -167,6 +167,12 @@ impl Versions {
 // One rule for author provenance and structural recognition. Both lanes
 // must write the same rows, including the exact start operand and mode.
 pub(super) fn paired_write(g: &Graph, pair: Pair) -> Option<([NodeId; 2], Pair, Pair, KvWrite)> {
+    if g.try_value(pair[0])?
+        .producer()
+        .is_some_and(|id| g.node(id).op_type == "ScatterElements")
+    {
+        return positions::paired(g, pair);
+    }
     let lane = |output| {
         let n = g.node(g.try_value(output)?.producer()?);
         if !standard_output(n, output) {

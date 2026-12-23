@@ -712,7 +712,7 @@ ExperimentalV1                          |
   This recognizes chains of paired Concats, with or without a full Attention
   reader, and noncausal Attention with both past inputs and both present outputs.
   The latter keeps the fused source node while describing the same two logical
-  operations. Paired fixed-bank TensorScatter writes use the
+  operations. Paired fixed-bank TensorScatter and whole-row ScatterElements writes use the
   [indexed profile](#linear-and-circular-kv-snapshots). Causal masking, score outputs and custom scales require separate
   proofs. A miss leaves ordinary execution available. Names never establish identity.
 - `StateSession::run` checks actual bindings before provider execution. One
@@ -742,7 +742,8 @@ may consume a version. Concrete shapes must agree with all declared symbols.
 |---|---|---|
 |`KVImport(K0,V0) → S`|Positive INT64 `capacity`. FP32 inputs [B,H,P,D] and [B,H,P,Dv]. P may be zero.|Pair of input edges|
 |`KVAppend(S,K,V) → S'`|FP32 step tensors with T positive rows. Checked P+T ≤ capacity. B,H,D,Dv agree with the parent.|Two past-first Concat operations on axis 2|
-|`KVUpdate(S,K,V,start) → S'`|Full bank P = capacity, FP32 rows 1 ≤ T ≤ P, contiguous Host Int64 start[B]. Required `mode` is `linear` or `circular`. Preserve all unwritten cells.|Two TensorScatter operations with the same start and mode on axis 2|
+|`KVUpdate(S,K,V,start) → S'`|Full bank P = capacity, FP32 rows 1 ≤ T ≤ P, contiguous Host Int64 start[B]. Start vectors use `mode=linear` or `circular`. Preserve all unwritten cells.|Two TensorScatter operations with the same start and mode on axis 2|
+|`KVUpdate(S,K,V,positions) → S'`|Full bank, 1 ≤ T ≤ capacity, `mode=positions`. Contiguous Host Int64 [B,T] with distinct normalized slots within each lane.|Broadcast the position map over heads and widths, then ScatterElements on axis 2 with no reduction|
 |`KVAttention(Q,S,mask?) → Y`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional contiguous host Boolean [B,1,U,L] with at least one visible key per row. Y [B,Hq,U,Dv].|Attention on complete K,V, default scaling and precision, is_causal=0|
 |`KVExport(S') → K',V'`|Lossless projection of the successor. Public and internal tensor readers retain their SSA values.|Use both tensor write results|
 
@@ -869,6 +870,33 @@ retain the earlier version. A mask cannot recover overwritten data.
 The [portable example](../../crates/nxrt-mobius/examples/state_kv.rs)
 exercises both modes with unequal per-lane positions.
 
+### One physical position per update row
+
+For a linear bank, call `g.ops().kv_indexed_update_positions(&bank, &k, &v, &slots)?`.
+This replaces all heads and columns at each selected position. Given
+capacity 5, a lane with slots `[-1, 1, 0]` writes rows X, Y, Z into
+`[a,b,c,d,e]` and returns `[Z,Y,c,d,X]`. Another lane may use the same
+slots. Keep read visibility explicit even when the write touches the end.
+
+```text
+positions [B,T] ──► Unsqueeze [1,3] ──► [B,1,T,1]
+                                          ├─ Expand to Shape(K) ─► ScatterElements(past K, indices, K)
+                                          └─ Expand to Shape(V) ─► ScatterElements(past V, indices, V)
+```
+
+The recognizer requires the same positions input and a constant axes
+vector. Each grid must expand to its update shape. A shared grid is safe
+when both widths agree. The other dimensions are checked on both updates.
+Only assignment on axis 2 or −2 qualifies. Encoding removes private grid
+helpers and keeps any other readers or public grid outputs.
+
+Each call checks the actual [B,T] positions before dispatch. Negative
+indices count from the end. Reject positions outside [−C,C) and duplicates
+after normalization, including −1 and C−1 together. Checking distinctness
+uses space proportional to the update length per lane, independent of
+capacity. Ordinary unguarded ONNX execution requires the caller to
+respect the same input domain.
+
 ## Stream checkpoints
 
 A streaming window starts at sample zero. The four feedback values are
@@ -990,12 +1018,12 @@ uv run --no-project --with onnx==1.24.0 python scripts/verify_state_rng.py targe
 
 The Rust suite checks branches, invalid inputs and retries on Native CPU.
 Python adds a control graph using standard Attention's past and
-present ports directly. ONNX checks all ten KV graphs structurally and runs
-strict shape inference on the seven standard graphs. NXRT owns custom
+present ports directly. ONNX checks all thirteen KV graphs structurally and runs
+strict shape inference on the nine standard graphs. NXRT owns custom
 schema validation. ONNX ReferenceEvaluator runs all ten models using
-local Python operators for the three experimental graphs. It checks five steps against a separate FP64 NumPy
+local Python operators for the four experimental graphs. It checks five steps against a separate FP64 NumPy
 reference, then verifies explicit capacity rejection. The optional vectors
-directory contains ten KV backend-test cases with five datasets each
+directory contains thirteen KV backend-test cases with five datasets each
 and three Philox cases covering three known blocks, five loop invocations
 and six symbolic tensor draws.
 The Python operators illustrate execution on this fixture. The full version,
@@ -1004,7 +1032,7 @@ K and V must match exactly. Context uses absolute and relative tolerance 2e-5.
 The [CPU and Metal probe](../validation/state-kv/README.md) records placement,
 latency, memory and transfer counters. Invocations without value guards may reuse
 the most recent successful shape, dtype and port-order check. No tensor bytes
-are retained. Explicit mask values and indexed write offsets are always checked again.
+are retained. Explicit mask values and indexed write controls are always checked again.
 
 ## Selecting a state program
 

@@ -135,7 +135,7 @@ pub(super) fn check(graph: &Graph, groups: &[DecoderStateGroup], plan: &KvPlan) 
                     .ok_or_else(|| invalid("missing KV parent"))?;
                 let update = match write {
                     KvWrite::Append => StateUpdate::Append,
-                    KvWrite::Indexed { .. } => StateUpdate::Replace,
+                    KvWrite::Indexed { .. } | KvWrite::Positions { .. } => StateUpdate::Replace,
                 };
                 roots.insert(next, (root, capacity, Some(update)));
             }
