@@ -2131,6 +2131,9 @@ fn load_native_component(
                 ));
             }
             let provider = if let Some((policy, scope)) = placement {
+                for (port, axis, extent) in policy.component_dimensions() {
+                    builder = builder.dimension_override(port, *axis, *extent);
+                }
                 let (provider, run) =
                     crate::native_decode::attach_host_placement(policy, Arc::clone(&cpu), scope)
                         .with_context(|| {

@@ -165,6 +165,7 @@ fn host_placement_is_per_graph_and_reused_only_by_its_sibling() -> anyhow::Resul
         owners: Arc<AtomicUsize>,
         commits: Arc<AtomicUsize>,
         prepared: bool,
+        dimensions: Vec<(String, usize, usize)>,
     }
     impl HostPlacement for Policy {
         fn for_component(
@@ -179,8 +180,16 @@ fn host_placement_is_per_graph_and_reused_only_by_its_sibling() -> anyhow::Resul
             self.owners.fetch_add(1, SeqCst);
             Ok(Some(Arc::new(Self {
                 prepared: true,
+                dimensions: match name {
+                    "offload" => vec![("x".into(), 0, 3)],
+                    "invalid" => vec![("x".into(), 1, 4)],
+                    _ => vec![],
+                },
                 ..self.clone()
             })))
+        }
+        fn component_dimensions(&self) -> &[(String, usize, usize)] {
+            &self.dimensions
         }
         fn attach(
             &self,
@@ -257,11 +266,32 @@ graph {
   external_data { key: "offset" value: "0" }
   external_data { key: "length" value: "12" }
  }
- input { name: "x" type { tensor_type { elem_type: 1 shape { dim { dim_value: 3 } } } } }
- output { name: "y" type { tensor_type { elem_type: 1 shape { dim { dim_value: 3 } } } } }
+ input { name: "x" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 3 } } } } }
+ output { name: "y" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 3 } } } } }
 }
 "#,
     )?;
+    let invalid = Policy::default();
+    let err = NativeComponentSet::load(
+        NativeComponentSources::Files {
+            models: &BTreeMap::from([("invalid".into(), file.clone())]),
+            placement: Some((&invalid, &scope)),
+            weights: &Default::default(),
+        },
+        &NativeDecodeDevice::Cpu,
+        governor.managed_cpu_memory_resources(Default::default())?,
+        Some(governor.mapping_admission()),
+        &Default::default(),
+    )
+    .err()
+    .context("conflicting component extent must fail")?;
+    let reason = format!("{err:#}");
+    assert!(
+        reason.contains("component 'invalid'") && reason.contains("fixed extent 3"),
+        "{reason}"
+    );
+    assert_eq!(invalid.commits.load(SeqCst), 0);
+    assert!(manager.snapshot()?.external_capacities.is_empty());
     let files = NativeComponentSet::load(
         NativeComponentSources::Files {
             models: &BTreeMap::from([("offload".into(), file.clone()), ("cpu_only".into(), file)]),
@@ -273,6 +303,12 @@ graph {
         crate::pipeline::file_mapping_admission(&NativeDecodeDevice::Cpu, placement, &governor),
         &Default::default(),
     )?;
+    let input_axis = |name: &str| {
+        let graph = files.components[name].session.graph();
+        graph.value(graph.inputs()[0]).shape()[0]
+    };
+    assert_eq!(input_axis("offload"), nxrt_ir::Dim::Static(3));
+    assert!(matches!(input_axis("cpu_only"), nxrt_ir::Dim::Symbolic(_)));
     assert!(files.components["offload"].placement_run.is_some());
     assert!(files.components["cpu_only"].placement_run.is_none());
     assert_eq!(policy.owners.load(SeqCst), 1);

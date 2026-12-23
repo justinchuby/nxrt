@@ -78,8 +78,10 @@ variable pointing to trusted native code.
 Set `ep.ane.allow_fp16_compute=1` in `PluginSessionOptions` to allow FP16
 computation on supported static graphs with FP32 ports. Omitting the option
 or setting it to `0` keeps the default FP16-only plugin contract. Each new
-session reads its own value. The plugin requires fixed boundary shapes and
-can embed only the immutable constants available through the graph callbacks.
+session reads its own value. Bind fixed input dimensions on the session. The
+plugin folds shape expressions on its private graph and reports inferred
+output dimensions before allocation. Unresolved or conflicting dimensions
+decline the claim. The source graph retains its symbolic declarations.
 For large filters and projections the plugin borrows host-certified immutable
 bytes during discovery and compilation. It keeps no host pointer after either
 callback. The ANE program still owns its packed constants. Overridable inputs
