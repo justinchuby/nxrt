@@ -88,11 +88,37 @@ pub(super) fn try_build_ordered_host_split(
         }
         Err(error) => return Err(error),
     };
-    match HeterogeneousExecutor::build_with_logging(
+    build_host_candidate(
         plan,
         graph,
         weights,
         &providers,
+        cpu,
+        log_growing_symbols,
+        preparation,
+        limits,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Host cover construction retains the caller's preparation and original fallback"
+)]
+fn build_host_candidate(
+    plan: HeterogeneousPlan,
+    graph: &Graph,
+    weights: &Arc<WeightStore>,
+    providers: &[ProviderPlacement],
+    cpu: &Arc<dyn ExecutionProvider>,
+    log_growing_symbols: bool,
+    preparation: crate::PreparationOptions,
+    limits: &nxrt_loader::OnnxLoadLimits,
+) -> Result<Option<SessionPlan>> {
+    match HeterogeneousExecutor::build_with_logging(
+        plan,
+        graph,
+        weights,
+        providers,
         None,
         log_growing_symbols,
         preparation,
@@ -101,10 +127,10 @@ pub(super) fn try_build_ordered_host_split(
         Some(cpu),
     ) {
         Ok(execution) => SessionPlan::mixed(execution, cpu).map(Some),
-        Err(SessionError::OrderedProviderDeclined { reason }) => {
+        Err(SessionError::LegacyHostBoundaryDeclined { reason }) => {
             // Ordinary placement may select different boundaries. No accepted
             // Host offer has been compiled in this abandoned attempt.
-            tracing::trace!(%reason, "declining ordered Host cover with an extracted region");
+            tracing::trace!(%reason, "declining Host cover with an extracted region");
             Ok(None)
         }
         Err(error) => Err(error),
@@ -491,6 +517,22 @@ fn try_build(
         }
         Err(error) => return Err(error),
     };
+    if discover_host {
+        let session = build_host_candidate(
+            plan,
+            graph,
+            weights,
+            &providers,
+            &cpu,
+            log_growing_symbols,
+            environment.placement_mode.preparation,
+            limits,
+        )?;
+        if session.is_none() {
+            environment.placement_mode.hetero_enabled = false;
+        }
+        return Ok(session);
+    }
     match build(
         plan,
         graph,

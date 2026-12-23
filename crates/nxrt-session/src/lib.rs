@@ -292,6 +292,10 @@ mod error {
         #[error("the ordered provider cannot cover the whole graph: {reason}")]
         OrderedProviderDeclined { reason: String },
 
+        #[doc(hidden)]
+        #[error("a legacy Host region cannot use the selected boundary: {reason}")]
+        LegacyHostBoundaryDeclined { reason: String },
+
         #[error(transparent)]
         ExecutionPolicy(Box<dyn std::error::Error + Send + Sync>),
 

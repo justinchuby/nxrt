@@ -61,6 +61,7 @@ struct AcceleratorEp {
     probes: Option<ProbeLog>,
     host_model_paths: Option<ModelPathLog>,
     host_buffer_fallback: Option<Arc<dyn ExecutionProvider>>,
+    automatic_host_fallback: Option<Arc<dyn ExecutionProvider>>,
     host_root_probes: Option<Arc<AtomicUsize>>,
     host_root_failure: Option<&'static str>,
     host_compiler_forks: Option<Arc<AtomicUsize>>,
@@ -86,6 +87,7 @@ impl AcceleratorEp {
             probes: None,
             host_model_paths: None,
             host_buffer_fallback: None,
+            automatic_host_fallback: None,
             host_root_probes: None,
             host_root_failure: None,
             host_compiler_forks: None,
@@ -323,6 +325,10 @@ impl ExecutionProvider for AcceleratorEp {
 }
 
 impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
+    fn automatic_host_fallback(&self) -> Option<Arc<dyn ExecutionProvider>> {
+        self.automatic_host_fallback.clone()
+    }
+
     fn shares_host_buffers_with(&self, fallback: &Arc<dyn ExecutionProvider>) -> bool {
         self.host_buffer_fallback
             .as_ref()
@@ -5940,60 +5946,89 @@ fn ordered_session_uses_compiled_host_offers_after_whole_provider_declines() {
 }
 
 #[test]
-fn ordered_extracted_host_region_does_not_hide_compiled_boundary_failure() {
+fn compiled_host_boundary_failure_does_not_retry_placement() {
     let graph = build_chain(&["Neg", "Relu"]);
-    let mut invalid_host = AcceleratorEp::device_sized(vec!["Relu"]);
-    invalid_host.allowed = vec!["Relu"];
-    invalid_host.host_model_paths = Some(Arc::new(Mutex::new(Vec::new())));
-    let order = crate::ExecutionProviderOrder::new(accel_slot(0, vec!["Neg"]).provider)
-        .then(Arc::new(invalid_host));
-    let error = crate::session_build::build_ordered_with_mode(
-        graph,
-        weights(),
-        order,
-        false,
-        true,
-        Some(cpu_slot(2).provider),
-        None,
-        &OnnxLoadLimits::default(),
-    )
-    .err()
-    .expect("an accepted Host artifact with an incompatible boundary must fail");
-    assert!(
-        matches!(
-            error,
-            SessionError::HeterogeneousExecutionUnsupported { .. }
-        ) && error.to_string().contains("DeviceWorkspace"),
-        "{error}"
-    );
+    for ordered in [true, false] {
+        let fallback = cpu_slot(2).provider;
+        let mut invalid_host = AcceleratorEp::device_sized(vec!["Relu"]);
+        invalid_host.allowed = vec!["Relu"];
+        invalid_host.host_model_paths = Some(Arc::new(Mutex::new(Vec::new())));
+        invalid_host.automatic_host_fallback = Some(Arc::clone(&fallback));
+        let invalid_host = Arc::new(invalid_host);
+        let order = if ordered {
+            crate::ExecutionProviderOrder::new(accel_slot(0, vec!["Neg"]).provider)
+                .then(invalid_host.clone())
+        } else {
+            crate::ExecutionProviderOrder::new(invalid_host.clone())
+        };
+        let error = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights(),
+            order,
+            false,
+            true,
+            Some(fallback),
+            None,
+            &OnnxLoadLimits::default(),
+        )
+        .err()
+        .expect("an accepted Host artifact with an incompatible boundary must fail");
+        assert!(
+            matches!(
+                error,
+                SessionError::HeterogeneousExecutionUnsupported { .. }
+            ) && error.to_string().contains("DeviceWorkspace"),
+            "ordered={ordered}: {error}"
+        );
+        assert_eq!(invalid_host.compiled_host_claims.lock().unwrap().len(), 1);
+    }
 }
 
 #[test]
-fn ordered_extracted_boundary_decline_precedes_compiled_host_work() {
+fn legacy_boundary_decline_precedes_compiled_host_work() {
     let graph = build_chain(&["Neg", "Relu"]);
-    let mut host = AcceleratorEp::new(vec!["Neg"]);
-    host.host_model_paths = Some(Arc::new(Mutex::new(Vec::new())));
-    let host = Arc::new(host);
-    let order = crate::ExecutionProviderOrder::new(host.clone())
-        .then(Arc::new(AcceleratorEp::device_sized(vec!["Relu"])));
-    let mut session = crate::session_build::build_ordered_with_mode(
-        graph,
-        weights(),
-        order,
-        false,
-        true,
-        Some(cpu_slot(2).provider),
-        None,
-        &OnnxLoadLimits::default(),
-    )
-    .unwrap();
-    assert!(session.heterogeneous_placement_report().is_none());
-    assert!(host.compiled_host_claims.lock().unwrap().is_empty());
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
-    assert_eq!(
-        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
-        [1., 0., 3., 0.]
-    );
+    for ordered in [true, false] {
+        let mut host = AcceleratorEp::new(vec!["Neg"]);
+        host.host_model_paths = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut legacy = AcceleratorEp::device_sized(vec!["Relu"]);
+        let audit = Arc::new(RegionAudit::default());
+        legacy.audit = Some(audit.clone());
+        let (fallback, second): (Arc<dyn ExecutionProvider>, _) = if ordered {
+            (cpu_slot(2).provider, Some(Arc::new(legacy)))
+        } else {
+            legacy.device = DeviceId::cpu();
+            let legacy = Arc::new(legacy);
+            host.automatic_host_fallback = Some(legacy.clone());
+            // Whole-provider execution can run Relu even though the Host
+            // compiler offers only Neg.
+            host.claim_only.push("Relu");
+            (legacy, None)
+        };
+        let host = Arc::new(host);
+        let mut order = crate::ExecutionProviderOrder::new(host.clone());
+        if let Some(second) = second {
+            order = order.then(second);
+        }
+        let mut session = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights(),
+            order,
+            false,
+            true,
+            Some(fallback),
+            None,
+            &OnnxLoadLimits::default(),
+        )
+        .unwrap();
+        assert!(session.heterogeneous_placement_report().is_none());
+        assert!(!audit.compiled.lock().unwrap().is_empty());
+        assert!(host.compiled_host_claims.lock().unwrap().is_empty());
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [1., 0., 3., 0.]
+        );
+    }
 }
 
 #[test]

@@ -3001,7 +3001,7 @@ impl HeterogeneousExecutor {
         preparation: crate::PreparationOptions,
         limits: &OnnxLoadLimits,
         shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
-        ordered_extracted_fallback: Option<&Arc<dyn ExecutionProvider>>,
+        legacy_host_fallback: Option<&Arc<dyn ExecutionProvider>>,
     ) -> Result<Self> {
         Self::build_with_device_regions(
             plan,
@@ -3013,7 +3013,7 @@ impl HeterogeneousExecutor {
             preparation,
             limits,
             shared_weights,
-            ordered_extracted_fallback,
+            legacy_host_fallback,
             HashMap::new(),
             0,
         )
@@ -3033,7 +3033,7 @@ impl HeterogeneousExecutor {
         preparation: crate::PreparationOptions,
         limits: &OnnxLoadLimits,
         shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
-        ordered_extracted_fallback: Option<&Arc<dyn ExecutionProvider>>,
+        legacy_host_fallback: Option<&Arc<dyn ExecutionProvider>>,
         mut device_kernels: HashMap<NodeId, (Vec<ValueId>, nxrt_ep_api::abi::PluginCompiledKernel)>,
         device_scratch_bytes: usize,
     ) -> Result<Self> {
@@ -3122,10 +3122,10 @@ impl HeterogeneousExecutor {
                     execution_resources.as_ref(),
                 )?,
             };
-            let ordered_fallback = ordered_extracted_fallback
+            let extracted_fallback = legacy_host_fallback
                 .filter(|_| partition.execution == PartitionExecution::Extracted);
             // A compiling facade cannot supply a legacy region's leaf kernels.
-            let fallback_ep = ordered_fallback
+            let fallback_ep = extracted_fallback
                 .filter(|provider| provider.host_region_compiler().is_none())
                 .cloned()
                 .or_else(|| {
@@ -3156,9 +3156,9 @@ impl HeterogeneousExecutor {
             .map_err(|error| {
                 match partition.build_error(&graph, provider.name(), error) {
                     SessionError::HeterogeneousExecutionUnsupported { placement_summary }
-                        if ordered_fallback.is_some() =>
+                        if extracted_fallback.is_some() =>
                     {
-                        SessionError::OrderedProviderDeclined {
+                        SessionError::LegacyHostBoundaryDeclined {
                             reason: placement_summary,
                         }
                     }
@@ -3170,7 +3170,7 @@ impl HeterogeneousExecutor {
         // Check the legacy boundaries before compiling any accepted Host offer.
         // Input materialization below still follows the original execution order.
         let mut extracted = HashMap::new();
-        if ordered_extracted_fallback.is_some() {
+        if legacy_host_fallback.is_some() {
             for (index, (partition, (provider, offer))) in
                 plan.partitions.iter().zip(&bound_partitions).enumerate()
             {
