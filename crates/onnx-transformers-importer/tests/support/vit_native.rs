@@ -3,7 +3,9 @@ use super::{
     linear, norm, reference_blocks_with_layout, weights, write_mapped_checkpoint,
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use onnx_transformers_importer::{ImportOptions, import_image_classification_checkpoint};
+use onnx_transformers_importer::{
+    ImportOptions, import_image_classification_checkpoint, import_image_feature_checkpoint,
+};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -50,7 +52,7 @@ pub(super) fn fixture(qkv_bias: bool) -> Weights {
     w
 }
 
-fn source_name(name: &str, current: bool) -> Option<String> {
+fn source_name(name: &str, current: bool, qkv_bias: bool) -> Option<String> {
     match name {
         "patch.weight" => Some("vit.embeddings.patch_embeddings.projection.weight".into()),
         "patch.bias" => Some("vit.embeddings.patch_embeddings.projection.bias".into()),
@@ -60,7 +62,7 @@ fn source_name(name: &str, current: bool) -> Option<String> {
         "final_norm.bias" => Some("vit.layernorm.bias".into()),
         name if name.starts_with("classifier.") => Some(name.into()),
         name => {
-            if current && name.contains(".attention.self.") && name.ends_with(".bias") {
+            if !qkv_bias && name.contains(".attention.self.") && name.ends_with(".bias") {
                 return None;
             }
             let name = name
@@ -141,7 +143,7 @@ fn vit_preserves_patch_coordinates_and_classifies_the_final_cls_token() {
     let pixels: Vec<_> = (0..shape.iter().product())
         .map(|i| ((i * 11) % 31) as f32 * 0.08 - 0.9)
         .collect();
-    for current in [false, true] {
+    for (current, msn) in [(false, false), (true, false), (true, true)] {
         let root = tempfile::tempdir().unwrap();
         let weights = fixture(!current);
         let mut cfg = json!({
@@ -151,15 +153,20 @@ fn vit_preserves_patch_coordinates_and_classifies_the_final_cls_token() {
             "layer_norm_eps":EPSILON, "hidden_act":"gelu", "dtype":"float32",
             "id2label":{"0":"crane","1":"crane","2":"other"}, "label2id":{"crane":1,"other":2},
         });
+        if msn {
+            cfg["model_type"] = json!("vit_msn");
+            cfg["architectures"] = json!(["ViTMSNForImageClassification"]);
+        }
         if current {
             cfg["image_size"] = json!([IMAGE, IMAGE]);
             cfg["patch_size"] = json!([PATCH, PATCH]);
         }
+
         write_mapped_checkpoint(
             root.path(),
             &weights,
             &cfg,
-            |name| source_name(name, current),
+            |name| source_name(name, current, !current),
             &[],
         );
         let imported = import_image_classification_checkpoint(
@@ -171,6 +178,19 @@ fn vit_preserves_patch_coordinates_and_classifies_the_final_cls_token() {
         assert_eq!(imported.pixel_dimensions, (IMAGE, IMAGE));
         assert_eq!(imported.num_labels, LABELS);
         assert_eq!(imported.graph.opset_import(""), Some(29));
+        let features = import_image_feature_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|error| panic!("{error:#}"));
+        assert_eq!(features.sequence_length, POSITIONS);
+        assert!(
+            features
+                .weights
+                .named_initializer("classifier.weight")
+                .is_none()
+        );
         assert!(
             imported
                 .graph
@@ -179,7 +199,7 @@ fn vit_preserves_patch_coordinates_and_classifies_the_final_cls_token() {
                 .all(|n| n.is_default_domain())
         );
         for (name, tensor) in &weights {
-            let Some(name) = source_name(name, current) else {
+            let Some(name) = source_name(name, current, !current) else {
                 continue;
             };
             let bound = imported.weights.named_initializer(&name).unwrap();
@@ -232,7 +252,7 @@ fn vit_preserves_patch_coordinates_and_classifies_the_final_cls_token() {
                 invalid.path(),
                 &weights,
                 &cfg,
-                |n| source_name(n, current),
+                |n| source_name(n, current, !current),
                 &[],
             );
             let error = import_image_classification_checkpoint(
@@ -243,6 +263,115 @@ fn vit_preserves_patch_coordinates_and_classifies_the_final_cls_token() {
             .err()
             .expect("fixed square-image profile must reject a rectangular input declaration");
             assert!(format!("{error:#}").contains("is not square"));
+        }
+    }
+}
+
+#[test]
+fn vit_and_vit_msn_features_return_cls_and_raster_rows_without_pooling() {
+    let shape = [1, CHANNELS, IMAGE, IMAGE];
+    let pixels: Vec<_> = (0..shape.iter().product())
+        .map(|i| ((i * 13 + 3) % 31) as f32 * 0.06 - 0.7)
+        .collect();
+    let input = Tensor::from_f32(&shape, &pixels).unwrap();
+    for msn in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut weights = fixture(true);
+        weights.retain(|name, _| !name.starts_with("classifier."));
+        let extras: &[(&str, &[usize], &[f32])] = if msn {
+            &[("vit.embeddings.mask_token", &[1, 1, HIDDEN], &[0.5; HIDDEN])]
+        } else {
+            &[
+                (
+                    "pooler.dense.weight",
+                    &[HIDDEN, HIDDEN],
+                    &[0.4; HIDDEN * HIDDEN],
+                ),
+                ("pooler.dense.bias", &[HIDDEN], &[0.2; HIDDEN]),
+            ]
+        };
+        let names = |name: &str| {
+            source_name(name, msn, true).map(|name| {
+                if msn {
+                    name
+                } else {
+                    name.strip_prefix("vit.").unwrap().into()
+                }
+            })
+        };
+        let cfg = json!({
+            "model_type":if msn {"vit_msn"} else {"vit"},
+            "architectures":[if msn {"ViTMSNModel"} else {"ViTModel"}],
+            "image_size":IMAGE, "patch_size":PATCH, "num_channels":CHANNELS, "hidden_size":HIDDEN,
+            "num_hidden_layers":LAYERS, "num_attention_heads":HEADS, "intermediate_size":INTERMEDIATE,
+            "qkv_bias":true, "layer_norm_eps":EPSILON, "hidden_act":"gelu", "dtype":"float32",
+        });
+        write_mapped_checkpoint(root.path(), &weights, &cfg, names, extras);
+        let imported = import_image_feature_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|error| panic!("{error:#}"));
+        assert_eq!(imported.graph.opset_import(""), Some(29));
+        assert!(
+            imported
+                .graph
+                .nodes()
+                .values()
+                .all(|n| n.is_default_domain())
+        );
+        assert_eq!(
+            (imported.sequence_length, imported.hidden_size),
+            (POSITIONS, HIDDEN)
+        );
+        for &(name, _, _) in extras {
+            assert!(imported.weights.named_initializer(name).is_none());
+        }
+        for (name, tensor) in &weights {
+            let name = names(name).unwrap();
+            let bound = imported.weights.named_initializer(&name).unwrap();
+            assert_eq!(bound.weight().dims(), tensor.shape);
+            assert_eq!(
+                imported.weights.bytes(bound.weight()).unwrap(),
+                tensor
+                    .values
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            );
+            assert!(
+                imported
+                    .weights
+                    .external_mmap_provenance(bound.weight())
+                    .is_some()
+            );
+        }
+        let expected: Vec<_> = reference_tokens(&weights, &pixels)
+            .into_iter()
+            .flatten()
+            .collect();
+        for opt in ["none", "all"] {
+            let mut runtime = InferenceSession::builder()
+                .model_graph(imported.graph.clone(), imported.weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", opt)
+                .build()
+                .unwrap();
+            assert_eq!(runtime.outputs()[0].name, "hidden_states");
+            let out = runtime.run(&[("pixel_values", &input)]).unwrap();
+            let [features] = out.as_slice() else {
+                panic!("expected full ViT token sequence")
+            };
+            assert_eq!(features.shape, [1, POSITIONS, HIDDEN]);
+            let values = features.to_vec_f32();
+            assert_eq!(values.len(), expected.len());
+            for (i, (&a, &b)) in values.iter().zip(&expected).enumerate() {
+                assert!(
+                    (a - b).abs() < 5e-4,
+                    "{opt} feature[{i}]: Native={a} scalar={b}"
+                );
+            }
         }
     }
 }

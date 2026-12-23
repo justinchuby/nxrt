@@ -294,9 +294,5 @@ pub(super) fn qualified(prefix: &str, role: &str) -> String {
 }
 
 pub(super) fn omit(roles: &mut Roles<'_>, name: &str, shape: &[usize]) -> Result<()> {
-    if roles.source.contains_key(name) {
-        let name = roles.take(name, shape)?;
-        roles.bindings.remove(&name);
-    }
-    Ok(())
+    roles.omit(name, shape)
 }

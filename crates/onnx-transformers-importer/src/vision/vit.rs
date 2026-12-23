@@ -13,7 +13,27 @@ use nxrt_mobius::{
 use serde::{Deserialize, de::IgnoredAny};
 use std::collections::BTreeMap;
 
-const PATCH: &str = "vit.embeddings.patch_embeddings.projection";
+const PATCH: &str = "embeddings.patch_embeddings.projection";
+
+struct Profile {
+    name: &'static str,
+    base: &'static str,
+    classifier: &'static str,
+    epsilon: f32,
+}
+
+const VIT: Profile = Profile {
+    name: "ViT",
+    base: "ViTModel",
+    classifier: "ViTForImageClassification",
+    epsilon: 1e-12,
+};
+const MSN: Profile = Profile {
+    name: "ViT-MSN",
+    base: "ViTMSNModel",
+    classifier: "ViTMSNForImageClassification",
+    epsilon: 1e-6,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,8 +68,7 @@ struct Config {
     _encoder_stride: Option<IgnoredAny>,
     #[serde(rename = "pooler_act")]
     _pooler_act: Option<IgnoredAny>,
-    #[serde(rename = "pooler_output_size")]
-    _pooler_output_size: Option<IgnoredAny>,
+    pooler_output_size: Option<usize>,
     #[serde(rename = "problem_type")]
     _problem_type: Option<IgnoredAny>,
     #[serde(rename = "transformers_version")]
@@ -60,28 +79,47 @@ struct Geometry {
     image: usize,
     patch: usize,
     positions: usize,
-    labels: usize,
+    labels: Option<usize>,
     epsilon: f32,
     activation: Activation,
 }
 
 pub(crate) fn prepare(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> {
+    prepare_profile(bytes, kind, VIT)
+}
+
+pub(crate) fn prepare_msn(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> {
+    prepare_profile(bytes, kind, MSN)
+}
+
+fn prepare_profile(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<PreparedVision> {
+    let c: Config = serde_json::from_slice(bytes).with_context(|| {
+        format!(
+            "read {} config.json; supply the original data-only config",
+            profile.name
+        )
+    })?;
+    let classifier = match c.architectures.as_deref() {
+        None => kind == VisionKind::Classification,
+        Some([name]) if name == profile.base => false,
+        Some([name]) if name == profile.classifier => true,
+        _ => anyhow::bail!(
+            "{} import requires {} or {}; got {:?}",
+            profile.name,
+            profile.base,
+            profile.classifier,
+            c.architectures
+        ),
+    };
     ensure!(
-        kind == VisionKind::Classification,
-        "ViT import currently emits classifier logits; use import_image_classification_checkpoint"
-    );
-    let c: Config = serde_json::from_slice(bytes).context(
-        "read ViT config.json; supply the original data-only ViTForImageClassification config",
-    )?;
-    ensure!(
-        c.architectures
-            .as_ref()
-            .is_none_or(|names| names.as_slice() == ["ViTForImageClassification"]),
-        "ViT image classification requires ViTForImageClassification; got {:?}",
-        c.architectures
+        classifier || kind == VisionKind::Features,
+        "{} classification requires {}; use the feature importer for {}",
+        profile.name,
+        profile.classifier,
+        profile.base
     );
     let (image, patch, positions) =
-        square_patch_grid("ViT", &c.image_size, &c.patch_size, c.num_channels)?;
+        square_patch_grid(profile.name, &c.image_size, &c.patch_size, c.num_channels)?;
     ensure!(
         (1..=512).contains(&c.num_hidden_layers)
             && c.hidden_size > 0
@@ -96,13 +134,17 @@ pub(crate) fn prepare(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> 
         c.intermediate_size,
         c.num_hidden_layers
     );
-    let labels = label_rows(
-        "ViT",
-        c.num_labels,
-        c.id2label.as_ref(),
-        c.label2id.as_ref(),
-    )?;
-    let epsilon = c.layer_norm_eps.unwrap_or(1e-12);
+    let labels = classifier
+        .then(|| {
+            label_rows(
+                profile.name,
+                c.num_labels,
+                c.id2label.as_ref(),
+                c.label2id.as_ref(),
+            )
+        })
+        .transpose()?;
+    let epsilon = c.layer_norm_eps.unwrap_or(profile.epsilon);
     ensure!(
         epsilon.is_finite() && epsilon > 0.,
         "ViT layer_norm_eps must be finite and positive; restore the original epsilon"
@@ -124,7 +166,7 @@ pub(crate) fn prepare(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> 
         activation,
     };
     Ok(Box::new(move |source| {
-        definition(c, geometry, dtype, source)
+        definition(c, geometry, dtype, kind, source)
     }))
 }
 
@@ -137,7 +179,7 @@ struct LayerRoles {
 }
 
 const LEGACY: LayerRoles = LayerRoles {
-    root: "vit.encoder.layer",
+    root: "encoder.layer",
     qkv: [
         "attention.attention.query",
         "attention.attention.key",
@@ -148,7 +190,7 @@ const LEGACY: LayerRoles = LayerRoles {
     down: "output.dense",
 };
 const CURRENT: LayerRoles = LayerRoles {
-    root: "vit.layers",
+    root: "layers",
     qkv: ["attention.q_proj", "attention.k_proj", "attention.v_proj"],
     o: "attention.o_proj",
     up: "mlp.fc1",
@@ -159,6 +201,7 @@ fn definition(
     c: Config,
     g: Geometry,
     dtype: Option<DataType>,
+    kind: VisionKind,
     source: &AdmittedSafeTensors,
 ) -> Result<ClipDefinition> {
     ensure!(
@@ -166,19 +209,56 @@ fn definition(
         "ViT checkpoint exceeds the 16384-tensor limit; select a supported model"
     );
     let hidden = c.hidden_size;
-    let mut roles = Roles::new(source, &format!("{PATCH}.weight"), dtype)?;
-    let patch_weight = roles.take(&format!("{PATCH}.weight"), &[hidden, 3, g.patch, g.patch])?;
-    let patch_bias = roles.take(&format!("{PATCH}.bias"), &[hidden])?;
-    let class_token = roles.take("vit.embeddings.cls_token", &[1, 1, hidden])?;
+    let patch_name = format!("{PATCH}.weight");
+    let prefixed = format!("vit.{patch_name}");
+    let bare = source.tensors().any(|(name, _)| name == patch_name);
+    let has_prefix = source.tensors().any(|(name, _)| name == prefixed);
+    ensure!(
+        bare != has_prefix,
+        "ViT requires one original patch key ({patch_name} or {prefixed}); restore a single vision namespace"
+    );
+    let key = |role: &str| {
+        if bare {
+            role.to_owned()
+        } else {
+            format!("vit.{role}")
+        }
+    };
+    let mut roles = Roles::new(source, &key(&patch_name), dtype)?;
+    let patch_weight = roles.take(&key(&patch_name), &[hidden, 3, g.patch, g.patch])?;
+    let patch_bias = roles.take(&key(&format!("{PATCH}.bias")), &[hidden])?;
+    let class_token = roles.take(&key("embeddings.cls_token"), &[1, 1, hidden])?;
     let positions = roles.take(
-        "vit.embeddings.position_embeddings",
+        &key("embeddings.position_embeddings"),
         &[1, g.positions, hidden],
     )?;
-    let final_norm = layer_norm(&mut roles, "vit.layernorm", hidden)?;
-    let classifier = roles.linear("classifier", g.labels, hidden, true)?;
+    let final_norm = layer_norm(&mut roles, &key("layernorm"), hidden)?;
+    roles.omit(&key("embeddings.mask_token"), &[1, 1, hidden])?;
+    let (projector, projected) = match kind {
+        VisionKind::Features => {
+            let width = c.pooler_output_size.unwrap_or(hidden);
+            roles.omit(&key("pooler.dense.weight"), &[width, hidden])?;
+            roles.omit(&key("pooler.dense.bias"), &[width])?;
+            if let Some(labels) = g.labels {
+                roles.omit("classifier.weight", &[labels, hidden])?;
+                roles.omit("classifier.bias", &[labels])?;
+            }
+            (VisionProjector::EncoderTokens, hidden)
+        }
+        VisionKind::Classification => {
+            let labels = g.labels.context("ViT classification is missing its label geometry; supply the original classifier config")?;
+            (
+                VisionProjector::Classifier {
+                    pooling: ClassifierPooling::ClassToken,
+                    projection: roles.linear("classifier", labels, hidden, true)?,
+                },
+                labels,
+            )
+        }
+    };
     let spec = if roles
         .source
-        .contains_key("vit.layers.0.layernorm_before.weight")
+        .contains_key(key("layers.0.layernorm_before.weight").as_str())
     {
         CURRENT
     } else {
@@ -186,7 +266,7 @@ fn definition(
     };
     let mut layers = Vec::with_capacity(c.num_hidden_layers);
     for index in 0..c.num_hidden_layers {
-        let path = |name| format!("{}.{index}.{name}", spec.root);
+        let path = |name| key(&format!("{}.{index}.{name}", spec.root));
         let [q, k, v] = spec.qkv;
         let bias = c.qkv_bias.unwrap_or(true);
         layers.push(LayerWeights {
@@ -242,11 +322,8 @@ fn definition(
         pre_norm: None,
         post_norm: Some(final_norm),
         layers,
-        projector: VisionProjector::Classifier {
-            pooling: ClassifierPooling::ClassToken,
-            projection: classifier,
-        },
-        declared_projection: Some(g.labels),
+        projector,
+        declared_projection: Some(projected),
         tensors: roles.bindings,
         allowed_extra_prefixes: vec![],
         row_break: None,

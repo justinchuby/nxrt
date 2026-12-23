@@ -290,6 +290,14 @@ impl<'a> Roles<'a> {
 }
 
 impl Roles<'_> {
+    fn omit(&mut self, key: &str, shape: &[usize]) -> Result<()> {
+        if self.source.contains_key(key) {
+            let name = self.take(key, shape)?;
+            self.bindings.remove(&name);
+        }
+        Ok(())
+    }
+
     fn take(&mut self, key: &str, shape: &[usize]) -> Result<String> {
         let Some(tensor) = self.source.remove(key) else {
             anyhow::bail!(

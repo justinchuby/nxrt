@@ -217,13 +217,17 @@ registry reserves all built-in keys from custom registration.
 
 ## Image classification and features
 
-`import_image_classification_checkpoint` imports `ViTForImageClassification`.
+`import_image_classification_checkpoint` imports `ViTForImageClassification`
+and `ViTMSNForImageClassification`.
 Supply Float32 `pixel_values` in `[1, 3, height, width]` order, already resized
 and normalized using the checkpoint's image processor. The first profile uses
 the original square image and patch sizes without position interpolation. The
 opset-29 graph preserves the patch convolution, class token and position table,
 and returns raw `[1, num_labels]` logits from the final class token. Float32
 checkpoints require an explicit `dtype` or `torch_dtype` declaration.
+`import_image_feature_checkpoint` returns the full `[1, 1 + patches, hidden]`
+sequence for `ViTModel` and `ViTMSNModel` or their classifier backbones,
+without retaining unused pooler or mask parameters.
 
 The same fixed-image path supports `Dinov2ForImageClassification` with the
 original LayerScale tensors and a classifier over CLS concatenated with
