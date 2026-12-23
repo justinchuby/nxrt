@@ -724,45 +724,13 @@ pub(crate) fn build_with_policy_and_mode(
     execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
     limits: &nxrt_loader::OnnxLoadLimits,
 ) -> Result<SessionPlan> {
-    build_with_policy_and_mode_and_shared_weights(
-        graph,
-        weights,
-        ep,
-        runtime_policy,
-        crate::PreparationOptions::DISABLED,
-        hetero_enabled,
-        fallback_ep,
-        execution_resources,
-        limits,
-        None,
-        None,
-    )
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Cold construction carries immutable load limits and optional shared-weight session guard independently of execution resources."
-)]
-pub(crate) fn build_with_policy_and_mode_and_shared_weights(
-    graph: Graph,
-    weights: Arc<WeightStore>,
-    ep: Arc<dyn ExecutionProvider>,
-    runtime_policy: crate::SessionRuntimePolicy,
-    preparation: crate::PreparationOptions,
-    hetero_enabled: bool,
-    fallback_ep: Option<Arc<dyn ExecutionProvider>>,
-    execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    limits: &nxrt_loader::OnnxLoadLimits,
-    shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
-    model_path: Option<std::path::PathBuf>,
-) -> Result<SessionPlan> {
     mixed::build_with_placement(
         graph,
         weights,
         ep,
         SessionBuildEnvironment {
             placement_mode: BuildPlacement {
-                preparation,
+                preparation: crate::PreparationOptions::DISABLED,
                 require_cuda: runtime_policy.require_cuda,
                 log_growing_symbols: runtime_policy.log_growing_symbols,
                 hetero_enabled,
@@ -774,8 +742,8 @@ pub(crate) fn build_with_policy_and_mode_and_shared_weights(
                 fallback_ep,
                 node_state_scope: None,
                 execution_resources,
-                model_path,
-                shared_weights,
+                model_path: None,
+                shared_weights: None,
             },
         },
     )
@@ -815,30 +783,73 @@ fn build_selected_for_session(
     placement: BuildPlacement,
     environment: BuildEnvironment,
 ) -> Result<Executor> {
-    let mut pass_context = placement
-        .preparation
-        .pass_context(&weights, placement.preserve_single_opset);
-    if let Some(path) = environment.model_path.as_deref() {
-        pass_context = pass_context.with_model_path(path);
-    }
+    let options = selected_options(placement, &weights, &environment, false);
     Ok(Executor::build_selected(
         graph,
         weights,
         ep,
         environment,
-        SelectedBuildOptions {
-            allow_weight_precomputation: placement.preparation.level
-                != crate::OptimizationLevel::None,
-            pass_context,
-            require_cuda: placement.require_cuda,
-            ordered_probe: placement.ordered_probe,
-            preserve_single_opset: placement.preserve_single_opset,
-            log_growing_symbols: placement.log_growing_symbols,
-            child_compiler: child_compiler(placement.runtime_policy()),
-            default_host_provider: Some(new_cpu_provider),
-        },
-        |request| mixed::authorize_cuda_fallback(request, placement).map_err(policy_error),
+        options,
+        Some(&|request| mixed::authorize_cuda_fallback(request, placement).map_err(policy_error)),
     )?)
+}
+
+/// A finalized placement owns its provider. Do not enter placement again or
+/// substitute another provider behind the parent plan's transfer bindings.
+pub(super) fn build_region(
+    mut graph: Graph,
+    weights: Arc<WeightStore>,
+    ep: Arc<dyn ExecutionProvider>,
+    preparation: crate::PreparationOptions,
+    log_growing_symbols: bool,
+    environment: BuildEnvironment,
+) -> Result<Executor> {
+    if let Some(fallback) = &environment.fallback_ep {
+        validate_cpu_fallback(fallback.as_ref())?;
+    }
+    prepare_execution(&mut graph)?;
+    let placement = BuildPlacement {
+        preparation,
+        require_cuda: ep.device_type() == nxrt_ir::DeviceType::Cuda,
+        log_growing_symbols,
+        hetero_enabled: false,
+        ordered_probe: false,
+        preserve_single_opset: false,
+    };
+    let options = selected_options(placement, &weights, &environment, true);
+    Ok(Executor::build_selected(
+        graph,
+        weights,
+        ep,
+        environment,
+        options,
+        None,
+    )?)
+}
+
+fn selected_options(
+    placement: BuildPlacement,
+    weights: &Arc<WeightStore>,
+    environment: &BuildEnvironment,
+    preallocated_outputs: bool,
+) -> SelectedBuildOptions {
+    let mut pass_context = placement
+        .preparation
+        .pass_context(weights, placement.preserve_single_opset);
+    if let Some(path) = environment.model_path.as_deref() {
+        pass_context = pass_context.with_model_path(path);
+    }
+    SelectedBuildOptions {
+        preallocated_outputs,
+        allow_weight_precomputation: placement.preparation.level != crate::OptimizationLevel::None,
+        pass_context,
+        require_cuda: placement.require_cuda,
+        ordered_probe: placement.ordered_probe,
+        preserve_single_opset: placement.preserve_single_opset,
+        log_growing_symbols: placement.log_growing_symbols,
+        child_compiler: child_compiler(placement.runtime_policy()),
+        default_host_provider: Some(new_cpu_provider),
+    }
 }
 
 /// Build the decode-specialized *inlined-body* sibling of this executor
