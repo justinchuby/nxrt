@@ -643,9 +643,9 @@ pub struct SelectedDeviceRun<'a> {
 }
 
 impl SelectedDeviceRun<'_> {
-    /// Opt in to capture for eligible Device pairs with private backing and
-    /// no region consumers of their graph outputs. Ordinary sessions remain
-    /// eager.
+    /// Opt in to capture for eligible Device pairs with private ingress and
+    /// graph outputs. Later Host consumers use planned transfers;
+    /// Device consumers are not supported. Ordinary sessions remain eager.
     pub fn enable_fixed_pair_capture(&mut self) {
         self.device.fixed_pairs.get_or_insert_with(HashMap::new);
     }
@@ -3114,6 +3114,35 @@ impl HeterogeneousExecutor {
             .unwrap_or(0)
     }
 
+    fn with_device_readback<T>(
+        &self,
+        source: &RegionValue,
+        lane: &DeviceCoverLane,
+        consume: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        match source {
+            RegionValue::Opaque(device) => lane
+                .stream
+                .as_ref()
+                .expect("Device producer has a registered stream")
+                .with_readback(device, consume)?,
+            RegionValue::FixedOutput { pair, call, output } => {
+                let Some(PairCapture::Captured(sequence)) =
+                    lane.fixed_pairs.as_ref().and_then(|pairs| pairs.get(pair))
+                else {
+                    return Err(SessionError::Internal(format!(
+                        "captured Device pair #{pair} has no executable in its lane; rebuild the execution lane"
+                    )));
+                };
+                let _span = nxrt_tracer::current_context()
+                    .or_else(nxrt_tracer::global_context)
+                    .map(|trace| trace.span("session.captured_device_readback", "session"));
+                sequence.with_readback(*call, *output, consume)?
+            }
+            _ => unreachable!("Device readback requires an opaque or captured value"),
+        }
+    }
+
     fn materialize_on(
         &self,
         transfer: Transfer,
@@ -3129,7 +3158,7 @@ impl HeterogeneousExecutor {
         })?;
         let source = match source {
             RegionValue::Buffer(source) => source,
-            RegionValue::Opaque(device) => {
+            RegionValue::Opaque(_) | RegionValue::FixedOutput { .. } => {
                 let owner = self.providers[&to_ep].clone();
                 if !transfer.to.is_host_accessible() || !owner.device_id().is_host_accessible() {
                     return Err(SessionError::Internal(format!(
@@ -3141,20 +3170,12 @@ impl HeterogeneousExecutor {
                 let shape = as_static_shape(metadata.shape()).expect("validated static shape");
                 let mut destination =
                     ResidentValue::allocate(to_ep, metadata.dtype(), shape, owner.clone())?;
-                lane.stream
-                    .as_ref()
-                    .expect("Device producer has a registered stream")
-                    .with_readback(device, |bytes| {
-                        owner.copy_from_host(bytes, destination.buffer_mut())
-                    })??;
+                self.with_device_readback(source, lane, |bytes| {
+                    owner.copy_from_host(bytes, destination.buffer_mut())?;
+                    Ok(())
+                })?;
                 residents.insert((value, to_ep), RegionValue::Buffer(destination));
                 return Ok(());
-            }
-            RegionValue::FixedOutput { .. } => {
-                return Err(SessionError::Internal(format!(
-                    "captured Device output value#{} must have no region consumers; rebuild with ordinary execution for this boundary",
-                    value.0,
-                )));
             }
             RegionValue::Strings(_) => {
                 return Err(SessionError::Internal(format!(
@@ -3604,9 +3625,8 @@ impl HeterogeneousExecutor {
                 pairs.insert(first, PairCapture::Declined);
                 return Ok(false);
             };
-            // The lane alone owns the staged ingress and writable outputs.
-            // No later region may retain/read either, and this narrow slice
-            // introduces no Host transfers or externally writable bindings.
+            // The lane alone owns staged ingress and writable Device outputs.
+            // Only already planned Device-to-Host edges can leave the pair.
             if a.partition.ep != b.partition.ep
                 || !can_share_fence(a.partition.ep, &a.release_after, &b.input_feeds)
                 || !a.input_feeds.iter().all(|input| {
@@ -3625,7 +3645,14 @@ impl HeterogeneousExecutor {
                     .all(|value| {
                         self.graph.outputs().contains(value)
                             && self.partitions.iter().all(|part| {
-                                !part.input_feeds.iter().any(|input| input.value == *value)
+                                part.input_feeds.iter().all(|input| {
+                                    input.value != *value
+                                        || (matches!(part.runner, PartitionRunner::Native(_))
+                                            && input.owner != a.partition.ep
+                                            && self.providers[&input.owner]
+                                                .device_id()
+                                                .is_host_accessible())
+                                })
                             })
                     })
                 || !invocation.supports_ordered_dispatch_on(stream)
@@ -3860,34 +3887,15 @@ impl HeterogeneousExecutor {
                         *self.last_release_counts.entry((value, ep)).or_default() += 1;
                     }
                     match resident {
-                        RegionValue::FixedOutput { pair, call, output } => {
-                            let Some(PairCapture::Captured(sequence)) =
-                                lane.fixed_pairs.as_ref().and_then(|pairs| pairs.get(&pair))
-                            else {
-                                return Err(SessionError::Internal(format!(
-                                    "captured Device output value#{} has no executable in its lane; rebuild the execution lane",
-                                    value.0
-                                )));
-                            };
+                        source @ (RegionValue::Opaque(_) | RegionValue::FixedOutput { .. }) => {
                             let metadata = self.graph.value(value);
                             let shape =
                                 as_static_shape(metadata.shape()).expect("validated static shape");
-                            sequence.with_readback(call, output, |bytes| {
-                                Tensor::from_raw(metadata.dtype(), shape, bytes)
-                            })??
+                            self.with_device_readback(&source, lane, |bytes| {
+                                Ok(Tensor::from_raw(metadata.dtype(), shape, bytes)?)
+                            })?
                         }
                         RegionValue::Strings(tensor) => tensor,
-                        RegionValue::Opaque(device) => {
-                            let metadata = self.graph.value(value);
-                            let shape =
-                                as_static_shape(metadata.shape()).expect("validated static shape");
-                            lane.stream
-                                .as_ref()
-                                .expect("Device producer has a registered stream")
-                                .with_readback(&device, |bytes| {
-                                    Tensor::from_raw(metadata.dtype(), shape, bytes)
-                                })??
-                        }
                         // SAFETY: all regions completed and dropped their scoped
                         // bindings. This fresh resident is published just once.
                         RegionValue::Buffer(resident) => unsafe { resident.publish()? },
