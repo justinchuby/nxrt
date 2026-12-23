@@ -10735,13 +10735,30 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
         assert_eq!(reference[0].to_vec_f32(), [4.]);
         assert_eq!(ledger.used(Tier::Device), 0);
 
+        {
+            let mut lane = session.execution_lane();
+            if !automatic {
+                lane.enable_fixed_sequence_reuse().unwrap();
+            }
+            assert_byte_identical(&lane.run(&[("x", &first)]).unwrap(), &reference);
+            assert!(matches!(
+                lane.device.fixed_sequences.as_ref().unwrap().starts.get(&0),
+                Some(FixedSequence::Prepared { calls: 1, .. })
+            ));
+            assert!(!lane.request_fixed_sequence_recapture(0).unwrap());
+            assert_eq!(lane.run(&[("x", &second)]).unwrap()[0].to_vec_f32(), [9.]);
+            assert_eq!(lane.captured_device_sequence_count(), 0);
+            assert!(ledger.used(Tier::Device) > 0);
+        }
+        assert_eq!(ledger.used(Tier::Device), 0);
+
         let mut lane = session.execution_lane();
         lane.enable_fixed_sequence_capture().unwrap();
         let before = stats();
         let snapshot = lane.run(&[("x", &first)]).unwrap();
         assert_eq!(snapshot[0].device_ptr().addr(), address(0));
         assert!(matches!(
-            lane.device.fixed_sequences.as_ref().unwrap().get(&0),
+            lane.device.fixed_sequences.as_ref().unwrap().starts.get(&0),
             Some(FixedSequence::Prepared { calls: 1, .. })
         ));
         assert_eq!(lane.captured_device_sequence_count(), 1);
@@ -10893,6 +10910,7 @@ fn mixed_lane_reclaims_direct_outputs_only_after_readback() {
     assert_eq!(ledger.used(Tier::Device), 0);
 
     let mut lane = session.execution_lane();
+    lane.disable_fixed_sequences();
     let snapshot = lane.run(&inputs).unwrap();
     let before = stats();
     let changed = lane
@@ -11130,6 +11148,38 @@ fn ordered_device_fence_follows_independent_cpu_and_precedes_dependent_cpu() {
     let retained = ledger.used(Tier::Device);
     assert!(retained >= 8);
     assert!(run(1., 0).is_err());
+    drop(lane);
+    drop(session);
+    assert_eq!(ledger.used(Tier::Device), retained);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn first_fixed_reuse_run_fences_before_releasing_failed_submissions() {
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "fixed-reuse-fence",
+        "plugin_ordered_regions.c",
+    );
+    let (mut session, ledger, _) = deferred_region_session(path, "ordered", true);
+    let mut lane = session.execution_lane();
+    lane.enable_fixed_sequence_reuse().unwrap();
+    let x = Tensor::from_f32(&[1], &[-2.]).unwrap();
+    let a = Tensor::from_f32(&[1], &[4.]).unwrap();
+    let idx = Tensor::from_i64(&[1], &[1]).unwrap();
+    let error = lane
+        .run(&[("a", &a), ("x", &x), ("idx", &idx)])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("fixture replay fence failed") && error.contains("out of"),
+        "{error}"
+    );
+    let retained = ledger.used(Tier::Device);
+    assert!(
+        retained >= 8,
+        "the failed fence must not release the still-live backing"
+    );
     drop(lane);
     drop(session);
     assert_eq!(ledger.used(Tier::Device), retained);
