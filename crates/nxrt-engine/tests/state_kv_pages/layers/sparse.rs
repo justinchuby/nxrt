@@ -144,7 +144,13 @@ fn failed_replay_keeps_the_base_and_releases_its_lease_for_retry() -> anyhow::Re
                 Ok((carry + 1, output))
             })?;
         assert_eq!(proposal.checkpoints(), &[6]);
-        let result = proposal.publish_prefix(count, if fault == "budget" { 3 } else { 4 });
+        let mut finalized = false;
+        let result =
+            proposal.publish_prefix_with(count, if fault == "budget" { 3 } else { 4 }, |_, _| {
+                finalized = true;
+                Ok(())
+            });
+        assert_eq!(finalized, fault == "retry");
         if fault == "retry" {
             let pin = result?.pin;
             assert_eq!(pin.get().rows(), 4);

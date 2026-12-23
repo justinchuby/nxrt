@@ -1157,6 +1157,67 @@ not derive earlier recurrent values from a final value. The sibling-session
 test in `crates/nxrt-engine/tests/state_kv_pages/layers.rs` compares every
 retained row and the next recurrent update with a sequential reference.
 
+### Commit a decision made after verification
+
+A verifier can learn which carry to keep only after it sees the candidate
+outputs. It may also select a token that the model has yet to evaluate.
+Publishing the cut first and the decision second would let a cancellation
+or a competing writer split them across versions.
+
+```text
+committed prefix P, generation data and RNG
+    │ reserve once
+    ▼
+private verification of [a b c d] ──► choose [a b] and correction x
+    │                                  on a private sampler stream
+    ▼
+recover KV and recurrence at P+2 (direct or validated replay)
+    │ discard rejected rows and outputs
+    ▼
+finalize private carry once ──── error or lost ticket → discard candidate
+    │
+    └── publish one version
+          model rows P+2, history P+3, pending x, advanced RNG
+          next call consumes x once without drawing it again
+```
+
+The workflow decides using `pending.outputs()` and an isolated copy of
+its sampling state. The example assumes a nonempty match and application
+helpers that preserve the selected recurrent state.
+
+```rust
+let decision = verify_on_private_stream(base, pending.outputs())?;
+let pin = pending.publish_prefix_with(decision.accepted, |carry, rows| {
+    // Only accepted outputs in proposal order. The carry is at this cut.
+    carry.attach_selection(decision, rows)
+})?;
+// Only this pin authorizes exposing the result.
+```
+
+For sparse checkpoints, pass the replay budget between the accepted
+count and the callback. The finalizer runs after successful reconstruction,
+outside the page-store and coordinator locks. It receives no writable KV
+or ticket. Keep its effects in the private carry. If cancellation wins
+during the callback, the ticket cannot publish. A fresh attempt starts
+from committed data and may compute the same decision again. This provides
+no exactly-once guarantee for external effects.
+
+|Decision|Action|
+|---|---|
+|Discard the entire attempt|Drop the proposal. Leave the epoch and stream unchanged.|
+|Reject every proposed row but select a correction|Use `publish_base_with` to derive a new carry from the original one, preserving its model state. Advance the epoch with the original KV length.|
+|Accept a nonempty prefix|Use `publish_prefix_with` to update the recovered carry, or `publish_prefix` if it is already complete.|
+
+The [Native CPU regression](../../crates/nxrt-engine/tests/state_kv_pages/layers/sampling.rs)
+uses two paged attention layers, recurrent tensor feedback and categorical
+target sampling. It compares cancellation, an injected sampler error and
+retry against uninterrupted single-token execution. Checks include both
+KV pairs, recurrence, token history, RNG state, pending token and the next
+logits. A separate race replaces the writer inside the finalizer. Run
+`cargo test --locked -p nxrt-engine --test state_kv_pages layers::sampling`.
+This exercises the paged API with a small deterministic draft. Other
+speculative engines retain their own acceptance and sampling policies.
+
 ### Sparse checkpoints and paid replay
 
 Long proposals can make one recurrent state per token too expensive.
