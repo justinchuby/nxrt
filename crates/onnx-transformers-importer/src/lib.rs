@@ -7,6 +7,7 @@ mod bloom;
 mod clip;
 mod config;
 mod dac;
+mod decision_transformer;
 mod encodec;
 mod encoder;
 mod falcon;
@@ -66,6 +67,9 @@ pub use clip::{ImportedClip, import_clip_checkpoint};
 pub use dac::{
     DacDecoderInput, ImportedDacDecoder, ImportedDacEncoder, import_dac_decoder_checkpoint,
     import_dac_encoder_checkpoint,
+};
+pub use decision_transformer::{
+    ImportedDecisionTransformer, import_decision_transformer_checkpoint,
 };
 pub use encodec::{
     EncodecChunking, ImportedEncodecDecoder, ImportedEncodecEncoder,

@@ -42,6 +42,7 @@ pub mod spatial_fold_projection;
 pub mod spatial_reduction_vision;
 pub mod spectrogram_patches;
 pub mod squeeze_excited_mbconv;
+pub mod trajectory_transformer;
 
 pub mod decoder;
 pub mod hybrid_causal;
