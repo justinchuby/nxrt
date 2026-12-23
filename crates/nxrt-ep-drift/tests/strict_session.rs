@@ -20395,7 +20395,8 @@ fn strict_arg_reduction_dynamic_rows_and_wide_ties() -> anyhow::Result<()> {
             }
             graph.insert_node(node);
             let mut session = build(graph)?;
-            for rows in [3, 1, 4] {
+            // Cross the shared-memory scan limit in both directions.
+            for rows in [3, 1, 2049, 4] {
                 let values = if dtype == DataType::Int64 {
                     Tensor::from_i64(
                         &[rows, 5],
