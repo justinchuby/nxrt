@@ -95,7 +95,7 @@ pub mod plugin_interop {
     //! Low-level native execution-provider plugin ABI and host-staging interop.
     pub mod amdgpu;
     pub mod cuda;
-    pub use crate::plugin_provider::ExternalDeviceInvocation;
+    pub use crate::plugin_provider::{ExternalDeviceInvocation, StrictDeviceRegionOffer};
     pub use nxrt_ep_api::abi::{
         HostPluginPlacement, NativePluginProfile, NativePluginSpec, PluginDeviceEnumeration,
         PluginDeviceFactory, PluginDeviceGeometry, PluginDeviceInput, PluginDeviceOutput,

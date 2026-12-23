@@ -1816,7 +1816,6 @@ fn check_governed_cuda_legacy_region(
     with_weights: bool,
     symbolic: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use nxrt_ep_api::SourceRegionClaim;
     use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition};
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::LeaseLedger;
@@ -1898,70 +1897,46 @@ fn check_governed_cuda_legacy_region(
     mixed.set_outputs(vec![terminal]);
     let weights = Arc::new(nxrt_loader::WeightStore::new());
     let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
-    let offers = SourceRegionClaim::query_with_retained_regions(
-        provider.as_ref(),
-        &mixed,
-        &resolver,
-        None,
-        &[&retained],
-    )?;
-    let [offer] = offers.as_slice() else {
-        panic!("the remaining region must be offered as one closed CUDA claim: {offers:?}");
+    let offers = provider.strict_device_region_offers(&mixed, &resolver, None, &[&retained])?;
+    let Ok([offer]) = <[_; 1]>::try_from(offers) else {
+        panic!("the remaining region must be offered as one closed CUDA claim");
     };
-    assert_eq!(offer.node_ids.len(), source.num_nodes());
+    let claim = offer.claim();
+    assert_eq!(claim.node_ids.len(), source.num_nodes());
     assert!(
-        offer
+        claim
             .node_ids
             .iter()
             .all(|id| source.try_node(*id).is_some())
     );
-    assert_eq!(offer.input_values[0], x);
-    assert_eq!(offer.input_values.len(), 1 + source.initializers().len());
+    assert_eq!(offer.runtime_inputs(), [x]);
+    assert_eq!(claim.input_values[0], x);
+    assert_eq!(claim.input_values.len(), 1 + source.initializers().len());
     assert!(
         source
             .initializers()
             .keys()
-            .all(|id| offer.input_values.contains(id))
+            .all(|id| claim.input_values.contains(id))
     );
-    assert_eq!(offer.output_values, [y]);
+    assert_eq!(claim.output_values, [y]);
     assert_eq!(
         ledger.used(Tier::Device),
         0,
         "discovery must not upload private literals or weights"
     );
-    let mut selected =
-        mixed.isolate_region(&offer.node_ids, &offer.input_values, &offer.output_values)?;
-    selected.set_inputs(vec![x]);
-    let session = InferenceSession::builder()
-        .model_graph(selected, weights)
-        .execution_provider(provider)
-        .option("optimization", "none")
-        .option("opset_conversion", "none")
-        .build()?;
-    assert!(session.execution_provider_fallback_report().is_none());
-    assert_eq!(session.graph().opset_import(""), Some(11));
-    assert_eq!(session.graph().inputs(), [x]);
-    if !with_weights {
-        assert!(session.graph().initializers().is_empty());
-    }
-    assert_eq!(session.graph().num_nodes(), 1);
-    let artifact = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("one CUDA artifact must cover the complete source region");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let kernel = offer.compile()?;
+    assert_eq!(mixed.opset_import(""), Some(11));
+    assert_eq!(kernel.registered_device_ordinal(), Some(0));
+    drop(mixed);
+    drop(source);
+    drop(weights);
+    drop(provider);
     assert!(
         ledger.used(Tier::Device) > 0,
         "converted axes are funded on device"
     );
 
-    let invocation = artifact
-        .kernel()
-        .prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    let invocation = kernel.prepare_device_invocation(&[PluginOutputDisposition::Host])?;
     let cases: [(&[f32], &[f32]); 2] = if symbolic {
         [
             (&[-3., 2.], &[1., 5.]),
@@ -1999,7 +1974,7 @@ fn check_governed_cuda_legacy_region(
         );
     }
     drop(invocation);
-    drop(session);
+    drop(kernel);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while ledger.used(Tier::Device) != 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));

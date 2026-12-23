@@ -51,6 +51,20 @@ static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *de
     return NULL;
 }
 
+static char claimed_model_path[4096];
+
+static OrtStatus *check_model_path(const OrtGraph *graph, int allow_first_claim) {
+    const ORTCHAR_T *path = NULL;
+    CHECK(api->Graph_GetModelPath(graph, &path));
+    if (!path || path[0] != '/' || strlen(path) >= sizeof(claimed_model_path))
+        return api->CreateStatus(ORT_FAIL, "fixture expected an absolute model path");
+    if (!claimed_model_path[0] && allow_first_claim)
+        memcpy(claimed_model_path, path, strlen(path) + 1);
+    if (strcmp(claimed_model_path, path))
+        return api->CreateStatus(ORT_FAIL, "selected model path changed since discovery");
+    return NULL;
+}
+
 static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupportInfo *support) {
     const OrtNode *nodes[4];
     size_t count;
@@ -59,6 +73,8 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
         return status;
     if (count != (mode == 10 ? 4 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture received the wrong graph node count");
+    if (mode == 13)
+        CHECK(check_model_path(graph, 1));
     status = api->Graph_GetNodes(graph, nodes, count);
     if (status)
         return status;
@@ -364,6 +380,8 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
         return status;
     if (nodes != (mode == 10 ? 4 : mode == 6 ? 1 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture compiled region had the wrong node count");
+    if (mode == 13)
+        CHECK(check_model_path(graphs[0], 0));
     if (mode == 3 || mode == 6) {
         size_t n;
         const OrtValueInfo *inputs[2], *output;
@@ -595,7 +613,8 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
            name && !strcmp(name, "decoder-growing") ? 8 :
            name && !strcmp(name, "decoder-retained-close") ? 11 :
            name && !strcmp(name, "decoder-hidden") ? 10 :
-           name && !strcmp(name, "claim-only") ? 12 : 0;
+           name && !strcmp(name, "claim-only") ? 12 :
+           name && !strcmp(name, "path-aware") ? 13 : 0;
     copies = 0;
     *count = capacity ? 1 : 0;
     if (capacity)
