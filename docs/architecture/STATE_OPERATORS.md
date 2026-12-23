@@ -279,11 +279,11 @@ The [mixed workflow tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/
 check same-turn visibility, page release, cancellation, capacity exhaustion,
 isolation and independent forks.
 
-### Opening a managed directory
+### Opening a managed package
 
 A selected program can own its graph bindings. The application supplies
 providers, allocation scopes, history limits and optional per-slot storage
-overrides. The directory supplies the program and the model files.
+overrides. The directory or single .nxpkg file supplies the program and the model files.
 
 ```text
 inference_metadata.json  -> select root or named program
@@ -302,7 +302,7 @@ inference_metadata.json  -> select root or named program
 ```
 
 ```rust,ignore
-let mut program = ManagedWorkflow::open_directory(root, None, options)?;
+let mut program = ManagedWorkflow::open_package(root, None, options)?;
 let mut state = program.start(&[])?; // empty slots, package-defined tensor seed
 let output = program.run_tensors(&mut state, inputs)?;
 let [keys, values] = state.export_kv("left")?; // independent Host copies
@@ -323,10 +323,15 @@ agree with known graph facts. Symbolic extents are checked at execution.
 
 Keep the root and all payloads immutable while in use. Canonical payloads
 must stay under the root. Programs retain their mapping grants and share
-read-only assets across workers. This API requires a directory, explicit
+read-only assets across workers. This API requires explicit
 state and fixed ONNX components. It excludes external effects, custom
 preprocessing, adapter services, speculative drivers, hardware requirements
-and artifact-valued input feeds. It does not start a server or unpack ZIPs.
+and artifact-valued input feeds. An archive supplies binary ONNX graphs, optional standalone JSON
+tokenization and STORE external data. Use directories for keyed containers.
+The loader reads the selected members and checks CRC before use, including
+one complete pass over each selected external file. It maps the exact byte
+interval from the same open file without extracting files. The host remains
+responsible for provenance and immutability.
 
 The [relocation test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
 removes the original directory and compares three successive outputs and

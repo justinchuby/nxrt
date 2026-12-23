@@ -6,6 +6,7 @@
 //! are memory-mapped so downstream consumers get zero-copy access via
 //! [`WeightStore::bytes`].
 
+use crate::PackageRoot;
 use std::collections::HashMap;
 use std::fs::File;
 use std::ops::Range;
@@ -64,7 +65,7 @@ pub struct WeightStore {
     mmaps: HashMap<PathBuf, Arc<MappedFile>>,
     mapping_aliases: HashMap<PathBuf, PathBuf>,
     // A package can grant a narrower scope than raw file loading.
-    pub(crate) package_root: Option<Arc<Path>>,
+    pub(crate) package_root: Option<PackageRoot>,
     /// Verified SHA-256 content digests cached per immutable external mmap span
     /// so warm/sibling sessions skip re-hashing multi-GB weight files.
     external_digests: RwLock<HashMap<ExternalDigestKey, [u8; 32]>>,
@@ -161,6 +162,7 @@ impl RetainedExternalMapping {
         Ok(Self(map_file(
             source.path(),
             source.file(),
+            None,
             length,
             Some(lease),
             Some(admission),
@@ -188,6 +190,7 @@ unsafe impl ImmutableSourceMapping for RetainedExternalMapping {
 fn map_file(
     path: &Path,
     file: &File,
+    member_offset: Option<u64>,
     length: usize,
     lease: Option<Box<dyn ExternalMappingLease>>,
     admission: Option<Arc<dyn ExternalMappingAdmission>>,
@@ -200,12 +203,16 @@ fn map_file(
     let source_owner = opened_source;
     // SAFETY: artifacts must remain immutable while any mapping owner lives.
     // Explicit length is the checked, pre-admitted original opened-file span.
-    let mmap = unsafe { MmapOptions::new().len(length).map(file) }.map_err(|source| {
-        LoaderError::ExternalMappingIo {
-            path: path.to_path_buf(),
-            operation: "map admitted payload",
-            source,
-        }
+    let mmap = unsafe {
+        MmapOptions::new()
+            .offset(member_offset.unwrap_or_default())
+            .len(length)
+            .map(file)
+    }
+    .map_err(|source| LoaderError::ExternalMappingIo {
+        path: path.to_path_buf(),
+        operation: "map admitted payload",
+        source,
     })?;
     let id = NEXT_MAPPING_ID
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -215,7 +222,11 @@ fn map_file(
             )
         })?;
     #[cfg(target_os = "macos")]
-    let import_backing_len = {
+    // A partial page can contain the next member. Only a whole-file
+    // mapping has zero-filled padding up to the next VM page.
+    let import_backing_len = if member_offset.is_some() {
+        length
+    } else {
         unsafe extern "C" {
             fn getpagesize() -> std::ffi::c_int;
         }
@@ -414,6 +425,16 @@ impl WeightStore {
     /// duplicate `mmap`s and duplicate ledger grants when multiple components
     /// share the same SafeTensors/external data files.
     pub fn seed_shared_external_mappings_from(&mut self, source: &WeightStore) {
+        // A member label may name different open archives across a path replacement.
+        // Never transfer such a mapping by matching the text of the label alone.
+        use PackageRoot::Members;
+        match (&self.package_root, &source.package_root) {
+            (Some(Members { source: a, .. }), Some(Members { source: b, .. }))
+                if Arc::ptr_eq(a, b) => {}
+            (Some(Members { .. }), _) | (_, Some(Members { .. })) => return,
+            _ => {}
+        }
+
         if let (Some(a), Some(b)) = (&self.mapping_admission, &source.mapping_admission) {
             if !Arc::ptr_eq(a, b) {
                 return;
@@ -624,6 +645,10 @@ impl WeightStore {
         else {
             return None;
         };
+        // A logical member path cannot be reopened as a standalone file.
+        if matches!(self.package_root, Some(PackageRoot::Members { .. })) {
+            return None;
+        }
         let resolved = self
             .mapping_aliases
             .get(path)
@@ -745,7 +770,7 @@ impl WeightStore {
     ) -> Result<(), LoaderError> {
         source.verify_unchanged()?;
         if let Some(root) = &self.package_root
-            && !source.source().path().starts_with(root)
+            && !matches!(root, PackageRoot::Directory(dir) if source.source().path().starts_with(dir))
         {
             return Err(LoaderError::ExternalDataPath {
                 path: source.source().path().display().to_string(),
@@ -861,29 +886,45 @@ impl WeightStore {
             operation,
             source,
         };
-        let canonical =
-            std::fs::canonicalize(path).map_err(|source| io("resolve payload path", source))?;
-        if let Some(root) = &self.package_root
-            && !canonical.starts_with(root)
-        {
-            return Err(LoaderError::ExternalDataPath {
-                path: path.display().to_string(),
-                reason: "external weight escapes package root, include the payload inside the package",
-            });
-        }
-        if self.mmaps.contains_key(&canonical) {
-            self.mapping_aliases.insert(path.to_path_buf(), canonical);
-            return Ok(());
-        }
-        let metadata = std::fs::metadata(&canonical)
-            .map_err(|source| io("inspect payload metadata", source))?;
-        if !metadata.is_file() || metadata.len() == 0 {
+        let (canonical, bytes, member) = match &self.package_root {
+            Some(root @ PackageRoot::Members { source, .. }) => {
+                if self.mmaps.contains_key(path) {
+                    return Ok(());
+                }
+                let relative = root.relative(path)?;
+                (
+                    path.to_owned(),
+                    source.stored_length(relative)?,
+                    Some((source, relative)),
+                )
+            }
+            root => {
+                let canonical = std::fs::canonicalize(path)
+                    .map_err(|source| io("resolve payload path", source))?;
+                if let Some(root) = root {
+                    root.relative(&canonical)?;
+                }
+                if self.mmaps.contains_key(&canonical) {
+                    self.mapping_aliases.insert(path.to_path_buf(), canonical);
+                    return Ok(());
+                }
+                let metadata = std::fs::metadata(&canonical)
+                    .map_err(|source| io("inspect payload metadata", source))?;
+                if !metadata.is_file() {
+                    return Err(LoaderError::Mmap(format!(
+                        "external weight {} must be a regular file",
+                        path.display()
+                    )));
+                }
+                (canonical, metadata.len(), None)
+            }
+        };
+        if bytes == 0 {
             return Err(LoaderError::Mmap(format!(
                 "external weight {} must be a nonempty regular file; supply intact payload backing",
                 path.display()
             )));
         }
-        let bytes = metadata.len();
         let length=usize::try_from(bytes).ok().filter(|length|*length<=isize::MAX as usize).ok_or_else(||LoaderError::Mmap(format!("external weight {} has {bytes} bytes beyond addressable mapping capacity; use smaller backing",path.display())))?;
         checked_mapping_capacity(self.checked_mapped_external_bytes()?, bytes)?;
         let lease = self
@@ -900,13 +941,28 @@ impl WeightStore {
             })
             .transpose()?;
         // All payload opens/maps occur after successful checked admission.
-        let file = File::open(&canonical).map_err(|source| io("open admitted payload", source))?;
+        let (file, offset) = match member {
+            Some((source, relative)) => {
+                let (file, offset) = source.verified_region(relative)?;
+                (file, Some(offset))
+            }
+            None => (
+                Arc::new(
+                    File::open(&canonical).map_err(|source| io("open admitted payload", source))?,
+                ),
+                None,
+            ),
+        };
         let opened = file
             .metadata()
             .map_err(|source| io("verify admitted payload length", source))?;
-        if opened.len() != bytes {
+        if offset.map_or(opened.len() != bytes, |start| {
+            start
+                .checked_add(bytes)
+                .is_none_or(|end| end > opened.len())
+        }) {
             return Err(LoaderError::Mmap(format!(
-                "external weight {} changed length from {bytes} to {} during admission; replace artifacts atomically and retry loading",
+                "external weight {} changed length during admission (expected {bytes} bytes, member offset {offset:?}, file size {}); replace artifacts atomically and retry loading",
                 path.display(),
                 opened.len()
             )));
@@ -914,6 +970,7 @@ impl WeightStore {
         let mapped = map_file(
             path,
             &file,
+            offset,
             length,
             lease,
             self.mapping_admission.clone(),

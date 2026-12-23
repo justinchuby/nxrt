@@ -1,6 +1,6 @@
 # Model Package Support — Design Proposal
 
-> **Status:** Section 3.1 records the implemented storage API. The archive loader, CLI and distribution workflows below are proposals.
+> **Status:** Section 3.1 records the implemented storage API. Managed graph workflows support both layouts. General CLI and distribution workflows remain proposals.
 >
 > **Scope:** A package format and loading/tooling design for the pure-Rust ONNX
 > runtime (`nxrt`) and the generation engine. The compatibility target is the
@@ -304,11 +304,12 @@ test exercises ZIP64 counts. To run the large-file interoperability test
 with Python 3 and over 4 GiB free, use
 `cargo test -p onnx-model-package zip64_large_payload -- --ignored`.
 
-**Proposed loader.** Map selected STORE bytes directly from the pinned backing
-file. Check graph-relative external data within the member before translating
-its offset. Decode small compressed assets within a caller limit. Materialize
-only selected files for path-only consumers and retain their cache leases.
-The storage API alone does not enable execution from ZIP.
+**Implemented loader scope.** [Managed graph workflows](../architecture/STATE_OPERATORS.md#opening-a-managed-package)
+read bounded declarations and binary ONNX graphs from either layout. They
+verify selected external STORE members once before mapping from the same open
+file. The loader checks initializer windows against the logical member length.
+GGUF and SafeTensors keyed containers still require directories. Selective
+materialization for path-only backends remains a proposal.
 
 ### 3.2 Example directory
 

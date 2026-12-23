@@ -40,6 +40,7 @@ pub use placement::{AllocatorType, MemoryPlacement, MemoryType, TensorPlacement}
 pub mod decode_contract;
 pub mod io_roles;
 pub mod model_assets;
+mod package_members;
 pub mod pipeline_admission;
 mod pipeline_assets;
 pub use model_assets::{
