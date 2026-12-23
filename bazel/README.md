@@ -12,11 +12,11 @@ bazelisk test //:nxrt-cli-prompt //:nxrt-engine-speculative
 bazelisk test //...
 ```
 
-The [workspace inventory](packages.bzl) covers default libraries, binaries
+The [workspace inventory](packages.bzl) covers the libraries, binaries
 and tests of all Cargo members. Use the package name for a library, e.g. `//:nxrt-engine`,
 and the executable name for a binary. The facade and router libraries use
-`//:nxrt-lib` and `//:nxrt-router-lib`. The standalone server executable uses
-`//:nxrt-server-bin`. Shared and static variants of a Rust library add
+`//:nxrt-lib` and `//:nxrt-router-lib`. A binary named after a library adds
+`-bin`, as in `//:nxrt-server-bin`. Shared and static variants of a Rust library add
 `-shared` and `-static`. A cdylib-only package keeps its package name.
 Invoke `bazel-bin/xtask` from the checkout root for tasks that launch Cargo.
 
@@ -52,7 +52,7 @@ workspace stable ABI. The CLI and engine tests use checked-in tiny models.
 
 ## Tests
 
-Every Cargo test target of the default build has a Bazel test.
+Every Cargo test target has a Bazel test.
 
 | Cargo | Bazel |
 | --- | --- |
@@ -81,8 +81,29 @@ not sandboxed.
 When a dev-dependency enables extra features of a workspace crate, the
 package's tests link variants of that crate and of the workspace crates that
 depend on it, named `<crate>.<config>-tests` and listed in `TEST_CONFIGS`.
-Tests whose `required-features` are off by default are left to Cargo. Tests
-that link the MLX SDK and the opt-in targets below are tagged `manual`.
+Tests that link the MLX SDK and the opt-in targets below are tagged `manual`.
+
+Tests and binaries whose `required-features` are off by default build in
+their own configuration, `<package>+<feature>`, and are skipped unless
+`--//bazel:features=<package>/<feature>` enables it, the analog of
+`cargo test --features`. The flag repeats. The configuration adds the features
+and optional dependencies that Cargo resolves for them. Bazel reports the
+targets as skipped under `//...` and suites, and refuses to build them when
+named directly without the flag.
+
+```sh
+bazelisk test --//bazel:features=nxrt-cli/pt2 //:nxrt-cli-tests
+bazelisk test --//bazel:features=nxrt-engine/native-cuda //:nxrt-engine-test-marlin_m_gt_1_e2e
+```
+
+The default `fastbuild` mode matches `cargo test`: no optimization, debug
+assertions and overflow checks. `-c opt` matches `--release` and turns both
+checks off. Unlike Cargo CI, which sets `CARGO_PROFILE_TEST_DEBUG=1`, test
+binaries carry no debug info, which keeps their disk use and link time down.
+`bazel build -c opt` builds nxrt-ep-cpu as one codegen unit, as Cargo's
+release override does. Tests, and everything they link, skip that setting even
+under `-c opt`. In `fastbuild` the tests share the configuration and outputs of
+`bazel build`.
 
 Each integration test is a separately linked binary, as with Cargo. On Windows
 the debug test binaries and PDBs of `bazelisk test //...` take about 60 GB in

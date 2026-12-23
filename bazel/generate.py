@@ -76,12 +76,13 @@ def platform_of(package, dep):
     return PLATFORMS[dep["target"]]
 
 
-def test_features(name):
+def test_features(name, enabled=()):
     """Workspace crate features of `cargo test -p name` beyond the default inventory."""
     tree = cargo(
         "tree",
         "-p",
         name,
+        *(["--features", ",".join(enabled)] if enabled else []),
         "--target",
         "all",
         "-e",
@@ -122,21 +123,25 @@ for name, deps in local.items():
         reverse.setdefault(dep, set()).add(name)
 
 
-def dependents(crates):
+def dependents(crates, added=None):
     """Crates that must be rebuilt when the given crates change features."""
     pending, seen = list(crates), set(crates)
     while pending:
-        for parent in reverse.get(pending.pop(), ()):
+        crate = pending.pop()
+        parents = set(reverse.get(crate, ()))
+        parents |= {p for p, deps in (added or {}).items() if crate in deps}
+        for parent in parents:
             if parent not in seen:
                 seen.add(parent)
                 pending.append(parent)
     return seen
 
 
-def closure(roots):
+def closure(roots, added=None):
     pending, seen = list(roots), set(roots)
     while pending:
-        for dep in local[pending.pop()]:
+        crate = pending.pop()
+        for dep in local[crate] | (added or {}).get(crate, set()):
             if dep not in seen:
                 seen.add(dep)
                 pending.append(dep)
@@ -245,7 +250,103 @@ def repository_data(path):
     )
 
 
+def declaration(parent, child):
+    """Platforms under which a workspace crate normally depends on a package."""
+    found = [
+        d for d in by_name[parent]["dependencies"] if d["name"] == child and not d["kind"]
+    ]
+    for dep in found:
+        if dep.get("rename"):
+            raise ValueError(
+                f"{parent} renames its optional dependency {child}. Teach bazel/generate.py to alias it."
+            )
+    return sorted({platform_of(parent, d) for d in found})
+
+
+def feature_config(name, enabled):
+    """Resolve `cargo test -p name --features ...` as a test configuration.
+
+    Returns the features, workspace edges and external crates that the
+    features add to the default inventory, and the libraries rebuilt with them.
+    """
+    tree = cargo(
+        "tree",
+        "-p",
+        name,
+        "--features",
+        ",".join(enabled),
+        "--target",
+        "all",
+        "-e",
+        "normal",
+        "--prefix",
+        "depth",
+        "--format",
+        "{p}",
+    )
+    deps, crates, stack = {}, {}, []
+    for line in tree.splitlines():
+        match = re.match(r"(\d+)(\S+) v(\S+)", line)
+        if not match:
+            continue
+        depth, crate, version = int(match[1]), match[2], match[3]
+        del stack[depth:]
+        parent = stack[-1] if stack else None
+        stack.append(crate)
+        if parent not in features or crate in edges[parent]:
+            continue
+        for platform in declaration(parent, crate):
+            if crate in features:
+                deps.setdefault(parent, {}).setdefault(platform, set()).add(crate)
+            else:
+                label = f"@crates//{crate}-{version}"
+                crates.setdefault(parent, {}).setdefault(platform, set()).add(label)
+    extra = test_features(name, enabled)
+    added = {
+        parent: {d for values in platforms.values() for d in values}
+        for parent, platforms in deps.items()
+    }
+    dev = {
+        d["name"]
+        for d in by_name[name]["dependencies"]
+        if "path" in d and d["kind"] == "dev"
+    }
+    changed = set(extra) | set(deps) | set(crates)
+    variants = dependents(changed, added) & closure({name} | dev, added)
+    nested = lambda edges: {
+        crate: {platform: sorted(values) for platform, values in sorted(platforms.items())}
+        for crate, platforms in sorted(edges.items())
+    }
+    config = {"extra": extra, "variants": sorted(variants)}
+    if deps:
+        config["deps"] = nested(deps)
+    if crates:
+        config["crates"] = nested(crates)
+    config["features"] = [f"{name}/{f}" for f in enabled]
+    return config
+
+
 configs = {}
+feature_configs = {}
+
+
+def required(name, target):
+    """The test configuration that enables a target's required features, or None."""
+    missing = sorted(set(target.get("required-features", [])) - set(features[name]))
+    if not missing:
+        return None
+    for feature in missing:
+        if feature not in by_name[name]["features"]:
+            raise ValueError(
+                f"{name} target {target['name']} requires {feature}, which is not a feature of "
+                "the package. Fix required-features in its Cargo.toml."
+            )
+    config = "+".join([name] + missing)
+    if config not in feature_configs:
+        feature_configs[config] = feature_config(name, missing)
+    return config
+
+
 result = {}
 for package in sorted(packages, key=lambda p: p["name"]):
     name = package["name"]
@@ -275,6 +376,7 @@ for package in sorted(packages, key=lambda p: p["name"]):
             )
     dev = {platform: values for platform, values in dev.items() if values}
     tests = {}
+    test_configs_of = {}
     bin_tests = []
     for t in package["targets"]:
         if not t.get("test", True):
@@ -283,17 +385,18 @@ for package in sorted(packages, key=lambda p: p["name"]):
                     f"{name} library sets test = false. Teach bazel/rust.bzl to skip its unit tests."
                 )
             continue
-        enabled = set(t.get("required-features", [])) <= set(features[name])
-        if t["kind"] == ["bin"] and enabled:
+        if t["kind"] == ["bin"]:
             bin_tests.append(t["name"])
         if t["kind"] == ["test"]:
             if not t.get("harness", True):
                 raise ValueError(
                     f"{name} test {t['name']} sets harness = false. Teach bazel/rust.bzl to run it."
                 )
-            # A test whose required features are off is not built by `cargo test` either.
-            if enabled:
-                tests[t["name"]] = Path(t["src_path"]).relative_to(root).as_posix()
+            tests[t["name"]] = Path(t["src_path"]).relative_to(root).as_posix()
+            # Skipped unless --//bazel:features enables its required features.
+            config = required(name, t)
+            if config:
+                test_configs_of[t["name"]] = config
     spec = {}
     cdylibs = sorted(
         p["name"]
@@ -316,6 +419,8 @@ for package in sorted(packages, key=lambda p: p["name"]):
         spec["bins"] = sorted(bin_tests)
     if tests:
         spec["tests"] = dict(sorted(tests.items()))
+    if test_configs_of:
+        spec["features"] = dict(sorted(test_configs_of.items()))
     if dev:
         spec["dev"] = {key: sorted(values) for key, values in sorted(dev.items())}
     extra = widened.get(name)
@@ -334,10 +439,12 @@ for package in sorted(packages, key=lambda p: p["name"]):
         entry["test"] = spec
     for t in package["targets"]:
         if t["kind"] == ["bin"]:
-            if set(t.get("required-features", [])) <= set(features[name]):
-                entry.setdefault("bins", {})[t["name"]] = (
-                    Path(t["src_path"]).relative_to(root).as_posix()
-                )
+            entry.setdefault("bins", {})[t["name"]] = (
+                Path(t["src_path"]).relative_to(root).as_posix()
+            )
+            config = required(name, t)
+            if config:
+                entry.setdefault("bin_features", {})[t["name"]] = config
         elif set(t["kind"]) & {"lib", "rlib", "cdylib", "staticlib"}:
             entry["lib"] = t["name"]
             entry["types"] = t["kind"]
@@ -350,7 +457,8 @@ if result.keys() != edges.keys():
 labels = set()
 for name, entry in result.items():
     labels.update([name, name + "-lib", name + "-shared", name + "-static", name + "-test", name + "-tests", name + "-cdylib"])
-    labels.update(entry.get("bins", {}))
+    # bazel/rust.bzl suffixes a binary named after a workspace package with -bin.
+    labels.update(b + "-bin" if b in result else b for b in entry.get("bins", {}))
 for name, entry in result.items():
     test = entry.get("test", {})
     for label in [f"{name}-test-{t}" for t in test.get("tests", {})] + [
@@ -363,6 +471,11 @@ test_configs = {
     c["name"]: {"extra": c["extra"], "variants": sorted(c["variants"])}
     for c in sorted(configs.values(), key=lambda c: c["name"])
 }
+for name, config in feature_configs.items():
+    if name in test_configs:
+        raise ValueError(f"Test configuration {name} is ambiguous. Rename the Cargo feature.")
+    test_configs[name] = config
+test_configs = dict(sorted(test_configs.items()))
 output = root / "bazel/packages.bzl"
 inventory = (
     '"""Generated by bazel/generate.py from Cargo manifests."""\n\nPACKAGES = {\n'
@@ -370,8 +483,9 @@ inventory = (
         "    " + json.dumps(n) + ": " + json.dumps(e) + ",\n" for n, e in result.items()
     )
     + "}\n\n"
-    + "# Features that dev-dependencies add under `cargo test -p <name>`, and the\n"
-    + "# workspace libraries rebuilt with them for that package's tests.\n"
+    + "# Features that dev-dependencies, or the `--//bazel:features` that a target\n"
+    + "# requires, add under `cargo test -p <name>`, the dependencies they enable and\n"
+    + "# the workspace libraries rebuilt with them for that package's tests.\n"
     + "TEST_CONFIGS = {\n"
     + "".join(
         "    " + json.dumps(n) + ": " + json.dumps(c) + ",\n"

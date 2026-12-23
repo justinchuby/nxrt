@@ -1,4 +1,21 @@
+load(":settings.bzl", "bool_setting", "features_flag")
+
 exports_files([
     "model_test.rs",
     "rules_rust_msvc_ldflags.patch",
 ])
+
+features_flag(
+    name = "features",
+    build_setting_default = "",
+    visibility = ["//visibility:public"],
+)
+
+# Cargo's release override builds nxrt-ep-cpu as one codegen unit. Tests turn
+# it off under `-c opt`: it nearly triples their compile time and they check
+# results, not vectorization.
+bool_setting(
+    name = "single_codegen_unit",
+    build_setting_default = True,
+    visibility = ["//visibility:public"],
+)
