@@ -164,7 +164,7 @@ impl TensorInputPlan {
 
     /// Validate the entire boundary before the first region may execute.
     pub fn bind(&mut self, inputs: &[(&str, &Tensor)]) -> Result<()> {
-        self.bind_boundary(inputs)
+        self.bind_boundary(inputs, |_| false)
     }
 
     /// Apply the same graph-wide validation to invocation-scoped views.
@@ -177,19 +177,37 @@ impl TensorInputPlan {
                 )));
             }
         }
-        self.bind_boundary(inputs)
+        self.bind_boundary(inputs, |_| false)
     }
 
-    fn bind_boundary<I: RunInput>(&mut self, inputs: &[(&str, I)]) -> Result<()> {
+    /// The schedule already validated geometry and ownership for these
+    /// external ports. Check all ordinary arguments against them before use.
+    pub fn bind_with_external(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        external: impl Fn(ValueId) -> bool,
+    ) -> Result<()> {
+        self.bind_boundary(inputs, external)
+    }
+
+    fn bind_boundary<I: RunInput>(
+        &mut self,
+        inputs: &[(&str, I)],
+        external: impl Fn(ValueId) -> bool,
+    ) -> Result<()> {
         self.supplied.clear();
-        let result = self.bind_inputs(inputs);
+        let result = self.bind_inputs(inputs, external);
         if result.is_err() {
             self.supplied.clear();
         }
         result
     }
 
-    fn bind_inputs<I: RunInput>(&mut self, inputs: &[(&str, I)]) -> Result<()> {
+    fn bind_inputs<I: RunInput>(
+        &mut self,
+        inputs: &[(&str, I)],
+        external: impl Fn(ValueId) -> bool,
+    ) -> Result<()> {
         let graph = &self.graph;
         let mut symbols = HashMap::new();
         for (argument, &(name, ref tensor)) in inputs.iter().enumerate() {
@@ -212,9 +230,9 @@ impl TensorInputPlan {
             self.supplied.record(id, argument);
         }
         self.supplied.finish();
-        self.supplied.validate(inputs, |_| false)?;
+        self.supplied.validate(inputs, &external)?;
         for &value in &self.required {
-            if !self.supplied.contains(value) {
+            if !self.supplied.contains(value) && !external(value) {
                 let name = graph.value(value).name.as_deref().unwrap_or("<unnamed>");
                 return Err(RuntimeError::Internal(format!(
                     "missing required graph input '{name}' (value #{}); supply one matching tensor for this invocation",
@@ -287,7 +305,7 @@ impl SuppliedHostInputs {
             self.entries.clear();
             let name = inputs[argument].0;
             return Err(RuntimeError::Internal(format!(
-                "input '{name}' is bound both as a host tensor and a persistent device buffer"
+                "input '{name}' is bound both as a host tensor and an external buffer; supply exactly one owner for this input"
             )));
         }
         Ok(())
