@@ -1348,12 +1348,12 @@ impl WorkflowRuntime {
             Arc::new(governor.memory().clone()),
             &governor.process_memory_manager(),
         )?;
-        let mut models = WorkflowModels::hosted(
+        let mut assets = nxrt_model_io::PipelineAssets::hosted(
             directory.clone(),
-            crate::engine::session_options_with_load_limits(config.onnx_load_limits),
+            config.onnx_load_limits,
             Some(prepared.tokenizer().clone()),
         );
-        models.assets.graph_io_metadata = match prepared {
+        assets.graph_io_metadata = match prepared {
             HostedWorkflowSource::Keyed(product) => product
                 .graphs
                 .iter()
@@ -1377,7 +1377,7 @@ impl WorkflowRuntime {
             workflow.clone(),
             EngineDecodeBackend::Native,
             memory_plan.clone(),
-            models,
+            WorkflowModels::from_assets(assets),
             directory
                 .metadata
                 .as_ref()
@@ -3610,8 +3610,8 @@ impl WorkflowRuntime {
             directory.spec.workflow = workflow.clone();
             let mut models = self.backend.models.sibling(directory, &names);
             if let Some(set) = &native_components {
-                models
-                    .assets
+                Arc::get_mut(&mut models.assets)
+                    .context("named workflow needs private component metadata before sharing")?
                     .graph_io_metadata
                     .extend(set.borrow().loaded_graph_io()?);
             }

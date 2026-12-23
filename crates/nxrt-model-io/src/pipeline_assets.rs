@@ -107,7 +107,7 @@ mod tests {
     ));
     #[test]
     fn pipeline_loads_declared_gguf_json_without_a_standalone_tokenizer() {
-        let root = staged_pipeline("embedded-gguf", "assets/vocabulary.data");
+        let (_temp, root) = staged_pipeline("embedded-gguf", "assets/vocabulary.data");
         let metadata_path = root.join("inference_metadata.yaml");
         let mut document: serde_json::Value =
             serde_yaml::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
@@ -160,7 +160,7 @@ mod tests {
     }
     #[test]
     fn resolved_pipeline_models_do_not_reread_metadata_after_admission() {
-        let root = staged_legacy_pipeline("resolved-directory-is-authoritative");
+        let (_temp, root) = staged_legacy_pipeline("resolved-directory-is-authoritative");
         let directory =
             PipelineModelDirectory::load(&root, &nxrt_loader::OnnxLoadLimits::default()).unwrap();
         fs::remove_file(
@@ -178,7 +178,7 @@ mod tests {
 
     #[test]
     fn resolved_graph_inspection_obeys_the_callers_binary_limit() {
-        let root = staged_legacy_pipeline("resolved-binary-limit");
+        let (_temp, root) = staged_legacy_pipeline("resolved-binary-limit");
         let directory = PipelineModelDirectory::load(&root, &OnnxLoadLimits::default()).unwrap();
         let limits = OnnxLoadLimits {
             binary_bytes: std::num::NonZeroUsize::MIN,

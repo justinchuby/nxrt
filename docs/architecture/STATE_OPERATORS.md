@@ -279,6 +279,61 @@ The [mixed workflow tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/
 check same-turn visibility, page release, cancellation, capacity exhaustion,
 isolation and independent forks.
 
+### Opening a managed directory
+
+A selected program can own its graph bindings. The application supplies
+providers, allocation scopes, history limits and optional per-slot storage
+overrides. The directory supplies the program and the model files.
+
+```text
+inference_metadata.json  -> select root or named program
+                            walk calls, loops and alternatives
+                                 |
+            +--------------------+----------------------+
+        sum.onnx            populate.onnx          inspect.onnx
+        tensor            opaque A,B -> A',B'       reads A'
+            |                    |
+            +-- one bias.bin map +       shared across both graph loaders
+                                 |
+                        ManagedWorkflow
+                         /            \
+                  worker A         worker B
+                  private state    private state
+```
+
+```rust,ignore
+let mut program = ManagedWorkflow::open_directory(root, None, options)?;
+let mut state = program.start(&[])?; // empty slots, package-defined tensor seed
+let output = program.run_tensors(&mut state, inputs)?;
+let [keys, values] = state.export_kv("left")?; // independent Host copies
+```
+
+For a required slot use `program.initial_kv("left", [k, v])?` and pass
+`&[("left", initial)]` to `start`. All consumers constrain the import.
+Changing owners requires a new import. No provider handle appears on disk.
+
+The loader accepts one native inference metadata file, bounded by the
+caller's text limit. It validates the document, resolves only the selected
+graph closure and loads explicitly declared tokenizer assets. It uses the
+same compiled bindings as the in-memory API. The source graph keeps opaque
+ports through admission. An FP32 bias Add on a public rank-four row can
+prove its shape when the immutable bias cannot expand any axis. The graph
+still executes that Add. Declared tensor dtypes, ranks and fixed axes must
+agree with known graph facts. Symbolic extents are checked at execution.
+
+Keep the root and all payloads immutable while in use. Canonical payloads
+must stay under the root. Programs retain their mapping grants and share
+read-only assets across workers. This API requires a directory, explicit
+state and fixed ONNX components. It excludes external effects, custom
+preprocessing, adapter services, speculative drivers, hardware requirements
+and artifact-valued input feeds. It does not start a server or unpack ZIPs.
+
+The [relocation test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
+removes the original directory and compares three successive outputs and
+each committed K and V against explicit invocations. It also checks a
+nonzero seed, paged and dense slots, one external mapping and rejection
+of a bias that would change the number of rows.
+
 ## Version semantics
 
 A stateful computation describes a transition. For instance, two decoders can

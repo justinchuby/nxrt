@@ -516,26 +516,18 @@ fn named_graph_missing_loaded_source_refuses_cold_then_original_owner_retries() 
         .clear();
     // Turn the already admitted declaration into its true graph-source form.
     // There is no fake Onnx artifact in the named program after this point.
-    engine
-        .workflow_runtime_mut()
-        .backend
-        .models
-        .assets
-        .directory
+    let directory =
+        &mut std::sync::Arc::get_mut(&mut engine.workflow_runtime_mut().backend.models.assets)
+            .context("expected a unique root in this fixture")?
+            .directory;
+    directory
         .spec
         .workflow
         .components
         .get_mut("decoder")
         .context("hosted decoder declaration")?
         .implementation = nxrt_metadata::ComponentImplementation::Graph;
-    engine
-        .workflow_runtime_mut()
-        .backend
-        .models
-        .assets
-        .directory
-        .model_paths
-        .clear();
+    directory.model_paths.clear();
     // The actual loaded session/source stays alive; deleting the former file
     // makes any accidental directory fallback observable instead of available.
     std::fs::remove_file(dir.path().join("hosted.onnx.textproto"))?;
