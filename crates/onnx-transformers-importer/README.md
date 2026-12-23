@@ -598,13 +598,21 @@ not part of the graph.
 
 ## Audio codecs
 
+`import_encodec_encoder_checkpoint` exports one chunk of EnCodec encoding.
+Supply Float32 `input_values` as `[batch, channels, samples]`, with caller
+padding already zeroed. Select a supported bandwidth in kb/s or omit it
+for the checkpoint's default. The graph returns Int64 `audio_codes` as
+`[batch, codebooks, ceil(samples / hop_length)]` and the matching
+`audio_scale` for a normalized checkpoint. The importer reports the model's
+chunk length and stride when configured; it does not schedule chunks.
+
 `import_encodec_decoder_checkpoint` imports the EnCodec decoder from Float32
 SafeTensors, including causal weight-normalized and centered
 time-group-normalized checkpoints. Select a nonzero prefix of the
 checkpoint's codebooks and pass `audio_codes` as Int64 `[batch, codebooks,
 frames]`. The graph returns per-chunk Float32 `audio_values` with shape
 `[batch, channels, frames * hop_length]`, starting each invocation with
-fresh recurrent state. The caller handles encoding, chunk overlap-add and
+fresh recurrent state. The caller handles chunk overlap-add and
 final trimming. For `normalize=true`, supply the encoder's corresponding
 Float32 `audio_scale` as `[batch, 1]`. Time-group normalization includes the
 uncropped transpose-convolution samples, matching the source stereo profile.
