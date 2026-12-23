@@ -97,19 +97,16 @@ suffix or reset to zero without moving buffers. It cannot restore discarded
 rows or recover a quarantined stream.
 
 For an admitted session call
-`session.execution_lane().bind_fixed_append([("pk", "nk"), ("pv", "nv")], 2)`
-with the actual state port names and maximum query width. Supply only ordinary
-inputs to `lane.run(RegionInputs::Tensors(...))`. The two private graph outputs
-are `None` in their original positions. A single compiled region can bind a
-symbolic query width. A mixed cover currently requires one static Device
-writer with exclusive external state inputs and terminal state outputs.
-Other inputs may come from the caller or a completed Host region. The
-writer uses the same planned uploads as ordinary execution. Its fenced Y
-readback can feed Host regions and graph outputs together.
-The session commits the new prefix only after every downstream region and
-output conversion succeeds. An ordinary downstream error leaves the old
-prefix valid for retry. Use `lane.truncate(rows)` for partial acceptance or
-`lane.truncate(0)` to reset.
+`session.execution_lane().bind_fixed_append(&[[("pk", "nk"), ("pv", "nv")]], 2)`
+with one key/value pair group per Device writer and the maximum query width.
+Supply only ordinary inputs to `lane.run(RegionInputs::Tensors(...))`.
+Private outputs remain `None` in graph order. A whole compiled region can
+bind a symbolic query width. A mixed cover requires static Device writers
+with exclusive external state inputs and terminal state outputs. Other
+inputs may come from the caller or a stateless Host region. Each writer
+needs its own fresh uploads. Its fenced Y readback can feed Host regions
+and graph outputs together. See [mixed state publication](HETEROGENEOUS_PLACEMENT.md#fixed-device-append)
+for multiple writers, retry and truncation.
 
 Use `configured_cuda_fixed_pair_appends_across_widths` in the command below
 to compare against `configured_cuda_fixed_pair_replays_flash_width_transition`.

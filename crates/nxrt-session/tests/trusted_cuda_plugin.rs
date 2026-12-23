@@ -1130,7 +1130,7 @@ fn check_configured_fixed_pair_replay(
         let y = out_slot("y");
         let mut lane = gpu
             .execution_lane()
-            .bind_fixed_append([("pk", "nk"), ("pv", "nv")], 2)?;
+            .bind_fixed_append(&[[("pk", "nk"), ("pv", "nv")]], 2)?;
         for (step, (uk, uv, q, position, expected)) in session_checks.into_iter().enumerate() {
             if step == 2 {
                 lane.truncate(1)?;

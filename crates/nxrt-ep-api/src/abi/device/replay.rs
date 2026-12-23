@@ -1689,20 +1689,35 @@ impl PreparedDeviceReplay {
     /// logical state while retaining all allocations and recorded graphs.
     /// Stale rows cannot become visible again without a successful overwrite.
     pub fn truncate_fixed_prefix(&mut self, rows: usize) -> Result<()> {
+        Self::truncate_fixed_prefixes(std::slice::from_mut(self), rows)
+    }
+
+    /// Discard the same suffix across a set of fixed writers. Check every
+    /// committed range and fence before changing any visible length.
+    pub fn truncate_fixed_prefixes(plans: &mut [Self], rows: usize) -> Result<()> {
+        for plan in plans.iter() {
+            plan.check_truncation(rows)?;
+        }
+        for plan in plans {
+            if let Some(last) = plan.owner.as_mut().and_then(|owner| owner.last.as_mut()) {
+                last.live_prefix = rows;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_truncation(&self, rows: usize) -> Result<()> {
         if self.layout.fixed.is_none() {
             return Err(kernel_error(
                 "only fixed prefix-bounded replay can discard rows. Use the original turn rollback for other state",
             ));
         }
-        let owner = self.owner.as_mut().ok_or_else(quarantined_replay)?;
+        let owner = self.owner.as_ref().ok_or_else(quarantined_replay)?;
         let live = owner.last.as_ref().map_or(0, |p| p.live_prefix);
         if rows > live {
             return Err(kernel_error(format!(
                 "cannot grow the committed Device prefix from {live} to {rows} by truncation. Append the missing rows first"
             )));
-        }
-        if let Some(last) = owner.last.as_mut() {
-            last.live_prefix = rows;
         }
         Ok(())
     }
@@ -2102,19 +2117,55 @@ impl TurnProgress {
         }
     }
 
+    fn successor(&self, plan: &PreparedDeviceReplay) -> Result<&ReplayPosition> {
+        plan.owner.as_ref().ok_or_else(quarantined_replay)?;
+        self.current.as_ref().filter(|_| self.progressed && !self.failed).ok_or_else(|| {
+            kernel_error("cannot commit a failed or empty retained Device turn; begin a fresh turn and complete at least one forward")
+        })
+    }
+
+    fn publish(&mut self, plan: &mut PreparedDeviceReplay) {
+        plan.owner.as_mut().expect("validated replay owner").last = self.current.take();
+    }
+
     fn commit(&mut self, plan: &mut PreparedDeviceReplay) -> Result<()> {
-        let owner = plan.owner.as_mut().ok_or_else(quarantined_replay)?;
-        if self.failed || !self.progressed {
-            return Err(kernel_error(
-                "cannot commit a failed or empty retained Device turn; begin a fresh turn and complete at least one forward",
-            ));
-        }
-        owner.last = self.current.take();
+        self.successor(plan)?;
+        self.publish(plan);
         Ok(())
     }
 }
 
 impl PreparedDeviceReplayTurn<'_> {
+    /// Atomically publish one logical prefix for a sequence of fixed append
+    /// writers. A failed, empty or mismatched writer rolls back the whole set.
+    pub fn commit_fixed_appends(turns: Vec<Self>) -> Result<()> {
+        if turns.is_empty() {
+            return Err(kernel_error(
+                "cannot commit an empty append group. Supply a completed turn for each fixed writer",
+            ));
+        }
+        let mut prefix = None;
+        for turn in &turns {
+            let next = turn.progress.successor(turn.plan)?.live_prefix;
+            if !matches!(
+                turn.plan.mode,
+                ReplayMode::FixedStep(FixedReplayStorage::Append)
+            ) || prefix.is_some_and(|n| n != next)
+            {
+                return Err(kernel_error(
+                    "fixed Device writers must all append through the same row. Check each writer's positions and query width",
+                ));
+            }
+            prefix = Some(next);
+        }
+        // Exclusive turn borrows keep every checked owner live. Publication
+        // only moves cursors, without plugin calls or another fallible step.
+        for mut turn in turns {
+            turn.progress.publish(turn.plan);
+        }
+        Ok(())
+    }
+
     /// Return fenced Host outputs for use inside this provisional turn.
     /// Do not publish external responses until the whole turn commits.
     pub fn run(
