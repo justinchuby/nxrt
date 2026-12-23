@@ -27,8 +27,8 @@ use std::collections::HashMap;
 pub(crate) struct KvModelInfo {
     /// Representative (layer-0) geometry. Authoritative for `num_layers`,
     /// `page_size` and `dtype`; the `num_kv_heads`/`head_dim` fields mirror
-    /// layer 0 and are only valid to read directly for uniform models. Use
-    /// [`KvModelInfo::layer_configs`] / [`KvModelInfo::layer_tensor_config`] for
+    /// the first key and are only valid for uniform, equal-width models. Use
+    /// [`KvModelInfo::layer_configs`] for
     /// per-layer geometry.
     pub(crate) tensor_config: PageTensorConfig,
     /// Per-layer KV geometry, indexed identically to [`KvModelInfo::layers`].
@@ -45,12 +45,16 @@ impl KvModelInfo {
     /// own `num_kv_heads`/`head_dim` while inheriting the shared `num_layers`,
     /// `page_size` and `dtype`.
     #[cfg(test)]
-    pub(crate) fn layer_tensor_config(&self, layer: usize) -> PageTensorConfig {
+    pub(crate) fn layer_tensor_config(
+        &self,
+        layer: usize,
+        kind: nxrt_kv::KvKind,
+    ) -> PageTensorConfig {
         let geom = self.layer_configs[layer];
         PageTensorConfig {
             num_layers: self.tensor_config.num_layers,
             num_kv_heads: geom.num_kv_heads,
-            head_dim: geom.head_dim,
+            head_dim: geom.width(kind),
             page_size: self.tensor_config.page_size,
             dtype: self.tensor_config.dtype,
         }
@@ -77,6 +81,7 @@ struct ResolvedKvLayer {
     #[cfg(test)]
     value_present: String,
     key_present_info: TensorInfo,
+    value_present_info: TensorInfo,
     key_past_info: TensorInfo,
     value_past_info: TensorInfo,
 }
@@ -95,11 +100,12 @@ pub(crate) fn infer_kv_model_info(
         return Ok(None);
     };
 
-    let key_outputs = resolved_layers
+    let layer_configs = resolved_layers
         .iter()
-        .map(|layer| layer.key_present_info.clone())
-        .collect::<Vec<_>>();
-    let layer_configs = layer_configs_from_key_outputs(&key_outputs, packed)?;
+        .map(|layer| {
+            layer_config_from_outputs(&layer.key_present_info, &layer.value_present_info, packed)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let native_kv_tensors = resolved_layers
         .iter()
         .flat_map(|layer| [&layer.key_past_info, &layer.value_past_info])
@@ -111,7 +117,7 @@ pub(crate) fn infer_kv_model_info(
     let config = PageTensorConfig {
         num_layers: resolved_layers.len(),
         num_kv_heads: layer_configs[0].num_kv_heads,
-        head_dim: layer_configs[0].head_dim,
+        head_dim: layer_configs[0].key_width,
         page_size,
         dtype,
     };
@@ -240,6 +246,7 @@ fn resolve_kv_layers(
             #[cfg(test)]
             value_present: ports.value_present,
             key_present_info,
+            value_present_info,
             key_past_info,
             value_past_info,
         });
@@ -425,32 +432,30 @@ fn require_kv_input(graph: &dyn GraphIo, name: &str) -> anyhow::Result<TensorInf
         .with_context(|| format!("declared kv_inputs port '{name}' is not exposed by the graph"))
 }
 
-/// Build the per-layer KV geometry from each exported present-KV output shape.
-///
-/// The returned vector has one [`LayerTensorConfig`] per exported KV layer, in
-/// the same order as `key_outputs` (sorted by layer index). Because a model
-/// exports only `num_hidden_layers - num_kv_shared_layers` KV entries — the last
-/// `num_kv_shared_layers` layers reuse an earlier layer's K/V — this vector's
-/// length equals the number of *exported* KV entries, and metadata
-/// `shared_kv.target_layers` indices map directly onto these positions (post
-/// kv-sharing). Different layers may declare different head_dim (e.g. Gemma-4
-/// sliding=256 vs full=512); geometry is read structurally from the ONNX I/O
-/// shapes, never from model names. Packed `uint8` outputs report the logical
-/// head width of `packed`'s block encoding.
-pub(crate) fn layer_configs_from_key_outputs(
-    key_outputs: &[TensorInfo],
+/// One descriptor per exported pair after layer sharing. Packed ports
+/// declare bytes on the wire, but the page geometry uses logical widths.
+fn layer_config_from_outputs(
+    key: &TensorInfo,
+    value: &TensorInfo,
     packed: Option<Format>,
-) -> anyhow::Result<Vec<LayerTensorConfig>> {
-    key_outputs
-        .iter()
-        .map(|info| {
-            let (num_kv_heads, head_dim) = match (info.dtype, packed) {
-                (DataType::Uint8, Some(format)) => packed_heads_and_head_dim(info, format)?,
-                _ => infer_kv_heads_and_head_dim(info)?,
-            };
-            Ok(LayerTensorConfig::new(num_kv_heads, head_dim))
-        })
-        .collect()
+) -> anyhow::Result<LayerTensorConfig> {
+    let geometry = |info: &TensorInfo| match (info.dtype, packed) {
+        (DataType::Uint8, Some(format)) => packed_heads_and_head_dim(info, format),
+        _ => infer_kv_heads_and_head_dim(info),
+    };
+    let (heads, key_width) = geometry(key)?;
+    let (value_heads, value_width) = geometry(value)?;
+    anyhow::ensure!(
+        heads == value_heads,
+        "KV outputs '{}' and '{}' declare {heads} and {value_heads} heads. Pair ports with equal head counts",
+        key.name,
+        value.name
+    );
+    Ok(LayerTensorConfig::with_widths(
+        heads,
+        key_width,
+        value_width,
+    ))
 }
 
 pub(crate) fn infer_kv_heads_and_head_dim(info: &TensorInfo) -> anyhow::Result<(usize, usize)> {
@@ -550,16 +555,15 @@ mod reference {
                 .iter()
                 .enumerate()
                 .map(|(layer_idx, &(key_idx, value_idx))| {
-                    let layer_config = kv_model.layer_tensor_config(layer_idx);
                     Ok((
                         extract_present_token_from_value(
                             &outputs[key_idx],
-                            layer_config,
+                            kv_model.layer_tensor_config(layer_idx, nxrt_kv::KvKind::Key),
                             token_pos,
                         )?,
                         extract_present_token_from_value(
                             &outputs[value_idx],
-                            layer_config,
+                            kv_model.layer_tensor_config(layer_idx, nxrt_kv::KvKind::Value),
                             token_pos,
                         )?,
                     ))
@@ -1474,7 +1478,7 @@ mod tests {
     #[test]
     fn layer_configs_are_built_per_exported_kv_layer_with_shared_layer_fold() {
         // 3 EXPORTED present-key outputs = num_hidden_layers(4) - num_kv_shared_layers(1).
-        let key_outputs = vec![
+        let key_outputs = [
             TensorInfo {
                 name: "present.0.key".into(),
                 dtype: DataType::Float32,
@@ -1492,7 +1496,13 @@ mod tests {
             },
         ];
 
-        let configs = layer_configs_from_key_outputs(&key_outputs, None).unwrap();
+        let mismatch =
+            layer_config_from_outputs(&key_outputs[0], &key_outputs[2], None).unwrap_err();
+        assert!(mismatch.to_string().contains("equal head counts"));
+        let configs = key_outputs
+            .iter()
+            .map(|key| layer_config_from_outputs(key, key, None).unwrap())
+            .collect::<Vec<_>>();
         assert_eq!(
             configs,
             vec![
@@ -1509,9 +1519,9 @@ mod tests {
         // full-attention group's last target layer (2) must pick (3, 16).
         let full_group_target: usize = *[0usize, 1, 2].last().unwrap();
         assert_eq!(configs[full_group_target].num_kv_heads, 3);
-        assert_eq!(configs[full_group_target].head_dim, 16);
+        assert_eq!(configs[full_group_target].key_width, 16);
         // A sliding group targeting layer 0 must pick (2, 8), not the full geometry.
-        assert_eq!(configs[0].head_dim, 8);
+        assert_eq!(configs[0].key_width, 8);
     }
 
     #[test]
@@ -1549,6 +1559,10 @@ mod tests {
 
         assert_eq!(info.native_kv_tensors.len(), 2);
         assert_eq!(
+            info.layer_configs,
+            [LayerTensorConfig::with_widths(2, 4, 8)]
+        );
+        assert_eq!(
             crate::kv_sizing::kv_cache_bytes_for_tensors(&info.native_kv_tensors, 1)?,
             80,
             "f16 key (16 B/token) plus wider f32 value (64 B/token)"
@@ -1574,6 +1588,11 @@ mod tests {
         };
         let io = fixture_io("tiny-llm")?;
 
+        // The two packed row lengths must be decoded independently.
+        assert_eq!(
+            layer_config_from_outputs(&tensor("k", 40), &tensor("v", 20), Some(Format::Q4_1))?,
+            LayerTensorConfig::with_widths(2, 64, 32)
+        );
         // Two Q4_1 blocks (2 x 20 bytes) encode a 64-wide head.
         let info =
             infer_kv_model_info(&graph(40), Some(&io), 16, KvDType::F32, Some(Format::Q4_1))?
@@ -2008,8 +2027,7 @@ mod tests {
             layers: vec![MaterializedLayerKv {
                 key: (0..32).map(|value| value as f32).collect(),
                 value: (100..132).map(|value| value as f32).collect(),
-                num_kv_heads: 2,
-                head_dim: 8,
+                geometry: LayerTensorConfig::new(2, 8),
             }],
         };
         let io = fixture_io("tiny-llm")?;

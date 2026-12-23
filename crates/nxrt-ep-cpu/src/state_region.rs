@@ -13,7 +13,7 @@ use nxrt_ir::state::KvRowRegion;
 impl StateCompiler<KvRowRegion> for CpuExecutionProvider {
     fn probe(&self, _: &KvRowRegion) -> StateSupport {
         // The profile itself proves full reads, unit step, batch one,
-        // equal widths, graph coverage and the exact tensor export order.
+        // compatible Q/K dimensions, graph coverage and the exact tensor export order.
         StateSupport::Whole
     }
 
@@ -38,12 +38,13 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 "KV query profile changed, recompile the complete row region".into(),
             ));
         }
-        let width = rows.width();
+        let key_width = rows.key_width();
+        let value_width = rows.value_width();
         let group = self.heads / rows.kv_heads();
-        let scale = 1.0 / (width as f32).sqrt();
+        let scale = 1.0 / (key_width as f32).sqrt();
         let end = rows.prefix() + 1; // checked by KvPlan::bind
         let history = call.append()?;
-        let checked = |row: &[f32]| {
+        let checked = |row: &[f32], width: usize| {
             if row.len() != width {
                 Err(EpError::InvalidTensorView {
                     reason: format!(
@@ -57,10 +58,10 @@ impl StateKernel<KvRowRegion> for RowAttention {
         };
         let mut outputs = Vec::with_capacity(self.readers);
         for &query in rows.queries() {
-            let mut output = vec![0.; query.len()];
+            let mut output = vec![0.; rows.context_len()];
             for (head, (q, out)) in query
-                .chunks_exact(width)
-                .zip(output.chunks_exact_mut(width))
+                .chunks_exact(key_width)
+                .zip(output.chunks_exact_mut(value_width))
                 .enumerate()
             {
                 let kv_head = head / group;
@@ -68,12 +69,12 @@ impl StateKernel<KvRowRegion> for RowAttention {
                     q,
                     |position, _| {
                         let row = history.key(kv_head, position)?;
-                        checked(row)?;
+                        checked(row, key_width)?;
                         Ok::<_, EpError>(Some(row))
                     },
                     |position, _| {
                         let row = history.value(kv_head, position)?;
-                        checked(row)?;
+                        checked(row, value_width)?;
                         Ok::<_, EpError>(Some(row))
                     },
                     0,

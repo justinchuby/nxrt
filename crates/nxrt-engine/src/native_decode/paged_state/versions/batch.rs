@@ -39,7 +39,7 @@ impl PagedKvSession {
         let tickets = StateHandle::reserve_many(&writers)?;
         let mut loan = self.store.borrow()?;
         let cache = loan.cache();
-        let (heads, width) = geometry(cache)?;
+        let layer = geometry(cache)?;
         let mut members = Vec::with_capacity(chunks.len());
         for (index, (chunk, ticket)) in chunks.iter().zip(tickets).enumerate() {
             let base = ticket.base().get();
@@ -62,7 +62,13 @@ impl PagedKvSession {
                     self.step
                         .program
                         .region()
-                        .bind(prefix, heads, width, feeds)
+                        .bind(
+                            prefix,
+                            layer.num_kv_heads,
+                            layer.key_width,
+                            layer.value_width,
+                            feeds,
+                        )
                         .map_err(anyhow::Error::msg)
                         .with_context(|| {
                             format!("bind paged chunk {index} token {offset} at position {prefix}")

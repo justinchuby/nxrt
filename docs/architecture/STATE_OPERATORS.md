@@ -427,12 +427,21 @@ logical size of every borrowed key and value row, including repeated
 reads. It excludes COW, storage traffic and explicit export.
 
 At dispatch the caller supplies a compatible sequence, FP32 page store and
-named contiguous rows. Batch, step and query length must be one, K/V widths
-equal, scaling default and visibility unrestricted. Under these conditions
+named contiguous rows. Batch, step and query length must be one, with
+default scaling and unrestricted visibility. Under these conditions
 the CPU SDPA kernel at the final position sees exactly the full state.
 The binding check runs before fork. A partial final page uses copy-on-write.
 Additional readers consume that same successor without appending twice.
 Only the explicit export via `materialize_sequence` gathers a full history.
+
+Queries and keys contract over width `Dk`, so the default scale is
+`1 / sqrt(Dk)`. Values determine the output width `Dv`. For example, two
+query heads with `Dk = 2` read four query elements. With `Dv = 3`, each
+reader must return six elements or the private append is discarded.
+K and V share the KV head count and token positions. Use
+`LayerTensorConfig::with_widths(kv_heads, Dk, Dv)` for each exported pair.
+Page admission and storage use both row strides and count any quantization
+scales per component. The synchronous EP profile still requires FP32 pages.
 
 The synchronous Rust borrow keeps the cache exclusive until commit or drop.
 The caller owns both sequence lifetimes after commit and explicitly retires
