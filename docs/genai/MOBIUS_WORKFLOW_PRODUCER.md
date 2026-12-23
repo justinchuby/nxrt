@@ -265,6 +265,30 @@ decoder.decode(&[2, 4])?;
 decoder.grow()?;  // 16 slots, 5 committed
 ```
 
+To let the runtime choose the bucket, start with enough slots for the
+first prefill. Once there is a committed prefix, request the absolute
+token count before submitting the next chunk.
+
+```rust,ignore
+let required = decoder.current_len().checked_add(tokens.len()).unwrap();
+let growth = decoder.ensure_capacity(required)?;
+let logits = decoder.decode(tokens)?;
+```
+
+The shared KV planner checks the unrounded request against the tighter
+of the prepared context and the producer's all-visible limit. Host, CUDA
+and ORT share bucket selection. Each owner chooses how to supply storage.
+Host prepares a graph and migrates the committed cut. CUDA can commit
+mapped pages or replace buffers. No path can round an unsupported request
+down to a smaller successful result.
+
+An already sufficient active executor leaves any preheated target untouched.
+If growth is needed, a prepared target that fits wins over the default
+bucket. A smaller reservation is retained until explicitly discarded.
+The result reports actual capacities and the committed length at the
+successful transition. The call never submits tokens or replays a prefix.
+Plain `decode` still requires enough capacity.
+
 Use `decoder.capacity_limit()` to cap a proposed bucket before preparing it.
 It returns the smaller of the prepared context ceiling and the producer's
 fixed attention bound. It does not reserve memory or prove that a particular
