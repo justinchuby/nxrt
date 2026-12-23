@@ -1,5 +1,6 @@
 //! Valid-strided waveform stem, frame projection, and a bidirectional Transformer.
 mod relative;
+mod xvector;
 
 use crate::{
     MobiusError, Result,
@@ -12,6 +13,7 @@ use nxrt_ir::{Attribute, DataType, Graph};
 use relative::RelativeAttention;
 pub use relative::{GatedRelativePosition, RelativeGate};
 use std::collections::BTreeMap;
+pub use xvector::{TdnnLayer, XVectorHead, XVectorSampleRequirements};
 
 const DTYPE: DataType = DataType::Float32;
 
@@ -105,6 +107,10 @@ pub enum FrameOutput<'a> {
         pooled_projection: Option<&'a LinearWeights>,
         /// Softmax weights for the first block's input and each block's output.
         /// The last tap is before the optional final stack normalization.
+        layer_weights: Option<&'a str>,
+    },
+    XVector {
+        head: &'a XVectorHead,
         layer_weights: Option<&'a str>,
     },
 }
@@ -550,7 +556,12 @@ impl WaveformTransformerEncoder {
             if let EncoderNormalization::PostResidual { input } = &self.normalization {
                 x = self.norm(input, width)?.forward(op, x)?;
             }
-            let layer_weights = if let FrameOutput::Logits { layer_weights: Some(key), .. } = ports.output {
+            let layer_key = match &ports.output {
+                FrameOutput::Logits { layer_weights, .. }
+                | FrameOutput::XVector { layer_weights, .. } => *layer_weights,
+                FrameOutput::Features { .. } => None,
+            };
+            let layer_weights = if let Some(key) = layer_key {
                 let weights = self.parameter(key, Some(&[self.layers.len() + 1]))?;
                 let logits = read_parameter(op, &weights, DTYPE)?;
                 Some(op.onnx("Softmax", &[(&logits).into()], &[("axis", Attribute::Int(0))])?)
@@ -624,6 +635,13 @@ impl WaveformTransformerEncoder {
                     head.forward(op, x)
                 })?;
                 graph.output(name, &logits)?;
+            }
+            FrameOutput::XVector { head, .. } => {
+                let (logits, embeddings) = graph.ops().with_scope("xvector", |op| {
+                    head.forward(self, op, hidden, visible.as_ref())
+                })?;
+                graph.output("logits", &logits)?;
+                graph.output("embeddings", &embeddings)?;
             }
         }
         Ok((graph.finish()?, geometry))

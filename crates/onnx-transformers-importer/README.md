@@ -572,9 +572,17 @@ logits for Wav2Vec2, Data2Vec Audio, WavLM, and UniSpeech-SAT frame classificati
 It preserves the original softmax-weighted block inputs and outputs when
 `use_weighted_layer_sum` is enabled. Sequence pooling averages projected
 frames and excludes right padding when a waveform attention mask is supplied.
-Frame logits retain the full frame width, including padded queries. UniSpeech
-pretraining heads and the UniSpeech-SAT XVector speaker head are not part of
-these routes.
+Frame logits retain the full frame width, including padded queries. These
+routes do not import UniSpeech pretraining heads.
+
+`import_waveform_xvector_checkpoint` supports adapter-free Float32 Wav2Vec2,
+Data2Vec Audio, WavLM and UniSpeech-SAT XVector checkpoints. It returns raw
+`logits` and `embeddings`, both with the checkpoint's `xvector_output_dim`.
+TDNN uses the original dilated kernels; masked statistics use the source's
+kernel-count prefix and sample standard deviation. Supply at least
+`samples.total_samples` padded samples, and at least `samples.valid_samples`
+visible samples per row when using right padding. The training objective is
+not part of the graph.
 
 ## Encoder-decoder generation
 
