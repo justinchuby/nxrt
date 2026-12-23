@@ -3316,11 +3316,10 @@ fn declare_sliding_groups(decoder: &mut nxrt_metadata::DecoderAbi, module: &Dens
                 if let Some(window_size) = width {
                     group.name = format!("{}.sliding_{window_size}", base.name);
                     group.kind = nxrt_metadata::StateKind::SlidingAttention;
-                    group.properties =
-                        Some(nxrt_metadata::StateGroupProperties::SlidingAttention {
-                            window_size,
-                            sink_tokens: 0,
-                        });
+                    group.retention = Some(nxrt_metadata::WindowRetention {
+                        window_size,
+                        sink_tokens: 0,
+                    });
                 }
                 group
             })

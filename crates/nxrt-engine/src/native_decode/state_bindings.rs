@@ -1885,7 +1885,9 @@ pub(super) mod fixed_slot_tests {
                 kind: StateKind::FullAttention,
                 update: Some(StateUpdate::Replace),
                 sequence_axis: None,
-                properties: None,
+                retention: None,
+                compression: None,
+                extension: None,
                 layout: if carry_kind == StateKind::FullAttention {
                     "head_major_bnsh".into()
                 } else {
@@ -1930,7 +1932,9 @@ pub(super) mod fixed_slot_tests {
                 kind: carry_kind,
                 update: Some(StateUpdate::Replace),
                 sequence_axis: None,
-                properties: None,
+                retention: None,
+                compression: None,
+                extension: None,
                 layout: if carry_kind == StateKind::Recurrent {
                     "scalar_counter".into()
                 } else {

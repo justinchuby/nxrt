@@ -113,7 +113,9 @@ fn group(
     DecoderStateGroup {
         name,
         kind,
-        properties: None,
+        retention: None,
+        compression: None,
+        extension: None,
         sequence_axis,
         layout: layout.into(),
         aliasing,

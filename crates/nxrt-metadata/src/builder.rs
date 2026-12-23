@@ -11,19 +11,19 @@ use std::num::NonZeroUsize;
 
 use crate::schema::{
     AdapterServiceContract, BatchLayout, ComponentContract, ComponentImplementation,
-    ComponentPorts, CompressedRecordFormat, CompressionRatio, CompressionRecurrence,
-    GenerationContract, HardwareRequirements, InferenceMetadata, KeyedWeightFileSpec, LayerIndices,
-    LiteralValue, MediaOutputContract, ModelCapabilities, OutputStage, OwnershipLevel,
-    PackageFacts, PaddedDimension, PipelineSpec, PortRole, PreprocessingSpec, QuantizationIntent,
-    RuntimeInputRole, ScalarValue, SemanticInputRole, ServingServiceContract, ShapeRecurrence,
-    SpeculativeContract, StateAliasing, StateGroupCapabilities, StateGroupContract,
-    StateGroupProperties, StateKind, StatePortAccess, StatePortAlias, StatePortRole,
-    StatePortTemplate, StateQuantizationContract, StateReleaseBoundary, StateReuse,
-    StateServiceContract, StateUpdate, TaskProfile, TensorContract, TensorDimension, WorkflowCarry,
-    WorkflowComponent, WorkflowEmitMode, WorkflowInput, WorkflowInputSource,
-    WorkflowLoopTermination, WorkflowManifest, WorkflowOutput, WorkflowOutputFamily,
-    WorkflowOutputRole, WorkflowPublicationMode, WorkflowSpec, WorkflowStateCell,
-    WorkflowStateScope, WorkflowStep, WorkflowStoragePolicy,
+    ComponentPorts, CompressedRecordContract, CompressedRecordFormat, CompressionRatio,
+    CompressionRecurrence, GenerationContract, HardwareRequirements, InferenceMetadata,
+    KeyedWeightFileSpec, LayerIndices, LiteralValue, MediaOutputContract, ModelCapabilities,
+    OutputStage, OwnershipLevel, PackageFacts, PaddedDimension, PipelineSpec, PortRole,
+    PreprocessingSpec, QuantizationIntent, RuntimeInputRole, ScalarValue, SemanticInputRole,
+    ServingServiceContract, ShapeRecurrence, SpeculativeContract, StateAliasing,
+    StateGroupCapabilities, StateGroupContract, StateKind, StatePortAccess, StatePortAlias,
+    StatePortRole, StatePortTemplate, StateQuantizationContract, StateReleaseBoundary, StateReuse,
+    StateServiceContract, StateUpdate, TaskProfile, TensorContract, TensorDimension,
+    WindowRetention, WorkflowCarry, WorkflowComponent, WorkflowEmitMode, WorkflowInput,
+    WorkflowInputSource, WorkflowLoopTermination, WorkflowManifest, WorkflowOutput,
+    WorkflowOutputFamily, WorkflowOutputRole, WorkflowPublicationMode, WorkflowSpec,
+    WorkflowStateCell, WorkflowStateScope, WorkflowStep, WorkflowStoragePolicy,
 };
 use crate::{MetadataError, SCHEMA_VERSION};
 
@@ -119,7 +119,7 @@ impl StateGroupBuilder {
         sink_tokens: usize,
     ) -> Self {
         let mut builder = Self::new(StateKind::SlidingAttention, layout, Some(2));
-        builder.group.properties = Some(StateGroupProperties::SlidingAttention {
+        builder.group.retention = Some(WindowRetention {
             window_size,
             sink_tokens,
         });
@@ -140,7 +140,7 @@ impl StateGroupBuilder {
         indexed: bool,
     ) -> Self {
         let mut builder = Self::new(StateKind::CompressedAttention, layout, Some(2));
-        builder.group.properties = Some(StateGroupProperties::CompressedAttention {
+        builder.group.compression = Some(CompressedRecordContract {
             ratio,
             record_format,
             indexed,
@@ -171,7 +171,9 @@ impl StateGroupBuilder {
         Self {
             group: StateGroupContract {
                 kind,
-                properties: None,
+                retention: None,
+                compression: None,
+                extension: None,
                 sequence_axis,
                 layout: layout.into(),
                 logical_lengths: None,
@@ -1608,7 +1610,7 @@ pipeline:
             .expect_err("sink_tokens == window_size must fail validation");
         assert!(err.to_string().contains("sink_tokens"), "{err}");
 
-        // Mismatched properties on FullAttention must fail closed.
+        // Mismatched retention on FullAttention must fail closed.
         let mut bad_full = StateGroupBuilder::full_attention("bnsh")
             .kv_pair_templates(
                 "decoder",
@@ -1621,7 +1623,7 @@ pipeline:
                 ShapeRecurrence::Invariant,
             )
             .build();
-        bad_full.properties = Some(StateGroupProperties::SlidingAttention {
+        bad_full.retention = Some(WindowRetention {
             window_size: NonZeroUsize::new(64).unwrap(),
             sink_tokens: 0,
         });
@@ -1635,8 +1637,8 @@ pipeline:
         let err = MetadataBuilder::new()
             .workflow(workflow)
             .build_and_validate()
-            .expect_err("SlidingAttention properties on FullAttention must fail closed");
-        assert!(err.to_string().contains("incompatible properties"), "{err}");
+            .expect_err("SlidingAttention retention on FullAttention must fail closed");
+        assert!(err.to_string().contains("only sliding_attention"), "{err}");
     }
 
     #[test]
