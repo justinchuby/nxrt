@@ -8,6 +8,7 @@ pub(crate) mod contrastive_stack;
 pub(crate) mod convbert;
 pub(crate) mod deberta;
 pub(crate) mod distilbert;
+pub(crate) mod dpr;
 pub(crate) mod electra;
 pub(crate) mod fnet;
 pub(crate) mod layoutlm;
@@ -114,7 +115,8 @@ impl EncoderTask {
     }
 }
 
-/// Build a batch-one feature encoder, without a classifier, pooler, or language-model head.
+/// Build a batch-one feature encoder. DPR returns a first-token embedding;
+/// other profiles return token rows without a task head.
 /// The request supplies `input_ids`, `attention_mask`, and `token_type_ids` when used by the
 /// model. Position IDs follow the source profile. The graph and store retain original SafeTensors mappings.
 pub fn import_encoder_checkpoint(
