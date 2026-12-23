@@ -6,20 +6,91 @@ pub fn scoped_host_graph_error() -> RuntimeError {
     RuntimeError::UnsupportedModel { reason: "scoped host graph execution requires synchronous Host access in every region; use run_host_inputs for plans with Device submissions or private storage".into() }
 }
 
-pub fn scoped_device_binding_error() -> RuntimeError {
+fn scoped_device_binding_error() -> RuntimeError {
     RuntimeError::UnsupportedModel { reason:"scoped Host inputs with device bindings require one host-accessible provider; use an explicit Host executor or the owned device-input API".into() }
 }
 
-/// Validate output geometry against the effective graph. Only a selected plan supplies retained input ports.
-pub fn caller_sized_kv_tail_shapes(
+/// A resolved, exclusive Host edge in this executable's private graph.
+pub struct HostWriter<'a> {
+    executor: &'a Executor,
+    node: &'a nxrt_ir::Node,
+    output: ValueId,
+}
+
+impl<'a> HostWriter<'a> {
+    pub fn node(&self) -> &'a nxrt_ir::Node {
+        self.node
+    }
+}
+
+impl Executor {
+    /// Resolve a direct, exclusive state edge on the executable graph. The
+    /// position port can have other readers but must reach the writer directly.
+    pub fn host_writer(&self, input: &str, output: &str, slot: &str) -> Option<HostWriter<'_>> {
+        if !self.device_id().is_host_accessible() {
+            return None;
+        }
+        let graph = self.graph();
+        let external = |name: &str| {
+            self.input_index
+                .get(name)
+                .copied()
+                .filter(|&id| !graph.is_initializer(id))
+        };
+        let past = external(input)?;
+        let index = external(slot)?;
+        let out = *self.output_index.get(output)?;
+        let node = graph.node(graph.value(out).producer()?);
+        (matches!(graph.uses(past).as_slice(), [(id, _)] if *id == node.id())
+            && node.inputs().contains(&Some(index))
+            && !graph.outputs().contains(&past)
+            && !graph
+                .captured_inputs_by_node()
+                .values()
+                .any(|ids| ids.contains(&past))
+            && nxrt_ep_api::abi::is_plugin_fused_node(node))
+        .then_some(HostWriter {
+            executor: self,
+            node,
+            output: out,
+        })
+    }
+}
+
+/// Only the issuing executor may apply a compact output to its local port.
+#[derive(Clone, Copy)]
+pub struct KvTail {
+    pub(super) owner: ExecutorInstanceId,
+    pub(super) output: ValueId,
+    full: [usize; 4],
+    rows: usize,
+}
+
+impl KvTail {
+    pub(super) fn matches_destination(&self, binding: &DeviceIoBinding) -> bool {
+        let mut shape = self.full;
+        shape[2] = self.rows;
+        !binding.binds_input()
+            && binding.physical_shape() == shape
+            && binding.logical_shape() == shape
+    }
+
+    pub fn history(&self) -> &[usize; 4] {
+        &self.full
+    }
+}
+
+/// Check source geometry against the actual compiled writer. The writer
+/// resolves the three source names and proves exclusive use of the history.
+pub fn caller_sized_kv_tail_shapes<'a>(
     graph: &Graph,
-    retained_input_ports: Option<&HashMap<String, ValueId>>,
+    writer: impl Fn(&str, &str, &str) -> Option<HostWriter<'a>>,
     inputs: &[(&str, crate::HostTensorRef<'_>)],
     bindings: &[DeviceIoBinding],
     pairs: &[(&str, &str)],
     positions: &str,
     require_retained: bool,
-) -> Result<HashMap<ValueId, [usize; 4]>> {
+) -> Result<HashMap<ValueId, KvTail>> {
     let invalid = |reason: String| RuntimeError::UnsupportedModel {
         reason: format!("caller-sized compact KV: {reason}"),
     };
@@ -66,9 +137,9 @@ pub fn caller_sized_kv_tail_shapes(
             )));
         }
         let retained_history = if require_retained {
-            retained_input_ports
-                .and_then(|ports| ports.get(past))
-                .copied()
+            graph.inputs().iter().copied().find(|&id| {
+                graph.value(id).name.as_deref() == Some(past) && !graph.is_initializer(id)
+            })
         } else {
             None
         };
@@ -76,7 +147,9 @@ pub fn caller_sized_kv_tail_shapes(
             && (!history.has_live_retained_backing()
                 || !(history.try_as_bytes()?.as_ptr() as usize)
                     .is_multiple_of(host_dtype_alignment(history.dtype()))
-                || retained_history.is_none_or(|id| graph.outputs().contains(&id)))
+                || retained_history.is_none_or(|id| {
+                    graph.outputs().contains(&id) || captures.values().any(|ids| ids.contains(&id))
+                }))
         {
             return Err(invalid(format!(
                 "history '{past}' needs a live original aligned Host backing and cannot also be a graph output; use ordinary full output"
@@ -112,17 +185,13 @@ pub fn caller_sized_kv_tail_shapes(
         }
         let terminal =
             info.consumers().is_empty() && !captures.values().any(|ids| ids.contains(&value));
-        let limit = info.producer().filter(|_| terminal).and_then(|producer| {
-            let node = graph.node(producer);
+        let writer = info
+            .producer()
+            .filter(|_| terminal)
+            .and_then(|_| writer(past, present, positions));
+        let limit = writer.as_ref().and_then(|writer| {
+            let node = writer.node;
             if require_retained {
-                let history_value = retained_history?;
-                if !matches!(
-                    graph.value(history_value).consumers().uses().as_slice(),
-                    [(consumer, _)] if *consumer == producer
-                ) || captures.values().any(|ids| ids.contains(&history_value))
-                {
-                    return None;
-                }
                 return nxrt_ep_api::abi::plugin_host_retained_kv_tail_rows(
                     node, past, present, positions,
                 );
@@ -136,13 +205,22 @@ pub fn caller_sized_kv_tail_shapes(
             #[cfg(not(feature = "staged-kv-tail-test-probe"))]
             None
         });
-        if !limit.is_some_and(|limit| rows <= limit as usize) {
+        let Some(writer) = writer.filter(|_| limit.is_some_and(|limit| rows <= limit as usize))
+        else {
             return Err(invalid(format!(
                 "terminal output '{present}' from '{past}' has no caller-sized compact declaration covering {rows} rows; use ordinary full output"
             )));
-        }
+        };
         if full_shapes
-            .insert(value, [1, heads, capacity, width])
+            .insert(
+                value,
+                KvTail {
+                    owner: writer.executor.instance_id(),
+                    output: writer.output,
+                    full: [1, heads, capacity, width],
+                    rows,
+                },
+            )
             .is_some()
         {
             return Err(invalid(format!(
@@ -537,16 +615,16 @@ impl Executor {
         positions: &str,
         require_retained: bool,
     ) -> Result<crate::DeviceBindingOutputs> {
-        let full_shapes = caller_sized_kv_tail_shapes(
-            &self.graph,
-            Some(&self.input_index),
+        let tails = caller_sized_kv_tail_shapes(
+            self.graph(),
+            |past, present, slot| self.host_writer(past, present, slot),
             inputs,
             bindings,
             pairs,
             positions,
             require_retained,
         )?;
-        self.run_scoped_bound_outputs(inputs, &[], bindings, &mut [], full_shapes)
+        self.run_scoped_bound_outputs(inputs, &[], bindings, &mut [], tails)
     }
 
     pub(super) fn run_scoped_bound_outputs(
@@ -555,7 +633,7 @@ impl Executor {
         feeds: &[(&str, RegionFeed<'_>)],
         bindings: &mut [DeviceIoBinding],
         regional: &mut [RegionBinding<'_>],
-        compact_tail_full_shapes: HashMap<ValueId, [usize; 4]>,
+        compact_tail_full_shapes: HashMap<ValueId, KvTail>,
     ) -> Result<crate::DeviceBindingOutputs> {
         if !self.ep.device_id().is_host_accessible() {
             return Err(scoped_device_binding_error());
