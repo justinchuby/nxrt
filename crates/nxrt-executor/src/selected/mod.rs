@@ -1068,6 +1068,10 @@ pub use crate::NodeStateScope;
 use crate::{NodeRunStateRegistry, StateVisitor};
 
 impl Executor {
+    pub(crate) fn node_state_scope(&self) -> &NodeStateScope {
+        &self.node_state_scope
+    }
+
     /// Require complete, empty inventories in every lexical scope without
     /// lending live codecs or constructing initial ones.
     pub fn require_stateless_inventory(&self) -> Result<()> {
