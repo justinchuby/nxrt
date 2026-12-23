@@ -1,4 +1,4 @@
-//! Encoder and cached decoder with original absolute position tables.
+//! Encoder and cached decoder with absolute positions.
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -25,10 +25,22 @@ pub struct AttentionWeights {
 }
 
 pub struct TokenInput {
-    pub positions: String,
+    pub positions: AbsolutePositions,
     pub embedding_norm: Option<(EmbeddingNormSite, AffineNorm)>,
     pub heads: usize,
     pub stack_norm: StackNormalization,
+}
+
+pub enum AbsolutePositions {
+    Table {
+        weight: String,
+        offset: usize,
+    },
+    /// Fairseq-style frequencies in sin-then-cos order. Padded token rows
+    /// are zero; the other positions start at `pad_id + 1`.
+    CountedSinusoidal {
+        pad_id: u32,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,7 +70,6 @@ pub struct AbsoluteSeq2Seq {
     pub hidden: usize,
     pub embedding: String,
     pub embedding_scale: f32,
-    pub position_offset: i64,
     pub norm_epsilon: f32,
     pub activation: Activation,
     pub encoder_input: TokenInput,
@@ -66,9 +77,14 @@ pub struct AbsoluteSeq2Seq {
     pub decoder_input: TokenInput,
     pub decoder_layers: Vec<CrossDecoderLayer>,
     pub output: LinearWeights,
-    /// Optional broadcast logits bias, separate from the output projection.
-    pub logits_bias: Option<String>,
+    pub logits_bias: LogitsBias,
     pub tensors: BTreeMap<String, TensorBinding>,
+}
+
+pub enum LogitsBias {
+    None,
+    Zero,
+    Parameter(String),
 }
 
 fn invalid(detail: impl std::fmt::Display) -> MobiusError {
@@ -123,10 +139,9 @@ impl AbsoluteSeq2Seq {
         let ids = graph.input("input_ids", DataType::Int64, vec![batch, seq])?;
         let mask = graph.input("attention_mask", DataType::Int64, vec![batch, seq])?;
         let mut op = graph.ops();
-        let positions = sequence_positions(&mut op, &ids)?;
         let keep = key_visibility(&mut op, &mask)?;
         let bias = additive_mask(&mut op, &keep)?;
-        let mut x = self.embed(&mut op, &ids, &positions, &self.encoder_input)?;
+        let mut x = self.embed(&mut op, &ids, None, None, &self.encoder_input)?;
         let stack = &self.encoder_input.stack_norm;
         for (i, layer) in self.encoder_layers.iter().enumerate() {
             x = op.with_scope(format!("encoder/layers/{i}"), |op| {
@@ -216,7 +231,13 @@ impl AbsoluteSeq2Seq {
         let self_bias = additive_mask(&mut op, &keep)?;
         let keep = key_visibility(&mut op, &cross_mask)?;
         let cross_bias = additive_mask(&mut op, &keep)?;
-        let mut x = self.embed(&mut op, &ids, &positions, &self.decoder_input)?;
+        let mut x = self.embed(
+            &mut op,
+            &ids,
+            Some(&positions),
+            Some(&cached),
+            &self.decoder_input,
+        )?;
         let stack = &self.decoder_input.stack_norm;
         let mut successors = Vec::with_capacity(caches.len());
         for (i, (layer, cache)) in self.decoder_layers.iter().zip(&caches).enumerate() {
@@ -241,11 +262,12 @@ impl AbsoluteSeq2Seq {
         let x = self.finish_stack(&mut op, x, stack)?;
         let logits = self.linear(&self.output)?.forward(&mut op, x)?;
         let logits = match &self.logits_bias {
-            Some(key) => {
+            LogitsBias::Parameter(key) => {
                 let bias = read_parameter(&mut op, &self.parameter(key)?, FLOAT)?;
                 op.add(&logits, &bias)?
             }
-            None => op.onnx("Add", &[(&logits).into(), Input::F32(0.)], &[])?,
+            LogitsBias::Zero => op.onnx("Add", &[(&logits).into(), Input::F32(0.)], &[])?,
+            LogitsBias::None => logits,
         };
         graph.output("logits", &logits)?;
         for (input, next) in caches.iter().zip(&successors) {
@@ -303,7 +325,8 @@ impl AbsoluteSeq2Seq {
         &self,
         op: &mut OpBuilder<'_>,
         ids: &Value,
-        positions: &Value,
+        positions: Option<&Value>,
+        cached: Option<&Value>,
         input: &TokenInput,
     ) -> Result<Value> {
         let token = read_parameter_rows(op, &self.parameter(&self.embedding)?, ids, FLOAT)?;
@@ -315,18 +338,94 @@ impl AbsoluteSeq2Seq {
         if let Some((EmbeddingNormSite::BeforePosition, norm)) = &input.embedding_norm {
             token = self.norm(op, token, norm)?;
         }
-        let positions = op.onnx(
-            "Add",
-            &[positions.into(), Input::I64(self.position_offset)],
-            &[],
-        )?;
-        let pos = read_parameter_rows(op, &self.parameter(&input.positions)?, &positions, FLOAT)?;
+        let pos = match &input.positions {
+            AbsolutePositions::Table { weight, offset } => {
+                let offset = i64::try_from(*offset)
+                    .map_err(|_| invalid("absolute position table offset must fit ONNX Int64"))?;
+                let generated;
+                let positions = if let Some(positions) = positions {
+                    positions
+                } else {
+                    generated = sequence_positions(op, ids)?;
+                    &generated
+                };
+                let indices = op.onnx("Add", &[positions.into(), Input::I64(offset)], &[])?;
+                read_parameter_rows(op, &self.parameter(weight)?, &indices, FLOAT)?
+            }
+            AbsolutePositions::CountedSinusoidal { pad_id } => {
+                self.counted_sinusoidal(op, ids, *pad_id, cached)?
+            }
+        };
         let x = op.add(&token, &pos)?;
         if let Some((EmbeddingNormSite::AfterPosition, norm)) = &input.embedding_norm {
             self.norm(op, x, norm)
         } else {
             Ok(x)
         }
+    }
+
+    fn counted_sinusoidal(
+        &self,
+        op: &mut OpBuilder<'_>,
+        ids: &Value,
+        pad_id: u32,
+        cached: Option<&Value>,
+    ) -> Result<Value> {
+        let half = self.hidden / 2;
+        if half < 2 {
+            return Err(invalid(format!(
+                "counted sine/cosine positions require at least four hidden channels, got {}",
+                self.hidden
+            )));
+        }
+        let pad = op.onnx("Equal", &[ids.into(), Input::I64(i64::from(pad_id))], &[])?;
+        let keep = op.onnx("Not", &[(&pad).into()], &[])?;
+        let valid = op.cast(&keep, DataType::Int64)?;
+        let mut index = op.onnx("CumSum", &[(&valid).into(), Input::I64(1)], &[])?;
+        if let Some(cached) = cached {
+            index = op.add(&index, cached)?;
+        }
+        let index = op.onnx(
+            "Add",
+            &[(&index).into(), Input::I64(i64::from(pad_id))],
+            &[],
+        )?;
+        let index = op.cast(&index, FLOAT)?;
+        let index = unsqueeze(op, &index, &[-1])?;
+        let lane = op.onnx(
+            "Range",
+            &[Input::I64(0), Input::I64(half as i64), Input::I64(1)],
+            &[],
+        )?;
+        let lane = op.cast(&lane, FLOAT)?;
+        let frequency_exponent = (-10_000_f64.ln() / (half - 1) as f64) as f32;
+        let exponent = op.onnx(
+            "Mul",
+            &[(&lane).into(), Input::F32(frequency_exponent)],
+            &[],
+        )?;
+        let frequency = op.unary("Exp", &exponent)?;
+        let phase = op.mul(&index, &frequency)?;
+        let sin = op.unary("Sin", &phase)?;
+        let cos = op.unary("Cos", &phase)?;
+        let mut position = op.onnx(
+            "Concat",
+            &[(&sin).into(), (&cos).into()],
+            &[("axis", Attribute::Int(-1))],
+        )?;
+        if !self.hidden.is_multiple_of(2) {
+            position = op.onnx(
+                "Pad",
+                &[(&position).into(), Input::Ints(&[0, 0, 0, 0, 0, 1])],
+                &[],
+            )?;
+        }
+        let keep = unsqueeze(op, &keep, &[-1])?;
+        op.onnx(
+            "Where",
+            &[(&keep).into(), (&position).into(), Input::F32(0.)],
+            &[],
+        )
     }
 
     fn feed_forward(
@@ -388,13 +487,12 @@ impl AbsoluteSeq2Seq {
             || self.hidden == 0
             || !self.hidden.is_multiple_of(heads)
             || i64::try_from(self.hidden).is_err()
-            || self.position_offset < 0
             || !self.embedding_scale.is_finite()
             || self.embedding_scale <= 0.
         {
             return Err(invalid(format!(
-                "invalid hidden width {}, head count {heads}, position offset {}, or embedding scale {}; check stack geometry",
-                self.hidden, self.position_offset, self.embedding_scale,
+                "invalid hidden width {}, head count {heads}, or embedding scale {}; check stack geometry",
+                self.hidden, self.embedding_scale,
             )));
         }
         Ok(HeadGeometry {
