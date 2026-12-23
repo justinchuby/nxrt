@@ -1164,6 +1164,14 @@ The binding check runs before fork. A partial final page uses copy-on-write.
 Additional readers consume that same successor without appending twice.
 Only the explicit export via `materialize_sequence` gathers a full history.
 
+The [page table](../../crates/nxrt-kv/src/page_table.rs) borrows the source
+and destination together after allocation. A split copies one full physical
+page, even when only three rows in a 16-row page are live. With a spare
+slot, reserve one temporary snapshot for restoring that slot on failure.
+The read-only source needs no extra copy. If the pool must grow or evict
+a page, budget the replacement, displaced storage and migration separately.
+These are pool payload charges. They exclude allocator and provider scratch.
+
 A mask belongs to a read. It never changes the stored history. For
 example, after two cached rows the next append gives three positions.
 Two readers can share the same query or mask port. Supply each named

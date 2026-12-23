@@ -880,27 +880,7 @@ impl PagedKvCache {
                         needed: 1,
                         available: self.page_table.free_count(Device::Gpu(0)),
                     })?;
-            let old_storage = {
-                let old = self
-                    .page_table
-                    .pages
-                    .get(&page_id)
-                    .ok_or(KvError::PageNotFound(page_id))?;
-                (old.clone_physical_store(), old.filled)
-            };
-            let copy_result = {
-                let new_page = self
-                    .page_table
-                    .pages
-                    .get_mut(&new_page_id)
-                    .ok_or(KvError::PageNotFound(new_page_id))?;
-                let result = new_page.copy_physical_store_from(old_storage.0.as_ref());
-                if result.is_ok() {
-                    new_page.filled = old_storage.1;
-                }
-                result
-            };
-            if let Err(copy_error) = copy_result {
+            if let Err(copy_error) = self.page_table.copy_page_for_write(page_id, new_page_id) {
                 self.page_table
                     .rollback_allocation(&mut checkpoint, new_page_id)?;
                 return Err(copy_error);
@@ -1535,13 +1515,14 @@ mod tests {
                 self.ledger.used(nxrt_memory_api::Tier::Host),
                 Ordering::Relaxed,
             );
+            // Simulate a backend that reports failure after writing the bytes.
+            target.copy_from_host(self.host_view().unwrap())?;
             if self.fail_copy.load(Ordering::Relaxed) {
                 return Err(KvError::PageStoreCopyUnsupported {
                     from: self.residency,
                     to: target.residency(),
                 });
             }
-            target.copy_from_host(self.host_view().unwrap())?;
             Ok(self.allocated_bytes())
         }
 
@@ -2573,7 +2554,8 @@ mod tests {
         let quant = KvQuantConfig::homogeneous(KvDType::F32, 1);
         let pool_bytes = PageTable::planned_pool_bytes(2, 2, &layer_configs, Some(&quant));
         let page_bytes = pool_bytes / 2;
-        let ledger = LeaseLedger::new(0, pool_bytes + page_bytes * 2, 0);
+        // Permit only the reusable destination's rollback snapshot.
+        let ledger = LeaseLedger::new(0, pool_bytes + page_bytes, 0);
         let governor = LedgerGovernor::new(Arc::clone(&ledger));
         let mut cache = PagedKvCache::new_leased(
             2,
@@ -2623,7 +2605,7 @@ mod tests {
     }
 
     #[test]
-    fn cow_lease_covers_both_snapshots_and_outlives_them_on_success() {
+    fn cow_borrows_the_source_with_only_one_rollback_page_of_headroom() {
         use nxrt_memory_api::Tier;
 
         let (mut cache, forked, ledger, baseline, observed_copy, observed_drop) =
@@ -2634,28 +2616,83 @@ mod tests {
                 &borrowed_layers(&small_layers([5.0, 6.0, 7.0, 8.0])),
             )
             .unwrap();
-        assert_eq!(observed_copy.load(Ordering::Relaxed), baseline * 2);
-        assert_eq!(observed_drop.load(Ordering::Relaxed), baseline * 2);
+        assert_eq!(
+            observed_copy.load(Ordering::Relaxed),
+            baseline + baseline / 2
+        );
+        assert_eq!(observed_drop.load(Ordering::Relaxed), 0);
         assert_eq!(cache.pool_lease_bytes(), Some(baseline));
         assert_eq!(ledger.used(Tier::Host), baseline);
     }
 
     #[test]
-    fn cow_failure_keeps_lease_until_snapshots_drop_then_returns_to_baseline() {
+    fn cow_holds_credit_until_the_displaced_free_page_snapshot_drops() {
+        use nxrt_memory_api::Tier;
+        let (mut cache, forked, ledger, baseline, _, observed_drop) = governed_tracked_cow(false);
+        // Route the free destination through the tracking factory as well.
+        let target = cache.page_table.allocate(Device::Gpu(0)).unwrap();
+        cache
+            .page_table
+            .migrate_page(target, Device::Gpu(1))
+            .unwrap();
+        cache
+            .page_table
+            .migrate_page(target, Device::Gpu(0))
+            .unwrap();
+        cache.page_table.free(target);
+        assert_eq!(observed_drop.load(Ordering::Relaxed), 0);
+        cache
+            .append_token_kv(forked, &borrowed_layers(&small_layers([5., 6., 7., 8.])))
+            .unwrap();
+        assert_eq!(cache.page_table.get_sequence(forked).unwrap(), &[target]);
+        assert_eq!(
+            observed_drop.load(Ordering::Relaxed),
+            baseline + baseline / 2
+        );
+        assert_eq!(ledger.used(Tier::Host), baseline);
+        let full = cache.materialize_sequence(forked).unwrap();
+        assert_eq!(full.layers[0].key, [1., 2., 3., 4., 5., 6., 7., 8.]);
+        assert_eq!(
+            full.layers[0].value,
+            [11., 12., 13., 14., 15., 16., 17., 18.]
+        );
+    }
+
+    #[test]
+    fn failed_cow_keeps_the_borrowed_source_and_releases_rollback_credit() {
         use nxrt_memory_api::Tier;
 
         let (mut cache, forked, ledger, baseline, observed_copy, observed_drop) =
             governed_tracked_cow(true);
-        assert!(
-            cache
-                .append_token_kv(
-                    forked,
-                    &borrowed_layers(&small_layers([5.0, 6.0, 7.0, 8.0])),
-                )
-                .is_err()
+        let shared = cache.page_table.get_sequence(forked).unwrap()[0];
+        let free = *cache
+            .page_table
+            .pages
+            .keys()
+            .find(|&&p| p != shared)
+            .unwrap();
+        let generation = cache.page_table.pages[&free].allocation_generation();
+        assert!(matches!(
+            cache.append_token_kv(
+                forked,
+                &borrowed_layers(&small_layers([5.0, 6.0, 7.0, 8.0])),
+            ),
+            Err(KvError::PageStoreCopyUnsupported { .. })
+        ));
+        let restored = &cache.page_table.pages[&free];
+        assert_eq!(restored.allocation_generation(), generation);
+        assert_eq!(restored.ref_count, 0);
+        assert!(restored.host_view().unwrap().data.iter().all(|&x| x == 0.));
+        assert_eq!(cache.page_table.pages[&shared].ref_count, 2);
+        assert_eq!(
+            cache.materialize_sequence(forked).unwrap().layers[0].key,
+            [1., 2., 3., 4.]
         );
-        assert_eq!(observed_copy.load(Ordering::Relaxed), baseline * 2);
-        assert_eq!(observed_drop.load(Ordering::Relaxed), baseline * 2);
+        assert_eq!(
+            observed_copy.load(Ordering::Relaxed),
+            baseline + baseline / 2
+        );
+        assert_eq!(observed_drop.load(Ordering::Relaxed), 0);
         assert_eq!(ledger.used(Tier::Host), baseline);
         assert_eq!(cache.len(forked).unwrap(), 1);
     }
@@ -2666,7 +2703,7 @@ mod tests {
 
         let (mut cache, forked, ledger, baseline, observed_copy, observed_drop) =
             governed_tracked_cow(false);
-        ledger.set_limit(Tier::Host, baseline);
+        ledger.set_limit(Tier::Host, baseline + baseline / 2 - 1);
 
         assert!(matches!(
             cache.append_token_kv(
