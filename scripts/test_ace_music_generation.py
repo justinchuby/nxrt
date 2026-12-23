@@ -1810,6 +1810,47 @@ class DraftGraphTest(FloatWorkflowTest):
                 np.testing.assert_array_equal(support[:-1, 0], [local_id] * 3)
                 np.testing.assert_array_equal(probs[:, 0], [1, 1, 1, 0])
 
+            # Compare compact proposals to the unrestricted scorer with
+            # a mask outside the codebook and anchors at both boundaries.
+            for stops in ((), (1, 3)):
+                baseline = []
+                for compact in (False, True):
+                    draft.export_graphs(
+                        directory, dict(cfg, mask_token_id=10), taps, slice(4, 9), 16, tensor,
+                        sample=greedy, sample_history=0, stop_rows=stops,
+                        stop_sample=greedy_stop if stops else None, music_only_proposals=compact,
+                    )
+                    start = (1 if stops else 4) if compact else 0
+                    stage = "features" if stops else "propose"
+                    graph = ir.load(Path(directory) / f"draft_{stage}.onnx").graph
+                    np.testing.assert_array_equal(
+                        graph.initializers["embed_tokens.weight"].const_value.numpy(), w["embed_tokens"][start:]
+                    )
+                    for head in (("draft_propose", "stop_draft_propose") if stops else ("draft_propose",)):
+                        graph = ir.load(Path(directory) / f"{head}.onnx").graph
+                        end = 9 if compact else 11
+                        np.testing.assert_array_equal(
+                            graph.initializers["markov_head.markov_w1.weight"].const_value.numpy(),
+                            w["markov_head.markov_w1"][start:end],
+                        )
+                    results = []
+                    for token in (4, 8):
+                        anchor = np.array([[token]], np.int64)
+                        inputs = history
+                        if stops:
+                            features, = run("features", **history, anchor=anchor)
+                            results.append(features)
+                            inputs = {"features": features}
+                        for head in (("propose", "propose_stop") if stops else ("propose",)):
+                            results.extend(run(
+                                head, **inputs, anchor=anchor, index=np.array([1], np.int64),
+                                codes=np.zeros(5, np.int64), draws=np.zeros(5, np.float32),
+                            ))
+                    if compact:
+                        for got, want in zip(results, baseline, strict=True):
+                            np.testing.assert_array_equal(got, want)
+                    baseline = results
+
             angles = np.arange(16, dtype=np.float32)[:, None]
             for dtype in (ir.DataType.FLOAT16, ir.DataType.BFLOAT16):
                 def low_precision(name, rows, dtype=dtype):
