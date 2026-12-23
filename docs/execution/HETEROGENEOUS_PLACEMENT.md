@@ -19,8 +19,21 @@ provider for session-level grants. It reads the legalized graph and canonical
 weights from the mixed plan. No empty CPU graph is compiled. Native statistics
 and workspace diagnostics come from real regions. Their local value IDs are
 private, so the primary-buffer visitor does not report them as source values.
-A persistent binding can target an individual Host region. Operations that
-require one capture owner for the whole graph reject mixed plans before dispatch.
+A persistent binding can target an individual Host region.
+
+A routed plan keeps recordings on the thread that owns the execution lane.
+This also applies to a single opaque Device region. On a healthy routed plan,
+`try_capture_with_device_bindings` returns a graph-level `NotCapturable` before
+running the step. Callers may execute once with the same inputs and bindings
+or retain an `execution_lane` for region replay. Calling `replay_device_graph`
+without an installed graph is an error. A `false` replay result would mean
+the step already ran.
+
+Session capture and reset first resolve outstanding transfers and Native
+validation and check for failed Device fences without opening a stream.
+A completion error blocks the retry. A clean routed reset returns `false`
+because there is no session recording to retire. To retire one region
+recording, call `retire_fixed_sequence_capture` on its lane.
 
 When a mixed plan needs a compiled Host fallback, the session either uses
 the configured provider's compiler or asks it for a compiling fork of the

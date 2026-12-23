@@ -726,6 +726,18 @@ impl PreparedDeviceInvocation {
         &self.kernel
     }
 
+    /// Check for a failed fence without opening a new stream or reserving
+    /// the runtime. A healthy snapshot grants no permission to submit work.
+    pub fn ensure_not_quarantined(&self) -> Result<()> {
+        self.kernel
+            .shared
+            .runtime
+            .device
+            .as_ref()
+            .expect("prepared Device runtime")
+            .ensure_not_quarantined()
+    }
+
     /// Open an explicit submission stream for this exact strict Device runtime.
     pub fn open_device_stream(&self) -> Result<super::PluginDeviceStream> {
         self.try_open_device_stream()?.ok_or_else(|| {

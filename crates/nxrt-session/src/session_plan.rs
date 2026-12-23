@@ -453,18 +453,28 @@ impl SessionPlan {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceGraphCaptureResult> {
-        let exec = self.require_persistent_mut("mixed-provider device-graph capture")?;
-        Ok(exec.try_capture_with_device_bindings(inputs, bindings)?)
+        if let Some((routes, native)) = self.routed_mut() {
+            routes.finish_graph_boundary(native)?;
+            return Ok(DeviceGraphCaptureResult::NotCapturable(
+                routes.capture_decline(),
+            ));
+        }
+        Ok(self.native[0].try_capture_with_device_bindings(inputs, bindings)?)
     }
 
     pub(crate) fn replay_device_graph(&mut self, bindings: &mut [DeviceIoBinding]) -> Result<bool> {
-        let exec = self.require_persistent_mut("mixed-provider device-graph replay")?;
+        let exec = self.require_selected_mut(|| SessionError::HeterogeneousExecutionUnsupported {
+            placement_summary: "No session graph is installed for this routed plan. Run with current feeds and bindings on its execution lane or execute eagerly".into(),
+        })?;
         Ok(exec.replay_device_graph(bindings)?)
     }
 
     pub(crate) fn reset_device_graph(&mut self) -> Result<bool> {
-        let exec = self.require_persistent_mut("mixed-provider device-graph reset")?;
-        Ok(exec.reset_device_graph()?)
+        if let Some((routes, native)) = self.routed_mut() {
+            routes.finish_graph_boundary(native)?;
+            return Ok(false);
+        }
+        Ok(self.native[0].reset_device_graph()?)
     }
 }
 

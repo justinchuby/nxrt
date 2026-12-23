@@ -393,6 +393,15 @@ impl DispatchScratch {
 pub(super) struct DispatchReservation<'a>(Option<&'a DeviceBoundary>);
 
 impl DeviceBoundary {
+    pub(in crate::abi) fn ensure_not_quarantined(&self) -> Result<()> {
+        if *self.try_transaction()? == DeviceTransaction::Quarantined {
+            return Err(kernel_error(
+                "Device runtime is Quarantined after an unproven fence. Discard the candidate and restore a checkpoint on a healthy runtime",
+            ));
+        }
+        Ok(())
+    }
+
     fn try_transaction(&self) -> Result<std::sync::MutexGuard<'_, DeviceTransaction>> {
         self.transaction.try_lock().map_err(|error| match error {
             std::sync::TryLockError::WouldBlock => kernel_error(
@@ -771,12 +780,7 @@ impl PluginDeviceStream {
     /// This grants no permission to submit, transfer or recycle storage.
     pub fn ensure_not_quarantined(&self) -> Result<()> {
         let boundary = self.stream.runtime.device.as_ref().expect("Device stream");
-        if *boundary.try_transaction()? == DeviceTransaction::Quarantined {
-            return Err(kernel_error(
-                "Device runtime is Quarantined after an unproven fence. Discard the candidate and restore a checkpoint on a healthy runtime",
-            ));
-        }
-        Ok(())
+        boundary.ensure_not_quarantined()
     }
 
     /// True only for streams backed by the same live plugin runtime.

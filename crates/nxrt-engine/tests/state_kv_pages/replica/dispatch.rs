@@ -257,6 +257,68 @@ fn metal_reads_changed_pages_through_persistent_host_bindings() -> anyhow::Resul
 }
 
 #[test]
+fn routed_reader_keeps_bound_pages_after_capture_declines() -> anyhow::Result<()> {
+    check_routed_reader(InferenceSession::builder().execution_provider(Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?,
+    )))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin with compiled Host regions"]
+fn metal_routed_reader_keeps_bound_pages_after_capture_declines() -> anyhow::Result<()> {
+    check_routed_reader(InferenceSession::builder().execution_provider(metal()?))
+}
+
+fn check_routed_reader(builder: nxrt_session::SessionBuilder) -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let a = store.start()?;
+    append(&cpu, &a, 1.)?;
+    let b = a.pin()?.fork();
+    let graph = fixture_with_geometry(64, 2)?;
+    let proof = KvRowRegion::probe(&graph, fixture_binding(&graph, 64)).unwrap();
+    #[expect(
+        clippy::result_large_err,
+        reason = "The admission callback must return the session's public error type"
+    )]
+    let mut reader = store.compile_bound_rows(
+        LAYOUT,
+        proof,
+        builder.compiled_host_placement(|_| Ok(true)),
+        1024,
+        true,
+    )?;
+    // The two queries warm and attempt capture on the first batch. The
+    // second batch must still read the same committed prefix after rollback.
+    for value in [3., 9.] {
+        let rows = [
+            ("q", &[0.; 4][..]),
+            ("q2", &[0.; 4]),
+            ("k", &[value, 1.]),
+            ("v", &[value, -value]),
+        ];
+        let feed = KvRowInputs::unmasked(&rows);
+        let (steps, _) = reader.stage(vec![(reserve(&a), feed), (reserve(&b), feed)])?;
+        let mean = (1. + value) / 2.;
+        for step in steps {
+            assert_eq!(
+                step.contexts(),
+                [
+                    vec![mean, -mean, mean, -mean],
+                    vec![mean, -mean, mean, -mean]
+                ]
+            );
+        }
+        let decline = reader
+            .capture_decline()
+            .expect("expected a routed capture decline");
+        assert!(decline.contains("per-call binding"), "{decline}");
+        assert_eq!(reader.captured_segments(), 0);
+        assert_eq!(store.live_page_counts()?, (1, 0));
+    }
+    Ok(())
+}
+
+#[test]
 fn second_reader_failure_retires_both_private_forks_and_allows_retry() -> anyhow::Result<()> {
     exercise_failure(false)?;
     exercise_failure(true)

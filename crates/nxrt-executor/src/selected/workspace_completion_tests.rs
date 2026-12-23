@@ -401,6 +401,26 @@ fn read_derived_bytes_into_consumes_validation_and_rejects_mismatched_provider()
 }
 
 #[test]
+fn region_capture_syncs_only_pending_validations_and_surfaces_failed_reads() {
+    let (mut executor, ep, _, _) = completed_workspace_fixture(true);
+    ep.completion_observation_enabled.store(true, Ordering::Relaxed);
+    let mut bindings = bindings(&mut executor);
+    assert!(!executor.finish_pending_device_validation().unwrap());
+    executor.run_with_device_bindings(&[], &mut bindings).unwrap();
+    assert!(executor.finish_pending_device_validation().unwrap());
+    assert!(!executor.finish_pending_device_validation().unwrap());
+    executor.run_with_device_bindings(&[], &mut bindings).unwrap();
+    bindings[1].read_bytes().unwrap();
+    assert!(!executor.finish_pending_device_validation().unwrap());
+    ep.fail_next.store(true, Ordering::Relaxed);
+    executor.run_with_device_bindings(&[], &mut bindings).unwrap();
+    assert!(bindings[1].read_bytes().is_err());
+    let error = executor.finish_pending_device_validation().unwrap_err();
+    assert!(error.to_string().contains("0x40"), "{error}");
+    assert!(!executor.finish_pending_device_validation().unwrap());
+}
+
+#[test]
 fn reset_device_graph_refreshes_clean_completion_and_skips_idle_validation_boundary() {
     let (mut executor, ep, _, _) = completed_workspace_fixture(true);
     ep.completion_observation_enabled
