@@ -9,7 +9,7 @@ mod plan;
 mod projection;
 mod recognize;
 mod rows;
-pub use conv::ConvRegion;
+pub use conv::{ConvChainPlan, ConvRegion, ConvStage};
 pub use fixed_prefix::lower_fixed_attention_prefix;
 pub use plan::{Binding, KvPlan};
 pub use recognize::{KvFeedback, recognize_kv};

@@ -3,7 +3,7 @@
 use super::{Result, SessionError, rejected};
 use nxrt_ep_api::{
     ExecutionProvider,
-    state_region::{StateKernel, StateRegion, StateSupport},
+    state_region::{StateCompiler, StateKernel, StateRegion, StateSupport},
 };
 use nxrt_ir::DeviceId;
 use std::sync::Arc;
@@ -17,9 +17,9 @@ pub struct StateDecline {
 
 /// Only a successful selection with no program permits tensor fallback.
 /// A compile error must be surfaced even when a later EP could run the graph.
-pub struct StateSelection<R: StateRegion> {
+pub struct StateSelection<P> {
     pub declines: Vec<StateDecline>,
-    pub program: Option<StateProgram<R>>,
+    pub program: Option<P>,
 }
 
 pub struct StateProgram<R: StateRegion> {
@@ -30,39 +30,40 @@ pub struct StateProgram<R: StateRegion> {
     kernel: Box<dyn StateKernel<R>>,
 }
 
-impl<R: StateRegion> StateProgram<R> {
-    /// Probe in the caller's placement order. Every offer covers all nodes,
-    /// guards, ordered exports and recovery semantics of the typed profile.
-    pub fn select(region: R, providers: &[&dyn ExecutionProvider]) -> Result<StateSelection<R>> {
+struct Offer<'a, R: StateRegion> {
+    compiler: &'a dyn StateCompiler<R>,
+    provider: String,
+    device: DeviceId,
+}
+
+impl<'a, R: StateRegion> Offer<'a, R> {
+    /// No compilation before one provider accepts every stage.
+    fn probe(regions: &[R], providers: &[&'a dyn ExecutionProvider]) -> StateSelection<Self> {
         let mut declines = Vec::new();
         for &ep in providers {
             let provider = ep.name().to_owned();
             let device = ep.device_id();
             let reason = match R::compiler(ep) {
                 None => "no compiler for this state profile",
-                Some(compiler) => match compiler.probe(&region) {
-                    StateSupport::Decline(reason) => reason,
-                    StateSupport::Whole => {
-                        let region = Arc::new(region);
-                        let kernel = compiler.compile(&region).map_err(|source| {
-                            SessionError::StateProvider {
-                                profile: R::PROFILE,
-                                phase: "compile",
-                                provider: provider.clone(),
-                                source,
-                            }
-                        })?;
-                        return Ok(StateSelection {
+                Some(compiler) => {
+                    let decline = regions
+                        .iter()
+                        .find_map(|region| match compiler.probe(region) {
+                            StateSupport::Whole => None,
+                            StateSupport::Decline(reason) => Some(reason),
+                        });
+                    let Some(reason) = decline else {
+                        return StateSelection {
                             declines,
                             program: Some(Self {
-                                region,
+                                compiler,
                                 provider,
                                 device,
-                                kernel,
                             }),
-                        });
-                    }
-                },
+                        };
+                    };
+                    reason
+                }
             };
             declines.push(StateDecline {
                 provider,
@@ -70,10 +71,58 @@ impl<R: StateRegion> StateProgram<R> {
                 reason,
             });
         }
-        Ok(StateSelection {
+        StateSelection {
             declines,
             program: None,
+        }
+    }
+
+    fn compile(&self, region: R) -> Result<StateProgram<R>> {
+        let region = Arc::new(region);
+        let kernel =
+            self.compiler
+                .compile(&region)
+                .map_err(|source| SessionError::StateProvider {
+                    profile: R::PROFILE,
+                    phase: "compile",
+                    provider: self.provider.clone(),
+                    source,
+                })?;
+        Ok(StateProgram {
+            region,
+            kernel,
+            provider: self.provider.clone(),
+            device: self.device,
         })
+    }
+}
+
+impl<R: StateRegion> StateProgram<R> {
+    /// Probe in the caller's placement order. Every offer covers all nodes,
+    /// guards, ordered exports and recovery semantics of the typed profile.
+    pub fn select(region: R, providers: &[&dyn ExecutionProvider]) -> Result<StateSelection<Self>> {
+        let StateSelection { declines, program } =
+            Offer::probe(std::slice::from_ref(&region), providers);
+        Ok(StateSelection {
+            declines,
+            program: program.map(|offer| offer.compile(region)).transpose()?,
+        })
+    }
+
+    pub(super) fn select_all(
+        regions: Vec<R>,
+        providers: &[&dyn ExecutionProvider],
+    ) -> Result<StateSelection<Vec<Self>>> {
+        let StateSelection { declines, program } = Offer::probe(&regions, providers);
+        let program = program
+            .map(|offer| {
+                regions
+                    .into_iter()
+                    .map(|r| offer.compile(r))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        Ok(StateSelection { declines, program })
     }
 
     pub fn region(&self) -> &R {
@@ -115,3 +164,6 @@ impl<R: StateRegion> StateProgram<R> {
 
 #[cfg(test)]
 mod conv;
+
+#[cfg(test)]
+mod selection;
