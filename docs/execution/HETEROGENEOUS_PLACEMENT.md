@@ -97,6 +97,12 @@ cover cannot enlist Host regions during the ordered
 probe. A whole-graph assignment from the planner is binding. Only the assigned
 provider may offer a private Host root or use the existing whole-provider path;
 failure to cover the graph does not authorize another provider.
+An eligible exclusive Host assignment without extra pins or a finite budget
+can keep a complete set of declared regions instead of probing standalone ops.
+The session compiles those same offers against their original source and
+initializer store; compute estimates remain unknown rather than per-node guesses.
+Assignments with EPContext cache or export configuration keep their existing
+placement and export path.
 Compiled EPContext artifacts are restored on the primary and do not participate
 in ordered selection. The loader still uses the primary EP to decide which
 model-local calls to retain for fusion; secondary-only function retention is

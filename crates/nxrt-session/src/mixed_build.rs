@@ -80,7 +80,7 @@ pub(super) fn try_build_ordered_host_cover(
     let mut providers = slots.to_vec();
     let compile_fallback = || compiled_host_fallback(cpu, weights, limits);
     let plan = match crate::hetero::plan_ordered_host_cover(
-        graph,
+        crate::hetero::HostCoverSource::Borrowed(graph),
         &mut providers,
         weights,
         limits,
@@ -148,7 +148,14 @@ pub(super) fn try_build_homogeneous_host_cover(
     let path = selected.model_path.as_deref();
     let mut providers = [provider];
     let plan = if ordered {
-        crate::hetero::plan_ordered_host_cover(graph, &mut providers, weights, limits, path, None)
+        crate::hetero::plan_ordered_host_cover(
+            crate::hetero::HostCoverSource::Borrowed(graph),
+            &mut providers,
+            weights,
+            limits,
+            path,
+            None,
+        )
     } else {
         crate::hetero::plan_automatic_host_split(graph, &providers, weights, limits, path)
     };
@@ -176,7 +183,7 @@ pub(super) fn try_build_homogeneous_host_cover(
     clippy::too_many_arguments,
     reason = "Host cover construction retains the caller's preparation and original fallback"
 )]
-fn build_host_candidate(
+pub(super) fn build_host_candidate(
     plan: HeterogeneousPlan,
     graph: &Graph,
     weights: &Arc<WeightStore>,
