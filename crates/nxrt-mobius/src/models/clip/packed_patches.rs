@@ -24,6 +24,21 @@ pub struct PackedPatchTower {
 
 impl PackedPatchTower {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        graph.set_name("packed_patch_vision");
+        let (hidden, pooled) = self.encode_images(&mut graph)?;
+        graph.output("last_hidden_state", &hidden)?;
+        if let Some(pooled) = pooled {
+            graph.output("pooler_output", &pooled)?;
+        }
+        graph.finish()
+    }
+
+    pub(super) fn pooler_width(&self) -> Option<usize> {
+        self.pooler.as_ref().map(ProbePool::width)
+    }
+
+    pub(super) fn encode_images(&self, graph: &mut GraphBuilder) -> Result<(Value, Option<Value>)> {
         let patch = self.encoder.linear(&self.patches)?;
         let positions = self.encoder.parameter(&self.positions)?;
         let [rows, hidden] = positions.binding().logical_shape.as_slice() else {
@@ -47,8 +62,6 @@ impl PackedPatchTower {
                 ),
             ));
         }
-        let mut graph = GraphBuilder::new(limits);
-        graph.set_name("packed_patch_vision");
         let batch = graph.symbol("images")?;
         let length = graph.symbol("patches")?;
         let pixels = graph.input(
@@ -79,11 +92,7 @@ impl PackedPatchTower {
             .as_ref()
             .map(|p| p.encode(&mut op, &hidden, Some(&visibility)))
             .transpose()?;
-        graph.output("last_hidden_state", &hidden)?;
-        if let Some(pooled) = pooled {
-            graph.output("pooler_output", &pooled)?;
-        }
-        graph.finish()
+        Ok((hidden, pooled))
     }
 }
 

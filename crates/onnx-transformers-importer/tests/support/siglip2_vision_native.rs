@@ -1,9 +1,11 @@
 use super::{
-    Admission, HIDDEN, LAYERS, Weights, linear, norm, reference_blocks_with_layout,
-    siglip_classifier, tanh_gelu, write_mapped_checkpoint,
+    Admission, HIDDEN, LAYERS, Weights, clip_text, linear, norm, reference_blocks_with_layout,
+    siglip_classifier, siglip_joint, siglip_text, tanh_gelu, write_mapped_checkpoint,
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use onnx_transformers_importer::{ImportOptions, import_siglip2_vision_checkpoint};
+use onnx_transformers_importer::{
+    ImportOptions, SiglipVisionInput, import_siglip_checkpoint, import_siglip2_vision_checkpoint,
+};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
 
@@ -281,6 +283,172 @@ fn naflex_vision_rejects_non_square_position_table_geometry() {
     };
     assert!(
         format!("{err:#}").contains("square position table"),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn naflex_joint_scores_masked_grids_against_an_independent_text_batch() {
+    let root = tempfile::tempdir().unwrap();
+    let text = siglip_text::fixture(HIDDEN);
+    let vision = fixture(true);
+    let mut config = config(true, true);
+    let mut text_config = siglip_text::config(false);
+    text_config["architectures"] = Value::Null;
+    text_config["model_type"] = json!("siglip2_text_model");
+    config["text_config"] = text_config;
+    let scale = 0.9f32;
+    let bias = -0.83;
+    siglip_joint::write(
+        root.path(),
+        &text,
+        &vision,
+        &config,
+        &[
+            ("logit_scale", &[1], &[scale]),
+            ("logit_bias", &[1], &[bias]),
+        ],
+    );
+    let model =
+        import_siglip_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+            .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(
+        model.vision_input,
+        SiglipVisionInput::PackedPatches {
+            patch_size: 2,
+            position_grid_side: 3
+        }
+    );
+    assert_eq!(model.graph.opset_import(""), Some(29));
+    assert!(
+        model
+            .graph
+            .nodes()
+            .values()
+            .all(|node| node.is_default_domain())
+    );
+    assert_eq!(model.projected_width, HIDDEN);
+    for (name, value) in [("logit_scale", scale), ("logit_bias", bias)] {
+        let initializer = model.weights.named_initializer(name).unwrap();
+        assert_eq!(initializer.weight().dims(), [1]);
+        assert_eq!(
+            model.weights.bytes(initializer.weight()).unwrap(),
+            value.to_le_bytes()
+        );
+    }
+
+    let ids = [[9, 3, 5, 0, 0], [1, 5, 9, 3, 8], [2, 4, 8, 1, 5]];
+    let keep = [[1, 1, 1, 0, 0], [1, 0, 1, 1, 1], [1, 1, 1, 1, 0]];
+    let shapes = [[1, 4], [2, 2]];
+    let masks = [[1, 0, 1, 1, 0, 0], [1, 1, 1, 1, 0, 0]];
+    let pixels: Vec<_> = (0..2 * TOKENS * PATCH_WIDTH)
+        .map(|i| ((i * 11) % 31) as f32 * 0.08 - 0.9)
+        .collect();
+    let normalize = |mut row: Vec<f32>| {
+        let norm = row.iter().map(|x| x * x).sum::<f32>().sqrt();
+        row.iter_mut().for_each(|x| *x /= norm);
+        row
+    };
+    let texts: Vec<_> = ids
+        .iter()
+        .zip(keep)
+        .map(|(ids, keep)| {
+            let rows = clip_text::reference_with_attention(&text, ids, &keep, false, tanh_gelu);
+            normalize(linear(&text, "head", rows.last().unwrap()))
+        })
+        .collect();
+    let images: Vec<_> = pixels
+        .chunks_exact(TOKENS * PATCH_WIDTH)
+        .zip(shapes)
+        .zip(masks)
+        .map(|((img, shape), mask)| {
+            let rows = reference(&vision, img, shape, &mask);
+            normalize(siglip_classifier::reference_probe_with_mask(
+                &vision, &rows, &mask,
+            ))
+        })
+        .collect();
+    let mut per_text = Vec::new();
+    let mut per_image = vec![0.; images.len() * texts.len()];
+    for (t, text) in texts.iter().enumerate() {
+        for (i, image) in images.iter().enumerate() {
+            let score =
+                text.iter().zip(image).map(|(a, b)| a * b).sum::<f32>() * scale.exp() + bias;
+            per_text.push(score);
+            per_image[i * texts.len() + t] = score;
+        }
+    }
+    let expected = [
+        per_image,
+        per_text,
+        texts.into_iter().flatten().collect(),
+        images.into_iter().flatten().collect(),
+    ];
+    let ids = Tensor::from_i64(&[3, 5], ids.as_flattened()).unwrap();
+    let keep = Tensor::from_i64(&[3, 5], keep.as_flattened()).unwrap();
+    let pixels = Tensor::from_f32(&[2, TOKENS, PATCH_WIDTH], &pixels).unwrap();
+    let masks = Tensor::from_i64(&[2, TOKENS], masks.as_flattened()).unwrap();
+    let shapes = Tensor::from_i64(&[2, 2], &[1, 4, 2, 2]).unwrap();
+    for opt in ["none", "all"] {
+        let mut session = InferenceSession::builder()
+            .model_graph(model.graph.clone(), model.weights.clone())
+            .device(DevicePreference::Cpu)
+            .option("optimization", opt)
+            .build()
+            .unwrap();
+        assert_eq!(
+            session
+                .outputs()
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "logits_per_image",
+                "logits_per_text",
+                "text_embeds",
+                "image_embeds"
+            ]
+        );
+        let outputs = session
+            .run(&[
+                ("input_ids", &ids),
+                ("attention_mask", &keep),
+                ("pixel_values", &pixels),
+                ("pixel_attention_mask", &masks),
+                ("spatial_shapes", &shapes),
+            ])
+            .unwrap();
+        for ((tensor, shape), expected) in outputs
+            .iter()
+            .zip([[2, 3], [3, 2], [3, HIDDEN], [2, HIDDEN]])
+            .zip(&expected)
+        {
+            assert_eq!(tensor.shape, shape);
+            let values = tensor.to_vec_f32();
+            assert_eq!(values.len(), expected.len());
+            for (i, (&a, &b)) in values.iter().zip(expected).enumerate() {
+                assert!((a - b).abs() < 5e-4, "{opt} [{i}]: Native={a} scalar={b}");
+            }
+        }
+    }
+}
+
+#[test]
+fn naflex_joint_requires_the_learned_probe_pooler() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("config.json"),
+        config(true, false).to_string(),
+    )
+    .unwrap();
+    let Err(err) =
+        import_siglip_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+    else {
+        panic!("paired NaFlex scoring cannot substitute arbitrary pooling");
+    };
+    assert!(format!("{err:#}").contains("vision_use_head"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("import_siglip2_vision_checkpoint"),
         "{err:#}"
     );
 }
