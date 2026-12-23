@@ -123,6 +123,7 @@ fn build_selected(
         ep,
         environment,
         SelectedBuildOptions {
+            preallocated_outputs: false,
             allow_weight_precomputation: true,
             pass_context: nxrt_ir::graph_rewrite::PassContext::new().with_required_only(),
             require_cuda,
@@ -132,7 +133,7 @@ fn build_selected(
             default_host_provider: Some(auto_detect_cpu_ep),
             child_compiler: child_policy(require_cuda, log_growing_symbols),
         },
-        |request| {
+        Some(&|request| {
             if require_cuda {
                 return Err(RuntimeError::Composition(Box::new(
                     nxrt_session::SessionError::HeterogeneousPlacementRequired {
@@ -147,6 +148,6 @@ fn build_selected(
                 }
                 None => auto_detect_cpu_ep(),
             }
-        },
+        }),
     )
 }

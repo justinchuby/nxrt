@@ -1,6 +1,11 @@
 use super::*;
 use nxrt_ep_api::resources::ExecutionResources;
 
+/// A placement candidate may consult its caller before switching providers.
+/// An assigned region has no authorizer and cannot reopen placement.
+pub type FallbackAuthorizer<'a> =
+    &'a dyn Fn(FallbackRequest<'_>) -> Result<Arc<dyn ExecutionProvider>>;
+
 pub struct FallbackRequest<'a> {
     pub before_provider_passes: &'a Graph,
     pub requested: &'a Arc<dyn ExecutionProvider>,
@@ -70,7 +75,7 @@ pub(super) fn prepare(
     artifact_transaction: &mut ArtifactBuildTransaction,
     environment: BuildEnvironment,
     options: SelectedBuildOptions,
-    authorize_fallback: impl FnOnce(FallbackRequest<'_>) -> Result<Arc<dyn ExecutionProvider>>,
+    authorize_fallback: Option<FallbackAuthorizer<'_>>,
 ) -> Result<PreparedProviderGraph> {
     let BuildEnvironment {
         load_limits,
@@ -150,7 +155,7 @@ fn place_graph(
     model_path: Option<&std::path::Path>,
     execution_resources: Option<&Arc<ExecutionResources>>,
     inherits_node_state: bool,
-    authorize_fallback: impl FnOnce(FallbackRequest<'_>) -> Result<Arc<dyn ExecutionProvider>>,
+    authorize_fallback: Option<FallbackAuthorizer<'_>>,
 ) -> Result<Option<ExecutionProviderFallbackReport>> {
     let &SelectedBuildOptions {
         require_cuda,
@@ -166,7 +171,9 @@ fn place_graph(
     let nodes_before_placement = graph.num_nodes();
     // Save the source before any provider-owned work, including weight
     // derivation. A fallback must see the same graph as the first provider.
-    let graph_before_ep_passes = (ep.device_type() == DeviceType::Cuda).then(|| graph.clone());
+    let graph_before_ep_passes = (authorize_fallback.is_some()
+        && ep.device_type() == DeviceType::Cuda)
+        .then(|| graph.clone());
     optimize_candidate(
         graph,
         ep.as_ref(),
@@ -227,17 +234,25 @@ fn place_graph(
     let ep_pass_nodes_after = graph.num_nodes();
     // Capacity rewrites must see the stabilized EP graph and remain subject to coverage checks.
     rewrite_kv_capacity_appends(graph, ep.as_ref());
-    let mut execution_provider_fallback_report = cuda_fallback_report(
-        graph,
-        ep.as_ref(),
-        artifact_transaction.scope(),
-        ordered_probe,
-        require_cuda,
-    )?;
+    // An assigned region goes straight to real scoped compilation. A
+    // speculative factory probe could publish a second set of artifacts.
+    let mut execution_provider_fallback_report = if authorize_fallback.is_some() {
+        cuda_fallback_report(
+            graph,
+            ep.as_ref(),
+            artifact_transaction.scope(),
+            ordered_probe,
+            require_cuda,
+        )?
+    } else {
+        None
+    };
     let fallback_declines = execution_provider_fallback_report
         .as_ref()
         .map_or(0, |report| report.declines.len());
-    if let Some(report) = &mut execution_provider_fallback_report {
+    if let (Some(authorize_fallback), Some(report)) =
+        (authorize_fallback, &mut execution_provider_fallback_report)
+    {
         let graph_before_ep_passes = graph_before_ep_passes.ok_or_else(|| {
             RuntimeError::Ep(EpError::KernelFailed(
                 "fallback requested without a source graph".into(),

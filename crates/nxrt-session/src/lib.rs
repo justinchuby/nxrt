@@ -280,6 +280,14 @@ mod error {
             source: nxrt_ep_api::EpError,
         },
 
+        #[error("provider '{provider}' failed to build {region}: {source}")]
+        RegionBuild {
+            provider: String,
+            region: String,
+            #[source]
+            source: nxrt_ep_api::EpError,
+        },
+
         #[error("the ordered provider cannot cover the whole graph: {reason}")]
         OrderedProviderDeclined { reason: String },
 
@@ -546,6 +554,11 @@ mod error {
         fn from(error: nxrt_executor::RuntimeError) -> Self {
             use nxrt_executor::RuntimeError as E;
             match error {
+                E::UnsupportedRegionBoundary { reason } => {
+                    Self::HeterogeneousExecutionUnsupported {
+                        placement_summary: reason,
+                    }
+                }
                 E::NodeExecutionStateInventory { node, source } => {
                     Self::NodeExecutionStateInventory { node, source }
                 }
