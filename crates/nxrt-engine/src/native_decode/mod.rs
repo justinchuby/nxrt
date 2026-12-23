@@ -134,7 +134,8 @@ pub use paged_state::{
     BoundPagedBatch, PagedBundle, PagedChunk, PagedChunkOutcome, PagedHistory, PagedKvSession,
     PagedKvStep, PagedKvStore, PagedLayerStep, PagedLayers, PagedReplica, PagedStepResult,
     PagedStoreBusy, PendingPagedChunk, PendingPagedLayers, PendingPagedStep, RecoveredPrefix,
-    ReplicaInput, ReplicaLayout, ReplicaView, ReplicaWrites, SparsePagedLayers, StagedKvStep,
+    ReplicaInput, ReplicaLayout, ReplicaRowSession, ReplicaView, ReplicaWrites, SparsePagedLayers,
+    StagedKvStep,
 };
 mod parameter_bindings;
 mod prefix_window;

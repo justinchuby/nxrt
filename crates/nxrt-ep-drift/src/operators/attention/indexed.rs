@@ -22,6 +22,7 @@ pub(super) struct Pages {
     pub count: i32,
     pub size: i32,
     pub columns: i32,
+    pub boolean_mask: bool,
 }
 
 impl Plan {
@@ -188,8 +189,14 @@ fn group(g: &Graph, n: &Node) -> Option<(Vec<NodeId>, Node)> {
         return None;
     }
     let mut inputs = vec![query, k.logical, v.logical];
+    let mut boolean_mask = false;
     if let Some(&Some(mask)) = n.inputs().get(3) {
-        inputs.push(shape(g, mask, DataType::Float32)?);
+        let dtype = g.value(mask).dtype();
+        if !matches!(dtype, DataType::Float32 | DataType::Bool) {
+            return None;
+        }
+        boolean_mask = dtype == DataType::Bool;
+        inputs.push(shape(g, mask, dtype)?);
         ports.push(mask);
     }
     let attention = spec.geometry(&inputs)?;
@@ -204,6 +211,7 @@ fn group(g: &Graph, n: &Node) -> Option<(Vec<NodeId>, Node)> {
         count: k.physical[0] as i32,
         size: k.physical[1] as i32,
         columns: table[1] as i32,
+        boolean_mask,
     };
     inputs[1] = k.physical;
     inputs[2] = v.physical;
@@ -409,6 +417,27 @@ mod tests {
     }
 
     #[test]
+    fn indexed_masks_distinguish_visibility_from_bias() {
+        for dtype in [DataType::Bool, DataType::Float32, DataType::Int32] {
+            let mut g = with_heads(2, 4);
+            let mask = g.create_value(dtype, static_shape([2, 1, 1, 6]));
+            g.add_input(mask);
+            let id = g.value(g.outputs()[0]).producer().unwrap();
+            let mut inputs = g.node(id).inputs().to_vec();
+            inputs.push(Some(mask));
+            g.set_node_inputs(id, inputs);
+            rewrite(&mut g);
+            if dtype == DataType::Int32 {
+                assert_eq!(g.node(id).op_type, "Attention");
+            } else {
+                assert_eq!(g.num_nodes(), 1);
+                let plan = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
+                assert_eq!(plan.pages.boolean_mask, dtype == DataType::Bool);
+            }
+        }
+    }
+
+    #[test]
     fn preserve_observable_or_unproven_reads() {
         for case in 0..7 {
             let mut g = graph();
@@ -464,6 +493,7 @@ mod tests {
             count: 3,
             size: 2,
             columns: 3,
+            boolean_mask: false,
         };
         let indices = [0, 1, 2, 0, 0, 1];
         assert_eq!(

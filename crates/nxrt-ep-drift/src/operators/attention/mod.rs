@@ -905,8 +905,15 @@ impl Kernel for AttentionKernel {
             sources.push(bind_float(index)?);
         }
         let mask_bias;
+        let visibility;
         if self.mask {
             let mask = input(3).ok_or_else(invalid)?;
+            if self
+                .pages
+                .is_some_and(|p| p.boolean_mask != (mask.dtype == DataType::Bool))
+            {
+                return Err(invalid());
+            }
             match mask.dtype {
                 DataType::Float32 => sources.push(bind_float(3)?),
                 DataType::Bool => {
@@ -917,11 +924,18 @@ impl Kernel for AttentionKernel {
                     // SAFETY: each element of the validated dense boolean view is one byte.
                     let values =
                         unsafe { std::slice::from_raw_parts(pointer, mask.shape.iter().product()) };
-                    mask_bias = values
-                        .iter()
-                        .map(|&value| if value == 0 { f32::NEG_INFINITY } else { 0.0 })
-                        .collect::<Vec<_>>();
-                    sources.push(mask_bias.as_ptr().cast());
+                    if self.pages.is_some() {
+                        // Skip masked keys before the dot product, even when
+                        // invisible rows contain non-finite data.
+                        visibility = values.iter().copied().map(i32::from).collect::<Vec<_>>();
+                        sources.push(visibility.as_ptr().cast());
+                    } else {
+                        mask_bias = values
+                            .iter()
+                            .map(|&value| if value == 0 { f32::NEG_INFINITY } else { 0.0 })
+                            .collect::<Vec<_>>();
+                        sources.push(mask_bias.as_ptr().cast());
+                    }
                 }
                 _ => return Err(invalid()),
             }
