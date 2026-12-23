@@ -110,8 +110,87 @@ pub(super) struct RegionBindings<'a> {
 
 #[derive(Default)]
 pub(super) struct HostBindings<'a> {
-    pub(super) regions: HashMap<usize, RegionBindings<'a>>,
+    // Allocate a slot only for regions the caller has actually bound.
+    // Slot membership alone never implies a dependency on caller storage.
+    slots: HashMap<usize, usize>,
+    groups: Vec<RegionBindings<'a>>,
     pub(super) bound: HashSet<ValueId>,
+}
+
+impl<'a> HostBindings<'a> {
+    fn group(&mut self, region: usize) -> &mut RegionBindings<'a> {
+        let slot = self.slots.entry(region).or_insert_with(|| {
+            self.groups.push(RegionBindings::default());
+            self.groups.len() - 1
+        });
+        &mut self.groups[*slot]
+    }
+
+    fn active_slot(&self, region: usize) -> Option<usize> {
+        let slot = *self.slots.get(&region)?;
+        let group = &self.groups[slot];
+        (!group.persistent.is_empty() || !group.loans.is_empty()).then_some(slot)
+    }
+
+    pub(super) fn has_bindings(&self, region: usize) -> bool {
+        self.active_slot(region).is_some()
+    }
+
+    pub(super) fn caller(
+        &mut self,
+        region: usize,
+    ) -> Option<(&HashSet<ValueId>, &mut RegionBindings<'a>)> {
+        let slot = self.active_slot(region)?;
+        Some((&self.bound, &mut self.groups[slot]))
+    }
+
+    #[cfg(test)]
+    pub(super) fn parked_groups(&self) -> Vec<(usize, usize, usize)> {
+        assert!(self.bound.is_empty());
+        assert_eq!(self.slots.len(), self.groups.len());
+        self.groups
+            .iter()
+            .map(|group| {
+                assert!(group.persistent.is_empty());
+                assert!(group.loans.is_empty());
+                assert!(group.order.is_empty());
+                (
+                    group.persistent.capacity(),
+                    group.loans.capacity(),
+                    group.order.capacity(),
+                )
+            })
+            .collect()
+    }
+
+    /// Drop loans and projections on success and on error. Rebuild the
+    /// borrowed vectors from empty iterators so no caller lifetime escapes.
+    fn recycle(mut self) -> HostBindings<'static> {
+        self.bound.clear();
+        let groups = self
+            .groups
+            .into_iter()
+            .map(|mut group| {
+                group.persistent.clear();
+                group.loans.clear();
+                group.order.clear();
+                RegionBindings {
+                    persistent: group
+                        .persistent
+                        .into_iter()
+                        .map(|_| unreachable!())
+                        .collect(),
+                    loans: group.loans,
+                    order: group.order,
+                }
+            })
+            .collect();
+        HostBindings {
+            slots: self.slots,
+            groups,
+            bound: self.bound,
+        }
+    }
 }
 
 impl crate::InferenceSession {
@@ -391,13 +470,9 @@ impl RegionRouting {
         &mut self,
         invoke: impl FnOnce(&mut Self, &mut HostBindings<'a>) -> Result<T>,
     ) -> Result<T> {
-        let mut plan = HostBindings {
-            bound: std::mem::take(&mut self.scratch_bound_ports),
-            regions: Default::default(),
-        };
+        let mut plan = std::mem::take(&mut self.scratch_bindings);
         let result = invoke(self, &mut plan);
-        plan.bound.clear();
-        self.scratch_bound_ports = plan.bound;
+        self.scratch_bindings = plan.recycle();
         result
     }
 
@@ -450,11 +525,7 @@ impl RegionRouting {
                 if let Some(tail) = tail {
                     port.project_tail(child, tail)?;
                 }
-                plan.regions
-                    .entry(route.region)
-                    .or_default()
-                    .persistent
-                    .push(port);
+                plan.group(route.region).persistent.push(port);
             }
             routes.dispatch_host_bindings(native, inputs, plan, lane)
         })
@@ -525,12 +596,19 @@ impl RegionRouting {
         use crate::WorkspacePreparationReport;
         // Reservation needs the exact admission checks, but no executor
         // consumes a projected port or borrows an address during this pass.
-        self.with_host_bindings(|routes, plan| {
-            for binding in bindings {
-                routes.claim_persistent(native, binding, None, &mut plan.bound)?;
-            }
-            routes.bind_inputs(RegionInputs::Tensors(inputs), |id| plan.bound.contains(&id))
-        })?;
+        let mut bound = std::mem::take(&mut self.scratch_bindings.bound);
+        let admission = bindings
+            .iter()
+            .try_for_each(|binding| {
+                self.claim_persistent(native, binding, None, &mut bound)?;
+                Ok(())
+            })
+            .and_then(|()| {
+                self.bind_inputs(RegionInputs::Tensors(inputs), |id| bound.contains(&id))
+            });
+        bound.clear();
+        self.scratch_bindings.bound = bound;
+        admission?;
         self.transfers.settle()?;
         let report = self.workspaces.prepare(native)?;
         let Some(first) = self.program.first_device else {
@@ -590,7 +668,7 @@ impl RegionRouting {
                     binding.shape(),
                 )?;
                 route.claim(&mut plan.bound, &routes.program.graph)?;
-                let group = plan.regions.entry(route.region).or_default();
+                let group = plan.group(route.region);
                 let regional = (
                     route.input.map(|port| port.local.to_string()),
                     route.output.expect("external output").local.to_string(),
@@ -604,7 +682,7 @@ impl RegionRouting {
             }
             let outputs = routes.dispatch_host_bindings(native, inputs, plan, lane)?;
             let mut stats = vec![DeviceBindingTransferStats::default(); external.len()];
-            for group in plan.regions.values() {
+            for group in &plan.groups {
                 for (&index, loan) in group.order.iter().zip(&group.loans) {
                     stats[index] = loan.transfer_stats();
                 }
