@@ -298,7 +298,7 @@ pub unsafe fn check(
                         lane.run_host_inputs(&[("x", input.borrow_host().unwrap())])
                             .unwrap()
                     };
-                    assert_eq!(lane.captured_device_pair_count(), 0);
+                    assert_eq!(lane.captured_device_sequence_count(), 0);
                     let [y, host, passthrough] = outputs.as_slice() else {
                         panic!("expected Device, Host, and passthrough outputs in source order");
                     };

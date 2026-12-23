@@ -680,27 +680,27 @@ pub struct SessionExecutionLane<'a> {
 }
 
 impl SessionExecutionLane<'_> {
-    /// Allow capture of eligible pairs with private ingress and graph outputs.
-    /// The plugin must separately admit ordered dispatch and capture. If it
-    /// declines capture, keep the certified bindings for ordinary dispatch.
-    pub fn enable_fixed_pair_capture(&mut self) -> Result<()> {
+    /// Allow capture of eligible ordered sequences with private ingress and
+    /// graph outputs. The plugin must separately admit ordered dispatch and
+    /// capture. If it declines capture, keep the bindings for ordinary dispatch.
+    pub fn enable_fixed_sequence_capture(&mut self) -> Result<()> {
         if !matches!(&*self.plan, crate::session_plan::SessionPlan::Mixed { execution, .. } if execution.first_device.is_some())
         {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary: "fixed-pair capture requires mixed Device regions; use try_capture_with_device_bindings for a single Device program".into(),
+                placement_summary: "fixed-sequence capture requires mixed Device regions; use try_capture_with_device_bindings for a single Device program".into(),
             });
         }
-        self.device.fixed_pairs.get_or_insert_with(HashMap::new);
+        self.device.fixed_sequences.get_or_insert_with(HashMap::new);
         Ok(())
     }
 
-    /// Number of captured pairs currently owned by this lane.
-    pub fn captured_device_pair_count(&self) -> usize {
-        self.device.fixed_pairs.as_ref().map_or(0, |pairs| {
-            pairs
+    /// Number of captured sequences currently owned by this lane.
+    pub fn captured_device_sequence_count(&self) -> usize {
+        self.device.fixed_sequences.as_ref().map_or(0, |sequences| {
+            sequences
                 .values()
                 .filter(
-                    |pair| matches!(pair, FixedPair::Prepared(sequence) if sequence.is_captured()),
+                    |entry| matches!(entry, FixedSequence::Prepared { sequence, .. } if sequence.is_captured()),
                 )
                 .count()
         })
@@ -2757,13 +2757,16 @@ impl DevicePorts {
 #[derive(Default)]
 pub(crate) struct DeviceLane {
     // Release graph handles and their resident bindings before the stream.
-    fixed_pairs: Option<HashMap<usize, FixedPair>>,
+    fixed_sequences: Option<HashMap<usize, FixedSequence>>,
     stream: Option<nxrt_ep_api::abi::PluginDeviceStream>,
 }
 
-enum FixedPair {
+enum FixedSequence {
     Declined,
-    Prepared(nxrt_ep_api::abi::FixedDeviceSequence),
+    Prepared {
+        sequence: nxrt_ep_api::abi::FixedDeviceSequence,
+        calls: usize,
+    },
 }
 
 /// The key is the source value and the provider that owns this realization.
@@ -2775,7 +2778,7 @@ enum RegionValue {
     Opaque(nxrt_ep_api::abi::PluginDeviceTensor),
     Strings(Tensor),
     FixedOutput {
-        pair: usize,
+        sequence_start: usize,
         call: usize,
         output: usize,
     },
@@ -3386,12 +3389,18 @@ impl HeterogeneousExecutor {
                 .as_ref()
                 .expect("Device producer has a registered stream")
                 .with_readback(device, consume)?,
-            RegionValue::FixedOutput { pair, call, output } => {
-                let Some(FixedPair::Prepared(sequence)) =
-                    lane.fixed_pairs.as_ref().and_then(|pairs| pairs.get(pair))
+            RegionValue::FixedOutput {
+                sequence_start,
+                call,
+                output,
+            } => {
+                let Some(FixedSequence::Prepared { sequence, .. }) = lane
+                    .fixed_sequences
+                    .as_ref()
+                    .and_then(|sequences| sequences.get(sequence_start))
                 else {
                     return Err(SessionError::Internal(format!(
-                        "fixed Device pair #{pair} has no prepared calls in its lane; rebuild the execution lane"
+                        "fixed Device sequence starting at region #{sequence_start} has no prepared calls in its lane; rebuild the execution lane"
                     )));
                 };
                 let _span = nxrt_tracer::current_context()
@@ -3774,14 +3783,14 @@ impl HeterogeneousExecutor {
         lane: &mut DeviceLane,
     ) -> Result<usize> {
         let stream = lane.stream.as_ref().expect("prepared mixed Device stream");
-        if let Some(pairs) = &mut lane.fixed_pairs {
-            match self.try_run_fixed_pair(index, inputs, residents, stream, pairs) {
-                Ok(true) => return Ok(2),
-                Ok(false) => {}
+        if let Some(sequences) = &mut lane.fixed_sequences {
+            match self.try_run_fixed_sequence(index, inputs, residents, stream, sequences) {
+                Ok(0) => {}
+                Ok(count) => return Ok(count),
                 Err(error) => {
                     // Report the error for this run, but do not repeatedly
-                    // warm or capture a pair that failed in this lane.
-                    pairs.insert(index, FixedPair::Declined);
+                    // warm or capture a sequence that failed in this lane.
+                    sequences.insert(index, FixedSequence::Declined);
                     return Err(error);
                 }
             }
@@ -3895,117 +3904,158 @@ impl HeterogeneousExecutor {
         Ok(dispatches)
     }
 
-    fn try_run_fixed_pair(
+    fn fixed_capture_len(
+        &self,
+        first: usize,
+        inputs: RegionInputs<'_>,
+        residents: &RegionValues,
+        stream: &nxrt_ep_api::abi::PluginDeviceStream,
+    ) -> usize {
+        let front = &self.partitions[first];
+        let PartitionRunner::Device(call) = &front.runner else {
+            return 0;
+        };
+        let ingress = &front.input_feeds;
+        if call.max_calls < 2
+            || !ingress.iter().all(|input| {
+                matches!(input.source, InputSource::External)
+                    && self.inputs.feed(input.value, inputs).is_some()
+                    && !residents.contains_key(&(input.value, input.owner))
+            })
+        {
+            return 0;
+        }
+
+        // The lane retains writable Device outputs. Only already planned
+        // Device-to-Host edges of public outputs may leave a fixed sequence.
+        let mut publishable: HashSet<_> = self.graph.outputs().iter().copied().collect();
+        for part in &self.partitions {
+            for input in &part.input_feeds {
+                if !matches!(part.runner, PartitionRunner::Native(_))
+                    || input.owner == front.partition.ep
+                    || !self.providers[&input.owner]
+                        .device_id()
+                        .is_host_accessible()
+                {
+                    publishable.remove(&input.value);
+                }
+            }
+        }
+        let count = self.partitions[first..first + call.max_calls]
+            .iter()
+            .take_while(|part| {
+                let PartitionRunner::Device(call) = &part.runner else {
+                    return false;
+                };
+                call.invocation.supports_ordered_dispatch_on(stream)
+                    && part
+                        .output_values
+                        .iter()
+                        .all(|value| publishable.contains(value))
+                    && part.input_feeds.iter().all(|input| {
+                        ingress
+                            .iter()
+                            .any(|first| first.value == input.value && first.owner == input.owner)
+                    })
+            })
+            .count();
+        if count < 2
+            || !ingress.iter().all(|input| {
+                self.partitions[first + count - 1]
+                    .release_after
+                    .contains(&(input.value, input.owner))
+            })
+        {
+            return 0;
+        }
+        count
+    }
+
+    fn try_run_fixed_sequence(
         &mut self,
         first: usize,
         inputs: RegionInputs<'_>,
         residents: &mut RegionValues,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
-        pairs: &mut HashMap<usize, FixedPair>,
-    ) -> Result<bool> {
-        if matches!(pairs.get(&first), Some(FixedPair::Declined)) {
-            return Ok(false);
-        }
-        let Some(parts) = self.partitions.get(first..first + 2) else {
-            return Ok(false);
-        };
-        let a = &parts[0];
-        let b = &parts[1];
-        if pairs.get(&first).is_none() {
-            let (PartitionRunner::Device(call), PartitionRunner::Device(second)) =
-                (&a.runner, &b.runner)
-            else {
-                pairs.insert(first, FixedPair::Declined);
-                return Ok(false);
-            };
-            // The lane alone owns staged ingress and writable Device outputs.
-            // Only already planned Device-to-Host edges can leave the pair.
-            if call.max_calls < 2
-                || !a.input_feeds.iter().all(|input| {
-                    matches!(input.source, InputSource::External)
-                        && self.graph.value(input.value).producer().is_none()
-                        && b.release_after.contains(&(input.value, input.owner))
-                        && !residents.contains_key(&(input.value, input.owner))
-                })
-                || !b.input_feeds.iter().all(|input| {
-                    a.output_values.contains(&input.value)
-                        || a.input_feeds.iter().any(|first| first.value == input.value)
-                })
-                || !parts
-                    .iter()
-                    .flat_map(|part| &part.output_values)
-                    .all(|value| {
-                        self.graph.outputs().contains(value)
-                            && self.partitions.iter().all(|part| {
-                                part.input_feeds.iter().all(|input| {
-                                    input.value != *value
-                                        || (matches!(part.runner, PartitionRunner::Native(_))
-                                            && input.owner != a.partition.ep
-                                            && self.providers[&input.owner]
-                                                .device_id()
-                                                .is_host_accessible())
-                                })
-                            })
-                    })
-                || !call.invocation.supports_ordered_dispatch_on(stream)
-                || !second.invocation.supports_ordered_dispatch_on(stream)
-            {
-                pairs.insert(first, FixedPair::Declined);
-                return Ok(false);
+        sequences: &mut HashMap<usize, FixedSequence>,
+    ) -> Result<usize> {
+        let count = match sequences.get_mut(&first) {
+            Some(FixedSequence::Declined) => return Ok(0),
+            None => {
+                let count = self.fixed_capture_len(first, inputs, residents, stream);
+                if count < 2 {
+                    sequences.insert(first, FixedSequence::Declined);
+                    return Ok(0);
+                }
+                let mut private = RegionValues::new();
+                self.upload_device_inputs(first, inputs, &mut private)?;
+                // Like an eager certified submission, every call is prepared
+                // with an empty scratch loan on this exact stream.
+                let mut dispatches =
+                    self.prepare_device_sequence(first, count, &private, stream)?;
+                let mut sequence = stream.prepare_fixed_sequence(&mut dispatches)?;
+                drop(private);
+                let mut span = nxrt_tracer::current_context()
+                    .or_else(nxrt_tracer::global_context)
+                    .map(|trace| trace.span("session.fixed_device_sequence_prepare", "session"));
+                sequence.run_with_capture_attempt()?;
+                if let Some(span) = &mut span {
+                    span.set_args(
+                        nxrt_tracer::Args::new()
+                            .with("calls", count as u64)
+                            .with("captured", sequence.is_captured()),
+                    );
+                }
+                sequences.insert(
+                    first,
+                    FixedSequence::Prepared {
+                        sequence,
+                        calls: count,
+                    },
+                );
+                count
             }
-            let mut private = RegionValues::new();
-            self.upload_device_inputs(first, inputs, &mut private)?;
-            let mut dispatches = self.prepare_device_sequence(first, 2, &private, stream)?;
-            let mut sequence = stream.prepare_fixed_sequence(&mut dispatches)?;
-            drop(private);
-            let mut span = nxrt_tracer::current_context()
-                .or_else(nxrt_tracer::global_context)
-                .map(|trace| trace.span("session.fixed_device_pair_prepare", "session"));
-            sequence.run_with_capture_attempt()?;
-            if let Some(span) = &mut span {
-                span.set_args(nxrt_tracer::Args::new().with("captured", sequence.is_captured()));
-            }
-            pairs.insert(first, FixedPair::Prepared(sequence));
-        } else {
-            let Some(FixedPair::Prepared(sequence)) = pairs.get_mut(&first) else {
-                unreachable!("declined fixed pairs were skipped");
-            };
-            for (slot, input) in a.input_feeds.iter().enumerate() {
-                let tensor = self.inputs.feed(input.value, inputs).ok_or_else(|| {
+            Some(FixedSequence::Prepared { sequence, calls }) => {
+                for (slot, input) in self.partitions[first].input_feeds.iter().enumerate() {
+                    let tensor = self.inputs.feed(input.value, inputs).ok_or_else(|| {
                     SessionError::Internal(format!(
                         "fixed Device input '{}' must be a graph input; rebuild the execution lane",
                         input.name
                     ))
                 })?;
-                sequence.refill_input(0, slot, tensor.host_bytes()?)?;
+                    sequence.refill_input(0, slot, tensor.host_bytes()?)?;
+                }
+                let _span = nxrt_tracer::current_context()
+                    .or_else(nxrt_tracer::global_context)
+                    .map(|trace| {
+                        let mut span = trace.span(
+                            if sequence.is_captured() {
+                                "session.device_sequence_replay"
+                            } else {
+                                "session.fixed_device_sequence_run"
+                            },
+                            "session",
+                        );
+                        span.set_args(nxrt_tracer::Args::new().with("calls", *calls as u64));
+                        span
+                    });
+                sequence.run()?;
+                *calls
             }
-            let _span = nxrt_tracer::current_context()
-                .or_else(nxrt_tracer::global_context)
-                .map(|trace| {
-                    trace.span(
-                        if sequence.is_captured() {
-                            "session.device_pair_replay"
-                        } else {
-                            "session.fixed_device_pair_run"
-                        },
-                        "session",
-                    )
-                });
-            sequence.run()?;
-        }
-        for (call, part) in self.partitions[first..first + 2].iter().enumerate() {
+        };
+        for (call, part) in self.partitions[first..first + count].iter().enumerate() {
             for (output, &value) in part.output_values.iter().enumerate() {
                 residents.insert(
                     (value, part.partition.ep),
                     RegionValue::FixedOutput {
-                        pair: first,
+                        sequence_start: first,
                         call,
                         output,
                     },
                 );
             }
         }
-        Ok(true)
+        Ok(count)
     }
 
     fn publish_device_outputs(
@@ -4152,8 +4202,8 @@ impl HeterogeneousExecutor {
             // Retire only after the entire submission has completed.
             for (index, part) in self.partitions.iter().enumerate().take(next).skip(start) {
                 for &key @ (value, owner) in &part.release_after {
-                    if lane.fixed_pairs.as_ref().is_some_and(|pairs| {
-                        matches!(pairs.get(&start), Some(FixedPair::Prepared(_)))
+                    if lane.fixed_sequences.as_ref().is_some_and(|sequences| {
+                        matches!(sequences.get(&start), Some(FixedSequence::Prepared { .. }))
                     }) && owner == part.partition.ep
                         && self.graph.value(value).producer().is_none()
                     {

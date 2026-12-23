@@ -1967,17 +1967,24 @@ fn built_in_cuda_batches_only_liveness_safe_device_sequences()
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn selected_mixed_cuda_lane_replays_with_host_consumers() -> Result<(), Box<dyn std::error::Error>>
 {
-    check_mixed_capture_host_consumer(false)
+    for calls in [2, 3] {
+        check_mixed_capture_host_consumer(calls, false)?;
+    }
+    Ok(())
 }
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn selected_mixed_cuda_lane_declines_with_later_device_consumers()
 -> Result<(), Box<dyn std::error::Error>> {
-    check_mixed_capture_host_consumer(true)
+    for calls in [2, 3] {
+        check_mixed_capture_host_consumer(calls, true)?;
+    }
+    Ok(())
 }
 
 fn check_mixed_capture_host_consumer(
+    calls: usize,
     later_device_consumer: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::PluginDeviceGeometry;
@@ -1998,6 +2005,18 @@ fn check_mixed_capture_host_consumer(
         vec![sigmoid],
     ))];
     let second = [graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![relu]))];
+    let mut device_regions = vec![first, second];
+    let mut outputs = vec![sigmoid, relu, shifted];
+    if calls == 3 {
+        let tanh = graph.create_named_value("tanh", DataType::Float32, static_shape([2]));
+        device_regions.push([graph.insert_node(Node::new(
+            NodeId(0),
+            "Tanh",
+            vec![Some(x)],
+            vec![tanh],
+        ))]);
+        outputs.push(tanh);
+    }
     // Explicit placement keeps this consumer on Host. Its Relu input is
     // also returned as a public graph output.
     let consumer = graph.insert_node(Node::new(
@@ -2006,8 +2025,6 @@ fn check_mixed_capture_host_consumer(
         vec![Some(relu)],
         vec![shifted],
     ));
-    let mut device_regions = vec![first, second];
-    let mut outputs = vec![sigmoid, relu, shifted];
     if later_device_consumer {
         let sum = graph.create_named_value("sum", DataType::Float32, static_shape([2]));
         // The Host dependency forces Add out of the first two Device regions.
@@ -2072,7 +2089,7 @@ fn check_mixed_capture_host_consumer(
     trace.set_enabled(true);
     for (run, values) in [[-1_f32, 1.], [2., -2.], [0., 4.]].into_iter().enumerate() {
         if run == 1 {
-            lane.enable_fixed_pair_capture()?;
+            lane.enable_fixed_sequence_capture()?;
         }
         let _span = trace.span("test.mixed_capture", "test");
         let x = Tensor::from_f32(&[2], &values)?;
@@ -2083,7 +2100,7 @@ fn check_mixed_capture_host_consumer(
             lane.run(&[("x", &x)])?
         };
         assert_eq!(
-            lane.captured_device_pair_count(),
+            lane.captured_device_sequence_count(),
             usize::from(run > 0 && !later_device_consumer)
         );
         for (actual, expected) in outputs[0]
@@ -2101,26 +2118,45 @@ fn check_mixed_capture_host_consumer(
         {
             assert!((actual - expected).abs() <= 2e-6);
         }
+        if calls == 3 {
+            for (actual, expected) in outputs[3]
+                .to_vec_f32()
+                .into_iter()
+                .zip(values.map(f32::tanh))
+            {
+                assert!((actual - expected).abs() <= 2e-6);
+            }
+        }
         if later_device_consumer {
-            for (actual, expected) in outputs[3].to_vec_f32().into_iter().zip(values.map(|x| {
-                let relu = x.max(0.);
-                relu + relu.exp().ln_1p()
-            })) {
+            for (actual, expected) in
+                outputs[calls + 1]
+                    .to_vec_f32()
+                    .into_iter()
+                    .zip(values.map(|x| {
+                        let relu = x.max(0.);
+                        relu + relu.exp().ln_1p()
+                    }))
+            {
                 assert!((actual - expected).abs() <= 2e-6);
             }
         }
     }
     for name in [
-        "session.fixed_device_pair_prepare",
-        "session.device_pair_replay",
+        "session.fixed_device_sequence_prepare",
+        "session.device_sequence_replay",
     ] {
         assert_eq!(
             events
                 .events()
                 .iter()
                 .filter(|event| event.name == name)
-                .count(),
-            usize::from(!later_device_consumer),
+                .map(|event| event.args.as_ref().unwrap()["calls"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            if later_device_consumer {
+                vec![]
+            } else {
+                vec![calls as u64]
+            },
             "{name}"
         );
     }
@@ -2130,8 +2166,8 @@ fn check_mixed_capture_host_consumer(
             .iter()
             .filter(|event| event.name == "session.captured_device_readback")
             .count(),
-        if later_device_consumer { 0 } else { 4 },
-        "one readback for Sigmoid publication and one for the Host Relu consumer on each replay"
+        if later_device_consumer { 0 } else { 2 * calls },
+        "one readback per captured output; Relu publication reuses the Host consumer's readback"
     );
     Ok(())
 }
