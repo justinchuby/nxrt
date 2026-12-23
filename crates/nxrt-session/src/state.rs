@@ -19,7 +19,7 @@ pub use region::{StateDecline, StateProgram, StateSelection};
 mod publication;
 pub use publication::{
     StateConflict, StateHandle, StateVersion, VersionPin, WriteCancellation, WriteOutcome,
-    WriteTicket,
+    WriteReceipt, WriteTicket,
 };
 
 use crate::{InferenceSession, Result, SessionBuilder, SessionError, Tensor};

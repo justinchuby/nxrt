@@ -2622,8 +2622,11 @@ pub(crate) mod domain_tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn compile_device_fixture(label: &str, source: &str) -> (impl Drop, PathBuf) {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let dir = manifest
-            .join("target")
+        // Bazel exposes the checkout as read-only and grants a private test
+        // directory. Keep Cargo's existing build location for local fixtures.
+        let dir = std::env::var_os("TEST_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| manifest.join("target"))
             .join(format!("device-{label}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         struct Cleanup(PathBuf);

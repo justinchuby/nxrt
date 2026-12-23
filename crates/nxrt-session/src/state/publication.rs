@@ -120,6 +120,20 @@ pub enum WriteOutcome {
 // only the resolution and a weak reference to the coordinator.
 type Attempt = Arc<OnceLock<WriteOutcome>>;
 
+/// Read-only completion of exactly one reservation. Holds no head, payload,
+/// device fence or cancellation authority. Safe to pass off the owner thread
+/// even when the state itself is thread-affine.
+#[derive(Clone, Debug)]
+pub struct WriteReceipt(Attempt);
+
+impl WriteReceipt {
+    /// None while unresolved. A successful outcome identifies the original
+    /// commit even if another writer has already replaced the current head.
+    pub fn outcome(&self) -> Option<&WriteOutcome> {
+        self.0.get()
+    }
+}
+
 struct Head<T> {
     current: Option<VersionPin<T>>,
     writer: Option<Attempt>,
@@ -314,6 +328,11 @@ pub struct WriteTicket<T> {
 impl<T> WriteTicket<T> {
     pub fn base(&self) -> &VersionPin<T> {
         &self.base
+    }
+
+    /// Record this before dispatch when observers need to resolve a lost reply.
+    pub fn receipt(&self) -> WriteReceipt {
+        WriteReceipt(self.attempt.clone())
     }
 
     pub fn cancellation(&self) -> WriteCancellation<T> {

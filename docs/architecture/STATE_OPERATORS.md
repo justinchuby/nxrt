@@ -77,6 +77,69 @@ completion. The [tests](../../crates/nxrt-session/src/state/publication/tests.rs
 model this boundary with delayed callbacks, slot reuse and an independent
 reader. They also compare 4,096 operations against a deep-copy oracle.
 
+### Recover a lost response without running the model again
+
+Suppose two clients both expect version 10. One wins, publishes version
+11 and loses its response. A retry with version 10 is stale for **both**
+clients. Only the winning reservation can identify the committed result.
+
+`WriteTicket::receipt()` shares the existing attempt's completion cell.
+Polling `outcome()` returns `None`, `Aborted` or `Published(version)`. It
+grants no cancellation authority and retains no model state. It remains
+readable after the next commit, reset or owner teardown.
+
+For bounded in-process recovery, the serving owner can opt into
+[`nxrt_engine::operation`](../../crates/nxrt-engine/src/serving/operation.rs).
+Keep one window per authenticated scope. Assign increasing numbers **at
+admission**. Retries present the original number, input digest and base
+version, including its lineage. Hash a canonical encoding of all semantic
+inputs including the model revision, adapters, conditioning and sampling
+options. Keep the window outside the executor so a reload need not lose
+the reply. Do not let callers select another principal's window.
+
+```text
+reserve(head, key) ───► ticket ──► private candidate ──► publish
+          │                                 │              │
+          └── record with receipt ◄── stage result         │
+                     │                                     │
+                     └──── recover(key) ◄── exact outcome ─┘
+                                  │
+                           acknowledge → retire
+```
+
+```rust
+let (ticket, slot) = window.reserve(&head, &key)?;
+let proposal = stack.stage(ticket, &tokens, advance)?;
+let pin = proposal.publish_prefix_with(accepted, |_, rows| {
+    slot.stage(make_owned_reply(rows)?)?;
+    Ok(())
+})?;
+// Keep the record through delivery. If the reply is lost, consult
+// window.recover(&key) before making another reservation.
+```
+
+|Observation|Action|
+|---|---|
+|Pending|Wait for this attempt. Polling cannot cancel it.|
+|Aborted|Retry the same key if the expected state still matches. Late slots cannot attach to a replacement ticket.|
+|Committed with a result|Use the retained result and original version even if a later call has already committed. Acknowledge delivery separately.|
+|Committed without a result|The state advanced. Reconstruct the reply separately or report it unavailable. Do not sample again.|
+|Unknown or stale without a receipt|Reconcile the uncertain outcome. A stale epoch alone proves no particular commit.|
+|Different digest or base|Reject the conflicting use of the operation number.|
+
+The window counts records. Store compact immutable replies or references
+with their own memory grants. Call `retire` with the key and observed write
+outcome after acknowledgement or explicit abandonment. A full window
+refuses more work. Retired and skipped numbers cannot be reused. There is
+no automatic expiry or silent eviction of unacknowledged results.
+
+The [paged regression](../../crates/nxrt-engine/tests/state_kv_pages/layers/receipts.rs)
+loses a partial-acceptance response, commits another step and releases all
+KV pages before recovering the first result. This is an opt-in API for one
+process. Process restart needs an atomic durable checkpoint and result
+journal or an explicit uncertain outcome. An external tool or transport
+still owns its side effects.
+
 ### Passing tensor state between sibling sessions
 
 Use [explicit Host feedback](../../crates/nxrt-session/src/state/feedback.rs)
