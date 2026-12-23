@@ -2291,27 +2291,55 @@ fn selected_mixed_cuda_cuts_keep_connected_device_regions_separate()
     let _span = trace.span("test.exact_device_cuts", "test");
     let input = [-1_f32, 2.];
     let x = Tensor::from_f32(&[2], &input)?;
-    let outputs = session.run(&[("x", &x)])?;
-    let sig = input.map(|x| 1. / (1. + (-x).exp()));
-    let t = sig.map(f32::tanh);
-    assert_eq!(outputs.len(), 4);
-    for (tensor, expected) in
-        outputs
-            .iter()
-            .zip([sig, t, input.map(|x| x.max(0.)), t.map(|x| x.exp().ln_1p())])
-    {
-        for (actual, expected) in tensor.to_vec_f32().into_iter().zip(expected) {
-            assert!((actual - expected).abs() <= 2e-6);
+    let verify = |outputs: &[Tensor], input: [f32; 2]| {
+        let sig = input.map(|x| 1. / (1. + (-x).exp()));
+        let t = sig.map(f32::tanh);
+        assert_eq!(outputs.len(), 4);
+        for (tensor, expected) in
+            outputs
+                .iter()
+                .zip([sig, t, input.map(|x| x.max(0.)), t.map(|x| x.exp().ln_1p())])
+        {
+            for (actual, expected) in tensor.to_vec_f32().into_iter().zip(expected) {
+                assert!((actual - expected).abs() <= 2e-6);
+            }
         }
+    };
+    verify(&session.run(&[("x", &x)])?, input);
+    {
+        let mut lane = session.execution_lane();
+        lane.enable_fixed_sequence_capture()?;
+        for input in [[3., -2.], [-4., 5.]] {
+            let x = Tensor::from_f32(&[2], &input)?;
+            let outputs = lane.run_host_inputs(&[("x", x.borrow_host()?)])?;
+            verify(&outputs, input);
+            assert_eq!(lane.captured_device_sequence_count(), 1);
+        }
+    }
+    for name in [
+        "session.device_sequence",
+        "session.fixed_device_sequence_prepare",
+        "session.device_sequence_replay",
+    ] {
+        assert_eq!(
+            events
+                .events()
+                .iter()
+                .filter(|event| event.name == name)
+                .map(|event| event.args.as_ref().unwrap()["calls"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [3],
+            "{name}"
+        );
     }
     assert_eq!(
         events
             .events()
             .iter()
-            .filter(|event| event.name == "session.device_sequence")
-            .map(|event| event.args.as_ref().unwrap()["calls"].as_u64().unwrap())
-            .collect::<Vec<_>>(),
-        [3]
+            .filter(|event| event.name == "session.captured_device_readback")
+            .count(),
+        6,
+        "three public Device outputs per run, including the Host consumer's readback"
     );
     drop(session);
 

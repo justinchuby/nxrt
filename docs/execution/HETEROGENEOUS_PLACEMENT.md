@@ -351,13 +351,15 @@ the copy path. Caller inputs and initializers retain their original owners.
   loans still require synchronous Host access throughout the plan.
 - A mixed Device lane can opt into `enable_fixed_sequence_capture`.
   Capture uses a prefix of at least two calls from a liveness-safe ordered
-  submission. Its calls may read only the first region's private graph
-  inputs, with no readers of that Device storage outside the sequence.
+  submission. Its calls may read the first region's private graph inputs
+  and forward outputs of earlier calls in the same capture. No Device reader
+  of these bindings may be outside the sequence. The prefix still ends at
+  the planned last Device use of every ingress input, so it does not extend an
+  eager submission past a scheduled release.
   Their outputs must be graph outputs. Later Host consumers use their
   planned Device-to-Host copies, which also serve public output publication.
-  A Device consumer of a captured output is not allowed. The lane refills
-  inputs in place, owns private Device storage, and releases captures on
-  drop. Ineligible sequences
+  The lane refills inputs in place, owns private Device storage, and releases
+  captures on drop. Ineligible sequences
   keep their ordinary placement. The first eligible run warms the sequence
   and attempts recording. A clean recording decline publishes the completed
   warmup once. Later calls refill the same buffers and submit the certified
