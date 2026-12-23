@@ -143,6 +143,22 @@ peer. The planner excludes those edges from transfer cost and rechecks the
 allocator proof before compiling. Other provider pairs still copy across the
 boundary, even if they report the same device ID.
 
+### Assigned Native regions
+
+Whole-provider candidates and assigned Native regions enter the same selected
+executor build transaction. Only a candidate with a fallback authorizer can
+probe a replacement provider. An assigned region compiles against its own
+executor ID and generation. Its input layout, constant specialization and
+output policy come from the actual compiled kernel after private preparation.
+Host offers compiled before that transaction still require unscoped artifacts.
+
+For a region with parent-supplied output buffers, the executor checks its
+static bindings before committing the generation. The parent supplies numeric
+outputs at dispatch, so the child skips eager allocation of those buffers.
+A private view may feed another kernel in the same region. A view that can
+escape through an output or a kernel with runtime-sized results declines the
+preallocated contract. Rejection unwinds only the pending generation.
+
 ### Supported graph subset
 
 The mixed executor accepts:
@@ -151,7 +167,7 @@ The mixed executor accepts:
 - fully static tensor shapes;
 - tensor values only;
 - ordinary named tensor inputs and outputs;
-- independently owned kernel outputs rather than zero-copy views;
+- independent contiguous numeric output buffers at region boundaries;
 - immutable initializer inputs;
 - model-local functions already legalized by the bounded fixpoint from #602.
 
@@ -167,7 +183,7 @@ An explicit mixed plan rejects the following **before execution**:
 
 - symbolic or runtime-dynamic shapes and runtime-sized outputs;
 - `If`, `Loop`, `Scan`, subgraph bodies, and sequence operators/values;
-- view-producing kernels or strided/view partition boundaries;
+- view-producing boundary kernels or strided partition boundaries;
 - EPContext repartitioning;
 - persistent external bindings, KV/state aliases, or other cross-EP state;
 - mixed-provider CUDA graph capture, replay, or reset;

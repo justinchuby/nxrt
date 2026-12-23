@@ -33,7 +33,7 @@
 //!
 //! Mixed plans require tensor-only DAGs with fixed boundary shapes.
 //! Fully compiled Host plans may have private dynamic intermediates.
-//! Persistent state bindings, control flow, sequences, view-producing kernels,
+//! Persistent state bindings, control flow, sequences, aliased output boundaries,
 //! dynamic boundary shapes, partition-level CUDA-graph capture, and multi-GPU
 //! peer copies fail closed before execution.
 
@@ -45,10 +45,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use nxrt_ep_api::abi::{NativeLeafRegionOffers, OrtGraphView};
-use nxrt_ep_api::{
-    DeviceBuffer, DeviceId, DeviceType, EpId, ExecutionProvider, SourceRegionClaim,
-    executor_artifacts::ExecutorKernelScope,
-};
+use nxrt_ep_api::executor_artifacts::ExecutorKernelScope;
+use nxrt_ep_api::{DeviceBuffer, DeviceId, DeviceType, EpId, ExecutionProvider, SourceRegionClaim};
 pub use nxrt_executor::ProviderPlacement;
 #[cfg(test)]
 use nxrt_executor::{contains_model_function_calls, expand_model_function_nodes};
@@ -123,6 +121,43 @@ pub struct Partition {
 }
 
 impl Partition {
+    fn build_error(&self, graph: &Graph, provider: &str, error: SessionError) -> SessionError {
+        // Private conversion can change every node ID and opset. Report the
+        // source region separately instead of guessing a one-to-one mapping.
+        let region = || {
+            let sample = self
+                .nodes
+                .iter()
+                .take(4)
+                .map(|&id| {
+                    let node = graph.node(id);
+                    let domain = if node.domain().is_empty() {
+                        "ai.onnx"
+                    } else {
+                        node.domain()
+                    };
+                    let opset = graph.effective_opset(node).unwrap_or(u64::MAX);
+                    format!("#{} {domain}::{}@{opset}", id.0, node.op_type)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("source region ({} nodes, {sample})", self.nodes.len())
+        };
+        match error {
+            SessionError::Ep(source) => SessionError::RegionBuild {
+                provider: provider.to_owned(),
+                region: region(),
+                source,
+            },
+            SessionError::HeterogeneousExecutionUnsupported { placement_summary } => {
+                SessionError::HeterogeneousExecutionUnsupported {
+                    placement_summary: format!("{}: {placement_summary}", region()),
+                }
+            }
+            other => other,
+        }
+    }
+
     pub(crate) fn selected_source_offer(
         &self,
         graph: &Graph,
@@ -2268,6 +2303,8 @@ fn extract_compiled_host_region(
             provider.name(),
         )));
     }
+    // The Host offer was compiled before there was a child generation.
+    // Only leaf factories invoked by the executor can request that scope.
     if provider.executor_kernel_scope(&node) == ExecutorKernelScope::Required {
         return Err(SessionError::Internal(format!(
             "compiled Host region on '{}' requires an executor artifact scope; return an unscoped Host artifact or decline the offer before compilation",
@@ -2814,116 +2851,10 @@ impl HeterogeneousExecutor {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        // Validate every extracted leaf before building or running a partition.
-        // This is also the first-slice alias gate: a kernel that may return a
-        // zero-copy view cannot target independently owned boundary storage.
-        let compiled_nodes: HashSet<_> = plan
+        let has_compiled_regions = plan
             .partitions
             .iter()
-            .filter(|part| part.execution != PartitionExecution::Extracted)
-            .flat_map(|part| part.nodes.iter().copied())
-            .collect();
-        for (&node_id, &ep) in &plan.node_placement {
-            if compiled_nodes.contains(&node_id) {
-                continue;
-            }
-            let node = graph.node(node_id);
-            let provider = provider_by_ep.get(&ep).ok_or_else(|| {
-                SessionError::Internal(format!(
-                    "heterogeneous plan references missing EpId({})",
-                    ep.0
-                ))
-            })?;
-            let shapes = node
-                .inputs()
-                .iter()
-                .map(|input| {
-                    input
-                        .map(|value| {
-                            as_static_shape(graph.value(value).shape()).ok_or_else(|| {
-                                SessionError::HeterogeneousExecutionUnsupported {
-                                    placement_summary: format!(
-                                        "node {} ({}) has a symbolic input after static-shape \
-                                         validation",
-                                        node_id.0, node.op_type
-                                    ),
-                                }
-                            })
-                        })
-                        .transpose()
-                        .map(|shape| shape.unwrap_or_default())
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let opset = graph.effective_opset(node).unwrap_or(u64::MAX);
-            if provider.executor_kernel_scope(node) == ExecutorKernelScope::Required {
-                return Err(SessionError::HeterogeneousExecutionUnsupported {
-                    placement_summary: format!(
-                        "node {} ({}::{}@{opset}) requires one session-issued provider generation; \
-                         the current heterogeneous preflight cannot borrow the partition executor's \
-                         lifecycle before it is built. Keep this route-residency-required graph on \
-                         one provider until heterogeneous lifecycle binding is implemented",
-                        node_id.0,
-                        if node.domain().is_empty() {
-                            "ai.onnx"
-                        } else {
-                            node.domain()
-                        },
-                        node.op_type,
-                    ),
-                });
-            }
-            let kernel = provider.get_kernel(node, &shapes, opset).map_err(|error| {
-                SessionError::unsupported_op(
-                    node,
-                    node_id,
-                    opset,
-                    provider.name(),
-                    format!("capability was accepted but kernel creation failed: {error}"),
-                )
-            })?;
-            if kernel.has_kernel_sized_outputs() {
-                let domain = if node.domain().is_empty() {
-                    "ai.onnx"
-                } else {
-                    node.domain()
-                };
-                return Err(SessionError::HeterogeneousExecutionUnsupported {
-                    placement_summary: format!(
-                        "node {} ({domain}::{}@{opset}) assigned to provider '{}' has \
-                         kernel-sized outputs ({:?}); the heterogeneous executor's \
-                         current static tensor-DAG slice preallocates declared output shapes and \
-                         therefore cannot execute a kernel whose runtime cardinality may differ. \
-                         Keep this graph on one provider until heterogeneous dynamic-output \
-                         ownership is implemented",
-                        node_id.0,
-                        node.op_type,
-                        provider.name(),
-                        kernel.kernel_sized_output_policy(),
-                    ),
-                });
-            }
-            let input_dtypes = node
-                .inputs()
-                .iter()
-                .map(|input| input.map_or(DataType::Undefined, |value| graph.value(value).dtype()))
-                .collect::<Vec<_>>();
-            if kernel.may_produce_views(&input_dtypes) {
-                let domain = if node.domain().is_empty() {
-                    "ai.onnx"
-                } else {
-                    node.domain()
-                };
-                return Err(SessionError::HeterogeneousExecutionUnsupported {
-                    placement_summary: format!(
-                        "node {} ({domain}::{}@{opset}) may produce an aliased/view output; the \
-                         first execution slice requires independently owned contiguous boundary \
-                         buffers",
-                        node_id.0, node.op_type
-                    ),
-                });
-            }
-        }
-
+            .any(|part| part.execution != PartitionExecution::Extracted);
         let mut copies = HashSet::new();
         let mut partition_executors = Vec::with_capacity(plan.partitions.len());
         let mut host_preparation = None;
@@ -2977,32 +2908,29 @@ impl HeterogeneousExecutor {
                     execution_resources.as_ref(),
                 )?,
             };
-            let executor = crate::session_build::build_with_policy_and_mode_and_shared_weights(
+            let executor = crate::session_build::build_region(
                 extraction.graph,
                 Arc::clone(weights),
                 Arc::clone(provider),
-                crate::SessionRuntimePolicy::default()
-                    .with_require_cuda(offer.is_none() && provider.device_type() == DeviceType::Cuda)
-                    .with_log_growing_symbols(log_growing_symbols),
                 preparation,
-                false,
-                providers
-                    .iter()
-                    .find(|entry| {
-                        entry.provider.device_type() == DeviceType::Cpu
-                            && (compiled_nodes.is_empty()
-                                || entry.provider.host_region_compiler().is_none())
-                    })
-                    .map(|entry| Arc::clone(&entry.provider)),
-                execution_resources.clone(),
-                limits,
-                shared_weights.clone(),
-                plan.host_model_path.clone(),
-            )?
-            .into_selected(|| SessionError::Internal(format!(
-                "partition assigned to provider '{}' required another mixed plan; make its placement explicit before partition compilation",
-                provider.name()
-            )))?;
+                log_growing_symbols,
+                crate::executor::BuildEnvironment {
+                    load_limits: *limits,
+                    fallback_ep: providers
+                        .iter()
+                        .find(|entry| {
+                            entry.provider.device_type() == DeviceType::Cpu
+                                && (!has_compiled_regions
+                                    || entry.provider.host_region_compiler().is_none())
+                        })
+                        .map(|entry| Arc::clone(&entry.provider)),
+                    execution_resources: execution_resources.clone(),
+                    node_state_scope: None,
+                    shared_weights: shared_weights.clone(),
+                    model_path: plan.host_model_path.clone(),
+                },
+            )
+            .map_err(|error| partition.build_error(&graph, provider.name(), error))?;
             partition_executors.push(PartitionExecutor {
                 partition: partition.clone(),
                 input_feeds: extraction

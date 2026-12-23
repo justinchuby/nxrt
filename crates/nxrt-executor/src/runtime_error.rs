@@ -10,6 +10,8 @@ pub type RuntimeResult<T> = Result<T, RuntimeError>;
 /// Typed failures from selected kernel compilation, compiled state, and artifacts.
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
+    #[error("cannot bind preallocated region outputs: {reason}")]
+    UnsupportedRegionBoundary { reason: String },
     #[error(
         "semantic state inventory for {node} failed: {source}; implement the selected provider's complete node-state inventory before capture or restore"
     )]
