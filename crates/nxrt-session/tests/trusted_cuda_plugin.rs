@@ -1637,6 +1637,103 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_selected_regions_share_one_device_runtime()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::{PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation};
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::LeaseLedger;
+    use nxrt_session::plugin_interop::StrictDeviceRegionOffer;
+
+    let mut source = Graph::new();
+    source.set_opset_import("", 11);
+    let x = source.create_named_value("x", DataType::Float32, static_shape([2]));
+    let [expanded, a, root, difference, y] = ["expanded", "a", "root", "difference", "y"]
+        .map(|name| source.create_named_value(name, DataType::Float32, static_shape([1, 2])));
+    let scale = source.create_named_value("scale", DataType::Float32, static_shape([2]));
+    source.set_initializer(
+        scale,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![2],
+            [3_f32, 2.].into_iter().flat_map(f32::to_le_bytes).collect(),
+        ))),
+    );
+    source.set_inputs(vec![x]);
+    source.set_outputs(vec![y]);
+    let mut unsqueeze = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
+    unsqueeze
+        .attributes
+        .insert("axes".into(), nxrt_ir::Attribute::Ints(vec![0]));
+    let first = source.insert_node(unsqueeze);
+    source.insert_node(Node::new(NodeId(0), "Relu", vec![Some(expanded)], vec![a]));
+    let retained = [source.insert_node(Node::new(NodeId(0), "Sqrt", vec![Some(a)], vec![root]))];
+    let second = source.insert_node(Node::new(
+        NodeId(0),
+        "Sub",
+        vec![Some(a), Some(root)],
+        vec![difference],
+    ));
+    source.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(difference), Some(scale)],
+        vec![y],
+    ));
+
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let provider = governed_legacy_provider(ledger.clone(), PluginDeviceGeometry::Static)?;
+    let weights = nxrt_loader::WeightStore::new();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(&weights);
+    let offers = provider.strict_device_region_offers(&source, &resolver, None, &[&retained])?;
+    assert_eq!(offers.len(), 2);
+    assert!(offers[0].claim().node_ids.contains(&first));
+    assert_eq!(offers[0].runtime_inputs(), [x]);
+    assert_eq!(offers[0].claim().output_values, [a]);
+    assert!(offers[1].claim().node_ids.contains(&second));
+    assert_eq!(offers[1].runtime_inputs(), [a, root]);
+    assert!(offers[1].claim().input_values.contains(&scale));
+    assert_eq!(offers[1].claim().output_values, [y]);
+    assert_eq!(ledger.used(Tier::Device), 0);
+    // SAFETY: this test loads the first-party CUDA cdylib built from this
+    // checkout; each compile on one factory owns distinct ComputeInfo and weights.
+    let kernels = unsafe { StrictDeviceRegionOffer::compile_together(offers) }?;
+    let [first, second]: [_; 2] = kernels
+        .try_into()
+        .unwrap_or_else(|_| panic!("expected two compiled kernels"));
+    let first = first.prepare_device_invocation(&[PluginOutputDisposition::Resident])?;
+    let second = second.prepare_device_invocation(&[PluginOutputDisposition::Resident])?;
+    let stream = first.open_device_stream()?;
+    let run = |invocation: &PreparedDeviceInvocation, inputs: &[&PluginDeviceTensor]| {
+        let mut output = vec![stream.allocate(8)?];
+        let mut scratch = vec![stream.allocate(256)?, stream.allocate(256)?];
+        let mut outputs = invocation
+            .prepare_bound_dispatch(&stream, inputs, &mut output, &mut scratch, None)?
+            .enqueue()?
+            .finish()?;
+        Ok::<_, nxrt_ep_api::EpError>(outputs.pop().expect("one completed output"))
+    };
+    let before = first.upload_input(
+        0,
+        &[-4_f32, 4.]
+            .into_iter()
+            .flat_map(f32::to_ne_bytes)
+            .collect::<Vec<_>>(),
+        None,
+    )?;
+    let device_a = run(&first, &[&before])?;
+    let host_a = Tensor::from_raw(DataType::Float32, vec![1, 2], &stream.readback(&device_a)?)?;
+    assert_eq!(host_a.to_vec_f32(), [0., 4.]);
+    let mut cpu = InferenceSession::from_graph(source.isolate_region(&retained, &[a], &[root])?)?;
+    let host_root = cpu.run(&[("a", &host_a)])?;
+    let device_root = second.upload_input(1, host_root[0].as_bytes(), None)?;
+    let device_y = run(&second, &[&device_a, &device_root])?;
+    let actual = Tensor::from_raw(DataType::Float32, vec![1, 2], &stream.readback(&device_y)?)?;
+    assert_eq!(actual.to_vec_f32(), [0., 4.]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_plugin_lowers_legacy_region_privately() -> Result<(), Box<dyn std::error::Error>> {
     check_governed_cuda_legacy_region(false, false)
 }

@@ -214,6 +214,15 @@ using any output. An undersized workspace fails rather than falling back to
 allocation. An abandoned submission or unproven fence quarantines the
 runtime and retains all in-flight owners. This is not capture admission or
 ordinary mixed-session scheduling.
+
+An explicitly trusted plugin that supports successive independent `Compile`
+calls on the same EP can compile selected disjoint regions into one Device
+runtime. Each call still receives one complete region and owns its original
+initializer backing. The host publishes no kernels if any selected region
+fails, and releases previously staged ComputeInfo batches separately.
+Published regions can share a caller-opened stream and forward a completed
+resident tensor without copying it between runtimes. This is an opt-in
+contract; strict Device registration alone does not certify repeated Compile.
 Referenced provider-owned initializers stay in the Compile projection, not in
 the invocation input list. Unused initializers are not projected or uploaded.
 The plugin still routes its internal kernel slots.
