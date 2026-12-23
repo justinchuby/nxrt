@@ -1069,6 +1069,12 @@ pub use crate::NodeStateScope;
 use crate::{NodeRunStateRegistry, StateVisitor};
 
 impl Executor {
+    /// Require complete, empty inventories in every lexical scope without
+    /// lending live codecs or constructing initial ones.
+    pub fn require_stateless_inventory(&self) -> Result<()> {
+        self.node_state_scope.ensure_inventory(true)
+    }
+
     /// All lexical scopes are inventoried before the first codec is lent.
     pub fn visit_node_execution_states(&mut self, visitor: &mut StateVisitor<'_>) -> Result<()> {
         self.node_state_scope.visit_live(visitor)

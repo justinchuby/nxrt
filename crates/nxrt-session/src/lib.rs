@@ -2812,12 +2812,9 @@ impl InferenceSession {
                 reason: "initial node state requires explicit sibling provenance; implement a complete logical-node inventory before resetting this session".into(),
             });
         }
-        if self.exec.is_stateless_device_program() {
-            return Ok(());
-        }
-        let exec = self.exec.require_selected(|| SessionError::UnsupportedExecutionState {
-            reason: "initial heterogeneous state requires explicit provider-state transfer participants before capture or restore".into(),
-        })?;
+        let Some(exec) = self.exec.single() else {
+            return self.exec.require_stateless_regions();
+        };
         Ok(exec.visit_initial_node_execution_states(&mut visitor)?)
     }
     /// Borrow every semantic node-state codec under exclusive session access.
@@ -2836,12 +2833,9 @@ impl InferenceSession {
                 reason: "node execution-state access requires explicit sibling provenance; disable inline/verify executors or supply a complete shared logical-node inventory before capture or restore".into(),
             });
         }
-        if self.exec.is_stateless_device_program() {
-            return Ok(());
-        }
-        let exec = self.exec.require_selected_mut(|| SessionError::UnsupportedExecutionState {
-            reason: "heterogeneous state requires explicit provider-state transfer participants before capture or restore".into(),
-        })?;
+        let Some(exec) = self.exec.single_mut() else {
+            return self.exec.require_stateless_regions();
+        };
         Ok(exec.visit_node_execution_states(&mut visitor)?)
     }
     /// Original canonical initializer owners, independent of optimized graph
