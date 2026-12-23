@@ -621,8 +621,8 @@ impl AttentionSpec {
     }
 
     pub(crate) fn packed_geometry(&self, shapes: &[Vec<usize>]) -> Option<([i32; 16], Vec<usize>)> {
-        let mut resolved = self.geometry_with_options(shapes, false)?;
-        Some((resolved.geometry, resolved.outputs.pop()?))
+        let resolved = self.geometry_with_options(shapes, false)?;
+        Some((resolved.geometry, resolved.outputs.into_iter().next()?))
     }
 
     fn geometry_with_options<'a>(
