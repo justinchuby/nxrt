@@ -1260,10 +1260,10 @@ fn region_buffer_validation_is_consumed_without_a_public_output_recipient() {
     assert!(ep.validation_state.lock().unwrap().active.is_none());
     assert!(matches!(run().unwrap().as_slice(), [None]));
     assert_eq!(ep.validation_consume_attempts.load(Ordering::Relaxed), 2);
-    assert!(executor.scratch_external_bindings.region_buffers.is_empty());
+    assert_eq!(executor.port_storage.outputs.len(), 1);
     assert!(
         executor
-            .scratch_external_bindings
+            .port_storage
             .outputs
             .values()
             .all(|value| value.ptr == 0 && value.backing_source.is_none())
@@ -5439,21 +5439,27 @@ fn shared_symbolic_kv_dim_downgrades_physical_capacity_when_any_peer_exposes_log
     assert!(full_k_binding.exposes_logical_input_shape());
     assert!(!full_v_binding.exposes_logical_input_shape());
     let mut mixed_bindings = [full_k_binding, full_v_binding];
-    let external = exec_mixed_mode
-        .prepare_external_bindings(&mut mixed_bindings)
-        .unwrap();
-    let bound = exec_mixed_mode
-        .bind_symbols::<&Tensor>(&[], &external)
+    let scope = BindingScope::persistent(
+        &mut exec_mixed_mode,
+        &mut mixed_bindings,
+        PortGeometry::Current,
+    )
+    .unwrap();
+    let bound = scope
+        .executor
+        .bind_symbols::<&Tensor>(&[], &scope.bindings)
         .unwrap();
     assert_eq!(bound.get(&SymbolId(11)), Some(&3));
-    exec_mixed_mode.scratch_external_bindings = external.into_scratch();
+    drop(scope);
     let ((), allocations) = count_host_allocations(|| {
         for _ in 0..8 {
-            let external = exec_mixed_mode
-                .prepare_external_bindings(&mut mixed_bindings)
-                .unwrap();
-            assert_eq!(external.inputs[&full_v].shape, [1, 1, 3, 4]);
-            exec_mixed_mode.scratch_external_bindings = external.into_scratch();
+            let scope = BindingScope::persistent(
+                &mut exec_mixed_mode,
+                &mut mixed_bindings,
+                PortGeometry::Current,
+            )
+            .unwrap();
+            assert_eq!(scope.bindings.inputs[&full_v].shape, [1, 1, 3, 4]);
         }
     });
     assert_eq!(allocations, 0);
