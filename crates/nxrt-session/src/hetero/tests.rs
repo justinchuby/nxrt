@@ -1004,10 +1004,7 @@ fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
             ),
         ];
         for (mut session, expected_root) in modes {
-            assert_eq!(
-                session.exec.core().adopted_native_host_program(),
-                expected_root
-            );
+            assert_eq!(session.exec.adopted_native_host_program(), expected_root);
             assert_eq!(
                 session.run(&[("x", &short)]).unwrap()[0].to_vec_f32(),
                 [2., 4.]
@@ -1151,7 +1148,7 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
         .build()
         .unwrap();
     assert_eq!(selected.graph().num_nodes(), 2);
-    assert!(selected.exec.core().adopted_native_host_program());
+    assert!(selected.exec.adopted_native_host_program());
     assert!(nxrt_loader::encode_model(&nxrt_loader::Model::new(selected.graph())).is_ok());
     selected.set_release_dead_values(true);
     let mut state = Tensor::from_f32(&[2, 2], &[1., -2., 3., -4.]).unwrap();
@@ -1200,13 +1197,13 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
             .build()
             .unwrap(),
     ] {
-        assert!(!session.exec.core().adopted_native_host_program());
+        assert!(!session.exec.adopted_native_host_program());
     }
     let mut split = crate::InferenceSession::builder()
         .model(&split)
         .build()
         .unwrap();
-    assert!(split.exec.core().adopted_native_host_program());
+    assert!(split.exec.adopted_native_host_program());
     let extra = Tensor::from_f32(&[2], &[-5., 6.]).unwrap();
     let outputs = split.run(&[("extra", &extra), ("x", &input)]).unwrap();
     assert_eq!(outputs[0].to_vec_f32(), [5., 6.]);
@@ -1215,7 +1212,7 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
         .model(managed)
         .build()
         .unwrap();
-    assert!(managed.exec.core().adopted_native_host_program());
+    assert!(managed.exec.adopted_native_host_program());
     let input = Tensor::from_i64(&[2], &[1, 2]).unwrap();
     assert_eq!(
         managed.run(&[("input", &input)]).unwrap()[0].to_vec_i64(),
@@ -1230,8 +1227,8 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
         .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
         .build()
         .unwrap();
-    assert!(strings.exec.core().adopted_native_host_program());
-    assert!(!ordinary_strings.exec.core().adopted_native_host_program());
+    assert!(strings.exec.adopted_native_host_program());
+    assert!(!ordinary_strings.exec.adopted_native_host_program());
     let first = strings.run(&[]).unwrap().pop().unwrap();
     let text = Tensor::from_strings(vec![2], vec!["".into(), "violet".into()]).unwrap();
     let borrowed = [("text", &text)];
@@ -1254,7 +1251,7 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
             .model(model)
             .build()
             .unwrap();
-        assert!(dynamic.exec.core().adopted_native_host_program());
+        assert!(dynamic.exec.adopted_native_host_program());
         assert_eq!(dynamic.graph().overridable_initializer_inputs().count(), 1);
         let retained = dynamic.run(&[("x", &short)]).unwrap();
         assert_eq!(retained[0].to_vec_f32(), [2., 4.]);
@@ -1313,8 +1310,8 @@ fn automatic_file_cpu_preserves_portable_random_state() {
         .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
         .build()
         .unwrap();
-    assert!(adopted.exec.core().adopted_native_host_program());
-    assert!(!ordinary.exec.core().adopted_native_host_program());
+    assert!(adopted.exec.adopted_native_host_program());
+    assert!(!ordinary.exec.adopted_native_host_program());
     let capture = |session: &mut crate::InferenceSession| {
         let mut states = Vec::new();
         session
@@ -1418,8 +1415,8 @@ fn automatic_file_cpu_preserves_nested_portable_state() {
         .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
         .build()
         .unwrap();
-    assert!(adopted.exec.core().adopted_native_host_program());
-    assert!(!ordinary.exec.core().adopted_native_host_program());
+    assert!(adopted.exec.adopted_native_host_program());
+    assert!(!ordinary.exec.adopted_native_host_program());
 
     let snapshot = |session: &mut crate::InferenceSession| {
         let mut states = Vec::new();
@@ -4202,6 +4199,50 @@ fn nested_kept_functions_legalize_to_fixpoint() {
 }
 
 #[test]
+fn mixed_session_owns_its_identity_and_borrows_no_region_for_bookkeeping() {
+    use crate::session_plan::SessionPlan;
+    use nxrt_ep_api::executor_artifacts::ExecutorInstanceId;
+
+    let graph = build_chain(&["Relu", "Abs"]);
+    let weights = weights();
+    let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
+    let owner = cpu_slot(2).provider;
+    let limits = OnnxLoadLimits::default();
+    let build = || {
+        let regions = HeterogeneousExecutor::build(
+            plan(&graph, &providers, &limits).unwrap(),
+            &graph,
+            &weights,
+            &providers,
+            None,
+            &limits,
+        )
+        .unwrap();
+        SessionPlan::mixed(regions, &owner).unwrap()
+    };
+    let mut first = build();
+    let second = build();
+    let id = first.instance_id();
+    assert_ne!(id, ExecutorInstanceId::UNSCOPED);
+    assert_ne!(id, second.instance_id());
+    assert_eq!(first.native_regions().count(), 2);
+    for region in first.native_regions().chain(second.native_regions()) {
+        assert_ne!(id, region.instance_id());
+        assert_ne!(second.instance_id(), region.instance_id());
+    }
+    assert!(Arc::ptr_eq(first.weights(), &weights));
+    assert!(std::ptr::addr_eq(first.memory_owner(), owner.as_ref()));
+    assert!(first.require_persistent_mut("test").is_err());
+    assert!(first.reset_device_graph().is_err());
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        first.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [0., 2., 0., 4.]
+    );
+    assert_eq!(first.instance_id(), id);
+}
+
+#[test]
 fn mixed_plan_uses_one_legalized_graph_for_metadata_and_binding_diagnostics() {
     let graph = kept_fused_add_relu_graph(true);
     let mut plan = crate::session_build::build_with_heterogeneous_enabled(
@@ -4212,21 +4253,27 @@ fn mixed_plan_uses_one_legalized_graph_for_metadata_and_binding_diagnostics() {
         &OnnxLoadLimits::default(),
     )
     .unwrap();
-    let crate::session_plan::SessionPlan::Mixed {
-        scaffold,
-        execution,
-    } = &plan
-    else {
+    let crate::session_plan::SessionPlan::Mixed { execution, .. } = &plan else {
         panic!("Add should stay on Host while Relu runs on the other provider");
     };
     assert!(std::ptr::eq(plan.graph(), execution.graph()));
-    assert_eq!(scaffold.graph().num_nodes(), 0);
+    assert!(plan.single().is_none());
+    assert!(
+        plan.native_regions()
+            .any(|region| region.device_id().is_host_accessible())
+    );
+    assert!(
+        plan.native_regions()
+            .all(|region| region.graph().num_nodes() > 0)
+    );
     assert_eq!(op_count(plan.graph(), "OuterFusedAddRelu"), 0);
     assert_eq!(op_count(plan.graph(), "Relu"), 1);
     assert_eq!(plan.pin_fixed_capacity_kv_capture_symbols(), 0);
 
     let mut binding = plan
-        .core()
+        .native_regions()
+        .find(|region| region.device_id().is_host_accessible())
+        .unwrap()
         .allocate_device_binding_fixed_strides(
             String::new(),
             "y".into(),
@@ -5610,8 +5657,8 @@ fn default_executor_opt_in_uses_mixed_plan_instead_of_whole_cpu_fallback() {
     .unwrap();
     assert!(
         executor
-            .core()
-            .execution_provider_fallback_report()
+            .single()
+            .and_then(|exec| exec.execution_provider_fallback_report())
             .is_none(),
         "mixed execution must not retain a whole-session CPU fallback report"
     );

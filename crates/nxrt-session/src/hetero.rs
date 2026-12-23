@@ -2951,6 +2951,10 @@ impl HeterogeneousExecutor {
             .count()
     }
 
+    pub(crate) fn weights(&self) -> &Arc<WeightStore> {
+        &self.weights
+    }
+
     pub(crate) fn graph(&self) -> &Graph {
         &self.graph
     }
