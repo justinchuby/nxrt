@@ -419,7 +419,9 @@ def write_tensor(path: Path, array: np.ndarray) -> None:
     from onnx import helper
     import numpy as np
 
-    array = np.ascontiguousarray(array)
+    # ascontiguousarray promotes a scalar Loop input to shape (1,).
+    # tobytes already serializes strided views in C order.
+    array = np.asarray(array)
     dtype_code = helper.np_dtype_to_tensor_dtype(array.dtype)
     payload = array.tobytes()
     with path.open("wb") as file:

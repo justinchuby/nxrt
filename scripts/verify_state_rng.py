@@ -9,6 +9,9 @@ from onnx.reference import ReferenceEvaluator
 
 from verify_state_kv import backend_case
 
+FIRST = [0x6627E8D5, 0xE169C58D, 0xBC57AC4C, 0x9B00DBD8]
+SECOND = [0xF8E4CCA4, 0x5CB200DB, 0xB1A574EB, 0x097EFF67]
+
 
 def verify(path: Path, vectors: Path | None) -> None:
     model = onnx.load(path)
@@ -27,8 +30,8 @@ def verify(path: Path, vectors: Path | None) -> None:
     # block of stream zero. The counter occupies only the first two words.
     limit = (1 << 32) - 1
     for index, (words, block, successor) in enumerate((
-        ([0] * 6, [0x6627E8D5, 0xE169C58D, 0xBC57AC4C, 0x9B00DBD8], [1, 0] + [0] * 4),
-        ([1] + [0] * 5, [0xF8E4CCA4, 0x5CB200DB, 0xB1A574EB, 0x097EFF67], [2, 0] + [0] * 4),
+        ([0] * 6, FIRST, [1, 0] + [0] * 4),
+        ([1] + [0] * 5, SECOND, [2, 0] + [0] * 4),
         ([limit] * 6, [0x408F276D, 0x41C83B0E, 0xA20BC7C6, 0x6D5451FD], [0, 0] + [limit] * 4),
     )):
         feeds = {"state": np.array(words, dtype=np.uint32)}
@@ -49,9 +52,60 @@ def verify(path: Path, vectors: Path | None) -> None:
     print("Philox4x32-10 passed 3 blocks including wraparound")
 
 
+def verify_loop(path: Path, vectors: Path | None) -> None:
+    model = onnx.load(path)
+    assert {op.domain: op.version for op in model.opset_import} == {"": 29}
+    (loop,) = model.graph.node
+    assert loop.op_type == "Loop" and not loop.domain
+    body = next(a.g for a in loop.attribute if a.name == "body")
+    assert all(not n.domain and not n.op_type.startswith("Random") for n in body.node)
+    onnx.checker.check_model(model, full_check=True)
+    inferred = onnx.shape_inference.infer_shapes(model, check_type=True, strict_mode=True)
+    runner = ReferenceEvaluator(inferred)
+    if vectors:
+        target = vectors / "test_philox_loop"
+        target.mkdir(parents=True, exist_ok=True)
+        # export-precision: synthetic FP32 latent with exactly representable updates
+        onnx.save(model, target / "model.onnx")
+
+    # The second invocation continues the first. A single request for seven
+    # iterations must stop after two. Empty calls preserve a nonzero counter.
+    blocks = np.array([FIRST, SECOND], dtype=np.uint32)
+    latents = np.array([[0, 2, 4, 6], [1, 2, 1, 2], [-0.5, 2, 1.5, 2]], dtype=np.float32)
+    states = np.zeros((3, 6), dtype=np.uint32)
+    states[:, 0] = [0, 1, 2]
+    cases = [
+        (1, True, 0, 1),
+        (1, True, 1, 2),
+        (7, True, 0, 2),
+        (0, True, 1, 1),
+        (7, False, 1, 1),
+    ]
+    for index, (trips, start, base, end) in enumerate(cases):
+        feeds = {
+            "trips": np.array(trips, dtype=np.int64),
+            "start": np.array(start),
+            "x": latents[base],
+            "r": states[base],
+        }
+        expected = [latents[end], states[end], blocks[base:end]]
+        # ONNX 1.24 ReferenceEvaluator uses vstack([]) on a zero-trip scan.
+        # Supply the empty [0,4] result directly to the Native backend tests.
+        if end != base:
+            observed = runner.run(None, {key: value.copy() for key, value in feeds.items()})
+            for actual, want in zip(observed, expected, strict=True):
+                np.testing.assert_array_equal(actual, want, strict=True)
+        if vectors:
+            backend_case(target, model, index, feeds, expected)
+    print("Philox Loop passed 3 nonempty reference cases")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
+    parser.add_argument("loop", type=Path, nargs="?", help="optional serialized denoising Loop")
     parser.add_argument("--vectors", type=Path, help="write optional ONNX backend test cases")
     args = parser.parse_args()
     verify(args.model, args.vectors)
+    if args.loop:
+        verify_loop(args.loop, args.vectors)
