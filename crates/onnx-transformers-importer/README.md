@@ -639,6 +639,17 @@ kernel-count prefix and sample standard deviation. Supply at least
 visible samples per row when using right padding. The training objective is
 not part of the graph.
 
+## Multimodal connectors
+
+`import_idefics3_connector_checkpoint` imports Idefics3's original
+bias-free post-vision-tower projection. Pass `vision_features` as
+`[images, side, side, vision_hidden_size]` with a positive side divisible
+by the configured `scale_factor`. It packs each patch group in row,
+column, channel order and returns `projected_features` as
+`[images, (side / scale_factor)^2, text_hidden_size]` in the checkpoint
+dtype. The vision tower, image-token splicing, and text decoder are not
+part of this component.
+
 ## Audio codecs
 
 `import_dac_decoder_checkpoint` imports the DAC waveform decoder from dense
