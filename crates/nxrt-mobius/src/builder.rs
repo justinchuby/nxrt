@@ -147,15 +147,6 @@ pub struct GraphBuilder {
     pub(crate) states: crate::state::Declarations,
 }
 impl GraphBuilder {
-    pub(crate) fn check_extra_nodes(&self, count: usize) -> Result<()> {
-        if count > self.limits.max_nodes.saturating_sub(self.graph.num_nodes()) {
-            return Err(invalid(format!(
-                "adding {count} node(s) would exceed max_nodes {}",
-                self.limits.max_nodes
-            )));
-        }
-        Ok(())
-    }
     pub fn new(limits: Limits) -> Self {
         Self::with_registry(limits, InferenceRegistry::native_runtime_registry())
     }

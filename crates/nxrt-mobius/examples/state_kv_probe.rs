@@ -9,6 +9,17 @@ use nxrt_session::{
 };
 use std::{error::Error, path::PathBuf, sync::Arc, time::Instant};
 
+fn feedback(g: &nxrt_ir::Graph) -> Result<nxrt_ir::state::KvFeedback, Box<dyn Error>> {
+    let ([k, v, _, _, _], [_, next_k, next_v]) = (g.inputs(), g.outputs()) else {
+        return Err("expected state_kv portable.onnx input and output ports".into());
+    };
+    Ok(nxrt_ir::state::KvFeedback {
+        past: [*k, *v],
+        present: [*next_k, *next_v],
+        capacity: 64.try_into()?,
+    })
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
     let file = PathBuf::from(args.next().ok_or("provide a state_kv example model")?);
@@ -28,6 +39,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         n
     };
+    let mut args = args.peekable();
+    let guarded = args.next_if(|v| v == "--guarded").is_some() || handoff;
     let plugin = args.next().map(PathBuf::from);
     let metal = plugin.is_some();
     let start = Instant::now();
@@ -49,13 +62,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         b.device(DevicePreference::Cpu)
     };
-    let explicit = g.opset_import(nxrt_ir::state::DOMAIN).is_some();
     enum Runner {
         Guarded(Box<nxrt_session::state::StateSession>),
         Plain(Box<InferenceSession>),
     }
-    let mut runner = if explicit {
-        Runner::Guarded(Box::new(b.build_state_graph(g, w)?))
+    let mut runner = if guarded {
+        let binding = feedback(&g)?;
+        Runner::Guarded(Box::new(b.build_kv_graph(g, w, &[binding])?))
     } else {
         Runner::Plain(Box::new(b.model_graph(g, w).build()?))
     };
@@ -78,7 +91,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     if handoff {
         let Runner::Guarded(s) = runner else {
-            return Err("handoff requires the state_kv explicit.onnx example".into());
+            return Err("handoff requires the state_kv portable.onnx example".into());
         };
         println!("middle metal={metal} plugin_nodes={claimed}/{nodes}");
         return handoff::run(&file, *s);
@@ -127,7 +140,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let first = times.remove(0);
     times.sort_unstable();
     println!(
-        "metal={metal} explicit={explicit} plugin_nodes={claimed}/{nodes} build_ns={} first_ns={first} warm_n={iters} p50_ns={} p95_ns={}",
+        "metal={metal} guarded={guarded} plugin_nodes={claimed}/{nodes} build_ns={} first_ns={first} warm_n={iters} p50_ns={} p95_ns={}",
         build.as_nanos(),
         times[iters / 2],
         times[(iters - 1) * 95 / 100]

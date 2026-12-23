@@ -17,6 +17,7 @@ pub use feedback::{
     FeedbackSession, GraphStateBinding, PublishedStep, StagedFeedback, StateDecision, StateExtent,
     TensorSlot, TensorState, TensorStateSpec,
 };
+pub use nxrt_ir::state::KvFeedback;
 mod region;
 pub use region::{StateDecline, StateProgram, StateSelection};
 mod publication;
@@ -34,7 +35,7 @@ use nxrt_loader::WeightStore;
 use std::sync::Arc;
 
 /// A plan and its matching private session. Keeping them together prevents
-/// accidentally running the decomposition without the original domain guards.
+/// using a feedback proof with a different graph.
 pub struct StateSession {
     session: InferenceSession,
     plan: KvPlan,
@@ -56,11 +57,11 @@ fn rejected(reason: String) -> SessionError {
 /// Check imported requirements and malformed nodes lacking a domain import
 /// before dead code, local function or control-flow rewriting can hide them.
 pub(super) fn require_portable(graph: &Graph) -> Result<()> {
-    let version = graph.opset_import(state::DOMAIN);
-    if version.is_some() || graph.nodes().values().any(|n| n.domain() == state::DOMAIN) {
+    if state::uses_state_domain(graph) {
+        let version = graph.opset_import(state::DOMAIN);
         let revision = version.map_or_else(|| "missing".into(), |v| v.to_string());
         return Err(rejected(format!(
-            "{} opset {revision} requires explicit admission via build_state_graph, or supply portable ONNX",
+            "{} opset {revision} cannot execute through tensor I/O. Bind native state ports to a supported region or export a standard tensor graph",
             state::DOMAIN
         )));
     }
@@ -89,17 +90,6 @@ impl SessionBuilder {
                 "cannot prove KV writes and readers for {feedback:?}, use ordinary tensor execution"
             ))
         })?;
-        StateSession::build(self, graph, weights, plan)
-    }
-
-    /// Admit an explicit pkg.nxrt.state v1 graph, expand it once, then let
-    /// each provider prepare the standard graph using its normal policy.
-    pub fn build_state_graph(
-        self,
-        graph: Graph,
-        weights: Arc<WeightStore>,
-    ) -> Result<StateSession> {
-        let (graph, plan) = state::expand_kv(graph).map_err(rejected)?;
         StateSession::build(self, graph, weights, plan)
     }
 }

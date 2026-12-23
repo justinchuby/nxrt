@@ -92,9 +92,10 @@ impl Prefix {
 pub(super) fn run(file: &std::path::Path, mut middle: StateSession) -> Result<(), Box<dyn Error>> {
     let cpu = || -> Result<StateSession, Box<dyn Error>> {
         let (graph, weights) = nxrt_loader::load_model_ir_with_weights(file, &Default::default())?;
+        let binding = super::feedback(&graph)?;
         Ok(InferenceSession::builder()
             .device(DevicePreference::Cpu)
-            .build_state_graph(graph, weights)?)
+            .build_kv_graph(graph, weights, &[binding])?)
     };
     let root = Prefix {
         key: tensor(2, &[])?,

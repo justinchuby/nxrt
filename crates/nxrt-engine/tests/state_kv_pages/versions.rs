@@ -2,19 +2,9 @@ use super::*;
 use nxrt_engine::native_decode::{PagedHistory, PagedKvStore};
 use nxrt_session::state::{StateConflict, StateHandle, WriteOutcome, WriteTicket};
 
-pub(super) fn program(encoding: StateEncoding) -> anyhow::Result<StateProgram<KvRowRegion>> {
-    let graph = fixture(encoding)?;
-    let feedback = graph
-        .opset_import(nxrt_ir::state::DOMAIN)
-        .is_none()
-        .then(|| nxrt_ir::state::KvFeedback {
-            past: graph.inputs()[..2].try_into().unwrap(),
-            present: graph.outputs()[2..].try_into().unwrap(),
-            capacity: 16.try_into().unwrap(),
-        });
-    let proof = KvRowRegion::probe(&graph, feedback)
-        .map_err(anyhow::Error::msg)?
-        .unwrap();
+pub(super) fn program() -> anyhow::Result<StateProgram<KvRowRegion>> {
+    let graph = fixture()?;
+    let proof = KvRowRegion::probe(&graph, fixture_binding(&graph, 16)).unwrap();
     Ok(
         StateProgram::select(proof, &[&CpuExecutionProvider::new()?])?
             .program
@@ -53,8 +43,16 @@ fn sibling_programs_branch_from_one_page_and_retry_cancelled_stages() -> anyhow:
     fn send_sync<T: Send + Sync>() {}
     send_sync::<StateHandle<PagedHistory>>();
     let store = PagedKvStore::new(cache(8))?;
-    let a = store.bind(program(StateEncoding::Portable)?);
-    let b = store.bind(program(StateEncoding::ExperimentalV1)?);
+    let a = store.bind(program()?);
+    // The successor from a tensor-proven session remains usable by a
+    // native graph after dropping its producer.
+    let (graph, binding) = native::reload()?;
+    let region = KvRowRegion::native(&graph, binding).unwrap().unwrap();
+    let b = store.bind(
+        StateProgram::select(region, &[&CpuExecutionProvider::new()?])?
+            .program
+            .unwrap(),
+    );
     let head = store.start()?;
     for _ in 0..4 {
         a.stage(reserve(&head), KvRowInputs::unmasked(&inputs(&[1., 2.])))?
@@ -113,7 +111,7 @@ fn identical_pool_geometry_cannot_authorize_foreign_writes_or_resurrect_revoked_
     assert!(PagedKvStore::new(populated).is_err());
     let group = PagedKvStore::new(cache(3))?;
     let other = PagedKvStore::new(cache(3))?;
-    let a = group.bind(program(StateEncoding::Portable)?);
+    let a = group.bind(program()?);
     let head = other.start()?;
     let local = group.start()?;
     let err = a
@@ -163,7 +161,7 @@ fn last_snapshot_owns_the_governor_grant_after_source_teardown() -> anyhow::Resu
         Tier::Host,
         HolderId::new(1),
     )?)?;
-    let session = pool.bind(program(StateEncoding::Portable)?);
+    let session = pool.bind(program()?);
     let head = pool.start()?;
     let saved = session
         .stage(reserve(&head), KvRowInputs::unmasked(&inputs(&[7., 8.])))?
@@ -189,7 +187,7 @@ fn last_snapshot_owns_the_governor_grant_after_source_teardown() -> anyhow::Resu
 #[test]
 fn prefix_forks_and_rewind_share_pages_until_the_first_divergent_write() -> anyhow::Result<()> {
     let store = PagedKvStore::new(cache(8))?;
-    let session = store.bind(program(StateEncoding::ExperimentalV1)?);
+    let session = store.bind(program()?);
     let head = store.start()?;
     let mut oracle = Vec::new();
     for i in 0..10 {

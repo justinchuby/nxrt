@@ -4,10 +4,10 @@ use super::*;
 use crate::functional::{WeightOrientation, linear};
 use nxrt_ir::{
     TensorData,
-    state::{KvFeedback, expand_kv, recognize_kv},
+    state::{KvFeedback, recognize_kv},
 };
 
-fn component(encoding: StateEncoding) -> Result<ComponentArtifact> {
+fn component() -> Result<ComponentArtifact> {
     let mut g = builder();
     let b = g.symbol("batch")?;
     let p = g.symbol("past")?;
@@ -52,11 +52,11 @@ fn component(encoding: StateEncoding) -> Result<ComponentArtifact> {
     let context = g.ops().kv_attention(&q, &next, Some(&mask))?;
     g.output("context", &context)?;
     g.kv_output(&past, &next)?;
-    g.finish_component_with_encoding(encoding)
+    g.finish_component()
 }
 
-fn graph(encoding: StateEncoding) -> Result<Graph> {
-    Ok(component(encoding)?.into_parts().0)
+fn graph() -> Result<Graph> {
+    Ok(component()?.into_parts().0)
 }
 
 fn feedback(g: &Graph) -> KvFeedback {
@@ -69,18 +69,19 @@ fn feedback(g: &Graph) -> KvFeedback {
 
 #[test]
 fn projected_attention_guards_hidden_rows_across_reload_and_session_handoff() -> Result<()> {
-    let portable = graph(StateEncoding::Portable)?;
+    let portable = graph()?;
     let binding = feedback(&portable);
-    let explicit = graph(StateEncoding::ExperimentalV1)?;
-    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&explicit)).unwrap();
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&portable)).unwrap();
     let loaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
     let cpu = || InferenceSession::builder().device(DevicePreference::Cpu);
     let weights = || Arc::new(WeightStore::new());
-    let mut a = cpu().build_state_graph(loaded, weights()).unwrap();
+    let mut a = cpu()
+        .build_kv_graph(loaded.clone(), weights(), &[feedback(&loaded)])
+        .unwrap();
     let mut b = cpu()
         .build_kv_graph(portable, weights(), &[binding])
         .unwrap();
-    let mut plain = session(expand_kv(explicit).unwrap().0);
+    let mut plain = session(loaded);
     let tensor = |shape: &[usize], data: &[f32]| Tensor::from_f32(shape, data).unwrap();
     let bools =
         |shape: Vec<usize>, data: &[u8]| Tensor::from_raw(DataType::Bool, shape, data).unwrap();
@@ -145,47 +146,33 @@ fn projected_attention_guards_hidden_rows_across_reload_and_session_handoff() ->
 #[test]
 fn projection_proof_declines_stale_transpose_even_with_plausible_tensor_annotations() -> Result<()>
 {
-    for encoding in [StateEncoding::Portable, StateEncoding::ExperimentalV1] {
-        let mut g = graph(encoding)?;
-        let transpose = g
-            .nodes()
-            .iter()
-            .find(|(_, node)| node.op_type == "Transpose")
-            .unwrap()
-            .0;
-        g.node_mut(transpose)
-            .attributes_mut()
-            .insert("perm".into(), nxrt_ir::Attribute::Ints(vec![0, 1, 2, 3]));
-        match encoding {
-            StateEncoding::Portable => assert!(recognize_kv(&g, &[feedback(&g)]).is_none()),
-            StateEncoding::ExperimentalV1 => {
-                assert!(expand_kv(g).unwrap_err().contains("projection"))
-            }
-        }
-    }
+    let mut g = graph()?;
+    let transpose = g
+        .nodes()
+        .iter()
+        .find(|(_, node)| node.op_type == "Transpose")
+        .unwrap()
+        .0;
+    g.node_mut(transpose)
+        .attributes_mut()
+        .insert("perm".into(), nxrt_ir::Attribute::Ints(vec![0, 1, 2, 3]));
+    assert!(recognize_kv(&g, &[feedback(&g)]).is_none());
     Ok(())
 }
 
 #[test]
 fn overridable_split_vector_cannot_prove_token_count() -> Result<()> {
-    for encoding in [StateEncoding::Portable, StateEncoding::ExperimentalV1] {
-        let mut g = graph(encoding)?;
-        let vector = g
-            .nodes()
-            .values()
-            .find(|n| n.op_type == "Reshape")
-            .unwrap()
-            .inputs()[1]
-            .unwrap();
-        g.value_mut(vector).set_name(Some("runtime_split".into()));
-        g.add_input(vector);
-        match encoding {
-            StateEncoding::Portable => assert!(recognize_kv(&g, &[feedback(&g)]).is_none()),
-            StateEncoding::ExperimentalV1 => {
-                assert!(expand_kv(g).unwrap_err().contains("projection"))
-            }
-        }
-    }
+    let mut g = graph()?;
+    let vector = g
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "Reshape")
+        .unwrap()
+        .inputs()[1]
+        .unwrap();
+    g.value_mut(vector).set_name(Some("runtime_split".into()));
+    g.add_input(vector);
+    assert!(recognize_kv(&g, &[feedback(&g)]).is_none());
     Ok(())
 }
 
@@ -205,52 +192,38 @@ fn mask_uses_the_same_graph_and_version_as_the_query() -> Result<()> {
 }
 
 #[test]
-fn projection_expansion_keeps_aliases_and_rejects_inconsistent_feedback() -> Result<()> {
-    let explicit = component(StateEncoding::ExperimentalV1)?;
-    let (g, mut groups) = explicit.into_parts();
+fn projection_proof_keeps_aliases_and_rejects_inconsistent_feedback() -> Result<()> {
+    let portable = component()?;
+    let (g, mut groups) = portable.into_parts();
     groups[0].ports.reverse();
-    let explicit = ComponentArtifact::from_parts(g, groups);
-    let bindings = explicit.kv_feedback()?;
-    let expected = feedback(explicit.graph());
+    let portable = ComponentArtifact::from_parts(g, groups);
+    let bindings = portable.kv_feedback()?;
+    let expected = feedback(portable.graph());
     assert_eq!(bindings.len(), 1);
     assert_eq!(bindings[0].past, expected.past);
     assert_eq!(bindings[0].present, expected.present);
     assert_eq!(bindings[0].capacity, expected.capacity);
-    let (portable, plan) = explicit.expand_kv()?;
+    let plan = portable.kv_plan()?.unwrap();
     assert_eq!(plan.operations().len(), 3);
     assert!(recognize_kv(portable.graph(), &portable.kv_feedback()?).is_some());
-    assert!(portable.expand_kv().is_err());
 
-    for (case, reason) in [
-        "capacity",
-        "bounds",
-        "role",
-        "append semantics",
-        "incomplete",
-    ]
-    .iter()
-    .enumerate()
+    for (case, reason) in ["bounds", "bounds", "role", "append semantics", "incomplete"]
+        .iter()
+        .enumerate()
     {
-        let (graph, mut groups) = component(StateEncoding::ExperimentalV1)?.into_parts();
+        let (graph, mut groups) = component()?.into_parts();
         let group = &mut groups[0];
         match case {
-            0 => {
-                for p in &mut group.ports {
-                    p.maximum_extent = Some(9);
-                }
-            }
+            0 => group.ports[0].maximum_extent = Some(9),
             1 => group.ports[0].maximum_extent = None,
             2 => group.ports[1].role = group.ports[0].role,
             3 => group.update = Some(StateUpdate::Replace),
             _ => group.ports[1].layer = Some(1),
         }
-        let err = ComponentArtifact::validate_graph("block", &graph, &groups).unwrap_err();
+        let err = ComponentArtifact::from_parts(graph, groups)
+            .kv_plan()
+            .unwrap_err();
         assert!(err.to_string().contains(reason), "{err}");
-        assert!(
-            ComponentArtifact::from_parts(graph, groups)
-                .expand_kv()
-                .is_err()
-        );
     }
     Ok(())
 }
