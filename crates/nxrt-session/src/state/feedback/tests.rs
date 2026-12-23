@@ -1,10 +1,13 @@
 use super::*;
+
 use crate::{
     DevicePreference, SessionBuilder, SessionError,
     state::{StateConflict, WriteOutcome},
 };
 use nxrt_ir::{Graph, Node, NodeId, TensorData, WeightRef, static_shape};
 use nxrt_loader::WeightStore;
+
+mod growth;
 
 fn builder(group: &SharedWeightGroup) -> SessionBuilder {
     SessionBuilder::new()
@@ -372,6 +375,10 @@ fn guarded_attention_checks_lineage_order_and_capacity_across_handoff() {
     reversed[1].output = "next_a";
     assert!(attention(&group).bind_state(&spec, &reversed).is_err());
     let a = attention(&group);
+    assert!(a.plan().imports_history("prior_a"));
+    assert!(a.plan().imports_history("prior_b"));
+    assert!(!a.plan().imports_history("k"));
+    assert!(!a.plan().imports_history("next_a"));
     assert!(
         a.plan()
             .validate_feedback(&[("prior_a", "next_a")])
@@ -382,6 +389,21 @@ fn guarded_attention_checks_lineage_order_and_capacity_across_handoff() {
     let mut second = attention(&group).bind_state(&spec, &ports).unwrap();
     let empty = || Tensor::from_f32(&[1, 1, 0, 2], &[]).unwrap();
     let head = spec.start(vec![("a", empty()), ("b", empty())]).unwrap();
+    let empty_pin = head.pin().unwrap();
+    let seed = Tensor::from_f32(&[1, 1, 1, 2], &[0., 0.]).unwrap();
+    let error = second
+        .plan_growth(
+            empty_pin.get(),
+            &[crate::state::PrefixGrowth {
+                slot: "a",
+                axis: 2,
+                live: 0,
+                initializer: &seed,
+            }],
+        )
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("unpadded history"), "{error}");
     let row = |x, y| Tensor::from_f32(&[1, 1, 1, 2], &[x, y]).unwrap();
     let q = row(0., 0.);
     let one = first

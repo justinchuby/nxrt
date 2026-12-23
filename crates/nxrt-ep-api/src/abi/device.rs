@@ -1111,6 +1111,17 @@ struct Transfer {
 }
 
 impl Transfer {
+    fn for_upload(runtime: &Arc<PluginRuntime>, action: &str) -> Result<Self> {
+        let boundary = runtime.device.as_ref().expect("prepared Device runtime");
+        let transfer = Self::create(runtime)?;
+        transfer.check_pair(
+            action,
+            memory_info::host_cpu_memory_info().cast(),
+            boundary.info.cast(),
+        )?;
+        Ok(transfer)
+    }
+
     fn create(runtime: &Arc<PluginRuntime>) -> Result<Self> {
         let create = unsafe { (*runtime.factory).CreateDataTransfer }.ok_or_else(|| {
             kernel_error("factory has no CreateDataTransfer; use a plugin supporting synchronous device transfers")
@@ -1364,17 +1375,37 @@ impl HostStaging {
                     spec.dtype, spec.shape
                 ))
             })?;
+        Self::allocate(layout)
+    }
+
+    fn allocate(layout: std::alloc::Layout) -> Result<Self> {
         // TensorSpec proves a nonzero extent. Keep the original writable
         // allocation pointer, not one derived from a shared byte borrow.
         let data = std::ptr::NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }).ok_or_else(
             || {
                 kernel_error(format!(
                     "cannot allocate {} Host staging bytes; reduce the tensor size",
-                    spec.len
+                    layout.size()
                 ))
             },
         )?;
         Ok(Self { data, layout })
+    }
+
+    /// Grow monotonically across the different sizes and alignments of the
+    /// fixed input ports. Only the written prefix belongs to the current view.
+    fn write_refill(&mut self, bytes: &[u8], alignment: usize) -> Result<()> {
+        if self.layout.size() < bytes.len() || self.layout.align() < alignment {
+            let len = self.layout.size().max(bytes.len());
+            let align = self.layout.align().max(alignment);
+            let layout = std::alloc::Layout::from_size_align(len, align).map_err(|e| {
+                kernel_error(format!("cannot grow fixed Device staging to {len} bytes aligned to {align}: {e}; reduce the input size"))
+            })?;
+            *self = Self::allocate(layout)?;
+        }
+        // SAFETY: the private allocation has sufficient extent and alignment.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr(), bytes.len()) };
+        Ok(())
     }
 
     pub(super) fn ptr(&self) -> *mut u8 {
@@ -1923,14 +1954,7 @@ fn stage_resident_upload(
     let SubmissionInput::Staged(Some(source)) = stage_input(spec, bytes)? else {
         unreachable!("nonempty input is staged")
     };
-    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
-    let transfer = Transfer::create(runtime)?;
-    transfer.check_pair(
-        action,
-        memory_info::host_cpu_memory_info().cast(),
-        boundary.info.cast(),
-    )?;
-    Ok((source, transfer))
+    Ok((source, Transfer::for_upload(runtime, action)?))
 }
 
 pub(super) fn upload_resident_input(
@@ -2239,6 +2263,8 @@ mod tests {
             static DUPLICATE_NEXT: Cell<bool> = const { Cell::new(false) };
             static LAST_STREAM: Cell<usize> = const { Cell::new(0) };
             static CERTIFIED_STREAM: Cell<usize> = const { Cell::new(0) };
+            static REFILL_SOURCE: Cell<usize> = const { Cell::new(0) };
+            static TRANSFERS_CREATED: Cell<usize> = const { Cell::new(0) };
             static LAST_SYNC_DESTINATION: Cell<usize> = const { Cell::new(0) };
         }
         unsafe extern "C" fn certify_mock_compute(
@@ -2491,6 +2517,7 @@ mod tests {
                     source.byte_len(),
                 );
                 if streams.is_null() {
+                    REFILL_SOURCE.with(|source| source.set(src_data.addr()));
                     LAST_SYNC_DESTINATION.with(|destination| destination.set(dst_data.addr()));
                 }
                 if !streams.is_null()
@@ -2522,6 +2549,7 @@ mod tests {
             out: *mut *mut ort::OrtDataTransferImpl,
         ) -> ort::OrtStatusPtr {
             unsafe {
+                TRANSFERS_CREATED.with(|count| count.set(count.get() + 1));
                 *out = Box::into_raw(Box::new(ort::OrtDataTransferImpl {
                     ort_version_supported: ort::ORT_API_VERSION,
                     CanCopy: Some(can_copy),
@@ -3838,8 +3866,16 @@ mod tests {
             assert_eq!(fixed.readback(2, 0).unwrap(), snapshot);
             let allocations = DEVICE_ALLOCS.load(Relaxed);
             let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            let transfers = TRANSFERS_CREATED.with(Cell::get);
+            fixed.refill_input(0, 0, &13_u32.to_ne_bytes()).unwrap();
+            let source = REFILL_SOURCE.with(Cell::get);
+            assert_ne!(source, 0);
+            fixed.run().unwrap();
+            // A later refill must use the same workspace and the new bytes.
             fixed.refill_input(0, 0, &changed).unwrap();
-            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 1);
+            assert_eq!(REFILL_SOURCE.with(Cell::get), source);
+            assert_eq!(TRANSFERS_CREATED.with(Cell::get), transfers + 1);
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 2);
             assert_eq!(LAST_SYNC_DESTINATION.with(Cell::get), input_address);
             assert!(fixed.readback(2, 0).is_err());
             fixed.run().unwrap();
@@ -3890,12 +3926,15 @@ mod tests {
                 .prepare_fixed_sequence(&mut [next_call])
                 .unwrap();
             drop(next_seed);
+            failed_refill.refill_input(0, 0, &changed).unwrap();
+            let transfers = TRANSFERS_CREATED.with(Cell::get);
             let releases = STATE_RELEASES.load(Relaxed);
             let frees = DEVICE_FREES.load(Relaxed);
             FAIL_READBACK.store(true, Relaxed);
             let error = failed_refill.refill_input(0, 0, &changed).unwrap_err();
             FAIL_READBACK.store(false, Relaxed);
             assert!(error.to_string().contains("quarantined"));
+            assert_eq!(TRANSFERS_CREATED.with(Cell::get), transfers);
             assert!(failed_refill.readback(0, 0).is_err());
             assert!(
                 failed_refill
@@ -5623,6 +5662,27 @@ mod tests {
         assert!(discovery.adopt(released).is_none());
         assert!(discovery.adopt(live).is_some());
         assert!(discovery.adopt(live).is_none());
+    }
+
+    #[test]
+    fn refill_staging_reuses_the_largest_extent_and_alignment_across_ports() {
+        let mut stage = HostStaging::new(&TensorSpec {
+            dtype: DataType::Uint8,
+            shape: vec![3],
+            len: 3,
+        })
+        .unwrap();
+        stage.write_refill(&[1; 33], 1).unwrap();
+        stage.write_refill(&[2; 8], 8).unwrap();
+        let ptr = stage.ptr();
+        assert_eq!(ptr.align_offset(8), 0);
+        for (len, align) in [(33, 1), (8, 8), (16, 4), (3, 1)] {
+            let bytes = vec![len as u8; len];
+            stage.write_refill(&bytes, align).unwrap();
+            assert_eq!(stage.ptr(), ptr);
+            assert_eq!(stage.len(), 33);
+            assert_eq!(unsafe { std::slice::from_raw_parts(ptr, len) }, bytes);
+        }
     }
 
     #[test]

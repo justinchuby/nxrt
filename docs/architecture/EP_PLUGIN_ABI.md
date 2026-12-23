@@ -261,6 +261,15 @@ at the same address only after outside owners and prepared readers release
 them. A refill updates every in-sequence reader of that input and invalidates
 the prior outputs. A forwarded input is not refillable.
 
+The first fixed input refill prepares one transfer object and a private Host
+staging allocation for that sequence. Synchronous completion allows later
+ports to reuse the same storage. Capacity and alignment grow to the largest
+requirements seen so far. Only the current port's bytes are visible to the
+transfer. A failed copy quarantines the workspace along with the bindings.
+This avoids repeated staging allocations after warmup while retaining up to
+the largest refilled input until sequence teardown. Snapshot readbacks still
+return independent owned storage.
+
 An application can explicitly `capture()` a warmed fixed sequence if the
 pinned image advertises `CAP_BOUND_DEVICE_GRAPH_V1` and accepts every compiled
 call on that native stream. The CUDA pilot accepts the warmed direct unary

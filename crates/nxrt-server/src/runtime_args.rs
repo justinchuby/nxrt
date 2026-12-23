@@ -51,6 +51,9 @@ pub enum AnePhase {
 /// Backend, device and memory-ceiling flags.
 #[derive(Debug, Args, Default, Clone)]
 pub struct EngineArgs {
+    /// Trusted JSON file mapping workflow components to exclusive Host plugins.
+    #[arg(long, value_name = "ROUTES.json", conflicts_with = "device")]
+    pub component_plugins: Option<std::path::PathBuf>,
     /// Opt in to stateless Native CPU still-image chat with this Host KV peak limit in bytes.
     #[arg(long, value_name = "BYTES", requires = "mmproj")]
     pub gguf_windowed_image_max_peak_kv_bytes: Option<std::num::NonZeroUsize>,
@@ -60,10 +63,12 @@ pub struct EngineArgs {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     /// Run the complete decoder through a trusted Drift Metal plugin with mapped weights.
     #[arg(long, value_name = "DYLIB", conflicts_with = "device")]
+    #[arg(conflicts_with = "component_plugins")]
     pub drift_metal: Option<std::path::PathBuf>,
     #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
     /// Use ANE for prefill or both phases on CPU, or for prefill alongside --drift-metal.
     #[arg(long, value_enum)]
+    #[arg(conflicts_with = "component_plugins")]
     pub ane: Option<AnePhase>,
     #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
     /// Store Q4_0 ANE weights as INT4 constants. Cold compilation can take minutes.
@@ -475,6 +480,23 @@ impl EngineArgs {
                 config.host_placement = Some(std::sync::Arc::new(policy));
             }
         }
+        if let Some(path) = &self.component_plugins {
+            anyhow::ensure!(
+                self.device.is_none()
+                    && config.host_placement.is_none()
+                    && config.host_prefill.is_none()
+                    && matches!(
+                        config.native_device,
+                        None | Some(nxrt_engine::NativeDecodeDevice::Cpu)
+                    ),
+                "--component-plugins selects Native Host placement. Omit other placement and device flags"
+            );
+            config.decode_backend = EngineDecodeBackend::Native;
+            config.native_device = Some(nxrt_engine::NativeDecodeDevice::Cpu);
+            config.host_placement = Some(std::sync::Arc::new(
+                nxrt_engine::native_decode::WorkflowPlugins::from_file(path)?,
+            ));
+        }
         // Upstream applies each scalar callback even for a currently unselected
         // strategy. Validate and retain all authored flags; only the selected
         // strategy decides execution. Unselected options never enable drafting.
@@ -606,6 +628,28 @@ impl CpuArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn component_plugins_select_native_workflow_placement() -> anyhow::Result<()> {
+        use clap::Parser;
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("routes.json");
+        std::fs::write(
+            &file,
+            r#"{"components":{"render":{"provider":"fixture","library":"test.so"}}}"#,
+        )?;
+        let path = file.to_str().unwrap();
+        let config = NgramCli::try_parse_from(["test", "--component-plugins", path])?
+            .engine
+            .to_config()?;
+        assert!(config.host_placement.is_some());
+        assert_eq!(config.decode_backend, EngineDecodeBackend::Native);
+        assert!(
+            NgramCli::try_parse_from(["test", "--component-plugins", path, "--device", "cpu"])
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]

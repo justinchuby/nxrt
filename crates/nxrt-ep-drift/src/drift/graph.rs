@@ -14257,29 +14257,20 @@ impl Kernel for SymbolicGraph {
                 return Ok(Some(bucket.shapes(past)));
             }
         }
-        let matches_profile = |profile: &Specialization| {
-            inputs.len() == profile.kernel.input_shapes.len()
-                && inputs.iter().zip(&profile.kernel.input_shapes).all(
-                    |(actual, (dtype, shape))| {
-                        actual.present && actual.dtype == *dtype && actual.shape == shape.as_slice()
-                    },
-                )
-        };
-        if let Some(profile) = cache
+        if let Some(outputs) = cache
             .current
             .iter()
             .chain(cache.prefill.iter())
             .chain(&cache.decode)
-            .find(|profile| matches_profile(profile))
+            .find_map(|profile| {
+                profile_outputs(
+                    inputs,
+                    &profile.kernel.input_shapes,
+                    &profile.kernel.output_shapes,
+                )
+            })
         {
-            return Ok(Some(
-                profile
-                    .kernel
-                    .output_shapes
-                    .iter()
-                    .map(|(_, shape)| shape.clone())
-                    .collect(),
-            ));
+            return Ok(Some(outputs));
         }
         let bindings = self.bindings(inputs)?;
         if let Some(pending) = &cache.pending
@@ -15121,7 +15112,59 @@ impl GraphKernel {
     }
 }
 
+// Private folding can resolve every extent even when the Host graph still
+// declares symbolic outputs. Use the same logical ports as a cached profile.
+fn profile_outputs(
+    inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+    expected: &[(DataType, Vec<usize>)],
+    outputs: &[(DataType, Vec<usize>)],
+) -> Option<Vec<Vec<usize>>> {
+    (inputs.len() == expected.len()
+        && inputs.iter().zip(expected).all(|(actual, (dtype, shape))| {
+            actual.present && actual.dtype == *dtype && actual.shape == shape.as_slice()
+        }))
+    .then(|| outputs.iter().map(|(_, shape)| shape.clone()).collect())
+}
+
+#[cfg(test)]
+#[test]
+fn fixed_profile_metadata_requires_exact_inputs_and_keeps_logical_output_order() {
+    use nxrt_ep_api::TensorMetadata;
+    let f = DataType::Float32;
+    let h = DataType::Float16;
+    let expected = [(f, vec![1, 3]), (h, vec![3, 5])];
+    let outputs = [(h, vec![1, 5]), (f, vec![])];
+    let a = TensorMetadata::new(f, &[1, 3], true);
+    let b = TensorMetadata::new(h, &[3, 5], true);
+    assert_eq!(
+        profile_outputs(&[a, b], &expected, &outputs),
+        Some(vec![vec![1, 5], vec![]])
+    );
+    assert!(profile_outputs(&[a], &expected, &outputs).is_none());
+    for wrong in [
+        TensorMetadata::new(f, &[3, 5], true),
+        TensorMetadata::new(h, &[5, 3], true),
+        TensorMetadata::new(h, &[3, 5], false),
+    ] {
+        assert!(profile_outputs(&[a, wrong], &expected, &outputs).is_none());
+    }
+}
+
 impl Kernel for GraphKernel {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        true
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        profile_outputs(inputs, &self.input_shapes, &self.output_shapes).map(Some).ok_or_else(|| invalid(format!(
+            "compiled Drift partition expects {:?}, got {inputs:?}; bind the compiled input shapes and dtypes",
+            self.input_shapes
+        )))
+    }
+
     fn set_constant_inputs(&mut self, constants: &[bool]) {
         // Only the host's immutable-input contract authorizes reuse. Initializer
         // metadata alone includes overridable graph inputs.

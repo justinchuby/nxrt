@@ -125,6 +125,65 @@ storage and materialize the entire present cache. It gives no guarantee of
 bounded device scratch or page reuse. See the [Native CPU examples](../../crates/nxrt-session/src/state/feedback/tests.rs)
 for cancellation, flush, branch isolation and cross-session attention.
 
+### Grow a Host prefix during a sibling step
+
+Consider a stereo recorder whose next graph has space for five frames.
+Two frames are live in the three-frame graph. A flat copy would put the
+second channel at the wrong offset and preserve stale samples. The same
+problem occurs when a decoder changes its attention capacity.
+
+```text
+                         immutable version n
+                  ┌───────────┴────────────┐
+             audio and power             cursor
+         [L L x] [R R x]                   │
+                  │ copy each live span    │ borrow
+         [L L · · ·] [R R · · ·]           │
+                  └───────────┬────────────┘
+             first step on the larger graph
+                              │
+                 publish n+1 or keep n
+```
+
+Each dot comes from the destination initializer. Use the same spec and
+weight group for both graphs. Declare each variable capacity with
+`StateExtent::AtMost`. The application chooses a compatible profile and
+supplies the valid length for each changed slot from the reserved cut.
+The spec alone cannot prove that unused rows are disposable.
+
+```rust
+let ticket = head.reserve(&expected)?;
+let changes = [
+    PrefixGrowth { slot: "audio", axis: 1, live: 2, initializer: &audio_seed },
+    PrefixGrowth { slot: "squares", axis: 1, live: 2, initializer: &power_seed },
+];
+let plan = larger.plan_growth(ticket.base().get(), &changes)?;
+let cost = plan.cost();
+let staged = plan.stage(&[("frame", &frame)], destination_byte_limit)?;
+let committed = ticket.publish_pinned(staged.state)?;
+```
+
+The [planner](../../crates/nxrt-session/src/state/feedback/growth.rs)
+checks every destination input before copying. The limit covers the sum
+of copied and initialized bytes. Seeds, borrowed slots, graph workspace
+and outputs have their own lifetimes. The enlarged inputs are private.
+The committed version advances once, with the first successful graph
+step. Drop the ticket on failure or include the staged outputs in a
+larger transaction. Old snapshots and forks keep the original shape.
+
+The [Native CPU test](../../crates/nxrt-session/src/state/feedback/tests/growth.rs)
+checks 32 copied bytes, 48 initialized bytes and a 16-byte borrowed cursor.
+It compares every successor against a recording that started at the larger
+capacity, including after cancellation, retry and source Session drop.
+
+This operation requires contiguous, byte-addressable Host elements and
+one growing axis per changed slot. A wrapped ring needs explicit reordering.
+A guarded KV import takes its full physical extent as history and rejects
+padding. A profile requiring missing auxiliary state needs reconstruction
+or replay. The [fixed Host decoder](../genai/MOBIUS_WORKFLOW_PRODUCER.md)
+uses the same `HostPrefixCopy` after proving its graph-specific transfer
+contract. It can switch owners between steps without running a forward.
+
 ### Keep fixed feedback on a Device stream
 
 For example, an iterative solver must keep its position and velocity at the

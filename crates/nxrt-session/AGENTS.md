@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Validate explicit Host feedback growth against the shared spec and target ports. Copy live prefixes using the destination initializer, borrow unchanged inputs and leave the first successor private for the outer writer. Keep capacity choice and logical length policy with the caller.
 - Plan explicit, lossless handoffs of completed resident feedback. Check the exact spec, shape and physical source before changing a representation without advancing its version.
 - Select fixed Device feedback by the ticket’s actual input bank. Preserve explicit publication after a synchronous replay and keep branch overflow policy with the caller.
 - Bind invariant tensor feedback on strict Device partitions. Keep reservations separate from submitted stream loans. Fence before exposing candidates and preserve the plugin runtime's quarantine on ambiguous completion.

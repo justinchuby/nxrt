@@ -2172,7 +2172,11 @@ out[i] = in[i];
     let out = ep.allocate(bytes, 256).unwrap();
     let out_p = cuptr(out.as_ptr());
 
-    for _ in 0..8 {
+    let queue = std::num::NonZeroUsize::new(runtime.stream_ptr() as usize).unwrap();
+    let other = std::num::NonZeroUsize::new(runtime.copy_stream().cu_stream() as usize).unwrap();
+    // SAFETY: the endpoints stay live until the final drain.
+    assert!(!unsafe { ep.try_copy_on_stream(other, &src, &mut dst, bytes) }.unwrap());
+    for iteration in 0..10 {
         // Poison the device destination so a premature read is detectable.
         let poison = vec![-321.0f32; n];
         let poison_bytes =
@@ -2180,19 +2184,39 @@ out[i] = in[i];
         unsafe { runtime.htod(poison_bytes, cuptr(dst.as_ptr())) }.unwrap();
         runtime.synchronize().unwrap();
 
-        // Occupy the transfer stream so the async copy cannot finish at once.
+        // Delaying the transfer exposes a missing consumer wait. For the final
+        // iteration delay a prior write on compute instead. It must finish
+        // before the upload, otherwise it overwrites the new payload.
+        let prior_write = iteration == 9;
+        if prior_write {
+            unsafe { runtime.htod(poison_bytes, out_p) }.unwrap();
+        }
         let spin: i64 = 8_000_000;
-        let mut delay = runtime.copy_stream().launch_builder(&spin_delay);
+        let stream = if prior_write {
+            runtime.stream()
+        } else {
+            runtime.copy_stream()
+        };
+        let mut delay = stream.launch_builder(&spin_delay);
         delay.arg(&spin);
         unsafe { delay.launch(LaunchConfig::for_num_elems(1)).unwrap() };
+        if prior_write {
+            // SAFETY: both allocations span bytes and are live through readback.
+            unsafe { runtime.dtod_async(out_p, cuptr(dst.as_ptr()), bytes) }.unwrap();
+        }
 
-        // Public EP surface: async prefetch, then await its fence.
-        let fence = ep.copy_async(&src, &mut dst, bytes).unwrap();
-        assert!(
-            !fence.is_signalled(),
-            "a real transfer must return an unsignalled fence"
-        );
-        ep.wait_fence(&fence).unwrap();
+        if iteration < 8 {
+            let fence = ep.copy_async(&src, &mut dst, bytes).unwrap();
+            assert!(
+                !fence.is_signalled(),
+                "a real transfer must return an unsignalled fence"
+            );
+            ep.wait_fence(&fence).unwrap();
+        } else {
+            // SAFETY: both allocations stay live and immutable to the host until
+            // the ordered consumer and its synchronous readback complete.
+            assert!(unsafe { ep.try_copy_on_stream(queue, &src, &mut dst, bytes) }.unwrap());
+        }
 
         // Consume the prefetched buffer on the compute stream.
         let dst_p = cuptr(dst.as_ptr());
