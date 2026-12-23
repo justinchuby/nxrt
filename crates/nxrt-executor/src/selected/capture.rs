@@ -252,10 +252,8 @@ pub enum DeviceGraphCaptureResult {
     NotCapturable(CaptureDeclineReport),
 }
 
-// Boxing the executed variant would allocate on every warmed device-bound run.
-#[allow(clippy::large_enum_variant)]
 pub(super) enum ScopedRunResult {
-    Executed(ScopedOutputs),
+    Executed,
     NotCapturable(CaptureDeclineReport),
 }
 

@@ -59,7 +59,7 @@ impl<'a> ChildWorkspaceLoan<'a> {
         &mut self,
         inputs: &[(&str, &Tensor)],
         scope: &ChildCaptureScope<'_>,
-    ) -> Result<ScopedOutputs> {
+    ) -> Result<Vec<Tensor>> {
         self.executor.run_with_capture_scope(inputs, scope)
     }
 }
@@ -429,33 +429,13 @@ impl ChildExecutor {
                 inputs.push((name.as_str(), tensor));
             }
         }
-        let outputs = match workspace {
+        match workspace {
             Some(parent) => ChildWorkspaceLoan::new(&mut self.compiled[cache_index].exec, parent)?
                 .run(&inputs, &scope),
             None => self.compiled[cache_index]
                 .exec
                 .run_with_capture_scope(&inputs, &scope),
-        }?;
-        outputs.into_iter()
-            .map(|output| {
-                let output = output.ok_or_else(|| {
-                    RuntimeError::Internal(format!(
-                        "subgraph '{}' unexpectedly suppressed an output",
-                        self.name
-                    ))
-                })?;
-                match output {
-                    SessionOutput::Tensor(tensor) => Ok(tensor),
-                    SessionOutput::Sequence(_) | SessionOutput::MapSequence(_) | SessionOutput::Map(_) => Err(RuntimeError::SequenceOp {
-                        op: "<control-flow output>".to_string(),
-                        reason: format!(
-                            "subgraph '{}' produced a Sequence output where this control-flow path requires a tensor",
-                            self.name
-                        ),
-                    }),
-                }
-            })
-            .collect()
+        }
     }
 }
 

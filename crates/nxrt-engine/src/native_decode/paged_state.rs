@@ -16,10 +16,10 @@ use std::cell::Cell;
 
 mod versions;
 pub use versions::{
-    BoundPagedBatch, PagedBundle, PagedChunk, PagedChunkOutcome, PagedHistory, PagedKvSession,
-    PagedKvStore, PagedLayerStep, PagedLayers, PagedReplica, PagedStepResult, PagedStoreBusy,
-    PendingPagedChunk, PendingPagedLayers, PendingPagedStep, RecoveredPrefix, ReplicaInput,
-    ReplicaLayout, ReplicaRowSession, ReplicaView, ReplicaWrites, SparsePagedLayers,
+    BoundPagedBatch, PagedBundle, PagedChunk, PagedChunkOutcome, PagedForkCost, PagedHistory,
+    PagedKvSession, PagedKvStore, PagedLayerStep, PagedLayers, PagedReplica, PagedStepResult,
+    PagedStoreBusy, PendingPagedChunk, PendingPagedLayers, PendingPagedStep, RecoveredPrefix,
+    ReplicaInput, ReplicaLayout, ReplicaRowSession, ReplicaView, ReplicaWrites, SparsePagedLayers,
 };
 
 pub struct PagedKvStep {

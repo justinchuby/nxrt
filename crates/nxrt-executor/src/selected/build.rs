@@ -1268,7 +1268,9 @@ impl Executor {
                     && !optional_values.contains_key(vid)
             })
             .collect();
-        let output_positions = OutputPositions::new(&graph);
+        let output_positions = OutputPositions::new(&graph, |id| {
+            sequence_values.contains(&id) || map_values.contains(&id)
+        });
         let input_binding_shape_policies =
             Self::build_input_binding_shape_policies(&graph, &plan, &input_index);
         let mut immutable_mmap_provenance = FastMap::default();

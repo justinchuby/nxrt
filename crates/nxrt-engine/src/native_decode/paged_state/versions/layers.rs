@@ -22,6 +22,12 @@ impl<C> PagedBundle<C> {
     pub fn rows(&self) -> usize {
         self.history.rows()
     }
+    /// Price the KV part of one staged chunk at this joint cut. The
+    /// owner of the carry must account for its own state separately.
+    pub fn kv_fork_cost(&self, append: NonZeroUsize) -> Result<super::PagedForkCost> {
+        self.history.fork_cost(self.rows(), append)
+    }
+
     /// Read only the KV component of this committed bundle.
     pub fn replica_input(&self, queries: NonZeroUsize) -> super::ReplicaInput<'_> {
         self.history.replica_input(queries)
