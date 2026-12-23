@@ -224,12 +224,14 @@ pub struct PhasePlacementOverride {
 #[derive(Clone, Debug)]
 pub struct PlacementControl {
     /// Hard region-to-EP pins (fail closed if the target EP cannot host the
-    /// pinned nodes or lacks budget for them).
+    /// pinned nodes or lacks budget for them in the native planner).
+    /// Host cover comparison checks ownership on caller-admitted covers.
     pub pinned_regions: Vec<(RegionSelector, EpId)>,
     /// EPs forbidden from hosting any node.
     pub excluded_eps: BTreeSet<EpId>,
     /// If set, every node must be placed on this EP (fail closed on any
-    /// unsupported node or insufficient budget).
+    /// unsupported node or insufficient budget in the native planner).
+    /// Host cover comparison checks ownership on caller-admitted covers.
     pub require_exclusive: Option<EpId>,
     /// Soft/caller per-EP device memory ceilings (bytes), intersected with
     /// live `MemoryGovernor` availability and hardware capacity via `min`.
@@ -616,6 +618,69 @@ struct NodeDecision {
     ranked_alternatives: Vec<(EpId, f64, Option<Cost>, RooflineRegime)>,
 }
 
+struct HardPlacementConstraints<'a> {
+    exclusive: Option<EpId>,
+    excluded: BTreeSet<EpId>,
+    pins: Vec<&'a (RegionSelector, EpId)>,
+}
+
+impl HardPlacementConstraints<'_> {
+    fn validate_source(&self, graph: &Graph) -> Result<()> {
+        for (selector, _) in &self.pins {
+            selector.validate_against_graph(graph)?;
+        }
+        Ok(())
+    }
+
+    fn pin_for(
+        &self,
+        graph: &Graph,
+        node: NodeId,
+        topo_index: usize,
+        workload: WorkloadClass,
+    ) -> Option<(EpId, String)> {
+        self.pins
+            .iter()
+            .rev()
+            .find(|(selector, _)| selector.matches(graph, node, topo_index, workload))
+            .map(|(selector, ep)| (*ep, selector.describe()))
+    }
+}
+
+pub(crate) struct HostCoverConstraints<'a> {
+    hard: HardPlacementConstraints<'a>,
+    pinned_nodes: HashMap<NodeId, (EpId, String)>,
+}
+
+impl HostCoverConstraints<'_> {
+    pub(crate) fn violation(&self, cover: &HeterogeneousPlan) -> Option<String> {
+        for partition in &cover.partitions {
+            if let Some(required) = self.hard.exclusive
+                && partition.ep != required
+            {
+                return Some(format!(
+                    "EpId({}) owns a region, but require_exclusive demands EpId({})",
+                    partition.ep.0, required.0,
+                ));
+            }
+            if self.hard.excluded.contains(&partition.ep) {
+                return Some(format!("excluded EpId({}) owns a region", partition.ep.0));
+            }
+            for node in &partition.nodes {
+                if let Some((required, selector)) = self.pinned_nodes.get(node)
+                    && *required != partition.ep
+                {
+                    return Some(format!(
+                        "pin_region({selector}) requires node #{} on EpId({}), but its whole offer belongs to EpId({})",
+                        node.0, required.0, partition.ep.0,
+                    ));
+                }
+            }
+        }
+        None
+    }
+}
+
 impl PlacementPlanner {
     /// Create a planner over an ordered set of candidate EPs (front = highest
     /// default priority when calibrated costs are absent or tied).
@@ -685,6 +750,102 @@ impl PlacementPlanner {
     pub fn with_control(mut self, control: PlacementControl) -> Self {
         self.control = control;
         self
+    }
+
+    fn hard_constraints(&self) -> Result<HardPlacementConstraints<'_>> {
+        let phase = self.control.phase;
+        let phase_ov = self.control.phase_overrides.get(&phase.kind());
+        let mut excluded = self.control.excluded_eps.clone();
+        let mut pins: Vec<_> = self.control.pinned_regions.iter().collect();
+        if let Some(ov) = phase_ov {
+            excluded.extend(ov.excluded_eps.iter().copied());
+            pins.extend(&ov.pinned_regions);
+        }
+        let known_eps: BTreeSet<_> = self
+            .candidates
+            .iter()
+            .map(|candidate| candidate.ep)
+            .collect();
+        let exclusive = self.control.require_exclusive;
+        if let Some(required) = exclusive {
+            if !known_eps.contains(&required) {
+                return Err(SessionError::Internal(format!(
+                    "PlacementControl::require_exclusive(EpId({})) does not match any registered candidate EP; register that EP or remove the exclusive constraint",
+                    required.0,
+                )));
+            }
+            if excluded.contains(&required) {
+                return Err(SessionError::Internal(format!(
+                    "PlacementControl conflict: EpId({}) is both required exclusively and excluded; remove one of the conflicting constraints",
+                    required.0,
+                )));
+            }
+        }
+        for (selector, ep) in &pins {
+            if !known_eps.contains(ep) {
+                return Err(SessionError::Internal(format!(
+                    "PlacementControl::pin_region({}) targets unknown EpId({}); register that EP before planning",
+                    selector.describe(),
+                    ep.0,
+                )));
+            }
+            if excluded.contains(ep) {
+                return Err(SessionError::Internal(format!(
+                    "PlacementControl conflict: pin_region({}) targets excluded EpId({}); un-exclude the EP or re-target the pin",
+                    selector.describe(),
+                    ep.0,
+                )));
+            }
+            if let Some(required) = exclusive
+                && required != *ep
+            {
+                return Err(SessionError::Internal(format!(
+                    "PlacementControl conflict: pin_region({}) targets EpId({}) while require_exclusive demands EpId({}); align both constraints",
+                    selector.describe(),
+                    ep.0,
+                    required.0,
+                )));
+            }
+        }
+        Ok(HardPlacementConstraints {
+            exclusive,
+            excluded,
+            pins,
+        })
+    }
+
+    pub(crate) fn host_cover_constraints(&self, graph: &Graph) -> Result<HostCoverConstraints<'_>> {
+        let phase = self.control.phase;
+        let phase_ov = self.control.phase_overrides.get(&phase.kind());
+        if !self.control.max_device_bytes.is_empty()
+            || self.control.shared_weight_group.is_some()
+            || self.control.latency_vs_memory_bias
+                != PlacementControl::default().latency_vs_memory_bias
+            || self.control.kv_placement != KvPlacementPreference::Auto
+            || phase_ov.is_some_and(|ov| {
+                !ov.max_device_bytes.is_empty()
+                    || ov.latency_vs_memory_bias.is_some()
+                    || ov.kv_placement.is_some()
+            })
+        {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: "Host cover comparison accepts pins, exclusions, and exclusivity, not memory ceilings or soft preferences; admit memory for each complete cover before comparison and use only hard placement controls here".into(),
+            });
+        }
+        let hard = self.hard_constraints()?;
+        hard.validate_source(graph)?;
+        let mut pinned_nodes = HashMap::new();
+        if !hard.pins.is_empty() {
+            let analysis = analyze_graph(graph, phase);
+            for (index, node) in graph.topological_order()?.into_iter().enumerate() {
+                if let Some(pin) =
+                    hard.pin_for(graph, node, index, analysis.nodes[&node].workload_class)
+                {
+                    pinned_nodes.insert(node, pin);
+                }
+            }
+        }
+        Ok(HostCoverConstraints { hard, pinned_nodes })
     }
 
     /// Price a finalized cover using the work reported by its selected offers.
@@ -759,58 +920,8 @@ impl PlacementPlanner {
             .and_then(|ov| ov.kv_placement)
             .unwrap_or(self.control.kv_placement);
 
-        let mut excluded: BTreeSet<EpId> = self.control.excluded_eps.clone();
-        if let Some(ov) = phase_ov {
-            excluded.extend(ov.excluded_eps.iter().copied());
-        }
-
-        // Validate hard constraints early with actionable error messages.
-        let known_eps: BTreeSet<EpId> = self.candidates.iter().map(|c| c.ep).collect();
-        if let Some(req) = self.control.require_exclusive {
-            if !known_eps.contains(&req) {
-                return Err(SessionError::Internal(format!(
-                    "PlacementControl::require_exclusive(EpId({})) does not match any registered candidate EP; register that EP or remove the exclusive constraint",
-                    req.0
-                )));
-            }
-            if excluded.contains(&req) {
-                return Err(SessionError::Internal(format!(
-                    "PlacementControl conflict: EpId({}) is both required exclusively and excluded; remove one of the conflicting constraints",
-                    req.0
-                )));
-            }
-        }
-
-        let mut active_pins = self.control.pinned_regions.clone();
-        if let Some(ov) = phase_ov {
-            active_pins.extend(ov.pinned_regions.iter().cloned());
-        }
-        for (selector, ep) in &active_pins {
-            if !known_eps.contains(ep) {
-                return Err(SessionError::Internal(format!(
-                    "PlacementControl::pin_region({}) targets unknown EpId({}); register that EP before planning",
-                    selector.describe(),
-                    ep.0
-                )));
-            }
-            if excluded.contains(ep) {
-                return Err(SessionError::Internal(format!(
-                    "PlacementControl conflict: pin_region({}) targets excluded EpId({}); un-exclude the EP or re-target the pin",
-                    selector.describe(),
-                    ep.0
-                )));
-            }
-            if let Some(req) = self.control.require_exclusive
-                && req != *ep
-            {
-                return Err(SessionError::Internal(format!(
-                    "PlacementControl conflict: pin_region({}) targets EpId({}) while require_exclusive demands EpId({}); align both constraints",
-                    selector.describe(),
-                    ep.0,
-                    req.0
-                )));
-            }
-        }
+        let hard = self.hard_constraints()?;
+        let excluded = &hard.excluded;
 
         // Effective per-EP byte budgets (intersect hardware capacity, live
         // governor / remaining budget, base max_device_bytes, and phase override).
@@ -841,9 +952,7 @@ impl PlacementPlanner {
         // Legalize model-local function fallbacks via the shared hetero path.
         let (planned_graph, legalized) =
             legalize_for_placement(graph, &provider_slots, limits, executor_owns_node)?;
-        for (selector, _) in &active_pins {
-            selector.validate_against_graph(&planned_graph)?;
-        }
+        hard.validate_source(&planned_graph)?;
         let topo_order = planned_graph.topological_order()?;
 
         // Precompute whole-graph structural workload analysis ONCE via shared
@@ -901,13 +1010,8 @@ impl PlacementPlanner {
             let node = planned_graph.node(nid);
             let analysis = &analyses[&nid];
 
-            // Resolve last matching pin (so phase-specific pins override base pins).
-            let mut pinned_target: Option<(EpId, String)> = None;
-            for (selector, ep) in &active_pins {
-                if selector.matches(&planned_graph, nid, topo_idx, analysis.workload_class) {
-                    pinned_target = Some((*ep, selector.describe()));
-                }
-            }
+            let pinned_target =
+                hard.pin_for(&planned_graph, nid, topo_idx, analysis.workload_class);
 
             // Evaluate eligibility across all candidates.
             let mut eligible: Vec<(&EpCandidate, usize)> = Vec::new();

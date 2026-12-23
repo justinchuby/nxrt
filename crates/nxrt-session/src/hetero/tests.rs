@@ -2630,7 +2630,11 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
     let priority = vec![offer(0)];
     let split = vec![offer(1), offer(2)];
     let alternatives = [priority, split.clone()];
-    let choose = |model| offers.plan(alternatives.clone(), model).unwrap();
+    let choose = |model| {
+        offers
+            .plan(alternatives.clone(), model, PlacementControl::default())
+            .unwrap()
+    };
 
     let mut profile = DeviceProfile::new("cpu-test");
     profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
@@ -2651,17 +2655,29 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
         assert_eq!(choose(model.clone()).partitions[0].ep, EpId(expected));
         if latency.is_none() {
             let plan = offers
-                .plan([split.clone(), vec![offer(0)]], model.clone())
+                .plan(
+                    [split.clone(), vec![offer(0)]],
+                    model.clone(),
+                    PlacementControl::default(),
+                )
                 .unwrap();
             assert_eq!(plan.partitions[0].ep, EpId(1));
         }
     }
     let no_baseline_price = offers
-        .plan([vec![offer(3)], split.clone()], model.clone())
+        .plan(
+            [vec![offer(3)], split.clone()],
+            model.clone(),
+            PlacementControl::default(),
+        )
         .unwrap();
     assert_eq!(no_baseline_price.partitions[0].ep, EpId(3));
     let incomplete = offers
-        .plan([vec![offer(3)], vec![offer(1)]], model.clone())
+        .plan(
+            [vec![offer(3)], vec![offer(1)]],
+            model.clone(),
+            PlacementControl::default(),
+        )
         .unwrap_err();
     assert!(
         incomplete
@@ -2669,6 +2685,57 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
             .contains("Host cover alternative #1:")
     );
     assert!(incomplete.to_string().contains("no selected region covers"));
+    let add_node = offer(1).claim().node_ids[0];
+    let pin = crate::RegionSelector::Nodes([add_node].into());
+    let forced_whole = offers
+        .plan(
+            alternatives.clone(),
+            model.clone(),
+            PlacementControl::new()
+                .pin_region(pin.clone(), EpId(1))
+                .phase(nxrt_cost_model::ExecutionPhase::Decode { batch_size: 1 })
+                .phase_override(
+                    nxrt_cost_model::PhaseKind::Decode,
+                    crate::PhasePlacementOverride {
+                        pinned_regions: vec![(pin, EpId(0))],
+                        ..Default::default()
+                    },
+                ),
+        )
+        .unwrap();
+    assert_eq!(forced_whole.partitions.len(), 1);
+    assert_eq!(forced_whole.partitions[0].nodes, offer(0).claim().node_ids);
+
+    let forced_split = offers
+        .plan(
+            alternatives.clone(),
+            PlacementCostModel::new(),
+            PlacementControl::new().exclude_ep(EpId(0)),
+        )
+        .unwrap();
+    assert_eq!(forced_split.partitions.len(), 2);
+    assert_eq!(forced_split.node_placement[&add_node], EpId(1));
+    let impossible = offers
+        .plan(
+            alternatives.clone(),
+            model.clone(),
+            PlacementControl::new().require_exclusive(EpId(1)),
+        )
+        .unwrap_err();
+    assert!(impossible.to_string().contains("no complete Host cover"));
+    assert!(
+        impossible
+            .to_string()
+            .contains("require_exclusive demands EpId(1)")
+    );
+    let unsupported = offers
+        .plan(
+            alternatives.clone(),
+            model.clone(),
+            PlacementControl::new().max_device_bytes(EpId(0), 1024),
+        )
+        .unwrap_err();
+    assert!(unsupported.to_string().contains("not memory ceilings"));
     let mut revision = graph.clone();
     revision.set_opset_import("", 29);
     let other = HostRegionOffers::query(
@@ -2685,7 +2752,13 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
         .find(|offer| offer.ep() == EpId(0))
         .unwrap();
     assert_eq!(other_whole.claim(), offer(0).claim());
-    let foreign = offers.plan([vec![other_whole]], model.clone()).unwrap_err();
+    let foreign = offers
+        .plan(
+            [vec![other_whole]],
+            model.clone(),
+            PlacementControl::default(),
+        )
+        .unwrap_err();
     assert!(foreign.to_string().contains("different discovery snapshot"));
 
     let selected = choose(model);
