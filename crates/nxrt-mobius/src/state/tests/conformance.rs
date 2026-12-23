@@ -840,3 +840,126 @@ fn philox_distributions_advance_whole_blocks_and_abort_keeps_the_parent() {
     );
     assert_eq!(seed.as_bytes(), [0; 24]);
 }
+
+#[test]
+fn speculative_cuts_replay_hybrid_state_and_keep_the_decision_draws() -> Result<()> {
+    // One graph has a growing history and a lossy recurrence. The sampler
+    // belongs to the caller and draws once per check, then once for the
+    // replacement (or bonus). The pending token has not entered the model.
+    let mut g = builder();
+    let past = g.symbol("past")?;
+    let t = g.symbol("tokens")?;
+    let kv = g.kv_input("kv", 0, spec(), past)?;
+    let matrix = g.recurrent_state_input(
+        names("linear", "m", "next_m"),
+        RecurrentStateSpec {
+            batch: 1.into(),
+            heads: nz(1),
+            key_width: nz(1),
+            value_width: nz(1),
+            dtype: DataType::Float32,
+        },
+    )?;
+    let q = g.input("q", DataType::Float32, vec![1.into(); 4])?;
+    let k = g.input(
+        "k",
+        DataType::Float32,
+        vec![1.into(), 1.into(), t, 1.into()],
+    )?;
+    let v = g.input(
+        "v",
+        DataType::Float32,
+        vec![1.into(), 1.into(), t, 1.into()],
+    )?;
+    let mut op = g.ops();
+    let next = op.kv_append(&kv, &k, &v)?;
+    let context = op.kv_attention(&q, &next, None)?;
+    let keys = op.reshape_to(&k, &[1, -1, 1])?;
+    let values = op.reshape_to(&v, &[1, -1, 1])?;
+    let linear = op.linear_attention(
+        LinearAttentionInputs {
+            query: &keys,
+            key: &keys,
+            value: &values,
+            update: LinearAttentionUpdate::Linear,
+        },
+        &matrix,
+        LinearAttentionOptions {
+            query_heads: nz(1),
+            key_heads: nz(1),
+            value_heads: None,
+            scale: 1.,
+            trajectory: false,
+        },
+    )?;
+    g.output("last_context", &context)?;
+    g.output("linear_output", &linear.output)?;
+    g.kv_output(&kv, &next)?;
+    g.recurrent_state_output(&matrix, &linear.next)?;
+    let mut model = session(g.finish_component()?.into_parts().0);
+    let mut run = |state: &[Tensor], xs: &[f32]| {
+        let shape = [1, 1, xs.len(), 1];
+        model
+            .run(&[
+                ("past_key_values.0.key", &state[0]),
+                ("past_key_values.0.value", &state[1]),
+                ("m", &state[2]),
+                ("q", &float(&[1; 4], &[0.])),
+                ("k", &float(&shape, &vec![1.; xs.len()])),
+                ("v", &float(&shape, xs)),
+            ])
+            .unwrap()
+    };
+    let mut g = builder();
+    let rng = g.rng_input("sampler", "stream", "next")?;
+    let (sample, next) = g.ops().rng_draw_block(&rng)?;
+    g.output("draw", &sample)?;
+    g.rng_output(&rng, &next)?;
+    let mut sampler = session(g.finish_component()?.into_parts().0);
+    let mut draw = |stream: &Tensor| sampler.run(&[("stream", stream)]).unwrap();
+    let seed = Tensor::from_raw(DataType::Uint32, vec![6], &[0; 24]).unwrap();
+    let empty = || float(&[1, 1, 0, 1], &[]);
+    let prefix = run(&[empty(), empty(), float(&[1; 4], &[10.])], &[2.]);
+    let parent = &prefix[2..];
+    let proposals = [1., 2., 4., 8.];
+    let candidate = run(parent, &proposals);
+    assert_eq!(candidate[4].to_vec_f32(), [27.]);
+    let mut ordinary = prefix.clone();
+    let mut checks = draw(&seed);
+    for accepted in 0..=4 {
+        let recovered = if accepted == 0 {
+            prefix.clone()
+        } else {
+            run(parent, &proposals[..accepted])
+        };
+        for (a, b) in recovered[2..].iter().zip(&ordinary[2..]) {
+            assert_eq!(a.shape, b.shape);
+            assert_eq!(a.as_bytes(), b.as_bytes());
+        }
+        // Cancel after sampling, retry from the joint checkpoint. Compare
+        // against the incremental stream, including the failed check.
+        let mut replay = draw(&seed);
+        for _ in 0..accepted.min(3) {
+            replay = draw(&replay[1]);
+        }
+        let pending = draw(&replay[1]);
+        let expected = draw(&checks[1]);
+        for (a, b) in pending.iter().zip(&expected) {
+            assert_eq!(a.as_bytes(), b.as_bytes());
+        }
+        assert_eq!(pending[1].as_bytes()[0] as usize, (accepted + 1).min(4) + 1);
+        let replacement = [f32::from(pending[0].as_bytes()[0])];
+        let actual = run(&recovered[2..], &replacement);
+        let reference = run(&ordinary[2..], &replacement);
+        for (a, b) in actual.iter().zip(reference) {
+            assert_eq!(a.as_bytes(), b.as_bytes());
+        }
+        if let Some(token) = proposals.get(accepted) {
+            ordinary = run(&ordinary[2..], std::slice::from_ref(token));
+            if accepted < 3 {
+                checks = draw(&checks[1]);
+            }
+        }
+    }
+    Ok(())
+}

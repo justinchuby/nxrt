@@ -170,3 +170,18 @@ The Engine tests `mobius_assembly_package` and `state_kv_pages` exercise shared
 external mappings, two readers, cancelled candidates, exhausted allocation
 budgets, retained old versions and branches at lengths 0, 3, 4, 5 and 15
 with four rows per page.
+
+## Accepting only part of a candidate
+
+The Mobius test `speculative_cuts_replay_hybrid_state_and_keep_the_decision_draws`
+exercises a four-row append coupled to linear attention. The caller retains
+the input tuple. On a partial acceptance it replays the accepted prefix
+from that tuple, since the final recurrence alone cannot reconstruct a cut.
+It compares every cut and the next call with sequential execution.
+
+This fixture's sampler uses a separate stream, one block per acceptance
+check and one for a pending replacement or bonus. Accepting two consumes
+four blocks (two successes, one rejection, one replacement). The replacement
+enters the model on its next call. Cancelling before publication keeps the
+original stream and model inputs. This is an example of caller policy.
+Neither the engine nor the operators infer draw counts from token counts.
