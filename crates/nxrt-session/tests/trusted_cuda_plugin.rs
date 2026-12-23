@@ -2218,7 +2218,8 @@ fn mixed_cuda_independent_host_runs_before_eager_and_replay_fences()
         .map(|(op, out)| [graph.insert_node(Node::new(NodeId(0), op, vec![Some(x)], vec![out]))]);
     let cpu = graph.insert_node(Node::new(NodeId(0), "Softplus", vec![Some(x)], vec![c]));
     let cuts = [device[0].as_slice(), device[1].as_slice()];
-    let mut session = build_mixed_capture_fixture(&graph, &device, cpu, Some(&cuts))?;
+    let (mut session, ledger) = build_mixed_capture_fixture(&graph, &device, cpu, Some(&cuts))?;
+    let baseline = ledger.used(nxrt_memory_api::Tier::Device);
     let (trace, events) = nxrt_tracer::TraceContext::in_memory();
     trace.set_enabled(true);
     let _span = trace.span("test.independent_host", "test");
@@ -2242,6 +2243,8 @@ fn mixed_cuda_independent_host_runs_before_eager_and_replay_fences()
         }
     }
     assert_eq!(lane.captured_device_sequence_count(), 1);
+    drop(lane);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), baseline);
     // One eager submission and one steady replay. Preparation is fenced.
     let spans = events.events();
     assert_eq!(
