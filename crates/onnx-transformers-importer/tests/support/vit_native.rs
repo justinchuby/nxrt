@@ -91,6 +91,14 @@ pub(super) fn reference_tokens(w: &Weights, pixels: &[f32]) -> Vec<Vec<f32>> {
         .map(|(a, b)| a + b)
         .collect();
     let mut rows = vec![cls];
+    if let Some(registers) = w.get("registers") {
+        rows.extend(
+            registers
+                .values
+                .chunks_exact(HIDDEN)
+                .map(|row| row.to_vec()),
+        );
+    }
     for y in 0..IMAGE / PATCH {
         for x in 0..IMAGE / PATCH {
             let mut patch = Vec::new();
@@ -103,7 +111,7 @@ pub(super) fn reference_tokens(w: &Weights, pixels: &[f32]) -> Vec<Vec<f32>> {
                     }
                 }
             }
-            let start = rows.len() * HIDDEN;
+            let start = (1 + y * (IMAGE / PATCH) + x) * HIDDEN;
             let row = linear(w, "patch", &patch)
                 .into_iter()
                 .zip(&positions[start..start + HIDDEN])
@@ -112,10 +120,11 @@ pub(super) fn reference_tokens(w: &Weights, pixels: &[f32]) -> Vec<Vec<f32>> {
             rows.push(row);
         }
     }
+    let keep = vec![1; rows.len()];
     let rows = reference_blocks_with_layout(
         w,
         rows,
-        &[1; POSITIONS],
+        &keep,
         EPSILON,
         0..LAYERS,
         (gelu_exact, |_, _, _| 0.),

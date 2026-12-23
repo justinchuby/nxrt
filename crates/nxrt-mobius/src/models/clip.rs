@@ -74,6 +74,11 @@ pub struct LayerWeights {
 pub enum ClassTokenPlacement {
     None,
     Prefix(String),
+    /// Learned unpositioned registers inserted between the class token and raster patches.
+    PrefixWithRegisters {
+        class: String,
+        registers: String,
+    },
     Suffix(String),
 }
 
@@ -448,18 +453,43 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
         )?;
         used.insert(bias.clone());
     }
-    match &d.class_token {
-        ClassTokenPlacement::None => {}
-        ClassTokenPlacement::Prefix(key) | ClassTokenPlacement::Suffix(key) => {
-            let cs = shape(&d, key)?;
-            require(
-                key,
-                cs == [d.hidden] || cs == [1, d.hidden] || cs == [1, 1, d.hidden],
-                "CLS token must have one row of hidden features",
-            )?;
-            used.insert(key.clone());
-        }
+    let class_key = match &d.class_token {
+        ClassTokenPlacement::None => None,
+        ClassTokenPlacement::Prefix(key) | ClassTokenPlacement::Suffix(key) => Some(key),
+        ClassTokenPlacement::PrefixWithRegisters { class, .. } => Some(class),
+    };
+    if let Some(key) = class_key {
+        let cs = shape(&d, key)?;
+        require(
+            key,
+            cs == [d.hidden] || cs == [1, d.hidden] || cs == [1, 1, d.hidden],
+            "CLS token must have one row of hidden features",
+        )?;
+        used.insert(key.clone());
     }
+    let encoder_tokens = if let ClassTokenPlacement::PrefixWithRegisters { registers, .. } =
+        &d.class_token
+    {
+        let dims = shape(&d, registers)?;
+        require(
+            registers,
+            matches!(dims, [1, rows, hidden] if *rows > 0 && *hidden == d.hidden)
+                && matches!(d.rotary, VisionRotary::None),
+            "unpositioned registers require original [1, positive rows, hidden] storage and no rotary embedding",
+        )?;
+        used.insert(registers.clone());
+        positions
+            .checked_add(dims[1])
+            .filter(|&n| i64::try_from(n).is_ok())
+            .ok_or_else(|| {
+                bad(
+                    registers,
+                    "token count including registers exceeds ONNX Int64",
+                )
+            })?
+    } else {
+        positions
+    };
     match &d.positions {
         PositionEmbeddingKind::None => {}
         PositionEmbeddingKind::Table1D { key, resize_2d } => {
@@ -626,7 +656,7 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
     let trunk_out_width = d.hidden * tap_mult;
 
     let (output_tokens, projected) = match &d.projector {
-        VisionProjector::EncoderTokens => (positions, trunk_out_width),
+        VisionProjector::EncoderTokens => (encoder_tokens, trunk_out_width),
         VisionProjector::Classifier {
             pooling,
             projection,
@@ -1106,6 +1136,19 @@ impl RuntimeGrid {
             width: div(&self.width)?,
         })
     }
+}
+
+fn token_rows(op: &mut OpBuilder<'_>, input: &Value, start: i64, end: i64) -> Result<Value> {
+    op.onnx(
+        "Slice",
+        &[
+            input.into(),
+            Input::Ints(&[start]),
+            Input::Ints(&[end]),
+            Input::Ints(&[1]),
+        ],
+        &[],
+    )
 }
 
 fn batch_shape(op: &mut OpBuilder<'_>, input: &Value) -> Result<Value> {
@@ -1709,6 +1752,7 @@ pub struct ClipEncoder {
     patch_bias: Option<Parameter>,
     input_scale_bias: Option<(f32, f32)>,
     class_token: ClsModule,
+    registers: Option<Parameter>,
     positions: PosModule,
     rotary: VisionRotary,
     pre_norm: Option<NormLayer>,
@@ -1954,6 +1998,30 @@ impl ClipEncoder {
             }
         };
 
+        let register_rows = self
+            .registers
+            .as_ref()
+            .map_or(0, |p| p.binding().logical_shape[1]);
+        let positioned = if let Some(registers) = &self.registers {
+            let cls = token_rows(op, &positioned, 0, 1)?;
+            let patch_rows = token_rows(op, &positioned, 1, i64::MAX)?;
+            let regs = nn::read_parameter(op, registers, DataType::Float32)?;
+            let batch = batch_shape(op, &positioned)?;
+            let tail = [register_rows as i64, self.hidden];
+            let target = op.onnx(
+                "Concat",
+                &[Input::Value(&batch), Input::Ints(&tail)],
+                &[("axis", Attribute::Int(0))],
+            )?;
+            let regs = op.onnx("Expand", &[(&regs).into(), (&target).into()], &[])?;
+            op.onnx(
+                "Concat",
+                &[(&cls).into(), (&regs).into(), (&patch_rows).into()],
+                &[("axis", Attribute::Int(1))],
+            )?
+        } else {
+            positioned
+        };
         let encoder_input = match &self.pre_norm {
             Some(norm) => norm.forward(op, positioned)?,
             None => positioned,
@@ -2043,16 +2111,7 @@ impl ClipEncoder {
 
         let patch_features = match &self.class_token {
             ClsModule::None => hidden.clone(),
-            ClsModule::Prefix(_) => op.onnx(
-                "Slice",
-                &[
-                    Input::Value(&hidden),
-                    Input::Ints(&[1]),
-                    Input::Ints(&[i64::MAX]),
-                    Input::Ints(&[1]),
-                ],
-                &[],
-            )?,
+            ClsModule::Prefix(_) => token_rows(op, &hidden, 1 + register_rows as i64, i64::MAX)?,
             ClsModule::Suffix(_) => op.onnx(
                 "Slice",
                 &[
@@ -2881,7 +2940,16 @@ impl ClipModel {
         let class_token = match &d.class_token {
             ClassTokenPlacement::None => ClsModule::None,
             ClassTokenPlacement::Prefix(k) => ClsModule::Prefix(parameter(d, k)?),
+            ClassTokenPlacement::PrefixWithRegisters { class, .. } => {
+                ClsModule::Prefix(parameter(d, class)?)
+            }
             ClassTokenPlacement::Suffix(k) => ClsModule::Suffix(parameter(d, k)?),
+        };
+        let registers = match &d.class_token {
+            ClassTokenPlacement::PrefixWithRegisters { registers, .. } => {
+                Some(parameter(d, registers)?)
+            }
+            _ => None,
         };
         let positions = match &d.positions {
             PositionEmbeddingKind::None => PosModule::None,
@@ -2908,6 +2976,7 @@ impl ClipModel {
                 patch_bias: d.patch_bias.as_ref().map(|n| parameter(d, n)).transpose()?,
                 input_scale_bias: d.input_scale_bias,
                 class_token,
+                registers,
                 positions,
                 rotary: d.rotary,
                 pre_norm: d

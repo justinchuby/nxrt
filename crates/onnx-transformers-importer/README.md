@@ -231,6 +231,10 @@ mean-pooled patches. `import_image_feature_checkpoint` returns the full
 `[1, 1 + patches, hidden]` sequence for `Dinov2Model` or its classifier
 backbone. Resize pixels to the model's declared image size for this profile:
 position interpolation, mask tokens and SwiGLU FFNs are not used.
+`Dinov2WithRegistersModel` and `Dinov2WithRegistersForImageClassification`
+add the original register rows after CLS without adding position embeddings
+to them. Feature output includes those rows; classification excludes them
+from the patch mean.
 
 ## Feature extraction
 

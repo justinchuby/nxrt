@@ -30,6 +30,7 @@ struct Config {
     layer_norm_eps: Option<f32>,
     qkv_bias: Option<bool>,
     use_swiglu_ffn: Option<bool>,
+    num_register_tokens: Option<usize>,
     num_labels: Option<usize>,
     id2label: Option<BTreeMap<usize, String>>,
     label2id: Option<BTreeMap<String, usize>>,
@@ -37,9 +38,9 @@ struct Config {
     torch_dtype: Option<String>,
     #[serde(rename = "_name_or_path")]
     _name_or_path: Option<IgnoredAny>,
-    #[serde(rename = "_out_features")]
+    #[serde(rename = "_out_features", alias = "out_features")]
     _out_features: Option<IgnoredAny>,
-    #[serde(rename = "_out_indices")]
+    #[serde(rename = "_out_indices", alias = "out_indices")]
     _out_indices: Option<IgnoredAny>,
     #[serde(rename = "apply_layernorm")]
     _apply_layernorm: Option<IgnoredAny>,
@@ -59,6 +60,10 @@ struct Config {
     _stage_names: Option<IgnoredAny>,
     #[serde(rename = "use_mask_token")]
     _use_mask_token: Option<IgnoredAny>,
+    #[serde(rename = "interpolate_antialias")]
+    _interpolate_antialias: Option<IgnoredAny>,
+    #[serde(rename = "interpolate_offset")]
+    _interpolate_offset: Option<IgnoredAny>,
     #[serde(rename = "problem_type")]
     _problem_type: Option<IgnoredAny>,
     #[serde(rename = "transformers_version")]
@@ -73,25 +78,57 @@ struct Geometry {
     classifier_labels: Option<usize>,
     epsilon: f32,
     activation: Activation,
+    registers: Option<usize>,
 }
 
 pub(crate) fn prepare(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> {
+    prepare_variant(bytes, kind, false)
+}
+
+pub(crate) fn prepare_with_registers(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> {
+    prepare_variant(bytes, kind, true)
+}
+
+fn prepare_variant(bytes: &[u8], kind: VisionKind, with_registers: bool) -> Result<PreparedVision> {
     let c: Config = serde_json::from_slice(bytes).context(
         "read DINOv2 config.json; supply the original data-only DINOv2 checkpoint config",
     )?;
+    let (namespace, base_class, classifier_class) = if with_registers {
+        (
+            "dinov2_with_registers",
+            "Dinov2WithRegistersModel",
+            "Dinov2WithRegistersForImageClassification",
+        )
+    } else {
+        ("dinov2", "Dinov2Model", "Dinov2ForImageClassification")
+    };
     let classifier = match c.architectures.as_deref() {
         None => kind == VisionKind::Classification,
-        Some([name]) if name == "Dinov2Model" => false,
-        Some([name]) if name == "Dinov2ForImageClassification" => true,
+        Some([name]) if name == base_class => false,
+        Some([name]) if name == classifier_class => true,
         _ => anyhow::bail!(
-            "DINOv2 import supports Dinov2Model or Dinov2ForImageClassification; got {:?}",
+            "{namespace} import supports {base_class} or {classifier_class}; got {:?}",
             c.architectures
         ),
     };
     ensure!(
         classifier || kind == VisionKind::Features,
-        "DINOv2 classification requires a Dinov2ForImageClassification checkpoint; use the feature importer for Dinov2Model"
+        "{namespace} classification requires a {classifier_class} checkpoint; use the feature importer for {base_class}"
     );
+    let registers = if with_registers {
+        let rows = c.num_register_tokens.unwrap_or(4);
+        ensure!(
+            rows > 0 && i64::try_from(rows).is_ok(),
+            "{namespace} num_register_tokens={rows} must be positive and fit ONNX Int64; restore the original register table"
+        );
+        Some(rows)
+    } else {
+        ensure!(
+            c.num_register_tokens.is_none(),
+            "num_register_tokens is not part of dinov2; use the original dinov2_with_registers profile for register weights"
+        );
+        None
+    };
     ensure!(
         c.use_swiglu_ffn != Some(true),
         "DINOv2 use_swiglu_ffn=true is unsupported; supply an original GELU MLP checkpoint"
@@ -142,9 +179,10 @@ pub(crate) fn prepare(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> 
         classifier_labels,
         epsilon,
         activation,
+        registers,
     };
     Ok(Box::new(move |source| {
-        definition(c, geometry, dtype, kind, source)
+        definition(c, geometry, dtype, kind, namespace, source)
     }))
 }
 
@@ -153,6 +191,7 @@ fn definition(
     g: Geometry,
     dtype: Option<DataType>,
     kind: VisionKind,
+    namespace: &str,
     source: &AdmittedSafeTensors,
 ) -> Result<ClipDefinition> {
     const WORDS: &str = "embeddings.patch_embeddings.projection.weight";
@@ -160,15 +199,20 @@ fn definition(
         source.tensors().count() <= 16_384,
         "DINOv2 checkpoint exceeds the 16384-tensor limit; select a supported model"
     );
-    let prefixed = format!("dinov2.{WORDS}");
+    let prefixed = format!("{namespace}.{WORDS}");
     let bare = source.tensors().any(|(name, _)| name == WORDS);
     let has_prefix = source.tensors().any(|(name, _)| name == prefixed);
     ensure!(
         bare != has_prefix,
         "DINOv2 requires exactly one original patch key ({WORDS} or {prefixed}); restore a single vision namespace"
     );
-    let prefix = if bare { "" } else { "dinov2." };
-    let key = |role: &str| format!("{prefix}{role}");
+    let key = |role: &str| {
+        if bare {
+            role.to_owned()
+        } else {
+            format!("{namespace}.{role}")
+        }
+    };
     let hidden = c.hidden_size;
     let mut roles = Roles::new(source, &key(WORDS), dtype)?;
     let patch_weight = roles.take(&key(WORDS), &[hidden, 3, g.patch, g.patch])?;
@@ -177,6 +221,14 @@ fn definition(
         &[hidden],
     )?;
     let cls = roles.take(&key("embeddings.cls_token"), &[1, 1, hidden])?;
+    let class_token = if let Some(rows) = g.registers {
+        ClassTokenPlacement::PrefixWithRegisters {
+            class: cls,
+            registers: roles.take(&key("embeddings.register_tokens"), &[1, rows, hidden])?,
+        }
+    } else {
+        ClassTokenPlacement::Prefix(cls)
+    };
     let positions = roles.take(
         &key("embeddings.position_embeddings"),
         &[1, g.positions, hidden],
@@ -272,7 +324,7 @@ fn definition(
         patch_weight,
         patch_weight_temporal: None,
         patch_bias: Some(patch_bias),
-        class_token: ClassTokenPlacement::Prefix(cls),
+        class_token,
         positions: PositionEmbeddingKind::Table1D {
             key: positions,
             resize_2d: false,
