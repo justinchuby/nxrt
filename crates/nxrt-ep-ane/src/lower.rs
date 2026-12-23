@@ -7,6 +7,7 @@ mod group_normalization;
 mod transformer;
 pub(super) use transformer::{Activation, Mask, attention, query_tile, tiled_attention};
 mod tree;
+pub(super) use tree::needs_nan_restore;
 
 pub(super) struct Plan {
     pub graph: Builder,
@@ -190,6 +191,11 @@ pub(super) fn plan(g: &Graph, materialize: bool) -> Result<Plan> {
         let &[Some(out)] = node.outputs() else {
             return Err(error(format!("node {id:?} requires one output")));
         };
+        if needs_nan_restore(node) && !g.uses(out).is_empty() {
+            return Err(error(
+                "TreeEnsemble SOFTMAX_ZERO needs a terminal output for NaN restoration",
+            ));
+        }
         let version = g.effective_opset(node).unwrap_or(0);
         if node.op_type == "Transpose"
             && (7..=29).contains(&version)
@@ -1420,6 +1426,18 @@ mod tests {
             );
         }
         let id = g.insert_node(node);
+        // The private undefined-probability encoding cannot be consumed
+        // by another MIL operator before the FP16 surface is decoded.
+        let mut nested = g.clone();
+        nested.set_opset_import("", 29);
+        nested
+            .node_mut(id)
+            .attributes_mut()
+            .insert("post_transform".into(), Attribute::Int(3));
+        let z = nested.create_named_value("z", DataType::Float16, static_shape([2, 2]));
+        nested.insert_node(Node::new(NodeId(0), "Relu", vec![Some(y)], vec![z]));
+        nested.set_outputs(vec![z]);
+        reject(&nested, "terminal output");
         for aggregate in [1, 2, 3] {
             g.node_mut(id)
                 .attributes_mut()
