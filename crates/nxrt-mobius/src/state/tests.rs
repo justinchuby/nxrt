@@ -112,7 +112,7 @@ fn kv_causal_attention_matches_direct_attention_graph_and_checks_lineage() -> Re
             KvUpdate::Append => g.kv_input("test.kv", 7, spec(), past),
             KvUpdate::UnboundedAppend => g.decoder_kv_input("test.kv", 7, spec(), past, false),
             KvUpdate::Local { roles } => g.local_kv_input("test.kv", 7, spec(), past, roles),
-            KvUpdate::Indexed => unreachable!("fixture declares only Attention feedback"),
+            KvUpdate::Indexed(_) => unreachable!("fixture declares only Attention feedback"),
         };
         let cache = declare(&mut g, past)?;
         let query = g.input("q", DataType::Float32, vec![1.into(), tokens, 2.into()])?;

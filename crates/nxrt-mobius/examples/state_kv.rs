@@ -1,9 +1,10 @@
 //! Emit equivalent standalone graphs for independent ONNX checker and runtime tests.
 use nxrt_ir::{DataType, Graph, state::expand_kv};
 use nxrt_loader::{Model, encode_model};
+use nxrt_metadata::StateAliasing;
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits},
-    state::{KvSpec, StateEncoding},
+    state::{IndexedKvRead, KvSpec, StateEncoding},
 };
 use std::{error::Error, num::NonZeroUsize, path::PathBuf};
 
@@ -39,6 +40,62 @@ fn model(encoding: StateEncoding) -> Result<Graph, Box<dyn Error>> {
     Ok(g.finish_component_with_encoding(encoding)?.into_parts().0)
 }
 
+fn indexed(circular: bool) -> Result<Graph, Box<dyn Error>> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 64,
+        max_inline_bytes: 1024,
+    });
+    let spec = KvSpec {
+        batch: 2.into(),
+        heads: NonZeroUsize::MIN,
+        key_width: NonZeroUsize::new(2).unwrap(),
+        value_width: NonZeroUsize::new(3).unwrap(),
+        capacity: NonZeroUsize::new(5).unwrap(),
+    };
+    let storage = if circular {
+        spec.circular_slots()
+    } else {
+        spec.into()
+    };
+    let cache = g.indexed_kv_input("bank", 0, storage, StateAliasing::Forbidden)?;
+    let t = g.symbol("step")?;
+    let q = g.input(
+        "query",
+        DataType::Float32,
+        vec![2.into(), 1.into(), 2.into(), 2.into()],
+    )?;
+    let k = g.input(
+        "key",
+        DataType::Float32,
+        vec![2.into(), 1.into(), t, 2.into()],
+    )?;
+    let v = g.input(
+        "value",
+        DataType::Float32,
+        vec![2.into(), 1.into(), t, 3.into()],
+    )?;
+    let start = g.input("start", DataType::Int64, vec![2.into()])?;
+    let valid = g.input("valid", DataType::Int64, vec![2.into()])?;
+    let mask = g.kv_visibility_input("mask", &q, &cache)?;
+    let next = g.ops().kv_indexed_update(&cache, &k, &v, &start)?;
+    let oldest;
+    let read = if circular {
+        oldest = g.input("oldest", DataType::Int64, vec![2.into()])?;
+        IndexedKvRead::Circular {
+            oldest: &oldest,
+            valid_lengths: &valid,
+        }
+    } else {
+        IndexedKvRead::Prefix {
+            valid_lengths: &valid,
+        }
+    };
+    let y = g.ops().kv_indexed_attention(&q, &next, read, Some(&mask))?;
+    g.output("context", &y)?;
+    g.kv_output(&cache, &next)?;
+    Ok(g.finish_component()?.into_parts().0)
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let dir = PathBuf::from(
         std::env::args_os()
@@ -51,6 +108,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         Ok(())
     };
     write("portable.onnx", &model(StateEncoding::Portable)?)?;
+    write("linear.onnx", &indexed(false)?)?;
+    write("circular.onnx", &indexed(true)?)?;
     let explicit = model(StateEncoding::ExperimentalV1)?;
     write("explicit.onnx", &explicit)?;
     let (expanded, _) = expand_kv(explicit)?;

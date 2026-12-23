@@ -83,7 +83,102 @@ def backend_case(directory, model, index, feeds, outputs):
             (case / f"{role}_{i}.pb").write_bytes(tensor.SerializeToString())
 
 
+def verify_indexed(directory, vectors, mode, steps):
+    model = onnx.load(directory / f"{mode}.onnx")
+    assert [(o.domain, o.version) for o in model.opset_import] == [("", 29)]
+    onnx.checker.check_model(model, full_check=True)
+    runner = ReferenceEvaluator(
+        onnx.shape_inference.infer_shapes(model, check_type=True, strict_mode=True)
+    )
+    writers = [n for n in model.graph.node if n.op_type == "TensorScatter"]
+    assert len(writers) == 2
+    for writer in writers:
+        attrs = {a.name: onnx.helper.get_attribute_value(a) for a in writer.attribute}
+        assert attrs == {"axis": 2, "mode": mode.encode()}
+    if vectors:
+        target = vectors / f"test_kv_{mode}"
+        target.mkdir(parents=True, exist_ok=True)
+        # export-precision: synthetic FP32 indexed KV backend fixtures
+        onnx.save(model, target / "model.onnx")
+    rng = np.random.default_rng(4200)
+
+    def data(count, width):
+        return rng.standard_normal((2, 1, count, width), dtype=np.float32)
+
+    k, v = data(5, 2), data(5, 3)
+    for index, (count, start, oldest, valid) in enumerate(steps):
+        query, dk, dv = data(2, 2), data(count, 2), data(count, 3)
+        # Two readers at the same version. A true bit beyond valid is harmless.
+        mask = np.ones((2, 1, 2, 5), dtype=bool)
+        mask[:, :, 0, 1::2] = False
+        mask[:, :, 1, 0] = False
+        feeds = {
+            "past_state.0.key": k,
+            "past_state.0.value": v,
+            "key": dk,
+            "value": dv,
+            "query": query,
+            "start": np.asarray(start, np.int64),
+            "valid": np.asarray(valid, np.int64),
+            "mask": mask,
+        }
+        if mode == "circular":
+            feeds["oldest"] = np.asarray(oldest, np.int64)
+        k, v = k.copy(), v.copy()
+        expected = np.empty((2, 1, 2, 3), np.float32)
+        for lane in range(2):
+            for t in range(count):
+                slot = start[lane] + t
+                if mode == "circular":
+                    slot %= 5
+                k[lane, 0, slot] = dk[lane, 0, t]
+                v[lane, 0, slot] = dv[lane, 0, t]
+            # Unlike the graph, put K and V in chronological order before
+            # selecting keys. Never include an invalid cell in the softmax.
+            order = (oldest[lane] + np.arange(valid[lane])) % 5
+            for row in range(2):
+                slots = order[mask[lane, 0, row, : valid[lane]]]
+                q = query[lane, 0, row].astype(np.float64)
+                scores = k[lane, 0, slots] @ q / np.sqrt(2.0)
+                weights = np.exp(scores - scores.max())
+                expected[lane, 0, row] = np.average(
+                    v[lane, 0, slots], axis=0, weights=weights
+                )
+        context, key, value = runner.run(None, feeds)
+        np.testing.assert_array_equal(key, k, strict=True)
+        np.testing.assert_array_equal(value, v, strict=True)
+        np.testing.assert_allclose(context, expected, rtol=2e-5, atol=2e-5, strict=True)
+        if vectors:
+            backend_case(target, model, index, feeds, [expected, k, v])
+    print(f"{mode} passed {len(steps)} fixed-capacity transitions")
+
+
 def verify(directory: Path, vectors: Path | None) -> None:
+    # Each tuple holds the chunk size, write offsets, oldest positions and lengths.
+    verify_indexed(
+        directory,
+        vectors,
+        "linear",
+        [
+            (2, [1, 0], [0, 0], [3, 2]),
+            (2, [3, 2], [0, 0], [5, 4]),
+            (1, [0, 4], [0, 0], [5, 5]),
+            (5, [0, 0], [0, 0], [5, 5]),
+            (1, [2, 1], [0, 0], [3, 2]),
+        ],
+    )
+    verify_indexed(
+        directory,
+        vectors,
+        "circular",
+        [
+            (2, [4, 1], [4, 0], [2, 3]),
+            (2, [6, 3], [4, 0], [4, 5]),
+            (3, [8, 5], [6, 3], [5, 5]),
+            (5, [11, 8], [11, 8], [5, 5]),
+            (1, [16, 13], [13, 11], [4, 3]),
+        ],
+    )
     explicit = onnx.load(directory / "explicit.onnx")
     # ONNX checks structure here. NXRT validates the experimental operator schemas.
     onnx.checker.check_model(explicit, full_check=True)

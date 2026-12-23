@@ -202,16 +202,17 @@ done
 
 The [ONNX feedback discussion draft](onnx-feedback.md) gives a terminal-state
 counterexample, an opset-29 recovery graph and a reproducible comparison
-of 15 models and 128 Native CPU datasets. The draft identifies limitations
+of 17 models and 138 Native CPU datasets. The draft identifies limitations
 of the ONNX reference evaluator for empty scans and padded recurrent inputs.
 The [RNG example](onnx-rng.md) isolates the effects of changing draw boundaries.
 
 For KV specifically, run the [example and vector generator](../../architecture/STATE_OPERATORS.md#reproduce-the-checks).
-Each directory contains a model and five datasets ordered by graph input
-and output. Use the same inputs for each model. Expected outputs come from
+Each KV directory contains a model and five datasets ordered by graph input
+and output. The four growing-cache models use the same inputs. Expected outputs come from
 a separate FP64 softmax reference rounded to FP32. The explicit model
-requires the supplied Python operators or an implementing runtime. All three
-standard models run with the stock ONNX reference evaluator. Shape checks
+requires the supplied Python operators or an implementing runtime. All five
+standard models, including [linear and circular replacement](../../architecture/STATE_OPERATORS.md#linear-and-circular-kv-snapshots),
+run with the stock ONNX reference evaluator. Shape checks
 on standard models cannot enforce a caller's maximum history length.
 
 |Question|Existing representation|What this experiment adds|

@@ -764,6 +764,53 @@ uses two batches, multiple query heads and different K/V widths. The page
 adapter only claims closed regions with direct row inputs. An enclosing
 model must execute its projections.
 
+## Linear and circular KV snapshots
+
+Use `indexed_kv_input` for a pair of fixed-capacity tensors. A plain
+`KvSpec` selects linear addressing. Pass `spec.circular_slots()` for a ring.
+Both forms emit two standard [TensorScatter](https://onnx.ai/onnx/operators/onnx__TensorScatter.html)
+writes on axis 2. Both return the full physical tensors as replacement
+feedback. The graph carries the address mode. The runtime has no ring
+layout to infer from a group name or a tensor shape.
+
+```rust,ignore
+let bank = g.indexed_kv_input("cache", 0, spec.circular_slots(), StateAliasing::Forbidden)?;
+let next = g.ops().kv_indexed_update(&bank, &key, &value, &start)?;
+let read = IndexedKvRead::Circular { oldest: &oldest, valid_lengths: &valid };
+let y = g.ops().kv_indexed_attention(&query, &next, read, Some(&mask))?;
+g.output("context", &y)?;
+g.kv_output(&bank, &next)?;
+```
+
+The caller supplies Int64 vectors of length B. Each lane writes T rows
+starting at a nonnegative offset. Require 1 ≤ T ≤ C for capacity C.
+Linear writes must end within the bank. Read them with
+`IndexedKvRead::Prefix { valid_lengths: &valid }`. For a ring, supply the
+oldest nonnegative position of the version being read. Each valid length
+must be in 1..=C. Keep these controls together with the corresponding
+snapshot when forking or restoring it.
+
+```text
+C = 5, start = 4, T = 2, oldest = 3, valid = 3
+physical slot        0    1    2    3    4
+before               a    b    c    d    e
+after                y    b    c    d    x
+chronological read   d    x    y
+```
+
+For physical slot s the chronological column is `(s - oldest) mod C`.
+The graph checks that column against the valid length and gathers the
+corresponding bit of the optional Boolean `[B,1,U,C]` mask. Column zero
+means the oldest visible-window position. Leave a key visible for every
+query. The graph keeps K and V in slot order. An EP may still need to copy
+the input bank to produce the output.
+
+All queries read the same snapshot. When an early causal query needs a
+key that a later write would evict, split the step before that write or
+retain the earlier version. A mask cannot recover overwritten data.
+The [portable example](../../crates/nxrt-mobius/examples/state_kv.rs)
+exercises both modes with unequal per-lane positions.
+
 ## Stream checkpoints
 
 A streaming window starts at sample zero. The four feedback values are
@@ -884,13 +931,13 @@ uv run --no-project --with onnx==1.24.0 python scripts/verify_state_rng.py targe
 ```
 
 The Rust suite checks branches, invalid inputs and retries on Native CPU.
-Python adds a fourth control graph using standard Attention's past and
-present ports directly. ONNX checks all four graphs structurally and runs
-strict shape inference on the three standard graphs. NXRT owns custom
-schema validation. ONNX ReferenceEvaluator runs all four models using
+Python adds a control graph using standard Attention's past and
+present ports directly. ONNX checks all six KV graphs structurally and runs
+strict shape inference on the five standard graphs. NXRT owns custom
+schema validation. ONNX ReferenceEvaluator runs all six models using
 local Python operators for the experimental one. It checks five steps against a separate FP64 NumPy
 reference, then verifies explicit capacity rejection. The optional vectors
-directory contains four KV backend-test cases with five datasets each
+directory contains six KV backend-test cases with five datasets each
 and three Philox cases covering three known blocks, five loop invocations
 and six symbolic tensor draws.
 The Python operators illustrate execution on this fixture. The full version,
