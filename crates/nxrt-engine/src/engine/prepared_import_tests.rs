@@ -4516,10 +4516,7 @@ fn gguf_companion_config_binds_raw_identity_cold_selection_original_context_and_
         raw.as_slice()
     );
     let error = original
-        .open_fixed_capacity_host_decoder(
-            std::num::NonZeroUsize::new(1).unwrap(),
-            std::num::NonZeroUsize::new(2).unwrap(),
-        )
+        .open_fixed_capacity_host_decoder(std::num::NonZeroUsize::new(1).unwrap())
         .err()
         .expect("fixed-capacity Host growth must reject admitted custom configuration");
     assert!(error.to_string().contains("custom model configuration"));
@@ -5396,15 +5393,21 @@ fn fixed_capacity_dense_grows_without_replay() -> anyhow::Result<()> {
         policy.gguf_import.kv_storage = storage;
         let prepared =
             Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
-        let mut grow = prepared.open_fixed_capacity_host_decoder(nz(4), nz(8))?;
-        let mut full = prepared.open_fixed_capacity_host_decoder(nz(8), nz(16))?;
+        let mut grow = prepared.open_fixed_capacity_host_decoder(nz(4))?;
+        let mut full = prepared.open_fixed_capacity_host_decoder(nz(16))?;
         drop(prepared);
+        assert_eq!(grow.pending_capacity(), None);
+        grow.prepare_growth(nz(8))?;
         for tokens in [&[0, 1, 3][..], &[2]] {
             assert_eq!(grow.decode(tokens)?, full.decode(tokens)?);
         }
         grow.grow()?;
         assert_eq!((grow.capacity(), grow.current_len()), (8, 4));
-        for tokens in [&[4, 5][..], &[6], &[1]] {
+        grow.prepare_growth(nz(16))?;
+        assert_eq!(grow.decode(&[4, 5])?, full.decode(&[4, 5])?);
+        grow.grow()?;
+        assert_eq!((grow.capacity(), grow.current_len()), (16, 6));
+        for tokens in [&[6][..], &[1], &[2, 3], &[5]] {
             assert_eq!(grow.decode(tokens)?, full.decode(tokens)?);
         }
     }

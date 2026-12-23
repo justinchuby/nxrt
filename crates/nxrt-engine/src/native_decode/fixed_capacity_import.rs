@@ -1,15 +1,31 @@
 use super::*;
 use nxrt_metadata::StateUpdate;
-use nxrt_session::{KeyedWeightFile, PendingHostArray};
+#[cfg(test)]
+use nxrt_session::KeyedWeightFile;
+use nxrt_session::PendingHostArray;
 
 mod producer;
-use producer::{CapacityPair, Transfer, TransferPlan};
+#[cfg(test)]
+use producer::CapacityPair;
+use producer::{Contract, Transfer, TransferPlan};
 
-/// An exclusive, token-only Native CPU owner with an explicitly paired
-/// all-visible logical-prefix graph. This never changes the shared Engine.
+struct Member {
+    session: NativeDecodeSession,
+    contract: Contract,
+}
+
+struct Growth {
+    plan: PairedImport,
+    target: Member,
+}
+
+/// Exclusive token-only Native CPU decoder. Build one destination on demand
+/// while the active executor continues to own all committed state.
 pub struct FixedCapacityHostDecoder {
-    active: NativeDecodeSession,
-    pending: Option<(PairedImport, NativeDecodeSession)>,
+    active: Member,
+    pending: Option<Growth>,
+    ceiling: usize,
+    build: Box<dyn Fn(NonZeroUsize) -> anyhow::Result<Member> + Send + Sync>,
 }
 
 impl FixedCapacityHostDecoder {
@@ -17,16 +33,13 @@ impl FixedCapacityHostDecoder {
     pub(crate) fn open(
         sources: &[nxrt_loader::AdmittedWeightSource],
         options: onnx_gguf_importer::BuildOptions,
-        (initial, larger, types): (usize, usize, crate::KvStoragePlan),
+        (initial, ceiling, types): (NonZeroUsize, usize, crate::KvStoragePlan),
         resources: nxrt_ep_cpu::CpuMemoryResources,
         scope: crate::ProcessorAllocationScope,
         mapping: Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>,
         load_limits: nxrt_loader::OnnxLoadLimits,
         arithmetic: nxrt_ir::packed_arithmetic::ArithmeticPreference,
     ) -> anyhow::Result<Self> {
-        let pair = CapacityPair::build_sources(sources, options, types, initial, larger)
-            .and_then(CapacityPair::with_logical_prefix)
-            .map_err(anyhow::Error::msg)?;
         let provider = Arc::new(
             nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)
                 .context("initialize the paired Host execution provider on the prepared source's memory authority")?,
@@ -42,11 +55,15 @@ impl FixedCapacityHostDecoder {
         let sibling_storage = nxrt_session::SiblingStoragePolicy::HostFunding(
             nxrt_session::HostExecutorFunding::new(scope.host_resource_funding()?)?,
         );
-        let (plan, active, target) = PairedImport::prepare(&pair, |model, weights| {
-            let mut graph = model.graph.clone();
+        let sources = sources.to_vec();
+        Self::from_builder(initial, ceiling, move |capacity| {
+            let (model, weights) = producer::produce(&sources, options, types, capacity)
+                .map_err(anyhow::Error::msg)?;
+            let contract = Contract::new(&model).map_err(anyhow::Error::msg)?;
+            let mut graph = model.graph;
             arithmetic.stamp_model_metadata(&mut graph);
             let builder = InferenceSession::builder()
-                .model_graph_with_keyed_weights(graph, weights.to_vec())
+                .model_graph_with_keyed_weights(graph, weights)
                 .load_limits(load_limits)
                 .runtime_policy(crate::native_decode_device::session_runtime_policy())
                 .option("optimization", "none")
@@ -55,45 +72,96 @@ impl FixedCapacityHostDecoder {
                 .cpu_fallback_provider(provider.clone())
                 .execution_resources(execution_resources.clone())
                 .sibling_executor_storage(sibling_storage.clone());
-            bind(model, builder.build()?, Some(scope.clone()))
-        })?;
+            let session = bind(
+                &model.decoder,
+                model.max_sequence_length,
+                builder.build()?,
+                Some(scope.clone()),
+            )?;
+            Ok(Member { session, contract })
+        })
+    }
+
+    fn from_builder(
+        initial: NonZeroUsize,
+        ceiling: usize,
+        build: impl Fn(NonZeroUsize) -> anyhow::Result<Member> + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
+        let active = build(initial)?;
         Ok(Self {
             active,
-            pending: Some((plan, target)),
+            pending: None,
+            ceiling,
+            build: Box::new(build),
         })
     }
 
     /// Currently active slot count.
     pub fn capacity(&self) -> usize {
-        self.active
-            .fixed_attention_context
-            .expect("paired Host decoder is validated as a fixed capacity")
+        self.active.contract.capacity
     }
 
     /// Materialized token count, excluding any unsubmitted token.
     pub fn current_len(&self) -> usize {
-        self.active.current_len()
+        self.active.session.current_len()
     }
 
     /// Append tokens and return all of their logits on the active executor.
     pub fn decode(&mut self, tokens: &[TokenId]) -> anyhow::Result<LogitsBatch> {
-        self.active.decode(tokens, self.current_len())
+        self.active.session.decode(tokens, self.current_len())
     }
 
-    /// Atomically activate the admitted larger executor without token replay.
-    /// A failed stage leaves the current executor and its cursor unchanged.
+    /// Compile and admit exactly one larger destination. The committed
+    /// prefix is selected later, at grow(), so decoding may continue.
+    pub fn prepare_growth(&mut self, larger: NonZeroUsize) -> anyhow::Result<()> {
+        let current = self.capacity();
+        anyhow::ensure!(
+            self.pending.is_none(),
+            "a growth target is already prepared. Activate it with grow() or release it with discard_growth()"
+        );
+        anyhow::ensure!(
+            larger.get() > current,
+            "requested capacity {larger} must exceed the current capacity {current}"
+        );
+        anyhow::ensure!(
+            larger.get() <= self.ceiling,
+            "fixed-capacity Host growth {current} -> {larger} exceeds the prepared context ceiling {}. Prepare the model with a context limit of at least {larger}, or request a smaller destination within this ceiling",
+            self.ceiling
+        );
+        let target = (self.build)(larger)?;
+        let transfer = self
+            .active
+            .contract
+            .plan(&target.contract)
+            .map_err(anyhow::Error::msg)?;
+        let plan = PairedImport::new(&self.active.session, &target.session, transfer)?;
+        self.pending = Some(Growth { plan, target });
+        Ok(())
+    }
+
+    /// Capacity already admitted for the next transition, if any.
+    pub fn pending_capacity(&self) -> Option<usize> {
+        self.pending.as_ref().map(|g| g.target.contract.capacity)
+    }
+
+    /// Release an unused destination without touching the active executor.
+    pub fn discard_growth(&mut self) {
+        self.pending = None;
+    }
+
+    /// Atomically activate the admitted executor without token replay.
+    /// Failed transfers retain the active state and the target for retry.
     pub fn grow(&mut self) -> anyhow::Result<()> {
-        let cut = FixedCut::capture(&self.active)?;
-        let (plan, mut target) = self.pending.take().context(
-            "fixed-capacity Host decoder has no unused growth transition; open a new pair for a different ceiling",
+        let growth = self.pending.as_mut().context(
+            "no unused growth transition. Call prepare_growth() with a larger capacity first",
         )?;
-        if let Err(error) = plan.stage(&self.active, &cut, &mut target) {
-            self.pending = Some((plan, target));
-            return Err(error.context(
-                "stage the admitted larger Host executor; the original owner is unchanged",
-            ));
-        }
-        self.active = target;
+        let source = &self.active.session;
+        let cut = FixedCut::capture(source)?;
+        growth
+            .plan
+            .stage(source, &cut, &mut growth.target.session)
+            .context("stage the admitted larger Host executor. The original owner is unchanged")?;
+        self.active = self.pending.take().expect("staged growth").target;
         Ok(())
     }
 }
@@ -196,6 +264,7 @@ impl PrefixCopy {
 }
 
 impl PairedImport {
+    #[cfg(test)]
     fn prepare(
         pair: &CapacityPair,
         mut bind: impl FnMut(
@@ -206,15 +275,22 @@ impl PairedImport {
         let (transfer, source, target) = pair
             .prepare(|model, files| bind(model, files).map_err(|error| format!("{error:#}")))
             .map_err(anyhow::Error::msg)?;
-        let plan = Self {
+        Ok((Self::new(&source, &target, transfer)?, source, target))
+    }
+
+    fn new(
+        source: &NativeDecodeSession,
+        target: &NativeDecodeSession,
+        transfer: TransferPlan,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
             source: source.physical_output_origin.clone(),
             target: target.physical_output_origin.clone(),
             initial_target: target.past.version().context(
                 "paired fixed state destination has no initialized Host buffers; bind its declared replacement state",
             )?,
             transfer,
-        };
-        Ok((plan, source, target))
+        })
     }
 
     fn stage(
@@ -377,23 +453,23 @@ impl PairedImport {
 }
 
 fn bind(
-    model: &nxrt_mobius::models::decoder::BuiltModel,
+    abi: &nxrt_metadata::DecoderAbi,
+    capacity: usize,
     session: InferenceSession,
     scope: Option<crate::ProcessorAllocationScope>,
 ) -> anyhow::Result<NativeDecodeSession> {
     let mut decoder = NativeDecodeSession::from_session_with_cuda_options_and_io(
         session,
         NativeDecodeCudaOptions {
-            metadata_max_len: Some(model.max_sequence_length),
+            metadata_max_len: Some(capacity),
             ..Default::default()
         },
-        Some(&model.decoder),
+        Some(abi),
         scope,
     )?;
     anyhow::ensure!(
-        decoder.fixed_attention_context == Some(model.max_sequence_length),
-        "paired Host model did not bind its declared fixed capacity {}; rebuild it from the admitted all-visible recipe",
-        model.max_sequence_length
+        decoder.fixed_attention_context == Some(capacity),
+        "Host model did not bind its declared fixed capacity {capacity}. Rebuild it from the admitted all-visible recipe"
     );
     anyhow::ensure!(
         !decoder.has_semantic_node_state()?,
@@ -408,7 +484,8 @@ fn fixture_bind(
     weights: &[KeyedWeightFile],
 ) -> anyhow::Result<NativeDecodeSession> {
     bind(
-        model,
+        &model.decoder,
+        model.max_sequence_length,
         InferenceSession::builder()
             .model_graph_with_keyed_weights(model.graph.clone(), weights.to_vec())
             .device(nxrt_session::DevicePreference::Cpu)
@@ -606,20 +683,23 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
     };
 
     eprintln!("prepare the two qualified Native CPU fixed-capacity executors");
+    let initial = NonZeroUsize::new(8).unwrap();
+    let pair = Arc::new(pair);
     let mut owner = if production {
-        prepared.open_fixed_capacity_host_decoder(
-            NonZeroUsize::new(8).unwrap(),
-            NonZeroUsize::new(16).unwrap(),
-        )?
+        prepared.open_fixed_capacity_host_decoder(initial)?
     } else {
-        let (plan, active, target) = PairedImport::prepare(&pair, fixture_bind)?;
-        FixedCapacityHostDecoder {
-            active,
-            pending: Some((plan, target)),
-        }
+        let pair = pair.clone();
+        FixedCapacityHostDecoder::from_builder(initial, 16, move |capacity| {
+            let (model, weights) = pair.member(capacity);
+            Ok(Member {
+                contract: Contract::new(model).map_err(anyhow::Error::msg)?,
+                session: fixture_bind(model, weights)?,
+            })
+        })?
     };
     drop(prepared);
-    let transfer = owner.pending.as_ref().unwrap().0.transfer.clone();
+    owner.prepare_growth(NonZeroUsize::new(16).unwrap())?;
+    let transfer = owner.pending.as_ref().unwrap().plan.transfer.clone();
     let history = [100, 200, 300, 400, 248044, 500, 600, 700];
     let suffix = [800, 900];
     let prefix_rows = owner
@@ -634,14 +714,17 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
         })
         .collect::<Vec<_>>();
     drop(prefix_rows);
-    assert_eq!(owner.pending.as_ref().unwrap().1.current_len(), 0);
+    assert_eq!(
+        owner.pending.as_ref().unwrap().target.session.current_len(),
+        0
+    );
     let source_cut = state_fingerprints(
         &transfer,
-        &owner.active,
+        &owner.active.session,
         history.len(),
         CapacitySide::Source,
     )?;
-    let old = owner.active.capture_host_past_checkpoint().unwrap();
+    let old = owner.active.session.capture_host_past_checkpoint().unwrap();
     if production {
         let _fail = fail_host_fixed_restore_at(1);
         assert!(format!("{:#}", owner.grow().unwrap_err()).contains("failure at slot 1"));
@@ -649,7 +732,7 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
         assert_eq!(owner.current_len(), 8);
         assert_eq!(
             source_cut,
-            state_fingerprints(&transfer, &owner.active, 8, CapacitySide::Source)?
+            state_fingerprints(&transfer, &owner.active.session, 8, CapacitySide::Source)?
         );
         eprintln!(
             "Qwen4 failed activation preserved the original executor, cursor and all source hashes"
@@ -663,6 +746,7 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
     assert!(
         owner
             .active
+            .session
             .restore_host_past_checkpoint(old)
             .unwrap_err()
             .to_string()
@@ -671,7 +755,7 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
     eprintln!("Qwen4 replacement refused the original owner's checkpoint");
     let imported_cut = state_fingerprints(
         &transfer,
-        &owner.active,
+        &owner.active.session,
         history.len(),
         CapacitySide::Target,
     )?;
@@ -701,13 +785,16 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
             .collect()
     };
     eprintln!("run positions 8 and 9 on the migrated destination");
-    let actual = continuation(&mut owner.active)?;
+    let actual = continuation(&mut owner.active.session)?;
     assert_eq!(owner.current_len(), 10);
     drop(owner);
 
     eprintln!("build fresh 16-slot oracle, replay its prefix, and compare every logit");
     let mut oracle = pair
-        .oracle(|model, session| bind(model, session, None).map_err(|error| format!("{error:#}")))
+        .oracle(|model, session| {
+            bind(&model.decoder, model.max_sequence_length, session, None)
+                .map_err(|error| format!("{error:#}"))
+        })
         .map_err(anyhow::Error::msg)?;
     assert_eq!(oracle.current_len(), 0);
     let prefix_rows = oracle
@@ -821,7 +908,10 @@ fn exercise_synthetic_import(logical_prefix: bool) -> anyhow::Result<()> {
     };
     let (plan, mut source, mut target) = PairedImport::prepare(&pair, fixture_bind)?;
     let mut oracle = pair
-        .oracle(|model, session| bind(model, session, None).map_err(|error| format!("{error:#}")))
+        .oracle(|model, session| {
+            bind(&model.decoder, model.max_sequence_length, session, None)
+                .map_err(|error| format!("{error:#}"))
+        })
         .map_err(anyhow::Error::msg)?;
     let scope = target.fixture_state_scope(3)?;
     let memory = scope.memory_governor();
@@ -945,7 +1035,13 @@ fn fixed_capacity_initial_state_refuses_unfunded_descriptors() -> anyhow::Result
     let scope = crate::ProcessorAllocationScope::standalone(0);
     let error = pair
         .oracle(|model, session| {
-            bind(model, session, Some(scope.clone())).map_err(|error| format!("{error:#}"))
+            bind(
+                &model.decoder,
+                model.max_sequence_length,
+                session,
+                Some(scope.clone()),
+            )
+            .map_err(|error| format!("{error:#}"))
         })
         .err()
         .context("fixed-capacity decoder installed initial state with no descriptor budget")?;
@@ -1032,7 +1128,17 @@ fn exclusive_growth_keeps_other_owners_and_rejects_the_old_checkpoint() -> anyho
     let larger = NonZeroUsize::new(16).unwrap();
     let narrow = prepare(8)?;
     let error = narrow
-        .open_fixed_capacity_host_decoder(initial, larger)
+        .open_fixed_capacity_host_decoder(larger)
+        .err()
+        .context("initial capacity must respect admission")?;
+    assert!(
+        error
+            .to_string()
+            .contains("exceeds the prepared context ceiling 8")
+    );
+    let error = narrow
+        .open_fixed_capacity_host_decoder(initial)?
+        .prepare_growth(larger)
         .err()
         .context("8-slot admission incorrectly allowed growth to 16 slots")?
         .to_string();
@@ -1041,33 +1147,72 @@ fn exclusive_growth_keeps_other_owners_and_rejects_the_old_checkpoint() -> anyho
         "{error}"
     );
     assert!(
-        error.contains("prepare the model with a context limit of at least 16"),
+        error.contains("Prepare the model with a context limit of at least 16"),
         "{error}"
     );
     drop(narrow);
 
+    let prepared = prepare(2052)?;
+    let mut bounded = prepared.open_fixed_capacity_host_decoder(initial)?;
+    bounded.decode(&[0, 1])?;
+    let version = bounded.active.session.past.version().unwrap();
+    let err = bounded
+        .prepare_growth(NonZeroUsize::new(2052).unwrap())
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("pooled history"), "{err:#}");
+    assert_eq!(bounded.pending_capacity(), None);
+    assert!(version.matches(&bounded.active.session.past));
+    bounded.prepare_growth(larger)?;
+    bounded.grow()?;
+    assert_eq!((bounded.capacity(), bounded.current_len()), (16, 2));
+    drop(bounded);
+    drop(prepared);
+
     let prepared = prepare(16)?;
-    let mut active = prepared.open_fixed_capacity_host_decoder(initial, larger)?;
-    let mut other = prepared.open_fixed_capacity_host_decoder(initial, larger)?;
-    assert!(active.active.past.descriptor_bytes()? > 0);
-    assert!(active.pending.as_ref().unwrap().1.past.descriptor_bytes()? > 0);
+    let mut active = prepared.open_fixed_capacity_host_decoder(initial)?;
+    let mut other = prepared.open_fixed_capacity_host_decoder(initial)?;
+    active.prepare_growth(larger)?;
+    assert!(active.active.session.past.descriptor_bytes()? > 0);
+    assert!(
+        active
+            .pending
+            .as_ref()
+            .unwrap()
+            .target
+            .session
+            .past
+            .descriptor_bytes()?
+            > 0
+    );
     let history = [0, 1, 3, 2, 4, 5, 6, 1];
     active.decode(&history)?;
     other.decode(&history[..6])?;
-    let previous = active.active.capture_host_past_checkpoint().unwrap();
-    let other_cut = other.active.capture_host_past_checkpoint().unwrap();
+    let previous = active
+        .active
+        .session
+        .capture_host_past_checkpoint()
+        .unwrap();
+    let other_cut = other.active.session.capture_host_past_checkpoint().unwrap();
     {
         let _fail = fail_host_fixed_restore_at(1);
         assert!(format!("{:#}", active.grow().unwrap_err()).contains("failure at slot 1"));
     }
     assert_eq!((active.capacity(), active.current_len()), (8, 8));
-    let unchanged = active.active.capture_host_past_checkpoint().unwrap();
-    active.active.restore_host_past_checkpoint(unchanged)?;
+    let unchanged = active
+        .active
+        .session
+        .capture_host_past_checkpoint()
+        .unwrap();
+    active
+        .active
+        .session
+        .restore_host_past_checkpoint(unchanged)?;
     active.grow()?;
     assert_eq!((active.capacity(), active.current_len()), (16, 8));
     assert!(
         active
             .active
+            .session
             .restore_host_past_checkpoint(previous)
             .unwrap_err()
             .to_string()
@@ -1081,8 +1226,92 @@ fn exclusive_growth_keeps_other_owners_and_rejects_the_old_checkpoint() -> anyho
             .contains("no unused growth transition")
     );
     assert_eq!((other.capacity(), other.current_len()), (8, 6));
-    other.active.restore_host_past_checkpoint(other_cut)?;
+    other
+        .active
+        .session
+        .restore_host_past_checkpoint(other_cut)?;
     assert_eq!(other.decode(&history[6..])?.len(), 2);
     assert_eq!(active.decode(&[2])?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn fixed_capacity_family_retries_after_a_second_partial_migration() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = producer::write_fixture(dir.path());
+    let n = |value| NonZeroUsize::new(value).unwrap();
+    let config = crate::EngineConfig {
+        decode_backend: crate::EngineDecodeBackend::Native,
+        native_device: Some(crate::NativeDecodeDevice::Cpu),
+        context_limit: Some(n(16)),
+        gguf_import: crate::GgufImportPolicy {
+            cache_type_v: Some(crate::ImportedKvStorage::Float8E4M3Fn),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let prepared = crate::Engine::prepare_model_source(
+        &path,
+        &config,
+        None,
+        crate::ModelLoadControl::uncancelled(),
+    )?;
+    let mut decoder = prepared.open_fixed_capacity_host_decoder(n(4))?;
+    let mut oracle = prepared.open_fixed_capacity_host_decoder(n(16))?;
+    drop(prepared);
+    let bits = |logits: LogitsBatch| {
+        logits
+            .iter()
+            .flatten()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>()
+    };
+    let mut compare =
+        |decoder: &mut FixedCapacityHostDecoder, tokens: &[TokenId]| -> anyhow::Result<()> {
+            assert_eq!(bits(decoder.decode(tokens)?), bits(oracle.decode(tokens)?));
+            Ok(())
+        };
+    for capacity in [3, 4, 17] {
+        assert!(decoder.prepare_growth(n(capacity)).is_err());
+        assert_eq!(decoder.pending_capacity(), None);
+    }
+    decoder.prepare_growth(n(12))?;
+    let unused = Arc::downgrade(&decoder.pending.as_ref().unwrap().plan.target);
+    assert!(decoder.prepare_growth(n(8)).is_err());
+    assert_eq!(decoder.pending_capacity(), Some(12));
+    decoder.discard_growth();
+    assert!(unused.upgrade().is_none());
+    decoder.prepare_growth(n(8))?;
+    assert!(decoder.grow().is_err(), "no committed prefix yet");
+    assert_eq!(decoder.pending_capacity(), Some(8));
+    compare(&mut decoder, &[0, 1, 3])?;
+    let retired = Arc::downgrade(&decoder.active.session.physical_output_origin);
+    decoder.grow()?;
+    assert!(retired.upgrade().is_none());
+    assert_eq!((decoder.capacity(), decoder.current_len()), (8, 3));
+    compare(&mut decoder, &[2])?;
+    decoder.prepare_growth(n(16))?;
+    compare(&mut decoder, &[4, 5])?;
+    let version = decoder.active.session.past.version().unwrap();
+    {
+        let _fail = fail_host_fixed_restore_at(1);
+        assert!(format!("{:#}", decoder.grow().unwrap_err()).contains("failure at slot 1"));
+    }
+    assert!(version.matches(&decoder.active.session.past));
+    assert_eq!((decoder.capacity(), decoder.current_len()), (8, 6));
+    assert_eq!(decoder.pending_capacity(), Some(16));
+    compare(&mut decoder, &[6])?;
+    decoder.grow()?;
+    assert_eq!((decoder.capacity(), decoder.current_len()), (16, 7));
+    assert_eq!(decoder.pending_capacity(), None);
+    compare(&mut decoder, &[1, 2])?;
+    compare(&mut decoder, &[3])?;
+    for (name, value) in &decoder.active.session.past {
+        assert_eq!(
+            value.as_bytes(),
+            oracle.active.session.past[name].as_bytes(),
+            "{name}"
+        );
+    }
     Ok(())
 }
