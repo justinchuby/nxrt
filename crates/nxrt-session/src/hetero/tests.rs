@@ -71,6 +71,7 @@ struct AcceleratorEp {
     host_buffer_fallback: Option<Arc<dyn ExecutionProvider>>,
     automatic_host_fallback: Option<Arc<dyn ExecutionProvider>>,
     host_root_probes: Option<Arc<AtomicUsize>>,
+    host_root_rewrite_limits: Mutex<Vec<(bool, bool)>>,
     host_root_failure: Option<&'static str>,
     reject_initializer_defaults: bool,
     host_compiler_forks: Option<Arc<AtomicUsize>>,
@@ -105,6 +106,7 @@ impl AcceleratorEp {
             host_buffer_fallback: None,
             automatic_host_fallback: None,
             host_root_probes: None,
+            host_root_rewrite_limits: Mutex::default(),
             host_root_failure: None,
             reject_initializer_defaults: false,
             host_compiler_forks: None,
@@ -175,6 +177,10 @@ impl ExecutionProvider for AcceleratorEp {
             return Ok(None);
         };
         probes.fetch_add(1, Ordering::Relaxed);
+        self.host_root_rewrite_limits
+            .lock()
+            .unwrap()
+            .push((context.required_only(), context.folding_only()));
         if !graph
             .nodes()
             .values()
@@ -1188,8 +1194,8 @@ fn selected_host_root_uses_provider_offer_without_concrete_type_dispatch() {
         .unwrap();
     assert!(single.exec.adopted_native_host_program());
     assert_eq!(probes.load(Ordering::Relaxed), 1);
-    let order =
-        crate::ExecutionProviderOrder::new(wrapped).then(accel_slot(1, vec!["Relu"]).provider);
+    let order = crate::ExecutionProviderOrder::new(wrapped.clone())
+        .then(accel_slot(1, vec!["Relu"]).provider);
     let mut ordered = builder()
         .execution_providers(order.clone())
         .build()
@@ -1197,21 +1203,30 @@ fn selected_host_root_uses_provider_offer_without_concrete_type_dispatch() {
     assert!(ordered.exec.adopted_native_host_program());
     assert_eq!(probes.load(Ordering::Relaxed), 2);
 
-    let mut required_only = builder()
-        .execution_providers(order)
-        .option("optimization", "none")
-        .build()
-        .unwrap();
-    assert!(!required_only.exec.adopted_native_host_program());
-    assert_eq!(probes.load(Ordering::Relaxed), 2);
-
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
-    for session in [&mut single, &mut ordered, &mut required_only] {
+    for session in [&mut single, &mut ordered] {
         assert_eq!(
             session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
             [0., 2., 0., 4.]
         );
     }
+    for level in ["none", "basic"] {
+        let mut session = builder()
+            .execution_providers(order.clone())
+            .option("optimization", level)
+            .build()
+            .unwrap();
+        assert!(session.exec.adopted_native_host_program(), "{level}");
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [0., 2., 0., 4.]
+        );
+    }
+    assert_eq!(probes.load(Ordering::Relaxed), 4);
+    assert_eq!(
+        *wrapped.host_root_rewrite_limits.lock().unwrap(),
+        [(false, false), (false, false), (true, false), (false, true)]
+    );
 
     let mut failing = AcceleratorEp::new(vec!["Relu"]);
     failing.device = DeviceId::cpu();
@@ -1221,7 +1236,51 @@ fn selected_host_root_uses_provider_offer_without_concrete_type_dispatch() {
         panic!("a failed Host root compilation must not retry ordinary execution");
     };
     assert!(error.to_string().contains("test root compilation failed"));
-    assert_eq!(probes.load(Ordering::Relaxed), 3);
+    assert_eq!(probes.load(Ordering::Relaxed), 5);
+}
+
+#[test]
+fn private_host_root_honors_the_optional_rewrite_limit() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, a, b, sum, y] = ["x", "a", "b", "sum", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Int64, static_shape([2])));
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.set_initializer(a, inline_i64(&[2], &[1, -2]));
+    graph.set_initializer(b, inline_i64(&[2], &[3, 5]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(a), Some(b)],
+        vec![sum],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(sum)],
+        vec![y],
+    ));
+    let input = Tensor::from_i64(&[2], &[2, -5]).unwrap();
+    for (level, folds) in [("none", false), ("basic", true)] {
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights())
+            .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
+            .option("optimization", level)
+            .build()
+            .unwrap();
+        assert!(session.exec.adopted_native_host_program(), "{level}");
+        assert_eq!(session.graph().is_initializer(sum), folds, "{level}");
+        assert_eq!(
+            session.graph().num_nodes(),
+            if folds { 1 } else { 2 },
+            "{level}"
+        );
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_i64(),
+            [6, -2]
+        );
+    }
 }
 
 #[test]
