@@ -734,6 +734,30 @@ impl FixedDeviceSequence {
         }
     }
 
+    /// Retire this sequence's executable without releasing its bindings or
+    /// affecting another sequence on the same runtime. The next `run` is
+    /// ordinary execution and must succeed before recapturing. Returns false
+    /// without changing the sequence if there was no executable.
+    pub fn retire_capture(&mut self) -> Result<bool> {
+        if self.executable.is_none() {
+            return Ok(false);
+        }
+        let boundary = self
+            .stream
+            .stream
+            .runtime
+            .device
+            .as_ref()
+            .expect("fixed Device runtime");
+        let _reservation =
+            DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
+        // Graph upload and every replay were fenced before the handle could
+        // be used again. The prepared calls still own the backing at release.
+        self.completed = false;
+        drop(self.executable.take());
+        Ok(true)
+    }
+
     /// Synchronously refill a resident input without changing its address or
     /// geometry. Drop every other owner of the input first. If multiple calls
     /// in this sequence read that same allocation, they all see the new data.
