@@ -163,6 +163,13 @@ def render_codes(root, manifest, count):
     return dict(name="music_codes", dtype="i64", file=str(path.relative_to(root)), shape=[count])
 
 
+def add_plugin_arguments(parser):
+    placement = parser.add_mutually_exclusive_group()
+    placement.add_argument("--mapped-plugin", nargs=2, metavar=("PROVIDER", "LIBRARY"))
+    placement.add_argument("--component-plugins", type=Path, metavar="ROUTES.json",
+                           help="Use a trusted workflow plugin deployment file")
+
+
 @contextmanager
 def session(args):
     """Open the package once, with independent workflow state for each song."""
@@ -185,6 +192,8 @@ def session(args):
     if (args.split_stages or args.until_stop) and not {"sample_codes", "render_audio"}.issubset(programs):
         raise ValueError("Re-export --planning --only metadata for separate code and render stages")
     plugin = ["--mapped-plugin", *args.mapped_plugin] if args.mapped_plugin else []
+    if args.component_plugins is not None:
+        plugin = ["--component-plugins", args.component_plugins]
     command = [args.runner, "--variant", variant, *plugin, package, "-"]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as worker:
         yield partial(generate, worker, lm, dit, pipeline, split_stages=args.split_stages, until_stop=args.until_stop)
@@ -325,7 +334,7 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, help="Override the exported seed for this request")
     parser.add_argument("--lyrics", type=Path)
     parser.add_argument("--lyrics-language")
-    parser.add_argument("--mapped-plugin", nargs=2, metavar=("PROVIDER", "LIBRARY"))
+    add_plugin_arguments(parser)
     parser.add_argument("--until-stop", action="store_true", help="Sample through the first music stop or context budget, then render the actual codes")
     parser.add_argument("--split-stages", action="store_true", help="Time music codes and rendering separately using a request seed")
     parser.add_argument("--dspark", action="store_true", help="Verify draft blocks during music-code generation")
