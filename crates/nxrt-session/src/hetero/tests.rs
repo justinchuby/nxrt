@@ -9020,6 +9020,7 @@ fn assigned_device_region_owns_slot_zero_and_cannot_advance() {
             None,
             None,
             Some(plan),
+            true, // Explicit placement must win even when Host root probing is enabled.
         )
     };
     let (graph, writer) = deferred_device_graph();
