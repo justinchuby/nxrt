@@ -316,6 +316,11 @@ that constructs and runs a canonical workflow.
   (`accept_chained_proposal`); and rollback of the declared `rollback_state`
   cells (`rollback_speculative_state`), with the folded carry deliberately
   **excluded** — it is recomputed from committed tokens, never restored.
+  The tensor helper accepts complete, zero-based append histories. It checks
+  coordinated groups and live shapes, prepares every prefix on its current
+  device, then replaces all declared cells together. Failure leaves the
+  caller's pass intact for retry. Retained windows and recurrent state need
+  an exact recovery mechanism from their owner.
 
   Two interpreter facts had to become explicit for this to work:
   * `PipelineEngine::run_pipeline_retained` keeps a pass's whole SSA map, so a
