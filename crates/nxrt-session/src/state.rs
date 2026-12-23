@@ -50,14 +50,14 @@ pub(super) fn require_portable(graph: &Graph) -> Result<()> {
 }
 
 impl SessionBuilder {
-    /// Request guarded KV semantics on a portable tensor graph. A structural
+    /// Request guarded KV semantics for all declared pairs together. A structural
     /// miss fails this explicit request. Use ordinary model_graph for unbound
     /// tensor execution, which does not require a match or allocate a plan.
     pub fn build_kv_graph(
         self,
         graph: Graph,
         weights: Arc<WeightStore>,
-        feedback: state::KvFeedback,
+        feedback: &[state::KvFeedback],
     ) -> Result<StateSession> {
         let plan = state::recognize_kv(&graph, feedback).ok_or_else(|| {
             rejected(format!(

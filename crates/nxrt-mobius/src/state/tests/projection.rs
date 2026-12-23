@@ -73,7 +73,9 @@ fn projected_attention_guards_hidden_rows_across_reload_and_session_handoff() ->
     let cpu = || InferenceSession::builder().device(DevicePreference::Cpu);
     let weights = || Arc::new(WeightStore::new());
     let mut a = cpu().build_state_graph(loaded, weights()).unwrap();
-    let mut b = cpu().build_kv_graph(portable, weights(), binding).unwrap();
+    let mut b = cpu()
+        .build_kv_graph(portable, weights(), &[binding])
+        .unwrap();
     let mut plain = session(expand_kv(explicit).unwrap().0);
     let tensor = |shape: &[usize], data: &[f32]| Tensor::from_f32(shape, data).unwrap();
     let bools =
@@ -147,12 +149,11 @@ fn projection_proof_declines_stale_transpose_even_with_plausible_tensor_annotati
             .find(|(_, node)| node.op_type == "Transpose")
             .unwrap()
             .0;
-        g.node_mut(transpose).attributes_mut().insert(
-            "perm".into(),
-            nxrt_ir::Attribute::Ints(vec![0, 1, 2, 3]),
-        );
+        g.node_mut(transpose)
+            .attributes_mut()
+            .insert("perm".into(), nxrt_ir::Attribute::Ints(vec![0, 1, 2, 3]));
         match encoding {
-            StateEncoding::Portable => assert!(recognize_kv(&g, feedback(&g)).is_none()),
+            StateEncoding::Portable => assert!(recognize_kv(&g, &[feedback(&g)]).is_none()),
             StateEncoding::ExperimentalV1 => {
                 assert!(expand_kv(g).unwrap_err().contains("projection"))
             }
@@ -175,7 +176,7 @@ fn overridable_split_vector_cannot_prove_token_count() -> Result<()> {
         g.value_mut(vector).set_name(Some("runtime_split".into()));
         g.add_input(vector);
         match encoding {
-            StateEncoding::Portable => assert!(recognize_kv(&g, feedback(&g)).is_none()),
+            StateEncoding::Portable => assert!(recognize_kv(&g, &[feedback(&g)]).is_none()),
             StateEncoding::ExperimentalV1 => {
                 assert!(expand_kv(g).unwrap_err().contains("projection"))
             }

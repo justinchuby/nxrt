@@ -50,8 +50,12 @@ ExperimentalV1                          |
   component needs no domain import.
 - For an experimental graph use `SessionBuilder::build_state_graph`. For a
   portable graph use ordinary `model_graph`, or request additional checks with
-  `build_kv_graph` and the exact past and present pairs plus a positive bound.
-  Use `nxrt_ir::state::recognize_kv` to probe without consuming the graph.
+  `build_kv_graph` and a nonempty slice of `KvFeedback` declarations. Supply
+  exact past and present pairs and a positive bound for each group. All
+  requested pairs must match in a single traversal. A repeated port, swapped
+  successor or unproven writer declines the request. Before dispatch, each
+  pair is checked against its own capacity. Other tensor computation remains
+  intact. Use `nxrt_ir::state::recognize_kv` to probe without consuming the graph.
   This recognizes either paired Concats feeding full Attention or a single
   noncausal Attention with both past inputs and both present outputs.
   The latter keeps the fused source node while describing the same two logical

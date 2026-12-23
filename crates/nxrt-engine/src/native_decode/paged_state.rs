@@ -31,7 +31,7 @@ impl PagedKvStep {
             );
             state::inspect_kv(g).map_err(anyhow::Error::msg)?
         } else {
-            let Some(plan) = feedback.and_then(|f| state::recognize_kv(g, f)) else {
+            let Some(plan) = feedback.and_then(|f| state::recognize_kv(g, &[f])) else {
                 return Ok(None);
             };
             plan

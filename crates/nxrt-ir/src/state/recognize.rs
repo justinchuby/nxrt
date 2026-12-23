@@ -10,29 +10,45 @@ pub struct KvFeedback {
     pub capacity: NonZeroUsize,
 }
 
-/// Recognize one append family without modifying the source. Reader fan-out,
-/// sibling appends and old-version reads are allowed. Other consumers remain
-/// tensor users of the exact same IDs. A miss grants no rewrite permission.
-pub fn recognize_kv(g: &Graph, feedback: KvFeedback) -> Option<KvPlan> {
-    let KvFeedback {
-        past,
-        present,
-        capacity,
-    } = feedback;
-    if g.opset_import(DOMAIN).is_some()
+/// Prove all requested feedback groups in one traversal. A miss on any
+/// binding declines the whole request. Reader fan-out, sibling appends and
+/// old-version reads are allowed. Unrelated tensor users retain their IDs.
+pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
+    if feedback.is_empty()
+        || g.opset_import(DOMAIN).is_some()
         || g.nodes().values().any(|n| n.domain() == DOMAIN)
-        || !present.iter().all(|id| g.outputs().contains(id))
-        || !past.iter().all(|id| g.inputs().contains(id))
-        || capacity.get() > i64::MAX as usize
     {
         return None;
     }
     require_scope(g).ok()?;
-    let mut ops = vec![KvOp::Import {
-        pair: past,
-        capacity: capacity.get(),
-    }];
-    let mut successors = HashSet::new();
+    let mut ops = Vec::new();
+    let mut roots = HashSet::new();
+    let mut ports = HashSet::new();
+    for &KvFeedback {
+        past,
+        present,
+        capacity,
+    } in feedback
+    {
+        if capacity.get() > i64::MAX as usize
+            || !past
+                .iter()
+                .all(|&id| g.try_value(id).is_some_and(|v| v.is_graph_input()) && ports.insert(id))
+            || !present
+                .iter()
+                .all(|&id| g.try_value(id).is_some_and(|v| v.is_graph_output()) && ports.insert(id))
+        {
+            return None;
+        }
+        roots.insert(past);
+        ops.push(KvOp::Import {
+            pair: past,
+            capacity: capacity.get(),
+        });
+    }
+    // Two layers can have identical shapes. Validate the producer of each
+    // declared output against its own parent, independent of declaration order.
+    let mut successors = HashMap::new();
     let mut projected = HashSet::new();
     for id in g.topological_order().ok()? {
         let n = g.node(id);
@@ -42,8 +58,9 @@ pub fn recognize_kv(g: &Graph, feedback: KvFeedback) -> Option<KvPlan> {
         // Attention-25 can also append through its own past and present
         // slots. Preserve the original fused node and every output ID.
         if let [Some(query), Some(k), Some(v), mask, Some(pk), Some(pv)] = n.inputs()
-            && [*pk, *pv] == past
+            && roots.contains(&[*pk, *pv])
         {
+            let past = [*pk, *pv];
             let [Some(output), Some(nk), Some(nv)] = n.outputs() else {
                 return None;
             };
@@ -56,7 +73,7 @@ pub fn recognize_kv(g: &Graph, feedback: KvFeedback) -> Option<KvPlan> {
             {
                 return None;
             }
-            successors.insert(next);
+            successors.insert(next, past);
             ops.push(KvOp::Append {
                 past,
                 step: [*k, *v],
@@ -74,11 +91,12 @@ pub fn recognize_kv(g: &Graph, feedback: KvFeedback) -> Option<KvPlan> {
             continue;
         };
         let state = [*k, *v];
-        if state != past && !successors.contains(&state) {
+        if !roots.contains(&state) && !successors.contains_key(&state) {
             let (Ok((_, pk, sk)), Ok((_, pv, sv))) = (concat(g, *k), concat(g, *v)) else {
                 continue;
             };
-            if [pk, pv] != past {
+            let past = [pk, pv];
+            if !roots.contains(&past) {
                 continue;
             }
             // Do not conflate two logical versions sharing one projected port.
@@ -90,7 +108,7 @@ pub fn recognize_kv(g: &Graph, feedback: KvFeedback) -> Option<KvPlan> {
                 step: [sk, sv],
                 next: state,
             });
-            successors.insert(state);
+            successors.insert(state, past);
         }
         let [Some(output)] = n.outputs() else {
             return None;
@@ -105,7 +123,10 @@ pub fn recognize_kv(g: &Graph, feedback: KvFeedback) -> Option<KvPlan> {
             output: *output,
         });
     }
-    if !successors.contains(&present) {
+    if feedback
+        .iter()
+        .any(|f| successors.get(&f.present) != Some(&f.past))
+    {
         return None;
     }
     KvPlan::new(g, ops).ok()

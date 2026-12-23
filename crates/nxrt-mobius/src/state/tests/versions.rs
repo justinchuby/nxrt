@@ -146,7 +146,7 @@ fn check_branches(graph: Graph, old_reader: bool) {
     let portable = branch_graph(old_reader, StateEncoding::Portable).unwrap();
     let binding = feedback(&portable);
     let mut recognized = cpu()
-        .build_kv_graph(portable, Arc::new(WeightStore::new()), binding)
+        .build_kv_graph(portable, Arc::new(WeightStore::new()), &[binding])
         .unwrap();
     let explicit = branch_graph(old_reader, StateEncoding::ExperimentalV1).unwrap();
     let mut guarded = cpu()
@@ -373,18 +373,18 @@ fn portable_recognition_is_structural_and_never_rewrites_on_miss() -> Result<()>
     let binding = feedback(&g);
     g.value_mut(binding.past[0])
         .set_name(Some("unrelated".into()));
-    let plan = recognize_kv(&g, binding).unwrap();
+    let plan = recognize_kv(&g, &[binding]).unwrap();
     assert_eq!(plan.operations().len(), 6);
     let mut swapped = binding;
     swapped.present.swap(0, 1);
-    assert!(recognize_kv(&g, swapped).is_none());
+    assert!(recognize_kv(&g, &[swapped]).is_none());
     let id = g.value(binding.present[0]).producer().unwrap();
     g.node_mut(id)
         .attributes_mut()
         .insert("axis".into(), nxrt_ir::Attribute::Int(1));
     let bytes = |g: &Graph| nxrt_loader::encode_model(&nxrt_loader::Model::new(g)).unwrap();
     let original = bytes(&g);
-    assert!(recognize_kv(&g, binding).is_none());
+    assert!(recognize_kv(&g, &[binding]).is_none());
     assert_eq!(bytes(&g), original);
     g.node_mut(id)
         .attributes_mut()
@@ -393,7 +393,7 @@ fn portable_recognition_is_structural_and_never_rewrites_on_miss() -> Result<()>
     g.node_mut(reader)
         .attributes_mut()
         .insert("is_causal".into(), nxrt_ir::Attribute::Int(1));
-    assert!(recognize_kv(&g, binding).is_none());
+    assert!(recognize_kv(&g, &[binding]).is_none());
     Ok(())
 }
 
@@ -487,11 +487,11 @@ fn attention_past_present_is_one_append_and_one_read_only_when_equivalent() -> R
         .node_mut(id)
         .attributes_mut()
         .insert("is_causal".into(), nxrt_ir::Attribute::Int(1));
-    assert!(recognize_kv(&graph, binding).is_none());
+    assert!(recognize_kv(&graph, &[binding]).is_none());
     graph.node_mut(id).attributes_mut().remove("is_causal");
     let mut s = InferenceSession::builder()
         .device(DevicePreference::Cpu)
-        .build_kv_graph(graph, Arc::new(WeightStore::new()), binding)
+        .build_kv_graph(graph, Arc::new(WeightStore::new()), &[binding])
         .unwrap();
     assert!(
         matches!(s.plan().operations(),[KvOp::Import{..},KvOp::Append{next,..},KvOp::Attention{state,..}] if next==state)
@@ -550,5 +550,110 @@ fn reject_undeclared_state_nodes_and_lossy_session_overrides() -> Result<()> {
         result,
         Err(SessionError::UnsupportedExecutionState { .. })
     ));
+    Ok(())
+}
+
+#[test]
+fn all_declared_groups_must_match_their_own_parent_and_capacity() -> Result<()> {
+    use nxrt_ir::state::{KvFeedback, recognize_kv};
+    let graph = |encoding| -> Result<Graph> {
+        let mut g = builder();
+        let p = g.symbol("a_len")?;
+        let s = g.symbol("b_len")?;
+        let a = g.kv_input("a", 0, spec(), p)?;
+        let b = g.kv_input(
+            "b",
+            1,
+            KvSpec {
+                capacity: NonZeroUsize::new(2).unwrap(),
+                ..spec()
+            },
+            s,
+        )?;
+        let mut row = |name| g.input(name, DataType::Float32, vec![1.into(); 4]);
+        let q = row("q")?;
+        let k = row("k")?;
+        let v = row("v")?;
+        let a1 = g.ops().kv_append(&a, &k, &v)?;
+        let b1 = g.ops().kv_append(&b, &v, &k)?;
+        let ya = g.ops().kv_attention(&q, &a1, None)?;
+        let yb = g.ops().kv_attention(&q, &b1, None)?;
+        g.output("read_a", &ya)?;
+        g.output("read_b", &yb)?;
+        g.kv_output(&a, &a1)?;
+        g.kv_output(&b, &b1)?;
+        Ok(g.finish_component_with_encoding(encoding)?.into_parts().0)
+    };
+    let portable = graph(StateEncoding::Portable)?;
+    let pair = |i: usize, capacity| KvFeedback {
+        past: portable.inputs()[i..i + 2].try_into().unwrap(),
+        present: portable.outputs()[i + 2..i + 4].try_into().unwrap(),
+        capacity: NonZeroUsize::new(capacity).unwrap(),
+    };
+    let a = pair(0, 8);
+    let b = pair(2, 2);
+    assert!(recognize_kv(&portable, &[]).is_none());
+    assert!(recognize_kv(&portable, &[a, a]).is_none());
+    assert!(
+        recognize_kv(
+            &portable,
+            &[
+                a,
+                KvFeedback {
+                    present: a.present,
+                    ..b
+                }
+            ]
+        )
+        .is_none()
+    );
+    assert!(
+        recognize_kv(
+            &portable,
+            &[
+                KvFeedback {
+                    present: b.present,
+                    ..a
+                },
+                KvFeedback {
+                    present: a.present,
+                    ..b
+                }
+            ]
+        )
+        .is_none()
+    );
+    let cpu = || InferenceSession::builder().device(DevicePreference::Cpu);
+    let weights = || Arc::new(WeightStore::new());
+    let recognized = cpu().build_kv_graph(portable, weights(), &[b, a]).unwrap();
+    let explicit = cpu()
+        .build_state_graph(graph(StateEncoding::ExperimentalV1)?, weights())
+        .unwrap();
+    let f = |xs: &[f32]| Tensor::from_f32(&[1, 1, xs.len(), 1], xs).unwrap();
+    for mut session in [recognized, explicit] {
+        assert_eq!(session.plan().operations().len(), 6);
+        let mut run = |other: &[f32]| {
+            session.run(&[
+                ("past_key_values.0.key", &f(&[1., 2.])),
+                ("past_key_values.0.value", &f(&[4., 8.])),
+                ("past_key_values.1.key", &f(other)),
+                ("past_key_values.1.value", &f(other)),
+                ("q", &f(&[0.])),
+                ("k", &f(&[3.])),
+                ("v", &f(&[6.])),
+            ])
+        };
+        let before = run(&[1.]).unwrap();
+        assert_eq!(before[0].to_vec_f32(), [6.]);
+        assert_eq!(before[1].to_vec_f32(), [2.]);
+        assert_eq!(before[2].to_vec_f32(), [1., 2., 3.]);
+        assert_eq!(before[3].to_vec_f32(), [4., 8., 6.]);
+        assert_eq!(before[4].to_vec_f32(), [1., 6.]);
+        assert_eq!(before[5].to_vec_f32(), [1., 3.]);
+        assert!(run(&[1., 2.]).unwrap_err().to_string().contains("capacity"));
+        for (a, b) in before.iter().zip(run(&[1.]).unwrap()) {
+            assert_eq!(a.as_bytes(), b.as_bytes());
+        }
+    }
     Ok(())
 }
