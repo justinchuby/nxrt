@@ -228,51 +228,54 @@ pipeline:
       state_service:
         groups:
           attention_kv:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            update: {kind: append}
             recovery:
               branch_access: allowed
               coordinate_with: [linear_recurrence, causal_conv]
-            ports:
-              target_decoder:
-                attention_key:
-                  input: past_key
-                  output: present_key
-                  role: key
-                  layer: 0
-                attention_value:
-                  input: past_value
-                  output: present_value
-                  role: value
-                  layer: 0
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              update: {kind: append}
+              ports:
+                target_decoder:
+                  attention_key:
+                    input: past_key
+                    output: present_key
+                    role: key
+                    layer: 0
+                  attention_value:
+                    input: past_value
+                    output: present_value
+                    role: value
+                    layer: 0
           linear_recurrence:
-            kind: recurrent
-            layout: bhfv
-            update: {kind: replace}
             recovery:
               branch_access: allowed
               coordinate_with: [attention_kv, causal_conv]
-            ports:
-              target_decoder:
-                linear_accumulator:
-                  input: linear_state
-                  output: next_linear_state
-                  layer: 1
+            binding:
+              kind: recurrent
+              layout: bhfv
+              update: {kind: replace}
+              ports:
+                target_decoder:
+                  linear_accumulator:
+                    input: linear_state
+                    output: next_linear_state
+                    layer: 1
           causal_conv:
-            kind: recurrent
-            layout: bch
-            update: {kind: replace}
             recovery:
               branch_access: allowed
               coordinate_with: [attention_kv, linear_recurrence]
-            ports:
-              target_decoder:
-                causal_conv_history:
-                  input: conv_state
-                  output: next_conv_state
-                  layer: 1
+            binding:
+              kind: recurrent
+              layout: bch
+              update: {kind: replace}
+              ports:
+                target_decoder:
+                  causal_conv_history:
+                    input: conv_state
+                    output: next_conv_state
+                    layer: 1
 speculative:
   identity: onnx-genai.speculative
   version: '1'

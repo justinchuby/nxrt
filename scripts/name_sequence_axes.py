@@ -93,7 +93,7 @@ BORROWED_AXES: dict[str, tuple[int, str]] = {
 def borrowing_components(text: str) -> set[str]:
     """Components declared as read-only readers of another's state.
 
-    Read out of `serving.state_service.groups[*].ports.<component>` rather than
+    Read out of `serving.state_service.groups[*].binding.ports.<component>` rather than
     assumed: a package with no borrowed state has none, and one with a
     differently named proposer must not need this script edited.
     """
@@ -105,7 +105,7 @@ def borrowing_components(text: str) -> set[str]:
     groups = (serving.get("state_service") or {}).get("groups") or {}
     borrowers = set()
     for group in groups.values():
-        for component, aliases in (group.get("ports") or {}).items():
+        for component, aliases in (group["binding"].get("ports") or {}).items():
             for alias in aliases.values():
                 if alias.get("access") == "read_only":
                     borrowers.add(component)

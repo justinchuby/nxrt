@@ -230,22 +230,24 @@ pipeline:
       state_service:
         groups:
           linear_accumulator:
-            kind: recurrent
-            layout: bhfv
-            update:
-              kind: replace
-            ports:
-              model:
-                linear_accumulator:
-                  input: accumulator
-                  output: next_accumulator
+            binding:
+              kind: recurrent
+              layout: bhfv
+              update:
+                kind: replace
+              ports:
+                model:
+                  linear_accumulator:
+                    input: accumulator
+                    output: next_accumulator
           causal_conv_history:
-            kind: recurrent
-            layout: bch
-            update:
-              kind: replace
-            ports:
-              model:
-                causal_conv_history:
-                  input: conv_history
-                  output: next_conv_history
+            binding:
+              kind: recurrent
+              layout: bch
+              update:
+                kind: replace
+              ports:
+                model:
+                  causal_conv_history:
+                    input: conv_history
+                    output: next_conv_history

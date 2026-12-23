@@ -722,185 +722,197 @@ pipeline:
       state_service:
         groups:
           prelude_kv:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            aliasing: permitted
-            port_templates:
-              lm_prelude:
-                - input: "past_key.{{layer}}"
-                  output: "present_key.{{layer}}"
-                  role: key
-                  contract: {{ dtype: float32, shape: [batch, {KV_HEADS}, kv_seq, {HEAD_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
-                  initializer: package.kv_empty_seed
-                  recurrence: {{ kind: bounded, axis: 2, max: package.sequence_capacity }}
-                  layers: {{ kind: range, start: 0, count: 1 }}
-                - input: "past_value.{{layer}}"
-                  output: "present_value.{{layer}}"
-                  role: value
-                  contract: {{ dtype: float32, shape: [batch, {KV_HEADS}, kv_seq, {HEAD_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
-                  initializer: package.kv_empty_seed
-                  recurrence: {{ kind: bounded, axis: 2, max: package.sequence_capacity }}
-                  layers: {{ kind: range, start: 0, count: 1 }}
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: permitted
+              port_templates:
+                lm_prelude:
+                  - input: "past_key.{{layer}}"
+                    output: "present_key.{{layer}}"
+                    role: key
+                    contract: {{ dtype: float32, shape: [batch, {KV_HEADS}, kv_seq, {HEAD_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
+                    initializer: package.kv_empty_seed
+                    recurrence: {{ kind: bounded, axis: 2, max: package.sequence_capacity }}
+                    layers: {{ kind: range, start: 0, count: 1 }}
+                  - input: "past_value.{{layer}}"
+                    output: "present_value.{{layer}}"
+                    role: value
+                    contract: {{ dtype: float32, shape: [batch, {KV_HEADS}, kv_seq, {HEAD_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
+                    initializer: package.kv_empty_seed
+                    recurrence: {{ kind: bounded, axis: 2, max: package.sequence_capacity }}
+                    layers: {{ kind: range, start: 0, count: 1 }}
           prelude_ssm:
-            kind: recurrent
-            layout: bnhw
-            aliasing: permitted
-            update: {{ kind: replace }}
-            port_templates:
-              lm_prelude:
-                - input: "ssm_in.{{layer}}"
-                  output: "ssm_out.{{layer}}"
-                  contract: {{ dtype: float32, shape: [batch, {SSM_HEADS}, {SSM_DIM}, {SSM_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
-                  recurrence: {{ kind: invariant }}
-                  layers: {{ kind: range, start: 0, count: 1 }}
+            binding:
+              kind: recurrent
+              layout: bnhw
+              aliasing: permitted
+              update: {{ kind: replace }}
+              port_templates:
+                lm_prelude:
+                  - input: "ssm_in.{{layer}}"
+                    output: "ssm_out.{{layer}}"
+                    contract: {{ dtype: float32, shape: [batch, {SSM_HEADS}, {SSM_DIM}, {SSM_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
+                    recurrence: {{ kind: invariant }}
+                    layers: {{ kind: range, start: 0, count: 1 }}
           prelude_conv:
-            kind: recurrent
-            layout: bck
-            aliasing: permitted
-            update: {{ kind: replace }}
-            port_templates:
-              lm_prelude:
-                - input: "conv_in.{{layer}}"
-                  output: "conv_out.{{layer}}"
-                  contract: {{ dtype: float32, shape: [batch, {HIDDEN}, {CONV_K}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
-                  recurrence: {{ kind: invariant }}
-                  layers: {{ kind: range, start: 0, count: 1 }}
+            binding:
+              kind: recurrent
+              layout: bck
+              aliasing: permitted
+              update: {{ kind: replace }}
+              port_templates:
+                lm_prelude:
+                  - input: "conv_in.{{layer}}"
+                    output: "conv_out.{{layer}}"
+                    contract: {{ dtype: float32, shape: [batch, {HIDDEN}, {CONV_K}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
+                    recurrence: {{ kind: invariant }}
+                    layers: {{ kind: range, start: 0, count: 1 }}
           recur_pass0_kv:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            aliasing: permitted
-            port_templates:
-              lm_recurrent_block:
-                - input: "past_key.{{layer}}"
-                  output: "present_key.{{layer}}"
-                  role: key
-                  contract: {{ dtype: float32, shape: [batch, {KV_HEADS}, kv_seq, {HEAD_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
-                  initializer: package.kv_empty_seed
-                  recurrence: {{ kind: bounded, axis: 2, max: package.sequence_capacity }}
-                  layers: {{ kind: range, start: 0, count: 1 }}
-                - input: "past_value.{{layer}}"
-                  output: "present_value.{{layer}}"
-                  role: value
-                  contract: {{ dtype: float32, shape: [batch, {KV_HEADS}, kv_seq, {HEAD_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
-                  initializer: package.kv_empty_seed
-                  recurrence: {{ kind: bounded, axis: 2, max: package.sequence_capacity }}
-                  layers: {{ kind: range, start: 0, count: 1 }}
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: permitted
+              port_templates:
+                lm_recurrent_block:
+                  - input: "past_key.{{layer}}"
+                    output: "present_key.{{layer}}"
+                    role: key
+                    contract: {{ dtype: float32, shape: [batch, {KV_HEADS}, kv_seq, {HEAD_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
+                    initializer: package.kv_empty_seed
+                    recurrence: {{ kind: bounded, axis: 2, max: package.sequence_capacity }}
+                    layers: {{ kind: range, start: 0, count: 1 }}
+                  - input: "past_value.{{layer}}"
+                    output: "present_value.{{layer}}"
+                    role: value
+                    contract: {{ dtype: float32, shape: [batch, {KV_HEADS}, kv_seq, {HEAD_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
+                    initializer: package.kv_empty_seed
+                    recurrence: {{ kind: bounded, axis: 2, max: package.sequence_capacity }}
+                    layers: {{ kind: range, start: 0, count: 1 }}
           recur_pass0_ssm:
-            kind: recurrent
-            layout: bnhw
-            aliasing: permitted
-            update: {{ kind: replace }}
-            port_templates:
-              lm_recurrent_block:
-                - input: "ssm_in.{{layer}}"
-                  output: "ssm_out.{{layer}}"
-                  contract: {{ dtype: float32, shape: [batch, {SSM_HEADS}, {SSM_DIM}, {SSM_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
-                  recurrence: {{ kind: invariant }}
-                  layers: {{ kind: range, start: 0, count: 1 }}
+            binding:
+              kind: recurrent
+              layout: bnhw
+              aliasing: permitted
+              update: {{ kind: replace }}
+              port_templates:
+                lm_recurrent_block:
+                  - input: "ssm_in.{{layer}}"
+                    output: "ssm_out.{{layer}}"
+                    contract: {{ dtype: float32, shape: [batch, {SSM_HEADS}, {SSM_DIM}, {SSM_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
+                    recurrence: {{ kind: invariant }}
+                    layers: {{ kind: range, start: 0, count: 1 }}
           recur_pass0_conv:
-            kind: recurrent
-            layout: bck
-            aliasing: permitted
-            update: {{ kind: replace }}
-            port_templates:
-              lm_recurrent_block:
-                - input: "conv_in.{{layer}}"
-                  output: "conv_out.{{layer}}"
-                  contract: {{ dtype: float32, shape: [batch, {HIDDEN}, {CONV_K}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
-                  recurrence: {{ kind: invariant }}
-                  layers: {{ kind: range, start: 0, count: 1 }}
+            binding:
+              kind: recurrent
+              layout: bck
+              aliasing: permitted
+              update: {{ kind: replace }}
+              port_templates:
+                lm_recurrent_block:
+                  - input: "conv_in.{{layer}}"
+                    output: "conv_out.{{layer}}"
+                    contract: {{ dtype: float32, shape: [batch, {HIDDEN}, {CONV_K}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
+                    recurrence: {{ kind: invariant }}
+                    layers: {{ kind: range, start: 0, count: 1 }}
           recur_pass1_kv:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            aliasing: permitted
-            port_templates:
-              lm_recurrent_block:
-                - input: "past_key.{{layer}}"
-                  output: "present_key.{{layer}}"
-                  role: key
-                  contract: {{ dtype: float32, shape: [batch, {KV_HEADS}, kv_seq, {HEAD_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
-                  initializer: package.kv_empty_seed
-                  recurrence: {{ kind: bounded, axis: 2, max: package.sequence_capacity }}
-                  layers: {{ kind: range, start: 0, count: 1 }}
-                - input: "past_value.{{layer}}"
-                  output: "present_value.{{layer}}"
-                  role: value
-                  contract: {{ dtype: float32, shape: [batch, {KV_HEADS}, kv_seq, {HEAD_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
-                  initializer: package.kv_empty_seed
-                  recurrence: {{ kind: bounded, axis: 2, max: package.sequence_capacity }}
-                  layers: {{ kind: range, start: 0, count: 1 }}
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: permitted
+              port_templates:
+                lm_recurrent_block:
+                  - input: "past_key.{{layer}}"
+                    output: "present_key.{{layer}}"
+                    role: key
+                    contract: {{ dtype: float32, shape: [batch, {KV_HEADS}, kv_seq, {HEAD_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
+                    initializer: package.kv_empty_seed
+                    recurrence: {{ kind: bounded, axis: 2, max: package.sequence_capacity }}
+                    layers: {{ kind: range, start: 0, count: 1 }}
+                  - input: "past_value.{{layer}}"
+                    output: "present_value.{{layer}}"
+                    role: value
+                    contract: {{ dtype: float32, shape: [batch, {KV_HEADS}, kv_seq, {HEAD_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
+                    initializer: package.kv_empty_seed
+                    recurrence: {{ kind: bounded, axis: 2, max: package.sequence_capacity }}
+                    layers: {{ kind: range, start: 0, count: 1 }}
           recur_pass1_ssm:
-            kind: recurrent
-            layout: bnhw
-            aliasing: permitted
-            update: {{ kind: replace }}
-            port_templates:
-              lm_recurrent_block:
-                - input: "ssm_in.{{layer}}"
-                  output: "ssm_out.{{layer}}"
-                  contract: {{ dtype: float32, shape: [batch, {SSM_HEADS}, {SSM_DIM}, {SSM_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
-                  recurrence: {{ kind: invariant }}
-                  layers: {{ kind: range, start: 0, count: 1 }}
+            binding:
+              kind: recurrent
+              layout: bnhw
+              aliasing: permitted
+              update: {{ kind: replace }}
+              port_templates:
+                lm_recurrent_block:
+                  - input: "ssm_in.{{layer}}"
+                    output: "ssm_out.{{layer}}"
+                    contract: {{ dtype: float32, shape: [batch, {SSM_HEADS}, {SSM_DIM}, {SSM_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
+                    recurrence: {{ kind: invariant }}
+                    layers: {{ kind: range, start: 0, count: 1 }}
           recur_pass1_conv:
-            kind: recurrent
-            layout: bck
-            aliasing: permitted
-            update: {{ kind: replace }}
-            port_templates:
-              lm_recurrent_block:
-                - input: "conv_in.{{layer}}"
-                  output: "conv_out.{{layer}}"
-                  contract: {{ dtype: float32, shape: [batch, {HIDDEN}, {CONV_K}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
-                  recurrence: {{ kind: invariant }}
-                  layers: {{ kind: range, start: 0, count: 1 }}
+            binding:
+              kind: recurrent
+              layout: bck
+              aliasing: permitted
+              update: {{ kind: replace }}
+              port_templates:
+                lm_recurrent_block:
+                  - input: "conv_in.{{layer}}"
+                    output: "conv_out.{{layer}}"
+                    contract: {{ dtype: float32, shape: [batch, {HIDDEN}, {CONV_K}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
+                    recurrence: {{ kind: invariant }}
+                    layers: {{ kind: range, start: 0, count: 1 }}
           coda_kv:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            aliasing: permitted
-            port_templates:
-              lm_coda:
-                - input: "past_key.{{layer}}"
-                  output: "present_key.{{layer}}"
-                  role: key
-                  contract: {{ dtype: float32, shape: [batch, {KV_HEADS}, kv_seq, {HEAD_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
-                  initializer: package.kv_empty_seed
-                  recurrence: {{ kind: bounded, axis: 2, max: package.sequence_capacity }}
-                  layers: {{ kind: range, start: 0, count: 1 }}
-                - input: "past_value.{{layer}}"
-                  output: "present_value.{{layer}}"
-                  role: value
-                  contract: {{ dtype: float32, shape: [batch, {KV_HEADS}, kv_seq, {HEAD_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
-                  initializer: package.kv_empty_seed
-                  recurrence: {{ kind: bounded, axis: 2, max: package.sequence_capacity }}
-                  layers: {{ kind: range, start: 0, count: 1 }}
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: permitted
+              port_templates:
+                lm_coda:
+                  - input: "past_key.{{layer}}"
+                    output: "present_key.{{layer}}"
+                    role: key
+                    contract: {{ dtype: float32, shape: [batch, {KV_HEADS}, kv_seq, {HEAD_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
+                    initializer: package.kv_empty_seed
+                    recurrence: {{ kind: bounded, axis: 2, max: package.sequence_capacity }}
+                    layers: {{ kind: range, start: 0, count: 1 }}
+                  - input: "past_value.{{layer}}"
+                    output: "present_value.{{layer}}"
+                    role: value
+                    contract: {{ dtype: float32, shape: [batch, {KV_HEADS}, kv_seq, {HEAD_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
+                    initializer: package.kv_empty_seed
+                    recurrence: {{ kind: bounded, axis: 2, max: package.sequence_capacity }}
+                    layers: {{ kind: range, start: 0, count: 1 }}
           coda_ssm:
-            kind: recurrent
-            layout: bnhw
-            aliasing: permitted
-            update: {{ kind: replace }}
-            port_templates:
-              lm_coda:
-                - input: "ssm_in.{{layer}}"
-                  output: "ssm_out.{{layer}}"
-                  contract: {{ dtype: float32, shape: [batch, {SSM_HEADS}, {SSM_DIM}, {SSM_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
-                  recurrence: {{ kind: invariant }}
-                  layers: {{ kind: range, start: 0, count: 1 }}
+            binding:
+              kind: recurrent
+              layout: bnhw
+              aliasing: permitted
+              update: {{ kind: replace }}
+              port_templates:
+                lm_coda:
+                  - input: "ssm_in.{{layer}}"
+                    output: "ssm_out.{{layer}}"
+                    contract: {{ dtype: float32, shape: [batch, {SSM_HEADS}, {SSM_DIM}, {SSM_DIM}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
+                    recurrence: {{ kind: invariant }}
+                    layers: {{ kind: range, start: 0, count: 1 }}
           coda_conv:
-            kind: recurrent
-            layout: bck
-            aliasing: permitted
-            update: {{ kind: replace }}
-            port_templates:
-              lm_coda:
-                - input: "conv_in.{{layer}}"
-                  output: "conv_out.{{layer}}"
-                  contract: {{ dtype: float32, shape: [batch, {HIDDEN}, {CONV_K}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
-                  recurrence: {{ kind: invariant }}
-                  layers: {{ kind: range, start: 0, count: 1 }}
+            binding:
+              kind: recurrent
+              layout: bck
+              aliasing: permitted
+              update: {{ kind: replace }}
+              port_templates:
+                lm_coda:
+                  - input: "conv_in.{{layer}}"
+                    output: "conv_out.{{layer}}"
+                    contract: {{ dtype: float32, shape: [batch, {HIDDEN}, {CONV_K}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
+                    recurrence: {{ kind: invariant }}
+                    layers: {{ kind: range, start: 0, count: 1 }}
     steps:
       - kind: invoke
         component: text_tower

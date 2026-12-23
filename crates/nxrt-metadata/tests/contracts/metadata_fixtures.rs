@@ -784,13 +784,14 @@ pipeline:
       state_service:
         groups:
           cache:
-            kind: full_attention
-            sequence_axis: 1
-            layout: batch_sequence
-            logical_lengths: accepted_len
-            aliasing: permitted
             recovery:
               branch_access: denied
+            binding:
+              kind: full_attention
+              sequence_axis: 1
+              layout: batch_sequence
+              logical_lengths: accepted_len
+              aliasing: permitted
     steps:
       - kind: loop
         continue_when: active
@@ -930,16 +931,17 @@ pipeline:
       state_service:
         groups:
           decoder_cache:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            logical_lengths: cache_lengths
-            aliasing: permitted
             reuse: { prefix_reusable: true, evictable_prefix: true }
             recovery: {branch_access: allowed}
-            ports:
-              decoder:
-                cache: { input: past_key_values, output: present_key_values }
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              logical_lengths: cache_lengths
+              aliasing: permitted
+              ports:
+                decoder:
+                  cache: { input: past_key_values, output: present_key_values }
     steps:
       - kind: invoke
         component: decoder

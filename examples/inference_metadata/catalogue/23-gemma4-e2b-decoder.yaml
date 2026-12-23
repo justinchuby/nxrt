@@ -196,24 +196,26 @@ pipeline:
       state_service:
         groups:
           full_attention:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            update: {kind: append}
             reuse: {prefix_reusable: true, evictable_prefix: false}
-            ports:
-              decoder:
-                full_key_0: {input: full_key_0, output: next_full_key_0, role: key, layer: 0}
-                full_value_0: {input: full_value_0, output: next_full_value_0, role: value, layer: 0}
-                full_key_1: {input: full_key_1, output: next_full_key_1, role: key, layer: 1}
-                full_value_1: {input: full_value_1, output: next_full_value_1, role: value, layer: 1}
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              update: {kind: append}
+              ports:
+                decoder:
+                  full_key_0: {input: full_key_0, output: next_full_key_0, role: key, layer: 0}
+                  full_value_0: {input: full_value_0, output: next_full_value_0, role: value, layer: 0}
+                  full_key_1: {input: full_key_1, output: next_full_key_1, role: key, layer: 1}
+                  full_value_1: {input: full_value_1, output: next_full_value_1, role: value, layer: 1}
           sliding_attention:
-            kind: sliding_attention
-            sequence_axis: 2
-            layout: bnsh
-            update: {kind: append}
             reuse: {prefix_reusable: true, evictable_prefix: true}
-            ports:
-              decoder:
-                sliding_key_0: {input: sliding_key_0, output: next_sliding_key_0, role: key, layer: 0}
-                sliding_value_0: {input: sliding_value_0, output: next_sliding_value_0, role: value, layer: 0}
+            binding:
+              kind: sliding_attention
+              sequence_axis: 2
+              layout: bnsh
+              update: {kind: append}
+              ports:
+                decoder:
+                  sliding_key_0: {input: sliding_key_0, output: next_sliding_key_0, role: key, layer: 0}
+                  sliding_value_0: {input: sliding_value_0, output: next_sliding_value_0, role: value, layer: 0}

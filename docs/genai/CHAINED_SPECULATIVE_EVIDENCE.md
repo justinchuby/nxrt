@@ -141,7 +141,7 @@ port, and requires the declared table to agree, naming both sides when they do
 not.
 
 **3. A borrowed cache was read from the seed, not from its owner.**
-`serving.state_service.groups[*].ports.<proposer>` declares `access: read_only`
+`serving.state_service.groups[*].binding.ports.<proposer>` declares `access: read_only`
 aliases: the port *is* the cell another component owns. The chain bound those
 ports from the value the pass started with — for a pass over a fresh context, an
 empty cache — so the drafter conditioned on nothing. The fixture's target writes

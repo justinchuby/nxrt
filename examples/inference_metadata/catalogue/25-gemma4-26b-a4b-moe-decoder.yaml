@@ -179,22 +179,24 @@ pipeline:
       state_service:
         groups:
           full_attention:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            update: {kind: append}
             reuse: {prefix_reusable: true, evictable_prefix: false}
-            ports:
-              decoder:
-                full_key: {input: full_key, output: next_full_key, role: key, layer: 5}
-                full_value: {input: full_value, output: next_full_value, role: value, layer: 5}
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              update: {kind: append}
+              ports:
+                decoder:
+                  full_key: {input: full_key, output: next_full_key, role: key, layer: 5}
+                  full_value: {input: full_value, output: next_full_value, role: value, layer: 5}
           sliding_attention:
-            kind: sliding_attention
-            sequence_axis: 2
-            layout: bnsh
-            update: {kind: append}
             reuse: {prefix_reusable: true, evictable_prefix: true}
-            ports:
-              decoder:
-                sliding_key: {input: sliding_key, output: next_sliding_key, role: key, layer: 0}
-                sliding_value: {input: sliding_value, output: next_sliding_value, role: value, layer: 0}
+            binding:
+              kind: sliding_attention
+              sequence_axis: 2
+              layout: bnsh
+              update: {kind: append}
+              ports:
+                decoder:
+                  sliding_key: {input: sliding_key, output: next_sliding_key, role: key, layer: 0}
+                  sliding_value: {input: sliding_value, output: next_sliding_value, role: value, layer: 0}

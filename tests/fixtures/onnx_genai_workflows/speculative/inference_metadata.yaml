@@ -1096,28 +1096,29 @@ pipeline:
       state_service:
         groups:
           verifier_cache:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            logical_lengths: cache_lengths
-            aliasing: permitted
             reuse:
               prefix_reusable: true
               evictable_prefix: false
             recovery:
               branch_access: allowed
-            ports:
-              verifier:
-                cache_0:
-                  input: past_key_values.0.key
-                  output: present.0.key
-                  role: key
-                  layer: 0
-                cache_1:
-                  input: past_key_values.0.value
-                  output: present.0.value
-                  role: value
-                  layer: 0
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              logical_lengths: cache_lengths
+              aliasing: permitted
+              ports:
+                verifier:
+                  cache_0:
+                    input: past_key_values.0.key
+                    output: present.0.key
+                    role: key
+                    layer: 0
+                  cache_1:
+                    input: past_key_values.0.value
+                    output: present.0.value
+                    role: value
+                    layer: 0
     steps:
     - kind: loop
       setup: []

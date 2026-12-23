@@ -1390,7 +1390,7 @@ class PackageTest(FloatWorkflowTest):
                 self.assertTrue(set(calls).issubset(registry))
                 groups = program["serving"]["state_service"]["groups"]
                 for key in ("coda_kv", "coda_ssm", "coda_conv"):
-                    self.assertEqual(set(groups[key]["port_templates"]), {"text_coda"})
+                    self.assertEqual(set(groups[key]["binding"]["port_templates"]), {"text_coda"})
 
             onnx.save(onnx.helper.make_model(graph), root / "stop_coda.onnx")
             with self.assertRaisesRegex(ValueError, "terminal and music rows"):
@@ -1402,7 +1402,7 @@ class PackageTest(FloatWorkflowTest):
             dynamic = pipeline["additional_workflows"]["sample_until_stop"]
             groups = dynamic["serving"]["state_service"]["groups"]
             for key in ("coda_kv", "coda_ssm", "coda_conv"):
-                self.assertEqual(set(groups[key]["port_templates"]), {"stop_coda"})
+                self.assertEqual(set(groups[key]["binding"]["port_templates"]), {"stop_coda"})
             self.assertEqual(dynamic["steps"][-2]["component"], "finished_row")
             self.assertEqual(dynamic["outputs"]["music_codes"]["contract"]["shape"], [1, "music_length"])
             fixed = pipeline["additional_workflows"]["sample_codes"]
@@ -1439,7 +1439,7 @@ class PackageTest(FloatWorkflowTest):
                 workflows[name] = doc["pipeline"]["workflow"]
             continuation = workflows["continue_codes"]
             for group in continuation["serving"]["state_service"]["groups"].values():
-                for templates in group["port_templates"].values():
+                for templates in group["binding"]["port_templates"].values():
                     for port in templates:
                         self.assertEqual(port["scope"], "session")
                         self.assertEqual(port["release_boundary"], "session")
@@ -1905,12 +1905,12 @@ class PrefixCommitTest(FloatWorkflowTest):
                     "layers": {"kind": "explicit", "indices": list(range(4))},
                     "contract": {"dtype": "float32", "shape": [1, 2, 3]}}
         ports = {"model": [template]}
-        groups = {"memory": {"kind": "recurrent", "port_templates": ports}}
+        groups = {"memory": {"binding": {"kind": "recurrent", "port_templates": ports}}}
         _bind_state_precision(groups, "model", graph)
         self.assertEqual([(p["contract"]["dtype"], p["layers"]["indices"]) for p in ports["model"]],
                          [("bfloat16", [0, 2]), ("float16", [1]), ("float32", [3])])
         with self.assertRaisesRegex(ValueError, "match the empty seed"):
-            _bind_state_precision({"kv": {"kind": "full_attention", "port_templates": {"model": [template]}}},
+            _bind_state_precision({"kv": {"binding": {"kind": "full_attention", "port_templates": {"model": [template]}}}},
                                   "model", graph)
         graph.output[0].type.tensor_type.elem_type = types.FLOAT
         with self.assertRaisesRegex(ValueError, r"model.*past\.0.*next\.0"):

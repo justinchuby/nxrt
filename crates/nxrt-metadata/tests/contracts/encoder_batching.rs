@@ -1954,11 +1954,12 @@ pipeline:
       state_service:
         groups:
           cache:
-            kind: full_attention
-            sequence_axis: 1
-            layout: batch_sequence
-            logical_lengths: cache_lengths
-            aliasing: permitted
+            binding:
+              kind: full_attention
+              sequence_axis: 1
+              layout: batch_sequence
+              logical_lengths: cache_lengths
+              aliasing: permitted
     state:
       cache_lengths:
         contract:
@@ -2238,11 +2239,12 @@ pipeline:
       state_service:
         groups:
           cache:
-            kind: full_attention
-            sequence_axis: 1
-            layout: batch_sequence
-            logical_lengths: cache_lengths
-            aliasing: permitted
+            binding:
+              kind: full_attention
+              sequence_axis: 1
+              layout: batch_sequence
+              logical_lengths: cache_lengths
+              aliasing: permitted
     state:
       cache_lengths:
         contract:

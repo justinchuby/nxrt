@@ -105,13 +105,14 @@ pipeline:
       state_service:
         groups:
           memory:
-            kind: recurrent
-            layout: scalar
-            update: { kind: replace }
-            ports:
-              quantum:
-                history: { input: previous, output: next }
-                session_mode: { input: previous_mode, output: next_mode }
+            binding:
+              kind: recurrent
+              layout: scalar
+              update: { kind: replace }
+              ports:
+                quantum:
+                  history: { input: previous, output: next }
+                  session_mode: { input: previous_mode, output: next_mode }
     steps:
       - kind: invoke
         component: quantum

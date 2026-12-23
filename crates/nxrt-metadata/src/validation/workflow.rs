@@ -505,7 +505,7 @@ pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String
                 ));
                 continue;
             };
-            if let Some(sequence_axis) = group.sequence_axis {
+            if let Some(sequence_axis) = group.binding.sequence_axis {
                 if sequence_axis >= state.contract.rank() {
                     errors.push(format!(
                         "state service group '{group_name}' sequence_axis {sequence_axis} is outside state '{name}' rank {}",
@@ -520,7 +520,7 @@ pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String
                 }
             } else if dynamic_axis.is_some()
                 && !matches!(
-                    (&state.recurrence, &group.update),
+                    (&state.recurrence, &group.binding.update),
                     (
                         crate::schema::ShapeRecurrence::Bounded { .. },
                         Some(crate::schema::StateUpdate::Replace)
@@ -560,15 +560,10 @@ pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String
     {
         for (group_name, group) in &state_service.groups {
             validate_checkpoint_extension(group_name, group, errors);
-            if group.layout.trim().is_empty() {
-                errors.push(format!(
-                    "state service group '{group_name}' layout must not be empty"
-                ));
-            }
 
             fn validate_checkpoint_extension(
                 group_name: &str,
-                group: &crate::schema::StateGroupContract,
+                group: &crate::schema::TensorStateGroup,
                 errors: &mut Vec<String>,
             ) {
                 let Some(checkpoint) = &group.checkpoint else {
@@ -577,7 +572,7 @@ pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String
                 let path = format!(
                     "pipeline.workflow.serving.state_service.groups.{group_name}.checkpoint \
                      (state kind {:?})",
-                    group.kind
+                    group.binding.kind
                 );
                 if let Err(error) = admit_exact(
                     ExtensionSurface::StateCheckpoint,
@@ -596,7 +591,7 @@ pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String
                     errors.push(error.to_string());
                 }
             }
-            if let Some(logical_lengths) = &group.logical_lengths {
+            if let Some(logical_lengths) = &group.binding.logical_lengths {
                 match workflow.state.get(logical_lengths) {
                     Some(lengths) => {
                         validate_integer_control_contract(
@@ -626,7 +621,7 @@ pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String
                     )),
                 }
             }
-            if let Some(total_length) = &group.total_length {
+            if let Some(total_length) = &group.binding.total_length {
                 require_workflow_value(
                     total_length,
                     &workflow.state.keys().cloned().collect(),
@@ -647,7 +642,7 @@ pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String
                     ));
                 }
             }
-            for (component_name, cells) in &group.ports {
+            for (component_name, cells) in &group.binding.ports {
                 let Some(component) = workflow.components.get(component_name) else {
                     errors.push(format!(
                         "state service group '{group_name}' binds unknown component \
@@ -2296,19 +2291,24 @@ pub(super) fn validate_scatter_control_ports(
 
 fn validate_state_service_contract(
     group_name: &str,
-    group: &crate::schema::StateGroupContract,
+    group: &crate::schema::TensorStateGroup,
     workflow: &crate::schema::WorkflowSpec,
     errors: &mut Vec<String>,
 ) {
+    if group.binding.layout.trim().is_empty() {
+        errors.push(format!(
+            "state service group '{group_name}' binding.layout must not be empty. Declare the graph-visible tensor layout."
+        ));
+    }
     use crate::schema::{
         CompressedRecordContract, CompressedRecordFormat, CompressionRecurrence, StateKind,
         StatePortRole, StateUpdate,
     };
     if let Some(window) = group.retention {
-        if group.kind != StateKind::SlidingAttention {
+        if group.binding.kind != StateKind::SlidingAttention {
             errors.push(format!(
                 "state service group '{group_name}' declares window retention for {:?}; only sliding_attention may declare retention",
-                group.kind
+                group.binding.kind
             ));
         }
         if window.sink_tokens >= window.window_size.get() {
@@ -2318,7 +2318,7 @@ fn validate_state_service_contract(
             ));
         }
     }
-    match (group.kind, group.compression.as_ref()) {
+    match (group.binding.kind, group.binding.compression.as_ref()) {
         (
             StateKind::CompressedAttention,
             Some(CompressedRecordContract {
@@ -2337,8 +2337,8 @@ fn validate_state_service_contract(
                      compression recurrence, which this contract does not define"
                 ));
             }
-            let update = group.update.as_ref().unwrap_or(&StateUpdate::Append);
-            for (component, aliases) in &group.ports {
+            let update = group.binding.update.as_ref().unwrap_or(&StateUpdate::Append);
+            for (component, aliases) in &group.binding.ports {
                 for (cell, alias) in aliases {
                     let Some(role) = alias.role else {
                         errors.push(format!(
@@ -2388,7 +2388,7 @@ fn validate_state_service_contract(
                             ));
                         }
                         if matches!(update, StateUpdate::Append)
-                            && batch_axis == group.sequence_axis
+                            && batch_axis == group.binding.sequence_axis
                         {
                             errors.push(format!(
                                 "compressed-attention state group '{group_name}' cell '{cell}' \
@@ -2423,11 +2423,11 @@ pub(super) fn validate_compressed_attention_layers(
     let mut layers: BTreeMap<(String, usize), LayerEntry> = BTreeMap::new();
 
     for (group_name, group) in &state_service.groups {
-        if group.kind != StateKind::CompressedAttention {
+        if group.binding.kind != StateKind::CompressedAttention {
             continue;
         }
-        let compression = group.compression;
-        for (component, aliases) in &group.ports {
+        let compression = group.binding.compression;
+        for (component, aliases) in &group.binding.ports {
             let mut group_layers: BTreeMap<usize, Vec<(StatePortRole, String)>> = BTreeMap::new();
             for (cell, alias) in aliases {
                 if alias.access != StatePortAccess::ReadWrite {
@@ -2496,14 +2496,14 @@ pub(super) fn validate_compressed_attention_layers(
 
 pub(super) fn validate_state_update(
     group_name: &str,
-    group: &crate::schema::StateGroupContract,
+    group: &crate::schema::TensorStateGroup,
     workflow: &crate::schema::WorkflowSpec,
     errors: &mut Vec<String>,
 ) {
-    match &group.update {
+    match &group.binding.update {
         Some(crate::schema::StateUpdate::Append)
         | Some(crate::schema::StateUpdate::IndexedScatter { .. })
-            if group.sequence_axis.is_none() =>
+            if group.binding.sequence_axis.is_none() =>
         {
             errors.push(format!(
                 "state service group '{group_name}' uses a sequence update but declares no \
@@ -2511,7 +2511,7 @@ pub(super) fn validate_state_update(
             ));
         }
         Some(crate::schema::StateUpdate::Replace) => {
-            if group.sequence_axis.is_some() {
+            if group.binding.sequence_axis.is_some() {
                 errors.push(format!(
                     "state service group '{group_name}' uses whole replacement but \
                      declares prefix-reuse sequence_axis"
@@ -2535,12 +2535,12 @@ pub(super) fn validate_state_update(
         capacity,
         write_indices_ports,
         kv_length_ports,
-    }) = &group.update
+    }) = &group.binding.update
     else {
         return;
     };
 
-    if group.logical_lengths.is_none() {
+    if group.binding.logical_lengths.is_none() {
         errors.push(format!(
             "state service group '{group_name}' declares an indexed_scatter update but no \
              logical_lengths; the valid prefix of a fixed-capacity buffer is not derivable from \
@@ -2612,7 +2612,7 @@ pub(super) fn validate_state_update(
     // A component that reads this group's buffers but never receives the
     // destinations cannot be the one scattering into them, so the runtime would
     // have no way to bounds-check the writes it is about to perform.
-    for component_name in group.ports.keys() {
+    for component_name in group.binding.ports.keys() {
         if !write_indices_ports.contains_key(component_name) {
             errors.push(format!(
                 "state service group '{group_name}' binds component '{component_name}' to a \
@@ -2628,14 +2628,20 @@ pub(super) fn validate_state_update(
         // downgrading the package rather than reporting a fault. Roleless
         // groups are exempt: they bound-check scatters for the engine and never
         // claim to expose the driver ABI.
-        let advertises_kv_abi = group.ports.get(component_name).is_some_and(|bindings| {
-            bindings.values().any(|alias| {
-                matches!(
-                    alias.role,
-                    Some(crate::schema::StatePortRole::Key | crate::schema::StatePortRole::Value)
-                )
-            })
-        });
+        let advertises_kv_abi = group
+            .binding
+            .ports
+            .get(component_name)
+            .is_some_and(|bindings| {
+                bindings.values().any(|alias| {
+                    matches!(
+                        alias.role,
+                        Some(
+                            crate::schema::StatePortRole::Key | crate::schema::StatePortRole::Value
+                        )
+                    )
+                })
+            });
         if advertises_kv_abi && !kv_length_ports.contains_key(component_name) {
             errors.push(format!(
                 "state service group '{group_name}' gives component '{component_name}' \
@@ -2652,7 +2658,7 @@ pub(super) fn validate_state_update(
         if cell.service_group.as_deref() != Some(group_name) {
             continue;
         }
-        if cell_name == write_indices || Some(cell_name) == group.logical_lengths.as_ref() {
+        if cell_name == write_indices || Some(cell_name) == group.binding.logical_lengths.as_ref() {
             continue;
         }
         if !matches!(cell.recurrence, crate::schema::ShapeRecurrence::Invariant) {
@@ -2677,10 +2683,10 @@ pub(super) fn validate_state_update(
 /// positionally.
 pub(super) fn validate_state_port_layers(
     group_name: &str,
-    group: &crate::schema::StateGroupContract,
+    group: &crate::schema::TensorStateGroup,
     errors: &mut Vec<String>,
 ) {
-    for (component_name, bindings) in &group.ports {
+    for (component_name, bindings) in &group.binding.ports {
         let mut by_role: BTreeMap<crate::schema::StatePortRole, Vec<(&String, Option<usize>)>> =
             BTreeMap::new();
         for (label, alias) in bindings {
@@ -2722,7 +2728,7 @@ pub(super) fn validate_state_port_layers(
         }
 
         let is_attention = matches!(
-            group.kind,
+            group.binding.kind,
             crate::schema::StateKind::FullAttention
                 | crate::schema::StateKind::SlidingAttention
                 | crate::schema::StateKind::MultiLatentAttention

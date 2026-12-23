@@ -902,8 +902,9 @@ fn a_group_lease_is_bound_at_its_port_and_must_have_a_reader() -> anyhow::Result
         .expect("the loop carries state");
     carried.retain(|carry| carry["cell"].as_str() != Some("cache_0"));
     // And rename the port the alias reads to one no step binds.
-    document["pipeline"]["workflow"]["serving"]["state_service"]["groups"]["decoder_cache"]["ports"]
-        ["model"]["cache_0"]["input"] = serde_yaml::Value::String("past_key_values.absent".into());
+    document["pipeline"]["workflow"]["serving"]["state_service"]["groups"]["decoder_cache"]["binding"]
+        ["ports"]["model"]["cache_0"]["input"] =
+        serde_yaml::Value::String("past_key_values.absent".into());
     std::fs::write(&path, serde_yaml::to_string(&document)?)?;
 
     let metadata = nxrt_metadata::load_metadata_from_dir(&scratch)?.expect("metadata was written");

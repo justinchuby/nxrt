@@ -38,7 +38,7 @@ fn freeze_all_state_aliases(metadata: &mut InferenceMetadata) {
         .as_mut()
         .expect("package has a serving contract");
     for group in serving.state_service.groups.values_mut() {
-        for bindings in group.ports.values_mut() {
+        for bindings in group.binding.ports.values_mut() {
             for alias in bindings.values_mut() {
                 alias.access = StatePortAccess::ReadOnly;
             }

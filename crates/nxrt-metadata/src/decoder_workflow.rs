@@ -42,8 +42,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::schema::{
     BatchLayout, ComponentImplementation, ComponentPorts, DecoderAbi, DecoderStateGroup, PortRole,
     RuntimeInputRole, SemanticInputRole, SequenceInputKind, ServingServiceContract,
-    ShapeRecurrence, StateAliasing, StateGroupContract, StateKind, StatePortAlias, StatePortRole,
-    StateServiceContract, StateUpdate, TensorContract, WorkflowComponent, WorkflowInput,
+    ShapeRecurrence, StateAliasing, StateKind, StatePortAlias, StatePortRole, StateServiceContract,
+    StateUpdate, TensorContract, TensorStateGroup, WorkflowComponent, WorkflowInput,
     WorkflowInputSource, WorkflowOutput, WorkflowOutputRole, WorkflowSpec, WorkflowStateCell,
     WorkflowStateScope, WorkflowStep,
 };
@@ -791,7 +791,7 @@ fn decoder_workflow_impl(
     let groups = std::mem::take(&mut builder.groups);
     let compressed_state = groups
         .values()
-        .any(|group| group.kind == StateKind::CompressedAttention);
+        .any(|group| group.binding.kind == StateKind::CompressedAttention);
     let mut components = BTreeMap::from([
         (DECODER_COMPONENT.to_string(), decoder),
         (POLICY_COMPONENT.to_string(), policy),
@@ -1030,14 +1030,14 @@ fn rebind_state_service(spec: &mut WorkflowSpec, from: &str, to: &str) {
         return;
     };
     for group in serving.state_service.groups.values_mut() {
-        if let Some(aliases) = group.ports.remove(from) {
-            group.ports.insert(to.to_string(), aliases);
+        if let Some(aliases) = group.binding.ports.remove(from) {
+            group.binding.ports.insert(to.to_string(), aliases);
         }
         if let Some(StateUpdate::IndexedScatter {
             write_indices_ports,
             kv_length_ports,
             ..
-        }) = group.update.as_mut()
+        }) = group.binding.update.as_mut()
         {
             if let Some(port) = write_indices_ports.remove(from) {
                 write_indices_ports.insert(to.to_string(), port);
@@ -1178,7 +1178,7 @@ struct Builder {
     port_contracts: BTreeMap<String, TensorContract>,
     inputs: BTreeMap<String, WorkflowInput>,
     state: BTreeMap<String, WorkflowStateCell>,
-    groups: BTreeMap<String, StateGroupContract>,
+    groups: BTreeMap<String, TensorStateGroup>,
     invoke_inputs: BTreeMap<String, String>,
     invoke_outputs: BTreeMap<String, String>,
     carried: Vec<crate::schema::WorkflowCarry>,
@@ -1475,30 +1475,9 @@ impl Builder {
             .then(|| LENGTHS_CELL.to_string());
         self.groups.insert(
             group.to_string(),
-            StateGroupContract {
-                kind,
+            TensorStateGroup {
                 retention: declared.and_then(|group| group.retention),
-                compression: declared.and_then(|group| group.compression),
                 extension: declared.and_then(|group| group.extension.clone()),
-                sequence_axis: declared
-                    .map(|group| group.sequence_axis)
-                    .unwrap_or_else(|| (kind != StateKind::Recurrent).then_some(2)),
-                layout: declared
-                    .map(|group| group.layout.clone())
-                    .unwrap_or_else(|| layout_name(abi)),
-                logical_lengths,
-                aliasing: declared.map(|group| group.aliasing).unwrap_or_else(|| {
-                    if kind == StateKind::FullAttention {
-                        abi.aliasing.unwrap_or(StateAliasing::Forbidden)
-                    } else {
-                        StateAliasing::Forbidden
-                    }
-                }),
-                update,
-                ports: BTreeMap::from([(DECODER_COMPONENT.to_string(), aliases)]),
-                port_templates: BTreeMap::new(),
-                quantization: declared.and_then(|group| group.quantization.clone()),
-                total_length: None,
                 reuse: declared
                     .map(|group| group.reuse)
                     .unwrap_or(crate::schema::StateReuse {
@@ -1512,6 +1491,29 @@ impl Builder {
                         ..Default::default()
                     }),
                 checkpoint: None,
+                binding: crate::schema::TensorStateBinding {
+                    kind,
+                    compression: declared.and_then(|group| group.compression),
+                    sequence_axis: declared
+                        .map(|group| group.sequence_axis)
+                        .unwrap_or_else(|| (kind != StateKind::Recurrent).then_some(2)),
+                    layout: declared
+                        .map(|group| group.layout.clone())
+                        .unwrap_or_else(|| layout_name(abi)),
+                    logical_lengths,
+                    aliasing: declared.map(|group| group.aliasing).unwrap_or_else(|| {
+                        if kind == StateKind::FullAttention {
+                            abi.aliasing.unwrap_or(StateAliasing::Forbidden)
+                        } else {
+                            StateAliasing::Forbidden
+                        }
+                    }),
+                    update,
+                    ports: BTreeMap::from([(DECODER_COMPONENT.to_string(), aliases)]),
+                    port_templates: BTreeMap::new(),
+                    quantization: declared.and_then(|group| group.quantization.clone()),
+                    total_length: None,
+                },
             },
         );
     }
@@ -2534,8 +2536,8 @@ mod iteration_policy_tests {
         for (group, declared) in &serving.state_service.groups {
             let variant_group = &variant_serving.state_service.groups[group];
             assert_eq!(
-                declared.ports[DECODER_COMPONENT],
-                variant_group.ports[BATCH_STEP_COMPONENT]
+                declared.binding.ports[DECODER_COMPONENT],
+                variant_group.binding.ports[BATCH_STEP_COMPONENT]
             );
         }
     }
@@ -2824,7 +2826,7 @@ mod resolved_initializer_tests {
             .state_service
             .groups
             .values()
-            .flat_map(|group| group.ports.values())
+            .flat_map(|group| group.binding.ports.values())
             .flat_map(|ports| ports.iter())
             .find(|(_, alias)| alias.input == "history")
             .unwrap()
@@ -2909,6 +2911,7 @@ mod resolved_initializer_tests {
             .groups
             .get_mut(&group)
             .unwrap()
+            .binding
             .update = Some(StateUpdate::Replace);
         for port in ["history", "next_history"] {
             let ports = &mut workflow.components.get_mut("decoder").unwrap().ports;
@@ -2934,6 +2937,7 @@ mod resolved_initializer_tests {
             .groups
             .get_mut(&group)
             .unwrap()
+            .binding
             .update = Some(StateUpdate::Append);
         let error = crate::validate_pipeline_spec(&invalid).unwrap_err();
         assert!(error.to_string().contains("sequence_axis"), "{error}");

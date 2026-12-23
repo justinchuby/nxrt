@@ -1,6 +1,4 @@
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use nxrt_engine::{Engine, EngineConfig};
 
@@ -9,7 +7,7 @@ const STATIC_CACHE: &str = include_str!(
 );
 
 fn with_checkpoint(document: &str, adapter: &str, version: &str) -> String {
-    let marker = "            ports:";
+    let marker = "            binding:";
     let newline = if document.contains("\r\n") {
         "\r\n"
     } else {
@@ -25,14 +23,10 @@ fn with_checkpoint(document: &str, adapter: &str, version: &str) -> String {
     amended
 }
 
-fn package(adapter: &str, version: &str) -> anyhow::Result<PathBuf> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target-extension-registry/checkpoint-engine-tests")
-        .join(NEXT.fetch_add(1, Ordering::Relaxed).to_string());
-    fs::create_dir_all(&root)?;
+fn package(adapter: &str, version: &str) -> anyhow::Result<tempfile::TempDir> {
+    let root = tempfile::tempdir()?;
     fs::write(
-        root.join("inference_metadata.yaml"),
+        root.path().join("inference_metadata.yaml"),
         with_checkpoint(STATIC_CACHE, adapter, version),
     )?;
     Ok(root)
@@ -60,7 +54,7 @@ fn engine_rejects_checkpoint_extensions_before_component_or_state_allocation() -
         ),
     ] {
         let root = package(adapter, version)?;
-        let error = match Engine::from_dir(&root, EngineConfig::default()) {
+        let error = match Engine::from_dir(root.path(), EngineConfig::default()) {
             Err(error) => error,
             Ok(_) => panic!("checkpoint contract must fail before constructing an engine"),
         };

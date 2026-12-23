@@ -538,9 +538,9 @@ def _resident_program(root, workflow):
 
     bind(program["steps"])
     for group in program.get("serving", {}).get("state_service", {}).get("groups", {}).values():
-        if "port_templates" in group:
-            group["port_templates"] = {
-                aliases[key]: ports for key, ports in group["port_templates"].items()
+        if "port_templates" in group["binding"]:
+            group["binding"]["port_templates"] = {
+                aliases[key]: ports for key, ports in group["binding"]["port_templates"].items()
             }
     return program
 
@@ -646,8 +646,8 @@ def _bind_state_precision(groups, stage, graph):
     names = {onnx.TensorProto.FLOAT: "float32", onnx.TensorProto.FLOAT16: "float16",
              onnx.TensorProto.BFLOAT16: "bfloat16"}
     for group in groups.values():
-        templates = group.get("port_templates", {})
-        if group["kind"] not in ("recurrent", "full_attention") or stage not in templates:
+        templates = group["binding"].get("port_templates", {})
+        if group["binding"]["kind"] not in ("recurrent", "full_attention") or stage not in templates:
             continue
         bound = []
         for port in templates[stage]:
@@ -661,7 +661,7 @@ def _bind_state_precision(groups, stage, graph):
                         f"{stage} requires matching floating state ports {source} and {target}. "
                         "Re-export LM graphs and metadata together."
                     )
-                if group["kind"] == "full_attention" and names[dtype] != port["contract"]["dtype"]:
+                if group["binding"]["kind"] == "full_attention" and names[dtype] != port["contract"]["dtype"]:
                     raise ValueError(
                         f"{stage} cache {source} has {names[dtype]}, expected {port['contract']['dtype']} "
                         "to match the empty seed. Re-export LM graphs and metadata together."
@@ -884,7 +884,7 @@ def _continuation(out_dir, codes):
     }
     condition["inputs"]["frames"] = "request.frames"
     for group in program["serving"]["state_service"]["groups"].values():
-        for templates in group["port_templates"].values():
+        for templates in group["binding"]["port_templates"].values():
             for port in templates:
                 port.update(scope="session", release_boundary="session")
 

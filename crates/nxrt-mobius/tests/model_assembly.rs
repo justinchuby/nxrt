@@ -10,9 +10,9 @@ use nxrt_loader::{
 };
 use nxrt_metadata::{
     BatchLayout, ComponentPorts, InferenceMetadata, LiteralValue, MetadataBuilder, ScalarValue,
-    StateGroupBuilder, StateManagement, StatePortAccess, StatePortAlias, StateReleaseBoundary,
-    TensorContract, WorkflowBuilder, WorkflowEmitMode, WorkflowInputSource, WorkflowOutputRole,
-    WorkflowStateCell, WorkflowStateScope,
+    StateManagement, StatePortAccess, StatePortAlias, StateReleaseBoundary, TensorContract,
+    TensorStateGroupBuilder, WorkflowBuilder, WorkflowEmitMode, WorkflowInputSource,
+    WorkflowOutputRole, WorkflowStateCell, WorkflowStateScope,
 };
 use nxrt_mobius::{
     assembly::{ModelArtifact, ModelAssembly, ModelComponent, finalize_metadata, tensor_contract},
@@ -704,7 +704,7 @@ fn workflow_must_keep_authored_state_reuse_and_capabilities() {
         .into(),
         ..Default::default()
     };
-    let mut group = StateGroupBuilder::recurrent(&authored.layout)
+    let mut group = TensorStateGroupBuilder::recurrent(&authored.layout)
         .port(
             "recur",
             "matrix",

@@ -68,16 +68,17 @@ pipeline:
       state_service:
         groups:
           decoder_kv:             # the cache, and the aliases that reach it
-            kind: full_attention
-            sequence_axis: 2
-            layout: head_major_bnsh
-            aliasing: permitted   # or forbidden / required
-            ports:
-              decoder:
-                decoder_kv.0000: {input: past_key_values.0.key,
-                                  output: present.0.key, role: key, layer: 0}
-                decoder_kv.0001: {input: past_key_values.0.value,
-                                  output: present.0.value, role: value, layer: 0}
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: head_major_bnsh
+              aliasing: permitted   # or forbidden / required
+              ports:
+                decoder:
+                  decoder_kv.0000: {input: past_key_values.0.key,
+                                    output: present.0.key, role: key, layer: 0}
+                  decoder_kv.0001: {input: past_key_values.0.value,
+                                    output: present.0.value, role: value, layer: 0}
 
     steps:
       - kind: loop

@@ -179,6 +179,7 @@ pub fn session_group_aliases<'a>(
         .and_then(|serving| serving.state_service.groups.get(group))
         .map(|group| {
             group
+                .binding
                 .ports
                 .iter()
                 .filter_map(|(component, aliases)| {

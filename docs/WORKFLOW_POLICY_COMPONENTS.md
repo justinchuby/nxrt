@@ -831,20 +831,21 @@ serving:
   state_service:
     groups:
       decoder_cache:
-        kind: full_attention
-        sequence_axis: 2
-        layout: bnsh
-        logical_lengths: cache_lengths
-        aliasing: permitted
         reuse: { prefix_reusable: true, evictable_prefix: false }
         recovery: {branch_access: allowed}
         # Optional. Absent means the group's state is private: it may still move
         # over a private runtime protocol that needs a matching build on both
         # ends, but it is not a package output.
         checkpoint: { adapter: onnx-genai.kv-checkpoint, version: "1" }
-        ports:
-          decoder:
-            cache: { input: past_key_values, output: present_key_values }
+        binding:
+          kind: full_attention
+          sequence_axis: 2
+          layout: bnsh
+          logical_lengths: cache_lengths
+          aliasing: permitted
+          ports:
+            decoder:
+              cache: { input: past_key_values, output: present_key_values }
 ```
 
 The service group is the SEMANTIC contract, not an allocation contract. It declares what the state

@@ -286,7 +286,7 @@ fn is_decoder_by_roles(workflow: &WorkflowSpec, name: &str, component: &Workflow
     produces_logits
         || crate::decoder_abi::groups_for(workflow, name)
             .iter()
-            .any(|(_, group)| crate::decoder_abi::is_self_attention(group.kind))
+            .any(|(_, group)| crate::decoder_abi::is_self_attention(group.binding.kind))
 }
 
 /// The component a bare decoder package executes, if the workflow has exactly one.

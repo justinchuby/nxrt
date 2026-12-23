@@ -83,8 +83,8 @@ fn computed_audio_package(normal_template: bool) -> tempfile::TempDir {
     let model = onnx::ModelProto::decode(binary.as_slice()).unwrap();
     let graph = model.graph.as_ref().unwrap();
     let group = workflow["serving"]["state_service"]["groups"]["decoder_kv"].clone();
-    let sequence_axis = group["sequence_axis"].as_u64().unwrap() as usize;
-    let aliases = group["ports"]["decoder"].as_object().unwrap();
+    let sequence_axis = group["binding"]["sequence_axis"].as_u64().unwrap() as usize;
+    let aliases = group["binding"]["ports"]["decoder"].as_object().unwrap();
     let mut seed_shape = None;
     for (cell, alias) in aliases {
         let input = graph

@@ -303,22 +303,24 @@ pipeline:
       state_service:
         groups:
           dialogue_state:
-            kind: recurrent
-            layout: bd
-            update:
-              kind: replace
-            ports:
-              dialogue_model:
-                dialogue_state:
-                  input: dialogue_state
-                  output: next_dialogue_state
+            binding:
+              kind: recurrent
+              layout: bd
+              update:
+                kind: replace
+              ports:
+                dialogue_model:
+                  dialogue_state:
+                    input: dialogue_state
+                    output: next_dialogue_state
           codec_history:
-            kind: recurrent
-            layout: bch
-            update:
-              kind: replace
-            ports:
-              speech_decoder:
-                codec_history:
-                  input: codec_history
-                  output: next_codec_history
+            binding:
+              kind: recurrent
+              layout: bch
+              update:
+                kind: replace
+              ports:
+                speech_decoder:
+                  codec_history:
+                    input: codec_history
+                    output: next_codec_history

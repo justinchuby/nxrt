@@ -378,15 +378,16 @@ pipeline:
       state_service:
         groups:
           decoder_cache:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            aliasing: {aliasing}
             reuse: {{ prefix_reusable: true, evictable_prefix: true }}
             recovery: {recovery}
-            ports:
-              verifier:
-                cache: {{ input: past_key_values, output: present_key_values }}
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: {aliasing}
+              ports:
+                verifier:
+                  cache: {{ input: past_key_values, output: present_key_values }}
     steps:
       - kind: invoke
         component: proposer
@@ -460,6 +461,57 @@ fn speculative_rollback_reads_speculation_safety_not_the_retry_class() {
     let non_retryable = rewindable.replace("retry: idempotent", "retry: non_retryable");
     validate_metadata(&parse(&non_retryable))
         .expect("retry class must not be read as a speculation bound");
+}
+
+#[test]
+fn tensor_abi_and_management_are_distinct_closed_contracts() {
+    let yaml = serving_workflow("permitted", RECOVERY, "", "");
+    let mut document = serde_json::to_value(parse(&yaml)).unwrap();
+    let group = &mut document["pipeline"]["workflow"]["serving"]["state_service"]["groups"]["decoder_cache"];
+    assert!(group.get("layout").is_none());
+    assert_eq!(group["binding"]["layout"], "bnsh");
+    assert_eq!(group["binding"]["aliasing"], "permitted");
+    assert!(group["binding"].get("recovery").is_none());
+    let mut misplaced = group.clone();
+    misplaced["binding"]["recovery"] = group["recovery"].clone();
+    assert!(
+        serde_json::from_value::<nxrt_metadata::TensorStateGroup>(misplaced)
+            .unwrap_err()
+            .to_string()
+            .contains("recovery")
+    );
+    // Reject a mixed old/new declaration as well as a purely flat group.
+    for path in ["workflow", "additional_workflows.alt"] {
+        for mixed in [true, false] {
+            let mut entry = group.clone();
+            let binding = entry["binding"].take();
+            entry["layout"] = binding["layout"].clone();
+            if mixed {
+                entry["binding"] = binding;
+            } else {
+                entry.as_object_mut().unwrap().remove("binding");
+            }
+            let mut doc = serde_json::json!({"pipeline":{}});
+            let mut workflow = &mut doc["pipeline"];
+            for key in path.split('.') {
+                workflow = &mut workflow[key];
+            }
+            workflow["serving"]["state_service"]["groups"]["bank"] = entry;
+            for err in [
+                nxrt_metadata::parse_metadata_json(&doc).unwrap_err(),
+                parse_metadata(&serde_yaml::to_string(&doc).unwrap(), Some("yaml")).unwrap_err(),
+            ] {
+                let msg = err.to_string();
+                assert!(
+                    msg.contains(path)
+                        && msg.contains("bank.layout")
+                        && msg.contains("binding.layout")
+                        && msg.contains("Rebuild"),
+                    "{msg}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -565,10 +617,10 @@ speculative:
     // The proposer's recurrence advances `cache`, so the decoder_cache group
     // must expose a read_write proposer alias for it: the verifier alias alone
     // does not carry the proposer's loop, and a chained recurrence must resolve
-    // through serving.state_service.groups.*.ports.proposer.
+    // through serving.state_service.groups.*.binding.ports.proposer.
     .replace(
-        "              verifier:\n                cache: { input: past_key_values, output: present_key_values }",
-        "              verifier:\n                cache: { input: past_key_values, output: present_key_values }\n              proposer:\n                cache: { input: past_state, output: next_state }",
+        "                verifier:\n                  cache: { input: past_key_values, output: present_key_values }",
+        "                verifier:\n                  cache: { input: past_key_values, output: present_key_values }\n                proposer:\n                  cache: { input: past_state, output: next_state }",
     );
     validate_metadata(&parse(&metadata)).expect("typed chained proposer must validate");
 
@@ -611,7 +663,7 @@ fn past_present_alias_legality_survives_the_removal_of_storage_policy() {
             .state_service
             .groups["decoder_cache"];
         assert_eq!(
-            serde_yaml::to_value(group.aliasing).expect("aliasing serializes"),
+            serde_yaml::to_value(group.binding.aliasing).expect("aliasing serializes"),
             serde_yaml::Value::String(aliasing.into())
         );
     }
@@ -619,7 +671,7 @@ fn past_present_alias_legality_survives_the_removal_of_storage_policy() {
     // The default is the safe one: a package that says nothing must not be read
     // as permitting an alias.
     let defaulted = serving_workflow("forbidden", RECOVERY, "", "")
-        .replace("            aliasing: forbidden\n", "");
+        .replace("              aliasing: forbidden\n", "");
     let metadata = parse(&defaulted);
     assert_eq!(
         metadata
@@ -632,6 +684,7 @@ fn past_present_alias_legality_survives_the_removal_of_storage_policy() {
             .expect("serving")
             .state_service
             .groups["decoder_cache"]
+            .binding
             .aliasing,
         nxrt_metadata::StateAliasing::Forbidden
     );
@@ -649,8 +702,8 @@ fn runtime_owned_storage_policy_cannot_reenter_the_document() {
         "            allocation: runtime\n",
     ] {
         let document = serving_workflow("permitted", RECOVERY, "", "").replace(
-            "            layout: bnsh\n",
-            &format!("            layout: bnsh\n{retired}"),
+            "            binding:\n",
+            &format!("{retired}            binding:\n"),
         );
         assert!(
             serde_yaml::from_str::<InferenceMetadata>(&document).is_err(),
@@ -673,8 +726,8 @@ fn graph_visible_state_representation_is_separate_from_runtime_storage() {
         .expect("serving")
         .state_service
         .groups["decoder_cache"];
-    assert_eq!(group.sequence_axis, Some(2));
-    assert_eq!(group.layout, "bnsh");
+    assert_eq!(group.binding.sequence_axis, Some(2));
+    assert_eq!(group.binding.layout, "bnsh");
 
     // Runtime-private cache representation cannot be declared anywhere. The
     // `model.io` spellings are absent from this list because the whole block is
@@ -1092,14 +1145,15 @@ pipeline:
       state_service:
         groups:
           conversation_state:
-            kind: recurrent
-            layout: batch_hidden
-            ports:
-              decoder:
-                conversation:
-                  input: past_state
-                  output: next_state
-                  access: read_write
+            binding:
+              kind: recurrent
+              layout: batch_hidden
+              ports:
+                decoder:
+                  conversation:
+                    input: past_state
+                    output: next_state
+                    access: read_write
     steps:
       - kind: invoke
         component: decoder

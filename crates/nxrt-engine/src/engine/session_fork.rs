@@ -516,9 +516,9 @@ fn workflow_fork_participants(
     })?;
     for name in groups {
         let service = state_plan
-            .service(name)
+            .group(name)
             .expect("resolved recovery participant");
-        require_branch_access(name, service.kind, &service.recovery, backend)?;
+        require_branch_access(name, service.binding.kind, &service.recovery, backend)?;
         for to in &service.recovery.coordinate_with {
             participants.push(SessionForkParticipant::new(
                 SessionForkParticipantKind::SpeculativeCascade,

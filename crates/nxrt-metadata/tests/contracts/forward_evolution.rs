@@ -304,14 +304,15 @@ pipeline:
       state_service:
         groups:
           ring_kv:
-            kind: full_attention
             extension:
               identity: pkg.nxrt.ring-kv
               version: "1"
               config: { ring_chunks: 4 }
-            sequence_axis: 2
-            layout: bnsh
-            ports: {}
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              ports: {}
     steps:
       - kind: invoke
         component: proposer

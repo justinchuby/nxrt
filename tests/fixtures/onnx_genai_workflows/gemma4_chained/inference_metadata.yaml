@@ -257,33 +257,35 @@ pipeline:
       state_service:
         groups:
           full_attention:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            update: {kind: append}
             reuse: {prefix_reusable: true, evictable_prefix: false}
             recovery: {branch_access: allowed}
-            ports:
-              target:
-                past_key_values.1.key: {input: past_key_values.1.key, output: present.1.key, role: key, layer: 1}
-                past_key_values.1.value: {input: past_key_values.1.value, output: present.1.value, role: value, layer: 1}
-              assistant:
-                past_key_values.1.key: {input: shared_kv.full_attention.key, access: read_only, role: key}
-                past_key_values.1.value: {input: shared_kv.full_attention.value, access: read_only, role: value}
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              update: {kind: append}
+              ports:
+                target:
+                  past_key_values.1.key: {input: past_key_values.1.key, output: present.1.key, role: key, layer: 1}
+                  past_key_values.1.value: {input: past_key_values.1.value, output: present.1.value, role: value, layer: 1}
+                assistant:
+                  past_key_values.1.key: {input: shared_kv.full_attention.key, access: read_only, role: key}
+                  past_key_values.1.value: {input: shared_kv.full_attention.value, access: read_only, role: value}
           sliding_attention:
-            kind: sliding_attention
-            sequence_axis: 2
-            layout: bnsh
-            update: {kind: append}
             reuse: {prefix_reusable: true, evictable_prefix: true}
             recovery: {branch_access: allowed}
-            ports:
-              target:
-                past_key_values.0.key: {input: past_key_values.0.key, output: present.0.key, role: key, layer: 0}
-                past_key_values.0.value: {input: past_key_values.0.value, output: present.0.value, role: value, layer: 0}
-              assistant:
-                past_key_values.0.key: {input: shared_kv.sliding_attention.key, access: read_only, role: key}
-                past_key_values.0.value: {input: shared_kv.sliding_attention.value, access: read_only, role: value}
+            binding:
+              kind: sliding_attention
+              sequence_axis: 2
+              layout: bnsh
+              update: {kind: append}
+              ports:
+                target:
+                  past_key_values.0.key: {input: past_key_values.0.key, output: present.0.key, role: key, layer: 0}
+                  past_key_values.0.value: {input: past_key_values.0.value, output: present.0.value, role: value, layer: 0}
+                assistant:
+                  past_key_values.0.key: {input: shared_kv.sliding_attention.key, access: read_only, role: key}
+                  past_key_values.0.value: {input: shared_kv.sliding_attention.value, access: read_only, role: value}
 speculative:
   identity: onnx-genai.speculative
   version: '1'
