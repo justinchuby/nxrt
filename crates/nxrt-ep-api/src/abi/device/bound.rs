@@ -295,6 +295,22 @@ impl PluginDeviceStream {
         })
     }
 
+    pub(in crate::abi) fn certifies_ordered_call(&self, shared: &PluginKernelShared) -> bool {
+        if !Arc::ptr_eq(&self.stream.runtime, &shared.runtime)
+            || !matches!(&shared.device_contract, Some(DeviceContract::Static(partition)) if !partition.staged_only)
+        {
+            return false;
+        }
+        let Some(query) = shared.runtime.lib.extensions().ordered_device_compute else {
+            return false;
+        };
+        // SAFETY: stream creation validates the live GetHandle callback. The
+        // compiled info and stream are owned by this exact pinned runtime.
+        let get_handle = unsafe { (*self.stream.raw).GetHandle }.expect("validated Device stream");
+        let handle = unsafe { get_handle(self.stream.raw) };
+        !handle.is_null() && (unsafe { query(shared.info, handle.addr()) }) == 1
+    }
+
     /// Reserve exact caller-owned output or scratch storage before enqueue.
     pub fn allocate(&self, bytes: usize) -> Result<PluginDeviceAllocation> {
         if bytes == 0 || bytes > isize::MAX as usize {
@@ -333,6 +349,25 @@ impl PluginDeviceStream {
         &self,
         dispatches: &mut [PreparedDeviceDispatch],
     ) -> Result<Vec<CompletedDeviceDispatch>> {
+        self.run_dispatches_impl(dispatches, false)
+    }
+
+    /// Execute a sequence only if the owning plugin certifies each compiled
+    /// call on this exact stream. A missing or declined certificate leaves
+    /// every call intact; use the individually fenced path instead.
+    /// The pinned plugin is trusted to honor its certificate.
+    pub fn run_certified_dispatches(
+        &self,
+        dispatches: &mut [PreparedDeviceDispatch],
+    ) -> Result<Vec<CompletedDeviceDispatch>> {
+        self.run_dispatches_impl(dispatches, true)
+    }
+
+    fn run_dispatches_impl(
+        &self,
+        dispatches: &mut [PreparedDeviceDispatch],
+        require_certificate: bool,
+    ) -> Result<Vec<CompletedDeviceDispatch>> {
         if dispatches.is_empty() {
             return Err(kernel_error(
                 "Device dispatch sequence is empty; provide at least one prepared call",
@@ -353,6 +388,11 @@ impl PluginDeviceStream {
             ) {
                 return Err(kernel_error(format!(
                     "Device dispatch sequence call {index} uses a different stream; prepare every call on this exact stream"
+                )));
+            }
+            if require_certificate && !self.certifies_ordered_call(&call.state.shared) {
+                return Err(kernel_error(format!(
+                    "Device dispatch sequence call {index} does not certify ordered execution on this stream; fence the call separately or use a certified compiled region"
                 )));
             }
             if call.forwarded.is_empty() {

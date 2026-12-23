@@ -61,6 +61,8 @@ pub const CAP_INDEPENDENT_COMPUTE_INFOS_V1: u64 = 1 << 14;
 /// Plugin can report the selected ordinal's physical Device memory capacity
 /// without creating an EP or reserving Device allocations.
 pub const CAP_PROBE_DEVICE_MEMORY_V1: u64 = 1 << 15;
+/// Query ordered dispatch for one compiled Device call and native stream.
+pub const CAP_ORDERED_DEVICE_COMPUTE_V1: u64 = 1 << 16;
 
 /// Mask of the initial 7 V1 capabilities present in the base prefix of
 /// [`NxrtEpExtensionsV1`] (up to `query_unload_readiness`).
@@ -89,7 +91,8 @@ pub const CAP_KNOWN_MASK: u64 = CAP_V1_BASE_MASK
     | CAP_DEVICE_RUNTIME_V1
     | CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1
     | CAP_INDEPENDENT_COMPUTE_INFOS_V1
-    | CAP_PROBE_DEVICE_MEMORY_V1;
+    | CAP_PROBE_DEVICE_MEMORY_V1
+    | CAP_ORDERED_DEVICE_COMPUTE_V1;
 
 /// Return the largest complete V1 prefix byte size (`<= struct_size`) that ends
 /// cleanly on a whole callback-slot boundary (never splitting a function pointer).
@@ -111,6 +114,7 @@ pub const fn negotiated_v1_size(struct_size: u32) -> u32 {
             + ptr_size,
         std::mem::offset_of!(NxrtEpExtensionsV1, independent_compute_infos) as u32 + ptr_size,
         std::mem::offset_of!(NxrtEpExtensionsV1, probe_device_memory) as u32 + ptr_size,
+        std::mem::offset_of!(NxrtEpExtensionsV1, ordered_device_compute) as u32 + ptr_size,
     ];
     let mut best = EP_EXTENSIONS_V1_BASE_SIZE;
     let mut i = 0;
@@ -173,6 +177,11 @@ pub const fn allowed_v1_capabilities_for_size(struct_size: u32) -> u64 {
         >= std::mem::offset_of!(NxrtEpExtensionsV1, probe_device_memory) as u32 + ptr_size
     {
         mask |= CAP_PROBE_DEVICE_MEMORY_V1;
+    }
+    if struct_size
+        >= std::mem::offset_of!(NxrtEpExtensionsV1, ordered_device_compute) as u32 + ptr_size
+    {
+        mask |= CAP_ORDERED_DEVICE_COMPUTE_V1;
     }
     mask
 }
@@ -547,6 +556,14 @@ pub type QueryEpExtensionsV1 = unsafe extern "C" fn(
     error_capacity: usize,
 ) -> i32;
 
+/// A metadata-only query on this image's live compiled info and exact native
+/// stream. Return 1 only when prebound Compute can be queued without a host
+/// fence or host-provided scratch, including reading forwarded inputs in
+/// stream order and retaining all in-flight private backing until Flush.
+/// Any other value declines.
+pub type OrderedDeviceComputeV1 =
+    unsafe extern "C" fn(*const nxrt_api::OrtNodeComputeInfo, usize) -> u8;
+
 /// Size- and version-negotiated extension table layered on top of ORT's EP ABI.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -580,6 +597,9 @@ pub struct NxrtEpExtensionsV1 {
     /// Keep the callback outside the previous table's possible trailing padding.
     pub reserved_probe_device_memory: MaybeUninit<u32>,
     pub probe_device_memory: Option<ProbeDeviceMemoryV1>,
+    /// Keep the callback outside the previous table's possible trailing padding.
+    pub reserved_ordered_device_compute: MaybeUninit<u32>,
+    pub ordered_device_compute: Option<OrderedDeviceComputeV1>,
 }
 
 const _: () = {
@@ -592,6 +612,12 @@ const _: () = {
         + std::mem::size_of::<Option<extern "C" fn() -> u8>>();
     assert!(
         std::mem::offset_of!(NxrtEpExtensionsV1, probe_device_memory)
+            >= previous_end.next_multiple_of(alignment)
+    );
+    let previous_end = std::mem::offset_of!(NxrtEpExtensionsV1, probe_device_memory)
+        + std::mem::size_of::<Option<ProbeDeviceMemoryV1>>();
+    assert!(
+        std::mem::offset_of!(NxrtEpExtensionsV1, ordered_device_compute)
             >= previous_end.next_multiple_of(alignment)
     );
 };
@@ -621,6 +647,8 @@ impl Default for NxrtEpExtensionsV1 {
             independent_compute_infos: None,
             reserved_probe_device_memory: MaybeUninit::new(0),
             probe_device_memory: None,
+            reserved_ordered_device_compute: MaybeUninit::new(0),
+            ordered_device_compute: None,
         }
     }
 }
@@ -645,6 +673,7 @@ pub struct ResolvedPluginExtensions {
     pub retain_configured_model_function: Option<RetainConfiguredModelFunctionV1>,
     pub independent_compute_infos: Option<extern "C" fn() -> u8>,
     pub probe_device_memory: Option<ProbeDeviceMemoryV1>,
+    pub ordered_device_compute: Option<OrderedDeviceComputeV1>,
 }
 
 /// Write a NUL-terminated UTF-8 diagnostic into a caller-supplied C buffer.
@@ -913,6 +942,13 @@ pub fn validate_extensions_table(
             CAP_PROBE_DEVICE_MEMORY_V1,
             "probe_device_memory",
             table.probe_device_memory,
+        )?,
+        ordered_device_compute: require_slot(
+            path,
+            caps,
+            CAP_ORDERED_DEVICE_COMPUTE_V1,
+            "ordered_device_compute",
+            table.ordered_device_compute,
         )?,
     })
 }
@@ -1188,6 +1224,13 @@ mod tests {
         assert!(resolved.query_unload_readiness.is_none());
     }
 
+    unsafe extern "C" fn ordered_compute(
+        info: *const nxrt_api::OrtNodeComputeInfo,
+        stream: usize,
+    ) -> u8 {
+        u8::from(!info.is_null() && stream != 0)
+    }
+
     #[test]
     fn full_table_validates_all_capabilities_and_unload_readiness() {
         let table = NxrtEpExtensionsV1 {
@@ -1208,6 +1251,7 @@ mod tests {
             retain_configured_model_function: Some(dummy_configured_retain),
             independent_compute_infos: Some(certified_independent),
             probe_device_memory: Some(probe_memory),
+            ordered_device_compute: Some(ordered_compute),
             ..NxrtEpExtensionsV1::default()
         };
         let resolved = validate_extensions_table(Path::new("full.so"), &table).unwrap();
@@ -1226,6 +1270,7 @@ mod tests {
         assert!(resolved.query_device_runtime_api.is_some());
         assert!(resolved.retain_configured_model_function.is_some());
         assert_eq!(resolved.independent_compute_infos.unwrap()(), 1);
+        assert!(resolved.ordered_device_compute.is_some());
         let live = unsafe { resolved.query_unload_readiness(Path::new("full.so")) }.unwrap();
         assert_eq!(live, Some(3));
     }
@@ -1411,6 +1456,49 @@ mod tests {
         table.capabilities = 0;
         let previous = validate_extensions_table(path, &table).unwrap();
         assert!(previous.device_memory(path, 0).unwrap().is_none());
+    }
+
+    #[test]
+    fn ordered_device_compute_is_negotiated_only_at_its_complete_tail() {
+        let path = Path::new("ordered.so");
+        let mut table = NxrtEpExtensionsV1 {
+            capabilities: CAP_ORDERED_DEVICE_COMPUTE_V1,
+            ordered_device_compute: Some(ordered_compute),
+            ..NxrtEpExtensionsV1::default()
+        };
+        let previous_end = std::mem::offset_of!(NxrtEpExtensionsV1, probe_device_memory)
+            + std::mem::size_of::<Option<ProbeDeviceMemoryV1>>();
+        let previous_size =
+            previous_end.next_multiple_of(std::mem::align_of::<NxrtEpExtensionsV1>()) as u32;
+        let mut previous_host = NxrtEpExtensionsV1 {
+            struct_size: previous_size,
+            ..NxrtEpExtensionsV1::default()
+        };
+        // SAFETY: the previous prefix is within this initialized writable buffer.
+        assert_eq!(
+            unsafe { respond_extensions_v1(&mut previous_host, std::ptr::null_mut(), 0, table) },
+            0
+        );
+        assert_eq!(previous_host.capabilities, 0);
+        assert!(
+            validate_extensions_table(path, &previous_host)
+                .unwrap()
+                .ordered_device_compute
+                .is_none()
+        );
+        let truncated = NxrtEpExtensionsV1 {
+            struct_size: previous_size,
+            ..table
+        };
+        assert!(validate_extensions_table(path, &truncated).is_err());
+        table.ordered_device_compute = None;
+        assert!(
+            validate_extensions_table(path, &table)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("ordered_device_compute")
+        );
     }
 
     #[test]
