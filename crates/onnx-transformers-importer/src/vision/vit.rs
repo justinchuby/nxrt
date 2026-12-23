@@ -25,8 +25,44 @@ struct Profile {
     base: &'static str,
     classifier: &'static str,
     teacher: Option<&'static str>,
-    extra_token: Option<&'static str>,
+    prefix_tokens: PrefixTokens,
+    pooling: ClassifierPooling,
     epsilon: f32,
+}
+
+#[derive(Clone, Copy)]
+enum PrefixTokens {
+    None,
+    Class,
+    ClassAndPositioned(&'static str),
+}
+
+impl PrefixTokens {
+    fn len(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Class => 1,
+            Self::ClassAndPositioned(_) => 2,
+        }
+    }
+
+    fn bind(
+        self,
+        roles: &mut Roles<'_>,
+        key: impl Fn(&str) -> String,
+        hidden: usize,
+    ) -> Result<ClassTokenPlacement> {
+        let mut class = || roles.take(&key("embeddings.cls_token"), &[1, 1, hidden]);
+        Ok(match self {
+            Self::None => ClassTokenPlacement::None,
+            Self::Class => ClassTokenPlacement::Prefix(class()?),
+            Self::ClassAndPositioned(extra) => ClassTokenPlacement::PrefixWithExtra {
+                class: class()?,
+                extra: roles.take(&key(extra), &[1, 1, hidden])?,
+                positions: ExtraTokenPositions::Included,
+            },
+        })
+    }
 }
 
 const VIT: Profile = Profile {
@@ -35,7 +71,8 @@ const VIT: Profile = Profile {
     base: "ViTModel",
     classifier: "ViTForImageClassification",
     teacher: None,
-    extra_token: None,
+    prefix_tokens: PrefixTokens::Class,
+    pooling: ClassifierPooling::ClassToken,
     epsilon: 1e-12,
 };
 const MSN: Profile = Profile {
@@ -44,7 +81,8 @@ const MSN: Profile = Profile {
     base: "ViTMSNModel",
     classifier: "ViTMSNForImageClassification",
     teacher: None,
-    extra_token: None,
+    prefix_tokens: PrefixTokens::Class,
+    pooling: ClassifierPooling::ClassToken,
     epsilon: 1e-6,
 };
 const DEIT: Profile = Profile {
@@ -53,7 +91,18 @@ const DEIT: Profile = Profile {
     base: "DeiTModel",
     classifier: "DeiTForImageClassification",
     teacher: Some("DeiTForImageClassificationWithTeacher"),
-    extra_token: Some("embeddings.distillation_token"),
+    prefix_tokens: PrefixTokens::ClassAndPositioned("embeddings.distillation_token"),
+    pooling: ClassifierPooling::ClassToken,
+    epsilon: 1e-12,
+};
+const IJEPA: Profile = Profile {
+    name: "I-JEPA",
+    prefix: "ijepa",
+    base: "IJepaModel",
+    classifier: "IJepaForImageClassification",
+    teacher: None,
+    prefix_tokens: PrefixTokens::None,
+    pooling: ClassifierPooling::MeanPatches,
     epsilon: 1e-12,
 };
 
@@ -70,6 +119,9 @@ struct Config {
     num_hidden_layers: usize,
     num_attention_heads: usize,
     intermediate_size: usize,
+    // Older I-JEPA configs record the training ratio; the layers use intermediate_size.
+    #[serde(rename = "mlp_ratio")]
+    _mlp_ratio: Option<IgnoredAny>,
     hidden_act: Option<String>,
     layer_norm_eps: Option<f32>,
     qkv_bias: Option<bool>,
@@ -107,14 +159,14 @@ struct Geometry {
 }
 
 enum Head {
-    Class(usize),
+    Single(usize),
     PrefixPair(usize),
 }
 
 impl Head {
     fn omit(&self, roles: &mut Roles<'_>, hidden: usize) -> Result<()> {
         let (stems, labels): (&[_], _) = match *self {
-            Self::Class(labels) => (&["classifier"], labels),
+            Self::Single(labels) => (&["classifier"], labels),
             Self::PrefixPair(labels) => (&["cls_classifier", "distillation_classifier"], labels),
         };
         for stem in stems {
@@ -124,11 +176,16 @@ impl Head {
         Ok(())
     }
 
-    fn bind(&self, roles: &mut Roles<'_>, hidden: usize) -> Result<(VisionProjector, usize)> {
+    fn bind(
+        &self,
+        roles: &mut Roles<'_>,
+        hidden: usize,
+        pooling: ClassifierPooling,
+    ) -> Result<(VisionProjector, usize)> {
         Ok(match *self {
-            Self::Class(labels) => (
+            Self::Single(labels) => (
                 VisionProjector::Classifier {
-                    pooling: ClassifierPooling::ClassToken,
+                    pooling,
                     projection: roles.linear("classifier", labels, hidden, true)?,
                 },
                 labels,
@@ -156,6 +213,10 @@ pub(crate) fn prepare_deit(bytes: &[u8], kind: VisionKind) -> Result<PreparedVis
     prepare_profile(bytes, kind, DEIT)
 }
 
+pub(crate) fn prepare_ijepa(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> {
+    prepare_profile(bytes, kind, IJEPA)
+}
+
 fn prepare_profile(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<PreparedVision> {
     let c: Config = serde_json::from_slice(bytes).with_context(|| {
         format!(
@@ -166,8 +227,8 @@ fn prepare_profile(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<P
     let head: Option<fn(usize) -> Head> = match c.architectures.as_deref() {
         None if kind == VisionKind::Features => None,
         Some([name]) if name == profile.base => None,
-        None => Some(Head::Class),
-        Some([name]) if name == profile.classifier => Some(Head::Class),
+        None => Some(Head::Single),
+        Some([name]) if name == profile.classifier => Some(Head::Single),
         Some([name]) if profile.teacher == Some(name.as_str()) => Some(Head::PrefixPair),
         _ => anyhow::bail!(
             "{} import requires {} or {}{}; got {:?}",
@@ -187,14 +248,13 @@ fn prepare_profile(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<P
         profile.classifier,
         profile.base
     );
-    let (image, patch, positions) =
-        square_patch_grid(profile.name, &c.image_size, &c.patch_size, c.num_channels)?;
-    let positions = positions
-        .checked_add(usize::from(profile.extra_token.is_some()))
-        .filter(|&n| i64::try_from(n).is_ok())
-        .context(
-            "vision position extent exceeds ONNX Int64; restore the original patch geometry",
-        )?;
+    let (image, patch, positions) = square_patch_grid(
+        profile.name,
+        &c.image_size,
+        &c.patch_size,
+        c.num_channels,
+        profile.prefix_tokens.len(),
+    )?;
     ensure!(
         (1..=512).contains(&c.num_hidden_layers)
             && c.hidden_size > 0
@@ -310,16 +370,7 @@ fn definition(
     let mut roles = Roles::new(source, &key(&patch_name), dtype)?;
     let patch_weight = roles.take(&key(&patch_name), &[hidden, 3, g.patch, g.patch])?;
     let patch_bias = roles.take(&key(&format!("{PATCH}.bias")), &[hidden])?;
-    let class_token = roles.take(&key("embeddings.cls_token"), &[1, 1, hidden])?;
-    let class_token = if let Some(extra) = profile.extra_token {
-        ClassTokenPlacement::PrefixWithExtra {
-            class: class_token,
-            extra: roles.take(&key(extra), &[1, 1, hidden])?,
-            positions: ExtraTokenPositions::Included,
-        }
-    } else {
-        ClassTokenPlacement::Prefix(class_token)
-    };
+    let class_token = profile.prefix_tokens.bind(&mut roles, key, hidden)?;
     let positions = roles.take(
         &key("embeddings.position_embeddings"),
         &[1, g.positions, hidden],
@@ -338,7 +389,7 @@ fn definition(
         }
         VisionKind::Classification => g.head.as_ref()
             .with_context(|| format!("{} classification is missing its label geometry; supply the original classifier config", profile.name))?
-            .bind(&mut roles, hidden)?,
+            .bind(&mut roles, hidden, profile.pooling)?,
     };
     let spec = if roles
         .source
