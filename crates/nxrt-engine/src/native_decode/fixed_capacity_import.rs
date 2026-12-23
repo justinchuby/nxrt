@@ -957,6 +957,56 @@ fn fixed_capacity_initial_state_refuses_unfunded_descriptors() -> anyhow::Result
 }
 
 #[test]
+fn fixed_capacity_hybrid_supports_the_same_prepared_host_handoff() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = producer::write_fixture(dir.path());
+    let config = crate::EngineConfig {
+        decode_backend: crate::EngineDecodeBackend::Native,
+        native_device: Some(crate::NativeDecodeDevice::Cpu),
+        context_limit: NonZeroUsize::new(16),
+        gguf_import: crate::GgufImportPolicy {
+            fixed_attention: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let prepared = crate::Engine::prepare_model_source(
+        &path,
+        &config,
+        None,
+        crate::ModelLoadControl::uncancelled(),
+    )?;
+    assert_eq!(prepared.fixed_residual_count(), 0);
+    let open = || prepared.open_host_staged_decoder(&[], Ok);
+    let mut prefill = open()?;
+    let mut next = open()?;
+    let mut control = open()?;
+    let seeds = next
+        .past
+        .iter()
+        .map(|(name, v)| (name.clone(), v.as_bytes().to_vec()))
+        .collect::<Vec<_>>();
+    assert!(seeds.iter().any(|(_, bytes)| bytes.iter().any(|&b| b != 0)));
+    let prefix = [0, 1, 3, 2];
+    assert_eq!(prefill.decode(&prefix, 0)?, control.decode(&prefix, 0)?);
+    prefill.transfer_fixed_prefix_to(&mut next)?;
+    assert_eq!(prefill.current_len(), 0);
+    for (name, bytes) in seeds {
+        assert_eq!(prefill.past[&name].as_bytes(), bytes, "{name}");
+    }
+    assert_eq!(prefill.decode(&prefix, 0)?, {
+        let mut fresh = open()?;
+        fresh.decode(&prefix, 0)?
+    });
+    drop(prefill);
+    assert_eq!(next.decode(&[4], 4)?, control.decode(&[4], 4)?);
+    for (name, state) in &control.past {
+        assert_eq!(next.past[name].as_bytes(), state.as_bytes(), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn exclusive_growth_keeps_other_owners_and_rejects_the_old_checkpoint() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = producer::write_fixture(dir.path());

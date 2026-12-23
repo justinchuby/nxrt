@@ -901,7 +901,8 @@ impl ResolvedDecoder {
             .map(|(model, _)| model)
     }
 
-    /// Return the post-block residual edges in source order, scoped to the returned graph.
+    /// Return the available post-block residual edges in source order, scoped to the returned graph.
+    /// An empty list means that this producer offers no layer cuts.
     /// Consumers must select boundaries before optimizing or rewriting the graph.
     pub fn build_fixed_attention_with_residuals(
         &self,
@@ -912,6 +913,31 @@ impl ResolvedDecoder {
             return Err(MobiusError::InvalidArgument(
                 "fixed attention does not support decision decoders. Use the standard cache profile".into(),
             ));
+        }
+        // The fixed profile must preserve the whole causal prefix. Never
+        // silently switch to a sparse index or an append-only graph.
+        if let ResolvedKind::Hybrid { module, .. } = &self.model {
+            let context = self.context_limit.map_or(self.source_context(), |limit| {
+                self.source_context().min(limit.get())
+            });
+            if !module.fixed_qsa_eligible(context) {
+                return Err(MobiusError::InvalidArgument(format!(
+                    "fixed full attention at capacity {context} cannot supply the sparse indexer's pooled history or raw tail. Choose a capacity with all groups visible or use the standard decoder"
+                )));
+            }
+            if context > limits.max_inline_bytes / std::mem::size_of::<i64>() {
+                return Err(MobiusError::InvalidArgument(format!(
+                    "fixed attention at capacity {context} exceeds the inline byte limit {} for position slots. Raise the limit or choose a smaller capacity",
+                    limits.max_inline_bytes
+                )));
+            }
+            let built = self.build_with_cache_profile(
+                nxrt_metadata::SequenceInputKind::TokenIds,
+                limits,
+                indices,
+                true,
+            )?;
+            return Ok((built, Vec::new()));
         }
         let task = model::CausalLMTask {
             options: crate::models::decoder::TaskOptions {

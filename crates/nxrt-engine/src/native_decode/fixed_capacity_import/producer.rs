@@ -7,8 +7,6 @@ mod admitted_source;
 #[allow(dead_code)]
 #[path = "../../../../onnx-gguf-importer/tests/support/qwen4exp_fixture.rs"]
 mod fixture;
-#[path = "logical_attention_prefix.rs"]
-mod logical_prefix;
 #[cfg(test)]
 use nxrt_ir::DataType;
 use nxrt_ir::graph_io::{GraphTensorInfo, ModelGraphInfo};
@@ -51,27 +49,44 @@ pub(super) struct CapacityPair {
     max_inline_bytes: usize,
 }
 
-fn all_visible_fixed(model: &BuiltModel) -> bool {
-    let graph = &model.graph;
-    let mut attention = graph
-        .nodes()
-        .values()
-        .filter(|n| n.op_type == "Attention")
-        .peekable();
-    attention.peek().is_some()
-        && attention.all(|node| {
-            node.inputs().get(3).copied().flatten().is_some_and(|mask| {
-                graph.nodes().values().any(|producer| {
-                    producer.op_type == "LessOrEqual" && producer.outputs().contains(&Some(mask))
-                })
-            })
-        })
+// One group can carry one layer or an entire stack. Pair by declared
+// layer and role, never by adjacency. The plan separately checks every
+// destination binding against its source and both concrete graphs.
+fn validate_kv_pairs(group: &nxrt_metadata::DecoderStateGroup) -> Result<(), String> {
+    let mut layers = std::collections::BTreeMap::new();
+    let invalid = || {
+        format!(
+            "fixed attention group '{}' needs exactly one key and value per layer. Declare both roles and a layer for each pair in a multi-layer group",
+            group.name
+        )
+    };
+    for port in &group.ports {
+        let lane = match port.role {
+            Some(StatePortRole::Key) => 0,
+            Some(StatePortRole::Value) => 1,
+            _ => return Err(invalid()),
+        };
+        let pair = layers.entry(port.layer).or_insert([false; 2]);
+        if std::mem::replace(&mut pair[lane], true) {
+            return Err(invalid());
+        }
+    }
+    if layers.is_empty()
+        || layers.len() > 1 && layers.contains_key(&None)
+        || layers.values().any(|pair| *pair != [true, true])
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 impl CapacityPair {
     pub(super) fn with_logical_prefix(mut self) -> Result<Self, String> {
         for model in [&mut self.old, &mut self.new] {
-            logical_prefix::lower(&mut model.graph, model.max_sequence_length)?;
+            nxrt_ir::state::lower_fixed_attention_prefix(
+                &mut model.graph,
+                model.max_sequence_length,
+            )?;
             let inline_bytes = model.graph.initializers().values().try_fold(
                 0usize,
                 |total, weight| match weight {
@@ -185,27 +200,26 @@ impl CapacityPair {
                 context_limit: NonZeroUsize::new(capacity),
                 ..options
             };
-            gguf::resolve(&group, options, None)
-                .and_then(|resolved| {
-
-                    if capacity > resolved.source_context() {
-                        return Err(nxrt_mobius::MobiusError::InvalidArgument(format!(
-                            "requested fixed capacity {capacity} exceeds source context {}; choose buckets within the original model context",
-                            resolved.source_context(),
-                        )));
-                    }
-                    resolved.build_with_qsa_profiles(
-                        options.sequence_source,
-                        Limits {
-                            max_nodes: options.max_nodes,
-                            max_inline_bytes: options.max_inline_bytes,
-                        },
-                        None,
-                        true,
-                        true,
-                    )
-                })
-                .map_err(|error| error.to_string()).and_then(|mut model|{crate::engine::kv_storage::apply(&mut model.graph,&mut model.decoder,types)?;Ok(model)})
+            let resolved = gguf::resolve(&group, options, None).map_err(|e| e.to_string())?;
+            if capacity > resolved.source_context() {
+                return Err(format!(
+                    "requested fixed capacity {capacity} exceeds source context {}. Choose buckets within the original model context",
+                    resolved.source_context(),
+                ));
+            }
+            let mut model = resolved
+                .build_fixed_attention(
+                    Limits {
+                        max_nodes: options.max_nodes,
+                        max_inline_bytes: options.max_inline_bytes,
+                    },
+                    None,
+                )
+                .map_err(|e| {
+                    format!("build fixed capacity {capacity} for growth {old} -> {new}: {e}")
+                })?;
+            crate::engine::kv_storage::apply(&mut model.graph, &mut model.decoder, types)?;
+            Ok(model)
         };
         let pair = Self {
             keyed_files: group.keyed_files(),
@@ -219,16 +233,6 @@ impl CapacityPair {
                 "producer clamped the requested capacity; select buckets inside the source context"
                     .into(),
             );
-        }
-        let old_dense = all_visible_fixed(&pair.old);
-        let new_dense = all_visible_fixed(&pair.new);
-        if old_dense != new_dense {
-            return Err(format!(
-                "attention profile changes at {old} -> {new}; the all-visible graph did not produce the sparse indexer's pooled history or raw tail"
-            ));
-        }
-        if !old_dense {
-            return Err("this fixture only proves all-visible fixed attention; qualify pooled and tail state before admitting fixed sparse growth".into());
         }
         Ok(pair)
     }
@@ -306,15 +310,8 @@ impl CapacityPair {
                 ));
             }
             let axis = match src.kind {
-                StateKind::FullAttention
-                    if src.layout == "head_major_bnsh"
-                        && src.ports.len() == 2
-                        && src.ports.iter().any(|p| p.role == Some(StatePortRole::Key))
-                        && src
-                            .ports
-                            .iter()
-                            .any(|p| p.role == Some(StatePortRole::Value)) =>
-                {
+                StateKind::FullAttention if src.layout == "head_major_bnsh" => {
+                    validate_kv_pairs(src)?;
                     Some(2)
                 }
                 StateKind::Recurrent if src.layout == "explicit" => None,
@@ -431,6 +428,26 @@ pub(super) fn check_profile_and_geometry(dir: &std::path::Path) {
 
     let mut pair = CapacityPair::build(&source, 8, 16).unwrap();
     assert!(!pair.plan().unwrap().is_empty());
+    let mut group = pair
+        .old
+        .decoder
+        .state_groups
+        .iter()
+        .find(|g| g.kind == StateKind::FullAttention)
+        .unwrap()
+        .clone();
+    let mut second = group.ports.clone();
+    for port in &mut second {
+        port.layer = Some(9);
+    }
+    group.ports.extend(second);
+    group.ports.swap(1, 2);
+    validate_kv_pairs(&group).unwrap();
+    let mut duplicate = group.clone();
+    duplicate.ports[1].role = duplicate.ports[3].role;
+    assert!(validate_kv_pairs(&duplicate).is_err());
+    group.ports.pop();
+    assert!(validate_kv_pairs(&group).is_err());
     let carry = &mut pair
         .new
         .decoder

@@ -1007,6 +1007,18 @@ impl NativeStateBinding {
             && matches!(&self.seed, SeedBytes::Scalar(pattern) if pattern.iter().all(|&byte| byte == 0))
     }
 
+    /// A move gives the source the destination's empty state. Nonzero
+    /// initializers are valid when both sides define the same reset image.
+    pub(super) fn same_reset_image(&self, other: &Self) -> bool {
+        self.dtype == other.dtype
+            && self.seed_shape == other.seed_shape
+            && match (&self.seed, &other.seed) {
+                (SeedBytes::Scalar(a), SeedBytes::Scalar(b)) => a == b,
+                (SeedBytes::Elements(a), SeedBytes::Elements(b)) => a.as_bytes() == b.as_bytes(),
+                _ => false,
+            }
+    }
+
     pub(super) fn is_zero_seed(&self) -> bool {
         match &self.seed {
             SeedBytes::Scalar(pattern) => pattern.iter().all(|&byte| byte == 0),
@@ -1362,6 +1374,19 @@ impl NativeDecodeSession {
 pub(super) mod fixed_slot_tests {
     use super::*;
     use nxrt_ir::{Attribute, GraphAttribute, Node, static_shape};
+
+    #[test]
+    fn fixed_prefix_move_rejects_mismatched_reset_images_before_exchange() -> anyhow::Result<()> {
+        let (mut source, mut target) = crate::native_decode::tests::fixed_test_pair(4)?;
+        source.decode(&[3], 0)?;
+        target.state_bindings.0.get_mut("history").unwrap().seed =
+            SeedBytes::Scalar(1f32.to_le_bytes().to_vec());
+        let error = source.transfer_fixed_prefix_to(&mut target).unwrap_err();
+        assert!(error.to_string().contains("initializer"), "{error:#}");
+        assert_eq!((source.current_len(), target.current_len()), (1, 0));
+        assert_eq!(source.decode(&[5], 1)?[0][0], 8.);
+        Ok(())
+    }
 
     fn scatter_graph() -> (Graph, ValueId, ValueId) {
         let mut body = Graph::new();

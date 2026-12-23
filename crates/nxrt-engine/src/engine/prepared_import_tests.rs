@@ -5379,3 +5379,34 @@ fn fixed_prefix_handoff_keeps_admitted_weights_and_continues_after_source_drop()
     }
     Ok(())
 }
+
+#[test]
+fn fixed_capacity_dense_grows_without_replay() -> anyhow::Result<()> {
+    use std::num::NonZeroUsize;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("fixed.gguf");
+    std::fs::write(
+        &path,
+        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
+    )?;
+    let nz = |x| NonZeroUsize::new(x).unwrap();
+    for storage in [ImportedKvStorage::Float32, ImportedKvStorage::Float16] {
+        let mut policy = config();
+        policy.context_limit = Some(nz(16));
+        policy.gguf_import.kv_storage = storage;
+        let prepared =
+            Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
+        let mut grow = prepared.open_fixed_capacity_host_decoder(nz(4), nz(8))?;
+        let mut full = prepared.open_fixed_capacity_host_decoder(nz(8), nz(16))?;
+        drop(prepared);
+        for tokens in [&[0, 1, 3][..], &[2]] {
+            assert_eq!(grow.decode(tokens)?, full.decode(tokens)?);
+        }
+        grow.grow()?;
+        assert_eq!((grow.capacity(), grow.current_len()), (8, 4));
+        for tokens in [&[4, 5][..], &[6], &[1]] {
+            assert_eq!(grow.decode(tokens)?, full.decode(tokens)?);
+        }
+    }
+    Ok(())
+}

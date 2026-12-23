@@ -257,8 +257,8 @@ is refused before reserving decoder resources. The returned
 `FixedCapacityHostDecoder` is an exclusive owner,
 separate from the reusable Engine decoder and all of its conversations. It
 binds both all-visible logical-prefix executors to the same admitted weights,
-Host memory authority and arithmetic profile, with FP16 K/V storage
-independently of the default prepared graph's cache choice. After at least one
+Host memory authority, arithmetic profile and declared scalar K/V storage.
+Key and value may have different element widths. After at least one
 token is committed, call `grow()` once to activate the already prepared larger
 capacity without replay. Both executors and the temporary copied state must
 fit on that authority; failure leaves the current executor intact, and
@@ -277,6 +277,39 @@ commit after all copies complete; failures leave the original owner intact.
 Snapshots and captured bindings must remain associated with the capacity
 family member that created them. Qualification requires bitwise continuation
 against a fresh larger run and fault injection before publication.
+
+The same fixed-attention builder supplies ordinary fixed sessions and the
+two growth graphs. The importer selects a supported producer. A producer
+without proven layer cuts returns an empty residual list. This still allows
+whole-graph execution. Growth has additional requirements.
+
+```text
+One admitted source
+  ├─ fixed graph at A ─┐
+  └─ fixed graph at B ─┴─ validate ports, causal reads and write positions
+                                  │
+               committed state at A, logical length n
+                                  │
+                   ┌──────────────┴─────────────┐
+            K/V rows [0,n)               invariant state
+          + destination tail             + conditioning
+                   └──────────────┬─────────────┘
+                            publish B or keep A
+```
+
+The [IR lowering](../../crates/nxrt-ir/src/state/fixed_prefix.rs) checks the
+shared causal mask and contiguous positions for linear TensorScatter and
+position-indexed ScatterElements. Only the attention reads are sliced.
+Present tensors retain their full capacity. The transfer planner verifies
+one key and one value per layer, whether a group represents one layer or
+many. The dense test grows 4→8 with FP32 and FP16. A hybrid fixture grows
+8→16 with recurrent carries. These sizes are test inputs.
+
+Equal-capacity Host handoff exchanges exclusive buffers directly. Both
+decoders must agree on reset values, shapes and types. For example, an
+n-gram history may start with a boundary token. The source gets that seed
+back and can immediately start another sequence. This leaves zero-tail
+optimizations restricted to eligible zero-initialized buffers.
 
 The producer qualifies all-visible pairs from one admitted weight source.
 In particular, it rejects Qwen4 2051→2052 because the smaller graph never
