@@ -394,19 +394,19 @@ impl Drop for DispatchReservation<'_> {
 }
 
 impl PluginDeviceStream {
-    pub(in crate::abi) fn new(shared: &PluginKernelShared) -> Result<Self> {
+    pub(in crate::abi) fn try_open(shared: &PluginKernelShared) -> Result<Option<Self>> {
         let runtime = &shared.runtime;
         let boundary = runtime.device.as_ref().expect("prepared Device runtime");
         let _reservation =
             DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
-        let stream = InvocationStream::create(runtime, boundary)?.ok_or_else(|| {
-            kernel_error("prebound dispatch requires a stream-aware Device plugin with Flush")
-        })?;
+        let Some(stream) = InvocationStream::create(runtime, boundary)? else {
+            return Ok(None);
+        };
         let allocator = DeviceAllocator::create(runtime, boundary.info)?;
-        Ok(Self {
+        Ok(Some(Self {
             stream: Rc::new(stream),
             allocator,
-        })
+        }))
     }
 
     pub(in crate::abi) fn certifies_ordered_call(&self, shared: &PluginKernelShared) -> bool {

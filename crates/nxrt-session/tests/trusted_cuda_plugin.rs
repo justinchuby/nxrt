@@ -265,6 +265,17 @@ fn ml_float16_tree_rounds_scores_on_cuda() -> Result<(), Box<dyn std::error::Err
 
 type SessionResult = Result<InferenceSession, Box<dyn std::error::Error>>;
 
+fn assert_whole_cuda(session: &InferenceSession) {
+    let plan = session
+        .heterogeneous_plan()
+        .expect("complete CUDA placement");
+    assert_eq!(plan.partitions.len(), 1);
+    let region = &plan.partitions[0];
+    assert_eq!(region.device, nxrt_ir::DeviceId::new(DeviceType::Cuda, 0));
+    assert_eq!(region.nodes.len(), session.graph().num_nodes());
+    assert!(plan.transfers.is_empty());
+}
+
 fn strict_cuda_ml_builder() -> Result<impl Fn(Graph) -> SessionResult, Box<dyn std::error::Error>> {
     let library = cuda_plugin_path()?;
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
@@ -289,12 +300,7 @@ fn strict_cuda_ml_builder() -> Result<impl Fn(Graph) -> SessionResult, Box<dyn s
             .execution_provider(plugin.clone())
             .option("opset_conversion", "strict")
             .build()?;
-        for node in session.graph().nodes().values() {
-            let artifact = node
-                .runtime_artifact::<PluginPartitionArtifact>()
-                .expect("all converted operators must run on CUDA");
-            assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-        }
+        assert_whole_cuda(&session);
         Ok(session)
     })
 }
@@ -1268,17 +1274,8 @@ fn configured_cuda_standard_attention_preserves_mask_semantics()
             format!("configured CUDA Attention failed to compile mask {dtype:?}: {error:#}")
         })?;
         assert!(device.execution_provider_fallback_report().is_none());
-        assert_eq!(device.graph().num_nodes(), 1);
-        let artifact = device
-            .graph()
-            .nodes()
-            .values()
-            .next()
-            .unwrap()
-            .runtime_artifact::<PluginPartitionArtifact>()
-            .expect("configured CUDA must compile Attention on the selected device");
-        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-        let partition = artifact.shape_graph();
+        assert_whole_cuda(&device);
+        let partition = device.graph();
         assert_eq!(
             partition.num_nodes(),
             1 + usize::from(dtype == Some(DataType::Bool))
@@ -1915,17 +1912,7 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
     };
 
     let mut session = build(library.clone(), 4)?;
-    let nodes: Vec<_> = session
-        .graph()
-        .nodes()
-        .values()
-        .map(|n| n.op_type.as_str())
-        .collect();
-    assert_eq!(
-        nodes,
-        ["NativePluginFused"],
-        "Relu must execute in the CUDA plugin"
-    );
+    assert_whole_cuda(&session);
     let x = Tensor::from_f32(&[4], &[-3., 2., -1., 5.])?;
     let outputs = session.run(&[("x", &x)])?;
     assert_eq!(outputs.len(), 1);
@@ -3265,24 +3252,12 @@ fn check_legacy_cuda_region_against_cpu(
         session.graph().value(session.graph().outputs()[0]).shape(),
         output_shape
     );
-    assert!(session.graph().initializers().is_empty());
-    assert_eq!(session.graph().num_nodes(), 1);
+    assert_whole_cuda(&session);
     assert!(
         ledger.used(Tier::Device) > 0,
         "private shape operands are governed"
     );
-    let artifact = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("compiled CUDA region");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-    let invocation = artifact
-        .kernel()
-        .prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    let invocation = session.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
     let resident = invocation.upload_input(0, input.as_bytes(), None)?;
     let output = invocation.run(vec![PluginDeviceInput::Resident(&resident)], None)?;
     let [PluginDeviceOutput::Host(bytes)] = output.as_slice() else {
@@ -3655,13 +3630,7 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
     }
     ledger.set_limit(Tier::Device, 64 << 20);
     let mut funded = build(relu_graph(4))?;
-    let nodes: Vec<_> = funded
-        .graph()
-        .nodes()
-        .values()
-        .map(|n| n.op_type.as_str())
-        .collect();
-    assert_eq!(nodes, ["NativePluginFused"]);
+    assert_whole_cuda(&funded);
     assert_eq!(observed.largest_claim.load(Ordering::Relaxed), 0);
     let outputs = funded.run(&[("x", &input)])?;
     assert_eq!(outputs[0].to_vec_f32(), [0., 2., 0., 5.]);
@@ -3724,15 +3693,7 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
         ledger.used(Tier::Device) >= 4,
         "Compile must fund the initializer before Run"
     );
-    assert_eq!(
-        funded
-            .graph()
-            .nodes()
-            .values()
-            .map(|n| n.op_type.as_str())
-            .collect::<Vec<_>>(),
-        ["NativePluginFused"]
-    );
+    assert_whole_cuda(&funded);
     for _ in 0..2 {
         let outputs = funded.run(&[("x", &input)])?;
         assert_eq!(outputs[0].to_vec_f32(), [1., 6., 3., 9.]);

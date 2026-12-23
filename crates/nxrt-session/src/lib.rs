@@ -3843,8 +3843,9 @@ impl InferenceSession {
     /// Returned tensors retain their provider and allocation owners independently
     /// of the session lifetime. No implicit cross-device transfer is performed.
     pub fn host_tensor_allocator(&self) -> Result<HostTensorAllocator> {
-        let exec = self.exec.require_selected(|| SessionError::Internal("host tensor allocation requires an explicit single host provider; mixed-provider sessions must select their host allocation owner explicitly".into()))?;
-        Ok(exec.host_tensor_allocator()?)
+        Ok(HostTensorAllocator::new(
+            self.exec.allocation_provider().clone(),
+        )?)
     }
 
     pub fn device_id(&self) -> nxrt_ir::DeviceId {
