@@ -526,6 +526,13 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
             3,
         );
         let failed_publication = run_registered(&mut session, &mut registered);
+        // The failed join can return before the MLX worker encodes the
+        // queued read. Observe encoding while the event still blocks it.
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !probe.encoded() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let was_in_flight = probe.encoded() && probe.value().is_none();
         let rejected_write = registered
             .unique_host_bytes_mut()
@@ -536,7 +543,7 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
         probe.open();
         assert!(
             was_in_flight,
-            "probe must block a real GPU read of the alias"
+            "probe must block a real GPU read of the alias. Compute returned {failed_publication:?}"
         );
         assert!(
             failed_publication
@@ -545,31 +552,200 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
                 .contains("injected completion join failure")
         );
         for error in [rejected_write, rejected_read, rejected_retry] {
-            assert!(error.unwrap().to_string().contains("quarantined"));
+            let error = error.unwrap();
+            assert!(error.to_string().contains("quarantined"), "{error}");
         }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while probe.value().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(probe.value(), Some(expected[0]));
     }
     drop(session);
     let events: Vec<serde_json::Value> =
         serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
-    // This scoped alias has no registered backing. Successful runs must
-    // isolate its input before evaluation, even though publication is a delta.
-    let protected_input_copies: Vec<_> = events
+    // No past array is imported, cloned, or submitted to MLX for the three
+    // write-only loans. The independent result must still run the full graph.
+    let writes: Vec<_> = events
         .iter()
-        .filter(|e| e["name"] == "mlx.host_alias_copy_in" && e["args"]["input"] == "data")
+        .filter(|e| e["name"] == "mlx.write_only_scatter")
         .map(|e| e["args"]["bytes"].as_u64().unwrap())
         .collect();
-    assert_eq!(protected_input_copies, [256, 256]);
+    assert_eq!(writes, [32, 32, 32]);
+    assert!(!events.iter().any(|e| e["name"] == "mlx.host_alias_copy_in"));
+    assert_eq!(events.iter().filter(|e| e["cat"] == "ep.path").count(), 1);
     let copies: Vec<_> = events
         .iter()
-        .filter(|e| e["name"] == "mlx.output_copy" && e["args"]["output"] == "present")
-        .map(|e| {
-            (
-                e["args"]["delta"].as_bool().unwrap(),
-                e["args"]["bytes"].as_u64().unwrap(),
-            )
-        })
+        .filter(|e| e["name"] == "mlx.copyout_bytes")
+        .map(|e| (e["args"]["delta"].as_u64(), e["args"]["full"].as_u64()))
         .collect();
-    assert_eq!(copies, [(true, 32), (true, 32), (false, 256), (true, 32)]);
+    assert_eq!(
+        copies,
+        [
+            (Some(32), None),
+            (Some(32), None),
+            (None, Some(256)),
+            (Some(32), None)
+        ]
+    );
+}
+
+#[test]
+#[ignore = "requires Native MLX plugin on Metal"]
+fn mlx_scatter_positions_require_the_exact_compiled_writer() {
+    use nxrt_ir::{Attribute, TensorData, WeightRef, static_shape};
+    let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap();
+    let shape = [1, 2, 5, 3];
+    let rows = [1, 2, 2, 3];
+    // Each negative control has identical data ports but a different
+    // index expression or reduction. Neither may borrow the write proof.
+    for (gather, eligible) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let data = graph.create_named_value("history", DataType::Float32, static_shape(shape));
+        let patch = graph.create_named_value("patch", DataType::Float32, static_shape(rows));
+        let slot = graph.create_named_value("positions", DataType::Int64, static_shape([1, 2]));
+        let out = graph.create_named_value("next", DataType::Float32, static_shape(shape));
+        graph.set_inputs(vec![data, patch, slot]);
+        graph.add_output(out);
+        let literal = |g: &mut Graph, shape: Vec<usize>, values: &[i64]| {
+            let v = g.create_value(DataType::Int64, static_shape(shape.iter().copied()));
+            g.set_initializer(
+                v,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Int64,
+                    shape,
+                    values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                ))),
+            );
+            v
+        };
+        let mut scatter = if gather {
+            let index = literal(&mut graph, vec![], &[i64::from(!eligible)]);
+            let start = graph.create_value(DataType::Int64, static_shape([1]));
+            let mut node = Node::new(
+                NodeId(0),
+                "Gather",
+                vec![Some(slot), Some(index)],
+                vec![start],
+            );
+            node.attributes.insert("axis".into(), Attribute::Int(1));
+            graph.insert_node(node);
+            Node::new(
+                NodeId(1),
+                "TensorScatter",
+                vec![Some(data), Some(patch), Some(start)],
+                vec![out],
+            )
+        } else {
+            let axes = literal(&mut graph, vec![2], &[1, 3]);
+            let target = literal(&mut graph, vec![4], &[1, 2, 2, 3]);
+            let lifted = graph.create_value(DataType::Int64, static_shape([1, 1, 2, 1]));
+            let expanded = graph.create_value(DataType::Int64, static_shape(rows));
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Unsqueeze",
+                vec![Some(slot), Some(axes)],
+                vec![lifted],
+            ));
+            graph.insert_node(Node::new(
+                NodeId(1),
+                "Expand",
+                vec![Some(lifted), Some(target)],
+                vec![expanded],
+            ));
+            let mut node = Node::new(
+                NodeId(2),
+                "ScatterElements",
+                vec![Some(data), Some(expanded), Some(patch)],
+                vec![out],
+            );
+            if !eligible {
+                node.attributes
+                    .insert("reduction".into(), Attribute::String("add".into()));
+            }
+            node
+        };
+        scatter.attributes.insert("axis".into(), Attribute::Int(2));
+        graph.insert_node(scatter);
+        let mut reference = crate::InferenceSession::from_graph(graph.clone()).unwrap();
+        let plugin = crate::PluginExecutionProvider::new(
+            crate::plugin_interop::NativePluginSpec::host(
+                path.clone().into(),
+                None,
+                "mlx_rows",
+                "metal",
+                Default::default(),
+                crate::plugin_interop::PluginPlacement::Exclusive,
+            )
+            .unwrap(),
+            Arc::new(CpuExecutionProvider::new().unwrap()),
+        )
+        .unwrap();
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph, Arc::new(WeightStore::new()))
+            .execution_provider(Arc::new(plugin))
+            .build()
+            .unwrap();
+        let region = session
+            .graph()
+            .nodes()
+            .values()
+            .find(|n| crate::plugin_interop::plugin_shape_graph(n).is_some())
+            .unwrap();
+        assert_eq!(
+            crate::plugin_interop::plugin_supports_host_alias(
+                region,
+                "history",
+                "next",
+                "positions",
+                2,
+                2
+            ),
+            eligible,
+            "gather={gather}"
+        );
+        if !eligible {
+            continue;
+        }
+        let mut state = Tensor::from_f32(&shape, &[9.; 30]).unwrap();
+        let patch =
+            Tensor::from_f32(&rows, &std::array::from_fn::<_, 12, _>(|i| i as f32)).unwrap();
+        let mut run = |state: &mut Tensor, indices: &[i64]| {
+            let slots = Tensor::from_i64(&[1, 2], indices).unwrap();
+            let mut alias = crate::ExternalTensorBinding::alias_host("history", "next", state);
+            // SAFETY: checked the compiled declaration above. Inputs are
+            // disjoint and the only writable store is exclusively borrowed.
+            unsafe {
+                session.run_with_external_tensor_bindings(
+                    crate::RegionInputs::Tensors(&[("positions", &slots), ("patch", &patch)]),
+                    std::slice::from_mut(&mut alias),
+                )
+            }
+        };
+        if !gather {
+            let error = run(&mut state, &[1, 3]).unwrap_err();
+            assert!(
+                error.to_string().contains("contiguous positions"),
+                "{error}"
+            );
+        }
+        assert!(run(&mut state, &[4, 5]).is_err());
+        assert_eq!(state.to_vec_f32(), [9.; 30]);
+        for start in [3, 0] {
+            let indices = [start, start + 1];
+            let slots = Tensor::from_i64(&[1, 2], &indices).unwrap();
+            let expected = reference
+                .run(&[
+                    ("history", &state),
+                    ("positions", &slots),
+                    ("patch", &patch),
+                ])
+                .unwrap();
+            assert!(run(&mut state, &indices).unwrap().0[0].is_none());
+            assert_eq!(state.as_bytes(), expected[0].as_bytes());
+        }
+    }
 }
 
 #[test]
@@ -621,6 +797,27 @@ fn mlx_linear_tensor_scatter_publishes_only_the_aliased_interval() {
         .execution_provider(plugin)
         .build()
         .unwrap();
+    let partition = session
+        .graph()
+        .nodes()
+        .values()
+        .find(|node| crate::plugin_interop::plugin_shape_graph(node).is_some())
+        .unwrap();
+    for (data, out, axis, rows, expected) in [
+        ("data", "present", 2, 2, true),
+        ("updates", "present", 2, 2, false),
+        ("data", "other", 2, 2, false),
+        ("data", "present", 1, 2, false),
+        ("data", "present", 2, 1, false),
+        ("data", "present", 2, 0, false),
+    ] {
+        assert_eq!(
+            crate::plugin_interop::plugin_supports_host_alias(
+                partition, data, out, "start", axis, rows
+            ),
+            expected
+        );
+    }
     let shape = [1, 2, 8, 4];
     let mut expected: Vec<f32> = (0..64).map(|v| v as f32).collect();
     let mut state = Tensor::from_f32(&shape, &expected).unwrap();
@@ -640,7 +837,9 @@ fn mlx_linear_tensor_scatter_publishes_only_the_aliased_interval() {
             )
         }
     };
-    assert!(run(&mut session, &mut state, 7).is_err());
+    for start in [7, i64::MIN, i64::MAX, -1] {
+        assert!(run(&mut session, &mut state, start).is_err());
+    }
     assert_eq!(
         state.as_bytes(),
         Tensor::from_f32(&shape, &expected).unwrap().as_bytes()
@@ -662,6 +861,11 @@ fn mlx_linear_tensor_scatter_publishes_only_the_aliased_interval() {
         .map(|e| e["args"]["delta"].as_u64())
         .collect();
     assert_eq!(output_copies, [Some(64)]);
+    assert!(
+        events
+            .iter()
+            .any(|e| e["name"] == "mlx.write_only_scatter" && e["args"]["bytes"] == 64)
+    );
 }
 
 /// Explicit feature-built fixture API. Ordinary production plugins omit these

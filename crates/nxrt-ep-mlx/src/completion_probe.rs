@@ -126,16 +126,17 @@ pub(crate) unsafe fn inject(
     api: *const ort::OrtApi,
     context: *mut ort::OrtKernelContext,
     stream: &Stream,
+    input_index: usize,
 ) -> Result<(), String> {
     let probe = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let Some(probe) = probe else {
         return Ok(());
     };
     let owner = resources
-        .retain_input_backing(0)?
+        .retain_input_backing(input_index)?
         .ok_or("completion probe needs an explicitly registered original input owner")?;
-    let (shape, dtype) =
-        crate::engine::read_ctx_input_metadata(api, context, 0).map_err(|e| e.to_string())?;
+    let (shape, dtype) = crate::engine::read_ctx_input_metadata(api, context, input_index)
+        .map_err(|e| e.to_string())?;
     let shape = shape
         .into_iter()
         .map(|n| {

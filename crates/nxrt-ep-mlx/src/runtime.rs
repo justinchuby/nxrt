@@ -297,6 +297,15 @@ impl SubgraphComputeInfo {
 pub(crate) unsafe fn semantic_state(
     info: *const ort::OrtNodeComputeInfo,
 ) -> Result<(crate::registry::SemanticState, String), String> {
+    unsafe { with_compiled_plan(info, Plan::semantic_state) }
+}
+
+/// # Safety
+/// The host must retain its live Compile result throughout the query.
+pub(crate) unsafe fn with_compiled_plan<T>(
+    info: *const ort::OrtNodeComputeInfo,
+    query: impl FnOnce(&Plan) -> T,
+) -> Result<T, String> {
     let base = unsafe { info.as_ref() }.ok_or_else(|| "MLX semantic query: compute info is null; pass the live result of this plugin's Compile callback".to_string())?;
     type Compute = unsafe extern "C" fn(
         *mut ort::OrtNodeComputeInfo,
@@ -313,7 +322,7 @@ pub(crate) unsafe fn semantic_state(
     // other providers before interpreting our repr(C) owner following its base.
     let owner = unsafe { &*info.cast::<SubgraphComputeInfo>() };
     let plan = owner.plan.try_lock().map_err(|_| "MLX semantic query: compiled plan is busy or poisoned; query only after Compile and before execution".to_string())?;
-    Ok(plan.semantic_state())
+    Ok(query(&plan))
 }
 
 /// Per-subgraph run ownership and serialization, paired with session-wide completion quarantine.
@@ -640,7 +649,10 @@ unsafe fn compute_body(
         {
             let probe_stream = Stream::retained(stream);
             let outcome = probe_stream.and_then(|stream| {
-                crate::completion_probe::inject(resources, info.ort_api, kctx, &stream)
+                // Fused inputs follow node use order. An index expression
+                // can precede the actual registered state on the boundary.
+                let input_index = plan.row_write.as_ref().map_or(0, |write| write.data_index);
+                crate::completion_probe::inject(resources, info.ort_api, kctx, &stream, input_index)
             });
             if let Err(error) = outcome {
                 return ep_fail_status(api, error);
@@ -650,6 +662,14 @@ unsafe fn compute_body(
         tr.note_thread("mlx.ep.compute");
         let _region = tr.subgraph_region(plan.nodes.len());
         tr.sample_gpu_counters();
+        if let Some(write) = &plan.row_write {
+            // The Native Host context retains every loan through Compute.
+            match write.publish(info.ort_api, kctx) {
+                Ok(true) => return ptr::null_mut(),
+                Ok(false) => {}
+                Err(error) => return ep_fail_status(api, error),
+            }
+        }
         let native_batch_supported = !plan.native_attention_decode
             || crate::compiled::detect_batch_size(info.ort_api, kctx, &plan) == Some(1);
         if plan.compiled.enabled && seq_len == Some(1) && native_batch_supported {
@@ -863,6 +883,22 @@ mod tests {
         unsafe { super::release_node_compute_infos(&mut pointer, 1) };
         let foreign: ort::OrtNodeComputeInfo = unsafe { std::mem::zeroed() };
         assert!(unsafe { super::semantic_state(&foreign) }.is_err());
+        for info in [&foreign as *const _, std::ptr::null()] {
+            // SAFETY: exercise refusal with a foreign base and absent info.
+            assert_eq!(
+                unsafe {
+                    crate::host_alias::nxrt_query_host_alias_v1(
+                        info,
+                        c"past".as_ptr(),
+                        c"present".as_ptr(),
+                        c"slot".as_ptr(),
+                        2,
+                        1,
+                    )
+                },
+                0
+            );
+        }
     }
 
     #[test]
