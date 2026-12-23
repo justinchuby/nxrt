@@ -1997,6 +1997,16 @@ fn mlx_mixed_tensor_scatter_reuses_bound_state() {
         // A second compiled writer must never inherit the primary writer's
         // range permission, even when both contexts use the same provider.
         session.enable_verify_sibling().unwrap();
+        for offset in [0, 8 - rows, 0] {
+            let position = Tensor::from_i64(&[1], &[offset as i64]).unwrap();
+            let feeds = [("data", &state), ("raw", &raw), ("start", &position)];
+            let cpu = reference.run(&feeds).unwrap();
+            let verify = session
+                .run_verify_sibling_with_device_bindings(&feeds, &mut [])
+                .unwrap();
+            assert_eq!(verify[0].as_ref().unwrap().as_bytes(), cpu[0].as_bytes());
+            assert_eq!(verify[1].as_ref().unwrap().as_bytes(), raw.as_bytes());
+        }
         let error = session
             .run_verify_sibling_with_device_bindings(
                 &[("raw", &raw), ("start", &start)],
@@ -2053,7 +2063,8 @@ fn mlx_mixed_tensor_scatter_reuses_bound_state() {
     let mut expected = Vec::new();
     for count in [32, 64] {
         expected.extend([(Some(count), None); 4]);
-        expected.push((None, Some(256)));
+        // One distinct output and three full verification results.
+        expected.extend([(None, Some(256)); 4]);
         expected.extend([(Some(count), None); 2]);
     }
     assert_eq!(bytes, expected);

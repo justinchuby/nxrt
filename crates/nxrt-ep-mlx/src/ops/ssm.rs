@@ -1816,7 +1816,10 @@ fn gated_rms_norm_claim(node: &NodeView) -> ClaimResult {
 pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_keyed(
         OpRegistration {
-            semantic_state: crate::registry::SemanticState::Unknown,
+            // The cache is an explicit input/result. Live indices are read
+            // on each call and the eager copy-out interval is invocation-local.
+            // A bound row writer still needs its own separate authorization.
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: crate::registry::OpDomain::Onnx,
             op_type: "TensorScatter",
             handler: tensor_scatter_op as OpHandler,
