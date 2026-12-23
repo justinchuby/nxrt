@@ -11,7 +11,10 @@ use super::{
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
 use nxrt_mobius::{
-    models::encoder::{BertPretrainingHead, ClassifierActivation, EncoderHead, EncoderPositions},
+    models::encoder::{
+        ClassifierActivation, EncoderHead, EncoderPositions, EncoderPretrainingHead,
+        SentenceObjective,
+    },
     nn::Activation,
 };
 use serde::{Deserialize, de::IgnoredAny};
@@ -351,14 +354,13 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
             encoder.definition(source, dtype, profile.layers, |roles, prefix, embedding| {
                 let pooler = qualified(prefix, CLASSIFIER.transform);
                 if task == EncoderTask::BertPretraining {
-                    return Ok(EncoderHead::BertPretraining(Box::new(
-                        BertPretrainingHead {
-                            masked: profile
-                                .mask_head
-                                .bind_head(roles, source, geometry, embedding, tied, activation)?,
-                            sentence: SENTENCE.bind_head(roles, &pooler, hidden, 2)?,
-                        },
-                    )));
+                    return Ok(EncoderHead::Pretraining(Box::new(EncoderPretrainingHead {
+                        masked: profile
+                            .mask_head
+                            .bind_head(roles, source, geometry, embedding, tied, activation)?,
+                        sentence: SENTENCE.bind_head(roles, &pooler, hidden, 2)?,
+                        objective: SentenceObjective::NextSentence,
+                    })));
                 }
                 if task == EncoderTask::NextSentencePrediction {
                     if has_mlm {

@@ -5,12 +5,15 @@ use super::{
         omit, qualified,
     },
     checkpoint_head,
-    classification::{span_prediction, task_labels},
+    classification::{ClassifierRoles, span_prediction, task_labels, token_classifier},
     masked_lm::MaskedLmRoles,
 };
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
-use nxrt_mobius::{models::encoder::EncoderPositions, nn::Activation};
+use nxrt_mobius::{
+    models::encoder::{ClassifierActivation, EncoderPositions},
+    nn::Activation,
+};
 use serde::{Deserialize, de::IgnoredAny};
 use std::collections::BTreeMap;
 
@@ -54,6 +57,8 @@ struct Config {
     _eos_token_id: Option<IgnoredAny>,
     #[serde(rename = "transformers_version")]
     _transformers_version: Option<IgnoredAny>,
+    #[serde(rename = "problem_type")]
+    _problem_type: Option<IgnoredAny>,
 }
 
 const LAYERS: LayerRoles = LayerRoles {
@@ -75,21 +80,18 @@ const HEAD: MaskedLmRoles = MaskedLmRoles {
     decoder_biases: &["lm_head.bias", "lm_head.decoder.bias"],
 };
 
+const CLASSIFIER: ClassifierRoles = ClassifierRoles {
+    transform: "classifier.dense",
+    output: "classifier.out_proj",
+    activation: ClassifierActivation::Tanh,
+};
+
 pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
     let c: Config = serde_json::from_slice(bytes)
         .context("read MPNet config.json; supply the original data-only MPNet config")?;
     let head = checkpoint_head(c.architectures.as_deref(), "MPNet")?;
-    ensure!(
-        matches!(
-            head,
-            CheckpointHead::Base
-                | CheckpointHead::MaskedLanguage
-                | CheckpointHead::QuestionAnswering
-        ),
-        "MPNet supports feature extraction, masked-language logits and span prediction; use MPNetModel, MPNetForMaskedLM or MPNetForQuestionAnswering"
-    );
     task.validate_checkpoint(head, "MPNet")?;
-    task_labels(head, c.num_labels, c.id2label.as_ref(), c.label2id.as_ref())?;
+    let labels = task_labels(head, c.num_labels, c.id2label.as_ref(), c.label2id.as_ref())?;
     ensure!(
         c.pad_token_id.is_none_or(|id| id == PAD_ID)
             && c.relative_attention_num_buckets
@@ -168,6 +170,15 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                 omit(roles, &format!("{pooler}.bias"), &[hidden])?;
                 if head == CheckpointHead::QuestionAnswering {
                     return span_prediction(roles, hidden, task);
+                }
+                if let Some(labels) = labels {
+                    if head == CheckpointHead::TokenClassification {
+                        return token_classifier(roles, hidden, labels, task);
+                    }
+                    if task == EncoderTask::SequenceClassification {
+                        return CLASSIFIER.bind(roles, CLASSIFIER.transform, hidden, labels);
+                    }
+                    CLASSIFIER.omit(roles, CLASSIFIER.transform, hidden, labels)?;
                 }
                 if task == EncoderTask::MaskedLanguage {
                     HEAD.bind(
