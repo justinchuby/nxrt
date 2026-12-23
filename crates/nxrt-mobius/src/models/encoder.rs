@@ -1,6 +1,10 @@
 //! Shared non-causal bidirectional encoder, T5 encoder-decoder, and masked
 //! diffusion Transformer builders. All weights and geometry arrive as explicit
 //! typed definitions; container frontends supply already interpreted roles.
+mod disentangled;
+
+pub use disentangled::{DisentangledPosition, RelativeProjection};
+
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -83,6 +87,7 @@ pub enum EncoderPosEncoding {
         layout: RotaryLayout,
         rotate_value: bool,
     },
+    Disentangled(Box<DisentangledPosition>),
     SymmetricAlibi {
         max_bias: f32,
     },
@@ -334,6 +339,8 @@ pub struct EncoderDefinition {
     pub token_types: Option<String>,
     pub position_embedding: Option<String>,
     pub embedding_norm: Option<NormSpec>,
+    /// Apply the numeric input mask to normalized embedding rows before the first layer.
+    pub mask_embeddings: bool,
     pub norm_placement: EncoderNormPlacement,
     pub per_layer_input: Option<PerLayerEmbedInput>,
     pub layers: Vec<EncoderLayer>,
@@ -477,6 +484,17 @@ impl NonCausalEncoder {
         let x = self.make_linear(&transform.dense)?.forward(op, x)?;
         let x = transform.activation.forward(op, x)?;
         self.apply_norm(op, &transform.norm, x)
+    }
+
+    fn encoder_attention_output(
+        &self,
+        op: &mut OpBuilder<'_>,
+        layer: &EncoderLayerDefinition,
+        ctx: Value,
+    ) -> Result<Value> {
+        let ctx = op.transpose(&ctx, &[0, 2, 1, 3])?;
+        let ctx = op.reshape_to(&ctx, &[1, -1, (layer.heads * layer.head_width) as i64])?;
+        self.make_linear(&layer.attn_out)?.forward(op, ctx)
     }
 
     fn fourier_layer(
@@ -871,6 +889,15 @@ impl NonCausalEncoder {
             })?
         };
 
+        if self.def.mask_embeddings
+            && let Some(mask) = &attention_mask
+        {
+            let mut op = graph.ops();
+            let mask = op.cast(mask, DataType::Float32)?;
+            let mask = op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[-1])], &[])?;
+            x = op.mul(&x, &mask)?;
+        }
+
         // Optional EmbeddingGemma2 per-layer input projection: [1, seq, n_layer, n_embd_per_layer]
         let per_layer_all = if let Some(ple) = &self.def.per_layer_input {
             let val = graph.ops().with_scope("encoder/per_layer_input", |scope| {
@@ -1020,6 +1047,12 @@ impl NonCausalEncoder {
                     let mut attn_bias: Option<Value> = None;
                     match &layer.positional {
                         EncoderPosEncoding::None => {}
+                        EncoderPosEncoding::Disentangled(spec) => {
+                            let ctx = self.disentangled_context(
+                                ascope, layer, spec, [&q, &k, &v], &positions_1d, padding_mask.as_ref(),
+                            )?;
+                            return self.encoder_attention_output(ascope, layer, ctx);
+                        }
                         EncoderPosEncoding::Rotary {
                             base,
                             scale,
@@ -1182,14 +1215,7 @@ impl NonCausalEncoder {
                             ("scale", Attribute::Float(layer.attention_scale)),
                         ],
                     )?;
-                    let ctx = ascope.onnx(
-                        "Transpose",
-                        &[(&ctx).into()],
-                        &[("perm", Attribute::Ints(vec![0, 2, 1, 3]))],
-                    )?;
-                    let ctx = ascope
-                        .reshape_to(&ctx, &[1, -1, (layer.heads * layer.head_width) as i64])?;
-                    self.make_linear(&layer.attn_out)?.forward(ascope, ctx)
+                    self.encoder_attention_output(ascope, layer, ctx)
                 })?;
 
                 let post_attn = match self.def.norm_placement {

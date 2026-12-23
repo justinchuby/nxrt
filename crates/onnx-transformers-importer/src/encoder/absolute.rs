@@ -189,24 +189,12 @@ impl AbsoluteEncoder {
                 &[self.positions, embedding_width],
             )?)
         };
-        let position_ids = key("embeddings.position_ids");
-        if let Some(tensor) = roles.source.remove(position_ids.as_str()) {
-            ensure!(
-                tensor.dtype == DataType::Int64 && tensor.shape == [1, self.positions],
-                "legacy position buffer {position_ids:?} must have original Int64 shape [1, {}]; restore the checkpoint's canonical buffer",
-                self.positions
-            );
-            let bytes = set.tensor_bytes(&position_ids).ok_or_else(|| {
-                anyhow::anyhow!("missing mapped bytes for {position_ids:?}; restore the checkpoint's original position buffer")
-            })?;
-            ensure!(
-                bytes
-                    .chunks_exact(8)
-                    .enumerate()
-                    .all(|(i, value)| value == (i as i64).to_le_bytes()),
-                "legacy position buffer {position_ids:?} is not the canonical sequence; restore the original positions"
-            );
-        }
+        omit_position_ids(
+            &mut roles,
+            set,
+            &key("embeddings.position_ids"),
+            self.positions,
+        )?;
         let positional = match &self.position_encoding {
             PositionEncoding::Learned => EncoderPosEncoding::None,
             PositionEncoding::LearnedWithRelativeBias(bias) => {
@@ -366,6 +354,7 @@ impl AbsoluteEncoder {
             token_types,
             position_embedding: position,
             embedding_norm,
+            mask_embeddings: false,
             norm_placement: if pre_norm {
                 EncoderNormPlacement::PreNorm
             } else {
@@ -399,4 +388,29 @@ pub(super) fn qualified(prefix: &str, role: &str) -> String {
 
 pub(super) fn omit(roles: &mut Roles<'_>, name: &str, shape: &[usize]) -> Result<()> {
     roles.omit(name, shape)
+}
+
+pub(super) fn omit_position_ids(
+    roles: &mut Roles<'_>,
+    source: &AdmittedSafeTensors,
+    name: &str,
+    positions: usize,
+) -> Result<()> {
+    if let Some(tensor) = roles.source.remove(name) {
+        ensure!(
+            tensor.dtype == DataType::Int64 && tensor.shape == [1, positions],
+            "legacy position buffer {name:?} must have original Int64 shape [1, {positions}]; restore the checkpoint's canonical buffer"
+        );
+        let bytes = source.tensor_bytes(name).ok_or_else(|| {
+            anyhow::anyhow!("missing mapped bytes for {name:?}; restore the checkpoint's original position buffer")
+        })?;
+        ensure!(
+            bytes
+                .chunks_exact(8)
+                .enumerate()
+                .all(|(i, value)| value == (i as i64).to_le_bytes()),
+            "legacy position buffer {name:?} is not the canonical sequence; restore the original positions"
+        );
+    }
+    Ok(())
 }
