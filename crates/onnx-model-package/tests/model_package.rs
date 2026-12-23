@@ -133,7 +133,8 @@ fn scratch(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    dir
+    // Bazel supplies a relative path. Symlink targets must resolve from the link's parent.
+    dir.canonicalize().unwrap()
 }
 
 fn write(path: &Path, contents: &str) {
@@ -540,4 +541,50 @@ fn prepared_plans_require_exact_targets_and_independent_host_approval() {
         index.load_prepared(&target, 4, verify).unwrap(),
         PreparedSelection::Absent
     );
+}
+
+// Opt in to the disk cost and the independent reader dependency. Unlike a
+// forced ZIP64 header on a tiny member this exercises both 64-bit sizes and
+// a second local header beyond 4 GiB.
+#[test]
+#[ignore = "requires Python 3 and >4 GiB free scratch space"]
+fn zip64_large_payload_and_offset_interoperate() {
+    use onnx_model_package::archive::{Limits, PackageArchive, PackageWriter};
+    use std::io::{self, Read};
+    const LEN: u64 = (1 << 32) + 33;
+    let path = scratch("large-offset").join("large.nxpkg");
+    let file = fs::File::create_new(&path).unwrap();
+    let source = io::repeat(0).take(LEN - 3).chain(&b"end"[..]);
+    let file = PackageWriter::new(file)
+        .add_file("a.bin", LEN, source)
+        .unwrap()
+        .add_file("b.bin", 4, &b"next"[..])
+        .unwrap()
+        .finish()
+        .unwrap();
+    drop(file);
+    let mut pkg = PackageArchive::open(fs::File::open(&path).unwrap(), Limits::default()).unwrap();
+    let mut end = [0; 3];
+    pkg.read_range_unverified("a.bin", LEN - 3, &mut end)
+        .unwrap();
+    assert_eq!(&end, b"end");
+    assert!(pkg.stored_range_unverified("b.bin", 0..4).unwrap().start > LEN);
+    assert_eq!(pkg.read("b.bin", 4).unwrap(), b"next");
+    drop(pkg);
+    let status = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    assert z.getinfo('a.bin').file_size == 2**32 + 33
+    assert z.getinfo('b.bin').header_offset > 2**32
+    assert z.read('b.bin') == b'next'
+    assert z.testzip() is None
+"#,
+        )
+        .arg(&path)
+        .status();
+    fs::remove_file(path).unwrap();
+    assert!(status.unwrap().success());
 }
