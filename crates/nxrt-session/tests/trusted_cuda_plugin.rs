@@ -757,7 +757,7 @@ fn check_configured_fixed_pair_replay(
     };
     let source = authored(0, false);
     let ledger = new_ledger();
-    let gpu = build(source.clone(), true, ledger.clone())?;
+    let mut gpu = build(source.clone(), true, ledger.clone())?;
     assert!(gpu.execution_provider_fallback_report().is_none());
     assert_eq!(gpu.graph().num_nodes(), 1);
     let artifact = gpu
@@ -819,6 +819,7 @@ fn check_configured_fixed_pair_replay(
     // Provisional writes use different values from the final run. Keep
     // one row, replace its successor, then reset on the same recorded plan.
     let provisional = storage == FixedReplayStorage::Append;
+    let mut session_checks = Vec::new();
     let prefix = if provisional { &[2, 2, 1][..] } else { &[] };
     let widths = [prefix, widths].concat();
     let mut past = 0;
@@ -1021,6 +1022,9 @@ fn check_configured_fixed_pair_replay(
                 prior_binding = Some(ids);
             }
         }
+        if step < prefix.len() {
+            session_checks.push((uk, uv, q, position, values.to_vec()));
+        }
         pk = want.remove(0);
         pv = want.remove(0);
         if live == capacity {
@@ -1131,6 +1135,29 @@ fn check_configured_fixed_pair_replay(
         );
     }
     drop(invocation);
+    if provisional {
+        // Exercise the same compiled CUDA writer via the session publication
+        // boundary after retiring the direct replay and its captures.
+        let y = out_slot("y");
+        let mut lane = gpu
+            .execution_lane()
+            .bind_fixed_append([("pk", "nk"), ("pv", "nv")], 2)?;
+        for (step, (uk, uv, q, position, expected)) in session_checks.into_iter().enumerate() {
+            if step == 2 {
+                lane.truncate(1)?;
+            }
+            let actual = lane.run(nxrt_session::RegionInputs::Tensors(&[
+                ("q", &q),
+                ("uv", &uv),
+                ("uk", &uk),
+                ("position_ids", &position),
+            ]))?;
+            assert_eq!(actual.iter().flatten().count(), 1);
+            let result = actual[y].as_ref().unwrap();
+            assert_eq!(result.shape, q.shape);
+            assert_eq!(result.as_bytes(), expected);
+        }
+    }
     drop(gpu);
     assert_eq!(
         ledger.used(Tier::Device),

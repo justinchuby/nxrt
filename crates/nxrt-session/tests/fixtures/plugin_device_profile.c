@@ -15,6 +15,13 @@ static size_t resident_calls;
 static size_t resident_uploads, resident_readbacks;
 static size_t stream_creations;
 static size_t retained_allocations;
+static size_t append_allocations, append_upload_bytes, append_download_bytes;
+void fixture_append_stats(size_t *counts) {
+    counts[0] = append_allocations;
+    counts[1] = append_upload_bytes;
+    counts[2] = append_download_bytes;
+    counts[3] = staged_compute_calls;
+}
 
 size_t fixture_device_stream_creations(void) { return stream_creations; }
 
@@ -52,7 +59,7 @@ static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
     if (mode == 18) current->pending = NULL;
     return NULL;
 }
-static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 18; }
+static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 18 || mode == 19; }
 static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *device,
                                 const OrtKeyValuePairs *options, OrtSyncStreamImpl **out) {
     if (mode == 11 && retained_allocations)
@@ -94,18 +101,18 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     OrtStatus *status = api->Graph_GetNumNodes(graph, &count);
     if (status)
         return status;
-    if (mode == 17 ? count > 4 : count != (mode == 10 ? 4 : 2))
+    if ((mode == 17 || mode == 19) ? count > 4 : count != (mode == 10 ? 4 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture received the wrong graph node count");
     if (mode == 13)
         CHECK(check_model_path(graph, 1));
     status = api->Graph_GetNodes(graph, nodes, count);
     if (status)
         return status;
-    if (mode == 17) {
+    if (mode == 17 || mode == 19) {
         for (size_t i = 0; i < count; ++i) {
             const char *op = NULL;
             CHECK(api->Node_GetOperatorType(nodes[i], &op));
-            if (!strcmp(op, "Add"))
+            if (!strcmp(op, mode == 19 ? "TestAppend" : "Add"))
                 return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, &nodes[i], 1, NULL);
         }
         return NULL;
@@ -140,6 +147,48 @@ static void submit_pair(const struct PairCall *call) {
 }
 
 static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContext *context) {
+    if (mode == 19) {
+        const void *src[6];
+        void *dst[3];
+        void *stream;
+        const int64_t cache[] = {1, 1, 4, 1};
+        size_t bytes[6];
+        CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
+        for (size_t i = 0; i < 6; i++) {
+            const OrtValue *input;
+            CHECK(api->KernelContext_GetInput(context, i, &input));
+            CHECK(api->GetTensorData(input, &src[i]));
+            CHECK(api->GetTensorSizeInBytes(input, &bytes[i]));
+        }
+        size_t rows = bytes[5] / sizeof(int64_t);
+        if (!rows || rows > 2 || bytes[0] != 8 || bytes[1] != 8 ||
+            bytes[2] != rows * 2 || bytes[3] != rows * 2 || bytes[4] != rows * 4)
+            return api->CreateStatus(ORT_FAIL, "unexpected append geometry");
+        const int64_t row[] = {1, 1, (int64_t)rows, 1};
+        for (size_t i = 0; i < 3; i++) {
+            OrtValue *output;
+            CHECK(api->KernelContext_GetOutput(context, i, i == 2 ? row : cache, 4, &output));
+            CHECK(api->GetTensorMutableData(output, &dst[i]));
+        }
+        const int64_t *positions = src[5];
+        if (!stream || src[0] != dst[0] || src[1] != dst[1])
+            return api->CreateStatus(ORT_FAIL, "fixture expected private in-place append");
+        // Treat fp16 payloads as tags to detect stale rows.
+        for (size_t r = 0; r < rows; r++) {
+            int64_t pos = positions[r];
+            if (pos < 0 || pos >= 4) return api->CreateStatus(ORT_FAIL, "invalid position");
+            float sum = ((const float *)src[4])[r];
+            for (size_t i = 0; i < 2; i++) {
+                uint16_t *bank = dst[i];
+                bank[pos] = ((const uint16_t *)src[i + 2])[r];
+                for (int64_t j = 0; j <= pos; j++) sum += bank[j];
+            }
+            ((float *)dst[2])[r] = sum;
+        }
+        ((struct ResidentStream *)stream)->pending = dst[2];
+        ++staged_compute_calls;
+        return NULL;
+    }
     if (mode == 18) {
         // Two Add nodes. Finish the second output only at the stream fence.
         if (!pair_feed && copies != 2)
@@ -166,7 +215,7 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
             submit_pair(&call);
         return NULL;
     }
-    if (mode == 17) {
+    if (mode == 17 || mode == 19) {
         const OrtValue *input;
         const void *a, *b;
         OrtValue *output;
@@ -466,7 +515,7 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
     OrtStatus *status = api->Graph_GetNumNodes(graphs[0], &nodes);
     if (status)
         return status;
-    if (nodes != (mode == 10 ? 4 : (mode == 6 || mode == 17) ? 1 : 2))
+    if (nodes != (mode == 10 ? 4 : (mode == 6 || mode == 17 || mode == 19) ? 1 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture compiled region had the wrong node count");
     if (mode == 13)
         CHECK(check_model_path(graphs[0], 0));
@@ -545,6 +594,22 @@ static void release_infos(OrtEp *ep, OrtNodeComputeInfo **infos, size_t count) {
             ++batch_releases;
         }
     }
+}
+
+struct FixedPorts { size_t key_update, value_update, query, positions, output; };
+uint8_t nxrt_query_retained_fixed_pair_device_v1(const OrtNodeComputeInfo *actual,
+    const NxrtDeviceReplayStatePair *pairs, size_t count, struct FixedPorts *ports) {
+    if (mode != 19 || actual != &info || count != 2 ||
+        pairs[0].past != 0 || pairs[0].present != 0 ||
+        pairs[1].past != 1 || pairs[1].present != 1) return 0;
+    *ports = (struct FixedPorts){2, 3, 4, 5, 2};
+    return 1;
+}
+uint8_t nxrt_query_device_append_v1(const OrtNodeComputeInfo *actual,
+    const NxrtDeviceReplayStatePair *pairs, size_t count, size_t positions, uint32_t axis) {
+    struct FixedPorts ports;
+    return positions == 5 && axis == 2 &&
+        nxrt_query_retained_fixed_pair_device_v1(actual, pairs, count, &ports);
 }
 
 static int32_t semantic(const OrtNodeComputeInfo *actual, uint32_t *kind, char *error, size_t len) {
@@ -627,16 +692,47 @@ static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *cons
 
 static void release_ep(OrtEpFactory *factory, OrtEp *ep) {}
 
+// Test-only mirror of the Native governed callback table.
+struct Governance {
+    uint32_t ordinal;
+    const void *context;
+    void (*retain)(const void *);
+    void (*release)(const void *);
+    uint32_t (*reserve)(const void *, uint64_t, uint32_t, uint8_t, void **);
+    uint32_t (*resize)(void *, uint64_t, uint8_t);
+    void (*drop_lease)(void *);
+    uint64_t (*stat)(const void *, uint8_t);
+};
+struct GovernedFactory { OrtEpFactory api; struct Governance governor; };
 struct Allocator {
     OrtAllocator api;
     const OrtMemoryInfo *memory;
+    const struct Governance *governor;
 };
 static void *alloc(OrtAllocator *allocator, size_t size) {
+    const struct Governance *g = ((struct Allocator *)allocator)->governor;
+    if (g) {
+        if (size > SIZE_MAX - sizeof(void *)) return NULL;
+        void **block = malloc(size + sizeof(void *));
+        if (!block || g->reserve(g->context, size, 3, 0, block)) {
+            free(block);
+            return NULL;
+        }
+        ++append_allocations;
+        return block + 1;
+    }
     void *data = malloc(size);
     if (data && mode == 11) ++retained_allocations;
     return data;
 }
 static void dealloc(OrtAllocator *allocator, void *data) {
+    const struct Governance *g = ((struct Allocator *)allocator)->governor;
+    if (data && g) {
+        void **block = (void **)data - 1;
+        g->drop_lease(*block);
+        free(block);
+        return;
+    }
     if (data && mode == 11) --retained_allocations;
     free(data);
 }
@@ -650,6 +746,7 @@ static OrtStatus *create_allocator(OrtEpFactory *factory, const OrtMemoryInfo *i
         return api->CreateStatus(ORT_FAIL, "fixture allocator allocation failed");
     *allocator = (struct Allocator){{.version = ORT_API_VERSION, .Alloc = alloc,
                                      .Free = dealloc, .Info = memory}, info};
+    if (mode == 19) allocator->governor = &((struct GovernedFactory *)factory)->governor;
     *out = &allocator->api;
     return NULL;
 }
@@ -659,7 +756,7 @@ static bool can_copy(const OrtDataTransferImpl *transfer, const OrtMemoryDevice 
                      const OrtMemoryDevice *dst) { return true; }
 static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtValue **dst,
                        OrtSyncStream **streams, size_t count) {
-    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && mode != 9 && mode != 10 && mode != 11 && streams != NULL))
+    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && mode != 9 && mode != 10 && mode != 11 && mode != 19 && streams != NULL))
         return api->CreateStatus(ORT_FAIL, "expected one synchronous boundary copy");
     if (mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10) {
         if (streams && *streams)
@@ -672,8 +769,12 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
     CHECK(api->GetTensorData(src[0], &from));
     CHECK(api->GetTensorMutableData(dst[0], &to));
     size_t bytes = sizeof(float) * (mode == 1 ? 2 : 1);
-    if (mode == 5 || mode == 6 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11)
+    if (mode == 5 || mode == 6 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 19)
         CHECK(api->GetTensorSizeInBytes(src[0], &bytes));
+    if (mode == 19) {
+        if (streams && *streams) append_upload_bytes += bytes;
+        else append_download_bytes += bytes;
+    }
     memcpy(to, from, bytes);
     ++copies;
     return NULL;
@@ -763,7 +864,28 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
     return NULL;
 }
 
+OrtStatus *nxrt_ep_create_governed_factory_v1(const struct Governance *g, const char *name,
+                                            const OrtApiBase *base, OrtEpFactory **out) {
+    OrtEpFactory *standard = NULL;
+    size_t count = 0;
+    CHECK(CreateEpFactories(name, base, NULL, &standard, 1, &count));
+    if (!g || g->ordinal != 7 || !name || strcmp(name, "fixed-append") || count != 1)
+        return api->CreateStatus(ORT_FAIL, "expected governed append fixture");
+    struct GovernedFactory *factory = malloc(sizeof(*factory));
+    if (!factory) return api->CreateStatus(ORT_FAIL, "fixture factory allocation failed");
+    mode = 19;
+    g->retain(g->context);
+    *factory = (struct GovernedFactory){*standard, *g};
+    *out = &factory->api;
+    return NULL;
+}
+
 OrtStatus *ReleaseEpFactory(OrtEpFactory *factory) {
+    if (mode == 19) {
+        struct GovernedFactory *owned = (struct GovernedFactory *)factory;
+        owned->governor.release(owned->governor.context);
+        free(owned);
+    }
     if (custom_domain) {
         api->ReleaseCustomOpDomain(custom_domain);
         custom_domain = NULL;

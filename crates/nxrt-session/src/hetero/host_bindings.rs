@@ -4,12 +4,12 @@ use super::*;
 use crate::{DeviceBindingOutputs, DeviceBindingTransferStats, ExternalTensorBinding};
 
 #[derive(Default)]
-pub(super) struct HostPorts {
+pub(super) struct BoundaryPorts {
     inputs: HashMap<String, (ValueId, usize)>,
     outputs: HashMap<String, (ValueId, usize)>,
 }
 
-impl HostPorts {
+impl BoundaryPorts {
     fn index(graph: &Graph, parts: &[PartitionExecutor]) -> Self {
         let mut ports = Self::default();
         let mut shared = HashSet::new();
@@ -44,7 +44,7 @@ impl HostPorts {
         ports
     }
 
-    fn route(
+    pub(super) fn route(
         &self,
         input: Option<&str>,
         output: &str,
@@ -72,7 +72,7 @@ impl HostPorts {
 fn unsupported(reason: String) -> SessionError {
     SessionError::UnsupportedModel {
         reason: format!(
-            "mixed Host binding rejected: {reason}; supply distinct ordinary tensors or use a single compatible region"
+            "mixed region binding rejected: {reason}; supply distinct ordinary tensors or use a single compatible region"
         ),
     }
 }
@@ -103,9 +103,9 @@ impl HeterogeneousExecutor {
         Ok(())
     }
 
-    fn host_ports(&self) -> &HostPorts {
-        self.host_ports
-            .get_or_init(|| HostPorts::index(&self.graph, &self.partitions))
+    pub(super) fn boundary_ports(&self) -> &BoundaryPorts {
+        self.boundary_ports
+            .get_or_init(|| BoundaryPorts::index(&self.graph, &self.partitions))
     }
 
     pub(crate) fn host_alias_writer(
@@ -115,7 +115,8 @@ impl HeterogeneousExecutor {
         slot: &str,
     ) -> Option<&nxrt_ir::Node> {
         self.require_host_schedule().ok()?;
-        let (region, Some(past), out) = self.host_ports().route(Some(input), output).ok()? else {
+        let (region, Some(past), out) = self.boundary_ports().route(Some(input), output).ok()?
+        else {
             return None;
         };
         let part = &self.partitions[region];
@@ -151,7 +152,7 @@ impl HeterogeneousExecutor {
         self.require_host_schedule()?;
         let mut plan = HostBindings::default();
         let mut past = HashSet::new();
-        let ports = self.host_ports();
+        let ports = self.boundary_ports();
         for (index, binding) in external.iter_mut().enumerate() {
             let (input, output) = binding.host_ports().ok_or_else(|| {
                 unsupported(format!(
@@ -203,6 +204,7 @@ impl HeterogeneousExecutor {
             inputs,
             &mut DeviceLane::default(),
             Publication::Bound(&mut plan, &mut outputs),
+            None,
         )?;
         let mut stats = vec![DeviceBindingTransferStats::default(); external.len()];
         for group in plan.regions.values() {
