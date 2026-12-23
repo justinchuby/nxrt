@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Offer opt-in operation recovery to serving owners. Pair a bounded result reference with the exact state reservation, and keep transport acknowledgements, durable journals and retry policy with the caller.
 - Finalize caller-owned generation data at the exact accepted paged cut. Keep the sampling decision outside replay and publish it together with KV and recurrent state under the original ticket.
 - Stage private appends for a proven KV row region and submit frozen replica views through a caller-placed tensor session. Return publication rights only after synchronous reader completion.
 - Keep persistent replica bindings private to one selected reader. Bound the payload before allocation, invalidate partial uploads and complete the context download before returning publication rights.
