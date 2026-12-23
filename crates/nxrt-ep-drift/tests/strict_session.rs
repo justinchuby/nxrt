@@ -18574,6 +18574,12 @@ fn check_narrow_resize(
     Ok(())
 }
 
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_upsample() -> anyhow::Result<()> {
+    check_upsample(strict_test_builder()?)
+}
+
 fn check_upsample(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let input = Tensor::from_f32(&[1, 1, 2, 2], &[0.0, 2.0, 4.0, 6.0])?;
     for (opset, mode) in [(1, "bilinear"), (7, "linear"), (9, "nearest")] {

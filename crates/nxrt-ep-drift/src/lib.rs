@@ -1037,6 +1037,15 @@ fn accepts_specialized_gguf(is_metal: bool, specialized: &Node, dtypes: &[DataTy
     false
 }
 
+// These two source forms are normalized by the existing sampling and
+// evaluation parsers. Converting their attributes to extra tensor inputs
+// would change the call signature. In particular, generic Resize permits
+// downsampling, which must still fail for an Upsample scales input.
+fn direct_port_conversion(node: &Node, opset: u64) -> bool {
+    (node.is_default_domain() && node.op_type == "Upsample" && (1..=9).contains(&opset))
+        || dropout::Dropout::legacy_identity(node, opset)
+}
+
 fn batch_specializable(node: &Node, opset: u64) -> bool {
     node.is_default_domain()
         && (matches!(
@@ -1249,6 +1258,13 @@ impl ExecutionProvider for DriftProvider {
         &self,
         source: &nxrt_ir::Graph,
     ) -> nxrt_ir::graph_rewrite::Result<Option<nxrt_ir::Graph>> {
+        if source
+            .nodes()
+            .values()
+            .any(|node| direct_port_conversion(node, source.effective_opset(node).unwrap_or(0)))
+        {
+            return Ok(None);
+        }
         nxrt_ep_ops::optimize::lower_closed_region(source, self.name())
     }
 
@@ -1344,13 +1360,15 @@ impl ExecutionProvider for DriftProvider {
         dtypes: &[DataType],
         _layouts: &[TensorLayout],
     ) -> KernelMatch {
-        if let Some(matched) = route(
-            node,
-            opset,
-            self.name(),
-            |node, opset| self.supports_op(node, opset, shapes, dtypes, _layouts),
-            KernelMatch::unsupported,
-        ) {
+        if !direct_port_conversion(node, opset)
+            && let Some(matched) = route(
+                node,
+                opset,
+                self.name(),
+                |node, opset| self.supports_op(node, opset, shapes, dtypes, _layouts),
+                KernelMatch::unsupported,
+            )
+        {
             return matched;
         }
         let host_bytes = constant_bytes(node, opset).or_else(|| {
@@ -2172,13 +2190,15 @@ impl ExecutionProvider for DriftProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
-        if let Some(kernel) = route(
-            node,
-            opset,
-            self.name(),
-            |node, opset| self.get_kernel(node, shapes, opset),
-            |reason| Err(EpError::KernelFailed(reason)),
-        ) {
+        if !direct_port_conversion(node, opset)
+            && let Some(kernel) = route(
+                node,
+                opset,
+                self.name(),
+                |node, opset| self.get_kernel(node, shapes, opset),
+                |reason| Err(EpError::KernelFailed(reason)),
+            )
+        {
             return kernel;
         }
         if let Some(arithmetic) = bitwise::word_arithmetic(node, opset) {
