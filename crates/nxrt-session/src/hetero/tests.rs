@@ -1389,6 +1389,104 @@ fn exclusive_host_placement_uses_declared_regions_without_leaf_admission() {
 }
 
 #[test]
+fn exclusive_host_placement_applies_a_phase_pin_without_splitting_an_offer() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let nodes = graph.topological_order().unwrap();
+    let weights = weights();
+    let compiler = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let control = PlacementControl::new()
+        .require_exclusive(EpId(1))
+        .phase_override(
+            crate::PhaseKind::General,
+            crate::PhasePlacementOverride {
+                pinned_regions: vec![(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(1))],
+                ..Default::default()
+            },
+        );
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(cpu_slot(0).provider).then(compiler),
+        )
+        .placement_control(control)
+        .build()
+        .unwrap();
+    let plan = session.placement_plan().unwrap();
+    let [region] = plan.heterogeneous.partitions.as_slice() else {
+        panic!("a pin to the exclusive provider must not split its complete offer");
+    };
+    assert_eq!(region.ep, EpId(1));
+    assert_eq!(region.nodes, nodes);
+    assert!(matches!(
+        region.execution,
+        PartitionExecution::CompiledHost(_)
+    ));
+    assert!(matches!(
+        &plan.partitions[0].rationale,
+        crate::PlacementRationale::PinnedByCaller { selector } if selector == "Nodes(1 nodes)"
+    ));
+    assert!(plan.partitions[0].estimated_compute_cost.is_none());
+
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
+}
+
+#[test]
+fn exclusive_host_placement_checks_pins_before_trying_an_incomplete_cover() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let [neg, relu] = graph.topological_order().unwrap().try_into().unwrap();
+    let node = graph.node(neg);
+    let queries = ModelPathLog::default();
+    let mut provider = AcceleratorEp::new(vec!["Neg", "Relu"]);
+    provider.device = DeviceId::cpu();
+    provider.host_model_paths = Some(queries.clone());
+    provider.host_offers = Some(vec![SourceRegionClaim {
+        node_ids: vec![neg],
+        input_values: node.input_values().collect(),
+        output_values: node.output_values().collect(),
+        lowered_work: None,
+    }]);
+    let providers =
+        crate::ExecutionProviderOrder::new(cpu_slot(0).provider).then(Arc::new(provider));
+    let build = |node, ep| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights())
+            .execution_providers(providers.clone())
+            .placement_control(
+                PlacementControl::new()
+                    .require_exclusive(EpId(1))
+                    .pin_region(crate::RegionSelector::Nodes([node].into()), ep),
+            )
+            .build()
+    };
+    for (node, ep, reason) in [
+        (NodeId(relu.0 + 1), EpId(1), "stale or missing node"),
+        (neg, EpId(0), "while require_exclusive demands EpId(1)"),
+    ] {
+        let error = build(node, ep)
+            .err()
+            .expect("an invalid pin must not reach offer discovery");
+        assert!(error.to_string().contains(reason), "{error}");
+        assert!(queries.lock().unwrap().is_empty());
+    }
+
+    let mut session = build(neg, EpId(1)).unwrap();
+    assert_eq!(queries.lock().unwrap().len(), 1);
+    let plan = session.placement_plan().unwrap();
+    assert!(!plan.heterogeneous.is_compiled_host_cover());
+    assert_eq!(plan.heterogeneous.node_placement[&neg], EpId(1));
+    assert_eq!(plan.heterogeneous.node_placement[&relu], EpId(1));
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
+}
+
+#[test]
 fn exclusive_host_placement_preserves_export_and_reports_selected_compile_failure() {
     let graph = build_chain(&["Relu"]);
     for handles_ep_context in [true, false] {
