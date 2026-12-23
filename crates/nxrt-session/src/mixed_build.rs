@@ -334,16 +334,23 @@ pub(super) fn build_child(
     )
 }
 
+pub(super) fn prepare_for_placement(
+    graph: &mut Graph,
+    fallback: Option<&Arc<dyn ExecutionProvider>>,
+) -> Result<()> {
+    if let Some(fallback) = fallback {
+        validate_cpu_fallback(fallback.as_ref())?;
+    }
+    Ok(prepare_execution(graph)?)
+}
+
 pub(super) fn build_with_placement(
     mut graph: Graph,
     weights: Arc<WeightStore>,
     ep: Arc<dyn ExecutionProvider>,
     mut environment: SessionBuildEnvironment,
 ) -> Result<SessionPlan> {
-    if let Some(fallback) = &environment.selected.fallback_ep {
-        validate_cpu_fallback(fallback.as_ref())?;
-    }
-    prepare_execution(&mut graph)?;
+    prepare_for_placement(&mut graph, environment.selected.fallback_ep.as_ref())?;
     if ep.requires_exclusive_graph_claim()
         || matches!(environment.placement_mode.selection, Selection::Assigned(_))
     {

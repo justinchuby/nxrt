@@ -1601,7 +1601,6 @@ impl SessionBuilder {
             && self.cpu_fallback_provider.is_none()
             && self.sibling_storage.is_none()
             && self.weight_sharing_group.is_none()
-            && self.placement_control.is_none()
             && sources.is_none_or(|sources| sources.is_empty());
 
         let target_is_gpu = match &self.execution_policy {

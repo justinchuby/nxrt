@@ -72,6 +72,7 @@ struct AcceleratorEp {
     automatic_host_fallback: Option<Arc<dyn ExecutionProvider>>,
     host_root_probes: Option<Arc<AtomicUsize>>,
     host_root_rewrite_limits: Mutex<Vec<(bool, bool)>>,
+    host_root_output_arities: Mutex<Vec<Vec<usize>>>,
     host_root_failure: Option<&'static str>,
     host_root_drop_resources: bool,
     host_root_input_graph: Option<Arc<Graph>>,
@@ -109,6 +110,7 @@ impl AcceleratorEp {
             automatic_host_fallback: None,
             host_root_probes: None,
             host_root_rewrite_limits: Mutex::default(),
+            host_root_output_arities: Mutex::default(),
             host_root_failure: None,
             host_root_drop_resources: false,
             host_root_input_graph: None,
@@ -186,6 +188,13 @@ impl ExecutionProvider for AcceleratorEp {
             .lock()
             .unwrap()
             .push((context.required_only(), context.folding_only()));
+        self.host_root_output_arities.lock().unwrap().push(
+            graph
+                .nodes()
+                .values()
+                .map(|node| node.outputs().len())
+                .collect(),
+        );
         if !graph
             .nodes()
             .values()
@@ -1247,6 +1256,168 @@ fn selected_host_root_uses_provider_offer_without_concrete_type_dispatch() {
     };
     assert!(error.to_string().contains("test root compilation failed"));
     assert_eq!(probes.load(Ordering::Relaxed), 5);
+}
+
+#[test]
+fn explicit_host_placement_probes_only_the_assigned_root() {
+    let graph = build_chain(&["Relu"]);
+    let node = graph.nodes().keys().next().unwrap();
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    for (decline, fail_compile) in [(false, false), (true, false), (false, true)] {
+        let unused_probes = Arc::new(AtomicUsize::new(0));
+        let mut unused = AcceleratorEp::new(vec!["Relu"]);
+        unused.device = DeviceId::cpu();
+        unused.host_root_probes = Some(unused_probes.clone());
+        unused.host_root_failure = Some("unassigned Host root was probed");
+        unused.unavailable_kernel = true;
+
+        let chosen_probes = Arc::new(AtomicUsize::new(0));
+        let mut chosen = AcceleratorEp::new(if decline { vec![] } else { vec!["Relu"] });
+        if decline {
+            chosen.claim_only.push("Relu");
+        }
+        chosen.device = DeviceId::cpu();
+        chosen.host_root_probes = Some(chosen_probes.clone());
+        chosen.host_root_failure = fail_compile.then_some("assigned Host root failed to compile");
+        let result = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(Arc::new(unused)).then(Arc::new(chosen)),
+            )
+            .placement_control(PlacementControl::new().require_exclusive(EpId(1)))
+            .build();
+        assert_eq!(unused_probes.load(Ordering::Relaxed), 0);
+        assert_eq!(chosen_probes.load(Ordering::Relaxed), 1);
+        if fail_compile {
+            let error = result.err().expect("an accepted failure must be terminal");
+            assert!(
+                error
+                    .to_string()
+                    .contains("assigned Host root failed to compile"),
+                "{error}"
+            );
+            continue;
+        }
+        let mut session = result.unwrap();
+        assert_eq!(session.exec.adopted_native_host_program(), !decline);
+        assert_eq!(
+            session
+                .placement_plan()
+                .unwrap()
+                .heterogeneous
+                .node_placement[&node],
+            EpId(1)
+        );
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [0., 2., 0., 4.]
+        );
+    }
+}
+
+#[test]
+fn forwarding_only_placement_does_not_probe_an_unassigned_root() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let value = graph.create_named_value("x", DataType::Float32, static_shape([1]));
+    graph.add_input(value);
+    graph.add_output(value);
+    let probes = Arc::new(AtomicUsize::new(0));
+    let mut excluded = AcceleratorEp::new(vec![]);
+    excluded.device = DeviceId::cpu();
+    excluded.host_root_probes = Some(probes.clone());
+    excluded.host_root_failure = Some("a forwarding-only plan did not assign this provider");
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, weights())
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(Arc::new(excluded)).then(cpu_slot(1).provider),
+        )
+        .placement_control(PlacementControl::new().exclude_ep(EpId(0)))
+        .build()
+        .unwrap();
+    assert!(
+        session
+            .placement_plan()
+            .unwrap()
+            .heterogeneous
+            .node_placement
+            .is_empty()
+    );
+    assert_eq!(probes.load(Ordering::Relaxed), 0);
+    let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+    assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [3.]);
+}
+
+#[test]
+fn assigned_host_root_prepares_the_expanded_plan_without_changing_it() {
+    let mut graph = build_chain(&["DropBody"]);
+    graph.set_opset_import("custom.domain", 1);
+    let call = graph.nodes().keys().next().unwrap();
+    graph.node_mut(call).set_domain("custom.domain");
+    let mut body = build_chain(&["Dropout"]);
+    let dropout = body.nodes().keys().next().unwrap();
+    body.set_node_outputs(dropout, vec![Some(body.outputs()[0]), None]);
+    let function = ModelFunction {
+        declaration: onnx::FunctionProto {
+            domain: "custom.domain".into(),
+            name: "DropBody".into(),
+            input: vec!["x".into()],
+            output: vec!["t0".into()],
+            opset_import: vec![onnx::OperatorSetIdProto {
+                domain: String::new(),
+                version: 17,
+            }],
+            ..Default::default()
+        },
+        body,
+    };
+    graph.model_functions.insert(function.key(), function);
+    let mut provider = AcceleratorEp::new(vec!["Dropout"]);
+    provider.device = DeviceId::cpu();
+    provider.host_root_probes = Some(Arc::new(AtomicUsize::new(0)));
+    let provider = Arc::new(provider);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let plan = PlacementPlanner::new(vec![EpCandidate::from_provider(EpId(0), provider.clone())])
+        .with_control(PlacementControl::new().require_exclusive(EpId(0)))
+        .plan(&graph, Some(weights.as_ref()), &limits)
+        .unwrap();
+    let expanded = plan
+        .heterogeneous
+        .legalized_graph
+        .as_ref()
+        .expect("planner expands DropBody");
+    let expanded_node = expanded.nodes().values().next().unwrap();
+    assert_eq!(expanded_node.op_type, "Dropout");
+    assert_eq!(expanded_node.outputs().len(), 2);
+    assert!(expanded_node.outputs()[1].is_none());
+    let mut session = crate::session_build::build_ordered(
+        graph,
+        weights,
+        crate::ExecutionProviderOrder::new(provider.clone()),
+        None,
+        None,
+        crate::SessionRuntimePolicy::default(),
+        Default::default(),
+        false,
+        &limits,
+        None,
+        None,
+        Some(plan.heterogeneous.clone()),
+        true,
+    )
+    .unwrap();
+    assert!(session.adopted_native_host_program());
+    assert_eq!(
+        *provider.host_root_output_arities.lock().unwrap(),
+        [vec![1]]
+    );
+    assert!(expanded_node.outputs()[1].is_none());
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [-1., 2., -3., 4.]
+    );
 }
 
 #[test]
