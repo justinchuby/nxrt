@@ -500,7 +500,7 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
                 aliasing: group.aliasing,
                 update: group.update.clone(),
                 reuse: group.reuse,
-                capabilities: group.capabilities.clone(),
+                recovery: group.recovery.clone(),
                 quantization: group.quantization.clone(),
                 ports,
             })

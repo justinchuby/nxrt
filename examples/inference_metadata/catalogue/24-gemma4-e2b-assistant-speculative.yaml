@@ -250,7 +250,7 @@ pipeline:
             layout: bnsh
             update: {kind: append}
             reuse: {prefix_reusable: true, evictable_prefix: false}
-            capabilities: {rollback_positions: 4, snapshot: true, fork: true}
+            recovery: {branch_access: allowed}
             ports:
               target:
                 full_key_0: {input: full_key_0, output: next_full_key_0, role: key, layer: 0}
@@ -266,7 +266,7 @@ pipeline:
             layout: bnsh
             update: {kind: append}
             reuse: {prefix_reusable: true, evictable_prefix: true}
-            capabilities: {rollback_positions: 4, snapshot: true, fork: true}
+            recovery: {branch_access: allowed}
             ports:
               target:
                 sliding_key_0: {input: sliding_key_0, output: next_sliding_key_0, role: key, layer: 0}

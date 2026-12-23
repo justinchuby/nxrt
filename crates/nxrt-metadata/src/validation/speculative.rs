@@ -848,10 +848,8 @@ pub(super) fn validate_speculative_rollback(
         .serving
         .as_ref()
         .map(|serving| &serving.state_service.groups);
-    // rollback_state names workflow state cells: state is SSA-visible at the
-    // cell level, so that is the unit a rejected proposal is undone at. A cell
-    // bound to a runtime state group inherits that group's rollback bound, and
-    // cascading groups must roll back together.
+    // The workflow names affected cells. A width N needs outcomes 0..=N.
+    // Live participants may retain, select or recompute each cut differently.
     let proposal_width = speculative.max_proposal_width;
     let mut required_groups = BTreeSet::new();
     for cell_name in &speculative.rollback_state {
@@ -865,35 +863,14 @@ pub(super) fn validate_speculative_rollback(
             required_groups.insert(group.clone());
         }
     }
-    let mut pending = required_groups.iter().cloned().collect::<Vec<_>>();
-    while let Some(group) = pending.pop() {
-        let Some(contract) = declared_groups.and_then(|groups| groups.get(&group)) else {
-            errors.push(format!(
-                "speculative.rollback_state reaches unknown state service group '{group}'"
-            ));
-            continue;
-        };
-        for cascade in &contract.capabilities.cascade {
-            if required_groups.insert(cascade.clone()) {
-                pending.push(cascade.clone());
-            }
-        }
-    }
-    for group in &required_groups {
-        let Some(contract) = declared_groups.and_then(|groups| groups.get(group)) else {
-            continue;
-        };
-        match contract.capabilities.rollback_positions {
-            None => errors.push(format!(
-                "speculative.rollback_state group '{group}' declares no rollback_positions; a \
-                 rejected proposal could not be undone"
-            )),
-            Some(positions) if positions < proposal_width => errors.push(format!(
-                "speculative.rollback_state group '{group}' rolls back {positions} positions but \
-                 the declared maximum proposal width is {proposal_width}"
-            )),
-            Some(_) => {}
-        }
+    if let Err(group) =
+        crate::state_plan::recovery_closure(required_groups.iter().map(String::as_str), |name| {
+            declared_groups?.get(name).map(|g| &g.recovery)
+        })
+    {
+        errors.push(format!(
+            "speculative.rollback_state reaches unknown state service group '{group}'"
+        ));
     }
     // Only components that actually execute speculatively are constrained. The
     // check reads speculation_safety, never the retry class: an idempotent
@@ -1425,11 +1402,6 @@ pub(super) fn validate_masked_block(
                     errors.push(format!(
                         "Masked block sequence state '{cell}' must use sequence truncation, not a \
                          second prefix-selection mechanism"
-                    ));
-                }
-                if !group.capabilities.snapshot {
-                    errors.push(format!(
-                        "Masked block fixed state '{cell}' requires snapshot capability"
                     ));
                 }
                 if let Some(contract) = masked_block_output_contract(

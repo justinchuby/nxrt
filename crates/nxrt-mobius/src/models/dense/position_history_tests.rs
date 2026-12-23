@@ -235,7 +235,10 @@ fn position_order_task_declares_real_i32_bounded_history_without_fake_kv_or_sour
         assert_eq!(raw.update, Some(StateUpdate::Replace));
         assert_eq!(raw.sequence_axis, None);
         assert!(!raw.reuse.prefix_reusable && !raw.reuse.evictable_prefix);
-        assert_eq!(raw.capabilities.rollback_positions, None);
+        assert_eq!(
+            raw.recovery.branch_access,
+            nxrt_metadata::BranchAccess::Allowed
+        );
         let port = &raw.ports[0];
         assert_eq!(port.input, "past_position_history");
         assert_eq!(port.output, "present_position_history");

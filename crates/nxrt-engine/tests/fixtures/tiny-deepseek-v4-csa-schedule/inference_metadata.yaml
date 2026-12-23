@@ -6678,9 +6678,8 @@ pipeline:
             reuse:
               prefix_reusable: true
               evictable_prefix: true
-            capabilities:
-              snapshot: true
-              fork: true
+            recovery:
+              branch_access: allowed
             ports:
               decoder:
                 decoder_kv.0.key:
@@ -7107,10 +7106,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.0
             ports:
               decoder:
@@ -7139,10 +7137,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.0
             ports:
               decoder:
@@ -7169,10 +7166,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.1
             ports:
               decoder:
@@ -7195,10 +7191,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.1
             ports:
               decoder:
@@ -7221,10 +7216,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.2
             ports:
               decoder:
@@ -7253,10 +7247,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.2
             ports:
               decoder:
@@ -7283,10 +7276,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.3
             ports:
               decoder:
@@ -7309,10 +7301,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.3
             ports:
               decoder:
@@ -7335,10 +7326,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.4
             ports:
               decoder:
@@ -7367,10 +7357,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.4
             ports:
               decoder:
@@ -7397,10 +7386,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.5
             ports:
               decoder:
@@ -7423,10 +7411,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.5
             ports:
               decoder:
@@ -7449,10 +7436,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.6
             ports:
               decoder:
@@ -7481,10 +7467,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.6
             ports:
               decoder:
@@ -7511,10 +7496,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.7
             ports:
               decoder:
@@ -7537,10 +7521,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.7
             ports:
               decoder:
@@ -7563,10 +7546,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.8
             ports:
               decoder:
@@ -7595,10 +7577,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.8
             ports:
               decoder:
@@ -7625,10 +7606,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.9
             ports:
               decoder:
@@ -7651,10 +7631,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.9
             ports:
               decoder:
@@ -7677,10 +7656,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.10
             ports:
               decoder:
@@ -7709,10 +7687,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.10
             ports:
               decoder:
@@ -7739,10 +7716,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.11
             ports:
               decoder:
@@ -7765,10 +7741,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.11
             ports:
               decoder:
@@ -7791,10 +7766,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.12
             ports:
               decoder:
@@ -7823,10 +7797,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.12
             ports:
               decoder:
@@ -7853,10 +7826,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.13
             ports:
               decoder:
@@ -7879,10 +7851,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.13
             ports:
               decoder:
@@ -7905,10 +7876,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.14
             ports:
               decoder:
@@ -7937,10 +7907,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.14
             ports:
               decoder:
@@ -7967,10 +7936,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.15
             ports:
               decoder:
@@ -7993,10 +7961,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.15
             ports:
               decoder:
@@ -8019,10 +7986,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.16
             ports:
               decoder:
@@ -8051,10 +8017,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.16
             ports:
               decoder:
@@ -8081,10 +8046,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.17
             ports:
               decoder:
@@ -8107,10 +8071,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.17
             ports:
               decoder:
@@ -8133,10 +8096,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.18
             ports:
               decoder:
@@ -8165,10 +8127,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.18
             ports:
               decoder:
@@ -8195,10 +8156,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.19
             ports:
               decoder:
@@ -8221,10 +8181,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.19
             ports:
               decoder:
@@ -8247,10 +8206,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.20
             ports:
               decoder:
@@ -8279,10 +8237,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.20
             ports:
               decoder:
@@ -8309,10 +8266,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.21
             ports:
               decoder:
@@ -8335,10 +8291,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.21
             ports:
               decoder:
@@ -8361,10 +8316,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.22
             ports:
               decoder:
@@ -8393,10 +8347,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.22
             ports:
               decoder:
@@ -8423,10 +8376,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.23
             ports:
               decoder:
@@ -8449,10 +8401,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.23
             ports:
               decoder:
@@ -8475,10 +8426,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.24
             ports:
               decoder:
@@ -8507,10 +8457,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.24
             ports:
               decoder:
@@ -8537,10 +8486,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.25
             ports:
               decoder:
@@ -8563,10 +8511,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.25
             ports:
               decoder:
@@ -8589,10 +8536,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.26
             ports:
               decoder:
@@ -8621,10 +8567,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.26
             ports:
               decoder:
@@ -8651,10 +8596,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.27
             ports:
               decoder:
@@ -8677,10 +8621,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.27
             ports:
               decoder:
@@ -8703,10 +8646,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.28
             ports:
               decoder:
@@ -8735,10 +8677,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.28
             ports:
               decoder:
@@ -8765,10 +8706,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.29
             ports:
               decoder:
@@ -8791,10 +8731,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.29
             ports:
               decoder:
@@ -8817,10 +8756,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.30
             ports:
               decoder:
@@ -8849,10 +8787,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.30
             ports:
               decoder:
@@ -8879,10 +8816,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.31
             ports:
               decoder:
@@ -8905,10 +8841,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.31
             ports:
               decoder:
@@ -8931,10 +8866,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.32
             ports:
               decoder:
@@ -8963,10 +8897,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.32
             ports:
               decoder:
@@ -8993,10 +8926,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.33
             ports:
               decoder:
@@ -9019,10 +8951,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.33
             ports:
               decoder:
@@ -9045,10 +8976,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.34
             ports:
               decoder:
@@ -9077,10 +9007,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.34
             ports:
               decoder:
@@ -9107,10 +9036,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.35
             ports:
               decoder:
@@ -9133,10 +9061,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.35
             ports:
               decoder:
@@ -9159,10 +9086,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.36
             ports:
               decoder:
@@ -9191,10 +9117,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.36
             ports:
               decoder:
@@ -9221,10 +9146,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.37
             ports:
               decoder:
@@ -9247,10 +9171,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.37
             ports:
               decoder:
@@ -9273,10 +9196,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.38
             ports:
               decoder:
@@ -9305,10 +9227,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.38
             ports:
               decoder:
@@ -9335,10 +9256,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.39
             ports:
               decoder:
@@ -9361,10 +9281,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.39
             ports:
               decoder:
@@ -9387,10 +9306,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_carries.40
             ports:
               decoder:
@@ -9419,10 +9337,9 @@ pipeline:
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: denied
+              coordinate_with:
               - compressed_records.40
             ports:
               decoder:

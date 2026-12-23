@@ -468,10 +468,8 @@ pipeline:
             reuse:
               prefix_reusable: true
               evictable_prefix: true
-            capabilities:
-              rollback_positions: 8
-              snapshot: true
-              fork: true
+            recovery:
+              branch_access: allowed
             ports:
               decoder:
                 decoder_kv.0000:

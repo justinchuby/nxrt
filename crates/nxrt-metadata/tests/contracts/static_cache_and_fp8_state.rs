@@ -266,7 +266,7 @@ pipeline:
               write_indices_ports:
                 model: write_indices
             reuse: {prefix_reusable: true, evictable_prefix: true}
-            capabilities: {rollback_positions: 8, snapshot: true, fork: true}
+            recovery: {branch_access: allowed}
             ports:
               model:
                 cache: {input: cache, output: updated_cache}
@@ -583,7 +583,7 @@ pipeline:
               kv_length_ports:
                 model: nonpad_kv_seqlen
             reuse: {prefix_reusable: true, evictable_prefix: true}
-            capabilities: {rollback_positions: 8, snapshot: true, fork: true}
+            recovery: {branch_access: allowed}
             ports:
               model:
                 key_cache: {input: key_cache.0, output: updated_key_cache.0, role: key, layer: 0}

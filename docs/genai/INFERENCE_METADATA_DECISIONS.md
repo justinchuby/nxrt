@@ -920,11 +920,9 @@ state_service:
       reuse:
         prefix_reusable: true
         evictable_prefix: false
-      capabilities:
-        rollback_positions: 32
-        snapshot: true
-        fork: true
-        cascade: [...]
+      recovery:
+        branch_access: allowed
+        coordinate_with: [...]
       checkpoint:                 # optional; absence means private state
         adapter: onnx-genai.kv-checkpoint
         version: "1"
@@ -1193,11 +1191,18 @@ compressed record state, cursor/capture integration, device snapshotting, and
 its governor ownership belong to draft child #2339, so this CPU base neither
 copies records through host fallback nor pretends they are rank-4 dense KV.
 
-### 12.3 Capabilities, cascade, fork, and reuse
+### 12.3 Recovery, branching and reuse
 
-State-group capabilities declare legal rollback bounds, snapshots, and forks;
-`cascade` names all groups that must move with an operation. The runtime chooses
-when and how to exercise them.
+`recovery.branch_access` grants or denies permission to create an independent
+session. Omission means `denied`. An `allowed` participant still needs an
+isolated representation and a complete recoverable boundary at execution time.
+`recovery.coordinate_with` lists directed dependencies. If A requires B and
+B requires C, recovering A includes all three. A cycle couples the participants.
+Unknown groups are invalid. No dependency implies a shared allocator.
+
+Rebuild manifests that use `capabilities`. Declare access and coordination
+explicitly and derive feasible recovery cuts from the live stores and EPs.
+A portable checkpoint adapter remains a separate contract.
 
 A session fork creates a child at a declared position with every semantic state
 and effect participant reproduced there, after which parent and child mutate
@@ -1470,10 +1475,12 @@ there is no iterated region and only the named components are constrained.
 
 ### 13.4 Rollback validation
 
-`speculative.rollback_state` names **workflow state cells**. A cell bound to a
-state service group inherits that group's `rollback_positions` bound, and
-`cascade` is walked transitively. The validator rejects a speculative region
-whose effects or state cannot roll back to `max_proposal_width`.
+`speculative.rollback_state` names **workflow state cells**. Validation
+resolves the transitive dependencies and checks external effect safety
+against `max_proposal_width`. For a width K with prefix verification,
+the runtime must be able to produce each outcome from zero through K.
+An accepted prefix can select a staged result directly. Physical recovery
+depends on the current participants, retained data and replay inputs.
 
 ### 13.5 Hybrid linear-attention targets
 
@@ -1485,10 +1492,9 @@ Attention KV can discard a rejected suffix along its sequence axis. A
 replacement accumulator or convolution history has no sequence axis and cannot
 be truncated. To commit only `accepted_len`, the runtime must either retain the
 replacement state produced at every proposal prefix or restore the
-pre-proposal snapshot and replay the accepted prefix. The metadata expresses
-this capability with a sufficient `rollback_positions` bound, `snapshot: true`,
-and a `cascade` connecting all affected groups; it does not prescribe which
-runtime algorithm implements the rollback.
+pre-proposal snapshot and replay the accepted prefix. Use
+`recovery.coordinate_with` to require a consistent cut across all three.
+On failure, keep the previously committed versions.
 
 The complete config is
 [`20-qwen3_5-hybrid-speculative-decoding.yaml`](../../examples/inference_metadata/catalogue/20-qwen3_5-hybrid-speculative-decoding.yaml).

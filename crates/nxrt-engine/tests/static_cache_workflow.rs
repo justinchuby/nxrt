@@ -455,12 +455,7 @@ fn context_ceiling_keeps_authored_fixed_cache_physical_extent_and_actual_raw_bac
     let write_capacity = |capacity: usize| -> anyhow::Result<()> {
         // Only package.capacity and its rollback bound change. The logits' width8
         // and all actual model weights/operators remain untouched.
-        let changed = original
-            .replace("default: 8", &format!("default: {capacity}"))
-            .replace(
-                "rollback_positions: 8",
-                &format!("rollback_positions: {capacity}"),
-            );
+        let changed = original.replace("default: 8", &format!("default: {capacity}"));
         std::fs::write(
             &metadata_path,
             format!("model:\n  max_sequence_length: 32\n{changed}"),

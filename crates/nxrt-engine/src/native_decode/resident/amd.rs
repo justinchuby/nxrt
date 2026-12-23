@@ -605,7 +605,7 @@ mod tests {
                 prefix_reusable: true,
                 evictable_prefix: false,
             },
-            capabilities: Default::default(),
+            recovery: Default::default(),
             quantization: None,
             ports: [
                 (StatePortRole::Key, "past_k", "new_k"),

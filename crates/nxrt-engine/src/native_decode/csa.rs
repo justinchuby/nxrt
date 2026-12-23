@@ -1268,7 +1268,7 @@ pub(super) fn refuse_compressed_records_on_cuda(
 mod tests {
     use super::*;
     use nxrt_ir::static_shape;
-    use nxrt_metadata::{CompressedRecordContract, DecoderStatePort, StateGroupCapabilities};
+    use nxrt_metadata::{CompressedRecordContract, DecoderStatePort, StateRecovery};
 
     fn meta(name: &str, dtype: DataType, shape: &[usize]) -> IoMeta {
         IoMeta {
@@ -1314,7 +1314,7 @@ mod tests {
             aliasing: StateAliasing::Forbidden,
             update: Some(update),
             reuse: Default::default(),
-            capabilities: StateGroupCapabilities::default(),
+            recovery: StateRecovery::default(),
             quantization: None,
             ports: ports
                 .into_iter()

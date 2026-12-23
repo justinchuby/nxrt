@@ -59,10 +59,7 @@ fn compressed_document() -> serde_json::Value {
                                     "prefix_reusable": false,
                                     "evictable_prefix": false
                                 },
-                                "capabilities": {
-                                    "snapshot": false,
-                                    "fork": false
-                                },
+                                "recovery": { "branch_access": "denied" },
                                 "ports": {
                                     "decoder": {
                                         "compressed_records.0.kv": {
@@ -306,11 +303,11 @@ fn malformed_and_unknown_compressed_fields_fail_closed() {
             "unknown variant",
         ),
         (
-            "malformed snapshot capability",
-            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/capabilities/snapshot",
+            "malformed branch permission",
+            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/recovery/branch_access",
             serde_json::json!("eventually"),
-            "capabilities",
-            "invalid type",
+            "recovery",
+            "unknown variant",
         ),
     ] {
         let mut document = compressed_document();
@@ -364,10 +361,10 @@ fn unknown_fields_fail_closed_at_every_compressed_state_object_boundary() {
             "reuse",
         ),
         (
-            "state capabilities",
-            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/capabilities",
+            "state recovery",
+            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/recovery",
             "future_snapshot_mode",
-            "capabilities",
+            "recovery",
         ),
         (
             "state port member",
@@ -503,7 +500,7 @@ fn published_schema_closes_every_compressed_state_object() {
         "StateGroupExtension",
         "StateCheckpointContract",
         "StateReuse",
-        "StateGroupCapabilities",
+        "StateRecovery",
         "StatePortAlias",
     ] {
         assert_eq!(

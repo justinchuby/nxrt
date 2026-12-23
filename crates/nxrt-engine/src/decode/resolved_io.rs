@@ -668,7 +668,7 @@ mod reference_typed_state_admission_tests {
                 aliasing: StateAliasing::Forbidden,
                 update: Some(StateUpdate::Replace),
                 reuse: Default::default(),
-                capabilities: Default::default(),
+                recovery: Default::default(),
                 quantization: None,
                 ports: vec![DecoderStatePort {
                     contract: contract.clone(),

@@ -127,7 +127,7 @@ pipeline:
             sequence_axis: 2
             layout: bnsh
             update: {kind: append}
-            capabilities: {rollback_positions: 6, snapshot: true, fork: true}
+            recovery: {branch_access: allowed}
             ports:
               verifier:
                 target_cache: {input: past_key_values, output: present_key_values}
@@ -136,7 +136,7 @@ pipeline:
             sequence_axis: 2
             layout: bnsh
             update: {kind: append}
-            capabilities: {rollback_positions: 6, snapshot: true, fork: true}
+            recovery: {branch_access: allowed}
             ports:
               proposer:
                 draft_cache: {input: past_key_values, output: present_key_values}
@@ -144,7 +144,7 @@ pipeline:
             kind: recurrent
             layout: bsh
             update: {kind: replace}
-            capabilities: {rollback_positions: 6, snapshot: true, fork: true}
+            recovery: {branch_access: allowed}
             ports:
               proposer:
                 recycled_hidden: {input: recycled_hidden, output: next_hidden}

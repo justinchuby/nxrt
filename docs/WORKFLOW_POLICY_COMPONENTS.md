@@ -156,8 +156,8 @@ State has one owner:
 - the workflow owns semantic tensor values and declares invocation/session
   scope, recurrence, and release boundary;
 - a state-service group lets the runtime own storage and lifecycle while the
-  package owns state kind, graph aliases, update discipline, and rollback/fork
-  bounds;
+  package owns state kind, graph aliases, update discipline, branch authorization and
+  recovery dependencies;
 - the runtime privately owns request IDs, slots, epochs, page tables, storage
   layout, and compaction algorithms.
 
@@ -261,8 +261,8 @@ named by the speculative contract before committing the accepted result.
 
 Qwen3.5 hybrid speculative decoding is a useful example, not a schema case:
 full-attention KV, linear-attention accumulator, and causal-convolution history
-are three ordinary state-service groups with mutually declared rollback
-cascades. All must snapshot/fork/rewind to the same accepted position. The
+are three ordinary state-service groups with mutually declared recovery
+dependencies. All must reach the same accepted position. The
 schema contains no `qwen` branch.
 
 ### Audio/music nested loops
@@ -837,7 +837,7 @@ serving:
         logical_lengths: cache_lengths
         aliasing: permitted
         reuse: { prefix_reusable: true, evictable_prefix: false }
-        capabilities: { rollback_positions: 32, snapshot: true, fork: true }
+        recovery: {branch_access: allowed}
         # Optional. Absent means the group's state is private: it may still move
         # over a private runtime protocol that needs a matching build on both
         # ends, but it is not a package output.
@@ -850,7 +850,7 @@ serving:
 The service group is the SEMANTIC contract, not an allocation contract. It declares what the state
 means (`kind`), the real graph ABI facts (`sequence_axis`, `layout`, graph-visible
 `logical_lengths: int64[B]`, past/present `aliasing`, total-length semantics), reuse semantics, and
-the rollback/snapshot/fork bounds within which the runtime may operate. `active` and `accepted_len`
+branch authorization and recovery dependencies. `active` and `accepted_len`
 drive per-row growth and rollback. Both cache and length cells are loop-carried; inactive rows
 retain their prior lengths. The workflow carry remains logical decoder dataflow. A separate
 state-update ONNX component is used only for real tensor transforms such as gather or truncation.
@@ -962,7 +962,7 @@ SSA, recurrence, KV service-group, contract-binding, and capability invariants.
 4. Bind each cache tensor state through `service_group`, and declare the cell
    `management: runtime` with a `release_boundary`. Each state group declares its semantic `kind`,
    `sequence_axis`, `layout`, graph-visible `logical_lengths: int64[B]`, past/present `aliasing`,
-   reuse semantics, rollback/snapshot/fork capabilities, and component/cell port aliases. Declare
+   reuse semantics, recovery policy, and component/cell port aliases. Declare
    `aliasing: permitted` (or `required`) when the graph is correct with a shared buffer; it
    defaults to `forbidden`.
    Every row-scoped native or stateful component declares `row_scope` and any

@@ -718,7 +718,7 @@ fn workflow_must_keep_authored_state_reuse_and_capabilities() {
         )
         .build();
     group.reuse = authored.reuse;
-    group.capabilities = authored.capabilities.clone();
+    group.recovery = authored.recovery.clone();
     let seed = port.initializer.as_ref().unwrap();
     let mut workflow = WorkflowBuilder::new()
         .onnx_component("recur", "recur.onnx", ports)
@@ -811,11 +811,14 @@ fn workflow_must_keep_authored_state_reuse_and_capabilities() {
 
     let mut publish_reuse = group.clone();
     publish_reuse.reuse.prefix_reusable = true;
-    let mut publish_rollback = group.clone();
-    publish_rollback.capabilities.rollback_positions = Some(1);
+    let mut coordinate = group.clone();
+    coordinate
+        .recovery
+        .coordinate_with
+        .insert(authored.name.clone());
     let mut disable_fork = group;
-    disable_fork.capabilities.fork = false;
-    for modified in [publish_reuse, publish_rollback, disable_fork] {
+    disable_fork.recovery.branch_access = nxrt_metadata::BranchAccess::Denied;
+    for modified in [publish_reuse, coordinate, disable_fork] {
         let mut parallel = metadata.clone();
         let pipeline = parallel.pipeline.as_mut().unwrap();
         let mut other = pipeline.workflow.clone();

@@ -3083,7 +3083,7 @@ fn compact_driver_checks_plugin_token_decoder_inventory() -> anyhow::Result<()> 
             layout: layout.into(),
             aliasing: StateAliasing::Forbidden,
             reuse: Default::default(),
-            capabilities: Default::default(),
+            recovery: Default::default(),
             quantization: None,
             ports,
         };

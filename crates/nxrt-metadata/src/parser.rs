@@ -168,6 +168,40 @@ fn gate_document(document: &serde_yaml::Value) -> Result<(), crate::MetadataErro
 fn reject_retired_capability_declarations(
     document: &serde_yaml::Value,
 ) -> Result<(), crate::MetadataError> {
+    if let Some(pipeline) = document.get("pipeline") {
+        let main = pipeline
+            .get("workflow")
+            .map(|w| ("workflow".to_string(), w));
+        let additional = pipeline
+            .get("additional_workflows")
+            .and_then(serde_yaml::Value::as_mapping)
+            .into_iter()
+            .flatten()
+            .map(|(key, w)| {
+                (
+                    format!("additional_workflows.{}", key.as_str().unwrap_or("?")),
+                    w,
+                )
+            });
+        for (path, workflow) in main.into_iter().chain(additional) {
+            let Some(groups) = workflow
+                .get("serving")
+                .and_then(|s| s.get("state_service"))
+                .and_then(|s| s.get("groups"))
+                .and_then(serde_yaml::Value::as_mapping)
+            else {
+                continue;
+            };
+            for (name, group) in groups {
+                if group.get("capabilities").is_some() {
+                    return Err(crate::MetadataError::Parse(format!(
+                        "pipeline.{path}.serving.state_service.groups.{}.capabilities is retired. Rebuild with recovery.branch_access and recovery.coordinate_with. The runtime determines feasible cuts.",
+                        name.as_str().unwrap_or("?")
+                    )));
+                }
+            }
+        }
+    }
     if document.get("required_capabilities").is_some() {
         return Err(crate::MetadataError::Parse(
             "`required_capabilities` is retired. Core SSA, shape, state, output, and validation \

@@ -260,7 +260,7 @@ impl ComponentArtifact {
             .map(|group| group.name.clone())
             .collect();
         for group in &mut self.state_groups {
-            group.capabilities.cascade = groups
+            group.recovery.coordinate_with = groups
                 .iter()
                 .filter(|name| **name != group.name)
                 .cloned()
@@ -444,15 +444,14 @@ impl ComponentArtifact {
                     authored.name
                 )));
             }
-            if published.reuse != authored.reuse || published.capabilities != authored.capabilities
-            {
+            if published.reuse != authored.reuse || published.recovery != authored.recovery {
                 return Err(invalid(format_args!(
-                    "{name:?} state group {:?} must publish authored reuse {:?} and capabilities {:?}, workflow declares reuse {:?} and capabilities {:?}",
+                    "{name:?} state group {:?} must publish authored reuse {:?} and recovery {:?}, workflow declares reuse {:?} and recovery {:?}",
                     authored.name,
                     authored.reuse,
-                    authored.capabilities,
+                    authored.recovery,
                     published.reuse,
-                    published.capabilities
+                    published.recovery
                 )));
             }
             let aliases = published.ports.get(name).ok_or_else(|| {
