@@ -6,7 +6,8 @@ application:
 - `author` composes a new gated residual topology with `Module`, selects it
   through the optional host, and lowers a custom PT2 tensor op to standard
   ONNX. It also checks dispatch, cancellation, limits, missing owners and
-  required semantic rejection.
+  required semantic rejection. A second example emits portable ONNX and an
+  opt-in pkg.nxrt.state v1 graph from the same KV declarations.
 - `checkpoint` registers its own manifest convention and Transformers config
   resolver. It reuses the built-in typed dense model over admitted SafeTensors.
   The result keeps its original owner after the host is dropped.
@@ -21,7 +22,10 @@ bytes, after the source directory has been deleted. It compares all three
 Native CPU results to scalar formulas. For the audio-conditioned decoder it
 compares split and single-pass logits and checks both KV tensors against
 the exact expected features. The reader supplies the explicit feedback
-tensors directly. The example needs no tokenizer or runtime plugin.
+tensors directly. Another test uses the public loader and session APIs to
+hand the portable result to the guarded variant after dropping the producer.
+It checks both KV outputs and rejects a third token past capacity. The
+examples need no tokenizer or runtime plugin.
 
 ## Run against release archives without publishing
 
