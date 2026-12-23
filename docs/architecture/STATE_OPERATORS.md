@@ -627,7 +627,7 @@ profile has an additional experimental encoding.
 |`linear_attention`|One matrix [B,Hv,Dk,Dv]|With trajectory enabled, cut k>0 uses entry k−1. Cut zero uses the input. Otherwise replay from a retained checkpoint.|
 |`causal_conv`|The last dilation × (kernel−1) raw samples per channel|After L samples, take [L,L+history) of the joined input. A zero-length chunk preserves history.|
 |`recurrent`|H for RNN or GRU, (H,C) together for LSTM|Respect per-lane sequence lengths. The streaming API rejects reverse and bidirectional cells. Use full-sequence ONNX for those.|
-|`rng_draw_block` and distribution helpers|Six UINT32 words|Replay the same state or choose a separate stream. Consumption is measured in blocks.|
+|`rng_draw` and `rng_draw_like`|Six UINT32 words|Replay the same state or choose a separate stream. Consumption is measured in blocks.|
 |`window_push`|Overlap, cursor, next origin and end flag|An empty push preserves the phase. A flush can produce a final frame.|
 
 For hybrid models, give each transition its own declaration. For example,
@@ -794,17 +794,36 @@ labels starts independent counters and leaves the parent unchanged. Reusing
 a label with the same seed replays that stream. Counter arithmetic wraps
 at 2^64 blocks, so retire a stream before reusing an exhausted counter.
 
-|Method|Four output lanes per block|
-|---|---|
-|`rng_draw_block`|Raw UINT32 in Random123 order|
-|`rng_uniform_block`|Top 24 bits divided by 2^24, exact FP32 in [0,1)|
-|`rng_normal_block`|Map the top 23 bits to open bin midpoints. Apply Box-Muller to pairs (0,1) and (2,3), cosine then sine per pair.|
+A diffusion graph can request a tensor with the latent's runtime shape.
+A fixed shape uses `rng_draw(&stream, &[1, 4, 64, 64], RngDistribution::Normal)`.
 
-Each method consumes one full block even if the output is sliced or unused.
-There are no residual lanes or rejection draws. To request zero elements,
-carry the input forward without a draw. Normal samples use FP32 transcendental
-operations with provider-dependent rounding. The stream itself is exact.
-The caller chooses how to couple a separate sampler stream to model state.
+```rust,ignore
+let stream = g.rng_input("noise", "state", "next")?;
+let (noise, next) = g.ops().rng_draw_like(&stream, &latent, RngDistribution::Normal)?;
+g.output("noise", &noise)?;
+g.rng_output(&stream, &next)?;
+```
+
+|RngDistribution|Four output lanes per block|
+|---|---|
+|`Raw`|Raw UINT32 in Random123 order|
+|`Uniform`|Top 24 bits divided by 2^24, exact FP32 in [0,1)|
+|`Normal`|Map the top 23 bits to open bin midpoints. Apply Box-Muller to pairs (0,1) and (2,3), cosine then sine per pair.|
+
+Each draw consumes ceil(element count / 4) blocks. A scalar consumes one,
+an empty dimension consumes zero. Only shape matters for `rng_draw_like`.
+Generate whole blocks, transform complete pairs, then trim to the row-major
+element count. Even an unused sample advances a live successor. A single
+draw uses one stream across all dimensions. Split by logical sample before
+batching if independent requests need independent streams.
+
+A Range supplies block offsets to one vectorized sequence of ten rounds.
+The [Native tests](../../crates/nxrt-mobius/src/state/tests/conformance/rng_tensor.rs)
+check that changing the spatial extent from 2×2 to 64×64 keeps the same
+graph node count. Temporary tensor sizes still grow with the draw.
+Normal samples use FP32 transcendental operations with provider-dependent
+rounding. The [draw boundary example](../validation/state-kv/onnx-rng.md)
+shows why an optimizer must preserve both the samples and stream position.
 
 ### Cancel and replay a graph loop
 
@@ -855,8 +874,8 @@ precision Box-Muller reference. These tests use public constants as inputs.
 NXRT_ORT_LIB=/nonexistent/nxrt-no-ort cargo test --locked -p nxrt-mobius --lib state::tests
 cargo run --locked -p nxrt-mobius --example state_kv -- target/state-kv
 uv run --no-project --with onnx==1.24.0 python scripts/verify_state_kv.py target/state-kv --vectors target/state-kv/backend
-cargo run --locked -p nxrt-mobius --example state_rng -- target/state-kv/rng.onnx target/state-kv/rng_loop.onnx
-uv run --no-project --with onnx==1.24.0 python scripts/verify_state_rng.py target/state-kv/rng.onnx target/state-kv/rng_loop.onnx --vectors target/state-kv/backend
+cargo run --locked -p nxrt-mobius --example state_rng -- target/state-kv/rng.onnx target/state-kv/rng_loop.onnx target/state-kv/rng_tensor.onnx
+uv run --no-project --with onnx==1.24.0 python scripts/verify_state_rng.py target/state-kv/rng.onnx target/state-kv/rng_loop.onnx target/state-kv/rng_tensor.onnx --vectors target/state-kv/backend
 ```
 
 The Rust suite checks branches, invalid inputs and retries on Native CPU.
@@ -867,7 +886,8 @@ schema validation. ONNX ReferenceEvaluator runs all four models using
 local Python operators for the experimental one. It checks five steps against a separate FP64 NumPy
 reference, then verifies explicit capacity rejection. The optional vectors
 directory contains four KV backend-test cases with five datasets each
-and one Philox case with three datasets.
+and three Philox cases covering three known blocks, five loop invocations
+and six symbolic tensor draws.
 The Python operators illustrate execution on this fixture. The full version,
 type and binding checks live in NXRT.
 K and V must match exactly. Context uses absolute and relative tolerance 2e-5.

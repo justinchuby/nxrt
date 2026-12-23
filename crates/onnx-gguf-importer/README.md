@@ -251,10 +251,10 @@ forbidden for append.
 For random generation, `PhiloxSeed::new(seed).root()` and `.split(&labels)`
 prepare caller-owned streams. Split labels are nonzero and distinct within a
 key's logical namespace; they do not depend on batch or worker order. Bind
-the UINT32 state with `rng_input`, draw with `rng_draw_block`, and bind the
-successor with `rng_output`. A draw yields four
+the UINT32 state with `rng_input`, draw with `rng_draw` or `rng_draw_like`,
+and bind the successor with `rng_output`. Each group of up to four
 [Random123 Philox4x32-10](https://github.com/DEShawResearch/random123/blob/main/tests/kat_vectors)
-words and consumes one block, even when the samples are discarded. The six
+words consumes one block, even when the samples are discarded. The six
 state words are block low/high, stream low/high, and key low/high. A stream
 must not be reused after its 64-bit block counter wraps.
 

@@ -50,6 +50,19 @@ impl PhiloxSeed {
     }
 }
 
+/// The output interpretation of one explicit stream. Every variant consumes
+/// one Philox block per four elements, rounding up once per draw.
+#[derive(Clone, Copy, Debug)]
+pub enum RngDistribution {
+    /// UINT32 lanes in Random123 order.
+    Raw,
+    /// FP32 values in [0, 1) from the high 24 bits of each lane.
+    Uniform,
+    /// Standard normal FP32 values from adjacent lanes via Box-Muller.
+    /// Transcendental rounding can differ across providers.
+    Normal,
+}
+
 /// A graph-local version of the caller's explicit Philox stream.
 #[derive(Clone, Debug)]
 pub struct RngState(Edge<1>);
@@ -117,25 +130,136 @@ fn xor3(op: &mut OpBuilder<'_>, a: &Value, b: &Value, c: &Value) -> Result<Value
     binary(op, "BitwiseXor", &ab, c)
 }
 
-fn words(op: &mut OpBuilder<'_>, values: &[Value]) -> Result<Value> {
+// Stack scalar state words or parallel sample columns along the last axis.
+fn stack(op: &mut OpBuilder<'_>, values: &[Value]) -> Result<Value> {
     let parts = values
         .iter()
-        .map(|v| {
-            let word = op.cast(v, DataType::Uint32)?;
-            op.onnx("Unsqueeze", &[(&word).into(), Input::Ints(&[0])], &[])
-        })
+        .map(|v| op.onnx("Unsqueeze", &[v.into(), Input::Ints(&[-1])], &[]))
         .collect::<Result<Vec<_>>>()?;
     let inputs = parts.iter().map(Input::Value).collect::<Vec<_>>();
-    op.onnx("Concat", &inputs, &[("axis", Attribute::Int(0))])
+    op.onnx("Concat", &inputs, &[("axis", Attribute::Int(-1))])
+}
+
+fn words(op: &mut OpBuilder<'_>, values: &[Value]) -> Result<Value> {
+    let words = values
+        .iter()
+        .map(|v| op.cast(v, DataType::Uint32))
+        .collect::<Result<Vec<_>>>()?;
+    stack(op, &words)
+}
+
+// The offset can exceed 32 bits. Add its carry to the high half, never
+// to the stream label. The offset is bounded by ceil(INT64_MAX / 4).
+fn advance(
+    op: &mut OpBuilder<'_>,
+    counter: &[Value; 4],
+    offset: &Value,
+    mask: &Value,
+    shift: &Value,
+) -> Result<[Value; 2]> {
+    let sum = op.add(&counter[0], offset)?;
+    let lo = low(op, &sum, mask)?;
+    let carry = high(op, &sum, shift)?;
+    let hi = op.add(&counter[1], &carry)?;
+    Ok([lo, low(op, &hi, mask)?])
 }
 
 impl OpBuilder<'_> {
-    /// Draw exactly four raw UINT32 lanes, in Random123 order. Each call
-    /// consumes one block, even if samples are unused. The block index wraps
-    /// modulo 2^64 independently of the stream selector; never reuse an
-    /// exhausted stream. There is no distribution transform in this profile.
-    pub fn rng_draw_block(&mut self, state: &RngState) -> Result<(Value, RngState)> {
+    /// Draw one row-major tensor. An empty dimension consumes no blocks,
+    /// a scalar consumes one. Discard the final block's unused lanes.
+    /// The counter wraps modulo 2^64. Retire the stream before reusing blocks.
+    pub fn rng_draw(
+        &mut self,
+        state: &RngState,
+        shape: &[usize],
+        distribution: RngDistribution,
+    ) -> Result<(Value, RngState)> {
         self.builder.check_write(&state.0)?;
+        let dims = shape
+            .iter()
+            .map(|&d| {
+                i64::try_from(d).map_err(|_| {
+                    invalid("Philox dimension exceeds INT64; reduce the requested extent")
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let n = dims
+            .iter()
+            .try_fold(1_i64, |n, &d| n.checked_mul(d))
+            .filter(|&n| n <= isize::MAX as i64 / 4)
+            .ok_or_else(|| {
+                invalid(
+                    "Philox output exceeds addressable tensor bytes; reduce the requested shape",
+                )
+            })?;
+        if n == 0 {
+            let dtype = match distribution {
+                RngDistribution::Raw => DataType::Uint32,
+                _ => DataType::Float32,
+            };
+            let empty = self.constant(&TensorData::from_raw(dtype, shape.to_vec(), Vec::new()))?;
+            let next = self.unary("Identity", &state.0.values[0])?;
+            return Ok((empty, RngState(state.0.successor([next]))));
+        }
+        let blocks = (n + 3) / 4;
+        let (mut samples, next) = self.philox(
+            state,
+            (blocks > 1).then_some(Input::I64(blocks)),
+            distribution,
+        )?;
+        if n % 4 != 0 {
+            samples = self.onnx(
+                "Slice",
+                &[(&samples).into(), Input::Ints(&[0]), Input::Ints(&[n])],
+                &[],
+            )?;
+        }
+        if dims.len() != 1 {
+            samples = self.reshape_to(&samples, &dims)?;
+        }
+        Ok((samples, next))
+    }
+
+    /// Draw the shape of a tensor at execution time. Only its shape matters.
+    /// Each call consumes ceil(Size(like) / 4) blocks from one logical stream.
+    pub fn rng_draw_like(
+        &mut self,
+        state: &RngState,
+        like: &Value,
+        distribution: RngDistribution,
+    ) -> Result<(Value, RngState)> {
+        self.builder.check_write(&state.0)?;
+        let shape = self.shape(like)?;
+        let size = self.unary("Size", like)?;
+        // Keep ceil(n/4) exact for the full INT64 Size range without n+3.
+        let inputs = [(&size).into(), Input::I64(4)];
+        let full = self.onnx("Div", &inputs, &[])?;
+        let lanes = self.onnx("Mod", &inputs, &[])?;
+        let tail = self.onnx("Min", &[(&lanes).into(), Input::I64(1)], &[])?;
+        let blocks = self.add(&full, &tail)?;
+        let (samples, next) = self.philox(state, Some((&blocks).into()), distribution)?;
+        let end = self.onnx("Unsqueeze", &[(&size).into(), Input::Ints(&[0])], &[])?;
+        let live = self.onnx(
+            "Slice",
+            &[(&samples).into(), Input::Ints(&[0]), (&end).into()],
+            &[],
+        )?;
+        let output = self.onnx(
+            "Reshape",
+            &[(&live).into(), (&shape).into()],
+            &[("allowzero", Attribute::Int(1))],
+        )?;
+        Ok((output, next))
+    }
+
+    // A single known block needs no Range or vector reshaping. Otherwise
+    // evaluate all counters in parallel with one copy of the ten rounds.
+    fn philox(
+        &mut self,
+        state: &RngState,
+        blocks: Option<Input<'_>>,
+        distribution: RngDistribution,
+    ) -> Result<(Value, RngState)> {
         let [input] = &state.0.values;
         let mut read = |i| {
             let word = self.onnx("Gather", &[input.into(), Input::I64(i)], &[])?;
@@ -145,12 +269,20 @@ impl OpBuilder<'_> {
         let mut keys = [read(4)?, read(5)?];
         let mask = scalar(self, u32::MAX.into())?;
         let shift = scalar(self, 32)?;
-        let one = scalar(self, 1)?;
-        let add_low = self.add(&counter[0], &one)?;
-        let next_low = low(self, &add_low, &mask)?;
-        let carry = high(self, &add_low, &shift)?;
-        let add_high = self.add(&counter[1], &carry)?;
-        let next_high = low(self, &add_high, &mask)?;
+        let count = match blocks {
+            Some(limit) => self.onnx(
+                "Cast",
+                &[limit],
+                &[("to", Attribute::Int(DataType::Uint64.to_onnx().into()))],
+            )?,
+            None => scalar(self, 1)?,
+        };
+        let [next_low, next_high] = advance(self, &counter, &count, &mask, &shift)?;
+        if let Some(limit) = blocks {
+            let offsets = self.onnx("Range", &[Input::I64(0), limit, Input::I64(1)], &[])?;
+            let offsets = self.cast(&offsets, DataType::Uint64)?;
+            [counter[0], counter[1]] = advance(self, &counter, &offsets, &mask, &shift)?;
+        }
         let next = words(
             self,
             &[
@@ -183,31 +315,32 @@ impl OpBuilder<'_> {
                 }
             }
         }
-        Ok((words(self, &counter)?, RngState(state.0.successor([next]))))
+        let mut raw = words(self, &counter)?;
+        if blocks.is_some() {
+            raw = self.reshape_to(&raw, &[-1])?;
+        }
+        let samples = match distribution {
+            RngDistribution::Raw => raw,
+            RngDistribution::Uniform => self.uniform(&raw)?,
+            RngDistribution::Normal => self.normal(&raw)?,
+        };
+        Ok((samples, RngState(state.0.successor([next]))))
     }
 
-    /// Four FP32 values in [0,1) using the high 24 bits of each Philox lane.
-    /// Consumes exactly one block. Slicing the output discards unused lanes.
-    pub fn rng_uniform_block(&mut self, state: &RngState) -> Result<(Value, RngState)> {
-        let (raw, next) = self.rng_draw_block(state)?;
-        let bits = self.cast(&raw, DataType::Uint64)?;
+    fn uniform(&mut self, raw: &Value) -> Result<Value> {
+        let bits = self.cast(raw, DataType::Uint64)?;
         let shift = scalar(self, 8)?;
         let top = high(self, &bits, &shift)?;
         let values = self.cast(&top, DataType::Float32)?;
-        let unit = self.onnx(
+        self.onnx(
             "Mul",
             &[(&values).into(), Input::F32(1.0 / 16_777_216.0)],
             &[],
-        )?;
-        Ok((unit, next))
+        )
     }
 
-    /// Four standard normal FP32 samples, one block, no retained variates.
-    /// Box-Muller uses adjacent lanes as radius and angle. Transcendentals
-    /// may differ in the last bits across providers. State advance is exact.
-    pub fn rng_normal_block(&mut self, state: &RngState) -> Result<(Value, RngState)> {
-        let (raw, next) = self.rng_draw_block(state)?;
-        let bits = self.cast(&raw, DataType::Uint64)?;
+    fn normal(&mut self, raw: &Value) -> Result<Value> {
+        let bits = self.cast(raw, DataType::Uint64)?;
         let shift = scalar(self, 9)?;
         let top = high(self, &bits, &shift)?;
         let values = self.cast(&top, DataType::Float32)?;
@@ -215,8 +348,16 @@ impl OpBuilder<'_> {
         // (0,1), including the first and last bin. No rejection or log(0).
         let mid = self.onnx("Add", &[(&values).into(), Input::F32(0.5)], &[])?;
         let u = self.onnx("Mul", &[(&mid).into(), Input::F32(1.0 / 8_388_608.0)], &[])?;
-        let r = self.onnx("Gather", &[(&u).into(), Input::Ints(&[0, 2])], &[])?;
-        let theta = self.onnx("Gather", &[(&u).into(), Input::Ints(&[1, 3])], &[])?;
+        let pairs = self.reshape_to(&u, &[-1, 2])?;
+        let mut lane = |i| {
+            self.onnx(
+                "Gather",
+                &[(&pairs).into(), Input::I64(i)],
+                &[("axis", Attribute::Int(1))],
+            )
+        };
+        let r = lane(0)?;
+        let theta = lane(1)?;
         let log = self.unary("Log", &r)?;
         let squared = self.onnx("Mul", &[(&log).into(), Input::F32(-2.)], &[])?;
         let radius = self.unary("Sqrt", &squared)?;
@@ -229,16 +370,7 @@ impl OpBuilder<'_> {
         let sin = self.unary("Sin", &angle)?;
         let x = self.mul(&radius, &cos)?;
         let y = self.mul(&radius, &sin)?;
-        let parts = self.onnx(
-            "Concat",
-            &[(&x).into(), (&y).into()],
-            &[("axis", Attribute::Int(0))],
-        )?;
-        let samples = self.onnx(
-            "Gather",
-            &[(&parts).into(), Input::Ints(&[0, 2, 1, 3])],
-            &[],
-        )?;
-        Ok((samples, next))
+        let pairs = stack(self, &[x, y])?;
+        self.reshape_to(&pairs, &[-1])
     }
 }
