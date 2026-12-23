@@ -14,7 +14,7 @@ import numpy as np
 import onnx
 import yaml
 
-from run_ace_music_planned import session
+from run_ace_music_planned import music_prompt_digest, session
 
 
 # The published suite-v2 digest covers all ten input texts, seeds and their order.
@@ -76,6 +76,28 @@ def audio_quality(path):
     return {"energy_fraction_above_12khz": treble / energy, "silent_100ms_blocks": silent}
 
 
+def frozen_scores(source, cases):
+    """Load only plan and score inputs. Always resample the codes and audio."""
+    report = json.loads((source / "results.json").read_text())
+    expected = [(case["id"], case["seed"]) for case in cases]
+    if (report.get("status") != "complete" or report.get("suite_sha256") != SUITE_SHA256
+            or [(s["id"], s["seed"]) for s in report["samples"]] != expected):
+        raise ValueError("Use a completed benchmark with the same suite, song order and seeds")
+    scores = {}
+    for (name, _), sample in zip(expected, report["samples"], strict=True):
+        root = source / name
+        request = root / ("planned.json" if report["mode"] == "whole" else "codes.json")
+        ids = json.loads(request.read_text())["prompt_tokens"]
+        if "music_prompt_sha256" in sample and sample["music_prompt_sha256"] != music_prompt_digest(ids):
+            raise ValueError(f"Saved prompt for {name} differs from the completed benchmark")
+        scores[name] = {
+            "plan": (root / "plan.txt").read_text(),
+            "abc": (root / "abc.txt").read_text(),
+            "prompt_tokens": ids,
+        }
+    return scores
+
+
 def summarize(samples):
     """Aggregate sequential requests through buffered PCM delivery, excluding WAV export."""
     durations = [s["generation_seconds"] for s in samples]
@@ -89,7 +111,7 @@ def summarize(samples):
             tokens = sum(s["tokens"][name] for s in samples)
             stages[name] = {"tokens": tokens, "active_seconds": seconds,
                             "tok_s": tokens / seconds if seconds else None}
-    return {
+    summary = {
         "succeeded": len(samples),
         "generation_seconds": elapsed,
         "audio_seconds": audio,
@@ -100,6 +122,18 @@ def summarize(samples):
         "slowest_seconds": max(durations, default=None),
         "stages": stages,
     }
+    if samples and all("music_verification" in s for s in samples):
+        totals = {key: sum(s["music_verification"][key] for s in samples)
+                  for key in ("rounds", "proposed", "accepted")}
+        rounds, proposed = totals["rounds"], totals["proposed"]
+        # One prefill code per request. Terminal tokens are absent from the audio.
+        generated = sum(s["tokens"]["music"] - 1 for s in samples)
+        summary["music_verification"] = {
+            **totals,
+            "acceptance": totals["accepted"] / proposed if proposed else None,
+            "codes_per_round": generated / rounds if rounds else None,
+        }
+    return summary
 
 
 def run(args):
@@ -110,6 +144,10 @@ def run(args):
     steps = settings["package.solver_evaluations"]["default"]
     if steps != 15:
         raise ValueError(f"Found {steps} solver evaluations. Export with --planning --steps 15")
+    source = args.scores_from
+    if source is not None and source.resolve() == args.output.resolve():
+        raise ValueError("Use a separate output directory to preserve the saved scores")
+    scores = frozen_scores(source, cases) if source is not None else None
     args.output.mkdir(parents=True, exist_ok=True)
     results = args.output / "results.json"
     report = {
@@ -119,6 +157,8 @@ def run(args):
         "variant": variant, "mode": "until_stop" if args.until_stop else "split" if args.split_stages else "whole", "concurrency": 1, "solver_evaluations": steps,
         "sequence_capacity": settings["package.sequence_capacity"]["default"],
         "external_weight_types": weight_types(args.package, pipeline["workflow"]["components"]),
+        "scores_from": str(source.resolve()) if source is not None else None,
+        "timing_scope": "score_to_pcm" if scores is not None else "caption_to_pcm",
         "samples": [], "status": "running",
     }
 
@@ -136,7 +176,8 @@ def run(args):
                 name = case["id"]
                 print(f"Generating {name} with seed {case['seed']}", flush=True)
                 metrics = render(args.output / name, case["caption"], case["lyrics"],
-                                 case["language"], case["seed"])
+                                 case["language"], case["seed"],
+                                 frozen_score=scores[name] if scores is not None else None)
                 metrics.update(audio_quality(args.output / name / "song.wav"))
                 report["samples"].append({"id": name, **metrics})
                 save()
@@ -163,6 +204,8 @@ def parse_args(argv=None):
                           help="Use the planned length for a non-reference comparison")
     parser.add_argument("--split-stages", action="store_true", help="Time music codes and rendering separately using a request seed")
     parser.add_argument("--dspark", action="store_true", help="Verify draft blocks during music-code generation")
+    parser.add_argument("--scores-from", type=Path,
+                        help="Reuse plan and ABC from a completed suite. Time only score to PCM")
     parser.add_argument("--runner", default="target/release/examples/run_workflow_package")
     return parser.parse_args(argv)
 
