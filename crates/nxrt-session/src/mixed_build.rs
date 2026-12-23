@@ -1,6 +1,7 @@
 use super::*;
 use crate::hetero::{
-    DeviceBuild, DeviceCoverPolicy, HeterogeneousPlan, PlacementDecision, ProviderPlacement,
+    DeviceBuild, DeviceCoverPolicy, HeterogeneousPlan, PlacementDecision, PrepareHostFallback,
+    ProviderPlacement,
 };
 use crate::plugin_provider::DevicePlacement;
 
@@ -157,7 +158,7 @@ pub(super) fn try_build_homogeneous_host_cover(
             None,
         )
     } else {
-        crate::hetero::plan_automatic_host_split(graph, &providers, weights, limits, path)
+        crate::hetero::plan_automatic_host_split(graph, &mut providers, weights, limits, path, None)
     };
     match plan {
         Ok(Some(plan)) => build_host_candidate(
@@ -681,11 +682,6 @@ fn try_build(
         )?;
     }
     let limits = &environment.selected.load_limits;
-    let placement_cpu = if discover_host {
-        compiled_host_fallback(&cpu, weights, limits)?.unwrap_or_else(|| Arc::clone(&cpu))
-    } else {
-        Arc::clone(&cpu)
-    };
     let mut providers = [
         ProviderPlacement {
             ep: EpId(0),
@@ -693,20 +689,27 @@ fn try_build(
         },
         ProviderPlacement {
             ep: EpId(1),
-            provider: placement_cpu,
+            provider: Arc::clone(&cpu),
         },
     ];
     let plan = if discover_host {
-        let discover = |providers: &[ProviderPlacement]| {
+        let discover = |providers: &mut [ProviderPlacement],
+                        prepare: Option<&PrepareHostFallback<'_>>| {
             crate::hetero::plan_automatic_host_split(
                 graph,
                 providers,
                 weights,
                 limits,
                 environment.selected.model_path.as_deref(),
+                prepare,
             )
         };
-        let result = discover(&providers);
+        let prepare = || {
+            Ok(Some(
+                compiled_host_fallback(&cpu, weights, limits)?.unwrap_or_else(|| Arc::clone(&cpu)),
+            ))
+        };
+        let result = discover(&mut providers, Some(&prepare));
         if !Arc::ptr_eq(&providers[1].provider, &cpu)
             && matches!(
                 &result,
@@ -717,7 +720,7 @@ fn try_build(
             // Some eligible legacy splits need CPU leaf behavior (for example
             // scoped random state). Retry only discovery; never retry Compile.
             providers[1].provider = Arc::clone(&cpu);
-            discover(&providers)
+            discover(&mut providers, None)
         } else {
             result
         }
