@@ -740,21 +740,25 @@ impl NativeGraphCompiler {
         if graph.nodes().is_empty() || graph.outputs().is_empty() {
             return Err("a whole Host program needs source nodes and a public output".into());
         }
-        for &id in graph.inputs().iter().chain(graph.outputs()) {
-            if graph.value(id).tensor_shape().is_none() {
-                return Err(format!(
-                    "root Host port {:?} ({id:?}) has no known tensor rank; declare its rank before compiling a whole Host program",
-                    graph.value(id).name,
-                ));
-            }
+        let flat_root = graph.subgraphs().is_empty();
+        if !flat_root
+            && let Some(&id) = graph
+                .inputs()
+                .iter()
+                .chain(graph.outputs())
+                .find(|&&id| graph.value(id).tensor_shape().is_none())
+        {
+            return Err(format!(
+                "root Host port {:?} ({id:?}) has no known tensor rank; declare its rank before compiling a whole Host program with nested bodies",
+                graph.value(id).name,
+            ));
         }
         Self::validate_tensor_program(graph, TensorProgramPolicy::Root)?;
         let managed = Self::root_private_managed_values(graph)?;
-        let flat_string_root = graph.subgraphs().is_empty();
         let mut scopes = vec![graph];
         while let Some(scope) = scopes.pop() {
             if let Some((id, value)) = scope.values().iter().find(|(id, value)| {
-                !managed.contains(id) && !Self::host_tensor_storage(value, flat_string_root)
+                !managed.contains(id) && !Self::host_tensor_storage(value, flat_root)
             }) {
                 return Err(format!(
                     "root Host value {:?} ({id:?}) has no supported tensor storage ({:?}); give the program typed, byte-addressable values or use ordinary execution",

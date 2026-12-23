@@ -292,7 +292,7 @@ include these private streams.
 Incomplete covers or portable export requests decline before any source
 nodes are replaced. An operational failure compiling an accepted region is
 reported to the caller, not retried on the next provider. The default CPU
-path for eligible models with known-rank tensor ports probes one complete
+path for eligible models with typed tensor ports probes one complete
 Host region, whether the source is file-backed, encoded in memory, or supplied
 as IR with its original weights. The compiler checks the tensor ports and
 private graph bodies when deciding whether to offer the root; the session
@@ -300,7 +300,9 @@ only chooses when to request a whole program. The whole source can contain
 disconnected components; ordinary mixed-region discovery still partitions them
 separately. Symbolic dimensions, initializer defaults, tensor
 control flow, and portable state for top-level or nested random streams
-remain part of the session interface. Straight-line roots may also keep
+remain part of the session interface. Straight-line roots can resolve unknown
+tensor ranks from the current invocation; roots with nested bodies still
+require known ranks at the public ports. Straight-line roots may also keep
 fixed-width tensor sequences and optionals private; public ports must still
 be tensors. The session adopts the compiled executor as its root instead of
 wrapping it as an opaque node, preserving graph inspection, bindings, and
