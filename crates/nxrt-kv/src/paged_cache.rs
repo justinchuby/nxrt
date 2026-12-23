@@ -1077,6 +1077,14 @@ impl PagedKvCache {
 
     /// Validate that `seq` can rewind to `position` without mutating page state.
     pub fn validate_rewind_to(&self, seq: SequenceId, position: usize) -> Result<(), KvError> {
+        self.rewind_prefix(seq, position).map(|_| ())
+    }
+
+    fn rewind_prefix(
+        &self,
+        seq: SequenceId,
+        position: usize,
+    ) -> Result<(&[PageId], usize), KvError> {
         let retained_start = self.retained_start(seq)?;
         let sink = self.sink_len(seq)?;
         let length = self.len(seq)?;
@@ -1089,15 +1097,43 @@ impl PagedKvCache {
         if position > length {
             return Err(KvError::InvalidPosition { position, length });
         }
-        self.page_table
+        self.prefix_pages(seq, position)
+    }
+
+    // The caller has already checked that the cut is outside any evicted gap.
+    fn prefix_pages(
+        &self,
+        seq: SequenceId,
+        position: usize,
+    ) -> Result<(&[PageId], usize), KvError> {
+        let page_size = self.page_table.page_size;
+        if page_size == 0 {
+            return Err(KvError::InvalidTensorShape("KV page size must be positive"));
+        }
+        let retained = self.buffer_index(seq, position)?;
+        let ids = self
+            .page_table
             .get_sequence(seq)
             .ok_or(KvError::SequenceNotFound(seq))?;
-        Ok(())
+        let prefix = ids
+            .get(..retained.div_ceil(page_size))
+            .ok_or(KvError::InvalidTensorShape(
+                "KV page list is too short for this cut, restore the complete prefix before retrying",
+            ))?;
+        Ok((prefix, retained))
     }
 
     /// Validate that a semantic fork can reference the exact retained prefix
     /// without creating a child sequence or changing page reference counts.
     pub fn validate_fork(&self, source: SequenceId, position: usize) -> Result<(), KvError> {
+        self.fork_prefix(source, position).map(|_| ())
+    }
+
+    fn fork_prefix(
+        &self,
+        source: SequenceId,
+        position: usize,
+    ) -> Result<(&[PageId], usize), KvError> {
         let retained_start = self.retained_start(source)?;
         let length = self.len(source)?;
         if position < retained_start {
@@ -1109,38 +1145,35 @@ impl PagedKvCache {
         if position > length {
             return Err(KvError::InvalidPosition { position, length });
         }
-        self.page_table
-            .get_sequence(source)
-            .ok_or(KvError::SequenceNotFound(source))?;
-        Ok(())
+        self.prefix_pages(source, position)
     }
 }
 
 impl KvCacheOps for PagedKvCache {
     fn rewind_to(&mut self, seq: SequenceId, position: usize) -> Result<(), KvError> {
-        self.validate_rewind_to(seq, position)?;
+        let (prefix, retained_position) = self.rewind_prefix(seq, position)?;
+        let pages_needed = prefix.len();
         let sink = self.sink_len(seq)?;
-
         let page_size = self.page_table.page_size;
-        let retained_position = self.buffer_index(seq, position)?;
-        let pages_needed = retained_position.div_ceil(page_size);
 
-        let current_pages = self
+        let pages = self
             .page_table
-            .get_sequence(seq)
-            .ok_or(KvError::SequenceNotFound(seq))?
-            .to_vec();
-        for &page_id in current_pages.iter().skip(pages_needed) {
+            .sequences
+            .get_mut(&seq)
+            .ok_or(KvError::SequenceNotFound(seq))?;
+        // Only copy the discarded IDs. A short rewind can retain thousands
+        // of shared pages and often stays within the current tail.
+        let removed = pages.split_off(pages_needed);
+        for page_id in removed {
             self.page_table.free(page_id);
-        }
-
-        if let Some(seq_pages) = self.page_table.sequences.get_mut(&seq) {
-            seq_pages.truncate(pages_needed);
         }
         if retained_position > 0 {
             let last_offset = (retained_position - 1) % page_size + 1;
             if let Some(&last_page_id) = self.page_table.sequences.get(&seq).and_then(|p| p.last())
                 && let Some(page) = self.page_table.pages.get_mut(&last_page_id)
+                // A shorter logical view cannot invalidate initialized rows
+                // that a sibling may still export to a device replica.
+                && page.ref_count == 1
             {
                 page.filled = last_offset;
             }
@@ -1159,28 +1192,24 @@ impl KvCacheOps for PagedKvCache {
     }
 
     fn fork(&mut self, source: SequenceId, position: usize) -> Result<SequenceId, KvError> {
-        self.validate_fork(source, position)?;
-
+        let (prefix, retained) = self.fork_prefix(source, position)?;
         let retained_start = self.retained_start(source)?;
         let page_size = self.page_table.page_size;
         let sink = self.sink_len(source)?;
-        let pages_needed = self.buffer_index(source, position)?.div_ceil(page_size);
-        let source_pages = self
-            .page_table
-            .get_sequence(source)
-            .ok_or(KvError::SequenceNotFound(source))?
-            .iter()
-            .copied()
-            .take(pages_needed)
-            .collect::<Vec<_>>();
+        // Move the ID vector into the child. Leave room for the next slot at
+        // a full page boundary so the first append need not copy it again.
+        let mut child_pages = Vec::with_capacity(
+            prefix.len() + usize::from(retained != 0 && retained.is_multiple_of(page_size)),
+        );
+        child_pages.extend_from_slice(prefix);
 
         let new_seq = self.create_sequence();
         self.page_table.set_sequence_start(new_seq, retained_start);
         self.page_table.set_sequence_sink_len(new_seq, sink);
-        for page_id in &source_pages {
+        for page_id in &child_pages {
             self.page_table.retain(*page_id);
-            self.page_table.push_page(new_seq, *page_id);
         }
+        self.page_table.sequences.insert(new_seq, child_pages);
         self.page_table.set_sequence_len(new_seq, position);
 
         Ok(new_seq)
@@ -2308,6 +2337,67 @@ mod tests {
         cache.rewind_to(seq, 4).unwrap();
         assert_eq!(cache.len(seq).unwrap(), 4);
         assert_eq!(cache.page_table.get_sequence(seq).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rewind_preserves_initialized_rows_until_the_tail_is_exclusive() {
+        let mut cache = PagedKvCache::new(4, 2);
+        let owner = cache.create_sequence();
+        cache.append(owner, 7).unwrap();
+        let tail = cache.page_table.get_sequence(owner).unwrap()[1];
+        let child = cache.fork(owner, 7).unwrap();
+        cache.rewind_to(child, 6).unwrap();
+        assert_eq!(cache.len(child).unwrap(), 6);
+        assert_eq!(cache.len(owner).unwrap(), 7);
+        assert_eq!(cache.page_table.pages[&tail].filled, 3);
+        assert_eq!(cache.page_table.live_page_counts(), (2, 2));
+
+        cache.remove(owner).unwrap();
+        cache.rewind_to(child, 5).unwrap();
+        assert_eq!(cache.page_table.pages[&tail].filled, 1);
+        cache.append(child, 1).unwrap();
+        assert_eq!(cache.page_table.pages[&tail].filled, 2);
+        assert_eq!(cache.page_table.live_page_counts(), (2, 0));
+    }
+
+    #[test]
+    fn zero_page_size_rejects_even_an_empty_cut_without_dividing_by_zero() {
+        let mut cache = PagedKvCache::new(0, 0);
+        let seq = cache.create_sequence();
+        assert!(
+            cache
+                .fork(seq, 0)
+                .unwrap_err()
+                .to_string()
+                .contains("page size must be positive")
+        );
+        assert!(cache.rewind_to(seq, 0).is_err());
+    }
+
+    #[test]
+    fn incomplete_prefix_is_rejected_before_a_fork_or_rewind() {
+        let mut cache = PagedKvCache::new(4, 2);
+        let seq = cache.create_sequence();
+        cache.append(seq, 6).unwrap();
+        let tail = cache
+            .page_table
+            .sequences
+            .get_mut(&seq)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let next = cache.next_seq_id;
+        let error = cache.validate_fork(seq, 5).unwrap_err();
+        assert!(error.to_string().contains("restore the complete prefix"));
+        assert!(cache.fork(seq, 5).is_err());
+        assert!(cache.validate_rewind_to(seq, 5).is_err());
+        assert!(cache.rewind_to(seq, 5).is_err());
+        assert_eq!(cache.next_seq_id, next);
+        assert_eq!(cache.page_table.live_page_counts(), (2, 0));
+        assert_eq!(cache.len(seq).unwrap(), 6);
+        cache.page_table.push_page(seq, tail);
+        cache.validate_fork(seq, 5).unwrap();
+        cache.validate_rewind_to(seq, 5).unwrap();
     }
 
     #[test]

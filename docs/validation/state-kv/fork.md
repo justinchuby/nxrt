@@ -95,6 +95,42 @@ backend input binding and a repack can concern the same bytes. Adding them
 would overstate physical transfers. Fusing both readers into one dispatch
 is a candidate for a separate experiment.
 
+## Eight branches at 32K
+
+The [Native CPU trace](../../../crates/nxrt-engine/tests/state_kv_pages/batch/agents.rs)
+keeps eight divergent children live at once. Each child starts from either
+its own pinned copy of the prefix or one shared pin and commits a distinct
+row. Both arms use the same two-reader `pkg.nxrt.state` program. The trace
+uses a single FP32 layer, two query heads, one KV head, key width two and
+value width three. Each 16-row page holds 320 bytes.
+
+|Prefix rows|Eight pinned copies + children, B|One pin + children, B|COW bytes per child in either arm|Logical KV reads per child, B|
+|---:|---:|---:|---:|---:|
+|32,768|5,245,440|657,920|0|2,621,520|
+|32,771|5,248,000|658,240|320|2,621,760|
+
+The counts cover unique live page payload at peak and match the pool grant.
+At the second cut each child splits only the partially filled page. Releasing
+the pins drops the original partial pages. Every child still references
+2,049 pages in both arms. Sharing reduces physical storage while each query
+still reads its full history. The trace checks identical outputs across arms
+and compares both readers with a uniform-attention FP32 sum.
+
+After releasing the pins, rewind one child to 32,767 rows and rewrite its
+last slot. The shared arm copies one additional page. The independent arm
+copies none. A shorter cursor cannot shorten the initialized physical span
+needed by the other seven children. Check every sibling's cursor and KV
+contents after removing the edited child, then release all storage.
+
+This is a sequential, synthetic ownership test. The byte counts exclude
+metadata, verification exports and kernel workspace. They do not measure
+RSS, memory bus traffic, concurrent throughput or full-model latency.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort --test_arg=eight_agents_share
+```
+
 ## Reproduce
 
 Apple M5 Ultra, macOS 27.2.1, Rust 1.100.1 release on `c3b6305b2` plus

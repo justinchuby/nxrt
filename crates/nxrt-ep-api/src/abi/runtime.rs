@@ -590,9 +590,11 @@ impl ResolvedDeviceInvocation<'_> {
     }
 
     /// Seed an input, reusing a supplied exact backing or allocating on a miss.
-    /// Empty symbolic seeds reserve a token without copying any bytes.
+    /// The exact runtime's stream owns one reusable synchronous Host upload
+    /// workspace. Empty symbolic seeds reserve a token without copying bytes.
     pub fn upload_input(
         &self,
+        stream: &super::PluginDeviceStream,
         slot: usize,
         bytes: &[u8],
         loan: &mut Option<super::PluginDeviceAllocation>,
@@ -602,7 +604,14 @@ impl ResolvedDeviceInvocation<'_> {
         } else {
             super::device::ResidentUploadStorage::Allocate
         };
-        super::device::upload_resident_input(self.shared, &self.partition, slot, bytes, storage)
+        super::device::upload_resident_input(
+            self.shared,
+            &self.partition,
+            slot,
+            bytes,
+            storage,
+            Some(stream),
+        )
     }
 
     /// Prepare one fenced invocation with dynamic scratch outside capture.
@@ -985,7 +994,7 @@ impl PreparedDeviceInvocation {
             .as_ref()
             .expect("prepared Device invocation")
             .invocation_partition(extents)?;
-        super::device::upload_resident_input(shared, &contract, slot, bytes, storage)
+        super::device::upload_resident_input(shared, &contract, slot, bytes, storage, None)
     }
 
     /// Run with Host seeds or read-only residents in compiled input order.

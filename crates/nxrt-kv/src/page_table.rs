@@ -640,7 +640,8 @@ pub struct Page {
     pub id: PageId,
     /// Number of active references (for CoW).
     pub ref_count: u32,
-    /// How many token slots in this page are filled (0..=page_size).
+    /// Initialized physical span (0..=page_size). A sequence may see fewer
+    /// rows after a fork or rewind. Bound its reads by its own logical length.
     pub filled: usize,
     /// Last access timestamp (for LRU eviction).
     pub last_access: u64,

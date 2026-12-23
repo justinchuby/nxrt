@@ -97,20 +97,20 @@ impl RegionOutputs<'_> {
     /// Repeat a materialized output or its external-binding marker. Only
     /// the first slot consumes the producer or requests a readback.
     pub fn repeat(&mut self, first: usize) -> Result<()> {
-        self.repeat_with(first, |tensor| tensor)
+        self.repeat_with(first, |tensor| Ok(tensor.try_clone()?))
     }
 
-    pub(super) fn repeat_with(
+    /// Materialize a repeated tensor using the caller's ownership policy.
+    pub fn repeat_with(
         &mut self,
         first: usize,
-        own: impl FnOnce(Tensor) -> Tensor,
+        duplicate: impl FnOnce(&Tensor) -> Result<Tensor>,
     ) -> Result<()> {
         let missing = || {
             RuntimeError::Internal(format!(
                 "repeated output references unpublished slot {first}. Rebuild the graph output order"
             ))
         };
-        let duplicate = |tensor: &Tensor| -> Result<Tensor> { Ok(own(tensor.try_clone()?)) };
         let value = match &mut self.0 {
             Destination::Tensors(values, _) => {
                 values.push(duplicate(values.get(first).ok_or_else(missing)?)?);

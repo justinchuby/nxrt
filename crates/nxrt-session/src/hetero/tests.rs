@@ -3459,6 +3459,98 @@ fn host_cover_search_prices_linked_cpu_completion_against_its_whole_offer() {
 }
 
 #[test]
+fn host_cover_discovery_honors_hard_controls_when_retaining_hints() {
+    use nxrt_cost_model::{ExecutionPhase, PhaseKind};
+
+    let graph = primitive_add_relu_graph();
+    let order = graph.topological_order().unwrap();
+    let [add, relu] = order.as_slice() else {
+        panic!("expected Add and Relu");
+    };
+    let paths = ModelPathLog::default();
+    let mut whole = AcceleratorEp::new(vec!["Add", "Relu"]);
+    whole.host_model_paths = Some(paths.clone());
+    let mut accelerator = AcceleratorEp::new(vec!["Add"]);
+    accelerator.host_model_paths = Some(ModelPathLog::default());
+    accelerator.return_host_artifact = true;
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let candidates = vec![
+        EpCandidate::from_provider(EpId(0), Arc::new(whole)),
+        EpCandidate::from_provider(EpId(1), Arc::new(accelerator)),
+        EpCandidate::from_provider(EpId(2), linked_compile_only_cpu(&weights, limits)),
+    ];
+    let selector = |id| crate::RegionSelector::Nodes([id].into());
+    let pinned = PlacementControl::new()
+        .pin_region(selector(*add), EpId(0))
+        .phase(ExecutionPhase::Decode { batch_size: 1 })
+        .phase_override(
+            PhaseKind::Decode,
+            crate::PhasePlacementOverride {
+                pinned_regions: vec![(selector(*add), EpId(1)), (selector(*relu), EpId(2))],
+                ..Default::default()
+            },
+        );
+    let unseeded =
+        HostRegionOffers::query(&graph, weights.clone(), None, candidates.clone(), &limits)
+            .unwrap();
+    assert!(
+        unseeded
+            .search(PlacementCostModel::new(), pinned.clone(), |_| Ok(true))
+            .is_err()
+    );
+    assert_eq!(paths.lock().unwrap().len(), 1);
+    for (control, expected_queries) in [
+        (pinned, 2),
+        (PlacementControl::new().exclude_ep(EpId(0)), 2),
+    ] {
+        let snapshot = HostRegionOffers::query_with_control(
+            &graph,
+            weights.clone(),
+            None,
+            candidates.clone(),
+            &limits,
+            control.clone(),
+        )
+        .unwrap();
+        assert_eq!(paths.lock().unwrap().len(), expected_queries);
+        let selected = snapshot
+            .search(PlacementCostModel::new(), control, |_| Ok(true))
+            .unwrap();
+        assert_eq!(selected.plan().partitions.len(), 2);
+        assert_eq!(selected.plan().node_placement[add], EpId(1));
+        assert_eq!(selected.plan().node_placement[relu], EpId(2));
+        let mut session = selected.into_session().unwrap();
+        let x = Tensor::from_f32(&[4], &[2., 2., -15., 25.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [3., 0., 0., 5.]
+        );
+    }
+
+    let exclusive = PlacementControl::new().require_exclusive(EpId(2));
+    let no_compiler = crate::session_build::auto_detect_cpu_ep().unwrap();
+    assert!(no_compiler.host_region_compiler().is_none());
+    let snapshot = HostRegionOffers::query_with_control(
+        &graph,
+        weights,
+        None,
+        vec![
+            EpCandidate::from_provider(EpId(0), no_compiler),
+            candidates[2].clone(),
+        ],
+        &limits,
+        exclusive.clone(),
+    )
+    .unwrap();
+    let selected = snapshot
+        .search(PlacementCostModel::new(), exclusive, |_| Ok(true))
+        .unwrap();
+    assert_eq!(selected.plan().partitions.len(), 1);
+    assert_eq!(selected.plan().partitions[0].ep, EpId(2));
+}
+
+#[test]
 fn host_cover_discovery_keeps_one_residual_for_identical_members_and_ports() {
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let cache = source_view_cache(&graph).unwrap();
@@ -3743,6 +3835,55 @@ fn host_cover_search_skips_mixed_offers_from_an_exclusive_provider() {
     }
     assert!(exclusive.compiled_host_claims.lock().unwrap().is_empty());
     assert!(tail.compiled_host_claims.lock().unwrap().is_empty());
+}
+
+#[test]
+fn forwarding_only_host_cover_has_no_scoped_allocation_owner() {
+    use nxrt_ep_api::resources::{ExecutionResources, ResourceDomain};
+    use nxrt_memory_governor::ProcessMemoryManager;
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1]));
+    graph.add_input(x);
+    graph.add_output(x);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let snapshot = HostRegionOffers::query(
+        &graph,
+        weights.clone(),
+        None,
+        vec![EpCandidate::from_provider(
+            EpId(0),
+            linked_compile_only_cpu(&weights, limits),
+        )],
+        &limits,
+    )
+    .unwrap();
+    let select = || {
+        snapshot
+            .search(
+                PlacementCostModel::new(),
+                PlacementControl::default(),
+                |_| Ok(true),
+            )
+            .unwrap()
+    };
+    let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+    assert_eq!(
+        select().into_session().unwrap().run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [3.],
+    );
+    let manager = ProcessMemoryManager::new().unwrap();
+    let resources =
+        Arc::new(ExecutionResources::new(ResourceDomain::new(&manager), vec![]).unwrap());
+    let Err(error) = select().into_session_with_resources(resources) else {
+        panic!("a scoped cover needs a selected allocation provider");
+    };
+    assert!(
+        error.to_string().contains("select a nonempty cover"),
+        "{error}"
+    );
 }
 
 #[test]

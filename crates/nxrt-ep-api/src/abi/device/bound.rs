@@ -7,6 +7,7 @@ pub use feedback::FixedDeviceFeedback;
 pub struct PluginDeviceStream {
     stream: Rc<InvocationStream>,
     allocator: Rc<DeviceAllocator>,
+    transfers: Rc<SyncTransfers>,
 }
 
 /// Exclusive, uninitialized Device backing. Preparing a dispatch consumes
@@ -159,15 +160,7 @@ pub struct FixedDeviceSequence {
     executable: Option<FixedGraphExecutable>,
     stream: PluginDeviceStream,
     calls: Option<Vec<BoundCall>>,
-    refill_workspace: Option<RefillWorkspace>,
     completed: bool,
-}
-
-// All refills on a sequence are synchronous and exclusive. One allocation
-// covers every port, including ordinary feeds shared by both feedback banks.
-struct RefillWorkspace {
-    staging: HostStaging,
-    transfer: Transfer,
 }
 
 // The executable must outlive all submitted work, even on a failed fence.
@@ -406,7 +399,17 @@ impl PluginDeviceStream {
         Ok(Some(Self {
             stream: Rc::new(stream),
             allocator,
+            transfers: Rc::default(),
         }))
+    }
+
+    pub(super) fn transfers_for(&self, shared: &PluginKernelShared) -> Result<&SyncTransfers> {
+        if !Arc::ptr_eq(&self.stream.runtime, &shared.runtime) {
+            return Err(kernel_error(
+                "cannot upload through a stream from a different Device runtime; open the stream on this invocation",
+            ));
+        }
+        Ok(&self.transfers)
     }
 
     pub(in crate::abi) fn certifies_ordered_call(&self, shared: &PluginKernelShared) -> bool {
@@ -507,9 +510,9 @@ impl PluginDeviceStream {
             stream: Self {
                 stream: self.stream.clone(),
                 allocator: self.allocator.clone(),
+                transfers: self.transfers.clone(),
             },
             calls: Some(calls),
-            refill_workspace: None,
             completed: false,
         }
     }
@@ -709,13 +712,8 @@ impl PluginDeviceStream {
                 spec.len
             )));
         }
-        let transfer = Transfer::create(runtime)?;
         let action = "resident handoff upload";
-        transfer.check_pair(
-            action,
-            memory_info::host_cpu_memory_info().cast(),
-            boundary.info.cast(),
-        )?;
+        let transfer = self.transfers.take_upload(runtime, action)?;
         let backing = self
             .allocator
             .allocate(&spec, boundary.info, &mut HashSet::new())?;
@@ -724,6 +722,7 @@ impl PluginDeviceStream {
         if let Err(error) = transfer.copy(0, action, &host, &mut device) {
             return Err(reservation.quarantine((host, device, transfer), error));
         }
+        self.transfers.upload.set(Some(transfer));
         Ok(resident_output(device))
     }
 
@@ -791,17 +790,13 @@ impl PluginDeviceStream {
         }
         let spec = bound_tensor_spec(value, buffer.len)?;
         let mut host = target.prepare_readback(&spec)?;
-        let transfer = Transfer::create(runtime)?;
         let action = "explicit Device readback";
-        transfer.check_pair(
-            action,
-            boundary.info.cast(),
-            memory_info::host_cpu_memory_info().cast(),
-        )?;
+        let transfer = self.transfers.take_readback(runtime, action)?;
         let source = spec.value(HostOrtValueStorage::Resident(buffer.clone()))?;
         if let Err(error) = transfer.copy(0, action, &source, &mut host) {
             return Err(reservation.quarantine((source, host, transfer), error));
         }
+        self.transfers.readback.set(Some(transfer));
         Ok(host)
     }
 }
@@ -1035,22 +1030,14 @@ impl FixedDeviceSequence {
         let reservation =
             DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
         let action = "fixed Device input refill";
-        let workspace = match &mut self.refill_workspace {
-            Some(workspace) => workspace,
-            None => self.refill_workspace.insert(RefillWorkspace {
-                staging: HostStaging::new(&bound_tensor_spec(value, buffer.len)?)?,
-                transfer: Transfer::for_upload(runtime, action)?,
-            }),
-        };
-        workspace.staging.write_refill(bytes, dtype.byte_size())?;
-        // The workspace owns the initialized prefix through this synchronous
-        // copy and is quarantined with both views on an ambiguous failure.
+        let transfer = self.stream.transfers.take_upload(runtime, action)?;
         let source = HostOrtValue {
             tensor: value.tensor.clone(),
-            storage: HostOrtValueStorage::Borrowed {
-                ptr: workspace.staging.ptr().cast(),
-                len: bytes.len(),
-            },
+            storage: HostOrtValueStorage::Staging(HostStaging::refill(
+                self.stream.transfers.staging.take(),
+                bytes,
+                dtype.byte_size(),
+            )?),
         };
         // Every reader belongs to the idle sequence. Only this temporary
         // destination grants write access while the reservation blocks dispatch.
@@ -1060,21 +1047,19 @@ impl FixedDeviceSequence {
         };
         let index = bound.state.shared.index;
         self.completed = false;
-        if let Err(error) = workspace
-            .transfer
-            .copy(index, action, &source, &mut destination)
-        {
+        if let Err(error) = transfer.copy(index, action, &source, &mut destination) {
             return Err(reservation.quarantine(
                 (
                     self.executable.take(),
                     self.calls.take(),
                     source,
                     destination,
-                    self.refill_workspace.take(),
+                    transfer,
                 ),
                 error,
             ));
         }
+        self.stream.transfers.recycle_upload(source, transfer);
         Ok(())
     }
 
