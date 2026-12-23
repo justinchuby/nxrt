@@ -2212,7 +2212,7 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
                     "test-plugin",
                     "cpu",
                     Default::default(),
-                    crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+                    crate::plugin_interop::PluginPlacement::AllowCpuFallback,
                 )
                 .unwrap(),
                 cpu.clone(),

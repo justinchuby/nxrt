@@ -119,7 +119,7 @@ fn native_session(
             "mlx",
             "mlx",
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+            nxrt_session::plugin_interop::PluginPlacement::AllowCpuFallback,
         )?,
         Arc::clone(&cpu),
     )?);

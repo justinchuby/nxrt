@@ -2649,8 +2649,12 @@ fn trusted_cuda_plugin_reuses_resident_input() -> Result<(), Box<dyn std::error:
     )?);
     // SAFETY: the runner supplies a trusted image whose CUDA work completes
     // on the invocation stream before Flush returns.
-    let library = unsafe { PluginLibrary::open(&path)?.with_device_execution() }
-        .with_empty_device_enumeration();
+    let library = unsafe {
+        PluginLibrary::open(&path)?.with_device_execution(
+            nxrt_ep_api::abi::PluginDeviceEnumeration::Plugin,
+            nxrt_ep_api::abi::PluginPlacement::Exclusive,
+        )
+    };
     let (_, kernel) = PluginExecutionPlan::compile_tensor_body(
         &relu_graph(4),
         None,

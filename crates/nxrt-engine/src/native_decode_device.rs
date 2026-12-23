@@ -164,7 +164,7 @@ pub(crate) fn hybrid_expert_execution_provider(
             provider_name.clone(),
             device_label.clone(),
             session_options.clone(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         cpu.clone(),
     )
@@ -185,7 +185,7 @@ pub(crate) fn hybrid_expert_execution_provider(
                     provider_name.clone(),
                     device_label.clone(),
                     session_options.clone(),
-                    nxrt_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+                    nxrt_session::plugin_interop::PluginPlacement::AllowCpuFallback,
                 )?,
                 provider,
             )
@@ -243,7 +243,7 @@ pub(crate) fn plugin_execution_provider(
     cpu: std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>,
     session_options: nxrt_ep_api::abi::PluginSessionOptions,
 ) -> nxrt_ep_api::Result<nxrt_session::PluginExecutionProvider> {
-    use nxrt_session::plugin_interop::HostPluginPlacement;
+    use nxrt_session::plugin_interop::PluginPlacement;
     let min_net_score = nxrt_runtime_config::runtime_config().plugin_fusion_min_net_score;
     nxrt_session::PluginExecutionProvider::new(
         nxrt_session::plugin_interop::NativePluginSpec::host(
@@ -253,9 +253,9 @@ pub(crate) fn plugin_execution_provider(
             provider_name,
             session_options,
             if require_full_graph {
-                HostPluginPlacement::Exclusive
+                PluginPlacement::Exclusive
             } else {
-                HostPluginPlacement::AllowCpuFallback
+                PluginPlacement::AllowCpuFallback
             },
         )?,
         cpu,

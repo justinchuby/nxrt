@@ -97,13 +97,13 @@ pub mod plugin_interop {
     pub mod cuda;
     pub use crate::plugin_provider::{ExternalDeviceInvocation, StrictDeviceRegionOffer};
     pub use nxrt_ep_api::abi::{
-        CompletedDeviceDispatch, HostPluginPlacement, NativePluginProfile, NativePluginSpec,
-        PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceEnumeration,
-        PluginDeviceFactory, PluginDeviceGeometry, PluginDeviceInput, PluginDeviceOutput,
-        PluginDeviceStream, PluginDeviceTensor, PluginHardwareDevice, PluginOutputDisposition,
-        PreparedDeviceDispatch, PreparedDeviceInvocation, PreparedDeviceWarmup,
-        StrictDevicePluginSpec, is_plugin_fused_node, plugin_host_kv_tail_rows,
-        plugin_host_retained_kv_tail_rows, plugin_shape_graph, plugin_supports_host_alias,
+        CompletedDeviceDispatch, NativePluginSpec, PendingDeviceDispatch, PluginContract,
+        PluginDeviceAllocation, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+        PluginDeviceInput, PluginDeviceOutput, PluginDeviceStream, PluginDeviceTensor,
+        PluginHardwareDevice, PluginOutputDisposition, PluginPlacement, PreparedDeviceDispatch,
+        PreparedDeviceInvocation, PreparedDeviceWarmup, StrictDevicePluginSpec,
+        is_plugin_fused_node, plugin_host_kv_tail_rows, plugin_host_retained_kv_tail_rows,
+        plugin_shape_graph, plugin_supports_host_alias,
     };
     #[cfg(feature = "staged-kv-tail-test-probe")]
     pub use nxrt_ep_api::abi::{
@@ -1699,7 +1699,6 @@ impl SessionBuilder {
                 plugin.library().ok(),
                 plugin.spec().registration(),
                 plugin.spec().device_type(),
-                plugin.spec().profile(),
             );
             let make_manifest_profile =
                 |target_path: &Path| -> Result<Option<(PathBuf, String, EpContextProfileEntry)>> {

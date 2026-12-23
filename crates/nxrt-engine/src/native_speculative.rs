@@ -3030,7 +3030,7 @@ fn compact_driver_checks_plugin_token_decoder_inventory() -> anyhow::Result<()> 
                 "token_decoder_fixture",
                 "plugin",
                 Default::default(),
-                nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+                nxrt_session::plugin_interop::PluginPlacement::Exclusive,
             )?,
             cpu,
         )?);

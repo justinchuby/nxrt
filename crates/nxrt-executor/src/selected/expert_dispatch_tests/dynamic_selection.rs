@@ -119,7 +119,7 @@ fn check_dynamic_selection(use_mlx: bool, choice: Choice, direct: bool) {
                         "mlx_dynamic_experts",
                         "mlx",
                         Default::default(),
-                        crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+                        crate::plugin_interop::PluginPlacement::AllowCpuFallback,
                     )
                     .unwrap(),
                     host.clone(),

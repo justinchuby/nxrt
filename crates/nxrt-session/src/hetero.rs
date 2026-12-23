@@ -915,11 +915,9 @@ impl SelectedDeviceCover {
         device: Arc<dyn ExecutionProvider>,
         plugin: &crate::PluginExecutionProvider,
     ) -> Result<([ProviderPlacement; 2], DeviceId)> {
-        use nxrt_ep_api::abi::{NativePluginProfile, PluginDeviceFactory, PluginDeviceGeometry};
-        let NativePluginProfile::StrictDevice {
-            factory: PluginDeviceFactory::Governed(memory),
-            geometry: PluginDeviceGeometry::Static,
-        } = plugin.spec().profile()
+        use nxrt_ep_api::abi::{PluginDeviceFactory, PluginDeviceGeometry};
+        let Some((PluginDeviceFactory::Governed(memory), PluginDeviceGeometry::Static)) =
+            plugin.spec().contract().resident_binding()
         else {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: "the selected mixed Device path requires a governed strict Device registration with static geometry".into(),

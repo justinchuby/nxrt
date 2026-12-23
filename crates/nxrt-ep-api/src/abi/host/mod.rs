@@ -597,7 +597,7 @@ impl HostFixedInput {
 /// - `compact`: `CompleteTensorBody` claims where constant initializers were
 ///   removed from `claim.input_values`, so the caller passes only `caller_count`
 ///   positional inputs (`0..caller_count`).
-/// - `overlay`: ordinary `PluginExecution::Host` claims where `claim.input_values`
+/// - `overlay`: ordinary Host claims where `claim.input_values`
 ///   is preserved intact, so the caller still passes all `bindings.len()` inputs.
 ///   At `Compute` time, once every `Fixed` slot matches the caller's view
 ///   (pointer, layout, residency, and `ExternalMmap` provenance), only the

@@ -2828,8 +2828,7 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
     let mut changed_plan = selected.clone();
     changed_plan.legalized_graph = Some(Arc::new(revision));
     let error = execute(&changed_plan, &graph, &weights, &providers, &[], &limits)
-        .err()
-        .expect("a modified plan must not compile a discovered offer on another graph");
+        .expect_err("a modified plan must not compile a discovered offer on another graph");
     assert!(error.to_string().contains("discovery source"));
     let replaced_weights = Arc::new(WeightStore::new());
     let error = execute(
@@ -2840,16 +2839,14 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
         &[],
         &limits,
     )
-    .err()
-    .expect("an unrelated store must not be used to compile a discovered offer");
+    .expect_err("an unrelated store must not be used to compile a discovered offer");
     assert!(
         error
             .to_string()
             .contains("initializer store from discovery")
     );
     let error = execute(&selected, &graph, &weights, &providers, &[], &limits)
-        .err()
-        .expect("the fixture must stop at the first winning region's compile");
+        .expect_err("the fixture must stop at the first winning region's compile");
     assert!(error.to_string().contains("recorded model source path"));
     assert_eq!(
         *add.compiled_host_claims.lock().unwrap(),
@@ -3230,8 +3227,7 @@ fn selected_host_offers_keep_their_lowered_work_after_topological_ordering() {
         &[],
         &Default::default(),
     )
-    .err()
-    .expect("reject the replacement before compiling the first partition");
+    .expect_err("reject the replacement before compiling the first partition");
     assert!(error.to_string().contains("offering provider"));
 
     let plan =
@@ -3285,8 +3281,7 @@ fn compiled_host_partition_passes_the_original_offer_to_compile() {
         &[],
         &limits,
     )
-    .err()
-    .expect("a modified partition must not reach compilation");
+    .expect_err("a modified partition must not reach compilation");
     assert!(
         error
             .to_string()
@@ -3295,8 +3290,7 @@ fn compiled_host_partition_passes_the_original_offer_to_compile() {
     assert!(host.compiled_host_claims.lock().unwrap().is_empty());
 
     let error = execute(&plan, &graph, &weights, &[slot], &[], &limits)
-        .err()
-        .expect("the fixture must stop at compilation");
+        .expect_err("the fixture must stop at compilation");
     assert!(error.to_string().contains("recorded model source path"));
     assert_eq!(*host.compiled_host_claims.lock().unwrap(), [claim]);
 }

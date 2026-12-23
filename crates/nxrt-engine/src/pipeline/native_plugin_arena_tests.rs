@@ -352,7 +352,7 @@ fn shared_plugin_provider_keeps_each_graphs_actual_compiled_artifact() -> anyhow
             "shared_semantic_plugin",
             "mlx",
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+            nxrt_session::plugin_interop::PluginPlacement::AllowCpuFallback,
         )?,
         cpu.clone(),
     )?);

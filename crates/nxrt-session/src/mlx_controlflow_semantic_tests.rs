@@ -21,7 +21,7 @@ fn plugin() -> Arc<PluginExecutionProvider> {
                 "mlx",
                 "mlx",
                 Default::default(),
-                crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+                crate::plugin_interop::PluginPlacement::AllowCpuFallback,
             )
             .unwrap(),
             cpu,

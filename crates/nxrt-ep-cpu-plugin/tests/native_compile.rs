@@ -1,4 +1,4 @@
-use nxrt_ep_api::abi::{HostPluginPlacement, NativePluginSpec, is_plugin_fused_node};
+use nxrt_ep_api::abi::{NativePluginSpec, PluginPlacement, is_plugin_fused_node};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, static_shape};
 use nxrt_session::{InferenceSession, PluginExecutionProvider, Tensor};
@@ -32,7 +32,7 @@ fn native_cpu_plugin_executes_a_region_and_a_singleton() -> Result<(), Box<dyn s
             "cpu_ep",
             "cpu",
             Default::default(),
-            HostPluginPlacement::Exclusive,
+            PluginPlacement::Exclusive,
         )?;
         let plugin = Arc::new(PluginExecutionProvider::new(spec, cpu.clone())?);
         let mut session = InferenceSession::builder()
@@ -63,7 +63,7 @@ fn legacy_cpu_region_uses_the_lowered_kernels(
         "cpu_ep",
         "cpu",
         Default::default(),
-        HostPluginPlacement::Exclusive,
+        PluginPlacement::Exclusive,
     )?;
     let mut graph = Graph::new();
     graph.set_opset_import("", 11);
