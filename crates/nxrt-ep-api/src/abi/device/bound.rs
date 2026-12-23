@@ -22,6 +22,11 @@ impl PluginDeviceAllocation {
 }
 
 impl PluginDeviceTensor {
+    /// Payload size of this completed allocation, excluding allocator overhead.
+    pub fn byte_len(&self) -> usize {
+        self.0.byte_len()
+    }
+
     /// Recover exclusive writable backing from a completed tensor. If a
     /// prepared or submitted reader still retains the tensor, return it
     /// unchanged so the caller can finish or release that reader first.
@@ -584,6 +589,73 @@ impl PluginDeviceStream {
         Ok((calls, reservation))
     }
 
+    /// Reject a busy or quarantined target before installing a completed
+    /// replica. This checks present availability without reserving future work.
+    pub fn ensure_idle(&self) -> Result<()> {
+        let boundary = self.stream.runtime.device.as_ref().expect("Device stream");
+        DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch).map(drop)
+    }
+
+    /// True only for streams backed by the same live plugin runtime.
+    /// Matching device names, ordinals and library paths do not confer access.
+    pub fn shares_runtime_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.stream.runtime, &other.stream.runtime)
+    }
+
+    /// Retain a read-only allocation within a runtime, or explicitly bridge
+    /// one completed tensor through a bounded Host allocation. Both copies
+    /// are synchronous. Set the budget to zero to require direct sharing.
+    pub fn import_resident(
+        &self,
+        source: &Self,
+        tensor: &PluginDeviceTensor,
+        host_staging_limit: usize,
+    ) -> Result<PluginDeviceTensor> {
+        let HostOrtValueStorage::Resident(buffer) = &tensor.0.storage else {
+            unreachable!("completed tensor has a resident owner");
+        };
+        let runtime = &self.stream.runtime;
+        let boundary = runtime.device.as_ref().expect("Device stream");
+        let origin = &source.stream.runtime;
+        if !Arc::ptr_eq(&buffer.allocator.runtime, origin)
+            || buffer.info != origin.device.as_ref().expect("Device stream").info
+        {
+            return Err(kernel_error(
+                "resident handoff needs the tensor's exact source runtime. Pass its issuing stream",
+            ));
+        }
+        let spec = bound_tensor_spec(&tensor.0, buffer.len)?;
+        let reservation =
+            DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
+        if self.shares_runtime_with(source) {
+            return Ok(PluginDeviceTensor(
+                spec.value(HostOrtValueStorage::Resident(buffer.clone()))?,
+            ));
+        }
+        if spec.len == 0 || spec.len > host_staging_limit {
+            return Err(kernel_error(format!(
+                "resident handoff needs a nonempty tensor and {} Host staging bytes, limit {host_staging_limit}. Use a compatible runtime or increase the staging limit",
+                spec.len
+            )));
+        }
+        let transfer = Transfer::create(runtime)?;
+        let action = "resident handoff upload";
+        transfer.check_pair(
+            action,
+            memory_info::host_cpu_memory_info().cast(),
+            boundary.info.cast(),
+        )?;
+        let backing = self
+            .allocator
+            .allocate(&spec, boundary.info, &mut HashSet::new())?;
+        let mut device = spec.value(HostOrtValueStorage::Device(backing))?;
+        let host = source.readback_staging(&tensor.0)?;
+        if let Err(error) = transfer.copy(0, action, &host, &mut device) {
+            return Err(reservation.quarantine((host, device, transfer), error));
+        }
+        Ok(resident_output(device))
+    }
+
     /// Explicit synchronous readback of a completed allocation from this
     /// runtime. It is not part of dispatch or completion.
     pub fn readback(&self, tensor: &PluginDeviceTensor) -> Result<Vec<u8>> {
@@ -605,6 +677,20 @@ impl PluginDeviceStream {
         value: &HostOrtValue,
         consume: impl FnOnce(&[u8]) -> T,
     ) -> Result<T> {
+        let host = self.readback_staging(value)?;
+        let HostOrtValueStorage::Staging(bytes) = host.storage else {
+            unreachable!("explicit Host staging");
+        };
+        // SAFETY: the Native Device copy without a stream completes before
+        // returning; HostStaging owns this initialized range.
+        Ok(consume(unsafe {
+            std::slice::from_raw_parts(bytes.ptr(), bytes.len())
+        }))
+    }
+
+    // Keep ownership through any subsequent Device upload, including
+    // quarantine. No staging pointer escapes into Session code.
+    fn readback_staging(&self, value: &HostOrtValue) -> Result<HostOrtValue> {
         let runtime = &self.stream.runtime;
         let boundary = runtime.device.as_ref().expect("Device stream");
         let reservation =
@@ -632,16 +718,7 @@ impl PluginDeviceStream {
         if let Err(error) = transfer.copy(0, action, &source, &mut host) {
             return Err(reservation.quarantine((source, host, transfer), error));
         }
-        let HostOrtValueStorage::Staging(bytes) = host.storage else {
-            unreachable!("explicit Host staging");
-        };
-        drop(transfer);
-        drop(reservation);
-        // SAFETY: the Native Device copy without a stream completes before
-        // returning; HostStaging owns this initialized range.
-        Ok(consume(unsafe {
-            std::slice::from_raw_parts(bytes.ptr(), bytes.len())
-        }))
+        Ok(host)
     }
 }
 

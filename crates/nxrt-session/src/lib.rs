@@ -190,6 +190,14 @@ mod error {
             #[source]
             source: nxrt_ep_api::EpError,
         },
+        #[error(
+            "resident handoff failed at slot {slot:?}: {source}. Discard this transfer and check both device runtimes"
+        )]
+        ResidentHandoff {
+            slot: String,
+            #[source]
+            source: nxrt_ep_api::EpError,
+        },
         #[error("Host cover alternative #{index}: {source}")]
         HostCoverAlternative {
             index: usize,

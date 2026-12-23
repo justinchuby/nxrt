@@ -378,6 +378,21 @@ fn paired_plan(
     plugin: StrictDevicePluginSpec,
     feed: bool,
 ) -> (ResidentFeedbackSession, StateHandle<ResidentState>) {
+    let (group, spec) = paired_schema(feed);
+    let (provider, session) = paired_session(plugin, &group);
+    let plan = bind_pair(&provider, &session, &spec, feed);
+    let mut seed = vec![("x", Tensor::from_f32(&[1], &[1.]).unwrap())];
+    if !feed {
+        seed.insert(0, ("v", Tensor::from_f32(&[1], &[2.]).unwrap()));
+    }
+    let head = StateHandle::new(plan.upload(&spec.initial(seed).unwrap()).unwrap());
+    (plan, head)
+}
+
+fn paired_session(
+    plugin: StrictDevicePluginSpec,
+    group: &SharedWeightGroup,
+) -> (Arc<PluginExecutionProvider>, InferenceSession) {
     let provider = Arc::new(
         PluginExecutionProvider::new(
             plugin,
@@ -394,6 +409,17 @@ fn paired_plan(
     for (a, b, y) in [(v, x, v1), (x, v1, x1)] {
         graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(a), Some(b)], vec![y]));
     }
+    let session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(provider.clone())
+        .weight_sharing_group(group)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    (provider, session)
+}
+
+fn paired_schema(feed: bool) -> (SharedWeightGroup, TensorStateSpec) {
     let group = SharedWeightGroup::new("paired-feedback");
     let spec = TensorStateSpec::new(
         &group,
@@ -408,17 +434,19 @@ fn paired_plan(
             .collect(),
     )
     .unwrap();
-    let session = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .execution_provider(provider.clone())
-        .weight_sharing_group(&group)
-        .option("optimization", "none")
-        .build()
-        .unwrap();
-    let plan = provider
+    (group, spec)
+}
+
+fn bind_pair(
+    provider: &PluginExecutionProvider,
+    session: &InferenceSession,
+    spec: &TensorStateSpec,
+    feed: bool,
+) -> ResidentFeedbackSession {
+    provider
         .prepare_resident_feedback(
-            &session,
-            &spec,
+            session,
+            spec,
             &[
                 GraphStateBinding {
                     slot: "v",
@@ -432,14 +460,10 @@ fn paired_plan(
                 },
             ][usize::from(feed)..],
         )
-        .unwrap();
-    let mut seed = vec![("x", Tensor::from_f32(&[1], &[1.]).unwrap())];
-    if !feed {
-        seed.insert(0, ("v", Tensor::from_f32(&[1], &[2.]).unwrap()));
-    }
-    let head = StateHandle::new(plan.upload(&spec.initial(seed).unwrap()).unwrap());
-    (plan, head)
+        .unwrap()
 }
+
+mod handoff;
 
 fn paired_feedback(plugin: StrictDevicePluginSpec) {
     let (plan, head) = paired_plan(plugin, false);

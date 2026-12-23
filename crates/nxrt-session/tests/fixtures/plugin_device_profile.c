@@ -27,6 +27,7 @@ struct PairCall {
 };
 
 static bool pair_decline, pair_feed;
+static size_t fail_copy_at;
 struct ResidentStream {
     OrtSyncStreamImpl api;
     float *pending;
@@ -676,6 +677,8 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
         CHECK(api->GetTensorSizeInBytes(src[0], &bytes));
     memcpy(to, from, bytes);
     ++copies;
+    if (copies == fail_copy_at)
+        return api->CreateStatus(ORT_FAIL, "fixture lost completion on the second slot");
     return NULL;
 }
 static void release_transfer(OrtDataTransferImpl *transfer) {}
@@ -732,7 +735,10 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
     if (name && !strcmp(name, "batch-check") &&
         (batch_compiles != 2 || batch_releases != 2 || live_batch_infos || invalid_batch_release))
         return api->CreateStatus(ORT_FAIL, "each staged Compile batch must be released separately after failure");
-    pair_feed = name && !strcmp(name, "feedback-feed");
+    // The source first uploads two seeds. The target starts with no copies.
+    fail_copy_at = name && !strcmp(name, "feedback-copy-failure") ? 2 :
+                   name && !strcmp(name, "feedback-read-failure") ? 4 : 0;
+    pair_feed = fail_copy_at || (name && !strcmp(name, "feedback-feed"));
     pair_decline = name && !strcmp(name, "feedback-decline");
     mode = name && (!strcmp(name, "whole") || !strcmp(name, "domain-success") || !strcmp(name, "batch-check")) ? 1 :
            name && !strcmp(name, "partial") ? 2 :
