@@ -18,7 +18,7 @@ mod versions;
 pub use versions::{
     BoundPagedBatch, PagedBundle, PagedChunk, PagedChunkOutcome, PagedHistory, PagedKvSession,
     PagedKvStore, PagedLayerStep, PagedLayers, PagedStepResult, PagedStoreBusy, PendingPagedChunk,
-    PendingPagedLayers, PendingPagedStep,
+    PendingPagedLayers, PendingPagedStep, RecoveredPrefix, SparsePagedLayers,
 };
 
 pub struct PagedKvStep {

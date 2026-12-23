@@ -4,7 +4,10 @@
 mod batch;
 mod layers;
 pub use batch::{BoundPagedBatch, PagedChunk, PagedChunkOutcome, PendingPagedChunk};
-pub use layers::{PagedBundle, PagedLayerStep, PagedLayers, PendingPagedLayers};
+pub use layers::{
+    PagedBundle, PagedLayerStep, PagedLayers, PendingPagedLayers, RecoveredPrefix,
+    SparsePagedLayers,
+};
 
 use super::PagedKvStep;
 use anyhow::{Result, ensure};
