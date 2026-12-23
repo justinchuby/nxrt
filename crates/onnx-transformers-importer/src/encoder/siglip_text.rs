@@ -2,7 +2,7 @@
 
 use super::{
     clip_text::metadata_field,
-    contrastive_text::{PreNormText, TOKENS},
+    contrastive_stack::{PreNormText, TOKENS},
 };
 use crate::{
     CONFIG, ComponentArtifact, ImportOptions, bind_component, config::declared_dtype,

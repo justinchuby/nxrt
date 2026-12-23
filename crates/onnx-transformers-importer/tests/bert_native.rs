@@ -71,6 +71,8 @@ mod roformer;
 mod segformer;
 #[path = "support/sequence_classification_native.rs"]
 mod sequence_classification;
+#[path = "support/siglip2_vision_native.rs"]
+mod siglip2_vision;
 #[path = "support/siglip_classifier_native.rs"]
 mod siglip_classifier;
 #[path = "support/siglip_joint_native.rs"]

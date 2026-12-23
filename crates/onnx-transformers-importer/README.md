@@ -279,6 +279,17 @@ order. It L2-normalizes the tower outputs and applies the original learned
 `exp(logit_scale)` and `logit_bias` to cosine scores. It requires the vision
 probe head and returns logits, not sigmoid probabilities or training loss.
 
+`import_siglip2_vision_checkpoint` extracts the Float32 NaFlex tower from
+`Siglip2VisionModel` and paired `Siglip2Model`. Supply the processor's
+flattened normalized RGB `pixel_values` (`[images, patches, 3 * patch_size²]`),
+Int64 `pixel_attention_mask` (`[images, patches]`), and Int64 `spatial_shapes`
+(`[images, 2]`, height then width). Grid dimensions must be positive, fit
+the padded sequence, and have at least one visible key per image. Different
+images may use different grids in one batch. The graph resamples the original
+position table with antialiasing and returns post-LayerNorm patch features
+and optionally the masked probe pooler output. It does not import SigLIP2
+joint scoring or the image classifier.
+
 Image classification also supports the documented Float32 profiles for BEiT,
 EfficientNet, MobileViT, RegNet, SegFormer, SigLIP, and Swin. These retain each
 model's original attention, convolution, and pooling behavior. Supply the
@@ -525,7 +536,7 @@ not normalized retrieval embeddings or joint image-text scores.
 SigLIP text supports explicitly declared Float32 `SiglipTextModel`,
 `Siglip2TextModel`, and extraction from paired `SiglipModel` and
 `Siglip2Model` checkpoints. This does not import SigLIP2 NaFlex vision or
-joint scoring. Supply Int64 `input_ids`
+joint scoring through the text route. Supply Int64 `input_ids`
 and binary `attention_mask` (`[batch, sequence]`, ones when unpadded).
 The graph returns `last_hidden_state` after final LayerNorm and
 `pooler_output` after the learned biased projection. Pooling reads the final

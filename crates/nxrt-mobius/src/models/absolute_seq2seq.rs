@@ -118,7 +118,7 @@ fn invalid(detail: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("absolute encoder-decoder: {detail}"))
 }
 
-fn dimension(op: &mut OpBuilder<'_>, value: &Value, axis: i64) -> Result<Value> {
+pub(crate) fn dimension(op: &mut OpBuilder<'_>, value: &Value, axis: i64) -> Result<Value> {
     let shape = op.shape(value)?;
     op.onnx(
         "Gather",
@@ -136,11 +136,11 @@ fn sequence_positions(op: &mut OpBuilder<'_>, ids: &Value) -> Result<Value> {
     )
 }
 
-fn unsqueeze(op: &mut OpBuilder<'_>, value: &Value, axes: &[i64]) -> Result<Value> {
+pub(crate) fn unsqueeze(op: &mut OpBuilder<'_>, value: &Value, axes: &[i64]) -> Result<Value> {
     op.onnx("Unsqueeze", &[value.into(), Input::Ints(axes)], &[])
 }
 
-fn key_visibility(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
+pub(crate) fn key_visibility(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
     let keep = op.cast(mask, DataType::Bool)?;
     unsqueeze(op, &keep, &[1, 2])
 }
@@ -152,7 +152,7 @@ fn causal_visibility(op: &mut OpBuilder<'_>, query: &Value, key: &Value) -> Resu
     unsqueeze(op, &keep, &[0, 1])
 }
 
-fn additive_mask(op: &mut OpBuilder<'_>, keep: &Value) -> Result<Value> {
+pub(crate) fn additive_mask(op: &mut OpBuilder<'_>, keep: &Value) -> Result<Value> {
     // The finite minimum preserves eager Softmax behavior for fully masked rows.
     op.onnx(
         "Where",
@@ -274,7 +274,6 @@ impl AbsoluteSequence {
         encoder: &EncoderStack,
         causal: bool,
     ) -> Result<(Value, Value)> {
-        let geometry = self.geometry(encoder.input.heads, AttentionScale::Scores)?;
         let batch = graph.symbol("batch")?;
         let seq = graph.symbol("source_sequence")?;
         let ids = graph.input("input_ids", DataType::Int64, vec![batch, seq])?;
@@ -289,20 +288,39 @@ impl AbsoluteSequence {
             keep = op.onnx("And", &[(&keep).into(), (&visible).into()], &[])?;
         }
         let bias = additive_mask(&mut op, &keep)?;
-        let mut x = self.embed(&mut op, &ids, positions.as_ref(), None, &encoder.input)?;
-        let stack = &encoder.input.stack_norm;
-        for (i, layer) in encoder.layers.iter().enumerate() {
+        let x = self.embed(&mut op, &ids, positions.as_ref(), None, &encoder.input)?;
+        let x = self.encode_features(
+            &mut op,
+            x,
+            &encoder.layers,
+            &encoder.input.stack_norm,
+            encoder.input.heads,
+            &bias,
+        )?;
+        Ok((ids, x))
+    }
+
+    pub(crate) fn encode_features(
+        &self,
+        op: &mut OpBuilder<'_>,
+        mut x: Value,
+        layers: &[Seq2SeqLayer],
+        stack: &StackNormalization,
+        heads: usize,
+        bias: &Value,
+    ) -> Result<Value> {
+        let geometry = self.geometry(heads, AttentionScale::Scores)?;
+        for (i, layer) in layers.iter().enumerate() {
             x = op.with_scope(format!("encoder/layers/{i}"), |op| {
                 let weights = &layer.self_attention;
                 let input = self.branch_input(op, &x, &weights.norm, stack)?;
                 let bank = geometry.project_kv(self, op, &input, weights)?;
-                let branch = geometry.attend_bank(self, op, input, &bank, Some(&bias), weights)?;
+                let branch = geometry.attend_bank(self, op, input, &bank, Some(bias), weights)?;
                 let x = self.residual(op, &x, &branch, &weights.norm, stack)?;
                 self.feed_forward(op, x, layer, stack)
             })?;
         }
-        let x = self.finish_stack(&mut op, x, stack)?;
-        Ok((ids, x))
+        self.finish_stack(op, x, stack)
     }
 
     /// Append to each layer's typed self-attention state. The decoder key mask
@@ -440,7 +458,7 @@ impl AbsoluteSequence {
         graph.finish_component()
     }
 
-    fn parameter(&self, name: &str) -> Result<Parameter> {
+    pub(crate) fn parameter(&self, name: &str) -> Result<Parameter> {
         self.tensors
             .get(name)
             .filter(|binding| {

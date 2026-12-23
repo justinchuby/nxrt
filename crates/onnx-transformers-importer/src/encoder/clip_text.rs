@@ -1,4 +1,4 @@
-use super::contrastive_text::{PreNormText, TOKENS};
+use super::contrastive_stack::{PreNormText, TOKENS};
 use crate::{
     CONFIG, ComponentArtifact, ImportOptions, bind_component, config::declared_dtype,
     family_registry::FamilyRegistration, open_checkpoint_weights, read_checkpoint_metadata,
