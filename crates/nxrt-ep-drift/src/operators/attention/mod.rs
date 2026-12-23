@@ -9,6 +9,7 @@ use nxrt_ir::{DataType, Node, Shape};
 use super::{Backend, DeviceGraph, bhwc, checked_dims, diagnostic};
 
 mod append;
+pub(crate) mod indexed;
 pub(super) mod lowering;
 
 pub(super) struct Attention<'a> {
@@ -801,6 +802,7 @@ impl Attention<'_> {
             past: self.geometry[5] as usize,
             external_cache: self.external_cache,
             cache_length: self.geometry[4],
+            pages: None,
         })
     }
 }
@@ -870,6 +872,7 @@ struct AttentionKernel {
     past: usize,
     external_cache: bool,
     cache_length: i32,
+    pages: Option<indexed::Pages>,
 }
 
 impl Kernel for AttentionKernel {
@@ -933,6 +936,15 @@ impl Kernel for AttentionKernel {
                         .ok_or_else(invalid)?;
                 }
             }
+        }
+        let normalized;
+        if let Some(pages) = self.pages {
+            let table = input(3 + usize::from(self.mask))
+                .filter(|view| view.dtype == DataType::Int32)
+                .ok_or_else(invalid)?;
+            // Gather must reject invalid indices even for fully masked blocks.
+            normalized = pages.indices(table)?;
+            sources.push(normalized.as_ptr().cast());
         }
         let lengths;
         if self.external_cache {
