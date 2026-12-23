@@ -114,11 +114,10 @@ impl PluginDeviceStream {
             .clone();
         let reverse = bind_call(
             State::create(shared)?,
-            self,
             inputs,
             outputs,
             live,
-            DispatchWorkspace::Loans(&mut Vec::new()),
+            Some((self, DispatchWorkspace::Loans(&mut Vec::new()))),
             vec![],
         );
         Ok(FixedDeviceFeedback {

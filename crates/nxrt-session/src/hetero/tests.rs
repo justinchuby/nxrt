@@ -8548,7 +8548,7 @@ fn session_lanes_validate_and_rebind_without_device_resources_on_host() {
                 .run_scoped_host_inputs(&[("x", input.borrow_host().unwrap())])
                 .unwrap();
             assert_byte_identical(&scoped, &expected);
-            assert!(lane.device.submission.is_none());
+            assert!(lane.device.stream.is_none());
             assert!(lane.device.workspace.is_none());
             assert!(lane.device.fixed_sequences.is_none());
         }
@@ -9933,10 +9933,10 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
             assert_eq!(stats()[1..], [0, 0, 1]);
         }
         let mut lane = session.execution_lane();
-        for (step, x) in [3., -7.].into_iter().enumerate() {
+        for (step, x) in [3., -7., 5.].into_iter().enumerate() {
             let input = Tensor::from_f32(&[1], &[x]).unwrap();
             let inputs = [("x", &input)];
-            if fail {
+            if fail && step > 0 {
                 let mut sentinel = Tensor::from_f32(&[1], &[91.]).unwrap();
                 // SAFETY: the terminal CPU result has exclusive access to this
                 // independent destination until the synchronous run returns.
@@ -9953,14 +9953,16 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
                 .to_string();
                 assert_eq!(sentinel.to_vec_f32(), [91.]);
                 assert!(
-                    error.contains(if step == 0 {
+                    error.contains(if step == 1 {
                         "second slot"
                     } else {
-                        "quarantined"
+                        "Quarantined"
                     }),
                     "{error}"
                 );
-                assert_eq!(stats()[1..], [4, 8, 1]);
+                assert_eq!(stats(), [3, 8, 16, 1]);
+                assert!(lane.device.workspace.is_none());
+                assert_eq!(ledger.used(Tier::Device), 12);
                 continue;
             }
             let results = lane.run(&inputs).unwrap();
@@ -9970,13 +9972,27 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
                 .iter()
                 .map(|t| t.to_vec_f32()[0])
                 .collect::<Vec<_>>();
-            assert!(lane.device.workspace.is_none());
+            let workspace = lane.device.workspace.as_ref().unwrap();
+            assert_eq!(workspace.ports.len(), 3);
+            assert!(workspace.region_scratch.is_empty());
             if mixed {
                 assert_eq!(values, [x, 1. - x, x - 1., 2. - x]);
             } else {
                 assert_eq!(values, [x + 1., x + 2.]);
             }
-            assert_eq!(stats()[1..], [4 * (step + 1), 8 * (step + 1), 1]);
+            assert_eq!(stats(), [3, 4 * (step + 1), 8 * (step + 1), 1]);
+            assert_eq!(ledger.used(Tier::Device), 12);
+        }
+        drop(lane);
+        if !fail {
+            assert_eq!(ledger.used(Tier::Device), 0);
+            let input = Tensor::from_f32(&[1], &[4.]).unwrap();
+            let results = session.run(&[("x", &input)]).unwrap();
+            assert_eq!(
+                results.last().unwrap().to_vec_f32(),
+                [if mixed { -2. } else { 6. }]
+            );
+            assert_eq!(stats(), [6, 16, 32, 1]);
             assert_eq!(ledger.used(Tier::Device), 0);
         }
     }
@@ -10506,7 +10522,7 @@ fn mixed_lane_reuses_fenced_scratch_and_rechecks_each_request() {
     assert_eq!(stats()[0] - before[0], 3);
     assert_eq!(ledger.used(Tier::Device), 16);
     let workspace = lane.device.workspace.as_deref_mut().unwrap();
-    assert!(workspace.take_port(16).is_none());
+    assert!(workspace.ports.take(16).is_none());
     assert_eq!(ledger.used(Tier::Device), 8);
     drop(lane);
     assert_eq!(ledger.used(Tier::Device), 0);
