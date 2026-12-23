@@ -1362,13 +1362,13 @@ pub trait HostRegionCompiler: Send + Sync {
 
     /// Preserve the prepared caller resource envelope exactly, or decline if
     /// this compiler cannot use it. Do not prepare replacement scopes for a
-    /// partition inside an already admitted execution.
+    /// partition inside an already admitted execution. The context carries the
+    /// original initializer resolver, model path, and optional rewrite limits.
     fn compile_selected_host_region(
         &self,
         graph: &Graph,
         claim: &SourceRegionClaim,
-        initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
-        model_path: Option<&std::path::Path>,
+        context: &nxrt_ir::graph_rewrite::PassContext,
         execution_resources: Option<&Arc<crate::resources::ExecutionResources>>,
     ) -> Result<Node>;
 }

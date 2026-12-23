@@ -93,7 +93,9 @@ nodes. A mixed session reports the original graph, not its private compiled
 regions. These plans have the same direct-binding and capture restrictions as
 other mixed sessions; set `NXRT_HETERO=0` when single-provider execution is needed.
 For file-backed models, discovery and compilation use the same source model
-path and initializer store. Model-local calls, export, governed resources,
+path and initializer store. The linked CPU compiler applies the caller's
+optimization limit to its private Host program without changing the source
+offer or its ordered ports. Model-local calls, export, governed resources,
 and general cost-aware placement do not use this automatic Host path yet.
 When the Host compiler certifies that it shares its allocator with the exact
 CPU fallback, partition inputs borrow the producer's immutable buffer. Other
