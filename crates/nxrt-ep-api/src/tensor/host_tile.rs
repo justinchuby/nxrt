@@ -211,3 +211,31 @@ unsafe fn tile_dense(
         }
     }
 }
+
+#[test]
+fn int64_tile_preserves_both_words_with_overlapping_storage() {
+    use crate::{DeviceId, DevicePtr, DevicePtrMut};
+    use nxrt_ir::DataType;
+
+    let row = [i64::MIN + 3, (1_i64 << 40) + 7];
+    let mut data = [0_i64; 12];
+    data[1..3].copy_from_slice(&row);
+    let base = data.as_mut_ptr();
+    let input = TensorView::new(
+        DevicePtr(base.wrapping_add(1).cast()),
+        DataType::Int64,
+        &[1, 2],
+        &[2, 1],
+        DeviceId::cpu(),
+    );
+    let mut output = TensorMut::new(
+        DevicePtrMut(base.cast()),
+        DataType::Int64,
+        &[3, 4],
+        &[4, 1],
+        DeviceId::cpu(),
+    );
+    // SAFETY: both dense views are within the live array. Tile permits overlap.
+    unsafe { copy_tiled(&input, &[3, 2], &mut output) }.unwrap();
+    assert_eq!(data.as_slice(), row.repeat(6));
+}
