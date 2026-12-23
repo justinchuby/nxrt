@@ -1417,10 +1417,8 @@ pipeline:
             reuse:
               prefix_reusable: true
               evictable_prefix: false
-            capabilities:
-              rollback_positions: 32
-              snapshot: true
-              fork: true
+            recovery:
+              branch_access: allowed
             ports:
               talker:
                 talker_cache_0:
@@ -1438,10 +1436,8 @@ pipeline:
             reuse:
               prefix_reusable: true
               evictable_prefix: false
-            capabilities:
-              rollback_positions: 32
-              snapshot: true
-              fork: true
+            recovery:
+              branch_access: allowed
             ports:
               code_predictor:
                 predictor_cache_0:

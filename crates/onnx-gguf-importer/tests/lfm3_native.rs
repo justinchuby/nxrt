@@ -442,7 +442,7 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
                 .decoder
                 .state_groups
                 .iter()
-                .all(|g| g.capabilities.cascade.len() == 2)
+                .all(|g| g.recovery.coordinate_with.len() == 2)
         );
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(

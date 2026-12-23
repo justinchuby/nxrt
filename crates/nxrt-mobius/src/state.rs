@@ -32,9 +32,8 @@ use nxrt_ir::state::IndexedMode;
 use nxrt_ir::{Attribute, DataType, Dim, Shape, ValueId};
 use nxrt_metadata::{
     BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin,
-    DecoderStatePort, LiteralValue, ScalarValue, ShapeRecurrence, StateAliasing,
-    StateGroupCapabilities, StateKind, StatePortRole, StateReuse, StateUpdate, TensorContract,
-    TensorDimension,
+    DecoderStatePort, LiteralValue, ScalarValue, ShapeRecurrence, StateAliasing, StateKind,
+    StatePortRole, StateRecovery, StateReuse, StateUpdate, TensorContract, TensorDimension,
 };
 use nxrt_shape_inference::TypeInfo;
 use std::num::NonZeroUsize;
@@ -117,9 +116,8 @@ fn group(
         aliasing,
         update: Some(update),
         reuse: StateReuse::default(),
-        capabilities: StateGroupCapabilities {
-            snapshot: true,
-            fork: true,
+        recovery: StateRecovery {
+            branch_access: nxrt_metadata::BranchAccess::Allowed,
             ..Default::default()
         },
         quantization: None,

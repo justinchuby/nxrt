@@ -1505,13 +1505,11 @@ impl Builder {
                         prefix_reusable: true,
                         evictable_prefix: true,
                     }),
-                capabilities: declared
-                    .map(|group| group.capabilities.clone())
-                    .unwrap_or_else(|| crate::schema::StateGroupCapabilities {
-                        rollback_positions: None,
-                        snapshot: true,
-                        fork: true,
-                        cascade: BTreeSet::new(),
+                recovery: declared
+                    .map(|group| group.recovery.clone())
+                    .unwrap_or_else(|| crate::schema::StateRecovery {
+                        branch_access: crate::schema::BranchAccess::Allowed,
+                        ..Default::default()
                     }),
                 checkpoint: None,
             },

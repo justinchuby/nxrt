@@ -176,6 +176,35 @@ impl Engine {
         source: SessionId,
         position: SessionPosition,
     ) -> Result<SessionForkPlan, SessionForkError> {
+        // The Native capsule spans the entire decoder. A dependency outside
+        // that inventory cannot be reproduced by cloning its Host backing.
+        if let Some(io) = self.metadata.decoder_io() {
+            let names = io
+                .state_groups
+                .iter()
+                .map(|g| &g.name)
+                .collect::<BTreeSet<_>>();
+            for group in &io.state_groups {
+                require_branch_access(&group.name, group.kind, &group.recovery, "native-host")?;
+                if let Some(missing) = group
+                    .recovery
+                    .coordinate_with
+                    .iter()
+                    .find(|name| !names.contains(*name))
+                {
+                    return Err(SessionForkError::UnsupportedParticipant {
+                        participant: "native.complete_execution".into(),
+                        state: missing.clone(),
+                        state_type: "recovery dependency".into(),
+                        backend: "native-host".into(),
+                        reason: format!(
+                            "group {:?} requires a participant outside the decoder. Use a workflow that can restore both groups",
+                            group.name
+                        ),
+                    });
+                }
+            }
+        }
         let checkpoint = self.plan_native_checkpoint(source, position)?;
         let native = self
             .native_session

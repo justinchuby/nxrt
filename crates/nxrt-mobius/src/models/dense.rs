@@ -3366,7 +3366,7 @@ fn declare_sliding_groups(decoder: &mut nxrt_metadata::DecoderAbi, module: &Dens
     decoder.state_groups = groups
         .into_values()
         .map(|mut group| {
-            group.capabilities.cascade = names
+            group.recovery.coordinate_with = names
                 .iter()
                 .filter(|n| **n != group.name)
                 .cloned()

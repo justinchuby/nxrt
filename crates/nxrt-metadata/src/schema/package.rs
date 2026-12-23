@@ -874,11 +874,9 @@ pub struct SpeculativeContract {
     pub shared_weights: BTreeSet<SpeculativeInitializerRef>,
     /// How the proposer's vocabulary relates to the target's.
     pub vocabulary: SpeculativeVocabulary,
-    /// Maximum number of proposed positions this package can undo.
-    ///
-    /// This is a rollback bound, not a choice of proposal width: the runtime
-    /// picks any K up to this bound. A validator rejects a package whose state
-    /// or speculative effects cannot be undone this far.
+    /// Maximum proposal width permitted by this workflow and its effects.
+    /// For a chosen width K the runtime must prove every legal outcome,
+    /// including zero through K accepted positions for prefix verification.
     #[schemars(range(min = 1))]
     pub max_proposal_width: usize,
     /// Whether accepting proposals preserves the target's output distribution.
@@ -891,7 +889,7 @@ pub struct SpeculativeContract {
     /// publication binding. Sampling is legal only when `probabilities` is
     /// present; this is not inferred from `distribution_preserving`.
     pub verification: SpeculativeVerification,
-    /// State groups that must roll back when a proposal is rejected.
+    /// State cells participating in recovery when a proposal is rejected.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub rollback_state: BTreeSet<String>,
 }

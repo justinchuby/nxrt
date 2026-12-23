@@ -227,7 +227,7 @@ pipeline:
             layout: bhsd
             sequence_axis: 2
             logical_lengths: cache_lengths
-            capabilities: {rollback_positions: 8, snapshot: true}
+            recovery: {branch_access: denied}
             ports:
               decoder:
                 key_cache: {input: key_cache.0, output: updated_key_cache.0, role: key, layer: 0}
@@ -313,7 +313,7 @@ future_extension: {enabled: false, zero: 0, nothing: null, empty_text: "", empty
   function renderState(f){
     const root=clear($("state")),cells=el("div",{class:"grid"});for(const [name,cell] of Object.entries(f.workflow?.state||{}))cells.append(objectCard(name,cell,cell?.service_group?"service · "+cell.service_group:"state cell"));if(!cells.children.length)cells.append(objectCard("State","No state cells declared."));
     root.append(section("State cells","Scope, class, initializer, recurrence, management, and release boundaries.",cells));
-    const groups=el("div",{}),raw=f.workflow?.serving?.state_service?.groups||{};for(const [name,g] of Object.entries(raw)){const box=el("div",{class:"state-group"},el("h3",{},name),el("div",{class:"chips"},...["kind","layout","sequence_axis","logical_lengths","aliasing"].filter(k=>H.own(g,k)).map(k=>chip(k+": "+valueText(g[k])))));const entries=f.kv.filter(k=>k.group===name);for(const entry of entries){box.append(el("h4",{},entry.component));for(const [layer,pair] of Object.entries(entry.layers))box.append(el("div",{class:"state-row"},el("strong",{},"Layer "+layer),el("div",{},el("div",{},"K: "+(pair.key?`${pair.key.input} → ${pair.key.output}`:"missing")),el("div",{},"V: "+(pair.value?`${pair.value.input} → ${pair.value.output}`:"missing"))),el("div",{class:"geometry"},Object.entries(entry.geometry).map(([k,v])=>k+"="+valueText(v)).join(" · "))));}if(g.capabilities)box.append(objectCard("Serving capabilities",g.capabilities));if(g.update)box.append(objectCard("Update",g.update));groups.append(box)}if(!groups.children.length)groups.append(objectCard("Serving state","No state-service groups declared."));
+    const groups=el("div",{}),raw=f.workflow?.serving?.state_service?.groups||{};for(const [name,g] of Object.entries(raw)){const box=el("div",{class:"state-group"},el("h3",{},name),el("div",{class:"chips"},...["kind","layout","sequence_axis","logical_lengths","aliasing"].filter(k=>H.own(g,k)).map(k=>chip(k+": "+valueText(g[k])))));const entries=f.kv.filter(k=>k.group===name);for(const entry of entries){box.append(el("h4",{},entry.component));for(const [layer,pair] of Object.entries(entry.layers))box.append(el("div",{class:"state-row"},el("strong",{},"Layer "+layer),el("div",{},el("div",{},"K: "+(pair.key?`${pair.key.input} → ${pair.key.output}`:"missing")),el("div",{},"V: "+(pair.value?`${pair.value.input} → ${pair.value.output}`:"missing"))),el("div",{class:"geometry"},Object.entries(entry.geometry).map(([k,v])=>k+"="+valueText(v)).join(" · "))));}if(g.recovery)box.append(objectCard("Recovery and branch access",g.recovery));if(g.update)box.append(objectCard("Update",g.update));groups.append(box)}if(!groups.children.length)groups.append(objectCard("Serving state","No state-service groups declared."));
     root.append(section("Serving state groups & K/V aliases","Aliases are paired by numeric layer; each group keeps its own heterogeneous layout and sequence geometry.",groups));
   }
   function renderContracts(f){

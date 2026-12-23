@@ -102,15 +102,12 @@ pub enum StateSemanticRole {
     GenericFeature,
 }
 
-/// State-service facts needed to decide portable snapshot and fork legality.
+/// State-service permissions and recovery dependencies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateServiceParticipation {
     pub group: String,
     pub kind: StateKind,
-    pub rollback_positions: Option<usize>,
-    pub snapshot: bool,
-    pub fork: bool,
-    pub cascade: BTreeSet<String>,
+    pub recovery: crate::schema::StateRecovery,
 }
 
 /// Meaning of a declared tensor axis, not a live runtime frontier.
@@ -153,11 +150,11 @@ pub struct ResolvedStateGroupMember {
 }
 
 /// Resolved manifest declaration. This is not a runtime participant inventory
-/// or proof that a particular backend implements the declared capabilities.
+/// or proof that a particular backend can recover a requested boundary.
 /// As with the enclosing plan, validate the workflow before using it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedStateGroup {
-    /// Includes the group's declared lifecycle capabilities and cascade dependencies.
+    /// Includes branch authorization and recovery dependencies.
     pub service: StateServiceParticipation,
     pub coordinate: Option<StateCoordinateAxis>,
     pub retention: Option<WindowRetention>,
@@ -185,10 +182,7 @@ impl ResolvedStateGroup {
             service: StateServiceParticipation {
                 group: name.to_owned(),
                 kind: group.kind,
-                rollback_positions: group.capabilities.rollback_positions,
-                snapshot: group.capabilities.snapshot,
-                fork: group.capabilities.fork,
-                cascade: group.capabilities.cascade.clone(),
+                recovery: group.recovery.clone(),
             },
             coordinate: group
                 .sequence_axis
@@ -231,13 +225,6 @@ impl ResolvedStateGroup {
     }
 }
 
-/// Snapshot and fork eligibility of a cell's complete semantic value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct StateSnapshotParticipation {
-    pub snapshot: bool,
-    pub fork: bool,
-}
-
 /// Whether a state cell must join the invocation transaction.
 ///
 /// Semantic cells participate; advisory cells are deliberately outside the
@@ -260,7 +247,6 @@ pub struct ResolvedStateCell {
     pub writers: Vec<StateWriter>,
     pub update: StateUpdateRelation,
     pub final_writer: Option<StateFinalWriter>,
-    pub snapshot: StateSnapshotParticipation,
     pub transaction: StateTransactionParticipation,
 }
 
@@ -272,6 +258,30 @@ pub struct ResolvedStatePlan {
     carry_sources: BTreeMap<(String, String), StateCarrySource>,
     terminal_candidates: BTreeMap<String, BTreeSet<TerminalCandidate>>,
     flow_errors: Vec<String>,
+}
+
+/// Resolve directed consistency edges without recursion. The visited set
+/// bounds work on hybrid models whose groups form cycles.
+pub(crate) fn recovery_closure<'a>(
+    roots: impl IntoIterator<Item = &'a str>,
+    lookup: impl Fn(&str) -> Option<&'a crate::schema::StateRecovery>,
+) -> Result<BTreeSet<&'a str>, &'a str> {
+    let mut groups = BTreeSet::new();
+    let mut pending = Vec::new();
+    for root in roots {
+        if groups.insert(root) {
+            pending.push(root);
+        }
+    }
+    while let Some(name) = pending.pop() {
+        let policy = lookup(name).ok_or(name)?;
+        for dependency in &policy.coordinate_with {
+            if groups.insert(dependency.as_str()) {
+                pending.push(dependency);
+            }
+        }
+    }
+    Ok(groups)
 }
 
 impl ResolvedStatePlan {
@@ -288,6 +298,16 @@ impl ResolvedStatePlan {
     pub fn session_cells(&self) -> impl Iterator<Item = (&str, &ResolvedStateCell)> {
         self.cells()
             .filter(|(_, cell)| cell.lifecycle.scope == WorkflowStateScope::Session)
+    }
+
+    /// Resolve the participants of a requested operation. Membership grants
+    /// neither permission nor physical support for the requested cut.
+    /// On error the returned name identifies the missing group.
+    pub fn recovery_groups<'a>(
+        &'a self,
+        roots: impl IntoIterator<Item = &'a str>,
+    ) -> Result<BTreeSet<&'a str>, &'a str> {
+        recovery_closure(roots, |group| self.service(group).map(|s| &s.recovery))
     }
 
     pub fn service(&self, group: &str) -> Option<&StateServiceParticipation> {
@@ -382,7 +402,6 @@ pub fn resolve_state_plan(workflow: &WorkflowSpec) -> ResolvedStatePlan {
         }
 
         let mut update = StateUpdateRelation::Replace;
-        let mut snapshot = StateSnapshotParticipation::default();
         let source = StateSource {
             binding: state.initializer.clone(),
         };
@@ -404,10 +423,6 @@ pub fn resolve_state_plan(workflow: &WorkflowSpec) -> ResolvedStatePlan {
                 StateUpdate::Append => StateUpdateRelation::Append,
                 StateUpdate::Replace => StateUpdateRelation::Replace,
                 StateUpdate::IndexedScatter { .. } => StateUpdateRelation::Indexed,
-            };
-            snapshot = StateSnapshotParticipation {
-                snapshot: group.service.snapshot,
-                fork: group.service.fork,
             };
             for (component, aliases) in &group.ports {
                 let Some(alias) = aliases.get(name) else {
@@ -522,7 +537,6 @@ pub fn resolve_state_plan(workflow: &WorkflowSpec) -> ResolvedStatePlan {
                 writers,
                 update,
                 final_writer,
-                snapshot,
                 transaction: StateTransactionParticipation {
                     required: state.class == WorkflowStateClass::Semantic,
                 },
@@ -1498,6 +1512,44 @@ mod tests {
             .pipeline
             .expect("fixture has a pipeline")
             .workflow
+    }
+
+    #[test]
+    fn recovery_resolves_directed_cycles_and_rejects_missing_groups() {
+        let mut model = workflow(include_str!(
+            "../../../examples/inference_metadata/catalogue/20-qwen3_5-hybrid-speculative-decoding.yaml"
+        ));
+        let groups = &mut model.serving.as_mut().unwrap().state_service.groups;
+        for (root, deps) in [
+            ("attention_kv", vec!["linear_recurrence"]),
+            ("linear_recurrence", vec!["causal_conv"]),
+            ("causal_conv", vec!["linear_recurrence"]),
+        ] {
+            groups.get_mut(root).unwrap().recovery.coordinate_with =
+                deps.into_iter().map(str::to_owned).collect();
+        }
+        let plan = resolve_state_plan(&model);
+        assert_eq!(
+            plan.recovery_groups(["attention_kv", "attention_kv"])
+                .unwrap(),
+            BTreeSet::from(["attention_kv", "causal_conv", "linear_recurrence"])
+        );
+        assert_eq!(
+            plan.recovery_groups(["causal_conv"]).unwrap(),
+            BTreeSet::from(["causal_conv", "linear_recurrence"])
+        );
+        model
+            .serving
+            .as_mut()
+            .unwrap()
+            .state_service
+            .groups
+            .remove("causal_conv");
+        let plan = resolve_state_plan(&model);
+        assert_eq!(
+            plan.recovery_groups(["attention_kv"]).unwrap_err(),
+            "causal_conv"
+        );
     }
 
     fn split_representation_workflow() -> WorkflowSpec {

@@ -345,9 +345,9 @@ starts with existing ONNX may adopt its final IR without changing its opset.
 `ModelAssembly::finish` binds the components to one typed
 `InferenceMetadata` declaration, checks port inventories and tensor contracts,
 and retains the original initializer owners supplied by the frontend. Each
-workflow must preserve the authored state contracts, reuse and capabilities
+workflow must preserve the authored state contracts, reuse and recovery policy
 of the components it invokes, including nested branches and loop setup.
-These checks cover eviction, rollback, snapshot, fork, and cascade dependencies. Direct
+These checks cover eviction, branch authorization and recovery dependencies. Direct
 SSA links cannot connect incompatible fixed graph extents, even when the
 portable declarations leave those axes unconstrained. A plain
 stateless graph needs neither a workflow nor metadata. PT2 continues to declare

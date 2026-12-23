@@ -307,13 +307,11 @@ declares three target-owned groups:
   group because it has different shape and graph ports.
 
 For a proposal of at most four positions, `speculative.rollback_state` names
-every affected target state cell. Each group declares `rollback_positions: 4`,
-and `cascade` makes the three groups one atomic rollback unit. Rejecting a suffix
-therefore truncates the attention KV to the accepted length, but it **cannot**
-slice either replacement tensor: the runtime must restore a per-prefix snapshot
-or restore the pre-proposal snapshot and replay the accepted prefix. The
-metadata declares that both strategies are legal through the rollback and
-snapshot capabilities; it does not choose one.
+every affected target state cell. The three groups use
+`recovery.coordinate_with` to require one consistent outcome. Before trying
+width four, the runtime must support all five prefix lengths. It may be
+able to truncate KV. The replacement tensors need a retained prefix value
+or an exact replay from an earlier snapshot.
 
 The example uses an independent proposer whose state is recomputed from
 committed tokens. A persistent draft model must declare its own KV, linear, and

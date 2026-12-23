@@ -640,18 +640,12 @@ pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String
             validate_attention_component_declares_sequence_role(
                 group_name, group, workflow, errors,
             );
-            for cascade in &group.capabilities.cascade {
+            for cascade in &group.recovery.coordinate_with {
                 if !state_service.groups.contains_key(cascade) {
                     errors.push(format!(
-                        "state service group '{group_name}' cascades to unknown group '{cascade}'"
+                        "state service group '{group_name}' requires recovery with unknown group '{cascade}'"
                     ));
                 }
-            }
-            if group.capabilities.rollback_positions == Some(0) {
-                errors.push(format!(
-                    "state service group '{group_name}' rollback_positions must be greater than \
-                     zero when present; omit it to declare that rollback is impossible"
-                ));
             }
             for (component_name, cells) in &group.ports {
                 let Some(component) = workflow.components.get(component_name) else {

@@ -533,7 +533,7 @@ impl Lfm3 {
         let (graph, mut groups) = graph.finish_component()?.into_parts();
         let names: BTreeSet<_> = groups.iter().map(|g| g.name.clone()).collect();
         for group in &mut groups {
-            group.capabilities.cascade = names
+            group.recovery.coordinate_with = names
                 .iter()
                 .filter(|n| **n != group.name)
                 .cloned()

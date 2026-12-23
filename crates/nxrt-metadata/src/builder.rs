@@ -17,8 +17,8 @@ use crate::schema::{
     OutputStage, OwnershipLevel, PackageFacts, PaddedDimension, PipelineSpec, PortRole,
     PreprocessingSpec, QuantizationIntent, RuntimeInputRole, ScalarValue, SemanticInputRole,
     ServingServiceContract, ShapeRecurrence, SpeculativeContract, StateAliasing,
-    StateGroupCapabilities, StateGroupContract, StateKind, StatePortAccess, StatePortAlias,
-    StatePortRole, StatePortTemplate, StateQuantizationContract, StateReleaseBoundary, StateReuse,
+    StateGroupContract, StateKind, StatePortAccess, StatePortAlias, StatePortRole,
+    StatePortTemplate, StateQuantizationContract, StateRecovery, StateReleaseBoundary, StateReuse,
     StateServiceContract, StateUpdate, TaskProfile, TensorContract, TensorDimension,
     WindowRetention, WorkflowCarry, WorkflowComponent, WorkflowEmitMode, WorkflowInput,
     WorkflowInputSource, WorkflowLoopTermination, WorkflowManifest, WorkflowOutput,
@@ -181,7 +181,7 @@ impl StateGroupBuilder {
                 update: None,
                 total_length: None,
                 reuse: StateReuse::default(),
-                capabilities: StateGroupCapabilities::default(),
+                recovery: StateRecovery::default(),
                 checkpoint: None,
                 quantization: None,
                 ports: BTreeMap::new(),
@@ -223,23 +223,13 @@ impl StateGroupBuilder {
         self
     }
 
-    pub fn rollback_positions(mut self, positions: usize) -> Self {
-        self.group.capabilities.rollback_positions = Some(positions);
+    pub fn branch_access(mut self, access: crate::schema::BranchAccess) -> Self {
+        self.group.recovery.branch_access = access;
         self
     }
 
-    pub fn snapshot(mut self, enabled: bool) -> Self {
-        self.group.capabilities.snapshot = enabled;
-        self
-    }
-
-    pub fn fork(mut self, enabled: bool) -> Self {
-        self.group.capabilities.fork = enabled;
-        self
-    }
-
-    pub fn cascade(mut self, group_name: impl Into<String>) -> Self {
-        self.group.capabilities.cascade.insert(group_name.into());
+    pub fn coordinate_with(mut self, group: impl Into<String>) -> Self {
+        self.group.recovery.coordinate_with.insert(group.into());
         self
     }
 
@@ -1213,9 +1203,7 @@ mod tests {
         let full_kv = StateGroupBuilder::full_attention("bnsh")
             .aliasing(StateAliasing::Permitted)
             .reuse(true, false)
-            .rollback_positions(8)
-            .snapshot(true)
-            .fork(true)
+            .branch_access(crate::schema::BranchAccess::Allowed)
             .quantization(StateQuantizationContract {
                 dtype: crate::StateQuantizationDType::Float8E4m3fn,
                 group_size: NonZeroUsize::new(64),
@@ -1239,7 +1227,6 @@ mod tests {
             StateGroupBuilder::sliding_attention("bnsh", NonZeroUsize::new(4096).unwrap(), 4)
                 .aliasing(StateAliasing::Permitted)
                 .reuse(true, true)
-                .rollback_positions(8)
                 .kv_pair_templates(
                     "decoder",
                     LayerIndices::Explicit {
@@ -1757,9 +1744,7 @@ pipeline:
         let sliding =
             StateGroupBuilder::sliding_attention("bnsh", NonZeroUsize::new(2048).unwrap(), 4)
                 .aliasing(StateAliasing::Permitted)
-                .rollback_positions(4)
-                .snapshot(true)
-                .cascade("ssm_state")
+                .coordinate_with("ssm_state")
                 .kv_pair_templates(
                     "decoder",
                     LayerIndices::Explicit {
@@ -1776,9 +1761,7 @@ pipeline:
 
         let ssm = StateGroupBuilder::recurrent("bnhw")
             .aliasing(StateAliasing::Permitted)
-            .rollback_positions(4)
-            .snapshot(true)
-            .cascade("sliding_kv")
+            .coordinate_with("sliding_kv")
             .port_template(
                 "decoder",
                 StatePortTemplate {

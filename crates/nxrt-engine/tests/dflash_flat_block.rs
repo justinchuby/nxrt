@@ -570,7 +570,7 @@ pipeline:
             kind: recurrent
             layout: bf
             update: {{ kind: replace }}
-            capabilities: {{ rollback_positions: {max_proposal_width}, snapshot: true, fork: true }}
+            recovery: {{ branch_access: allowed }}
             ports:
               target_component:
                 recurrent: {{ input: recurrent, output: recurrent_prefixes }}
@@ -579,7 +579,7 @@ pipeline:
             sequence_axis: 1
             layout: batch_sequence
             update: {{ kind: append }}
-            capabilities: {{ rollback_positions: {max_proposal_width}, snapshot: true, fork: true, cascade: [draft_history, recurrent] }}
+            recovery: {{ branch_access: allowed, coordinate_with: [draft_history, recurrent] }}
             ports:
               target_component:
                 token_history: {{ input: token_history, output: token_history_out }}
@@ -588,7 +588,7 @@ pipeline:
             sequence_axis: 1
             layout: batch_sequence
             update: {{ kind: append }}
-            capabilities: {{ rollback_positions: {max_proposal_width}, snapshot: true, fork: true, cascade: [token_history, recurrent] }}
+            recovery: {{ branch_access: allowed, coordinate_with: [token_history, recurrent] }}
             ports:
               proposer_component:
                 draft_history: {{ input: draft_history, output: draft_history_out }}
