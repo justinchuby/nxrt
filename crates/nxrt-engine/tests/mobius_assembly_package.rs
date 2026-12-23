@@ -317,17 +317,48 @@ fn portable_and_explicit_kv_variants_share_one_packaged_weight_range() -> anyhow
     }
     fs::copy(&original, shared.join(WEIGHTS))?;
     source.close()?;
-    let variant = |file: &str| serde_json::json!({"variant_directory":"shared","executor_info":{"nxrt":{"model_file":file}}});
+    use onnx_model_package::{PreparedArtifact, PreparedSelection, PreparedTarget};
+    let target = PreparedTarget {
+        graph: "fixture-graph".into(),
+        weights: "fixture-bias".into(),
+        semantics: "full-attention-v1".into(),
+        provider_abi: "cpu-1".into(),
+        compiler_abi: "compiler-1".into(),
+        runtime_abi: "runtime-1".into(),
+        device: "cpu".into(),
+        precision: "fp32".into(),
+        shape: "single".into(),
+        capacity: "8".into(),
+        options: "default".into(),
+    };
+    // Optional plan for another capacity was deliberately not distributed.
+    let other = PreparedArtifact {
+        target: PreparedTarget {
+            capacity: "16".into(),
+            ..target.clone()
+        },
+        file: "other.plan".into(),
+    };
+    let variant = |file: &str, plans: Vec<PreparedArtifact>| {
+        serde_json::json!({
+            "variant_directory":"shared","executor_info":{"nxrt":{"model_file":file,"prepared_v1":plans}}
+        })
+    };
     fs::write(
         dir.path().join("manifest.json"),
         serde_json::to_vec(&serde_json::json!({
             "schema_version":"1.0","components":{"model":{"component_name":"model",
-                "variants":{"portable":variant("portable.onnx"),"state":variant("state.onnx")}}}
+                "variants":{"portable":variant("portable.onnx",vec![other]),"state":variant("state.onnx",vec![])}}}
         }))?,
     )?;
     let package = ModelPackage::open(dir.path())?;
     let cpu = || InferenceSession::builder().device(DevicePreference::Cpu);
-    let state = package.select("model", &SelectionRequest::named("state"))?;
+    let state = package.select_index("model", &SelectionRequest::named("state"))?;
+    assert_eq!(
+        state.load_prepared(&target, 128, |_, _| unreachable!())?,
+        PreparedSelection::Absent
+    );
+    let state = state.resolve()?;
     let (explicit, owner) =
         nxrt_loader::load_model_ir_with_weights(state.model_path, &Default::default())?;
     let weight = explicit.initializers().values().next().unwrap();
@@ -341,7 +372,12 @@ fn portable_and_explicit_kv_variants_share_one_packaged_weight_range() -> anyhow
     let mut mappings = nxrt_loader::WeightStore::new();
     mappings.seed_shared_external_mappings_from(&owner);
     let mut guarded = cpu().build_state_graph(explicit, owner)?;
-    let portable = package.select("model", &SelectionRequest::default())?;
+    let portable = package.select_index("model", &SelectionRequest::default())?;
+    assert_eq!(
+        portable.load_prepared(&target, 128, |_, _| unreachable!())?,
+        PreparedSelection::Incompatible
+    );
+    let portable = portable.resolve()?;
     let (graph, owner) =
         nxrt_loader::load_model_bytes_with_keyed_weights_filtered_and_shared_mappings(
             &fs::read(&portable.model_path)?,

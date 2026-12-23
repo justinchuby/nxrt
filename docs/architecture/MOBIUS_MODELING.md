@@ -449,3 +449,40 @@ GPU execution and unvalidated architectures/checkpoints remain outside these
 scoped results. Historical test counts do not transfer to later code.
 
 The shared dense decoder now has four explicit optional typed normalization slots, so OLMo2 can declare absent pre-norms and real branch post-norms without a second decoder loop. Full-projection Q/K RMS and StableLM per-head centered LayerNorm are separate typed semantics. Original NeoX, StableLM, Qwen2MoE and OLMo2 source frontends have scoped Native/NumPy/HF evidence; [Engine acceptance](../validation/2026-12-06-dense-engine/) additionally executes their original sources through preparation, canonical metadata validation and Native lifecycle with explicit test tokenizers. These authored F32 cases do not establish full checkpoints, production tokenizers, quantized-family or GPU parity.
+
+## Sharing a package across execution profiles
+
+Resolve the semantic variant first. A portable graph and its experimental
+state graph can point at one external range. They still require independent
+graph validation. The [state operators](STATE_OPERATORS.md) example tests
+handoff after dropping the producer and reopening the two variants from a
+single package. The loader test checks the same backing ID, offset, length
+and dtype. A provider can still make its own packed copy.
+
+Applications may serialize an array of `onnx_model_package::PreparedArtifact`
+as `executor_info.nxrt.prepared_v1`. Use `ModelPackage::select_index` and
+`SelectedVariantIndex::load_prepared` only when the host has independently
+established the following identities from the admitted graph and live target.
+
+|PreparedTarget fields|What must agree|
+|---|---|
+|graph, weights, semantics|Content identities for this computation, its exact weight set and its semantic contract|
+|provider_abi, compiler_abi, runtime_abi, device|Provider and compiler revisions, runtime ABI and device requirements|
+|precision, shape, capacity, options|Numeric mode, shape profile, bounds and all other compilation options|
+
+Use canonical versioned identities. Empty values are invalid and matching is
+exact. For a dimension without restrictions supply an explicit profile identity.
+The package library never infers compatibility from filenames or a provider name.
+
+- `Absent` and `Incompatible` leave the ordinary graph available for runtime
+  planning. A missing file belonging to a different profile is never opened.
+- A matched file is read under the package path policy and caller byte budget.
+  The caller approves the exact bytes for the independently derived target.
+  Authentication and permission to load executable code belong to the host.
+  An index entry cannot grant either. Load the returned bytes, without
+  reopening a filename. An ambiguous, missing, oversized or rejected matched
+  artifact is an error.
+- Full package validation checks every indexed file. It cannot verify whether
+  binary contents are suitable for a device. Default execution does not
+  load prepared files. This API provides optional admission and fallback.
+  Export and execution of native binaries belong to their providers.
