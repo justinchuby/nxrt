@@ -911,7 +911,7 @@ repeat across programs. A synchronous kernel must finish all accesses
 before returning on success or failure. Asynchronous devices require
 a separate completion contract. Legacy plugin ABI support remains unchanged.
 
-## Opt-in CPU convolution over a ring
+## Opt-in convolution over a ring
 
 Consider a microphone delivering uneven chunks. A filter needs the last
 `H = (K - 1) * dilation` raw samples per channel. The history can wrap in
@@ -969,6 +969,51 @@ split chunks with uninterrupted Native tensor execution, check each
 possible cut against raw input slices and retry a cancelled two-of-three
 decision with a separate program and a caller-owned recurrent filter.
 This profile is synchronous and does not change the wire format.
+
+### Selecting a GPU filter
+
+A GPU can compute a causal signal without deciding which samples to keep.
+The caller already has every raw sample needed for any prefix. Returning
+another full history from the device would fix a cut too early.
+
+```text
+frozen history + proposed samples ──┬── Drift shader ── signal
+                                   │                     │
+                                   └── raw prefix ← caller chooses cut
+                                            │
+                                     publish or discard
+```
+
+The [Drift compiler](../../crates/nxrt-ep-drift/src/operators/causal_conv/state.rs)
+accepts the same FP32 region when a shader is available, length is fixed
+and positive, and all port extents fit GPU indexing. A symbolic length,
+empty chunk or oversized region declines before compilation. Keep a CPU
+offer or the ordinary tensor graph for misses. A native compile or run
+error ends the attempt.
+
+```rust
+// The embedding application supplies a trusted ML Drift v5 library.
+// SAFETY: it guarantees the native ABI and synchronous buffer lifetimes.
+let gpu = unsafe { nxrt_ep_drift::open_provider(&library, "metal") }?;
+let placement = StateProgram::select(region, &[gpu.as_ref(), &cpu])?;
+```
+
+This is an opt-in Rust entry point. Dynamic plugins keep their existing
+tensor ABI. The requested backend name must match the loaded library.
+`ml_drift` reports Host ports even when Metal computes the signal.
+Each stage uses one synchronous host call. Chronological history is
+borrowed directly at that boundary. A wrapped ring needs one reusable
+FP32 staging buffer of B × C × H samples. Backend transfers and internal
+storage are separate. The compiled program retains its library and can
+outlive the provider. It never receives the write ticket.
+
+The [hardware tests](../../crates/nxrt-ep-drift/src/operators/causal_conv/state/tests.rs)
+compare Metal with ordinary Native CPU tensors, including empty histories,
+wrapped rows, bias and SiLU. The chain test starts on CPU, cancels a
+completed GPU candidate, verifies five cuts against one-sample CPU steps,
+then resumes on CPU after releasing the GPU program. To reproduce, set
+`NXRT_ML_DRIFT_BACKEND_LIBRARY` to a trusted Metal backend and run
+`cargo test --locked -p nxrt-ep-drift --no-default-features --lib causal_conv::state::tests -- --include-ignored --test-threads=1`.
 
 ### One signal through several filters
 
