@@ -557,9 +557,10 @@ pub type QueryEpExtensionsV1 = unsafe extern "C" fn(
 ) -> i32;
 
 /// A metadata-only query on this image's live compiled info and exact native
-/// stream. Return 1 only when prebound Compute can be queued without a fence,
-/// including reading forwarded inputs in stream order and retaining all
-/// in-flight private backing until Flush. Any other value declines.
+/// stream. Return 1 only when prebound Compute can be queued without a host
+/// fence or host-provided scratch, including reading forwarded inputs in
+/// stream order and retaining all in-flight private backing until Flush.
+/// Any other value declines.
 pub type OrderedDeviceComputeV1 =
     unsafe extern "C" fn(*const nxrt_api::OrtNodeComputeInfo, usize) -> u8;
 

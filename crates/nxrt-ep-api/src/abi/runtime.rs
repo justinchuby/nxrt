@@ -570,7 +570,7 @@ impl PreparedDeviceInvocation {
     }
 
     /// Whether this exact compiled invocation certifies prebound dispatch on
-    /// the supplied stream without an intervening fence.
+    /// the supplied stream without an intervening host fence or host scratch.
     pub fn supports_ordered_dispatch_on(&self, stream: &super::PluginDeviceStream) -> bool {
         self.host_slots.is_empty() && stream.certifies_ordered_call(&self.kernel.shared)
     }

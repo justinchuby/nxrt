@@ -609,9 +609,9 @@ impl ExportedComputeInfo {
         Some(unsafe { &*info.cast::<Self>() })
     }
 
-    /// Certify the direct, Device-resident tensor path of this compiled call.
-    /// Routed intermediates, staging of Host arguments, and workspace-bearing
-    /// kernels are outside this certificate.
+    /// Certify the direct tensor path when every argument is already resident
+    /// on the Device, so Compute does not stage inputs. Routed intermediates
+    /// and workspace-bearing kernels are outside this certificate.
     #[doc(hidden)]
     pub fn orders_device_dispatch_on(&self, native_stream: std::num::NonZeroUsize) -> bool {
         let [entry] = self.entries.as_slice() else {

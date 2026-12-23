@@ -355,6 +355,7 @@ impl PluginDeviceStream {
     /// Execute a sequence only if the owning plugin certifies each compiled
     /// call on this exact stream. A missing or declined certificate leaves
     /// every call intact; use the individually fenced path instead.
+    /// The pinned plugin is trusted to honor its certificate.
     pub fn run_certified_dispatches(
         &self,
         dispatches: &mut [PreparedDeviceDispatch],

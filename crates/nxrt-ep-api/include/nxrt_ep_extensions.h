@@ -232,8 +232,9 @@ typedef struct NxrtEpExtensionsV1 {
 
   /* Metadata-only query on a live ComputeInfo from this image. Return 1
    * only when prebound Compute can queue on the exact native stream without
-   * a fence, with forwarded reads ordered after producer writes and private
-   * backing retained through Flush. Any other value declines. */
+   * a host fence or host-provided scratch, with forwarded reads ordered
+   * after producer writes and private backing retained through Flush.
+   * Any other value declines. */
   uint8_t (*ordered_device_compute)(const struct OrtNodeComputeInfo *info,
                                    uintptr_t native_stream);
 } NxrtEpExtensionsV1;
