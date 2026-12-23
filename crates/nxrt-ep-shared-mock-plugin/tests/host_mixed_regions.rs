@@ -392,10 +392,10 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
             .iter()
             .all(|offer| offer.claim().lowered_work.is_none())
     );
-    let plan = offers.plan(
-        [offers.offers().iter().collect()],
+    let plan = offers.search(
         Default::default(),
         nxrt_session::PlacementControl::new().require_exclusive(plugin.ep),
+        |_| Ok(true),
     )?;
     assert_eq!(unsafe { compiled() } - before, 20);
     let outputs = execute(

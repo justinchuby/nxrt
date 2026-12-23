@@ -654,27 +654,32 @@ pub(crate) struct HostCoverConstraints<'a> {
 
 impl HostCoverConstraints<'_> {
     pub(crate) fn violation(&self, cover: &HeterogeneousPlan) -> Option<String> {
-        for partition in &cover.partitions {
-            if let Some(required) = self.hard.exclusive
-                && partition.ep != required
+        cover
+            .partitions
+            .iter()
+            .find_map(|partition| self.region_violation(partition.ep, &partition.nodes))
+    }
+
+    pub(crate) fn region_violation(&self, ep: EpId, nodes: &[NodeId]) -> Option<String> {
+        if let Some(required) = self.hard.exclusive
+            && ep != required
+        {
+            return Some(format!(
+                "EpId({}) owns a region, but require_exclusive demands EpId({})",
+                ep.0, required.0,
+            ));
+        }
+        if self.hard.excluded.contains(&ep) {
+            return Some(format!("excluded EpId({}) owns a region", ep.0));
+        }
+        for node in nodes {
+            if let Some((required, selector)) = self.pinned_nodes.get(node)
+                && *required != ep
             {
                 return Some(format!(
-                    "EpId({}) owns a region, but require_exclusive demands EpId({})",
-                    partition.ep.0, required.0,
+                    "pin_region({selector}) requires node #{} on EpId({}), but its whole offer belongs to EpId({})",
+                    node.0, required.0, ep.0,
                 ));
-            }
-            if self.hard.excluded.contains(&partition.ep) {
-                return Some(format!("excluded EpId({}) owns a region", partition.ep.0));
-            }
-            for node in &partition.nodes {
-                if let Some((required, selector)) = self.pinned_nodes.get(node)
-                    && *required != partition.ep
-                {
-                    return Some(format!(
-                        "pin_region({selector}) requires node #{} on EpId({}), but its whole offer belongs to EpId({})",
-                        node.0, required.0, partition.ep.0,
-                    ));
-                }
             }
         }
         None
