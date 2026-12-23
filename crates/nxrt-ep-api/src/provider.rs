@@ -18,6 +18,11 @@ use nxrt_ir::{
 use nxrt_memory_api::{AllocationIdentity, MemoryRole, OwningAllocation, ProviderContextIdentity};
 use nxrt_memory_governor::ManagedAllocation;
 
+/// Immutable dense CPU initializers borrowed only for the current partition
+/// callback. Keys are source value IDs. The graph supplies shape and dtype.
+/// An absent entry gives no permission to freeze an input or default.
+pub type PartitionWeights<'a> = std::collections::HashMap<ValueId, &'a [u8]>;
+
 /// Index of an EP within an [`crate::registry::EpRegistry`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct EpId(pub u32);
@@ -3594,10 +3599,16 @@ pub trait ExecutionProvider: Send + Sync {
         )))
     }
 
+    /// Opt in to borrowing immutable Host initializer payloads for a closed
+    /// graph. Leave disabled when declarations and bounded metadata suffice.
+    fn borrow_partition_initializers(&self, _graph: &Graph) -> bool {
+        false
+    }
+
     /// Admit a source graph directly through the partition compiler. This is
     /// independent of per-node kernel admission. Providers returning true own
     /// the complete graph and must implement `compile_claimed_partition`.
-    fn admits_whole_partition(&self, _graph: &Graph) -> bool {
+    fn admits_whole_partition(&self, _graph: &Graph, _weights: &PartitionWeights<'_>) -> bool {
         false
     }
 
@@ -3620,7 +3631,11 @@ pub trait ExecutionProvider: Send + Sync {
     /// exact input/output order. Dynamic outputs require metadata-only shape
     /// resolution. Returning `None`
     /// leaves ordinary node compilation in charge. An error aborts the claim.
-    fn compile_claimed_partition(&self, _graph: &Graph) -> Result<Option<Box<dyn Kernel>>> {
+    fn compile_claimed_partition(
+        &self,
+        _graph: &Graph,
+        _weights: &PartitionWeights<'_>,
+    ) -> Result<Option<Box<dyn Kernel>>> {
         Ok(None)
     }
 

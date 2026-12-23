@@ -8,7 +8,7 @@ fn axis(n: &Node, rank: usize) -> Result<usize> {
         .ok_or_else(|| format!("invalid {} axis for rank {rank}", n.op_type).into())
 }
 
-pub(super) fn pad(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
+pub(super) fn pad(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
     if !(2..=3).contains(&n.inputs().len())
         || x.shape().len() != 4
         || x.shape() != dims(g, input(n, 0)?)?
@@ -42,7 +42,7 @@ pub(super) fn pad(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor
     )?)
 }
 
-pub(super) fn slice(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
+pub(super) fn slice(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
     if !(3..=5).contains(&n.inputs().len())
         || !n.attributes.is_empty()
         || x.shape() != dims(g, input(n, 0)?)?
@@ -157,7 +157,7 @@ impl Compiler<'_> {
 
 /// Fold an immutable bias table at compilation. MIL only accepts dynamic
 /// UInt16 gather indices, so embed the selected values in the program.
-pub(super) fn reverse_axis(g: &Graph, n: &Node) -> Result<Option<usize>> {
+pub(super) fn reverse_axis(g: &Source, n: &Node) -> Result<Option<usize>> {
     let indices = constant(g, input(n, 1)?, DataType::Int64)?;
     let [len] = indices.dims[..] else {
         return Ok(None);
@@ -171,7 +171,7 @@ pub(super) fn reverse_axis(g: &Graph, n: &Node) -> Result<Option<usize>> {
     Ok(reversed.then_some(axis))
 }
 
-pub(super) fn gather(g: &Graph, b: &Builder, n: &Node) -> Result<Tensor> {
+pub(super) fn gather(g: &Source, b: &Builder, n: &Node) -> Result<Tensor> {
     let data = input(n, 0)?;
     let [rows, width] = dims(g, data)?[..] else {
         return Err("expected a matrix for static Gather".into());

@@ -1269,11 +1269,19 @@ impl ExecutionProvider for DriftProvider {
         nxrt_ep_ops::optimize::lower_closed_region(source, self.name())
     }
 
-    fn admits_whole_partition(&self, graph: &nxrt_ir::Graph) -> bool {
+    fn admits_whole_partition(
+        &self,
+        graph: &nxrt_ir::Graph,
+        _weights: &nxrt_ep_api::provider::PartitionWeights<'_>,
+    ) -> bool {
         current_opset(graph).is_ok_and(|graph| self.admits_current_partition(&graph))
     }
 
-    fn compile_claimed_partition(&self, graph: &nxrt_ir::Graph) -> Result<Option<Box<dyn Kernel>>> {
+    fn compile_claimed_partition(
+        &self,
+        graph: &nxrt_ir::Graph,
+        _weights: &nxrt_ep_api::provider::PartitionWeights<'_>,
+    ) -> Result<Option<Box<dyn Kernel>>> {
         let Ok(graph) = current_opset(graph) else {
             return Ok(None);
         };

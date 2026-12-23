@@ -82,7 +82,7 @@ impl Region {
             | Self::MagnitudePower(source, _) => source,
         })
     }
-    pub(super) fn detect(g: &Graph, n: &Node) -> Result<Option<Self>> {
+    pub(super) fn detect(g: &Source, n: &Node) -> Result<Option<Self>> {
         let id = input(n, 0)?;
         let prev = |v, op| producer(g, v, op);
         match n.op_type.as_str() {
@@ -818,7 +818,7 @@ impl Compiler<'_> {
                 let win = floats(g, window)?;
                 let raw = constant(g, indices, DataType::Int64)?;
                 let ids: &[i64] =
-                    bytemuck::try_cast_slice(&raw.data).map_err(|_| "unaligned frame offsets")?;
+                    bytemuck::try_cast_slice(raw.data).map_err(|_| "unaligned frame offsets")?;
                 if rows != count || rows < 2 || win.len() % groups != 0 {
                     return Err("invalid framing geometry".into());
                 }
