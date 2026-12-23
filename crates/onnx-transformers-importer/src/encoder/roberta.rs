@@ -66,6 +66,8 @@ struct RobertaConfig {
     _problem_type: Option<IgnoredAny>,
     #[serde(rename = "tokenizer_class")]
     _tokenizer_class: Option<IgnoredAny>,
+    #[serde(rename = "mask_token_id")]
+    _mask_token_id: Option<IgnoredAny>,
 }
 
 const HEAD: MaskedLmRoles = MaskedLmRoles {
@@ -89,11 +91,15 @@ struct Profile {
 }
 
 impl Profile {
-    fn post_residual(namespace: &'static str, class_stem: &'static str) -> Self {
+    fn post_residual(
+        namespace: &'static str,
+        class_stem: &'static str,
+        weight_prefix: &'static str,
+    ) -> Self {
         Self {
             namespace,
             class_stem,
-            weight_prefix: "roberta",
+            weight_prefix,
             layers: &BERT_LAYERS,
             normalization: AbsoluteNormalization::PostResidual,
         }
@@ -113,14 +119,18 @@ const PRELAYERNORM_LAYERS: LayerRoles = LayerRoles {
 };
 
 pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
-    prepare_profile(bytes, task, Profile::post_residual("roberta", "Roberta"))
+    prepare_profile(
+        bytes,
+        task,
+        Profile::post_residual("roberta", "Roberta", "roberta"),
+    )
 }
 
 pub(crate) fn prepare_xlm(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
     prepare_profile(
         bytes,
         task,
-        Profile::post_residual("xlm-roberta", "XLMRoberta"),
+        Profile::post_residual("xlm-roberta", "XLMRoberta", "roberta"),
     )
 }
 
@@ -162,7 +172,15 @@ pub(crate) fn prepare_camembert(bytes: &[u8], task: EncoderTask) -> Result<Prepa
     prepare_profile(
         bytes,
         task,
-        Profile::post_residual("camembert", "Camembert"),
+        Profile::post_residual("camembert", "Camembert", "roberta"),
+    )
+}
+
+pub(crate) fn prepare_data2vec_text(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
+    prepare_profile(
+        bytes,
+        task,
+        Profile::post_residual("data2vec-text", "Data2VecText", "data2vec_text"),
     )
 }
 

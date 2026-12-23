@@ -1,6 +1,9 @@
 use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
-    absolute::{AbsoluteEncoder, BERT_LAYERS, hidden_states_head, omit, qualified},
+    absolute::{
+        AbsoluteEncoder, AbsoluteNormalization, BERT_LAYERS, LayerRoles, hidden_states_head, omit,
+        qualified,
+    },
     checkpoint_head,
     classification::{ClassifierRoles, label_count, token_classifier},
     masked_lm::{MaskedLmGeometry, MaskedLmRoles},
@@ -69,6 +72,10 @@ struct Config {
     _classifier_dropout_prob: Option<IgnoredAny>,
     #[serde(rename = "problem_type")]
     _problem_type: Option<IgnoredAny>,
+    #[serde(rename = "finetuning_task")]
+    _finetuning_task: Option<IgnoredAny>,
+    #[serde(rename = "tokenizer_type")]
+    _tokenizer_type: Option<IgnoredAny>,
 }
 
 const BERT_HEAD: MaskedLmRoles = MaskedLmRoles {
@@ -91,8 +98,11 @@ const CLASSIFIER: ClassifierRoles = ClassifierRoles {
 
 struct Profile {
     name: &'static str,
+    namespace: &'static str,
     class_prefix: &'static str,
     weight_prefix: &'static str,
+    layers: &'static LayerRoles,
+    normalization: AbsoluteNormalization,
     input_projection: Option<&'static str>,
     mask_head: &'static MaskedLmRoles,
     vocabulary: Vocabulary,
@@ -105,8 +115,11 @@ enum Vocabulary {
 
 const BERT: Profile = Profile {
     name: "BERT",
+    namespace: "bert",
     class_prefix: "Bert",
     weight_prefix: "bert",
+    layers: &BERT_LAYERS,
+    normalization: AbsoluteNormalization::PostResidual,
     input_projection: None,
     mask_head: &BERT_HEAD,
     vocabulary: Vocabulary::TiedByDefault,
@@ -114,11 +127,35 @@ const BERT: Profile = Profile {
 
 const REMBERT: Profile = Profile {
     name: "RemBERT",
+    namespace: "rembert",
     class_prefix: "RemBert",
     weight_prefix: "rembert",
+    layers: &BERT_LAYERS,
+    normalization: AbsoluteNormalization::PostResidual,
     input_projection: Some("encoder.embedding_hidden_mapping_in"),
     mask_head: &REMBERT_HEAD,
     vocabulary: Vocabulary::Independent,
+};
+
+const MEGATRON_LAYERS: LayerRoles = LayerRoles {
+    attention_norm: "attention.ln",
+    ffn_norm: "ln",
+    ..BERT_LAYERS
+};
+
+const MEGATRON: Profile = Profile {
+    name: "MegatronBERT",
+    namespace: "megatron-bert",
+    class_prefix: "MegatronBert",
+    weight_prefix: "bert",
+    layers: &MEGATRON_LAYERS,
+    normalization: AbsoluteNormalization::PreResidual {
+        embedding: None,
+        final_norm: "encoder.ln",
+    },
+    input_projection: None,
+    mask_head: &BERT_HEAD,
+    vocabulary: Vocabulary::TiedByDefault,
 };
 
 pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
@@ -127,6 +164,10 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
 
 pub(crate) fn prepare_rembert(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
     prepare_profile(bytes, task, REMBERT)
+}
+
+pub(crate) fn prepare_megatron(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
+    prepare_profile(bytes, task, MEGATRON)
 }
 
 fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<PreparedEncoder> {
@@ -186,7 +227,7 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
             config.input_embedding_size.is_none()
                 && config.output_embedding_size.is_none()
                 && config.embedding_size.is_none(),
-            "BERT expects embeddings at hidden_size; remove separate embedding widths or use the RemBERT profile"
+            "{name} expects embeddings at hidden_size; restore the original config without separate embedding widths"
         );
         (None, config.hidden_size)
     };
@@ -234,7 +275,7 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
     let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
     let hidden = config.hidden_size;
     let encoder = AbsoluteEncoder {
-        namespace: profile.weight_prefix,
+        namespace: profile.namespace,
         weight_prefix: profile.weight_prefix,
         hidden,
         embedding_projection,
@@ -247,7 +288,7 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
         context: config.max_position_embeddings,
         token_types: Some(config.type_vocab_size),
         relative_bias: None,
-        normalization: Default::default(),
+        normalization: profile.normalization,
         epsilon: config.layer_norm_eps,
         activation,
     };
@@ -257,7 +298,7 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
     };
     Ok(Box::new(move |source| {
         let definition =
-            encoder.definition(source, dtype, &BERT_LAYERS, |roles, prefix, embedding| {
+            encoder.definition(source, dtype, profile.layers, |roles, prefix, embedding| {
                 if task == EncoderTask::MaskedLanguage {
                     return profile
                         .mask_head
