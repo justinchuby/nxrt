@@ -95,6 +95,16 @@ its replay validation authority. Replay reports device validation flags
 before returning. If another validation submission is pending, replay
 refuses to launch rather than borrowing that submission's latch.
 
+The CUDA factory host can schedule independently retained executable segments
+with `replay_graph_sequence`. Each CUDA factory binds its captures to one
+immutable compute stream. Every handle must belong to that same factory;
+matching the device ordinal alone is insufficient. The host checks all
+handles and segment indices before launching and specifies their order. The
+backend still checks liveness at launch; the sequence is not transactional if a
+graph is retired concurrently or a launch fails. Callers serialize other work
+that touches the same bindings. Capture and resource ownership remain
+independent per graph owner.
+
 ### Runtime Discovery for First-Party CUDA Plugin (`NXRT_CUDA_EP_LIB`)
 
 `nxrt_session::plugin_interop::cuda::discover_cuda_plugin_library()` locates `libnxrt_ep_cuda.so` / `nxrt_ep_cuda.dll` in deterministic order:
