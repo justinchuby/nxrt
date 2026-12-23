@@ -413,17 +413,28 @@ def _policy_graph(out_dir, name, width, build):
     return audio._component(name, policy_inputs, policy_outputs)
 
 
-def _text_sampler(width, stop, eos, *, score):
+def _text_sampler(width, stop, *, im_end, end_of_text, score):
     """Sample text rows and include the closing delimiter in emitted IDs."""
-    if width < 30 or not stop or any(i is None or not 0 <= i < width for i in [*stop, *eos]):
+    if any(i is None or not 0 <= i < width for i in (im_end, end_of_text)):
         raise ValueError("Use the LM tokenizer with valid plan, ABC and end tokens before the music rows")
+    # The score is plain text. Planning must still be able to emit </think>
+    # in the control range. Both stages share the same projection weights.
+    limit_id = end_of_text if score else width
+    if limit_id < 30 or not stop or any(i is None or not 0 <= i < limit_id for i in stop):
+        raise ValueError(
+            f"Check the LM tokenizer. The closing marker {stop} must be inside the eligible "
+            f"vocabulary [0, {limit_id}) with at least 30 rows"
+        )
+    eos = [i for i in (im_end, end_of_text) if i < limit_id]
 
     def build(op, logits, codes, index, draws):
         factors = None
+        scores = op.Reshape(logits, [-1])
         if score:
-            factors = _history_factors(op, codes, index, width, penalty=ABC_PENALTY, window=ABC_WINDOW)
+            scores = op.Slice(scores, [0], [limit_id], [0])
+            factors = _history_factors(op, codes, index, limit_id, penalty=ABC_PENALTY, window=ABC_WINDOW)
         ids, _, cumulative, _, limit = _nucleus(
-            op, op.Reshape(logits, [-1]), factors, k=30, p=0.9,
+            op, scores, factors, k=30, p=0.9,
             temperature=0.7 if score else 1.0,
         )
         selected = _draw_token(op, ids, cumulative, limit, draws, index)
@@ -468,7 +479,8 @@ def _text_workflows(out_dir, codes, tokenizer, seed):
     if not any(v.name == "logits" and v.type.tensor_type.shape.dim[-1].dim_value == width
                for v in graph.output):
         raise ValueError(f"{path} must project the first {width} tokenizer rows. Re-export --planning --only lm metadata.")
-    eos = [tokenizer.token_to_id(t) for t in ("<|im_end|>", "<|endoftext|>")]
+    im_end = tokenizer.token_to_id("<|im_end|>")
+    end_of_text = tokenizer.token_to_id("<|endoftext|>")
     for name, marker, budget in (("plan", "</think>", 1024), ("abc", "</abc>", 8192)):
         workflow = copy.deepcopy(codes)
         components = workflow["components"]
@@ -483,7 +495,7 @@ def _text_workflows(out_dir, codes, tokenizer, seed):
         policy["implementation"]["artifact"] = f"{name}_policy.onnx"
         stop = tokenizer.encode(marker, add_special_tokens=False).ids
         _policy_graph(out_dir, f"{name}_policy", width,
-                      _text_sampler(width, stop, eos, score=name == "abc"))
+                      _text_sampler(width, stop, im_end=im_end, end_of_text=end_of_text, score=name == "abc"))
 
         def prepare(op, frames):
             draws = draws_for(seed, budget)
