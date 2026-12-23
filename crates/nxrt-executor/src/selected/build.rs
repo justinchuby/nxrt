@@ -4,7 +4,7 @@ use crate::PendingInitializerBuffers;
 
 #[path = "provider_graph.rs"]
 mod provider_graph;
-pub use provider_graph::{FallbackAuthorizer, FallbackRequest};
+pub use provider_graph::{FallbackAuthorizer, FallbackRequest, bind_execution_resources};
 
 struct NameIndexes {
     input_index: HashMap<String, ValueId>,

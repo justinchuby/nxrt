@@ -928,10 +928,7 @@ impl crate::InferenceSession {
                 partitions,
                 DeviceSelection::Batch(offers),
                 scratch_bytes_per_region,
-                limits,
-                None,
-                crate::PreparationOptions::DISABLED,
-                false,
+                &DeviceBuild::explicit(limits),
             )?
         };
         Self::from_device_execution(execution, &providers[0].provider)
@@ -1035,10 +1032,7 @@ impl crate::InferenceSession {
                 host.clone(),
                 device,
                 scratch_bytes_per_region,
-                limits,
-                None,
-                crate::PreparationOptions::DISABLED,
-                false,
+                &DeviceBuild::explicit(limits),
                 DeviceCoverPolicy::SuppliedHostCompiler,
             )?
         };
@@ -1052,6 +1046,28 @@ impl crate::InferenceSession {
         host: &Arc<dyn ExecutionProvider>,
     ) -> Result<Self> {
         crate::session_plan::SessionPlan::mixed(execution, host).map(Self::from_region_plan)
+    }
+}
+
+/// The same cold inputs and prepared resource owners apply to every
+/// candidate and every region in a Device cover.
+pub(crate) struct DeviceBuild<'a> {
+    pub(crate) limits: &'a OnnxLoadLimits,
+    pub(crate) model_path: Option<&'a Path>,
+    pub(crate) preparation: crate::PreparationOptions,
+    pub(crate) log_growing_symbols: bool,
+    pub(crate) resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
+}
+
+impl<'a> DeviceBuild<'a> {
+    fn explicit(limits: &'a OnnxLoadLimits) -> Self {
+        Self {
+            limits,
+            model_path: None,
+            preparation: crate::PreparationOptions::DISABLED,
+            log_growing_symbols: false,
+            resources: None,
+        }
     }
 }
 
@@ -1087,12 +1103,11 @@ impl HeterogeneousExecutor {
         host: Arc<dyn ExecutionProvider>,
         device: Arc<dyn ExecutionProvider>,
         scratch_bytes_per_region: usize,
-        limits: &OnnxLoadLimits,
-        model_path: Option<&Path>,
-        preparation: crate::PreparationOptions,
-        log_growing_symbols: bool,
+        build: &DeviceBuild<'_>,
         policy: DeviceCoverPolicy,
     ) -> Result<Option<Self>> {
+        let limits = build.limits;
+        let model_path = build.model_path;
         let plugin = device
             .as_any()
             .and_then(|provider| provider.downcast_ref::<crate::PluginExecutionProvider>())
@@ -1158,10 +1173,7 @@ impl HeterogeneousExecutor {
                 partitions,
                 offers,
                 scratch_bytes_per_region,
-                limits,
-                model_path,
-                preparation,
-                log_growing_symbols,
+                build,
             )
         }
         .map(Some)
@@ -1263,10 +1275,7 @@ impl HeterogeneousExecutor {
         mut partitions: Vec<Partition>,
         selection: DeviceSelection<'_>,
         scratch_bytes_per_region: usize,
-        limits: &OnnxLoadLimits,
-        model_path: Option<&Path>,
-        preparation: crate::PreparationOptions,
-        log_growing_symbols: bool,
+        build: &DeviceBuild<'_>,
     ) -> Result<Self> {
         let device_id = match (device_id, &selection) {
             (Some(id), _) => id,
@@ -1297,7 +1306,7 @@ impl HeterogeneousExecutor {
             }
         }
         let mut plan = plan_selected_regions(graph.clone(), true, partitions)?;
-        plan.host_model_path = model_path.map(Path::to_path_buf);
+        plan.host_model_path = build.model_path.map(Path::to_path_buf);
         let kernels = match selection {
             DeviceSelection::Complete(_, kernel) => vec![kernel],
             // SAFETY: the caller certifies repeated Compile on this exact provider.
@@ -1306,12 +1315,15 @@ impl HeterogeneousExecutor {
             }
         };
         let mut compiled = HashMap::new();
-        for ((key, inputs), kernel) in bindings.into_iter().zip(kernels) {
+        for ((key, inputs), mut kernel) in bindings.into_iter().zip(kernels) {
             if kernel.registered_device_ordinal() != Some(device_id.index) {
                 return Err(SessionError::Internal(format!(
                     "compiled region at node #{} uses a different Device ordinal than the selected cover; select the registered device before compiling",
                     key.0
                 )));
+            }
+            if let Some(resources) = &build.resources {
+                kernel.bind_device_resources(resources.clone())?;
             }
             compiled.insert(key, (inputs, kernel));
         }
@@ -1320,10 +1332,10 @@ impl HeterogeneousExecutor {
             graph,
             weights,
             providers,
-            None,
-            log_growing_symbols,
-            preparation,
-            limits,
+            build.resources.clone(),
+            build.log_growing_symbols,
+            build.preparation,
+            build.limits,
             None,
             None,
             compiled,
@@ -3538,6 +3550,12 @@ impl HeterogeneousExecutor {
         shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
         legacy_host_fallback: Option<&Arc<dyn ExecutionProvider>>,
     ) -> Result<Self> {
+        let execution_resources = execution_resources
+            .as_ref()
+            .map(|resources| {
+                resources.bind_initializer_sources(weights.retained_external_mappings())
+            })
+            .transpose()?;
         Self::build_with_device_regions(
             plan,
             graph,
@@ -3581,12 +3599,6 @@ impl HeterogeneousExecutor {
                 "selected Host cover no longer uses the initializer store from discovery; execute with the original store or query new offers".into(),
             ));
         }
-        let execution_resources = execution_resources
-            .as_ref()
-            .map(|resources| {
-                resources.bind_initializer_sources(weights.retained_external_mappings())
-            })
-            .transpose()?;
         let graph = plan
             .legalized_graph
             .clone()

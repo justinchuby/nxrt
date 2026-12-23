@@ -1,6 +1,6 @@
 use super::*;
 use crate::hetero::{
-    DeviceCoverPolicy, HeterogeneousExecutor, HeterogeneousPlan, PlacementDecision,
+    DeviceBuild, DeviceCoverPolicy, HeterogeneousExecutor, HeterogeneousPlan, PlacementDecision,
     ProviderPlacement,
 };
 use crate::plugin_provider::DevicePlacement;
@@ -262,7 +262,6 @@ fn certified_device_settings<'a>(
     if (mode.require_cuda && ep.device_type() != DeviceType::Cuda)
         || mode.preserve_single_opset
         || selected.node_state_scope.is_some()
-        || selected.execution_resources.is_some()
     {
         return Ok(None);
     }
@@ -348,8 +347,17 @@ pub(super) fn build_whole_candidate(
     };
     let mode = environment.placement_mode;
     let selected = environment.selected;
-    let limits = selected.load_limits;
-    let model_path = selected.model_path.clone();
+    let build = DeviceBuild {
+        limits: &selected.load_limits,
+        model_path: selected.model_path.as_deref(),
+        preparation: mode.preparation,
+        log_growing_symbols: mode.log_growing_symbols,
+        resources: crate::executor::bind_execution_resources(
+            ep.as_ref(),
+            &weights,
+            selected.execution_resources.as_ref(),
+        )?,
+    };
     let cpu = plugin.host_context();
     // The strict plugin has no host-side optimization hook. Keep Native
     // operator validation ahead of the first GetCapability, as in selection.
@@ -364,10 +372,7 @@ pub(super) fn build_whole_candidate(
                 cpu.clone(),
                 device,
                 scratch_bytes,
-                &limits,
-                model_path.as_deref(),
-                mode.preparation,
-                mode.log_growing_symbols,
+                &build,
                 policy,
             )
         };

@@ -490,6 +490,8 @@ pub(super) struct PluginKernelShared {
     pub(super) dynamic_output_dtypes: Option<Vec<nxrt_ir::DataType>>,
     pub(super) host_provider: Arc<dyn crate::ExecutionProvider>,
     pub(super) resource_domain: Option<crate::resources::ResourceDomain>,
+    // Retained through State release, fixed replay and ambiguous completion.
+    pub(super) device_resources: Option<Arc<crate::resources::ExecutionResources>>,
     pub(super) scratch_peak: Arc<AtomicUsize>,
     pub(super) input_bindings: super::host::CompiledInputBindings,
     pub(super) context_scratch: Mutex<Vec<super::host::HostContextScratch>>,
@@ -1056,6 +1058,36 @@ impl PluginCompiledKernel {
         super::device::execute_external_to_device(&self.shared, contract, producer)
     }
 
+    /// Attach the session's prepared scopes before publishing this strict
+    /// Device kernel. A cloned kernel, prepared call or replay cannot be rebound.
+    pub fn bind_device_resources(
+        &mut self,
+        resources: Arc<crate::resources::ExecutionResources>,
+    ) -> Result<()> {
+        let shared = Arc::get_mut(&mut self.shared).ok_or_else(|| super::device::kernel_error(
+            "cannot attach resources to a shared Device kernel. Bind the original compiled kernel before preparing calls or cloning it",
+        ))?;
+        shared.device_contract.as_ref().ok_or_else(|| super::device::kernel_error(
+            "binding Device resources requires a strict Device kernel. Pass Host resources through the invocation context",
+        ))?.resident_output_count()?;
+        if shared.device_resources.is_some() {
+            return Err(super::device::kernel_error(
+                "this Device kernel already has a resource envelope. Compile a fresh program to change scopes",
+            ));
+        }
+        if !shared
+            .resource_domain
+            .as_ref()
+            .is_some_and(|domain| resources.uses_domain(domain))
+        {
+            return Err(super::device::kernel_error(
+                "Device execution resources require the compiled program's governed model domain. Prepare scopes with the original Host provider",
+            ));
+        }
+        shared.device_resources = Some(resources);
+        Ok(())
+    }
+
     /// Fix the output disposition of a reusable, stateless Device invocation.
     /// This accepts only a strict Device kernel; prepare from the owning
     /// Session when using Session port order.
@@ -1255,9 +1287,8 @@ impl PluginCompiledKernel {
                 return Err(EpError::KernelFailed("plugin execution resources belong to another model domain; prepare scopes from this compiled graph's domain".into()));
             }
         }
-        context.resources = execution.resources();
+        context.bind_host_caller(&self.shared.runtime.lib, execution.resources());
         context.output_provider = execution.output_provider;
-        context.native_code = Some(&self.shared.runtime.lib);
         context.prepare_scratch(
             self.shared.host_provider.as_ref(),
             self.shared.scratch_peak.as_ref(),

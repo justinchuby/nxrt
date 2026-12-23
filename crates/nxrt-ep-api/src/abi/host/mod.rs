@@ -763,11 +763,21 @@ enum InvocationWorkspace<'a> {
     Device(RefCell<super::device::DeviceScratch>),
 }
 
+// A synchronous Host callback borrows its caller. A prepared Device
+// context may move into a recorded sequence or outlive the session.
+enum ComputeCaller<'a> {
+    Unbound,
+    Host(
+        &'a Arc<super::code::NativeCodeImage>,
+        Option<&'a crate::resources::ExecutionResources>,
+    ),
+    Device(Arc<super::runtime::PluginKernelShared>),
+}
+
 #[repr(C)]
 pub(super) struct HostKernelContext<'a> {
-    pub(super) native_code: Option<&'a Arc<super::code::NativeCodeImage>>,
+    caller: ComputeCaller<'a>,
     pub(super) output_provider: Option<crate::resources::HostOutputProvider<'a>>,
-    pub(super) resources: Option<&'a crate::resources::ExecutionResources>,
     // Both paths borrow original descriptors and cold bindings. Resolve one
     // thin view on demand without storing or copying a woven descriptor array.
     // Provenance remains a hint, never an owner or funding proof.
@@ -842,6 +852,36 @@ fn borrowed_output(output: &mut TensorMut<'_>) -> Result<HostOrtValue> {
 }
 
 impl<'a> HostKernelContext<'a> {
+    pub(super) fn bind_host_caller(
+        &mut self,
+        image: &'a Arc<super::code::NativeCodeImage>,
+        resources: Option<&'a crate::resources::ExecutionResources>,
+    ) {
+        self.caller = ComputeCaller::Host(image, resources);
+    }
+
+    pub(super) fn bind_device_caller(&mut self, kernel: &Arc<super::runtime::PluginKernelShared>) {
+        if kernel.device_resources.is_some() {
+            self.caller = ComputeCaller::Device(kernel.clone());
+        }
+    }
+
+    pub(super) fn resources(&self) -> Option<&crate::resources::ExecutionResources> {
+        match &self.caller {
+            ComputeCaller::Unbound => None,
+            ComputeCaller::Host(_, resources) => *resources,
+            ComputeCaller::Device(kernel) => kernel.device_resources.as_deref(),
+        }
+    }
+
+    pub(super) fn native_code(&self) -> Option<&Arc<super::code::NativeCodeImage>> {
+        match &self.caller {
+            ComputeCaller::Unbound => None,
+            ComputeCaller::Host(image, _) => Some(image),
+            ComputeCaller::Device(kernel) => Some(&kernel.runtime.lib),
+        }
+    }
+
     pub(super) fn device(
         inputs: Vec<Option<HostOrtValue>>,
         outputs: Vec<HostOrtValue>,
@@ -861,8 +901,7 @@ impl<'a> HostKernelContext<'a> {
             device_submission_active: false,
             device_replay: None,
             device_index_seals: [None; crate::device_recording::REPLAY_INDEX_LIMIT],
-            resources: None,
-            native_code: None,
+            caller: ComputeCaller::Unbound,
             stream: None,
         }
     }
@@ -1117,8 +1156,7 @@ impl<'a> HostKernelContext<'a> {
             device_replay: None,
             device_index_seals: [None; crate::device_recording::REPLAY_INDEX_LIMIT],
             stream: None,
-            resources: None,
-            native_code: None,
+            caller: ComputeCaller::Unbound,
         })
     }
 

@@ -260,7 +260,7 @@ unsafe extern "C" fn retain_context_input(
         }
         let (context, input) = unsafe { context_input(context, index)? };
         let input = checked_input(&input)?.ok_or("input has no registered stable backing owner; explicitly register its owning DeviceIoBinding before persistent native wrapping")?;
-        let code = context.native_code.ok_or("Compute has no caller code owner; retain inputs through the configured plugin bridge")?.retain_for_callback().map_err(|error| error.to_string())?;
+        let code = context.native_code().ok_or("Compute has no caller code owner; retain inputs through the configured plugin bridge")?.retain_for_callback().map_err(|error| error.to_string())?;
         let owner = OwnedInput {
             backing: input.backing.retain(),
             info: input.info,
