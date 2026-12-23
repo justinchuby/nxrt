@@ -140,6 +140,22 @@ process. Process restart needs an atomic durable checkpoint and result
 journal or an explicit uncertain outcome. An external tool or transport
 still owns its side effects.
 
+### Waiting for memory or an external result
+
+Save the original `StateVersion` before the wait. It retains identity
+without retaining KV pages. After an allocation failure, drop the failed
+attempt and retry the same operation only after observing its abort.
+Reserve against the **original** version. A competing writer can make
+that reservation busy and then stale while the request waits for memory.
+
+For a tool call, remember the version that produced the request. When
+the result arrives, include that version and the result's input digest
+in the new operation key. A reset revokes the old handle. A replacement
+in the same scheduler slot has a distinct lineage even at the same epoch.
+If the application needs a branch at the original cut, retain a funded
+`VersionPin` before dispatch and explicitly fork it. Otherwise reconcile
+against fresh inputs. The runtime never appends to a newer edit on its own.
+
 ### Passing tensor state between sibling sessions
 
 Use [explicit Host feedback](../../crates/nxrt-session/src/state/feedback.rs)
