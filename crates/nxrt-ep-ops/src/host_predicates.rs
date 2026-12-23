@@ -1,8 +1,8 @@
 //! Portable Host predicates and selection over fixed-width broadcast views.
 
 use nxrt_ep_api::tensor::host::{
-    checked_dense_byte_len, elem_offset, elem_size, next_index, to_dense_bytes,
-    validate_host_output, write_dense_bytes,
+    checked_dense_byte_len, dense_bytes, elem_offset, elem_size, next_index, validate_host_output,
+    write_dense_bytes,
 };
 use nxrt_ep_api::{EpError, Result, TensorMut, TensorView};
 use nxrt_ir::{DataType, broadcast_shapes};
@@ -125,7 +125,7 @@ impl HostPredicate {
     }
 
     /// Evaluate into a caller-provided Host output of the exact broadcast
-    /// shape. Snapshots permit overlapping and strided views.
+    /// shape. Stage the result until all borrowed inputs have been read.
     pub fn execute(self, inputs: &[TensorView<'_>], output: &mut TensorMut<'_>) -> Result<()> {
         let op = self.name();
         let dtype = self.output_dtype(inputs).ok_or_else(|| {
@@ -166,7 +166,7 @@ impl HostPredicate {
             .map(|(slot, input)| {
                 let width = elem_size(input.dtype)?;
                 let strides = broadcast_effective_strides(input.shape, &shape)?;
-                let bytes = to_dense_bytes(input).map_err(|error| {
+                let bytes = dense_bytes(input).map_err(|error| {
                     EpError::KernelFailed(format!("{op}: cannot read Host input {slot}: {error}"))
                 })?;
                 Ok((width, strides, bytes))
@@ -194,6 +194,7 @@ impl HostPredicate {
                 break;
             }
         }
+        drop(operands); // The destination may overlap a borrowed input.
         write_dense_bytes(output, &result)
     }
 
