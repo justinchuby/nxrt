@@ -23,6 +23,8 @@ mod modernbert;
 mod mpnet;
 #[path = "support/poolformer_native.rs"]
 mod poolformer;
+#[path = "support/bert_pretraining_native.rs"]
+mod pretraining;
 #[path = "support/qa_native.rs"]
 mod qa;
 #[path = "support/rembert_native.rs"]

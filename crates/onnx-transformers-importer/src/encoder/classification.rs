@@ -119,14 +119,23 @@ impl ClassifierRoles {
         hidden: usize,
         labels: usize,
     ) -> Result<EncoderHead> {
-        Ok(EncoderHead::SequenceClassification(Box::new(
-            SequenceClassificationHead {
-                transform: roles.linear(transform, hidden, hidden, true)?,
-                activation: self.activation,
-                output: roles.linear(self.output, labels, hidden, true)?,
-                labels,
-            },
-        )))
+        self.bind_head(roles, transform, hidden, labels)
+            .map(|head| EncoderHead::SequenceClassification(Box::new(head)))
+    }
+
+    pub(super) fn bind_head(
+        &self,
+        roles: &mut Roles<'_>,
+        transform: &str,
+        hidden: usize,
+        labels: usize,
+    ) -> Result<SequenceClassificationHead> {
+        Ok(SequenceClassificationHead {
+            transform: roles.linear(transform, hidden, hidden, true)?,
+            activation: self.activation,
+            output: roles.linear(self.output, labels, hidden, true)?,
+            labels,
+        })
     }
 
     pub(super) fn omit(

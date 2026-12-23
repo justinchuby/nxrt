@@ -1,8 +1,8 @@
 use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
     absolute::{
-        AbsoluteEncoder, AbsoluteNormalization, BERT_LAYERS, LayerRoles, hidden_states_head, omit,
-        qualified,
+        AbsoluteEncoder, AbsoluteNormalization, BERT_LAYERS, LayerNormNames, LayerRoles,
+        hidden_states_head, omit, qualified,
     },
     checkpoint_head,
     classification::{ClassifierRoles, span_prediction, task_labels, token_classifier},
@@ -11,7 +11,7 @@ use super::{
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
 use nxrt_mobius::{
-    models::encoder::{ClassifierActivation, EncoderPositions},
+    models::encoder::{BertPretrainingHead, ClassifierActivation, EncoderHead, EncoderPositions},
     nn::Activation,
 };
 use serde::{Deserialize, de::IgnoredAny};
@@ -89,6 +89,11 @@ const CLASSIFIER: ClassifierRoles = ClassifierRoles {
     output: "classifier",
     activation: ClassifierActivation::Tanh,
 };
+const SENTENCE: ClassifierRoles = ClassifierRoles {
+    transform: "pooler.dense",
+    output: "cls.seq_relationship",
+    activation: ClassifierActivation::Tanh,
+};
 
 struct Profile {
     name: &'static str,
@@ -97,14 +102,23 @@ struct Profile {
     weight_prefix: &'static str,
     layers: &'static LayerRoles,
     normalization: AbsoluteNormalization,
+    norm_names: LayerNormNames,
     input_projection: Option<&'static str>,
     mask_head: &'static MaskedLmRoles,
     vocabulary: Vocabulary,
+    sentence_head: bool,
 }
 
 enum Vocabulary {
     TiedByDefault,
     Independent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Head {
+    Standard(CheckpointHead),
+    Pretraining,
+    NextSentence,
 }
 
 const BERT: Profile = Profile {
@@ -114,9 +128,11 @@ const BERT: Profile = Profile {
     weight_prefix: "bert",
     layers: &BERT_LAYERS,
     normalization: AbsoluteNormalization::PostResidual,
+    norm_names: LayerNormNames::BertLegacy,
     input_projection: None,
     mask_head: &BERT_HEAD,
     vocabulary: Vocabulary::TiedByDefault,
+    sentence_head: true,
 };
 
 const REMBERT: Profile = Profile {
@@ -126,9 +142,11 @@ const REMBERT: Profile = Profile {
     weight_prefix: "rembert",
     layers: &BERT_LAYERS,
     normalization: AbsoluteNormalization::PostResidual,
+    norm_names: LayerNormNames::Canonical,
     input_projection: Some("encoder.embedding_hidden_mapping_in"),
     mask_head: &REMBERT_HEAD,
     vocabulary: Vocabulary::Independent,
+    sentence_head: false,
 };
 
 const MEGATRON_LAYERS: LayerRoles = LayerRoles {
@@ -147,9 +165,11 @@ const MEGATRON: Profile = Profile {
         embedding: None,
         final_norm: "encoder.ln",
     },
+    norm_names: LayerNormNames::Canonical,
     input_projection: None,
     mask_head: &BERT_HEAD,
     vocabulary: Vocabulary::TiedByDefault,
+    sentence_head: true,
 };
 
 pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
@@ -169,14 +189,54 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
     let config: Config = serde_json::from_slice(bytes).with_context(|| {
         format!("read {name} config.json; supply the original data-only absolute-position config")
     })?;
-    let head = checkpoint_head(config.architectures.as_deref(), profile.class_prefix)?;
-    task.validate_checkpoint(head, name)?;
-    let labels = task_labels(
+    let architecture = config.architectures.as_deref();
+    let head = match (profile.sentence_head, architecture) {
+        (true, Some([class]))
+            if class.strip_prefix(profile.class_prefix) == Some("ForPreTraining") =>
+        {
+            ensure!(
+                matches!(
+                    task,
+                    EncoderTask::Features
+                        | EncoderTask::MaskedLanguage
+                        | EncoderTask::BertPretraining
+                        | EncoderTask::NextSentencePrediction
+                ),
+                "{name} pretraining does not contain the requested task head; select features, masked language, pretraining or next-sentence logits"
+            );
+            Head::Pretraining
+        }
+        (true, Some([class]))
+            if class.strip_prefix(profile.class_prefix) == Some("ForNextSentencePrediction") =>
+        {
+            ensure!(
+                matches!(
+                    task,
+                    EncoderTask::Features | EncoderTask::NextSentencePrediction
+                ),
+                "{name} next-sentence prediction does not contain the requested head; select features or next-sentence logits"
+            );
+            Head::NextSentence
+        }
+        _ => {
+            let head = checkpoint_head(architecture, profile.class_prefix)?;
+            task.validate_checkpoint(head, name)?;
+            Head::Standard(head)
+        }
+    };
+    let labels = match head {
+        Head::Standard(head) => task_labels(
+            head,
+            config.num_labels,
+            config.id2label.as_ref(),
+            config.label2id.as_ref(),
+        )?,
+        _ => None,
+    };
+    let has_mlm = matches!(
         head,
-        config.num_labels,
-        config.id2label.as_ref(),
-        config.label2id.as_ref(),
-    )?;
+        Head::Pretraining | Head::Standard(CheckpointHead::MaskedLanguage)
+    );
     ensure!(
         !config.is_decoder.unwrap_or(false) && !config.add_cross_attention.unwrap_or(false),
         "{name} feature extraction requires bidirectional self-attention without decoder or cross-attention settings"
@@ -226,8 +286,7 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
         Vocabulary::TiedByDefault => config.tie_word_embeddings.unwrap_or(true),
         Vocabulary::Independent => {
             ensure!(
-                head != CheckpointHead::MaskedLanguage
-                    || !config.tie_word_embeddings.unwrap_or(false),
+                !has_mlm || !config.tie_word_embeddings.unwrap_or(false),
                 "{name} uses an independent vocabulary matrix; restore the original decoder weights and tie_word_embeddings=false"
             );
             false
@@ -279,6 +338,7 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
         token_types: Some(config.type_vocab_size),
         position_encoding: Default::default(),
         normalization: profile.normalization,
+        norm_names: profile.norm_names,
         epsilon: config.layer_norm_eps,
         activation,
     };
@@ -289,31 +349,50 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
     Ok(Box::new(move |source| {
         let definition =
             encoder.definition(source, dtype, profile.layers, |roles, prefix, embedding| {
+                let pooler = qualified(prefix, CLASSIFIER.transform);
+                if task == EncoderTask::BertPretraining {
+                    return Ok(EncoderHead::BertPretraining(Box::new(
+                        BertPretrainingHead {
+                            masked: profile
+                                .mask_head
+                                .bind_head(roles, source, geometry, embedding, tied, activation)?,
+                            sentence: SENTENCE.bind_head(roles, &pooler, hidden, 2)?,
+                        },
+                    )));
+                }
+                if task == EncoderTask::NextSentencePrediction {
+                    if has_mlm {
+                        profile.mask_head.omit(roles, geometry)?;
+                    }
+                    return SENTENCE.bind(roles, &pooler, hidden, 2);
+                }
+                if profile.sentence_head && (has_mlm || head == Head::NextSentence) {
+                    SENTENCE.omit(roles, &pooler, hidden, 2)?;
+                }
                 if task == EncoderTask::MaskedLanguage {
                     return profile
                         .mask_head
                         .bind(roles, source, geometry, embedding, tied, activation);
                 }
-                let pooler = qualified(prefix, CLASSIFIER.transform);
                 if matches!(
                     head,
-                    CheckpointHead::Base | CheckpointHead::QuestionAnswering
+                    Head::Standard(CheckpointHead::Base | CheckpointHead::QuestionAnswering)
                 ) {
                     omit(roles, &format!("{pooler}.weight"), &[hidden, hidden])?;
                     omit(roles, &format!("{pooler}.bias"), &[hidden])?;
                 }
-                if head == CheckpointHead::QuestionAnswering {
+                if head == Head::Standard(CheckpointHead::QuestionAnswering) {
                     return span_prediction(roles, hidden, task);
                 }
                 if let Some(labels) = labels {
-                    if head == CheckpointHead::TokenClassification {
+                    if head == Head::Standard(CheckpointHead::TokenClassification) {
                         return token_classifier(roles, hidden, labels, task);
                     }
                     if task == EncoderTask::SequenceClassification {
                         return CLASSIFIER.bind(roles, &pooler, hidden, labels);
                     }
                     CLASSIFIER.omit(roles, &pooler, hidden, labels)?;
-                } else if head == CheckpointHead::MaskedLanguage {
+                } else if has_mlm {
                     profile.mask_head.omit(roles, geometry)?;
                 }
                 Ok(hidden_states_head(hidden))

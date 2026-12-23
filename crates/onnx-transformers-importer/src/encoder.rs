@@ -37,6 +37,8 @@ pub(crate) enum EncoderTask {
     TokenClassification,
     QuestionAnswering,
     ReplacedTokenDetection,
+    BertPretraining,
+    NextSentencePrediction,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,6 +89,9 @@ impl EncoderTask {
             ),
             Self::ReplacedTokenDetection => anyhow::bail!(
                 "{architecture} is not declared as a replaced-token detection checkpoint; use an ELECTRA ForPreTraining checkpoint"
+            ),
+            Self::BertPretraining | Self::NextSentencePrediction => anyhow::bail!(
+                "{architecture} is not declared as a BERT sentence-relationship checkpoint; use BertForPreTraining, MegatronBertForPreTraining or the corresponding ForNextSentencePrediction class"
             ),
             Self::Features => {}
         }
@@ -170,6 +175,30 @@ pub fn import_question_answering_checkpoint(
         admission,
         options,
         EncoderTask::QuestionAnswering,
+    )
+}
+
+/// Build BERT-style pretraining inference with `prediction_logits` and
+/// `seq_relationship_logits`; training losses are not part of the graph.
+pub fn import_bert_pretraining_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedEncoderCheckpoint> {
+    import_encoder_task(directory, admission, options, EncoderTask::BertPretraining)
+}
+
+/// Build the BERT-style next-sentence classifier with `[1, 2]` raw `logits`.
+pub fn import_next_sentence_prediction_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedEncoderCheckpoint> {
+    import_encoder_task(
+        directory,
+        admission,
+        options,
+        EncoderTask::NextSentencePrediction,
     )
 }
 

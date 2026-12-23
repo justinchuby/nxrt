@@ -365,6 +365,17 @@ The original transform, LayerNorm and decoder bias are retained. For tied
 heads, an explicitly stored decoder weight or duplicate bias must match the
 original tensor it aliases.
 
+Original BERT checkpoints may store LayerNorm as `gamma` and `beta` and
+include pooler and sentence weights even when declared as `BertForMaskedLM`.
+The importer preserves the original affine pair and omits the unused head
+for masked-language logits or features.
+
+`import_bert_pretraining_checkpoint` supports `BertForPreTraining` and
+`MegatronBertForPreTraining`, returning `prediction_logits` followed by
+`seq_relationship_logits`. `import_next_sentence_prediction_checkpoint`
+returns only the raw `[1, 2]` sentence logits from a pretraining checkpoint
+or the corresponding `ForNextSentencePrediction` class.
+
 `import_sequence_classification_checkpoint` selects raw `[1, num_labels]`
 `logits` for the supported `ForSequenceClassification` architectures. It
 keeps the original first-token pooling transform, activation and classifier

@@ -135,6 +135,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
             rotate_value: c.rotary_value.unwrap_or(false),
         },
         normalization: Default::default(),
+        norm_names: Default::default(),
         epsilon,
         activation,
     };

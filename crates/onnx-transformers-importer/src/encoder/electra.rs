@@ -181,6 +181,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         token_types: Some(c.type_vocab_size),
         position_encoding: Default::default(),
         normalization: Default::default(),
+        norm_names: Default::default(),
         epsilon: c.layer_norm_eps,
         activation,
     };
