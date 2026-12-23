@@ -342,6 +342,10 @@ ModernBERT preserves fused Q/K/V and GeGLU weights, with separate rotary bases
 for its global and bidirectional local layers. The local mask includes both
 boundaries at distance `local_attention / 2` and combines with the padding
 mask. Both the legacy periodic schedule and resolved `layer_types` are supported.
+Its sequence and token classifiers and span predictor keep the original
+dense–activation–LayerNorm transform and classifier weights. Sequence
+classification chooses the first row or the attention-mask-weighted mean
+before applying that transform, according to `classifier_pooling`.
 
 MPNet uses padding-aware absolute embedding indices and a separate shared
 relative attention bias over physical token positions. Both bare and
@@ -371,7 +375,7 @@ can also load these checkpoints without retaining their classifier.
 
 `import_question_answering_checkpoint` selects extractive
 `ForQuestionAnswering` checkpoints for BERT, MegatronBERT, RemBERT, ALBERT,
-DistilBERT, ELECTRA, RoFormer, MPNet, and the supported RoBERTa and Data2VecText
+DistilBERT, ELECTRA, RoFormer, MPNet, ModernBERT, and the supported RoBERTa and Data2VecText
 profiles. It returns separate Float32 `[1, sequence]` `start_logits` and
 `end_logits` in that order. The original two-row prediction matrix remains
 intact. Tokenization and selecting spans from the logits are caller-owned.

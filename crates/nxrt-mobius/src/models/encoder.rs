@@ -177,13 +177,8 @@ pub enum EncoderHead {
     MaskedLanguageModel(Box<MaskedLanguageHead>),
     /// Emit one vector of raw scores from the first token of the sequence.
     SequenceClassification(Box<SequenceClassificationHead>),
-    /// Apply one classifier to every token without pooling.
-    TokenClassification {
-        output: LinearWeights,
-        labels: usize,
-    },
-    /// Emit separate `[1, sequence]` start and end logits from a two-column affine head.
-    SpanPrediction { output: LinearWeights },
+    /// Apply a task-selected projection, optionally after a normalized transform.
+    Classification(Box<ClassificationHead>),
     /// Emit one raw score per token as `[1, sequence]`.
     TokenScores(Box<TokenScoreHead>),
     /// Emit `[1, seq, vocab]` logits for masked diffusion language models
@@ -196,11 +191,31 @@ pub enum EncoderHead {
 
 #[derive(Clone, Debug)]
 pub struct MaskedLanguageHead {
-    pub transform: LinearWeights,
-    pub activation: Activation,
-    pub norm: NormSpec,
+    pub transform: PredictionTransform,
     pub decoder: LinearWeights,
     pub vocab_size: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct PredictionTransform {
+    pub dense: LinearWeights,
+    pub activation: Activation,
+    pub norm: NormSpec,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ClassificationTask {
+    SequenceCls,
+    SequenceMean,
+    Token,
+    Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClassificationHead {
+    pub task: ClassificationTask,
+    pub transform: Option<PredictionTransform>,
+    pub output: LinearWeights,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -402,6 +417,17 @@ impl NonCausalEncoder {
         let weight = self.param(&w.weight)?;
         let bias = w.bias.as_deref().map(|b| self.param(b)).transpose()?;
         Linear::new(weight, bias, DataType::Float32)
+    }
+
+    fn prediction_transform(
+        &self,
+        op: &mut OpBuilder<'_>,
+        transform: &PredictionTransform,
+        x: Value,
+    ) -> Result<Value> {
+        let x = self.make_linear(&transform.dense)?.forward(op, x)?;
+        let x = transform.activation.forward(op, x)?;
+        self.apply_norm(op, &transform.norm, x)
     }
 
     fn apply_norm(&self, op: &mut OpBuilder<'_>, spec: &NormSpec, x: Value) -> Result<Value> {
@@ -615,7 +641,8 @@ impl NonCausalEncoder {
             .then(|| graph.input("token_type_ids", DataType::Int64, token_shape))
             .transpose()?;
         let padding_mask = attention_mask
-            .map(|mask| encoder_key_mask(&mut graph.ops(), &mask))
+            .as_ref()
+            .map(|mask| encoder_key_mask(&mut graph.ops(), mask))
             .transpose()?;
 
         // Build position vector [0, 1, ..., seq - 1] dynamically from sequence port shape.
@@ -1200,9 +1227,7 @@ impl NonCausalEncoder {
                         Ok((HeadValues::Single(x), "hidden_states", *output_dim, false, None))
                     }
                     EncoderHead::MaskedLanguageModel(head) => {
-                        let transformed = self.make_linear(&head.transform)?.forward(scope, x)?;
-                        let activated = head.activation.forward(scope, transformed)?;
-                        let normed = self.apply_norm(scope, &head.norm, activated)?;
+                        let normed = self.prediction_transform(scope, &head.transform, x)?;
                         let logits = self.make_linear(&head.decoder)?.forward(scope, normed)?;
                         Ok((
                             HeadValues::Single(logits),
@@ -1229,26 +1254,41 @@ impl NonCausalEncoder {
                         let logits = self.make_linear(&head.output)?.forward(scope, activated)?;
                         Ok((HeadValues::Single(logits), "logits", head.labels, false, None))
                     }
-                    EncoderHead::TokenClassification { output, labels } => {
-                        let logits = self.make_linear(output)?.forward(scope, x)?;
-                        Ok((HeadValues::Single(logits), "logits", *labels, false, None))
-                    }
-                    EncoderHead::SpanPrediction { output } => {
-                        let projection = self.make_linear(output)?;
-                        if projection.output_width() != 2 {
-                            return Err(bad(format!(
-                                "span output {:?} must have exactly two rows (start/end), got {}; restore the original question-answering head",
-                                output.weight, projection.output_width()
-                            )));
-                        }
+                    EncoderHead::Classification(head) => {
+                        let x = match head.task {
+                            ClassificationTask::SequenceCls => scope.onnx(
+                                "Gather",
+                                &[(&x).into(), Input::I64(0)],
+                                &[("axis", Attribute::Int(1))],
+                            )?,
+                            ClassificationTask::SequenceMean => mean_pool(scope, x, attention_mask.as_ref())?,
+                            ClassificationTask::Token | ClassificationTask::Span => x,
+                        };
+                        let x = if let Some(transform) = &head.transform {
+                            self.prediction_transform(scope, transform, x)?
+                        } else {
+                            x
+                        };
+                        let projection = self.make_linear(&head.output)?;
+                        let width = projection.output_width();
                         let logits = projection.forward(scope, x)?;
-                        let mut column = |index| scope.onnx(
-                            "Gather",
-                            &[(&logits).into(), Input::I64(index)],
-                            &[("axis", Attribute::Int(-1))],
-                        );
-                        Ok((HeadValues::Span { start: column(0)?, end: column(1)? },
-                            "start_logits", 1, false, None))
+                        if matches!(head.task, ClassificationTask::Span) {
+                            if width != 2 {
+                                return Err(bad(format!(
+                                    "span output {:?} must have exactly two rows (start/end), got {width}; restore the original question-answering head",
+                                    head.output.weight,
+                                )));
+                            }
+                            let mut column = |index| scope.onnx(
+                                "Gather",
+                                &[(&logits).into(), Input::I64(index)],
+                                &[("axis", Attribute::Int(-1))],
+                            );
+                            Ok((HeadValues::Span { start: column(0)?, end: column(1)? },
+                                "start_logits", 1, false, None))
+                        } else {
+                            Ok((HeadValues::Single(logits), "logits", width, false, None))
+                        }
                     }
                     EncoderHead::TokenScores(head) => {
                         let transform = self.make_linear(&head.transform)?;
@@ -1668,6 +1708,27 @@ impl NonCausalEncoder {
 fn encoder_key_mask(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
     let keep = op.cast(mask, DataType::Bool)?;
     op.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[1, 2])], &[])
+}
+
+fn mean_pool(op: &mut OpBuilder<'_>, rows: Value, mask: Option<&Value>) -> Result<Value> {
+    let Some(mask) = mask else {
+        return op.onnx(
+            "ReduceMean",
+            &[(&rows).into(), Input::Ints(&[1])],
+            &[("keepdims", Attribute::Int(0))],
+        );
+    };
+    let count = op.onnx("ReduceSum", &[mask.into(), Input::Ints(&[1])], &[])?;
+    let count = op.cast(&count, DataType::Float32)?;
+    let weights = op.cast(mask, DataType::Float32)?;
+    let weights = op.onnx("Unsqueeze", &[(&weights).into(), Input::Ints(&[-1])], &[])?;
+    let weighted = op.mul(&rows, &weights)?;
+    let summed = op.onnx(
+        "ReduceSum",
+        &[(&weighted).into(), Input::Ints(&[1])],
+        &[("keepdims", Attribute::Int(0))],
+    )?;
+    op.div(&summed, &count)
 }
 
 /// Compute symmetric bidirectional ALiBi bias `[1, heads, seq, seq]` = `-slope_h * |i - j|`.

@@ -4,7 +4,10 @@ use super::{
 };
 use crate::Roles;
 use anyhow::{Result, ensure};
-use nxrt_mobius::models::encoder::{ClassifierActivation, EncoderHead, SequenceClassificationHead};
+use nxrt_mobius::models::encoder::{
+    ClassificationHead, ClassificationTask, ClassifierActivation, EncoderHead,
+    SequenceClassificationHead,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn label_count(
@@ -73,9 +76,11 @@ pub(super) fn span_prediction(
     task: EncoderTask,
 ) -> Result<EncoderHead> {
     if task == EncoderTask::QuestionAnswering {
-        return Ok(EncoderHead::SpanPrediction {
+        return Ok(EncoderHead::Classification(Box::new(ClassificationHead {
+            task: ClassificationTask::Span,
+            transform: None,
             output: roles.linear("qa_outputs", 2, hidden, true)?,
-        });
+        })));
     }
     omit(roles, "qa_outputs.weight", &[2, hidden])?;
     omit(roles, "qa_outputs.bias", &[2])?;
@@ -95,10 +100,11 @@ pub(super) fn token_classifier(
     task: EncoderTask,
 ) -> Result<EncoderHead> {
     if task == EncoderTask::TokenClassification {
-        return Ok(EncoderHead::TokenClassification {
+        return Ok(EncoderHead::Classification(Box::new(ClassificationHead {
+            task: ClassificationTask::Token,
+            transform: None,
             output: roles.linear("classifier", labels, hidden, true)?,
-            labels,
-        });
+        })));
     }
     omit(roles, "classifier.weight", &[labels, hidden])?;
     omit(roles, "classifier.bias", &[labels])?;

@@ -6,7 +6,7 @@ use nxrt_mobius::{
     component::LinearWeights,
     models::{
         dense::NormalizationKind,
-        encoder::{EncoderHead, MaskedLanguageHead, NormSpec},
+        encoder::{EncoderHead, MaskedLanguageHead, NormSpec, PredictionTransform},
     },
     nn::Activation,
 };
@@ -57,6 +57,21 @@ impl MaskedLmRoles {
         encoder: impl Into<MaskedLmGeometry>,
     ) -> Result<()> {
         let encoder = encoder.into();
+        self.omit_transform(roles, encoder)?;
+        omit(roles, self.decoder_weight, &[encoder.vocab, encoder.width])?;
+        if encoder.decoder_bias {
+            for &name in self.decoder_biases {
+                omit(roles, name, &[encoder.vocab])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn omit_transform(
+        &self,
+        roles: &mut Roles<'_>,
+        encoder: MaskedLmGeometry,
+    ) -> Result<()> {
         let width = encoder.width;
         omit(
             roles,
@@ -70,13 +85,34 @@ impl MaskedLmRoles {
         if encoder.norm_bias {
             omit(roles, &format!("{}.bias", self.norm), &[width])?;
         }
-        omit(roles, self.decoder_weight, &[encoder.vocab, width])?;
-        if encoder.decoder_bias {
-            for &name in self.decoder_biases {
-                omit(roles, name, &[encoder.vocab])?;
-            }
-        }
         Ok(())
+    }
+
+    pub(super) fn bind_transform(
+        &self,
+        roles: &mut Roles<'_>,
+        encoder: MaskedLmGeometry,
+        activation: Activation,
+    ) -> Result<PredictionTransform> {
+        let width = encoder.width;
+        Ok(PredictionTransform {
+            dense: roles.linear(
+                self.transform,
+                width,
+                encoder.hidden,
+                encoder.transform_bias,
+            )?,
+            activation,
+            norm: NormSpec {
+                kind: NormalizationKind::Layer,
+                weight: roles.take(&format!("{}.weight", self.norm), &[width])?,
+                bias: encoder
+                    .norm_bias
+                    .then(|| roles.take(&format!("{}.bias", self.norm), &[width]))
+                    .transpose()?,
+                epsilon: encoder.epsilon,
+            },
+        })
     }
 
     pub(super) fn bind(
@@ -91,21 +127,7 @@ impl MaskedLmRoles {
         let encoder = encoder.into();
         let width = encoder.width;
         let vocab = encoder.vocab;
-        let transform = roles.linear(
-            self.transform,
-            width,
-            encoder.hidden,
-            encoder.transform_bias,
-        )?;
-        let norm = NormSpec {
-            kind: NormalizationKind::Layer,
-            weight: roles.take(&format!("{}.weight", self.norm), &[width])?,
-            bias: encoder
-                .norm_bias
-                .then(|| roles.take(&format!("{}.bias", self.norm), &[width]))
-                .transpose()?,
-            epsilon: encoder.epsilon,
-        };
+        let transform = self.bind_transform(roles, encoder, activation)?;
         let weight = if tied {
             if roles.source.contains_key(self.decoder_weight) {
                 roles.take(self.decoder_weight, &[vocab, width])?;
@@ -149,8 +171,6 @@ impl MaskedLmRoles {
         Ok(EncoderHead::MaskedLanguageModel(Box::new(
             MaskedLanguageHead {
                 transform,
-                activation,
-                norm,
                 decoder: LinearWeights {
                     weight,
                     bias,
