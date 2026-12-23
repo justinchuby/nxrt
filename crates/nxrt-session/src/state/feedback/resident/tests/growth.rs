@@ -1,7 +1,7 @@
 use super::*;
 use crate::state::PrefixGrowth;
 
-const LIMITS: ResidentGrowthLimits = ResidentGrowthLimits {
+const LIMITS: ResidentTransferLimits = ResidentTransferLimits {
     host_staging: 48,
     device_inputs: 36,
 };
@@ -37,6 +37,15 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn live_allocations(&self) -> usize {
+        // SAFETY: the local test image exports this no-argument size_t accessor.
+        unsafe {
+            self.image
+                .get::<unsafe extern "C" fn() -> usize>(b"fixture_growth_live_allocations\0")
+                .unwrap()()
+        }
+    }
+
     fn bytes(&self) -> usize {
         // SAFETY: this fixture exports exactly the no-argument size_t accessor.
         unsafe {
@@ -167,6 +176,156 @@ fn change(seed: &Tensor) -> PrefixGrowth<'_> {
 }
 
 #[test]
+fn prefetch_budgets_the_full_destination_and_reclaims_cancelled_slots() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("prefetch-source", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("prefetch-target", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let pin = head.pin().unwrap();
+    let plan = || b.plan.plan_handoff(&pin).unwrap();
+    let limits = ResidentTransferLimits {
+        host_staging: 16,
+        device_inputs: 20,
+    };
+    let baseline = b.live_allocations();
+    for (host_staging, device_inputs) in [(15, 20), (16, 19)] {
+        let error = plan()
+            .prefetch(
+                &head,
+                ResidentTransferLimits {
+                    host_staging,
+                    device_inputs,
+                },
+            )
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("16 Host staging bytes and 20 new Device input bytes"),
+            "{error}"
+        );
+    }
+    assert!(matches!(
+        plan().prefetch(&pin.fork(), limits),
+        Err(SessionError::StateConflict(StateConflict::Foreign))
+    ));
+    assert_eq!(
+        (a.bytes(), b.bytes(), b.live_allocations()),
+        (20, 0, baseline)
+    );
+
+    let first = plan().prefetch(&head, limits).unwrap();
+    assert_eq!(first.next_slot(), ("v", 4));
+    let pending = first.advance().unwrap().continue_value().unwrap();
+    assert_eq!(pending.next_slot(), ("x", 16));
+    assert_eq!(
+        (a.bytes(), b.bytes(), b.live_allocations()),
+        (24, 4, baseline + 1)
+    );
+    drop(pending);
+    assert_eq!(
+        (a.bytes(), b.bytes(), b.live_allocations()),
+        (24, 4, baseline)
+    );
+    assert_eq!(head.version().unwrap(), *pin.version());
+
+    // A competing migration can change the physical source at the same epoch.
+    let other = plan()
+        .prefetch(&head, limits)
+        .unwrap()
+        .advance()
+        .unwrap()
+        .continue_value()
+        .unwrap();
+    let pending = plan()
+        .prefetch(&head, limits)
+        .unwrap()
+        .advance()
+        .unwrap()
+        .continue_value()
+        .unwrap();
+    let ready = pending.advance().unwrap().break_value().unwrap();
+    assert_eq!(b.live_allocations(), baseline + 3);
+    ready.install(&head).unwrap();
+    assert_eq!(head.version().unwrap(), *pin.version());
+    assert!(matches!(
+        other.advance(),
+        Err(SessionError::StateConflict(StateConflict::Replaced))
+    ));
+    assert_eq!(
+        (a.bytes(), b.bytes(), b.live_allocations()),
+        (48, 28, baseline + 2)
+    );
+    drop(a);
+    check_values(&head.pin().unwrap(), &[1., 91., -1., 92.], 2.);
+    drop(head);
+    assert_eq!(b.live_allocations(), baseline);
+    check_values(&pin, &[1., 91., -1., 92.], 2.);
+}
+
+#[test]
+fn yielding_prefetch_never_blocks_a_writer_or_copies_after_commit_or_revoke() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("prefetch-writer", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("prefetch-stale", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let baseline = b.live_allocations();
+    let pin = head.pin().unwrap();
+    let pending = b
+        .plan
+        .plan_handoff(&pin)
+        .unwrap()
+        .prefetch(&head, LIMITS)
+        .unwrap()
+        .advance()
+        .unwrap()
+        .continue_value()
+        .unwrap();
+    let next = a
+        .plan
+        .enqueue(reserve(&head), &[], &mut a.outputs(), &mut vec![])
+        .unwrap()
+        .finish()
+        .unwrap()
+        .publish()
+        .unwrap()
+        .state;
+    assert!(matches!(
+        pending.advance(),
+        Err(SessionError::StateConflict(StateConflict::Stale {
+            expected: 0,
+            actual: 1
+        }))
+    ));
+    assert_eq!(
+        (a.bytes(), b.bytes(), b.live_allocations()),
+        (24, 4, baseline)
+    );
+    let pending = b
+        .plan
+        .plan_handoff(&next)
+        .unwrap()
+        .prefetch(&head, LIMITS)
+        .unwrap()
+        .advance()
+        .unwrap()
+        .continue_value()
+        .unwrap();
+    head.revoke();
+    assert!(matches!(
+        pending.advance(),
+        Err(SessionError::StateConflict(StateConflict::Revoked))
+    ));
+    assert_eq!(
+        (a.bytes(), b.bytes(), b.live_allocations()),
+        (28, 8, baseline)
+    );
+    check_values(&next, &[3., 93., 1., 94.], 4.);
+    check_values(&pin, &[1., 91., -1., 92.], 2.);
+}
+
+#[test]
 fn growth_binds_destination_order_and_commits_only_after_its_first_fence() {
     let (group, spec) = profiles();
     let (_a, a) = fixture("growth-ready-a", "growth-source", &group, &spec, 2);
@@ -189,7 +348,7 @@ fn growth_binds_destination_order_and_commits_only_after_its_first_fence() {
     );
     for (host, device) in [(47, 36), (48, 35)] {
         let error = plan()
-            .stage(ResidentGrowthLimits {
+            .stage(ResidentTransferLimits {
                 host_staging: host,
                 device_inputs: device,
             })
@@ -306,7 +465,7 @@ fn empty_prefix_skips_readback_and_new_inputs_require_exact_scope() {
     assert_eq!(plan.cost().peak_staging_bytes, 32);
     assert_eq!(plan.cost().readback_bytes, 4);
     let step = plan
-        .stage(ResidentGrowthLimits {
+        .stage(ResidentTransferLimits {
             host_staging: 32,
             ..LIMITS
         })
