@@ -3,6 +3,7 @@
 //! once per reader, against the same frozen batch of tentative successors.
 use super::super::super::{Candidate, geometry};
 use super::super::PendingPagedStep;
+use super::bound::BoundPools;
 use super::{PagedHistory, PagedKvStore, PagedReplica, ReplicaLayout, ReplicaWrites};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{
@@ -21,10 +22,21 @@ use std::{num::NonZeroUsize, sync::Arc};
 /// The reader owns reusable scratch and replica slots, never a committed head.
 pub struct ReplicaRowSession {
     region: KvRowRegion,
-    replica: PagedReplica,
+    reader: RowReader,
+}
+
+struct RowReader {
     session: InferenceSession,
+    storage: Storage,
+    layout: ReplicaLayout,
+    store: std::sync::Weak<std::sync::Mutex<super::super::Pool>>,
     query: Tensor,
     mask: Tensor,
+}
+
+enum Storage {
+    Tensors(Box<PagedReplica>),
+    Bindings(Box<BoundPools>),
 }
 
 impl PagedReplica {
@@ -36,17 +48,53 @@ impl PagedReplica {
         region: KvRowRegion,
         builder: SessionBuilder,
     ) -> Result<ReplicaRowSession> {
-        let layout = self.layout;
+        let store = PagedKvStore(self.store.upgrade().ok_or(StateConflict::Foreign)?);
+        store.compile_reader(self.layout, region, builder, move |_, _| {
+            Ok(Storage::Tensors(Box::new(self)))
+        })
+    }
+}
+
+impl PagedKvStore {
+    /// Allocate persistent inputs and context on one selected executor.
+    /// The limit covers all six binding payloads, excluding workspace and
+    /// Host staging. Optional capture runs after a successful eager warmup.
+    pub fn compile_bound_rows(
+        &self,
+        layout: ReplicaLayout,
+        region: KvRowRegion,
+        builder: SessionBuilder,
+        binding_byte_limit: usize,
+        try_capture: bool,
+    ) -> Result<ReplicaRowSession> {
+        self.compile_reader(layout, region, builder, |session, ports| {
+            Ok(Storage::Bindings(Box::new(BoundPools::new(
+                session,
+                layout,
+                ports,
+                binding_byte_limit,
+                try_capture,
+            )?)))
+        })
+    }
+
+    fn compile_reader(
+        &self,
+        layout: ReplicaLayout,
+        region: KvRowRegion,
+        builder: SessionBuilder,
+        storage: impl FnOnce(&InferenceSession, &ReaderPorts) -> Result<Storage>,
+    ) -> Result<ReplicaRowSession> {
         ensure!(
             layout.queries == layout.batch,
             "paged row dispatch needs one query position per member, set queries equal to batch"
         );
-        let store = PagedKvStore(self.store.upgrade().ok_or(StateConflict::Foreign)?);
         let (layer, size) = {
-            let mut loan = store.borrow()?;
+            let mut loan = self.borrow()?;
             let cache = loan.cache();
             (geometry(cache)?, cache.page_table.page_size)
         };
+        layout.validate(size)?;
         let heads = region.query_heads();
         ensure!(
             heads > 0 && heads.is_multiple_of(layer.num_kv_heads),
@@ -74,7 +122,7 @@ impl PagedReplica {
                 "paged Attention shape {shape:?} exceeds addressable memory, reduce batch, heads or page capacity"
             );
         }
-        let graph = reader_graph(layout, layer, size, heads);
+        let (graph, ports) = reader_graph(layout, layer, size, heads);
         let session = builder
             .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
             .build()
@@ -82,10 +130,14 @@ impl PagedReplica {
         let host = session.host_tensor_allocator()?;
         Ok(ReplicaRowSession {
             region,
-            replica: self,
-            session,
-            query: host.zeros(DataType::Float32, query_shape.to_vec())?,
-            mask: host.zeros(DataType::Bool, mask_shape.to_vec())?,
+            reader: RowReader {
+                storage: storage(&session, &ports)?,
+                store: Arc::downgrade(&self.0),
+                layout,
+                session,
+                query: host.zeros(DataType::Float32, query_shape.to_vec())?,
+                mask: host.zeros(DataType::Bool, mask_shape.to_vec())?,
+            },
         })
     }
 }
@@ -93,7 +145,36 @@ impl PagedReplica {
 impl ReplicaRowSession {
     /// Inspect placement without exposing the mutable executor or its buffers.
     pub fn graph(&self) -> &Graph {
-        self.session.graph()
+        self.reader.session.graph()
+    }
+
+    /// Cumulative successful binding transfers, by graph port. These exclude
+    /// provider-private copies. Empty for the ordinary tensor bridge.
+    pub fn binding_transfers(
+        &self,
+    ) -> impl Iterator<Item = (&str, nxrt_session::DeviceBindingTransferStats)> {
+        let ports = match &self.reader.storage {
+            Storage::Bindings(pools) => &pools.ports[..],
+            Storage::Tensors(_) => &[],
+        };
+        ports.iter().map(|p| {
+            (
+                p.output_name().unwrap_or_else(|| p.input_name()),
+                p.transfer_stats(),
+            )
+        })
+    }
+
+    /// If the executor declined recording, retain its reason for inspection.
+    pub fn capture_decline(&self) -> Option<&str> {
+        match &self.reader.storage {
+            Storage::Bindings(pools) => pools.decline.as_deref(),
+            Storage::Tensors(_) => None,
+        }
+    }
+
+    pub fn captured_segments(&self) -> usize {
+        self.reader.session.captured_graph_segment_count()
     }
 
     /// A failed batch returns no publication rights. After successful
@@ -103,18 +184,18 @@ impl ReplicaRowSession {
         &mut self,
         batch: Vec<(WriteTicket<PagedHistory>, KvRowInputs<'_>)>,
     ) -> Result<(Vec<PendingPagedStep>, ReplicaWrites)> {
-        let layout = self.replica.layout;
+        let layout = self.reader.layout;
         ensure!(
             batch.len() == layout.batch,
             "paged row batch has {} members, supply exactly {}",
             batch.len(),
             layout.batch
         );
-        let store = PagedKvStore(self.replica.store.upgrade().ok_or(StateConflict::Foreign)?);
+        let store = PagedKvStore(self.reader.store.upgrade().ok_or(StateConflict::Foreign)?);
         let mut loan = store.borrow()?;
         let cache = loan.cache();
         let layer = geometry(cache)?;
-        let capacity = self.mask.shape[3];
+        let capacity = self.reader.mask.shape[3];
         let mut rows = Vec::with_capacity(batch.len());
         // Check all bindings before reserving even the first private page.
         for (index, (ticket, inputs)) in batch.iter().enumerate() {
@@ -164,14 +245,7 @@ impl ReplicaRowSession {
             });
         }
         drop(loan);
-        let writes = dispatch(
-            &mut self.replica,
-            &mut self.session,
-            &mut self.query,
-            &mut self.mask,
-            &rows,
-            &mut pending,
-        )?;
+        let writes = self.reader.dispatch(&store, &rows, &mut pending)?;
         for step in &pending {
             step.ticket.ensure_active()?;
             ensure!(
@@ -183,78 +257,106 @@ impl ReplicaRowSession {
     }
 }
 
-// No cache loan or mutable page access survives into provider execution.
-// Reuse both scratch tensors across readers and successive batches.
-fn dispatch(
-    replica: &mut PagedReplica,
-    session: &mut InferenceSession,
-    query_buffer: &mut Tensor,
-    mask_buffer: &mut Tensor,
-    rows: &[BoundKvRows<'_>],
-    pending: &mut [PendingPagedStep],
-) -> Result<ReplicaWrites> {
-    let capacity = mask_buffer.shape[3];
-    let heads = rows[0].region().query_heads();
-    let inputs = pending
-        .iter()
-        .map(|p| p.next.replica_input(NonZeroUsize::MIN))
-        .collect::<Vec<_>>();
-    let view = replica.bind(&inputs)?;
-    let [keys, values] = &view.layers[0];
-    for reader in 0..rows[0].queries().len() {
-        let q = query_buffer.unique_host_bytes_mut()?;
-        let mask = mask_buffer.unique_host_bytes_mut()?;
-        for (i, (step, row)) in pending.iter().zip(rows).enumerate() {
-            step.ticket.ensure_active()?;
-            let query = row.queries()[reader];
-            let stride = std::mem::size_of_val(query.values);
-            for (dst, x) in q[i * stride..(i + 1) * stride]
-                .chunks_exact_mut(4)
-                .zip(query.values)
-            {
-                dst.copy_from_slice(&x.to_le_bytes());
-            }
-            let (live, padding) =
-                mask[i * capacity..(i + 1) * capacity].split_at_mut(step.next.length);
-            if let Some(visible) = query.visibility {
-                live.copy_from_slice(visible);
-            } else {
-                live.fill(1);
-            }
-            padding.fill(0);
+impl RowReader {
+    // No cache loan or mutable page access survives into reader execution.
+    fn dispatch(
+        &mut self,
+        store: &PagedKvStore,
+        rows: &[BoundKvRows<'_>],
+        pending: &mut [PendingPagedStep],
+    ) -> Result<ReplicaWrites> {
+        let query_buffer = &mut self.query;
+        let mask_buffer = &mut self.mask;
+        let session = &mut self.session;
+        let capacity = mask_buffer.shape[3];
+        let heads = rows[0].region().query_heads();
+        let inputs = pending
+            .iter()
+            .map(|p| p.next.replica_input(NonZeroUsize::MIN))
+            .collect::<Vec<_>>();
+        enum Reader<'a> {
+            Tensors(super::ReplicaView<'a>),
+            Bindings(&'a mut BoundPools),
         }
-        let result = session
-            .run(&[
-                ("q", &*query_buffer),
-                ("mask", &*mask_buffer),
-                ("blocks", view.block_table),
-                ("keys", keys),
-                ("values", values),
-            ])
-            .with_context(|| {
-                format!("execute paged KV reader {reader}, discard tentative rows on failure")
-            })?;
-        let expected = [rows.len(), heads, 1, rows[0].value_width()];
-        let [context] = result.as_slice() else {
-            anyhow::bail!(
-                "paged KV reader {reader} returned {} tensors, check placement for one context",
-                result.len()
-            );
+        let (mut program, writes) = match &mut self.storage {
+            Storage::Tensors(replica) => {
+                let view = replica.bind(&inputs)?;
+                let writes = view.writes;
+                (Reader::Tensors(view), writes)
+            }
+            Storage::Bindings(pools) => {
+                let writes = pools.upload(store, self.layout, &inputs)?;
+                (Reader::Bindings(pools), writes)
+            }
         };
-        ensure!(
-            context.dtype == DataType::Float32 && context.shape == expected,
-            "paged KV reader {reader} produced {:?} {:?}, check provider for FP32 {expected:?}",
-            context.dtype,
-            context.shape
-        );
-        let bytes = context.try_as_host_bytes()?;
-        let stride = rows[0].context_len() * size_of::<f32>();
-        for (step, part) in pending.iter_mut().zip(bytes.chunks_exact(stride)) {
-            step.contexts.push(nxrt_ir::read_vec_le::<f32>(part)?);
+        drop(inputs);
+        for reader in 0..rows[0].queries().len() {
+            let q = query_buffer.unique_host_bytes_mut()?;
+            let mask = mask_buffer.unique_host_bytes_mut()?;
+            for (i, (step, row)) in pending.iter().zip(rows).enumerate() {
+                step.ticket.ensure_active()?;
+                let query = row.queries()[reader];
+                let stride = std::mem::size_of_val(query.values);
+                for (dst, x) in q[i * stride..(i + 1) * stride]
+                    .chunks_exact_mut(4)
+                    .zip(query.values)
+                {
+                    dst.copy_from_slice(&x.to_le_bytes());
+                }
+                let (live, padding) =
+                    mask[i * capacity..(i + 1) * capacity].split_at_mut(step.next.length);
+                if let Some(visible) = query.visibility {
+                    live.copy_from_slice(visible);
+                } else {
+                    live.fill(1);
+                }
+                padding.fill(0);
+            }
+            let result;
+            let failure =
+                || format!("execute paged KV reader {reader}, discard tentative rows on failure");
+            let context = match &mut program {
+                Reader::Bindings(pools) => pools
+                    .read(session, query_buffer, mask_buffer)
+                    .with_context(failure)?,
+                Reader::Tensors(view) => {
+                    let [keys, values] = &view.layers[0];
+                    result = session
+                        .run(&[
+                            ("q", &*query_buffer),
+                            ("mask", &*mask_buffer),
+                            ("blocks", view.block_table),
+                            ("keys", keys),
+                            ("values", values),
+                        ])
+                        .with_context(failure)?;
+                    let [context] = result.as_slice() else {
+                        anyhow::bail!(
+                            "paged KV reader {reader} returned {} tensors, check placement for one context",
+                            result.len()
+                        );
+                    };
+                    context
+                }
+            };
+            let expected = [rows.len(), heads, 1, rows[0].value_width()];
+            ensure!(
+                context.dtype == DataType::Float32 && context.shape == expected,
+                "paged KV reader {reader} produced {:?} {:?}, check provider for FP32 {expected:?}",
+                context.dtype,
+                context.shape
+            );
+            let bytes = context.try_as_host_bytes()?;
+            let stride = rows[0].context_len() * size_of::<f32>();
+            for (step, part) in pending.iter_mut().zip(bytes.chunks_exact(stride)) {
+                step.contexts.push(nxrt_ir::read_vec_le::<f32>(part)?);
+            }
         }
+        Ok(writes)
     }
-    Ok(view.writes)
 }
+
+pub(super) type ReaderPorts = [(&'static str, DataType, Vec<usize>); 6];
 
 // Standard ONNX expresses the storage adapter. Both dense fallback and
 // provider-private indexed attention receive the same logical mask and Q.
@@ -263,7 +365,7 @@ fn reader_graph(
     layer: LayerTensorConfig,
     size: usize,
     heads: usize,
-) -> Graph {
+) -> (Graph, ReaderPorts) {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let ReplicaLayout {
@@ -274,24 +376,38 @@ fn reader_graph(
     } = layout;
     let time = cols * size;
     let kv = layer.num_kv_heads;
-    let q = g.create_named_value(
-        "q",
-        DataType::Float32,
-        static_shape([batch, heads, 1, layer.key_width]),
-    );
-    let mask = g.create_named_value("mask", DataType::Bool, static_shape([batch, 1, 1, time]));
-    let table = g.create_named_value("blocks", DataType::Int32, static_shape([batch, cols]));
-    for port in [q, mask, table] {
+    let shapes = [
+        (
+            "q",
+            DataType::Float32,
+            vec![batch, heads, 1, layer.key_width],
+        ),
+        ("mask", DataType::Bool, vec![batch, 1, 1, cols * size]),
+        ("blocks", DataType::Int32, vec![batch, cols]),
+        (
+            "keys",
+            DataType::Float32,
+            vec![blocks, size, kv, layer.key_width],
+        ),
+        (
+            "values",
+            DataType::Float32,
+            vec![blocks, size, kv, layer.value_width],
+        ),
+        (
+            "context",
+            DataType::Float32,
+            vec![batch, heads, 1, layer.value_width],
+        ),
+    ];
+    let [q, mask, table, keys, values, out] = shapes.each_ref().map(|(name, dtype, shape)| {
+        g.create_named_value(*name, *dtype, static_shape(shape.iter().copied()))
+    });
+    for port in [q, mask, table, keys, values] {
         g.add_input(port);
     }
     let [key, value] =
-        [("keys", layer.key_width), ("values", layer.value_width)].map(|(name, width)| {
-            let pool = g.create_named_value(
-                name,
-                DataType::Float32,
-                static_shape([blocks, size, kv, width]),
-            );
-            g.add_input(pool);
+        [(keys, layer.key_width), (values, layer.value_width)].map(|(pool, width)| {
             let gathered = g.create_value(
                 DataType::Float32,
                 static_shape([batch, cols, size, kv, width]),
@@ -330,11 +446,6 @@ fn reader_graph(
             g.insert_node(transpose);
             out
         });
-    let out = g.create_named_value(
-        "context",
-        DataType::Float32,
-        static_shape([batch, heads, 1, layer.value_width]),
-    );
     g.insert_node(Node::new(
         NodeId(0),
         "Attention",
@@ -342,5 +453,5 @@ fn reader_graph(
         vec![out],
     ));
     g.add_output(out);
-    g
+    (g, shapes)
 }
