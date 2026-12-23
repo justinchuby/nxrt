@@ -3409,15 +3409,17 @@ impl InferenceSession {
     /// Reserve known metadata workspace bounds without launching kernels. Inspect
     /// Complete versus Deferred; unresolved demand is admitted at actual eager
     /// dispatch, and neither report grants capture readiness.
+    /// Routed plans validate the full source invocation. Serial regions on
+    /// the same synchronous provider share each lifetime peak. Independent
+    /// lanes contribute separate capacity. For Device scratch certification,
+    /// use [SessionExecutionLane::prepare_with_device_bindings].
     pub fn prepare_with_device_bindings(
         &mut self,
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<WorkspacePreparationReport> {
-        let exec = self
-            .exec
-            .require_persistent_mut("workspace preparation with persistent device bindings")?;
-        Ok(exec.prepare_with_device_bindings(inputs, bindings)?)
+        self.exec
+            .prepare_with_device_bindings(inputs, bindings, None)
     }
 
     pub fn prepare_mapped_growth(

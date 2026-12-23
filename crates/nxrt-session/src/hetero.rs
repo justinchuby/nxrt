@@ -916,6 +916,17 @@ impl SessionExecutionLane<'_> {
             .run_inputs(RegionInputs::Tensors(inputs), Some(&mut self.device))
     }
 
+    /// Admit Native workspace and check Device scratch requirements on
+    /// this lane's own stream without submitting graph work.
+    pub fn prepare_with_device_bindings(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        bindings: &mut [DeviceIoBinding],
+    ) -> Result<crate::WorkspacePreparationReport> {
+        self.plan
+            .prepare_with_device_bindings(inputs, bindings, Some(&mut self.device))
+    }
+
     /// Run with the session's persistent bindings and this lane's workspace.
     /// Routed plans borrow the original bindings only through completion.
     pub fn run_with_device_bindings(
@@ -4015,6 +4026,7 @@ pub(crate) struct RegionRouting {
     pub(crate) instance: nxrt_ep_api::executor_artifacts::ExecutorInstanceId,
     pub(crate) memory_owner: Arc<dyn ExecutionProvider>,
     pub(crate) workspace_locations: std::sync::OnceLock<Box<[String]>>,
+    workspaces: nxrt_executor::selected::RegionWorkspaces,
     transfers: TransferRecovery,
     inputs: TensorInputPlan,
     boundary_ports: std::sync::OnceLock<BoundaryPorts>,
@@ -4415,6 +4427,7 @@ impl SessionPlan {
             instance: nxrt_executor::issue_executor_instance_id()?,
             memory_owner: Arc::clone(memory_owner),
             workspace_locations: Default::default(),
+            workspaces: nxrt_executor::selected::RegionWorkspaces::plan(&native),
             shared,
             transfers: TransferRecovery::default(),
             inputs: TensorInputPlan::new(&graph),
@@ -4471,6 +4484,13 @@ impl RegionRouting {
 
     pub(crate) fn graph(&self) -> &Graph {
         &self.graph
+    }
+
+    fn ensure_device_stream(&self, lane: &mut DeviceLane) -> Result<()> {
+        if self.first_device.is_some() && lane.stream.is_none() {
+            lane.stream = self.open_device_stream()?;
+        }
+        Ok(())
     }
 
     fn open_device_stream(&self) -> Result<Option<nxrt_ep_api::abi::PluginDeviceStream>> {
@@ -4849,7 +4869,12 @@ impl RegionRouting {
             .as_deref_mut()
             .map(|ports| ports.persistent.as_mut_slice())
             .unwrap_or_default();
-        let returned = child.run_region(&normal_inputs, &loans, &mut bindings, regional)?;
+        let returned = self.workspaces.activate(native, index.0)?.run(
+            &normal_inputs,
+            &loans,
+            &mut bindings,
+            regional,
+        )?;
         batch.completed();
         // Retire all interior descriptors before their residents move.
         bindings.truncate(caller_count);
@@ -5043,7 +5068,7 @@ impl RegionRouting {
         };
         if let Some(sequences) = &mut lane.fixed_sequences
             && (sequences.policy != FixedSequencePolicy::Automatic
-                || (self.first_device == Some(index) && run.bound.is_none()))
+                || self.first_device == Some(index))
         {
             match self.try_run_fixed_sequence(
                 index,
@@ -5674,18 +5699,18 @@ impl RegionRouting {
         mut append: Option<fixed_append::Submission<'_, '_>>,
     ) -> Result<()> {
         self.transfers.settle()?;
-        if (append.is_some() || publication.bindings.is_some())
+        if append.is_some()
             && lane
                 .fixed_sequences
                 .as_ref()
                 .is_some_and(|sequences| sequences.policy == FixedSequencePolicy::Automatic)
         {
-            // External writes use their own bound path. Stay eager rather
-            // than rebuilding fixed backing on every unbound invocation.
+            // Append owns private Device ports. Ordinary Host bindings
+            // cannot reach those ports or change the Device capture key.
             lane.fixed_sequences = None;
         }
-        if append.is_none() && self.first_device.is_some() && lane.stream.is_none() {
-            lane.stream = self.open_device_stream()?;
+        if append.is_none() {
+            self.ensure_device_stream(lane)?;
         }
 
         let mut residents = RegionValues::new();
