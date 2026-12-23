@@ -267,7 +267,9 @@ impl<T> WriteTicket<T> {
         }
     }
 
-    pub(super) fn ensure_active(&self) -> Result<(), StateConflict> {
+    /// Skip work for a cancelled or revoked attempt. Success is advisory,
+    /// since a concurrent cancellation can still win until publication.
+    pub fn ensure_active(&self) -> Result<(), StateConflict> {
         // The reservation can be lost only by cancellation or revocation.
         // Successful attempts never retain a ticket.
         if self.attempt.get().is_none() {

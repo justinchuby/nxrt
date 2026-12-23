@@ -12,8 +12,33 @@ use nxrt_kv::{
 use nxrt_session::{SessionError, state::StateProgram};
 use std::cell::Cell;
 
+mod versions;
+pub use versions::{
+    PagedHistory, PagedKvSession, PagedKvStore, PagedStepResult, PagedStoreBusy, PendingPagedStep,
+};
+
 pub struct PagedKvStep {
     program: StateProgram<KvRowRegion>,
+}
+
+fn geometry(cache: &PagedKvCache) -> Result<(usize, usize)> {
+    let table = &cache.page_table;
+    let [layer] = table.layer_configs.as_slice() else {
+        anyhow::bail!("paged KV step requires exactly one layer")
+    };
+    let (h, d) = (layer.num_kv_heads, layer.head_dim);
+    ensure!(
+        h > 0
+            && d > 0
+            && table.page_size > 0
+            && table.quant_config.as_ref().and_then(|q| q.layer(0))
+                == Some(LayerKvDType {
+                    key: KvDType::F32,
+                    value: KvDType::F32
+                }),
+        "paged KV step requires positive dimensions and FP32 key and value storage"
+    );
+    Ok((h, d))
 }
 
 impl PagedKvStep {
@@ -30,22 +55,7 @@ impl PagedKvStep {
         parent: SequenceId,
         inputs: &[(&str, &[f32])],
     ) -> Result<StagedKvStep<'a>> {
-        let table = &cache.page_table;
-        let [layer] = table.layer_configs.as_slice() else {
-            anyhow::bail!("paged KV step requires exactly one layer")
-        };
-        let (h, d) = (layer.num_kv_heads, layer.head_dim);
-        ensure!(
-            h > 0
-                && d > 0
-                && table.page_size > 0
-                && table.quant_config.as_ref().and_then(|q| q.layer(0))
-                    == Some(LayerKvDType {
-                        key: KvDType::F32,
-                        value: KvDType::F32
-                    }),
-            "paged KV step requires positive dimensions and FP32 key and value storage"
-        );
+        let (h, d) = geometry(cache)?;
         let p = cache.len(parent)?;
         let rows = self
             .program

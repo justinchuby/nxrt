@@ -130,7 +130,10 @@ mod kv_commit;
 mod load;
 mod paged_gqa;
 mod paged_state;
-pub use paged_state::{PagedKvStep, StagedKvStep};
+pub use paged_state::{
+    PagedHistory, PagedKvSession, PagedKvStep, PagedKvStore, PagedStepResult, PagedStoreBusy,
+    PendingPagedStep, StagedKvStep,
+};
 mod parameter_bindings;
 mod prefix_window;
 mod request_bindings;
