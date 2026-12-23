@@ -15,6 +15,8 @@ mod beit;
 mod bert_generation;
 #[path = "support/clip_classifier_native.rs"]
 mod clip_classifier;
+#[path = "support/clip_text_native.rs"]
+mod clip_text;
 #[path = "support/convbert_native.rs"]
 mod convbert;
 #[path = "support/convnext_native.rs"]

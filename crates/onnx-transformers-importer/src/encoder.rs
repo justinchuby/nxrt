@@ -3,6 +3,7 @@ pub(crate) mod albert;
 pub(crate) mod bert;
 pub(crate) mod bert_generation;
 mod classification;
+pub(crate) mod clip_text;
 pub(crate) mod convbert;
 pub(crate) mod deberta;
 pub(crate) mod distilbert;

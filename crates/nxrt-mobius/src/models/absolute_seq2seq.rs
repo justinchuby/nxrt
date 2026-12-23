@@ -83,6 +83,11 @@ pub struct EncoderStack {
     pub layers: Vec<Seq2SeqLayer>,
 }
 
+pub enum TokenPool {
+    GreatestTokenId,
+    FirstMatch { token_id: i64 },
+}
+
 pub struct DecoderStack {
     pub input: TokenInput,
     pub layers: Vec<CrossDecoderLayer>,
@@ -140,6 +145,13 @@ fn key_visibility(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
     unsqueeze(op, &keep, &[1, 2])
 }
 
+fn causal_visibility(op: &mut OpBuilder<'_>, query: &Value, key: &Value) -> Result<Value> {
+    let query = unsqueeze(op, query, &[1])?;
+    let key = unsqueeze(op, key, &[0])?;
+    let keep = op.onnx("LessOrEqual", &[(&key).into(), (&query).into()], &[])?;
+    unsqueeze(op, &keep, &[0, 1])
+}
+
 fn additive_mask(op: &mut OpBuilder<'_>, keep: &Value) -> Result<Value> {
     // The finite minimum preserves eager Softmax behavior for fully masked rows.
     op.onnx(
@@ -153,17 +165,80 @@ impl AbsoluteSequence {
     /// `input_ids` and Int64 `attention_mask` have shape `[batch, source_sequence]`.
     /// `encoder_hidden_states` has shape `[batch, source_sequence, hidden]`.
     pub fn build_encoder(&self, encoder: &EncoderStack, limits: Limits) -> Result<Graph> {
-        let geometry = self.geometry(encoder.input.heads, AttentionScale::Scores)?;
         let mut graph = GraphBuilder::new(limits);
         graph.set_name("absolute_seq2seq_encoder");
+        let (_, hidden) = self.encode_tokens(&mut graph, encoder, false)?;
+        graph.output("encoder_hidden_states", &hidden)?;
+        graph.finish()
+    }
+
+    /// Build a causal token-feature graph with a pooled row and optional
+    /// projection. This is a stateless readout: no decoding feedback ports.
+    pub fn build_pooled_text(
+        &self,
+        encoder: &EncoderStack,
+        pool: TokenPool,
+        projection: Option<&LinearWeights>,
+        limits: Limits,
+    ) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        graph.set_name("absolute_pooled_text");
+        let (ids, hidden) = self.encode_tokens(&mut graph, encoder, true)?;
+        let mut op = graph.ops();
+        let candidates = match pool {
+            TokenPool::GreatestTokenId => ids,
+            TokenPool::FirstMatch { token_id } => {
+                let matched = op.onnx("Equal", &[(&ids).into(), Input::I64(token_id)], &[])?;
+                op.cast(&matched, DataType::Int64)?
+            }
+        };
+        let index = op.onnx(
+            "ArgMax",
+            &[(&candidates).into()],
+            &[
+                ("axis", Attribute::Int(1)),
+                ("keepdims", Attribute::Int(1)),
+                ("select_last_index", Attribute::Int(0)),
+            ],
+        )?;
+        let pooled = op.onnx(
+            "GatherND",
+            &[(&hidden).into(), (&index).into()],
+            &[("batch_dims", Attribute::Int(1))],
+        )?;
+        if let Some(weight) = projection {
+            let projected = self.linear(weight)?.forward(&mut op, pooled)?;
+            graph.output("text_embeds", &projected)?;
+            graph.output("last_hidden_state", &hidden)?;
+        } else {
+            graph.output("last_hidden_state", &hidden)?;
+            graph.output("pooler_output", &pooled)?;
+        }
+        graph.finish()
+    }
+
+    fn encode_tokens(
+        &self,
+        graph: &mut GraphBuilder,
+        encoder: &EncoderStack,
+        causal: bool,
+    ) -> Result<(Value, Value)> {
+        let geometry = self.geometry(encoder.input.heads, AttentionScale::Scores)?;
         let batch = graph.symbol("batch")?;
         let seq = graph.symbol("source_sequence")?;
         let ids = graph.input("input_ids", DataType::Int64, vec![batch, seq])?;
         let mask = graph.input("attention_mask", DataType::Int64, vec![batch, seq])?;
         let mut op = graph.ops();
-        let keep = key_visibility(&mut op, &mask)?;
+        let mut keep = key_visibility(&mut op, &mask)?;
+        let positions = causal
+            .then(|| sequence_positions(&mut op, &ids))
+            .transpose()?;
+        if let Some(positions) = &positions {
+            let visible = causal_visibility(&mut op, positions, positions)?;
+            keep = op.onnx("And", &[(&keep).into(), (&visible).into()], &[])?;
+        }
         let bias = additive_mask(&mut op, &keep)?;
-        let mut x = self.embed(&mut op, &ids, None, None, &encoder.input)?;
+        let mut x = self.embed(&mut op, &ids, positions.as_ref(), None, &encoder.input)?;
         let stack = &encoder.input.stack_norm;
         for (i, layer) in encoder.layers.iter().enumerate() {
             x = op.with_scope(format!("encoder/layers/{i}"), |op| {
@@ -176,8 +251,7 @@ impl AbsoluteSequence {
             })?;
         }
         let x = self.finish_stack(&mut op, x, stack)?;
-        graph.output("encoder_hidden_states", &x)?;
-        graph.finish()
+        Ok((ids, x))
     }
 
     /// Append to each layer's typed self-attention state. The decoder key mask
@@ -252,10 +326,7 @@ impl AbsoluteSequence {
             &[Input::I64(0), (&size).into(), Input::I64(1)],
             &[],
         )?;
-        let query = unsqueeze(&mut op, &positions, &[1])?;
-        let key = unsqueeze(&mut op, &key_positions, &[0])?;
-        let causal = op.onnx("LessOrEqual", &[(&key).into(), (&query).into()], &[])?;
-        let causal = unsqueeze(&mut op, &causal, &[0, 1])?;
+        let causal = causal_visibility(&mut op, &positions, &key_positions)?;
         let keep = key_visibility(&mut op, &self_mask)?;
         let keep = op.onnx("And", &[(&causal).into(), (&keep).into()], &[])?;
         let self_bias = additive_mask(&mut op, &keep)?;

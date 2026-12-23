@@ -1,9 +1,9 @@
 use crate::{
     absolute_seq2seq, bloom,
     encoder::{
-        EncoderTask, PreparedEncoder, albert, bert, bert_generation, convbert, deberta, distilbert,
-        electra, fnet, layoutlm, longformer, modernbert, mpnet, roberta, roformer, squeezebert,
-        xlm,
+        EncoderTask, PreparedEncoder, albert, bert, bert_generation, clip_text, convbert, deberta,
+        distilbert, electra, fnet, layoutlm, longformer, modernbert, mpnet, roberta, roformer,
+        squeezebert, xlm,
     },
     falcon, gpt, gpt_neo, gpt_neox, mpt, openai_gpt, opt, qwen3_5,
     resolver::{PreparedComponentDecoder, PreparedDecoder},
@@ -117,7 +117,8 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     absolute_seq2seq::BLENDERBOT_SMALL,
     FamilyRegistration::new("bloom").with_causal(bloom::prepare),
     FamilyRegistration::new("camembert").with_encoder(roberta::prepare_camembert, true),
-    clip_classifier::REGISTRATION,
+    clip_classifier::REGISTRATION.with_explicit_component("import_clip_text_checkpoint"),
+    clip_text::REGISTRATION,
     convbert::REGISTRATION,
     FamilyRegistration::new("convnext").with_vision(convnext::prepare),
     FamilyRegistration::new("convnextv2").with_vision(convnext::prepare_v2),
