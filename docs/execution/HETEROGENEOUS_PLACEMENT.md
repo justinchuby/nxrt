@@ -63,8 +63,12 @@ When a mixed plan needs a compiled Host fallback, the session either uses
 the configured provider's compiler or asks it for a compiling fork of the
 same execution context. The fork must retain the device and resource domain;
 a configured fallback is never replaced with an independently funded CPU.
-Automatic and ordered Host discovery prepare that fork only when the
-preceding providers leave source nodes uncovered.
+Automatic and ordered Host discovery prepare that fork only to complete
+a partially covered graph. With no accepted region from the preceding
+providers, the runtime keeps the ordinary whole-provider policy.
+For automatic CUDA fallback, a raw-source coverage decline in that case does
+not veto required CPU graph preparation. A viable mixed placement still
+cannot silently run whole CPU.
 Host covers can use compiled fallback regions alongside legacy extracted
 regions. Legacy regions still require static geometry. Host cover planning,
 ordered legacy placement, and cost-based split assignments reject an

@@ -602,8 +602,28 @@ pub fn plan_with_host_region_discovery(
         None,
         HostOfferMode::All,
         None,
-    )?;
+    )?
+    .ok_or_else(|| {
+        SessionError::Internal(
+            "explicit Host discovery requires offers from the configured providers".into(),
+        )
+    })?;
     plan_host_cover(graph.clone(), regions, |ep| host_provider(providers, ep))
+}
+
+pub(crate) enum AutomaticHostCover {
+    Split(HeterogeneousPlan),
+    Whole,
+    NoRetainedRegion,
+}
+
+impl AutomaticHostCover {
+    pub(crate) fn into_split(self) -> Option<HeterogeneousPlan> {
+        match self {
+            Self::Split(plan) => Some(plan),
+            Self::Whole | Self::NoRetainedRegion => None,
+        }
+    }
 }
 
 pub(crate) fn plan_automatic_host_split(
@@ -613,8 +633,8 @@ pub(crate) fn plan_automatic_host_split(
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
     compile_fallback: Option<&PrepareHostFallback<'_>>,
-) -> Result<Option<HeterogeneousPlan>> {
-    let regions = discover_host_cover_with_fallback(
+) -> Result<AutomaticHostCover> {
+    let Some(regions) = discover_host_cover_with_fallback(
         graph,
         providers,
         weights,
@@ -622,18 +642,21 @@ pub(crate) fn plan_automatic_host_split(
         model_path,
         HostOfferMode::Automatic,
         compile_fallback,
-    )?;
+    )?
+    else {
+        return Ok(AutomaticHostCover::NoRetainedRegion);
+    };
     let primary = providers[0].ep;
     if regions.len() < 2
         || !regions.iter().any(|region| {
             region.ep == primary && matches!(region.execution, PartitionExecution::CompiledHost(_))
         })
     {
-        return Ok(None);
+        return Ok(AutomaticHostCover::Whole);
     }
     let mut plan = plan_host_cover(graph.clone(), regions, |ep| host_provider(providers, ep))?;
     plan.host_model_path = model_path.map(Path::to_path_buf);
-    Ok(Some(plan))
+    Ok(AutomaticHostCover::Split(plan))
 }
 
 pub(crate) type PrepareHostFallback<'a> =
@@ -656,7 +679,7 @@ pub(crate) fn plan_ordered_host_cover(
         HostCoverSource::Borrowed(graph) => graph,
         HostCoverSource::Retained(graph) => graph.as_ref(),
     };
-    let regions = discover_host_cover_with_fallback(
+    let Some(regions) = discover_host_cover_with_fallback(
         graph,
         providers,
         weights,
@@ -664,7 +687,10 @@ pub(crate) fn plan_ordered_host_cover(
         model_path,
         HostOfferMode::PreferWhole,
         compile_fallback,
-    )?;
+    )?
+    else {
+        return Ok(None);
+    };
     if !regions
         .iter()
         .any(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
@@ -688,7 +714,7 @@ fn discover_host_cover_with_fallback(
     model_path: Option<&Path>,
     mode: HostOfferMode,
     compile_fallback: Option<&PrepareHostFallback<'_>>,
-) -> Result<Vec<Partition>> {
+) -> Result<Option<Vec<Partition>>> {
     let prepared = std::cell::OnceCell::new();
     let prepare = || {
         let compile = compile_fallback.expect("only called with a fallback compiler");
@@ -729,7 +755,7 @@ fn discover_host_region_cover<'a>(
     model_path: Option<&Path>,
     mode: HostOfferMode,
     prepare_fallback: Option<&dyn Fn() -> Result<&'a ProviderPlacement>>,
-) -> Result<Vec<Partition>> {
+) -> Result<Option<Vec<Partition>>> {
     validate_source_for_host_regions(graph, providers, limits)?;
     let cache = source_view_cache(graph)?;
     let resolver = nxrt_executor::WeightStoreInitializerResolver(weights);
@@ -738,15 +764,18 @@ fn discover_host_region_cover<'a>(
         model_path,
         mode,
     };
-    Ok(select_priority_regions(
+    let selected = select_priority_regions(
         graph,
         &cache,
         providers,
         Vec::new(),
         Some(discovery),
         prepare_fallback,
-    )?
-    .into_cover(graph, &cache))
+    )?;
+    Ok(match selected {
+        PriorityRegionSelection::NoRetainedRegion => None,
+        selected => Some(selected.into_cover(graph, &cache)),
+    })
 }
 
 fn validate_host_offer_path(model_path: Option<&Path>) -> Result<()> {
@@ -2610,12 +2639,14 @@ fn source_view_cache(graph: &Graph) -> Result<GraphViewCache> {
 enum PriorityRegionSelection<'a> {
     Whole(&'a ProviderPlacement),
     Cover(Vec<Partition>),
+    NoRetainedRegion,
 }
 
 impl PriorityRegionSelection<'_> {
     fn into_cover(self, graph: &Graph, cache: &GraphViewCache) -> Vec<Partition> {
         match self {
             Self::Cover(regions) => regions,
+            Self::NoRetainedRegion => Vec::new(),
             Self::Whole(slot) => OrtGraphView::new(&nxrt_ir::GraphView::new(graph, cache))
                 .partition_selected_nodes(|_| true)
                 .into_iter()
@@ -2657,6 +2688,11 @@ fn select_priority_regions<'a>(
         }
         let last = index + 1 == providers.len();
         let slot = if last && let Some(prepare) = prepare_fallback {
+            // This fallback completes existing ownership. A fallback-only
+            // cover belongs to the caller's whole-provider policy.
+            if regions.is_empty() {
+                return Ok(PriorityRegionSelection::NoRetainedRegion);
+            }
             prepare()?
         } else {
             slot
