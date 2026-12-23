@@ -2556,7 +2556,79 @@ struct PartitionExecutor {
 )]
 enum PartitionRunner {
     Native(Executor),
-    Device(nxrt_ep_api::abi::PreparedDeviceInvocation),
+    Device(DeviceCall),
+}
+
+struct DeviceCall {
+    invocation: nxrt_ep_api::abi::PreparedDeviceInvocation,
+    ports: DevicePorts,
+    // Largest contiguous suffix starting here, before stream certification.
+    max_calls: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProducerPort {
+    region: usize,
+    output: usize,
+}
+
+struct DevicePorts {
+    producers: Box<[Option<ProducerPort>]>,
+    output_bytes: Box<[usize]>,
+}
+
+impl DevicePorts {
+    fn plan(
+        graph: &Graph,
+        region: usize,
+        ep: EpId,
+        inputs: &[ValueId],
+        outputs: &[ValueId],
+        produced: &mut HashMap<(ValueId, EpId), ProducerPort>,
+    ) -> Result<Self> {
+        let producers = inputs
+            .iter()
+            .map(|&id| produced.get(&(id, ep)).copied())
+            .collect();
+        let output_bytes = outputs
+            .iter()
+            .enumerate()
+            .map(|(output, &value)| {
+                let metadata = graph.value(value);
+                let Some(bytes) = as_static_shape(metadata.shape())
+                    .and_then(|shape| nxrt_ir::checked_expected_bytes(metadata.dtype(), &shape))
+                else {
+                    return Err(SessionError::Internal(format!(
+                        "Device region {region} output #{} needs a concrete, representable byte length",
+                        value.0,
+                    )));
+                };
+                produced.insert((value, ep), ProducerPort { region, output });
+                Ok(bytes)
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            producers,
+            output_bytes,
+        })
+    }
+
+    // A previously submitted producer is already resident. Only outputs in
+    // this actual stream submission can be addressed by relative call index.
+    fn forwarded(&self, slot: usize, first: usize) -> Option<(usize, usize)> {
+        let producer = self.producers[slot]?;
+        Some((producer.region.checked_sub(first)?, producer.output))
+    }
+
+    fn allocate(
+        &self,
+        stream: &nxrt_ep_api::abi::PluginDeviceStream,
+    ) -> Result<Vec<nxrt_ep_api::abi::PluginDeviceAllocation>> {
+        self.output_bytes
+            .iter()
+            .map(|&bytes| stream.allocate(bytes).map_err(Into::into))
+            .collect()
+    }
 }
 
 #[derive(Default)]
@@ -2669,6 +2741,28 @@ fn plan_outputs(graph: &Graph, parts: &[PartitionExecutor]) -> Result<Box<[Outpu
             Ok(OutputSlot::Resident(value, *owner))
         })
         .collect()
+}
+
+/// Record every legal submission start, including suffixes needed when a
+/// stream declines a call in the middle. Never extend a Device lifetime past
+/// its scheduled release or move an upload before its original boundary.
+fn plan_device_submissions(parts: &mut [PartitionExecutor]) {
+    for next in (1..parts.len()).rev() {
+        let (before, after) = parts.split_at_mut(next);
+        let current = &mut before[next - 1];
+        let following = &after[0];
+        if let (PartitionRunner::Device(call), PartitionRunner::Device(next_call)) =
+            (&mut current.runner, &following.runner)
+            && current.partition.ep == following.partition.ep
+            && can_share_fence(
+                current.partition.ep,
+                &current.release_after,
+                &following.input_feeds,
+            )
+        {
+            call.max_calls = 1 + next_call.max_calls;
+        }
+    }
 }
 
 /// Compile last uses once from the final ordered port bindings. Each copy
@@ -2857,6 +2951,7 @@ impl HeterogeneousExecutor {
             .any(|part| part.execution != PartitionExecution::Extracted);
         let mut copies = HashSet::new();
         let mut partition_executors = Vec::with_capacity(plan.partitions.len());
+        let mut device_ports = HashMap::new();
         let mut host_preparation = None;
         for (partition, (provider, offer)) in plan.partitions.iter().zip(bound_partitions) {
             if partition.execution == PartitionExecution::CompiledDevice {
@@ -2867,6 +2962,14 @@ impl HeterogeneousExecutor {
                     nxrt_ep_api::abi::PluginOutputDisposition::Resident;
                     partition.outputs.len()
                 ];
+                let ports = DevicePorts::plan(
+                    &graph,
+                    partition_executors.len(),
+                    partition.ep,
+                    &inputs,
+                    &partition.outputs,
+                    &mut device_ports,
+                )?;
                 partition_executors.push(PartitionExecutor {
                     partition: partition.clone(),
                     input_feeds: inputs
@@ -2884,9 +2987,11 @@ impl HeterogeneousExecutor {
                         .collect::<Result<_>>()?,
                     output_values: partition.outputs.clone(),
                     release_after: Vec::new(),
-                    runner: PartitionRunner::Device(
-                        kernel.prepare_device_invocation(&dispositions)?,
-                    ),
+                    runner: PartitionRunner::Device(DeviceCall {
+                        invocation: kernel.prepare_device_invocation(&dispositions)?,
+                        ports,
+                        max_calls: 1,
+                    }),
                 });
                 continue;
             }
@@ -2947,6 +3052,9 @@ impl HeterogeneousExecutor {
         }
 
         plan_releases(&graph, &mut partition_executors);
+        if !device_ports.is_empty() {
+            plan_device_submissions(&mut partition_executors);
+        }
         Ok(Self {
             inputs: TensorInputPlan::new(&graph),
             outputs: plan_outputs(&graph, &partition_executors)?,
@@ -2994,10 +3102,10 @@ impl HeterogeneousExecutor {
         let partition = &self.partitions[self
             .first_device
             .expect("selected Device cover has a Device partition")];
-        let PartitionRunner::Device(invocation) = &partition.runner else {
+        let PartitionRunner::Device(call) = &partition.runner else {
             unreachable!("selected Device partition");
         };
-        invocation.open_device_stream().map_err(|error| {
+        call.invocation.open_device_stream().map_err(|error| {
             let provider = self.providers[&partition.partition.ep].name();
             SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
@@ -3327,7 +3435,7 @@ impl HeterogeneousExecutor {
         residents: &mut RegionValues,
     ) -> Result<()> {
         let part = &self.partitions[index];
-        let PartitionRunner::Device(invocation) = &part.runner else {
+        let PartitionRunner::Device(call) = &part.runner else {
             unreachable!("selected Device partition runner");
         };
         for (slot, input) in part.input_feeds.iter().enumerate() {
@@ -3338,10 +3446,11 @@ impl HeterogeneousExecutor {
                 ..
             } = input;
             let metadata = self.graph.value(*value);
-            let shape = as_static_shape(metadata.shape()).expect("validated static shape");
+            let shape = || as_static_shape(metadata.shape()).expect("validated static shape");
             let (bytes, transfer) = match source {
                 InputSource::Resident => continue,
                 InputSource::External => {
+                    let shape = shape();
                     let ProducerlessSource::ExternalInput(tensor) =
                         Self::producerless_source(&self.graph, *value, &self.inputs, inputs)?
                     else {
@@ -3368,7 +3477,7 @@ impl HeterogeneousExecutor {
                             transfer.from_ep.0,
                         )));
                     };
-                    let bytes = nxrt_ir::checked_expected_bytes(metadata.dtype(), &shape)
+                    let bytes = nxrt_ir::checked_expected_bytes(metadata.dtype(), &shape())
                         .expect("validated Device port");
                     let buffer = resident.buffer();
                     if !buffer.device().is_host_accessible() || bytes > buffer.len() {
@@ -3386,28 +3495,11 @@ impl HeterogeneousExecutor {
             };
             residents.insert(
                 (*value, part.partition.ep),
-                RegionValue::Opaque(invocation.upload_input(slot, bytes, None)?),
+                RegionValue::Opaque(call.invocation.upload_input(slot, bytes, None)?),
             );
             self.last_transfer_count += usize::from(transfer);
         }
         Ok(())
-    }
-
-    fn allocate_device_outputs(
-        &self,
-        part: &PartitionExecutor,
-        stream: &nxrt_ep_api::abi::PluginDeviceStream,
-    ) -> Result<Vec<nxrt_ep_api::abi::PluginDeviceAllocation>> {
-        part.output_values
-            .iter()
-            .map(|&value| {
-                let metadata = self.graph.value(value);
-                let shape = as_static_shape(metadata.shape()).expect("validated static shape");
-                let bytes = nxrt_ir::checked_expected_bytes(metadata.dtype(), &shape)
-                    .expect("validated Device port");
-                stream.allocate(bytes).map_err(Into::into)
-            })
-            .collect()
     }
 
     fn run_device_regions(
@@ -3432,28 +3524,35 @@ impl HeterogeneousExecutor {
         }
         self.upload_device_inputs(index, inputs, residents)?;
         let part = &self.partitions[index];
-        let PartitionRunner::Device(invocation) = &part.runner else {
+        let PartitionRunner::Device(call) = &part.runner else {
             unreachable!("selected Device partition runner");
         };
-        if let Some(next) = self.partitions.get(index + 1)
-            && let PartitionRunner::Device(second) = &next.runner
-            && part.partition.ep == next.partition.ep
-            && can_share_fence(part.partition.ep, &part.release_after, &next.input_feeds)
-            && invocation.supports_ordered_dispatch_on(stream)
-            && second.supports_ordered_dispatch_on(stream)
-        {
-            self.run_device_pair(index, residents, stream)?;
-            return Ok(2);
+        // The exact stream is invocation-local. Recheck the certificate at
+        // every boundary and stop at the first non-certified call.
+        let count = self.partitions[index..index + call.max_calls]
+            .iter()
+            .take_while(|part| match &part.runner {
+                PartitionRunner::Device(call) => {
+                    call.invocation.supports_ordered_dispatch_on(stream)
+                }
+                PartitionRunner::Native(_) => false,
+            })
+            .count();
+        if count != 0 {
+            self.run_device_sequence(index, count, residents, stream)?;
+            return Ok(count);
         }
+
         let inputs = part
             .input_feeds
             .iter()
             .map(|input| input.device_tensor(residents))
             .collect::<Result<Vec<_>>>()?;
-        let mut outputs = self.allocate_device_outputs(part, stream)?;
+        let mut outputs = call.ports.allocate(stream)?;
         // A static boundary does not promise stable scratch requests.
         // Budget each execution until the plugin can certify a reusable layout.
-        let completed = invocation
+        let completed = call
+            .invocation
             .prepare_bound_warmup(
                 stream,
                 &inputs,
@@ -3466,17 +3565,22 @@ impl HeterogeneousExecutor {
         Ok(1)
     }
 
-    fn run_device_pair(
-        &mut self,
+    fn run_device_sequence(
+        &self,
         first: usize,
+        count: usize,
         residents: &mut RegionValues,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
     ) -> Result<()> {
-        let parts = &self.partitions[first..first + 2];
-        let mut dispatches = self.prepare_device_pair(first, residents, stream)?;
+        let parts = &self.partitions[first..first + count];
+        let mut dispatches = self.prepare_device_sequence(first, count, residents, stream)?;
         let _span = nxrt_tracer::current_context()
             .or_else(nxrt_tracer::global_context)
-            .map(|trace| trace.span("session.device_pair", "session"));
+            .map(|trace| {
+                let mut span = trace.span("session.device_sequence", "session");
+                span.set_args(nxrt_tracer::Args::new().with("calls", count as u64));
+                span
+            });
         for (offset, completed) in stream
             .run_certified_dispatches(&mut dispatches)?
             .into_iter()
@@ -3487,39 +3591,36 @@ impl HeterogeneousExecutor {
         Ok(())
     }
 
-    fn prepare_device_pair(
+    fn prepare_device_sequence(
         &self,
         first: usize,
+        count: usize,
         residents: &RegionValues,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
     ) -> Result<Vec<nxrt_ep_api::abi::PreparedDeviceDispatch>> {
         use nxrt_ep_api::abi::DeviceDispatchInput;
 
-        let parts = &self.partitions[first..first + 2];
+        let parts = &self.partitions[first..first + count];
         let mut dispatches = Vec::with_capacity(parts.len());
-        for (index, part) in parts.iter().enumerate() {
-            let PartitionRunner::Device(invocation) = &part.runner else {
-                unreachable!("admitted Device pair");
+        for part in parts {
+            let PartitionRunner::Device(call) = &part.runner else {
+                unreachable!("admitted Device sequence");
             };
             let inputs = part
                 .input_feeds
                 .iter()
-                .map(|input| {
-                    if index == 1
-                        && let Some(output) = parts[0]
-                            .output_values
-                            .iter()
-                            .position(|&id| id == input.value)
-                    {
-                        return Ok(DeviceDispatchInput::EarlierOutput { call: 0, output });
+                .enumerate()
+                .map(|(slot, input)| {
+                    if let Some((call, output)) = call.ports.forwarded(slot, first) {
+                        return Ok(DeviceDispatchInput::EarlierOutput { call, output });
                     }
                     input
                         .device_tensor(residents)
                         .map(DeviceDispatchInput::Resident)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let mut outputs = self.allocate_device_outputs(part, stream)?;
-            dispatches.push(invocation.prepare_sequence_dispatch(
+            let mut outputs = call.ports.allocate(stream)?;
+            dispatches.push(call.invocation.prepare_sequence_dispatch(
                 stream,
                 &inputs,
                 &mut outputs,
@@ -3547,7 +3648,7 @@ impl HeterogeneousExecutor {
         let a = &parts[0];
         let b = &parts[1];
         if pairs.get(&first).is_none() {
-            let (PartitionRunner::Device(invocation), PartitionRunner::Device(second)) =
+            let (PartitionRunner::Device(call), PartitionRunner::Device(second)) =
                 (&a.runner, &b.runner)
             else {
                 pairs.insert(first, PairCapture::Declined);
@@ -3555,8 +3656,7 @@ impl HeterogeneousExecutor {
             };
             // The lane alone owns staged ingress and writable Device outputs.
             // Only already planned Device-to-Host edges can leave the pair.
-            if a.partition.ep != b.partition.ep
-                || !can_share_fence(a.partition.ep, &a.release_after, &b.input_feeds)
+            if call.max_calls < 2
                 || !a.input_feeds.iter().all(|input| {
                     matches!(input.source, InputSource::External)
                         && self.graph.value(input.value).producer().is_none()
@@ -3583,15 +3683,15 @@ impl HeterogeneousExecutor {
                                 })
                             })
                     })
-                || !invocation.supports_ordered_dispatch_on(stream)
-                || !second.supports_ordered_dispatch_on(stream)
+                || !call.invocation.supports_ordered_dispatch_on(stream)
+                || !second.invocation.supports_ordered_dispatch_on(stream)
             {
                 pairs.insert(first, PairCapture::Declined);
                 return Ok(false);
             }
             let mut private = RegionValues::new();
             self.upload_device_inputs(first, inputs, &mut private)?;
-            let mut dispatches = self.prepare_device_pair(first, &private, stream)?;
+            let mut dispatches = self.prepare_device_sequence(first, 2, &private, stream)?;
             let mut sequence = stream.prepare_fixed_sequence(&mut dispatches)?;
             drop(private);
             sequence.run()?;

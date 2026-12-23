@@ -1865,8 +1865,8 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 #[cfg(feature = "cuda")]
-fn built_in_cuda_batches_only_liveness_safe_device_pairs() -> Result<(), Box<dyn std::error::Error>>
-{
+fn built_in_cuda_batches_only_liveness_safe_device_sequences()
+-> Result<(), Box<dyn std::error::Error>> {
     for shared_input in [true, false] {
         let mut graph = Graph::new();
         graph.set_opset_import("", 29);
@@ -1879,16 +1879,18 @@ fn built_in_cuda_batches_only_liveness_safe_device_pairs() -> Result<(), Box<dyn
         let wide = graph.create_named_value("wide", DataType::Float64, static_shape([2]));
         let sigmoid = graph.create_named_value("sigmoid", DataType::Float32, static_shape([2]));
         let relu = graph.create_named_value("relu", DataType::Float32, static_shape([2]));
+        let tanh = graph.create_named_value("tanh", DataType::Float32, static_shape([2]));
         let root = graph.create_named_value("root", DataType::Float64, static_shape([2]));
         graph.add_input(x);
         if !shared_input {
             graph.add_input(second_input);
         }
         graph.add_input(wide);
-        graph.set_outputs(vec![sigmoid, relu, root]);
+        graph.set_outputs(vec![sigmoid, relu, tanh, root]);
         for (op, input, output) in [
             ("Sigmoid", x, sigmoid),
             ("Relu", second_input, relu),
+            ("Tanh", x, tanh),
             ("Sqrt", wide, root),
         ] {
             graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]));
@@ -1901,7 +1903,7 @@ fn built_in_cuda_batches_only_liveness_safe_device_pairs() -> Result<(), Box<dyn
             .heterogeneous_placement_report()
             .expect("mixed CUDA and CPU cover")
             .to_owned();
-        assert!(report.contains("3 partition(s)"), "{report}");
+        assert!(report.contains("4 partition(s)"), "{report}");
         assert!(report.contains("ai.onnx::Sqrt"), "{report}");
         let x = Tensor::from_f32(&[2], &[-1., 1.])?;
         let other = Tensor::from_f32(&[2], &[2., -3.])?;
@@ -1927,8 +1929,15 @@ fn built_in_cuda_batches_only_liveness_safe_device_pairs() -> Result<(), Box<dyn
                 outputs[1].to_vec_f32(),
                 if shared_input { [0., 1.] } else { [2., 0.] }
             );
+            for (actual, expected) in outputs[2]
+                .to_vec_f32()
+                .into_iter()
+                .zip([-1_f32, 1.].map(f32::tanh))
+            {
+                assert!((actual - expected).abs() <= 2e-6, "{actual} != {expected}");
+            }
             assert_eq!(
-                outputs[2].as_bytes(),
+                outputs[3].as_bytes(),
                 [2_f64, 3.].map(f64::to_ne_bytes).concat()
             );
         }
@@ -1936,9 +1945,10 @@ fn built_in_cuda_batches_only_liveness_safe_device_pairs() -> Result<(), Box<dyn
             events
                 .events()
                 .iter()
-                .filter(|event| event.name == "session.device_pair")
-                .count(),
-            if shared_input { 2 } else { 0 },
+                .filter(|event| event.name == "session.device_sequence")
+                .map(|event| event.args.as_ref().unwrap()["calls"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            if shared_input { vec![3; 2] } else { vec![1; 6] },
             "{report}, shared_input={shared_input}",
         );
     }
