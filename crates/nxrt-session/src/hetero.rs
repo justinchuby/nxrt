@@ -1090,11 +1090,14 @@ impl crate::InferenceSession {
                 partitions,
                 DeviceSelection::Batch {
                     offers,
-                    no_stream_decline: None,
+                    synchronous_preflight: None,
                 },
                 scratch_bytes_per_region,
                 &DeviceBuild::explicit(limits),
             )?
+            .ok_or_else(|| SessionError::Internal(
+                "an explicit Device cover was unexpectedly declined; supply a complete compatible cover".into(),
+            ))?
         };
         Ok(Self::from_region_plan(execution))
     }
@@ -1250,8 +1253,13 @@ enum DeviceSelection<'a> {
     Complete(SourceRegionClaim, nxrt_ep_api::abi::PluginCompiledKernel),
     Batch {
         offers: Vec<crate::plugin_interop::StrictDeviceRegionOffer<'a>>,
-        no_stream_decline: Option<EpError>,
+        synchronous_preflight: Option<SynchronousDevicePreflight>,
     },
+}
+
+struct SynchronousDevicePreflight {
+    whole_decline: EpError,
+    allow_no_cover: bool,
 }
 
 impl SessionPlan {
@@ -1329,13 +1337,14 @@ impl SessionPlan {
                         },
                     ));
                 };
-                let no_stream_decline = (matches!(policy, DeviceCoverPolicy::DeviceOnly(_))
-                    && !stream_aware)
-                    .then_some(whole_decline);
+                let synchronous_preflight = (!stream_aware).then_some(SynchronousDevicePreflight {
+                    whole_decline,
+                    allow_no_cover: matches!(policy, DeviceCoverPolicy::SuppliedHostCompiler),
+                });
                 (
                     DeviceSelection::Batch {
                         offers,
-                        no_stream_decline,
+                        synchronous_preflight,
                     },
                     partitions,
                 )
@@ -1355,7 +1364,6 @@ impl SessionPlan {
                 build,
             )
         }
-        .map(Some)
     }
 
     /// Complete disjoint Device cuts with Host claims only where needed.
@@ -1462,7 +1470,7 @@ impl SessionPlan {
         selection: DeviceSelection<'_>,
         scratch_bytes_per_region: usize,
         build: &DeviceBuild<'_>,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
         let device_id = match (device_id, &selection) {
             (Some(id), _) => id,
             (None, DeviceSelection::Complete(_, kernel)) => DeviceId::new(
@@ -1498,16 +1506,27 @@ impl SessionPlan {
             // SAFETY: the caller certifies repeated Compile on this exact provider.
             DeviceSelection::Batch {
                 offers,
-                no_stream_decline,
+                synchronous_preflight,
             } => {
-                if let Some(whole_decline) = no_stream_decline {
-                    validate_synchronous_device_cut_inputs(
-                        &plan,
-                        graph,
-                        &bindings,
-                        providers[1].provider.name(),
-                        whole_decline,
-                    )?;
+                if let Some(preflight) = synchronous_preflight
+                    && let Some(value) =
+                        synchronous_device_cut_resident_input(&plan, graph, &bindings)?
+                {
+                    let name = graph.value(value).name.as_deref().unwrap_or("<unnamed>");
+                    let reason = format!(
+                        "{}; this cover needs resident Device input #{} ('{name}'). Select a stream-aware registration",
+                        preflight.whole_decline, value.0,
+                    );
+                    if preflight.allow_no_cover {
+                        tracing::trace!(%reason, "declining automatic Device cover");
+                        return Ok(None);
+                    }
+                    return Err(SessionError::Optimize(
+                        nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
+                            provider: providers[1].provider.name().to_owned(),
+                            reason,
+                        },
+                    ));
                 }
                 unsafe { crate::plugin_interop::StrictDeviceRegionOffer::compile_together(offers) }?
             }
@@ -1540,6 +1559,7 @@ impl SessionPlan {
             compiled,
             scratch_bytes_per_region,
         )
+        .map(Some)
     }
 
     fn device_cover_providers(
@@ -3591,17 +3611,20 @@ impl RegionInput {
     }
 }
 
-fn validate_synchronous_device_cut_inputs(
+fn synchronous_device_cut_resident_input(
     plan: &HeterogeneousPlan,
     graph: &Graph,
     bindings: &[(NodeId, Vec<ValueId>)],
-    provider: &str,
-    whole_decline: EpError,
-) -> Result<()> {
+) -> Result<Option<ValueId>> {
     let inputs_by_region: HashMap<_, _> =
         bindings.iter().map(|(id, inputs)| (*id, inputs)).collect();
     let mut copies = HashSet::new();
-    for partition in &plan.partitions {
+    // Host consumers cannot reserve an upload on the Device slot.
+    for partition in plan
+        .partitions
+        .iter()
+        .filter(|part| part.execution == PartitionExecution::CompiledDevice)
+    {
         let inputs = inputs_by_region.get(&partition.nodes[0]).ok_or_else(|| {
             SessionError::Internal(format!(
                 "Device region starting at node #{} has no input bindings; rebuild the selected cover",
@@ -3618,20 +3641,11 @@ fn validate_synchronous_device_cut_inputs(
                 subgraph_value_name(value),
             )?;
             if matches!(input.source, InputSource::Resident) {
-                let name = graph.value(value).name.as_deref().unwrap_or("<unnamed>");
-                return Err(SessionError::Optimize(
-                    nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
-                        provider: provider.to_owned(),
-                        reason: format!(
-                            "{whole_decline}; the Device-only cover needs resident value #{} ('{name}'). Select a stream-aware registration",
-                            value.0,
-                        ),
-                    },
-                ));
+                return Ok(Some(value));
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 struct PartitionExecutor {

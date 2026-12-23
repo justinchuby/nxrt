@@ -11766,6 +11766,91 @@ fn governed_device_cuts_cover_a_graph_without_host_placement() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn synchronous_automatic_mixed_covers_require_host_boundaries_before_compile() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "synchronous-automatic-mixed",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, stats) = deferred_region_provider(path, "synchronous");
+    let host =
+        Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
+    let provider = crate::PluginExecutionProvider::new(fixture.spec().clone(), host).unwrap();
+    let provider = Arc::new(provider.with_mixed_device_placement(8).unwrap());
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let graph = |ops: &[&str]| {
+        let mut graph = build_chain(ops);
+        graph.set_opset_import("", 29);
+        graph.set_opset_import("fixture", 1);
+        for value in graph.values().keys().collect::<Vec<_>>() {
+            graph.value_mut(value).set_shape(static_shape([1]));
+        }
+        for mut node in graph.nodes_mut().filter(|node| node.op_type == "Deferred") {
+            node.set_domain("fixture");
+        }
+        graph
+    };
+    let build = |graph| {
+        crate::session_build::build_ordered_with_mode(
+            graph,
+            weights.clone(),
+            crate::ExecutionProviderOrder::new(provider.clone()),
+            false,
+            true,
+            None,
+            None,
+            &limits,
+        )
+    };
+    let resident_edge = graph(&["Deferred", "Deferred", "Relu"]);
+    let mut shared_upload = graph(&["Relu", "Deferred", "Deferred"]);
+    let nodes = shared_upload.topological_order().unwrap();
+    let host_output = shared_upload.node(nodes[0]).output_values().next().unwrap();
+    let first_output = shared_upload.node(nodes[1]).output_values().next().unwrap();
+    shared_upload.set_node_inputs(nodes[2], vec![Some(host_output)]);
+    shared_upload.add_output(first_output);
+    let before = stats();
+    for rejected in [resident_edge, shared_upload] {
+        let error = build(rejected.clone())
+            .err()
+            .expect("requires Device residency");
+        assert!(
+            matches!(
+                error,
+                SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { ref reason, .. })
+                    if reason.contains("needs resident Device input")
+            ),
+            "{error}"
+        );
+        // SAFETY: this fixture returns immutable ComputeInfos for independent Compile.
+        let candidate = unsafe {
+            crate::InferenceSession::try_from_device_regions(
+                &rejected,
+                &weights,
+                linked_compile_only_cpu(&weights, limits),
+                provider.clone(),
+                8,
+                &limits,
+            )
+        };
+        assert!(candidate.unwrap().is_none());
+    }
+    assert_eq!(
+        stats(),
+        before,
+        "a rejected plan must not reach Device Compile"
+    );
+
+    let mut plan = build(graph(&["Deferred", "Relu", "Deferred"])).unwrap();
+    let routes = plan.routing().unwrap();
+    assert_eq!(routes.plan.transfers.len(), 2);
+    assert_eq!(stats()[3] - before[3], 2);
+    let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
+    assert_eq!(plan.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [1.]);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn fixed_sequence_refills_from_the_current_host_region_before_replay() {
     use nxrt_memory_api::Tier;
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
