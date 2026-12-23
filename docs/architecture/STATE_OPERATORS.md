@@ -1253,6 +1253,30 @@ and returns it before the caller's decision. Overlapping operations on the
 same pool receive `PagedStoreBusy`. Retry with a fresh ticket. Independent
 stores can run concurrently. The store holds no mutex across EP execution.
 
+Before admitting a branch, [estimate its first staged chunk](../../crates/nxrt-engine/src/native_decode/paged_state/versions/cost.rs)
+from the same pin, cut and nonzero step count. The query takes a short
+store loan, walks layer geometry and allocates no pages.
+
+```rust
+let cost = pin.get().fork_cost(cut, steps.len().try_into()?)?;
+cost.require_no_full_copy()?;
+anyhow::ensure!(cost.private_bytes() <= budget, "reduce the staged chunk");
+let branch = pin.get().fork_at(cut)?;
+```
+
+With 16 rows per page, a cut at 19 shares one complete page. Writing
+copies the page containing the last three rows. Appending 13 rows fits
+that private page. Appending 14 requires a second private page. A cut at
+16 copies zero bytes. At 3 the copy includes the entire live prefix, so
+the optional no-full-copy check rejects it. An empty prefix passes.
+
+`private_bytes()` counts the full candidate's private KV payload including
+the destination of `cow_bytes()`. Do not add them. Price each separately
+published chunk again. For a hybrid pin, `kv_fork_cost(steps)` prices all
+KV layers at the joint cut. Account separately for carry, checkpoints,
+page tables, rollback buffers, tier transfers and replicas. The estimate
+neither reserves pool capacity nor checks the graph's position limit.
+
 Cancellation can release a reservation while a kernel is reading. The
 ticket keeps the original version alive, and the candidate remains private
 until execution returns. Retirements that arrive during a loan are drained

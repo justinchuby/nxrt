@@ -95,6 +95,69 @@ fn feeds(v: &[f32]) -> [(&str, &[f32]); 4] {
 }
 
 #[test]
+fn fork_estimates_match_private_pages_through_full_staging_and_abort() -> anyhow::Result<()> {
+    let pool = store(16, 8, 2, 3)?;
+    let session = bind(&pool, StateEncoding::ExperimentalV1, 3)?;
+    let source = pool.start()?;
+    let input = feeds(&[1., 2., 3.]);
+    let steps = [KvRowInputs::unmasked(&input); 19];
+    let pin = session
+        .bind_batch(&[chunk(&source, &source.version()?, &steps)])?
+        .stage()?
+        .pop()
+        .unwrap()
+        .staged?
+        .publish_prefix(steps.len().try_into()?)?;
+    let history = pin.get();
+    let original = history.export()?;
+    let bytes = 16 * (2 + 3) * 4;
+    for (cut, n, shared, tail, private) in [
+        (0, 1, 0, 0, 1),
+        (3, 14, 0, 3, 2),
+        (16, 1, 1, 0, 1),
+        (16, 17, 1, 0, 2),
+        (19, 13, 1, 3, 1),
+        (19, 14, 1, 3, 2),
+    ] {
+        let cost = history.fork_cost(cut, n.try_into()?)?;
+        assert_eq!(cost.shared_pages(), shared);
+        assert_eq!(cost.tail_rows(), tail);
+        assert_eq!(cost.cow_bytes(), if tail == 0 { 0 } else { bytes });
+        assert_eq!(cost.private_pages(), private);
+        assert_eq!(cost.private_bytes(), private as u64 * bytes);
+        assert_eq!(cost.require_no_full_copy().is_err(), cut == 3);
+        assert_eq!(pool.live_page_counts()?, (2, 0));
+        let child = history.fork_at(cut)?;
+        assert_eq!(pool.live_page_counts()?, (2, cut.div_ceil(16)));
+        let pending = session
+            .bind_batch(&[chunk(&child, &child.version()?, &steps[..n])])?
+            .stage()?
+            .pop()
+            .unwrap()
+            .staged?;
+        assert_eq!(pool.live_page_counts()?.0, 2 + cost.private_pages());
+        if cut == 19 && n == 14 {
+            // Accept one row only. The second private page is retired and
+            // only complete prefix pages remain shared with the source.
+            pending.publish_prefix(NonZeroUsize::MIN)?;
+            assert_eq!(pool.live_page_counts()?, (3, cost.shared_pages()));
+        } else {
+            drop(pending);
+            assert_eq!(child.pin()?.get().rows(), cut);
+            assert_eq!(pool.live_page_counts()?, (2, cut.div_ceil(16)));
+        }
+    }
+    assert!(history.fork_cost(20, NonZeroUsize::MIN).is_err());
+    assert!(history.fork_cost(19, NonZeroUsize::MAX).is_err());
+    #[cfg(target_pointer_width = "64")]
+    assert!(history.fork_cost(0, NonZeroUsize::MAX).is_err());
+    assert_eq!(pool.live_page_counts()?, (2, 0));
+    assert_eq!(source.version()?, *pin.version());
+    assert_eq!(history.export()?.layers[0].value, original.layers[0].value);
+    Ok(())
+}
+
+#[test]
 fn ragged_cuts_follow_versions_across_reordering_and_match_explicit_tensors() -> anyhow::Result<()>
 {
     for value_width in [1, 2, 3] {
