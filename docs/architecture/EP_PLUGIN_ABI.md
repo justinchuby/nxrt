@@ -400,8 +400,17 @@ An ordered candidate or a whole-graph assignment retains its original EP
 slot in the region plan. These candidates must claim the entire graph.
 A caller fallback distinct from the plugin's Host context also requires
 a complete program. It cannot authorize a compiler fork on the plugin's
-Host context. Export and advanced execution resources keep the original
-exclusive path.
+Host context. EPContext export keeps the original exclusive path.
+
+Explicit execution resources follow the compiled program. Native checks
+the provider domain and binds every admitted mapping before discovery,
+including mappings unused by the graph. Device kernels and any compiled
+CPU regions receive the same prepared envelope. Device Compute can query
+and retain scopes through the existing `NxrtResourceApi`. Scope identity
+stays fixed through recording, replay and independent invocations after
+session teardown. The scope grants no permission to borrow scratch or
+reinterpret a Host allocation as Device memory. The per-call staged
+adapter continues to reject caller-supplied resources.
 
 The built-in governed CUDA selector permits split discovery by default and
 uses the existing Device memory envelope as the maximum scratch allowance for

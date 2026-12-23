@@ -824,7 +824,7 @@ unsafe extern "C" fn context_input_source_info(
                 context.input_views.len()
             ));
         };
-        if let Some(resources) = context.resources {
+        if let Some(resources) = context.resources() {
             match resources.input_source(&input) {
                 Ok(Some(source)) => {
                     unsafe {
@@ -879,8 +879,8 @@ unsafe extern "C" fn retain_context_input_source(
         let input = context.input_views.get(index).ok_or_else(|| {
             format!("input index {index} is outside the original Compute boundary")
         })?;
-        let source = context.resources.ok_or("Compute has no source envelope; prepare original admitted source mappings before retaining")?.input_source(&input).map_err(|error|error.to_string())?.ok_or("input has no certified immutable source; preserve original mapping provenance and attach its actual same-domain mapping admission before retaining")?;
-        let code = context.native_code.ok_or("Compute has no caller code owner; export sources through the configured plugin bridge")?.retain_for_callback().map_err(|error|error.to_string())?;
+        let source = context.resources().ok_or("Compute has no source envelope; prepare original admitted source mappings before retaining")?.input_source(&input).map_err(|error|error.to_string())?.ok_or("input has no certified immutable source; preserve original mapping provenance and attach its actual same-domain mapping admission before retaining")?;
+        let code = context.native_code().ok_or("Compute has no caller code owner; export sources through the configured plugin bridge")?.retain_for_callback().map_err(|error|error.to_string())?;
         unsafe {
             *out = Box::into_raw(Box::new(OwnedSource {
                 source: source.retain(),
@@ -945,7 +945,7 @@ unsafe extern "C" fn context_has_resources(
         }
         let context = unsafe { &*context.cast::<HostKernelContext>() };
         unsafe {
-            *out = u32::from(context.resources.is_some());
+            *out = u32::from(context.resources().is_some());
         }
         Ok(())
     })
@@ -1003,7 +1003,7 @@ unsafe extern "C" fn context_scope(
         }
         let context = unsafe { &*context.cast::<HostKernelContext>() };
         let slot = unsafe { &*slot }.resolve()?;
-        let resources = context.resources.ok_or("Compute has no native resource envelope; prepare the operation's resources before dispatch")?;
+        let resources = context.resources().ok_or("Compute has no native resource envelope; prepare the operation's resources before dispatch")?;
         let scope = resources.require(slot).map_err(|error| error.to_string())?;
         unsafe {
             *out = (scope as *const ResourceScope).cast();
@@ -1030,11 +1030,11 @@ unsafe extern "C" fn retain_scope(
         }
         let context = unsafe { &*context.cast::<HostKernelContext>() };
         let scope = unsafe { &*value.cast::<ResourceScope>() };
-        let prepared = context.resources.ok_or("Compute has no native resource envelope; prepare operation resources before retaining a scope")?.require(scope.slot()).map_err(|error| error.to_string())?;
+        let prepared = context.resources().ok_or("Compute has no native resource envelope; prepare operation resources before retaining a scope")?.require(scope.slot()).map_err(|error| error.to_string())?;
         if prepared.identity() != scope.identity() {
             return Err("scope does not belong to this Compute envelope; retain the scope returned by this context".into());
         }
-        let code = context.native_code.ok_or("Compute has no caller code owner; use the configured plugin bridge to export native scopes")?.retain_for_callback().map_err(|error| error.to_string())?;
+        let code = context.native_code().ok_or("Compute has no caller code owner; use the configured plugin bridge to export native scopes")?.retain_for_callback().map_err(|error| error.to_string())?;
         unsafe {
             *out = Box::into_raw(Box::new(OwnedScope {
                 scope: scope.clone(),
@@ -1232,8 +1232,7 @@ mod tests {
         ];
         let image = super::super::code::NativeCodeImage::current_process();
         let mut context = HostKernelContext::new(&inputs, &mut []).unwrap();
-        context.resources = Some(&resources);
-        context.native_code = Some(&image);
+        context.bind_host_caller(&image, Some(&resources));
         let raw = (&context as *const HostKernelContext).cast();
         let mut info = empty_source_info();
         let mut retained = ptr::null_mut();
@@ -1406,8 +1405,7 @@ mod tests {
         let resources = ExecutionResources::new(domain.clone(), vec![scope]).unwrap();
         let code = super::super::code::NativeCodeImage::current_process();
         let mut context = HostKernelContext::new(&[], &mut []).unwrap();
-        context.resources = Some(&resources);
-        context.native_code = Some(&code);
+        context.bind_host_caller(&code, Some(&resources));
         let mut api = ptr::null();
         // SAFETY: all callback pointers and initialized ABI structs are live.
         unsafe {

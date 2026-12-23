@@ -271,7 +271,7 @@ fn c_owner_survives_context_and_caller_drop_and_releases_on_another_thread() {
     let inputs = [view(&backing, DataType::Uint8, &[4], &[1], 3)];
     let image = super::super::code::NativeCodeImage::current_process();
     let mut context = HostKernelContext::new(&inputs, &mut []).unwrap();
-    context.native_code = Some(&image);
+    context.bind_host_caller(&image, None);
     let raw = (&context as *const HostKernelContext).cast();
     let mut table = ptr::null();
     let mut retained = ptr::null_mut();
@@ -351,7 +351,7 @@ fn equality_checks_original_owner_and_missing_or_invalid_inputs_fail_closed() {
                 .contains("caller code owner")
         );
         assert!(retained.is_null());
-        context.native_code = Some(&image);
+        context.bind_host_caller(&image, None);
         let raw = (&context as *const HostKernelContext).cast();
         check((API.retain_context_input)(raw, 0, &mut retained));
         let mut same = 9;
@@ -389,7 +389,7 @@ fn equality_checks_original_owner_and_missing_or_invalid_inputs_fail_closed() {
         assert_eq!(Arc::strong_count(&first.0), 1);
         let invalid = [view(&first, DataType::Uint8, &[65], &[1], 0)];
         let mut invalid_context = HostKernelContext::new(&invalid, &mut []).unwrap();
-        invalid_context.native_code = Some(&image);
+        invalid_context.bind_host_caller(&image, None);
         let invalid_raw = (&invalid_context as *const HostKernelContext).cast();
         let mut rejected = std::ptr::NonNull::<NxrtOwnedInputBacking>::dangling().as_ptr();
         assert!(
@@ -464,7 +464,7 @@ fn invalidation_targets_original_owner_even_when_current_geometry_is_invalid() {
     let inputs = [view(&backing, DataType::Uint8, &[4], &[1], 0)];
     let image = super::super::code::NativeCodeImage::current_process();
     let mut context = HostKernelContext::new(&inputs, &mut []).unwrap();
-    context.native_code = Some(&image);
+    context.bind_host_caller(&image, None);
     let raw = (&context as *const HostKernelContext).cast();
     let mut retained = ptr::null_mut();
     // SAFETY: all ABI arguments refer to this fixture's live typed owners.

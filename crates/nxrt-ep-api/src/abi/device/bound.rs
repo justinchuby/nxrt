@@ -1286,7 +1286,7 @@ fn bind_call(
             ),
         },
     };
-    let mut context = HostKernelContext::device(inputs, outputs, Some(scratch));
+    let mut context = state.context(inputs, outputs, Some(scratch));
     context.stream = Some(ComputeStream::Shared(stream.stream.clone()));
     BoundCall {
         state,

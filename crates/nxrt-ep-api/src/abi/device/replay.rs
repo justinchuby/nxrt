@@ -1959,7 +1959,7 @@ impl PreparedDeviceReplay {
                 rejected: false,
             }),
         };
-        let mut context = HostKernelContext::device(bound, outputs, Some(scratch));
+        let mut context = state.context(bound, outputs, Some(scratch));
         context.device_replay = Some(ReplaySubmission {
             stream: 0,
             plan: shared.info.addr(),

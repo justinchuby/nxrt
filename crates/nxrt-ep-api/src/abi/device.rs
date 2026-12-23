@@ -1349,6 +1349,17 @@ struct State {
 }
 
 impl State {
+    fn context(
+        &self,
+        inputs: Vec<Option<HostOrtValue>>,
+        outputs: Vec<HostOrtValue>,
+        scratch: Option<DeviceScratch>,
+    ) -> HostKernelContext<'static> {
+        let mut context = HostKernelContext::device(inputs, outputs, scratch);
+        context.bind_device_caller(&self.shared);
+        context
+    }
+
     fn create(shared: &Arc<PluginKernelShared>) -> Result<Self> {
         let release = shared.release_state.ok_or_else(|| {
             kernel_error("compute info has no ReleaseState; provide same-thread state teardown")
@@ -1755,8 +1766,8 @@ fn submit(
             usize::MAX,
         )),
     });
-    let mut context = HostKernelContext::device(device_inputs, outputs, scratch);
     let state = State::create(shared)?;
+    let mut context = state.context(device_inputs, outputs, scratch);
     context.stream = stream.map(ComputeStream::Owned);
     if !producers.is_empty() {
         let stream = context.stream.as_ref().ok_or_else(|| {
@@ -3130,6 +3141,7 @@ mod tests {
                     name: "unused".into(),
                 }),
                 resource_domain: None,
+                device_resources: None,
                 scratch_peak: Default::default(),
                 input_bindings: super::super::host::CompiledInputBindings::default(),
                 context_scratch: Mutex::new(Vec::new()),

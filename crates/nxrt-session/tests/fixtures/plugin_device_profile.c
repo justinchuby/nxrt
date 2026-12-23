@@ -23,6 +23,9 @@ void fixture_build_stats(size_t *counts) {
     counts[2] = compile_calls;
 }
 static bool fail_deferred_compile;
+static bool require_scope;
+static uint64_t seen_scope;
+uint64_t fixture_scope_identity(void) { return seen_scope; }
 
 size_t fixture_staged_compute_calls(void) { return staged_compute_calls; }
 static size_t resident_calls;
@@ -218,6 +221,31 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         return NULL;
     }
     if (mode == 20) {
+        if (require_scope) {
+            const void *capability;
+            CHECK(api->GetExecutionProviderApi("nxrt", NXRT_RESOURCE_API_VERSION, &capability));
+            const NxrtResourceApi *resources = capability;
+            if (!resources || resources->version != NXRT_RESOURCE_API_VERSION ||
+                resources->struct_size < sizeof(*resources))
+                return api->CreateStatus(ORT_FAIL, "scoped fixture needs the complete resource API v1");
+            uint32_t present = 0;
+            CHECK(resources->context_has_resources(context, &present));
+            if (!present) return api->CreateStatus(ORT_FAIL, "missing prepared Device resources");
+            NxrtResourceSlot slot = { .struct_size = sizeof(slot), .device_kind = NXRT_DEVICE_CPU,
+                                      .resource_class = NXRT_RESOURCE_SESSION_WORKSPACE };
+            memset(slot.binding, 23, sizeof(slot.binding));
+            const NxrtScope *scope;
+            CHECK(resources->context_scope(context, &slot, &scope));
+            NxrtScopeInfo details = { .struct_size = sizeof(details) };
+            CHECK(resources->scope_info(scope, &details));
+            if (details.funded_bytes != 64 || !details.native_handle ||
+                *(const uint8_t *)details.native_handle != 7)
+                return api->CreateStatus(ORT_FAIL, "expected the original 64-byte fixture arena");
+            NxrtOwnedScope *retained;
+            CHECK(resources->retain_scope(context, scope, &retained));
+            CHECK(resources->release_scope(retained));
+            seen_scope = details.identity;
+        }
         const OrtValue *input;
         const void *x;
         void *stream, *y;
