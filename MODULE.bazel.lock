@@ -457,7 +457,7 @@
   "facts": {
     "@@rules_rust+//crate_universe:extensions.bzl%crate": {
       "crates": {
-        "checksum": "8b85f545c0384e3f86dd05c77ae3bc669ce5d54814757a6616cd18c7d96a0c93",
+        "checksum": "73d48565e5f0696d76613d7c530bc2ef4bfecc30aec7dc2781b21ef1f46ce940",
         "crates": {
           "adler2 2.0.1": "{\"common_attrs\":{\"edition\":\"2021\"},\"license\":\"0BSD OR MIT OR Apache-2.0\",\"repository\":{\"Http\":{\"sha256\":\"320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa\",\"url\":\"https://static.crates.io/crates/adler2/2.0.1/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"adler2\",\"crate_root\":\"src/lib.rs\"}}]}",
           "ahash 0.8.15": "{\"build_script_attrs\":{\"deps\":[{\"id\":\"version_check 0.9.5\",\"target\":\"version_check\"}]},\"common_attrs\":{\"crate_features\":[\"default\",\"getrandom\",\"runtime-rng\",\"serde\",\"std\"],\"deps\":{\"common\":[{\"id\":\"cfg-if 1.0.5\",\"target\":\"cfg_if\"},{\"id\":\"getrandom 0.4.3\",\"target\":\"getrandom\"},{\"id\":\"serde 1.0.230\",\"target\":\"serde\"},{\"id\":\"zerocopy 0.8.66\",\"target\":\"zerocopy\"}],\"selects\":{\"cfg(not(all(target_arch = \\\"arm\\\", target_os = \\\"none\\\")))\":[{\"id\":\"once_cell 1.21.4\",\"target\":\"once_cell\"}]}},\"edition\":\"2018\",\"extra_deps\":[\":build_script_build\"]},\"license\":\"MIT OR Apache-2.0\",\"repository\":{\"Http\":{\"sha256\":\"3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519\",\"url\":\"https://static.crates.io/crates/ahash/0.8.15/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"ahash\",\"crate_root\":\"src/lib.rs\"}},{\"BuildScript\":{\"crate_name\":\"build_script_build\",\"crate_root\":\"build.rs\"}}]}",
@@ -788,7 +788,7 @@
           "once_cell 1.21.4": "{\"common_attrs\":{\"crate_features\":[\"alloc\",\"default\",\"race\",\"std\"],\"edition\":\"2021\"},\"license\":\"MIT OR Apache-2.0\",\"repository\":{\"Http\":{\"sha256\":\"9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50\",\"url\":\"https://static.crates.io/crates/once_cell/1.21.4/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"once_cell\",\"crate_root\":\"src/lib.rs\"}}]}",
           "once_cell_polyfill 1.70.2": "{\"common_attrs\":{\"crate_features\":[\"default\"],\"edition\":\"2021\"},\"license\":\"MIT OR Apache-2.0\",\"repository\":{\"Http\":{\"sha256\":\"384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe\",\"url\":\"https://static.crates.io/crates/once_cell_polyfill/1.70.2/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"once_cell_polyfill\",\"crate_root\":\"src/lib.rs\"}}]}",
           "onnx-gguf-importer 0.1.0-dev.9": "{\"common_attrs\":{\"deps\":[{\"id\":\"serde 1.0.230\",\"target\":\"serde\"},{\"id\":\"serde_json 1.0.157\",\"target\":\"serde_json\"}],\"deps_dev\":[{\"id\":\"half 2.7.1\",\"target\":\"half\"},{\"id\":\"tempfile 3.27.0\",\"target\":\"tempfile\"}],\"edition\":\"2024\"},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"Library\":{\"crate_name\":\"onnx_gguf_importer\",\"crate_root\":\"src/lib.rs\"}}]}",
-          "onnx-model-package 0.1.0-dev.9": "{\"common_attrs\":{\"deps\":[{\"id\":\"indexmap 2.14.2\",\"target\":\"indexmap\"},{\"id\":\"serde 1.0.230\",\"target\":\"serde\"},{\"id\":\"serde_json 1.0.157\",\"target\":\"serde_json\"},{\"id\":\"thiserror 2.0.21\",\"target\":\"thiserror\"}],\"edition\":\"2024\"},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"Library\":{\"crate_name\":\"onnx_model_package\",\"crate_root\":\"src/lib.rs\"}}]}",
+          "onnx-model-package 0.1.0-dev.9": "{\"common_attrs\":{\"deps\":[{\"id\":\"indexmap 2.14.2\",\"target\":\"indexmap\"},{\"id\":\"serde 1.0.230\",\"target\":\"serde\"},{\"id\":\"serde_json 1.0.157\",\"target\":\"serde_json\"},{\"id\":\"thiserror 2.0.21\",\"target\":\"thiserror\"},{\"id\":\"zip 9.8.2\",\"target\":\"zip\"}],\"edition\":\"2024\"},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"Library\":{\"crate_name\":\"onnx_model_package\",\"crate_root\":\"src/lib.rs\"}}]}",
           "onnx-std 0.1.0-dev.9": "{\"common_attrs\":{\"deps\":[{\"id\":\"half 2.7.1\",\"target\":\"half\"},{\"id\":\"prost 0.13.5\",\"target\":\"prost\"},{\"id\":\"prost-reflect 0.14.7\",\"target\":\"prost_reflect\"},{\"id\":\"serde 1.0.230\",\"target\":\"serde\"},{\"id\":\"serde_json 1.0.157\",\"target\":\"serde_json\"},{\"id\":\"serde_yaml 0.9.34+deprecated\",\"target\":\"serde_yaml\"},{\"id\":\"thiserror 2.0.21\",\"target\":\"thiserror\"}],\"edition\":\"2024\"},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"Library\":{\"crate_name\":\"onnx_std\",\"crate_root\":\"src/lib.rs\"}}]}",
           "onnx-std-python 0.1.0-dev.9": "{\"build_script_attrs\":{\"link_deps\":[{\"id\":\"pyo3 0.29.0\",\"target\":\"pyo3\"}]},\"common_attrs\":{\"crate_features\":[\"default\"],\"deps\":[{\"id\":\"pyo3 0.29.0\",\"target\":\"pyo3\"}],\"edition\":\"2024\",\"extra_deps\":[\":build_script_build\"]},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"BuildScript\":{\"crate_name\":\"build_script_build\",\"crate_root\":\"build.rs\"}}]}",
           "onnx-torch-importer 0.1.0-dev.9": "{\"common_attrs\":{\"deps\":[{\"id\":\"flate2 1.1.11\",\"target\":\"flate2\"},{\"id\":\"half 2.7.1\",\"target\":\"half\"},{\"id\":\"serde 1.0.230\",\"target\":\"serde\"},{\"id\":\"serde_json 1.0.157\",\"target\":\"serde_json\"},{\"id\":\"thiserror 2.0.21\",\"target\":\"thiserror\"}],\"deps_dev\":[{\"id\":\"zip 9.8.2\",\"target\":\"zip\"}],\"edition\":\"2024\"},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"Library\":{\"crate_name\":\"onnx_torch_importer\",\"crate_root\":\"src/lib.rs\"}}]}",
@@ -1175,7 +1175,8 @@
           "\"tracing 0.1.44\"",
           "\"tracing-subscriber 0.3.23\"",
           "\"unicode-normalization 0.1.25\"",
-          "\"windows-sys 0.61.2\""
+          "\"windows-sys 0.61.2\"",
+          "\"zip 9.8.2\""
         ],
         "direct_dev_deps": [
           "\"bstr 1.14.0\"",
@@ -1197,8 +1198,7 @@
           "\"similar-asserts 1.7.0\"",
           "\"tokenizers 0.23.2\"",
           "\"tower 0.5.3\"",
-          "\"unicode-width 0.2.3\"",
-          "\"zip 9.8.2\""
+          "\"unicode-width 0.2.3\""
         ],
         "inputs": {
           "cargo_bazel_version": "\"0.18.0\"",
@@ -1206,7 +1206,7 @@
           "cargo_lock": "\"sha256:c2f70350665af52355d9a756d51f83843ed612beab3a1ad25d93e1167b64dcfe\"",
           "direct_packages": "\"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\"",
           "manifests": "\"sha256:c450e407924bd457a24b1dc55b058b965bf74762f82b21ffe8d1c658ba57638d\"",
-          "resolution": "\"sha256:cd877cb2473d1028025a12a71e6834ef751b7f4e24023b4021c5541c84070256\"",
+          "resolution": "\"sha256:0ebf8ae28888f381c1cb6ea2c3e58e814422b443ad382672f30e402746081a27\"",
           "resolver_version": "\"2\"",
           "rustc_cfgs": "\"sha256:956e1dcbff0ede81a69d0ef23db2edbfb34a6cba8cdc0413ba232f34bc1a64f3\"",
           "rustc_release": "\"1.100.1\"",

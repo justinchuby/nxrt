@@ -1,6 +1,6 @@
 # Model Package Support — Design Proposal
 
-> **Status:** Proposal for review; no implementation is implied by this document.
+> **Status:** Section 3.1 records the implemented storage API. The archive loader, CLI and distribution workflows below are proposals.
 >
 > **Scope:** A package format and loading/tooling design for the pure-Rust ONNX
 > runtime (`nxrt`) and the generation engine. The compatibility target is the
@@ -256,7 +256,7 @@ surface added earlier.
 | Shared assets | **Adopt `sha256:` URIs and canonical directory hashing.** |
 | Consumer extension | Add `executor_info["nxrt"]`; also read compatible fields from `"ort"` where safe. |
 | GenAI convention | Native per-variant `inference_metadata` and shared tokenizer assets; no foreign configuration fallback. |
-| Single-file distribution | **Diverge additively:** define an optional `.nxpkg` transport archive which extracts to the canonical directory form before loading. |
+| Single-file distribution | **Diverge additively:** use the same package tree in a seekable ZIP archive with optional ZIP64 extensions. |
 | Variant policy | Start ORT-compatible, but rank across the user's full ordered EP preference list rather than only its first entry. |
 | Compiled artifacts | **nxrt decision:** Preserve `EPContext` as the executable interchange, motivated by the existing ORT ecosystem and our existing EPContext support; package metadata inventories and validates it but does not invent a second compiled-graph format. |
 
@@ -264,22 +264,51 @@ surface added earlier.
 
 ### 3.1 Two representations
 
-1. **Canonical package directory** — ORT-compatible, directly loadable, and the
-   only representation from which weights/context binaries are memory-mapped.
-   Recommended suffix: `.ortpackage/` for cross-runtime packages or
-   `.nxpackage/` for nxrt-specific packages.
-2. **Optional `.nxpkg` transport archive** — one deterministic ZIP64 file for
-   upload/download and registry distribution. It contains the canonical package
-   directory contents at archive root. nxrt validates and extracts it into a
-   content-addressed cache, then loads the extracted directory.
+1. **Directory** with ordinary files, suitable for ORT-compatible packages.
+2. **Single file** with the same relative paths at the root of a ZIP archive.
+   Use ZIP64 for large sizes, offsets or entry counts. The suffix is `.nxpkg`.
 
-The archive is an envelope, not a second manifest schema. Direct execution from
-compressed members is forbidden because it defeats stable paths and zero-copy
-weight `mmap`. Archive authoring uses sorted POSIX paths, normalized permissions,
-zeroed timestamps, no symlinks, and stored (uncompressed) entries for already
-compressed or mmap-critical large weight/context files. Extraction rejects
-absolute paths, `..`, duplicate normalized paths, special files, and configured
-size/entry-count limits.
+**Implemented storage API** in [onnx-model-package](../../crates/onnx-model-package/src/archive.rs).
+`PackageArchive::open` indexes a stable seekable source. It checks central and
+local records and rejects overlapping payloads. The initial profile accepts
+regular files with portable ASCII paths, STORE and DEFLATE. It excludes
+directory records, encryption, data descriptors, split disks, ZIP64 extensible
+sectors and ambiguous comments. Default limits allow 131,072 entries, 64 MiB
+of central directory, 128 MiB of local headers and 64 MiB of declared DEFLATE
+output in total. These budgets are independent of stored weight size.
+
+`PackageWriter` streams files in strictly increasing path order to an empty
+seekable sink. It uses STORE, fixed ZIP timestamps, 0644 permissions and
+4 KiB payload alignment. Publish only after successful finalization. Consumers
+must handle other alignments, including OS pages larger than 4 KiB.
+
+**Integrity and access cost.** Opening checks structure. A bounded `read`
+decodes one complete member and checks its size and CRC. `verify` streams a
+member and `verify_all` checks every member. CRC cannot establish publisher
+trust. Both `stored_range_unverified` and `read_range_unverified` bypass CRC.
+For untrusted content verify the referenced artifact against a trusted digest
+or authenticate the requested chunks first. Keep the verified source immutable
+and pinned throughout use. Executable artifacts still require host approval.
+
+The [Rust counting test](../../crates/onnx-model-package/src/archive/tests.rs)
+uses the existing directory manifest compressed with DEFLATE, two 8 MiB
+weights and a forced ZIP64 local header. For a 64-byte request at offset
+4,000,001, the directory equivalent is a seek and 64 bytes of file data.
+With zip 9.8.2 the archive reader read 1,068 bytes in tail reads (including
+read-ahead), 354 in directory reads and 144 in local headers. The subsequent
+request read exactly 64 bytes and invalid spans read zero. The unrelated
+weight was untouched. Full extraction would write 16 MiB of weights plus
+the manifest. These are logical I/O counts for this fixture. OS paging,
+verification and device transfers have separate costs. A separate 65,536-entry
+test exercises ZIP64 counts. To run the large-file interoperability test
+with Python 3 and over 4 GiB free, use
+`cargo test -p onnx-model-package zip64_large_payload -- --ignored`.
+
+**Proposed loader.** Map selected STORE bytes directly from the pinned backing
+file. Check graph-relative external data within the member before translating
+its offset. Decode small compressed assets within a caller limit. Materialize
+only selected files for path-only consumers and retain their cache leases.
+The storage API alone does not enable execution from ZIP.
 
 ### 3.2 Example directory
 
@@ -595,7 +624,7 @@ Proposed pipeline:
 
 ```text
 probe input
-  → open/extract package
+  → open directory or index archive
   → parse + validate schema/paths
   → enumerate local EP/device capabilities
   → rank compatible variants
@@ -613,10 +642,9 @@ at least as long as `WeightStore` and all external EPContext mappings. This is
 the Rust equivalent of PR #2255 capturing `OrtModelPackageContext` in a resolver
 closure.
 
-The package resolver runs before loader path joins. Resolved files are then
-passed to the existing loader as canonical paths. `WeightStore` continues to
-map the actual extracted/installed file; no weight bytes are copied into a
-package-owned buffer.
+Resolve external references within the selected package before handing the
+loader a bounded file region or an owned small asset. The weight store retains
+the source lease and maps the selected region.
 
 ### 4.5 Generation-engine loading
 
@@ -950,7 +978,7 @@ not publisher authenticity.
 |---|---|---|
 | MP-1 | ORT package schema 1.x is the base format. | Maximum interoperability; avoids a competing manifest. |
 | MP-2 | Canonical executable form is a directory. | ORT compatibility, stable relative paths, and weight/context `mmap`. |
-| MP-3 | `.nxpkg` is an optional deterministic transport archive extracted before load. | Meets single-file distribution without sacrificing mmap or pretending ORT accepts archives. |
+| MP-3 | `.nxpkg` is an optional seekable ZIP archive with ZIP64 as needed. | Meets single-file distribution without sacrificing mmap or pretending ORT accepts archives. |
 | MP-4 | Use `executor_info["nxrt"]`, with safe `"ort"` compatibility reads. | The ORT schema explicitly delegates consumer payloads by namespace. |
 | MP-5 | nxrt uses EPContext as its only compiled-graph interchange. | Existing ORT ecosystem and existing repository implementation; no duplicate compiled format. |
 | MP-6 | Generic fallback is a separate variant. | Deterministic selection, inspection, minimal-build analysis, and no hidden graph switch. |
@@ -991,8 +1019,8 @@ not publisher authenticity.
 
 ### Phase 3 — transport and distribution
 
-- Deterministic `.nxpkg` ZIP64 envelope.
-- Atomic content-addressed extraction cache and leases.
+- Integrate the deterministic `.nxpkg` writer and reader with distribution tools.
+- Atomic materialization and leases for selected path-only assets.
 - Python authoring/inspection APIs.
 - Optional detached signatures and registry integration.
 
@@ -1005,8 +1033,7 @@ not publisher authenticity.
 
 ## 10. Open questions for review
 
-1. **Archive scope:** Is `.nxpkg` required in the first implementation, or is an
-   ORT-compatible package directory sufficient for MVP?
+1. **Archive scope:** Which path-only integrations require materialization?
 2. **Schema ownership:** Should `executor_info["nxrt"]` be published as a
    standalone JSON Schema immediately, or remain experimental until one real
    CUDA/Metal compiled package exists?
@@ -1025,8 +1052,7 @@ not publisher authenticity.
 8. **GenAI components:** Should the first engine MVP support only the upstream
    single `model` component convention, deferring native multi-component
    pipelines?
-9. **Extension naming:** Use `.nxpkg`, `.ortpackage.zip`, or no standard archive
-   suffix until registry requirements are known?
+9. **Portable names:** When should the initial profile support Unicode paths?
 10. **`ModelFormat` return type:** Extend `LoadOptions` as proposed, or introduce
     a general `ModelArtifact` enum so multi-component formats are first-class?
 

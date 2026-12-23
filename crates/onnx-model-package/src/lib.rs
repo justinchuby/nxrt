@@ -1,4 +1,6 @@
-//! ORT model-package directory parsing, variant selection, and path resolution.
+//! Model-package directories, ZIP storage, variant selection, and path resolution.
+
+pub mod archive;
 
 mod prepared;
 pub use prepared::{PreparedArtifact, PreparedSelection, PreparedTarget};
