@@ -5,7 +5,7 @@ use nxrt_ep_api::{
     EpError,
     state_region::{KvRowDispatch, KvRowReader, KvRowWriter},
 };
-use nxrt_ir::state::KvRowRegion;
+use nxrt_ir::state::{BoundKvRows, KvRowRegion};
 use nxrt_kv::{
     KvCacheOps, KvDType, KvError, KvKind, LayerKv, LayerKvDType, PagedKvCache, SequenceId,
 };
@@ -14,7 +14,8 @@ use std::cell::Cell;
 
 mod versions;
 pub use versions::{
-    PagedHistory, PagedKvSession, PagedKvStore, PagedStepResult, PagedStoreBusy, PendingPagedStep,
+    BoundPagedBatch, PagedChunk, PagedChunkOutcome, PagedHistory, PagedKvSession, PagedKvStore,
+    PagedStepResult, PagedStoreBusy, PendingPagedChunk, PendingPagedStep,
 };
 
 pub struct PagedKvStep {
@@ -63,15 +64,21 @@ impl PagedKvStep {
             .bind(p, h, d, inputs)
             .map_err(anyhow::Error::msg)?;
         cache.validate_attention_cut(parent, p, 0, 0)?;
-        let child = cache.fork(parent, p)?;
-        let mut candidate = Candidate {
-            cache,
-            child: Some(child),
-            bytes_read: Cell::new(0),
-        };
-        let contexts = self
-            .program
-            .dispatch(KvRowDispatch::new(&rows, &mut candidate))
+        let mut candidate = Candidate::fork(cache, parent, p)?;
+        let contexts = self.dispatch(&rows, &mut candidate)?;
+        Ok(StagedKvStep {
+            candidate,
+            contexts,
+        })
+    }
+
+    fn dispatch(
+        &self,
+        rows: &BoundKvRows<'_>,
+        candidate: &mut Candidate<'_>,
+    ) -> Result<Vec<Vec<f32>>> {
+        self.program
+            .dispatch(KvRowDispatch::new(rows, candidate))
             .map_err(|e| match e {
                 // Keep the typed cache error available to pressure/retry policy.
                 SessionError::StateProvider {
@@ -83,11 +90,7 @@ impl PagedKvStep {
                         .context(format!("{operation} on {provider}"))
                 }
                 other => anyhow::Error::new(other),
-            })?;
-        Ok(StagedKvStep {
-            candidate,
-            contexts,
-        })
+            })
     }
 }
 
@@ -99,7 +102,20 @@ struct Candidate<'a> {
     bytes_read: Cell<usize>,
 }
 
-impl Candidate<'_> {
+impl<'a> Candidate<'a> {
+    fn fork(cache: &'a mut PagedKvCache, parent: SequenceId, prefix: usize) -> Result<Self> {
+        let child = cache.fork(parent, prefix)?;
+        Ok(Self {
+            cache,
+            child: Some(child),
+            bytes_read: Cell::new(0),
+        })
+    }
+
+    fn commit(mut self) -> SequenceId {
+        self.child.take().expect("private live candidate")
+    }
+
     fn sequence(&self) -> SequenceId {
         self.child.expect("private live candidate")
     }
@@ -172,7 +188,7 @@ impl StagedKvStep<'_> {
     }
     /// Transfer ownership of the successor to the caller. The caller
     /// explicitly retires the parent when all consumers have finished.
-    pub fn commit(mut self) -> SequenceId {
-        self.candidate.child.take().expect("private live candidate")
+    pub fn commit(self) -> SequenceId {
+        self.candidate.commit()
     }
 }
