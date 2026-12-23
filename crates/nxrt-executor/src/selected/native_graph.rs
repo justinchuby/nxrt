@@ -34,6 +34,7 @@ struct BodyOutputContract {
     storage: TensorBodyOutputStorage,
     selected_host_region: bool,
     owns_random: bool,
+    whole_caller_bound_region: bool,
 }
 
 struct HostProgramBuild<'a> {
@@ -66,6 +67,10 @@ impl BodyOutputContract {
             storage: request.output_storage,
             selected_host_region,
             owns_random,
+            whole_caller_bound_region: selected_host_region
+                && request.output_storage == TensorBodyOutputStorage::CallerProvided
+                && request.scope == GraphKernelScope::Unscoped
+                && request.nodes.len() == request.graph.num_nodes(),
         }
     }
 
@@ -75,6 +80,10 @@ impl BodyOutputContract {
 
     fn is_selected_owned(self) -> bool {
         self.selected_host_region && self.storage == TensorBodyOutputStorage::KernelOwned
+    }
+
+    fn allows_private_bodies(self) -> bool {
+        self.is_selected_owned() || self.whole_caller_bound_region
     }
 }
 impl Default for NativeGraphCompiler {
@@ -490,6 +499,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
                     storage: TensorBodyOutputStorage::KernelOwned,
                     selected_host_region: false,
                     owns_random: false,
+                    whole_caller_bound_region: false,
                 },
                 label: &format!("native graph node #{}", request.node.id().0),
                 resources: request.execution_resources,
@@ -1040,7 +1050,7 @@ impl NativeGraphCompiler {
                 provider.name()
             )));
         }
-        if !output.is_selected_owned()
+        if !output.allows_private_bodies()
             && (!graph.subgraphs().is_empty()
                 || graph
                     .nodes()
@@ -1066,6 +1076,19 @@ impl NativeGraphCompiler {
             TensorProgramPolicy::StraightLine
         };
         Self::validate_tensor_program(graph, policy).map_err(&decline)?;
+        if output.whole_caller_bound_region
+            && policy == TensorProgramPolicy::ControlFlow
+            && graph.inputs().iter().any(|&id| {
+                graph
+                    .value(id)
+                    .tensor_shape()
+                    .is_none_or(|shape| shape.iter().any(|dim| !dim.is_static()))
+            })
+        {
+            return Err(decline(
+                "whole caller-bound Host control flow requires fixed input shapes; specialize the boundary or use kernel-owned Host outputs".into(),
+            ));
+        }
         if policy == TensorProgramPolicy::PrivateContainers {
             Self::check_managed_ports(
                 graph,
@@ -1396,7 +1419,7 @@ impl NativeGraphCompiler {
             &self.load_limits,
             FixedHostGraphPolicy {
                 pass_context,
-                tensor_only_children: output.is_selected_owned(),
+                tensor_only_children: output.allows_private_bodies(),
             },
         )
         .map_err(|error| EpError::KernelFailed(format!("compile {context}: {error}")))?;
@@ -1410,7 +1433,7 @@ impl NativeGraphCompiler {
                 "{context} optimization changed the ordered ports; keep the original selected region boundary"
             )));
         }
-        if output.is_selected_owned()
+        if output.allows_private_bodies()
             && !admitted_control_flow
             && !executor.graph.subgraphs().is_empty()
         {

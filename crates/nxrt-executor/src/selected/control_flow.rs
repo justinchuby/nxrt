@@ -1125,28 +1125,29 @@ impl Executor {
         // nothing but its own constants/initializers and are therefore invariant
         // across decode steps) AND those outputs are still resident in their
         // persistent buffers, re-running the branch is pure waste — skip it. The
-        // downstream captured segment reads the unchanged buffers correctly. A
-        // branch that reads loop-varying outer values is never memoized, so a
-        // stale output is impossible.
-        if self.if_last_predicate.get(&node.id()) == Some(&cond)
-            && node
-                .outputs()
-                .iter()
-                .flatten()
-                .all(|v| resolved.contains_key(v))
+        // downstream captured segment reads the unchanged buffers correctly.
+        // A caller-owned destination is only a loan, not resident branch
+        // output: it must be written even if the predicate did not change.
+        let owns_outputs = node
+            .output_values()
+            .all(|value| !external.outputs.contains_key(&value));
+        if owns_outputs
+            && self.if_last_predicate.get(&node.id()) == Some(&cond)
+            && node.output_values().all(|v| resolved.contains_key(&v))
         {
             return Ok(());
         }
+        self.if_last_predicate.remove(&node.id());
 
         let attr_key = if cond { "then_branch" } else { "else_branch" };
         // A branch with outer captures may depend on values that change between
         // steps, so its output is not loop-invariant and must never be memoized.
-        let taken_branch_is_invariant = self
-            .graph
-            .subgraphs()
-            .get(&(node.id(), attr_key.into()))
-            .map(|body| body.required_outer_names().is_empty())
-            .unwrap_or(false);
+        let can_memoize_branch = owns_outputs
+            && self
+                .graph
+                .subgraphs()
+                .get(&(node.id(), attr_key.into()))
+                .is_some_and(|body| body.required_outer_names().is_empty());
         let prepared = {
             let _s = phase_span!("execif.prepare_subgraph");
             self.prepare_subgraph(node.id(), attr_key, resolved, outer_scope, external)?
@@ -1177,12 +1178,8 @@ impl Executor {
                 self.store_output_tensor(vid, t, resolved, external)?;
             }
         }
-        // Only enable future skips when the taken branch is loop-invariant.
-        // Otherwise drop any stale memo so this `If` always re-runs.
-        if taken_branch_is_invariant {
+        if can_memoize_branch {
             self.if_last_predicate.insert(node.id(), cond);
-        } else {
-            self.if_last_predicate.remove(&node.id());
         }
         Ok(())
     }

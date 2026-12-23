@@ -3743,6 +3743,124 @@ fn selected_linked_cpu_preserves_kernel_owned_mode_when_shape_resolution_succeed
     }
 }
 
+fn fixed_private_if_graph() -> Graph {
+    let mut graph = build_chain(&["Relu"]);
+    graph.set_opset_import("", 11);
+    let captured = graph.outputs()[0];
+    graph.value_mut(captured).set_name(Some("captured".into()));
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    let output = graph.create_named_value("output", DataType::Float32, static_shape([4]));
+    graph.add_input(condition);
+    graph.set_outputs(vec![output]);
+    let owner = graph.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![output],
+    ));
+    for (name, op) in [("then_branch", "Identity"), ("else_branch", "Neg")] {
+        let mut body = Graph::new();
+        let capture = body.create_named_value("captured", DataType::Float32, static_shape([4]));
+        let result = body.create_named_value("result", DataType::Float32, static_shape([4]));
+        let expanded = body.create_named_value("expanded", DataType::Float32, static_shape([4, 1]));
+        let squeezed = body.create_named_value("squeezed", DataType::Float32, static_shape([4]));
+        for (op, from, to) in [
+            ("Unsqueeze", capture, expanded),
+            ("Squeeze", expanded, squeezed),
+        ] {
+            let mut node = Node::new(NodeId(0), op, vec![Some(from)], vec![to]);
+            node.attributes
+                .insert("axes".into(), Attribute::Ints(vec![1]));
+            body.insert_node(node);
+        }
+        body.insert_node(Node::new(NodeId(0), op, vec![Some(squeezed)], vec![result]));
+        body.add_output(result);
+        graph.set_subgraph(owner, name, body);
+    }
+    graph
+}
+
+#[test]
+fn exclusive_host_cover_keeps_fixed_control_flow_private() {
+    let graph = fixed_private_if_graph();
+    let weights = weights();
+    let slots = crate::ExecutionProviderOrder::new(Arc::new(AcceleratorEp::new(vec![])))
+        .then(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()));
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights)
+        .execution_providers(slots)
+        .placement_control(PlacementControl::new().require_exclusive(EpId(1)))
+        .build()
+        .unwrap();
+    let plan = session.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(plan.partitions.len(), 1);
+    assert_eq!(plan.partitions[0].ep, EpId(1));
+    assert_eq!(plan.partitions[0].nodes, graph.topological_order().unwrap());
+    assert!(plan.transfers.is_empty());
+    let source = plan.legalized_graph.as_deref().unwrap();
+    assert_eq!(source.opset_import(""), Some(11));
+    assert!(source.subgraphs().values().all(|body| {
+        body.nodes().values().any(|node| {
+            node.op_type == "Unsqueeze"
+                && node.inputs().len() == 1
+                && node.attributes.contains_key("axes")
+        })
+    }));
+
+    let mut retained_output = None;
+    for (take_then, values) in [
+        (true, [-2., 3., -7., 8.]),
+        (true, [2., -3., 7., -8.]),
+        (false, [4., -1., 5., -9.]),
+        (true, [-3., 2., 9., 7.]),
+    ] {
+        let condition = Tensor::from_raw(DataType::Bool, vec![], &[u8::from(take_then)]).unwrap();
+        let x = Tensor::from_f32(&[4], &values).unwrap();
+        let inputs = [("condition", &condition), ("x", &x)];
+        let actual = session.run(&inputs).unwrap();
+        assert_byte_identical(&actual, &reference(&graph, &inputs));
+        if retained_output.is_none() {
+            retained_output = actual.into_iter().next();
+        }
+    }
+    assert_eq!(retained_output.unwrap().to_vec_f32(), [0., 3., 0., 8.]);
+}
+
+#[test]
+fn caller_bound_host_offers_decline_partial_or_stateful_control_flow() {
+    let mut graph = fixed_private_if_graph();
+    let nodes = graph.topological_order().unwrap();
+    let weights = weights();
+    let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let offers = SourceRegionClaim::query_with_retained_regions(
+        cpu.as_ref(),
+        &graph,
+        &resolver,
+        None,
+        &[&nodes[..1]],
+    )
+    .unwrap();
+    assert!(
+        offers
+            .iter()
+            .all(|offer| !offer.node_ids.contains(&nodes[1]))
+    );
+
+    let mut body = graph.subgraphs()[&(nodes[1], "then_branch".into())].clone();
+    let output = body.outputs()[0];
+    let result = body.value(output).producer().unwrap();
+    body.node_mut(result).set_op_type("RandomUniformLike");
+    graph.set_subgraph(nodes[1], "then_branch", body);
+    let offers = SourceRegionClaim::query(cpu.as_ref(), &graph, &resolver, None).unwrap();
+    assert!(
+        offers
+            .iter()
+            .all(|offer| !offer.node_ids.contains(&nodes[1]))
+    );
+}
+
 #[test]
 fn selected_linked_cpu_compiles_control_flow_with_private_legacy_bodies() {
     let weights = weights();

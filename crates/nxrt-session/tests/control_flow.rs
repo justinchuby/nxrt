@@ -6,11 +6,15 @@
 //! runs the model through the public [`InferenceSession`] surface and checks the
 //! numeric result against a reference computed here in the test.
 
+use std::sync::Arc;
+
+use nxrt_ep_api::EpId;
 use nxrt_ir::{
     Attribute, DataType, Dim, Graph, Node, NodeId, Shape, TensorData, ValueId, WeightRef,
     static_shape,
 };
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_loader::WeightStore;
+use nxrt_session::{InferenceSession, PlacementControl, Tensor};
 
 // --- construction helpers ---------------------------------------------------
 
@@ -108,6 +112,29 @@ fn new_parent_at_opset(opset: u64) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import(String::new(), opset);
     g
+}
+
+fn run_exclusive_host_region(graph: Graph, inputs: &[(&str, &Tensor)]) -> Vec<Tensor> {
+    let weights = Arc::new(WeightStore::new());
+    let provider =
+        nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                Default::default(),
+            )));
+    let num_nodes = graph.num_nodes();
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_provider(Arc::new(provider))
+        .placement_control(PlacementControl::new().require_exclusive(EpId(0)))
+        .build()
+        .expect("one exact Host region can keep the control-flow body private");
+    let plan = session.heterogeneous_plan().expect("compiled Host plan");
+    assert_eq!(plan.partitions.len(), 1);
+    assert_eq!(plan.partitions[0].nodes.len(), num_nodes);
+    assert!(plan.transfers.is_empty());
+    session.run(inputs).expect("run caller-bound Host region")
 }
 
 // --- If ---------------------------------------------------------------------
@@ -667,7 +694,7 @@ fn loop_fixed_trip_count_accumulates_and_stacks_scan_outputs() {
     g.add_output(acc_final);
     g.add_output(scan);
 
-    let mut session = InferenceSession::from_graph(g).expect("build session");
+    let mut session = InferenceSession::from_graph(g.clone()).expect("build session");
     let outs = session.run(&[]).expect("run");
     assert_eq!(outs.len(), 2);
     // acc after each iter: 0, 1, 3, 6  → final 6.
@@ -677,6 +704,11 @@ fn loop_fixed_trip_count_accumulates_and_stacks_scan_outputs() {
     assert_eq!(outs[1].to_vec_f32(), vec![0.0, 1.0, 3.0, 6.0]);
     assert_eq!(session.control_flow_stats().subgraph_builds, 1);
     assert_eq!(session.control_flow_stats().subgraph_runs, n as u64);
+
+    let compiled = run_exclusive_host_region(g, &[]);
+    assert_eq!(compiled[0].to_vec_f32(), vec![6.0]);
+    assert_eq!(compiled[1].shape, vec![n as usize]);
+    assert_eq!(compiled[1].to_vec_f32(), vec![0.0, 1.0, 3.0, 6.0]);
 }
 
 /// Loop body decrementing a counter and driving `cond_out` from it via a
@@ -1118,13 +1150,18 @@ fn scan_cumulative_sum_supports_opsets_9_11_16() {
         g.add_output(s_final);
         g.add_output(y);
 
-        let mut session = InferenceSession::from_graph(g).expect("build session");
+        let mut session = InferenceSession::from_graph(g.clone()).expect("build session");
         let x = Tensor::from_f32(&[4], &[1.0, 2.0, 3.0, 4.0]).unwrap();
         let outputs = session.run(&[("X", &x)]).expect("run");
         assert_eq!(outputs[0].to_vec_f32(), vec![10.0], "opset {opset}");
         assert_eq!(outputs[1].to_vec_f32(), vec![1.0, 3.0, 6.0, 10.0]);
         assert_eq!(session.control_flow_stats().subgraph_builds, 1);
         assert_eq!(session.control_flow_stats().subgraph_runs, 4);
+
+        let compiled = run_exclusive_host_region(g, &[("X", &x)]);
+        assert_eq!(compiled[0].to_vec_f32(), vec![10.0], "opset {opset}");
+        assert_eq!(compiled[1].shape, [4]);
+        assert_eq!(compiled[1].to_vec_f32(), vec![1.0, 3.0, 6.0, 10.0]);
     }
 }
 

@@ -487,6 +487,10 @@ pub(crate) fn validate_device_source(
 
 fn validate_mixed_tensor_graph(graph: &Graph) -> Result<()> {
     validate_top_level_tensor_graph(graph)?;
+    validate_immutable_initializer_inputs(graph)
+}
+
+fn validate_immutable_initializer_inputs(graph: &Graph) -> Result<()> {
     if graph.overridable_initializer_inputs().next().is_some() {
         return Err(SessionError::HeterogeneousExecutionUnsupported {
             placement_summary: "mixed placement does not support overridable initializer inputs; \
@@ -542,7 +546,11 @@ fn validate_host_region_ports(graph: &Graph, ids: impl IntoIterator<Item = Value
 }
 
 pub(crate) fn validate_top_level_tensor_graph(graph: &Graph) -> Result<()> {
-    if !graph.subgraphs().is_empty() {
+    validate_tensor_program_boundary(graph, false)
+}
+
+fn validate_tensor_program_boundary(graph: &Graph, owns_bodies: bool) -> Result<()> {
+    if !owns_bodies && !graph.subgraphs().is_empty() {
         return Err(SessionError::HeterogeneousExecutionUnsupported {
             placement_summary: format!(
                 "the graph contains {} control-flow subgraph body/bodies; the first execution \
@@ -559,7 +567,7 @@ pub(crate) fn validate_top_level_tensor_graph(graph: &Graph) -> Result<()> {
             node.domain()
         };
         let opset = graph.effective_opset(node).unwrap_or(u64::MAX);
-        if crate::executor::is_control_flow_op(&node.op_type, node.domain()) {
+        if !owns_bodies && crate::executor::is_control_flow_op(&node.op_type, node.domain()) {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
                     "node {} ({domain}::{}@{opset}) is control flow; the first execution slice \
@@ -691,6 +699,37 @@ pub(crate) fn plan_ordered_host_cover(
     preparation: crate::PreparationOptions,
     compile_fallback: Option<&PrepareHostFallback<'_>>,
 ) -> Result<Option<HeterogeneousPlan>> {
+    if !graph.subgraphs().is_empty()
+        && compile_fallback.is_none()
+        && let [provider] = providers
+    {
+        validate_region_source(graph, std::slice::from_ref(provider), limits)?;
+        validate_tensor_program_boundary(graph, true)?;
+        validate_immutable_initializer_inputs(graph)?;
+        validate_host_region_ports(graph, graph.inputs().iter().chain(graph.outputs()).copied())?;
+        require_host_region_compiler(provider)?;
+        let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+        let offers =
+            SourceRegionClaim::query(provider.provider.as_ref(), graph, &resolver, model_path)?;
+        let cache = source_view_cache(graph)?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let ports = OrtGraphView::new(&view);
+        if let Some(offer) = offers.into_iter().find(|offer| {
+            offer.node_ids.len() == graph.num_nodes() && ports.exact_source_ports(offer)
+        }) {
+            let region = compiled_host_partition(provider, offer, None);
+            return bind_discovered_host_cover(
+                graph,
+                vec![region],
+                providers,
+                weights,
+                model_path,
+                preparation,
+            )
+            .map(Some);
+        }
+        return Ok(None);
+    }
     let Some(regions) = discover_host_cover_with_fallback(
         graph,
         providers,
