@@ -667,10 +667,7 @@ mod tests {
 
     #[test]
     fn split_prefill_warmup_keeps_synthetic_state_out_of_both_decoders() -> anyhow::Result<()> {
-        let mut target = super::super::tests::fixed_test_decoder(8)?;
-        let mut source = super::super::tests::fixed_test_decoder(8)?;
-        target.fixed_prefix_identity = Some([42; 32]);
-        source.fixed_prefix_identity = target.fixed_prefix_identity;
+        let (mut target, source) = super::super::tests::fixed_test_pair(8)?;
         target.prefill_worker = Some(Box::new(Worker {
             session: source,
             min_tokens: NonZeroUsize::new(2).unwrap(),
@@ -754,10 +751,7 @@ mod tests {
     #[test]
     fn split_prefill_decode_guard_requires_a_peer_matching_rows_and_free_slot() -> anyhow::Result<()>
     {
-        let mut target = super::super::tests::fixed_test_decoder(8)?;
-        let mut source = super::super::tests::fixed_test_decoder(8)?;
-        target.fixed_prefix_identity = Some([42; 32]);
-        source.fixed_prefix_identity = target.fixed_prefix_identity;
+        let (mut target, source) = super::super::tests::fixed_test_pair(8)?;
         let group = Arc::new(PrefillLoad::default());
         target.prefill_load = Some(Arc::new(PrefillParticipant {
             model: "test".into(),
@@ -814,10 +808,7 @@ mod tests {
 
     #[test]
     fn split_prefill_busy_host_and_cancellation_do_not_spend_a_trial() -> anyhow::Result<()> {
-        let mut target = super::super::tests::fixed_test_decoder(8)?;
-        let mut source = super::super::tests::fixed_test_decoder(8)?;
-        target.fixed_prefix_identity = Some([42; 32]);
-        source.fixed_prefix_identity = target.fixed_prefix_identity;
+        let (mut target, source) = super::super::tests::fixed_test_pair(8)?;
         let group = Arc::new(PrefillLoad::default());
         target.prefill_load = Some(Arc::new(PrefillParticipant {
             model: "test".into(),
@@ -937,10 +928,7 @@ mod tests {
     #[test]
     fn split_prefill_retries_after_interruption_and_keeps_continuations_on_target()
     -> anyhow::Result<()> {
-        let mut target = super::super::tests::fixed_test_decoder(8)?;
-        let mut source = super::super::tests::fixed_test_decoder(8)?;
-        target.fixed_prefix_identity = Some([42; 32]);
-        source.fixed_prefix_identity = target.fixed_prefix_identity;
+        let (mut target, source) = super::super::tests::fixed_test_pair(8)?;
         target.prefill_worker = Some(Box::new(Worker {
             session: source,
             min_tokens: NonZeroUsize::new(2).unwrap(),

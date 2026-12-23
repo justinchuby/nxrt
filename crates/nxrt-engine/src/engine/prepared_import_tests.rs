@@ -5317,6 +5317,24 @@ fn fixed_prefix_handoff_keeps_admitted_weights_and_continues_after_source_drop()
     // The source must remain usable after a refused move.
     let prompt = [0, 1, 3];
     assert_eq!(source.decode(&prompt, 0)?, oracle.decode(&prompt, 0)?);
+    // Identical bytes and geometry do not grant access to another
+    // preparation's Host budget, even if both callers own their sessions.
+    {
+        let independent =
+            Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
+        let mut foreign = independent.open_host_staged_decoder(&[], Ok)?;
+        let live = slots(&source);
+        let seed = slots(&foreign);
+        let error = source.transfer_fixed_prefix_to(&mut foreign).unwrap_err();
+        assert!(
+            error.to_string().contains("Host memory authority"),
+            "{error:#}"
+        );
+        assert_eq!((source.current_len(), foreign.current_len()), (3, 0));
+        assert_eq!(slots(&source), live);
+        assert_eq!(slots(&foreign), seed);
+        check_history(&source, &oracle)?;
+    }
     target.decode(&[5], 0)?;
     let live = slots(&source);
     let occupied = slots(&target);
