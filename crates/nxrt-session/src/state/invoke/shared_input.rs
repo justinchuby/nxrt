@@ -61,6 +61,34 @@ impl SharedStateInput {
         Ok(())
     }
 
+    /// Import one pair that must satisfy all consumers of this shared slot.
+    pub fn initial(&self, name: &str, pair: [crate::Tensor; 2]) -> Result<StateValue> {
+        let r = self.requirements;
+        let owner = &self.owner;
+        let ([batch, heads, length, key_width], [_, _, _, value_width]) =
+            (pair[0].shape.as_slice(), pair[1].shape.as_slice())
+        else {
+            return Err(rejected(format!(
+                "KVCache {name:?} requires rank-four key and value tensors, got {:?} and {:?}",
+                pair[0].shape, pair[1].shape
+            )));
+        };
+        let history = super::KvHistory {
+            batch: *batch,
+            heads: *heads,
+            length: *length,
+            key_width: *key_width,
+            value_width: *value_width,
+        };
+        if !r.accepts(history) || history.length > owner.capacity().get() {
+            return Err(rejected(format!(
+                "KVCache {name:?} got {history:?}, supply {r:?} within capacity {}",
+                owner.capacity()
+            )));
+        }
+        owner.create(history, pair)
+    }
+
     pub fn empty(&self) -> Result<StateValue> {
         let history = self.requirements.empty_history().ok_or_else(|| rejected(format!(
             "cannot infer an empty shared state for {:?}, require a caller-supplied initial value", self.requirements

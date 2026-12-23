@@ -1,9 +1,10 @@
 //! A workflow owns its package assets. Only differential tests open ORT sessions.
 use crate::engine::LoadOptions;
 use nxrt_model_io::{PipelineAssets, PipelineModelDirectory, Tokenizer};
+use std::sync::Arc;
 
 pub(crate) struct WorkflowModels {
-    pub(crate) assets: PipelineAssets,
+    pub(crate) assets: Arc<PipelineAssets>,
     #[cfg(test)]
     pub(crate) sessions: std::collections::BTreeMap<String, std::sync::Arc<nxrt_ort::Session>>,
     // Drop every session before the shared environment, including named siblings.
@@ -17,8 +18,15 @@ impl WorkflowModels {
         options: LoadOptions,
         tokenizer: Option<Tokenizer>,
     ) -> Self {
+        Self::from_assets(PipelineAssets::hosted(
+            directory,
+            options.onnx_load_limits,
+            tokenizer,
+        ))
+    }
+    pub(super) fn from_assets(assets: impl Into<Arc<PipelineAssets>>) -> Self {
         Self {
-            assets: PipelineAssets::hosted(directory, options.onnx_load_limits, tokenizer),
+            assets: assets.into(),
             #[cfg(test)]
             sessions: Default::default(),
             #[cfg(test)]
@@ -52,18 +60,19 @@ impl WorkflowModels {
                 sessions.insert(name.clone(), std::sync::Arc::new(session));
             }
             return Ok(Self {
-                assets: PipelineAssets::with_graph_io(directory, options.onnx_load_limits, ports)?,
+                assets: Arc::new(PipelineAssets::with_graph_io(
+                    directory,
+                    options.onnx_load_limits,
+                    ports,
+                )?),
                 sessions,
                 environment: Some(environment),
             });
         }
-        Ok(Self {
-            assets: PipelineAssets::load_resolved(directory, options.onnx_load_limits)?,
-            #[cfg(test)]
-            sessions: Default::default(),
-            #[cfg(test)]
-            environment: None,
-        })
+        Ok(Self::from_assets(PipelineAssets::load_resolved(
+            directory,
+            options.onnx_load_limits,
+        )?))
     }
     pub(super) fn sibling(
         &self,
@@ -71,7 +80,7 @@ impl WorkflowModels {
         _names: &std::collections::BTreeSet<String>,
     ) -> Self {
         Self {
-            assets: self.assets.sibling(directory),
+            assets: Arc::new(self.assets.sibling(directory)),
             #[cfg(test)]
             sessions: self
                 .sessions

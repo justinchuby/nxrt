@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Prove KV operand shapes through shape-preserving FP32 bias broadcasts. Never elide the producer based on geometry.
 - Expose proven input constraints and concrete successor geometry from the same KV plan used for dispatch. Keep the admitted graph paired with its plan until lowering.
 - Own state schemas, plan-local version dependencies, structural proofs, binding checks and exact tensor decomposition. Keep provider and lifetime policy out.
 - Typed graph input and output declarations shared by ingress and execution adapters. Keep port interpretation with the caller.

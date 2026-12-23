@@ -990,7 +990,7 @@ mod tests {
         let engine = Engine::from_dir(&root, crate::EngineConfig::default())?;
         let models = engine.workflow_runtime().models();
         assert!(models.sessions.is_empty());
-        assert!(std::ptr::eq(engine.models()?, &models.assets));
+        assert!(std::ptr::eq(engine.models()?, models.assets.as_ref()));
         assert!(!engine.models()?.graph_io_metadata.is_empty());
         Ok(())
     }

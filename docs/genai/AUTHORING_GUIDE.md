@@ -132,6 +132,12 @@ turn. Use `run_tensors` for application inputs or `run` for request controls.
 Each state represents one logical request. This in-memory API requires
 commit-only output and fixed graphs with explicit state.
 
+For a [directory entrypoint](../architecture/STATE_OPERATORS.md#opening-a-managed-directory),
+declare each invoked component as `{kind: onnx, artifact: graphs/step.onnx}`.
+Use portable relative paths. Put a nonzero tensor seed in the workflow as
+a literal or require caller input. A KV slot with `initializer: required`
+accepts a history explicitly imported through `initial_kv`.
+
 See the [executable multi-session example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots.rs)
 for two groups, a required prefix and a reader with a nonempty precondition.
 

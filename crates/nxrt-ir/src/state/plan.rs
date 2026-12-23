@@ -90,7 +90,7 @@ impl KvPlan {
                 (Role::Input | Role::Row, true) => Source::Feed(v.name.clone().ok_or_else(||error(format!("unnamed operand {id:?}")))?,dtype),
                 (Role::Output,false) => Source::Produced(v.name.clone().filter(|_| v.is_graph_output())),
                 (Role::Row,false) => Source::Projected(projection::prove(g,id,shape).ok_or_else(||error(format!(
-                    "{id:?} needs a graph input or a proven FP32 Gemm projection with head split and transpose"
+                    "{id:?} needs a graph input, an axis-preserving FP32 bias Add, or a proven FP32 Gemm projection with head split and transpose"
                 )))?),
                 _ => return Err(error(format!("{id:?} has the wrong graph boundary for its KV role"))),
             };
@@ -303,8 +303,11 @@ impl KvPlan {
             if bound {
                 let (name, dtype, declared) = match &p.source {
                     Source::Feed(name, dtype) => (name, *dtype, p.shape.as_slice()),
-                    Source::Projected(proj) => {
-                        (&proj.input, DataType::Float32, proj.shape.as_slice())
+                    Source::Projected(projection::Projection::RowBias(name)) => {
+                        (name, DataType::Float32, p.shape.as_slice())
+                    }
+                    Source::Projected(projection::Projection::Linear { input, shape }) => {
+                        (input, DataType::Float32, shape.as_slice())
                     }
                     Source::Produced(_) => {
                         facts.insert(id, shape);
@@ -332,8 +335,7 @@ impl KvPlan {
                         )));
                     }
                 }
-                // A projection must have exactly the source B and T
-                // symbols and static H and D. Resolve only proven axes.
+                // Resolve only axes proven from the projection source or static geometry.
                 shape = p.shape.map(|dim| match dim {
                     Dim::Static(n) => Some(n),
                     Dim::Symbolic(s) => symbols.get(&s).copied(),

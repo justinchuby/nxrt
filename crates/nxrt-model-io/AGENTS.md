@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Resolve only the selected graph entrypoint and declared tokenizer from a bounded native document. Keep package path confinement independent of runtime policy.
 - Load PipelineAssets from an admitted directory with caller-provided limits. Share graph declarations and tokenizers without opening sessions or rereading workflow metadata.
 - Build session-free GraphIoMetadata from graph declarations using the typed port contract in nxrt-ir.
 - GGUF model tokenization, legacy tokenizer layout adapters, and bounded decoder stages shared with the engine. Use the upstream tokenizers crate directly.

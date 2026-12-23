@@ -18,7 +18,7 @@ use std::{
     num::NonZeroUsize,
     sync::Arc,
 };
-pub use workflow::{ManagedWorkflow, ManagedWorkflowState};
+pub use workflow::{ManagedLoadOptions, ManagedWorkflow, ManagedWorkflowState};
 
 struct BundlePolicy {
     blocked_branch: Option<String>,

@@ -5,9 +5,9 @@ use super::*;
 use crate::{WeightRef, gemm::projection_trans_b, read_vec_le};
 
 #[derive(Debug)]
-pub(super) struct Projection {
-    pub input: String,
-    pub shape: [Dim; 3],
+pub(super) enum Projection {
+    RowBias(String),
+    Linear { input: String, shape: [Dim; 3] },
 }
 
 fn immutable(g: &Graph, id: ValueId) -> Option<&WeightRef> {
@@ -29,10 +29,51 @@ fn node<'a>(g: &'a Graph, id: ValueId, op: &str) -> Option<&'a Node> {
     Some(g.node(producer(g, id, op).ok()?))
 }
 
+/// Prove geometry, never ownership of computation. An immutable FP32
+/// bias may broadcast *to* a public row but cannot expand any of its axes.
+/// In particular a symbolic time axis cannot borrow a fixed bias length.
+pub(super) fn prove(g: &Graph, id: ValueId, shape: [Dim; 4]) -> Option<Projection> {
+    if let Some(add) = node(g, id, "Add") {
+        let [Some(a), Some(b)] = add.inputs() else {
+            return None;
+        };
+        if !add.attributes.is_empty() {
+            return None;
+        }
+        let (feed, bias) = if let Some(w) = immutable(g, *b) {
+            (*a, w)
+        } else {
+            (*b, immutable(g, *a)?)
+        };
+        let x = g.value(feed);
+        if !x.is_graph_input()
+            || x.producer().is_some()
+            || g.is_initializer(feed)
+            || x.tensor_dtype() != Some(DataType::Float32)
+            || x.tensor_shape()?.as_slice() != shape
+            || bias.dtype() != DataType::Float32
+            || !broadcasts_to_row(bias.dims(), shape)
+        {
+            return None;
+        }
+        return Some(Projection::RowBias(x.name.clone()?));
+    }
+    linear(g, id, shape)
+}
+
+fn broadcasts_to_row(bias: &[usize], shape: [Dim; 4]) -> bool {
+    bias.len() <= shape.len()
+        && bias
+            .iter()
+            .rev()
+            .zip(shape.into_iter().rev())
+            .all(|(&d, axis)| d == 1 || axis.as_static() == Some(d))
+}
+
 /// Prove [B,T,I] x W -> [B,T,H*D] -> [B,T,H,D] -> [B,H,T,D].
 /// Require an immutable reshape vector. The two zeroes copy axes, so even
 /// a legal reshape that trades rows for heads cannot inherit this guard.
-pub(super) fn prove(g: &Graph, id: ValueId, shape: [Dim; 4]) -> Option<Projection> {
+fn linear(g: &Graph, id: ValueId, shape: [Dim; 4]) -> Option<Projection> {
     let transpose = node(g, id, "Transpose")?;
     let [Some(split)] = transpose.inputs() else {
         return None;
@@ -104,8 +145,33 @@ pub(super) fn prove(g: &Graph, id: ValueId, shape: [Dim; 4]) -> Option<Projectio
     {
         return None;
     }
-    Some(Projection {
+    Some(Projection::Linear {
         input: x.name.clone()?,
         shape: [b, t, i],
     })
+}
+
+#[test]
+fn bias_cannot_introduce_or_expand_rows() {
+    let shape = [
+        Dim::Static(1),
+        Dim::Static(2),
+        Dim::Symbolic(crate::SymbolId(7)),
+        Dim::Static(4),
+    ];
+    for valid in [&[][..], &[4], &[2, 1, 4], &[1, 2, 1, 1]] {
+        assert!(broadcasts_to_row(valid, shape));
+    }
+    for invalid in [&[2, 4][..], &[3], &[2, 2, 1, 4], &[1, 1, 2, 1, 4]] {
+        assert!(!broadcasts_to_row(invalid, shape));
+    }
+    assert!(!broadcasts_to_row(
+        &[2, 4],
+        [
+            Dim::Static(1),
+            Dim::Static(2),
+            Dim::Static(1),
+            Dim::Static(4)
+        ]
+    ));
 }

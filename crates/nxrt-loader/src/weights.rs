@@ -63,6 +63,8 @@ pub struct WeightStore {
     /// Live memory maps for external-data files, keyed by absolute path.
     mmaps: HashMap<PathBuf, Arc<MappedFile>>,
     mapping_aliases: HashMap<PathBuf, PathBuf>,
+    // A package can grant a narrower scope than raw file loading.
+    pub(crate) package_root: Option<Arc<Path>>,
     /// Verified SHA-256 content digests cached per immutable external mmap span
     /// so warm/sibling sessions skip re-hashing multi-GB weight files.
     external_digests: RwLock<HashMap<ExternalDigestKey, [u8; 32]>>,
@@ -742,6 +744,14 @@ impl WeightStore {
         source: &crate::AdmittedWeightSource,
     ) -> Result<(), LoaderError> {
         source.verify_unchanged()?;
+        if let Some(root) = &self.package_root
+            && !source.source().path().starts_with(root)
+        {
+            return Err(LoaderError::ExternalDataPath {
+                path: source.source().path().display().to_string(),
+                reason: "admitted weight lies outside this package root, bind an included payload",
+            });
+        }
         if let Some(expected) = &self.mapping_admission
             && !source
                 .mapping()
@@ -853,6 +863,14 @@ impl WeightStore {
         };
         let canonical =
             std::fs::canonicalize(path).map_err(|source| io("resolve payload path", source))?;
+        if let Some(root) = &self.package_root
+            && !canonical.starts_with(root)
+        {
+            return Err(LoaderError::ExternalDataPath {
+                path: path.display().to_string(),
+                reason: "external weight escapes package root, include the payload inside the package",
+            });
+        }
         if self.mmaps.contains_key(&canonical) {
             self.mapping_aliases.insert(path.to_path_buf(), canonical);
             return Ok(());
@@ -994,22 +1012,11 @@ pub fn load_weights(
     name_map: &HashMap<String, ValueId>,
     limits: &crate::OnnxLoadLimits,
 ) -> Result<WeightStore, LoaderError> {
-    load_weights_with_keyed_files(model, model_dir, name_map, &[], None, limits)
-}
-
-pub(crate) fn load_weights_with_keyed_files(
-    model: &ModelProto,
-    model_dir: &Path,
-    name_map: &HashMap<String, ValueId>,
-    files: &[crate::KeyedWeightFile],
-    admission: Option<Arc<dyn ExternalMappingAdmission>>,
-    limits: &crate::OnnxLoadLimits,
-) -> Result<WeightStore, LoaderError> {
     // Public in-memory weight callers also receive aggregate typed-payload
     // admission before any inline initializer is materialized.
     crate::limits::InlineTensorBudget::for_model(model, limits)?;
-    let mut store = admission.map_or_else(WeightStore::new, WeightStore::with_mapping_admission);
-    load_weights_into_store(&mut store, model, model_dir, name_map, files, limits)?;
+    let mut store = WeightStore::new();
+    load_weights_into_store(&mut store, model, model_dir, name_map, &[], limits)?;
     Ok(store)
 }
 

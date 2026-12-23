@@ -10,7 +10,7 @@ fn binding<'a>(slot: &'a str, input: &'a str, successor: Option<&'a str>) -> Slo
     }
 }
 
-fn pair(owner: &KvOwner) -> anyhow::Result<InvocationSession> {
+fn pair_graph() -> anyhow::Result<Graph> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 5,
         max_inline_bytes: 64,
@@ -34,7 +34,11 @@ fn pair(owner: &KvOwner) -> anyhow::Result<InvocationSession> {
     g.kv_state_output("a_out", &left)?;
     g.output("z", &z)?;
     g.kv_state_output("b_out", &right)?;
-    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g.finish()?))?;
+    Ok(g.finish()?)
+}
+
+fn pair(owner: &KvOwner) -> anyhow::Result<InvocationSession> {
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&pair_graph()?))?;
     let (graph, weights) =
         nxrt_loader::load_model_ir_bytes_with_weights(&bytes, ".", &Default::default())?;
     assert!(graph.model_metadata_props.is_empty());
@@ -246,7 +250,7 @@ fn only_the_selected_sibling_enters_the_head() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn reader_session(owner: KvOwner) -> anyhow::Result<InvocationSession> {
+fn reader_graph() -> anyhow::Result<Graph> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 1,
         max_inline_bytes: 0,
@@ -259,8 +263,12 @@ fn reader_session(owner: KvOwner) -> anyhow::Result<InvocationSession> {
     )?;
     let result = bank.attention(&mut g.ops(), &query, None)?;
     g.output("result", &result)?;
+    Ok(g.finish()?)
+}
+
+fn reader_session(owner: KvOwner) -> anyhow::Result<InvocationSession> {
     Ok(InvocationSession::new(
-        g.finish()?,
+        reader_graph()?,
         Arc::new(nxrt_loader::WeightStore::new()),
         cpu()?,
         &[("bank", owner)],
