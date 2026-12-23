@@ -18,6 +18,12 @@ pub struct ChannelNorm {
 pub struct SpatialReduction {
     pub projection: SpatialProjection,
     pub norm: ChannelNorm,
+    pub adaptive: Option<AdaptiveSpatialReduction>,
+}
+
+pub struct AdaptiveSpatialReduction {
+    pub output: [usize; 2],
+    pub activation: Activation,
 }
 
 pub struct SpatialAttention {
@@ -31,6 +37,7 @@ pub struct SpatialAttention {
 
 pub struct SpatialMlp {
     pub expand: LinearWeights,
+    pub before_depthwise: Option<Activation>,
     pub depthwise: SpatialProjection,
     pub activation: Activation,
     pub contract: LinearWeights,
@@ -87,6 +94,49 @@ fn to_grid(
         &[("axis", Attribute::Int(0))],
     )?;
     op.reshape(&rows, &shape)
+}
+
+fn adaptive_average_axis(
+    op: &mut OpBuilder<'_>,
+    x: &Value,
+    axis: i64,
+    output: usize,
+) -> Result<Value> {
+    let output = dim(output)?;
+    let input = op.onnx(
+        "Shape",
+        &[x.into()],
+        &[
+            ("start", Attribute::Int(axis)),
+            ("end", Attribute::Int(axis + 1)),
+        ],
+    )?;
+    let mut windows = Vec::new();
+    for i in 0..output {
+        // The source uses floor(i * input / output) and ceil((i + 1) * input / output).
+        let left = op.onnx("Mul", &[(&input).into(), Input::I64(i)], &[])?;
+        let right = op.onnx("Add", &[(&left).into(), (&input).into()], &[])?;
+        let right = op.onnx("Add", &[(&right).into(), Input::I64(output - 1)], &[])?;
+        let start = op.onnx("Div", &[(&left).into(), Input::I64(output)], &[])?;
+        let end = op.onnx("Div", &[(&right).into(), Input::I64(output)], &[])?;
+        let window = op.onnx(
+            "Slice",
+            &[
+                x.into(),
+                (&start).into(),
+                (&end).into(),
+                Input::Ints(&[axis]),
+            ],
+            &[],
+        )?;
+        windows.push(op.onnx(
+            "ReduceMean",
+            &[(&window).into(), Input::Ints(&[axis])],
+            &[("keepdims", Attribute::Int(1))],
+        )?);
+    }
+    let inputs: Vec<Input<'_>> = windows.iter().map(Into::into).collect();
+    op.onnx("Concat", &inputs, &[("axis", Attribute::Int(axis))])
 }
 
 impl SpatialReductionVision {
@@ -156,6 +206,25 @@ impl SpatialReductionVision {
 
         let kv = if let Some(reduction) = &a.reduction {
             let grid = to_grid(op, x, width, height_width)?;
+            let grid = if let Some(adaptive) = &reduction.adaptive {
+                let [h, w] = adaptive.output;
+                let projection = &reduction.projection;
+                let weights = parameter(&self.tensors, &projection.weight)?;
+                if projection.stride != 1
+                    || projection.padding != 0
+                    || projection.groups != 1
+                    || weights.binding().logical_shape != [width, width, 1, 1]
+                {
+                    return Err(invalid(format!(
+                        "adaptive reduction {:?} needs a dense pointwise projection [{width}, {width}, 1, 1] with stride 1 and no padding",
+                        projection.weight
+                    )));
+                }
+                let grid = adaptive_average_axis(op, &grid, 2, h)?;
+                adaptive_average_axis(op, &grid, 3, w)?
+            } else {
+                grid
+            };
             let (reduced, reduced_width) =
                 reduction
                     .projection
@@ -166,7 +235,12 @@ impl SpatialReductionVision {
                 )));
             }
             let rows = to_tokens(op, &reduced, width)?;
-            self.normalize(op, rows, width, &reduction.norm)?
+            let rows = self.normalize(op, rows, width, &reduction.norm)?;
+            if let Some(adaptive) = &reduction.adaptive {
+                adaptive.activation.forward(op, rows)?
+            } else {
+                rows
+            }
         } else {
             x.clone()
         };
@@ -208,6 +282,11 @@ impl SpatialReductionVision {
         let expand = self.linear(&block.mlp.expand, width, None)?;
         let inner = expand.output_width();
         let y = expand.forward(op, y)?;
+        let y = if let Some(activation) = block.mlp.before_depthwise {
+            activation.forward(op, y)?
+        } else {
+            y
+        };
         let grid = to_grid(op, &y, inner, height_width)?;
         let conv = &block.mlp.depthwise;
         if conv.groups != inner || conv.stride != 1 {
@@ -233,8 +312,8 @@ impl SpatialReductionVision {
         op.add(&x, &y)
     }
 
-    /// Build symbolic spatial axes for a batch of one. Each stage's patch grid must
-    /// fit that stage's unpadded key/value reduction kernel, if present.
+    /// Build symbolic spatial axes for a batch of one. Each stage with strided
+    /// key/value reduction needs a patch grid at least as large as its kernel.
     pub fn build(&self, limits: Limits) -> Result<(Graph, usize)> {
         dim(self.pixel_channels)?;
         if self.stages.is_empty() || self.stages.iter().any(|stage| stage.blocks.is_empty()) {

@@ -9,8 +9,8 @@ use nxrt_ir::DataType;
 use nxrt_loader::AdmittedSafeTensors;
 use nxrt_mobius::{
     models::spatial_reduction_vision::{
-        ChannelNorm, SpatialAttention, SpatialBlock, SpatialMlp, SpatialReduction,
-        SpatialReductionVision, SpatialStage,
+        AdaptiveSpatialReduction, ChannelNorm, SpatialAttention, SpatialBlock, SpatialMlp,
+        SpatialReduction, SpatialReductionVision, SpatialStage,
     },
     nn::Activation,
 };
@@ -90,10 +90,17 @@ struct Stage {
     width: usize,
     patch: usize,
     stride: usize,
-    reduction: usize,
+    reduction: Reduction,
     heads: usize,
     attention_width: usize,
     inner: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Reduction {
+    Full,
+    Strided(usize),
+    Adaptive,
 }
 
 #[derive(Clone, Copy)]
@@ -106,6 +113,7 @@ struct Profile {
     configurable_norm: bool,
     configurable_qkv_bias: bool,
     full_width_heads: bool,
+    supports_adaptive_attention: bool,
 }
 
 const SEGFORMER_SOURCE: Profile = Profile {
@@ -117,6 +125,7 @@ const SEGFORMER_SOURCE: Profile = Profile {
     configurable_norm: false,
     configurable_qkv_bias: false,
     full_width_heads: false,
+    supports_adaptive_attention: false,
 };
 
 const PVT_V2_SOURCE: Profile = Profile {
@@ -128,6 +137,7 @@ const PVT_V2_SOURCE: Profile = Profile {
     configurable_norm: true,
     configurable_qkv_bias: true,
     full_width_heads: true,
+    supports_adaptive_attention: true,
 };
 
 struct Layout {
@@ -226,9 +236,10 @@ fn prepare(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<PreparedV
         !c.output_attentions.unwrap_or(false) && !c.output_hidden_states.unwrap_or(false),
         "{family} eval import exposes logits only; set output_attentions and output_hidden_states to false"
     );
+    let adaptive = c.linear_attention.unwrap_or(false);
     ensure!(
-        !c.linear_attention.unwrap_or(false),
-        "{family} linear_attention=true requires adaptive pooling and is not supported by this classifier importer; supply a strided-reduction checkpoint"
+        !adaptive || profile.supports_adaptive_attention,
+        "{family} does not use adaptive pooling for linear_attention=true; restore the original attention configuration"
     );
     let qkv_bias = c.qkv_bias.unwrap_or(true);
     ensure!(
@@ -296,10 +307,9 @@ fn prepare(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<PreparedV
         let (width, patch, stride, reduction, heads) =
             (widths[i], patches[i], strides[i], reductions[i], heads[i]);
         ensure!(
-            [width, patch, stride, reduction, heads]
-                .into_iter()
-                .all(positive_dim)
-                && heads <= width,
+            [width, patch, stride, heads].into_iter().all(positive_dim)
+                && heads <= width
+                && (adaptive || positive_dim(reduction)),
             "{family} stage {i} has invalid hidden_size={width}, patch_size={patch}, stride={stride}, sr_ratio={reduction}, or num_attention_heads={heads}; use positive Int64 dimensions and nonzero head width"
         );
         ensure!(
@@ -318,7 +328,13 @@ fn prepare(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<PreparedV
             width,
             patch,
             stride,
-            reduction,
+            reduction: if adaptive {
+                Reduction::Adaptive
+            } else if reduction > 1 {
+                Reduction::Strided(reduction)
+            } else {
+                Reduction::Full
+            },
             heads,
             attention_width: (width / heads) * heads,
             inner,
@@ -404,22 +420,31 @@ fn define(
         for j in 0..stage.depth {
             let root = (layout.block)(i, j);
             let role = |suffix| format!("{root}.{suffix}");
-            let ratio = stage.reduction;
-            let reduction = if ratio > 1 {
-                Some(SpatialReduction {
-                    projection: spatial_projection(
-                        &mut roles,
-                        &role(layout.reduction[0]),
-                        [width, width, ratio, ratio],
-                        ratio,
-                        0,
-                        1,
-                    )?,
-                    norm: norm(&mut roles, &role(layout.reduction[1]), width)?,
-                })
-            } else {
-                None
+            let adaptive = matches!(stage.reduction, Reduction::Adaptive);
+            let kernel = match stage.reduction {
+                Reduction::Full => None,
+                Reduction::Strided(ratio) => Some(ratio),
+                Reduction::Adaptive => Some(1),
             };
+            let reduction = kernel
+                .map(|kernel| {
+                    Ok::<_, anyhow::Error>(SpatialReduction {
+                        projection: spatial_projection(
+                            &mut roles,
+                            &role(layout.reduction[0]),
+                            [width, width, kernel, kernel],
+                            kernel,
+                            0,
+                            1,
+                        )?,
+                        norm: norm(&mut roles, &role(layout.reduction[1]), width)?,
+                        adaptive: adaptive.then_some(AdaptiveSpatialReduction {
+                            output: [7, 7],
+                            activation: Activation::GeluErf,
+                        }),
+                    })
+                })
+                .transpose()?;
             let projected = stage.attention_width;
             let inner = stage.inner;
             let [query, key, value, output] = layout.attention;
@@ -436,6 +461,7 @@ fn define(
                 mlp_norm: norm(&mut roles, &role(layout.block_norms[1]), width)?,
                 mlp: SpatialMlp {
                     expand: roles.linear(&role(layout.mlp[0]), inner, width, true)?,
+                    before_depthwise: adaptive.then_some(Activation::Relu),
                     depthwise: spatial_projection(
                         &mut roles,
                         &format!("{root}.mlp.dwconv.dwconv"),

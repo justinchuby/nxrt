@@ -68,7 +68,7 @@ fn legacy_key(name: &str) -> String {
     }
 }
 
-fn fixture(widths: [usize; 2]) -> Weights {
+fn fixture(widths: [usize; 2], adaptive: bool) -> Weights {
     let mut weights = Weights::new();
     let mut state = 0x59d3_146au32;
     let mut affine = |name: &str, shape: &[usize]| {
@@ -96,7 +96,7 @@ fn fixture(widths: [usize; 2]) -> Weights {
     for (i, &width) in widths.iter().enumerate() {
         let root = format!("segformer.stages.{i}");
         let patch = PATCH[i];
-        let ratio = REDUCTION[i];
+        let ratio = if adaptive { 1 } else { REDUCTION[i] };
         let projected = (width / HEADS[i]) * HEADS[i];
         affine(
             &format!("{root}.patch_embeddings.proj"),
@@ -112,7 +112,7 @@ fn fixture(widths: [usize; 2]) -> Weights {
                 affine(&format!("{b}.attention.{name}"), &[projected, width]);
             }
             affine(&format!("{b}.attention.o_proj"), &[width, projected]);
-            if ratio > 1 {
+            if adaptive || ratio > 1 {
                 let r = format!("{b}.attention.sequence_reduction");
                 affine(
                     &format!("{r}.sequence_reduction"),
@@ -206,11 +206,48 @@ impl Grid {
         }
         Self { h, w, rows }
     }
+
+    fn adaptive_average(&self, h: usize, w: usize) -> Self {
+        let mut rows = Vec::new();
+        for y in 0..h {
+            let ys = y * self.h / h;
+            let ye = ((y + 1) * self.h).div_ceil(h);
+            for x in 0..w {
+                let xs = x * self.w / w;
+                let xe = ((x + 1) * self.w).div_ceil(w);
+                let mut row = vec![0.; self.rows[0].len()];
+                for iy in ys..ye {
+                    for ix in xs..xe {
+                        for (dst, src) in row.iter_mut().zip(&self.rows[iy * self.w + ix]) {
+                            *dst += src;
+                        }
+                    }
+                }
+                row.iter_mut()
+                    .for_each(|v| *v /= ((ye - ys) * (xe - xs)) as f32);
+                rows.push(row);
+            }
+        }
+        Self { h, w, rows }
+    }
 }
 
-fn attention(w: &Weights, x: &Grid, stem: &str, heads: usize, ratio: usize, epsilon: f32) -> Grid {
-    let kv = if ratio > 1 {
-        let r = format!("{stem}.sequence_reduction");
+fn attention(
+    w: &Weights,
+    x: &Grid,
+    stem: &str,
+    heads: usize,
+    ratio: usize,
+    epsilon: f32,
+    adaptive: bool,
+) -> Grid {
+    let r = format!("{stem}.sequence_reduction");
+    let kv = if adaptive {
+        x.adaptive_average(7, 7)
+            .conv(w, &format!("{r}.sequence_reduction"), 1, 0, 1)
+            .norm(w, &format!("{r}.layer_norm"), epsilon)
+            .map(|row| row.iter().copied().map(gelu_exact).collect())
+    } else if ratio > 1 {
         x.conv(w, &format!("{r}.sequence_reduction"), ratio, 0, 1)
             .norm(w, &format!("{r}.layer_norm"), epsilon)
     } else {
@@ -256,6 +293,7 @@ fn reference(
     w: usize,
     widths: [usize; 2],
     epsilon: f32,
+    adaptive: bool,
 ) -> Vec<f32> {
     let rows = (0..h * w).map(|i| vec![pix[i], pix[h * w + i]]).collect();
     let mut x = Grid { h, w, rows };
@@ -275,12 +313,19 @@ fn reference(
                 HEADS[i],
                 REDUCTION[i],
                 epsilon,
+                adaptive,
             );
             x = x.residual(&mix);
             let inner = 2 * widths[i];
             let expanded = x
                 .norm(weights, &format!("{block}.layernorm_after"), epsilon)
-                .map(|row| linear(weights, &format!("{block}.mlp.fc1"), row));
+                .map(|row| {
+                    let mut y = linear(weights, &format!("{block}.mlp.fc1"), row);
+                    if adaptive {
+                        y.iter_mut().for_each(|x| *x = x.max(0.));
+                    }
+                    y
+                });
             let spatial =
                 expanded.conv(weights, &format!("{block}.mlp.dwconv.dwconv"), 1, 1, inner);
             let out = spatial.map(|row| {
@@ -299,7 +344,7 @@ fn reference(
 
 #[test]
 fn segformer_classifier_matches_scalar_on_rectangular_grids() {
-    let fixture = fixture(WIDTHS);
+    let fixture = fixture(WIDTHS, false);
     for legacy in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let key = |k: &str| if legacy { legacy_key(k) } else { k.to_owned() };
@@ -355,7 +400,7 @@ fn segformer_classifier_matches_scalar_on_rectangular_grids() {
                 let pixels: Vec<_> = (0..2 * h * w)
                     .map(|i| ((i * 13 + 7) % 31) as f32 * 0.063 - 0.97)
                     .collect();
-                let expected = reference(&fixture, &pixels, h, w, WIDTHS, 1e-5);
+                let expected = reference(&fixture, &pixels, h, w, WIDTHS, 1e-5, false);
                 let input = Tensor::from_f32(&[1, 2, h, w], &pixels).unwrap();
                 let output = session.run(&[("pixel_values", &input)]).unwrap();
                 assert_eq!(output[0].shape, [1, LABELS]);
@@ -391,6 +436,11 @@ fn segformer_rejects_unsupported_source_profiles_and_mixed_keys() {
         ("sr_ratios", json!([0, 1]), "sr_ratio=0"),
         ("dtype", json!("float16"), "dtype=float32"),
         ("output_attentions", json!(true), "logits only"),
+        (
+            "linear_attention",
+            json!(true),
+            "does not use adaptive pooling",
+        ),
     ] {
         let mut cfg = config(true);
         cfg[field] = value;
@@ -400,7 +450,7 @@ fn segformer_rejects_unsupported_source_profiles_and_mixed_keys() {
     }
     write_mapped_checkpoint(
         root.path(),
-        &fixture(WIDTHS),
+        &fixture(WIDTHS, false),
         &config(true),
         |k| Some(k.to_owned()),
         &[(
@@ -472,7 +522,7 @@ fn pvt_v2_classifier_preserves_qkv_bias_and_configured_norm() {
             .any(|stem| key.ends_with(&format!(".attention.{stem}.bias")))
     };
     for qkv_bias in [false, true] {
-        let mut w = fixture(PVT_WIDTHS);
+        let mut w = fixture(PVT_WIDTHS, false);
         if !qkv_bias {
             for (key, tensor) in &mut w {
                 if is_qkv_bias(key) {
@@ -531,7 +581,7 @@ fn pvt_v2_classifier_preserves_qkv_bias_and_configured_norm() {
                 let pixels: Vec<_> = (0..2 * h * width)
                     .map(|i| (i as f32 * 0.53).cos() - 0.17)
                     .collect();
-                let expected = reference(&w, &pixels, h, width, PVT_WIDTHS, PVT_EPSILON);
+                let expected = reference(&w, &pixels, h, width, PVT_WIDTHS, PVT_EPSILON, false);
                 let input = Tensor::from_f32(&[1, 2, h, width], &pixels).unwrap();
                 let output = session.run(&[("pixel_values", &input)]).unwrap();
                 assert_eq!(output[0].shape, [1, LABELS]);
@@ -547,10 +597,9 @@ fn pvt_v2_classifier_preserves_qkv_bias_and_configured_norm() {
 }
 
 #[test]
-fn pvt_v2_classifier_rejects_linear_attention_and_invalid_head_geometry() {
+fn pvt_v2_classifier_rejects_invalid_source_geometry() {
     let root = tempfile::tempdir().unwrap();
     for (field, value, message) in [
-        ("linear_attention", json!(true), "requires adaptive pooling"),
         (
             "hidden_sizes",
             json!([4, 5]),
@@ -575,4 +624,74 @@ fn pvt_v2_classifier_rejects_linear_attention_and_invalid_head_geometry() {
         };
         assert!(format!("{err:#}").contains(message), "{err:#}");
     }
+}
+
+#[test]
+fn pvt_v2_linear_matches_overlapping_adaptive_windows_and_activation_order() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = pvt_config(true);
+    cfg["linear_attention"] = json!(true);
+    cfg["sr_ratios"] = json!([0, 19]);
+    let w = fixture(PVT_WIDTHS, true);
+    write_mapped_checkpoint(root.path(), &w, &cfg, |key| Some(pvt_key(key)), &[]);
+    let model = import_image_classification_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(model.graph.opset_import(""), Some(29));
+    assert!(model.graph.nodes().values().all(|n| n.is_default_domain()));
+    assert!(model.pixel_dimensions.is_none());
+    for optimization in ["none", "all"] {
+        let mut session = InferenceSession::builder()
+            .model_graph(model.graph.clone(), model.weights.clone())
+            .device(DevicePreference::Cpu)
+            .option("optimization", optimization)
+            .build()
+            .unwrap();
+        // The first input is smaller than the 7x7 target after the patch stem.
+        // The second has a 9x11 non-divisible stage-one grid.
+        for (h, width) in [(7, 9), (17, 21)] {
+            let pixels: Vec<_> = (0..2 * h * width)
+                .map(|i| (i as f32 * 0.41).sin() - 0.16)
+                .collect();
+            let expected = reference(&w, &pixels, h, width, PVT_WIDTHS, PVT_EPSILON, true);
+            let input = Tensor::from_f32(&[1, 2, h, width], &pixels).unwrap();
+            let out = session.run(&[("pixel_values", &input)]).unwrap();
+            assert_eq!(out[0].shape, [1, LABELS]);
+            for (a, b) in out[0].to_vec_f32().into_iter().zip(expected) {
+                assert!(
+                    (a - b).abs() < 5e-5,
+                    "PVT v2 linear {optimization} {h}x{width}: {a} != {b}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pvt_v2_linear_requires_pointwise_reduction_weights() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = pvt_config(true);
+    cfg["linear_attention"] = json!(true);
+    write_mapped_checkpoint(
+        root.path(),
+        &fixture(PVT_WIDTHS, false),
+        &cfg,
+        |key| Some(pvt_key(key)),
+        &[],
+    );
+    let Err(err) = import_image_classification_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    ) else {
+        panic!("accepted strided convolution weights for adaptive pooling");
+    };
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("attention.spatial_reduction.weight") && text.contains("[4, 4, 1, 1]"),
+        "{text}"
+    );
 }
