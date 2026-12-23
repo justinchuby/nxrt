@@ -1421,7 +1421,7 @@ jobs:
           targets="$(python .github/scripts/verify_cuda_test_honesty.py --host-target-args)"
           test -n "$targets" || { echo "::error::found no host-only nxrt-ep-cuda test targets"; exit 1; }
           source scripts/test_step.sh
-          run_test_step "CUDA EP host targets" cargo test --locked -p nxrt-ep-cuda $targets
+          run_test_step "CUDA EP host targets" cargo test --locked --no-fail-fast -p nxrt-ep-cuda $targets
 
       - name: Check CUDA plugin rejection paths without CUDA support
         if: ${{ !cancelled() }}
