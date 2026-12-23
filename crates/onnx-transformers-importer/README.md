@@ -311,7 +311,13 @@ epsilon. `linear_attention=true` uses the source's 7x7 adaptive averaging
 windows, pointwise reduction, and additional GELU and ReLU activations.
 Use Float32 `[1, channels, height, width]` `pixel_values`; each stage's patch
 grid must fit its spatial-reduction kernel when using strided reduction.
-Backbone features are not included in this route.
+
+`import_image_feature_checkpoint` accepts `PvtV2Model`, `SegformerModel`,
+and their classifier checkpoints and returns unpooled final `hidden_states`.
+PVT v2 and the default SegFormer profile return `[1, channels, height, width]`.
+SegFormer with `reshape_last_stage=false` returns `[1, patches, hidden]`
+with a symbolic patch count. This route does not bind the classifier or
+return intermediate backbone stages.
 
 `Data2VecVisionForImageClassification` uses its original `data2vec_vision`
 SafeTensors namespace and Float32 `pixel_values` `[1, 3, size, size]`. It preserves

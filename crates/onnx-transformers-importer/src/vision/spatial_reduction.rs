@@ -1,4 +1,4 @@
-//! Eval-logit import for SegFormer and PVT v2 spatial-reduction classifiers.
+//! Eval import for SegFormer and PVT v2 spatial-reduction checkpoints.
 //!
 //! Topology and legacy renames follow Transformers 7c10499824af65dad91c0f7e0122ab6282d5994c.
 
@@ -9,8 +9,9 @@ use nxrt_ir::DataType;
 use nxrt_loader::AdmittedSafeTensors;
 use nxrt_mobius::{
     models::spatial_reduction_vision::{
-        AdaptiveSpatialReduction, ChannelNorm, SpatialAttention, SpatialBlock, SpatialMlp,
-        SpatialReduction, SpatialReductionVision, SpatialStage,
+        AdaptiveSpatialReduction, ChannelNorm, SpatialAttention, SpatialBlock,
+        SpatialFeatureLayout, SpatialMlp, SpatialReduction, SpatialReductionVision, SpatialStage,
+        SpatialVisionOutput,
     },
     nn::Activation,
 };
@@ -45,9 +46,7 @@ struct Config {
     torch_dtype: Option<String>,
     output_attentions: Option<bool>,
     output_hidden_states: Option<bool>,
-    // Both final layouts are flattened to the same sequence before pooling.
-    #[serde(rename = "reshape_last_stage")]
-    _reshape_last_stage: Option<bool>,
+    reshape_last_stage: Option<bool>,
     layer_norm_eps: Option<f32>,
     qkv_bias: Option<bool>,
     linear_attention: Option<bool>,
@@ -107,6 +106,7 @@ enum Reduction {
 struct Profile {
     key: &'static str,
     family: &'static str,
+    encoder: &'static str,
     classifier: &'static str,
     layouts: &'static [Layout],
     default_ratios: [usize; 4],
@@ -114,11 +114,13 @@ struct Profile {
     configurable_qkv_bias: bool,
     full_width_heads: bool,
     supports_adaptive_attention: bool,
+    supports_token_features: bool,
 }
 
 const SEGFORMER_SOURCE: Profile = Profile {
     key: "segformer",
     family: "SegFormer",
+    encoder: "SegformerModel",
     classifier: "SegformerForImageClassification",
     layouts: &[SEGFORMER_CURRENT, SEGFORMER_LEGACY],
     default_ratios: [4; 4],
@@ -126,11 +128,13 @@ const SEGFORMER_SOURCE: Profile = Profile {
     configurable_qkv_bias: false,
     full_width_heads: false,
     supports_adaptive_attention: false,
+    supports_token_features: true,
 };
 
 const PVT_V2_SOURCE: Profile = Profile {
     key: "pvt_v2",
     family: "PVT v2",
+    encoder: "PvtV2Model",
     classifier: "PvtV2ForImageClassification",
     layouts: &[PVT_V2_LAYOUT],
     default_ratios: [8, 8, 4, 4],
@@ -138,6 +142,7 @@ const PVT_V2_SOURCE: Profile = Profile {
     configurable_qkv_bias: true,
     full_width_heads: true,
     supports_adaptive_attention: true,
+    supports_token_features: false,
 };
 
 struct Layout {
@@ -151,9 +156,9 @@ struct Layout {
 }
 
 const SEGFORMER_CURRENT: Layout = Layout {
-    patch: |i| format!("segformer.stages.{i}.patch_embeddings"),
-    norm: |i| format!("segformer.stages.{i}.layer_norm"),
-    block: |i, j| format!("segformer.stages.{i}.blocks.{j}"),
+    patch: |i| format!("stages.{i}.patch_embeddings"),
+    norm: |i| format!("stages.{i}.layer_norm"),
+    block: |i, j| format!("stages.{i}.blocks.{j}"),
     block_norms: ["layernorm_before", "layernorm_after"],
     attention: [
         "attention.q_proj",
@@ -169,9 +174,9 @@ const SEGFORMER_CURRENT: Layout = Layout {
 };
 
 const SEGFORMER_LEGACY: Layout = Layout {
-    patch: |i| format!("segformer.encoder.patch_embeddings.{i}"),
-    norm: |i| format!("segformer.encoder.layer_norm.{i}"),
-    block: |i, j| format!("segformer.encoder.block.{i}.{j}"),
+    patch: |i| format!("encoder.patch_embeddings.{i}"),
+    norm: |i| format!("encoder.layer_norm.{i}"),
+    block: |i, j| format!("encoder.block.{i}.{j}"),
     block_norms: ["layer_norm_1", "layer_norm_2"],
     attention: [
         "attention.self.query",
@@ -184,9 +189,9 @@ const SEGFORMER_LEGACY: Layout = Layout {
 };
 
 const PVT_V2_LAYOUT: Layout = Layout {
-    patch: |i| format!("pvt_v2.encoder.layers.{i}.patch_embedding"),
-    norm: |i| format!("pvt_v2.encoder.layers.{i}.layer_norm"),
-    block: |i, j| format!("pvt_v2.encoder.layers.{i}.blocks.{j}"),
+    patch: |i| format!("encoder.layers.{i}.patch_embedding"),
+    norm: |i| format!("encoder.layers.{i}.layer_norm"),
+    block: |i, j| format!("encoder.layers.{i}.blocks.{j}"),
     block_norms: ["layer_norm_1", "layer_norm_2"],
     attention: [
         "attention.query",
@@ -202,9 +207,29 @@ struct Geometry {
     pixel_channels: usize,
     stages: Vec<Stage>,
     activation: Activation,
-    labels: usize,
+    output: SourceOutput,
     epsilon: f32,
     qkv_bias: bool,
+}
+
+#[derive(Clone, Copy)]
+enum SourceOutput {
+    Classification(usize),
+    Features {
+        classifier_labels: Option<usize>,
+        layout: SpatialFeatureLayout,
+    },
+}
+
+impl SourceOutput {
+    fn wrapped(self) -> bool {
+        match self {
+            Self::Classification(_) => true,
+            Self::Features {
+                classifier_labels, ..
+            } => classifier_labels.is_some(),
+        }
+    }
 }
 
 fn positive_dim(n: usize) -> bool {
@@ -213,28 +238,30 @@ fn positive_dim(n: usize) -> bool {
 
 fn prepare(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<PreparedVision> {
     let family = profile.family;
-    ensure!(
-        kind == VisionKind::Classification,
-        "{family} import exposes classification logits only; use the image classification importer"
-    );
     let c: Config = serde_json::from_slice(bytes).with_context(|| {
-        format!("read {family} config.json; supply the original data-only classifier config")
+        format!("read {family} config.json; supply the original data-only vision config")
     })?;
     let classifier = matches!(
         c.architectures.as_deref(),
         Some([name]) if name == profile.classifier
     );
+    let base = matches!(c.architectures.as_deref(), Some([name]) if name == profile.encoder);
+    let features = kind == VisionKind::Features;
     ensure!(
-        c.model_type == profile.key && classifier,
-        "{family} import requires model_type={} and architecture {}, got {:?} / {:?}; supply the original image classifier, not a segmentation or backbone checkpoint",
+        c.model_type == profile.key && (classifier || (features && base)),
+        "{family} import requires model_type={} and architecture {}, got {:?} / {:?}; supply the original image classifier or a base checkpoint for feature import",
         profile.key,
-        profile.classifier,
+        if features {
+            format!("{} or {}", profile.encoder, profile.classifier)
+        } else {
+            profile.classifier.to_owned()
+        },
         c.model_type,
         c.architectures
     );
     ensure!(
         !c.output_attentions.unwrap_or(false) && !c.output_hidden_states.unwrap_or(false),
-        "{family} eval import exposes logits only; set output_attentions and output_hidden_states to false"
+        "{family} eval import exposes logits only or final features; set output_attentions and output_hidden_states to false"
     );
     let adaptive = c.linear_attention.unwrap_or(false);
     ensure!(
@@ -259,7 +286,7 @@ fn prepare(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<PreparedV
     let dtype = declared_dtype(c.dtype.as_deref(), c.torch_dtype.as_deref())?;
     ensure!(
         dtype == Some(DataType::Float32),
-        "{family} eval uses the original Float32 classifier weights and Float32 pixel_values; declare dtype=float32 for a genuine Float32 checkpoint, got {dtype:?} (no retyping)"
+        "{family} eval uses the original Float32 weights and Float32 pixel_values; declare dtype=float32 for a genuine Float32 checkpoint, got {dtype:?} (no retyping)"
     );
     let channels = c.num_channels.unwrap_or(3);
     ensure!(
@@ -349,24 +376,49 @@ fn prepare(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<PreparedV
             "{family} hidden_act={value:?} is unsupported; supply a GELU, ReLU or SiLU classifier"
         ),
     };
-    let labels = label_rows(
-        family,
-        c.num_labels,
-        c.id2label.as_ref(),
-        c.label2id.as_ref(),
-    )?;
+    let labels = classifier
+        .then(|| {
+            label_rows(
+                family,
+                c.num_labels,
+                c.id2label.as_ref(),
+                c.label2id.as_ref(),
+            )
+        })
+        .transpose()?;
+    let output = match (kind, labels) {
+        (VisionKind::Classification, Some(labels)) => SourceOutput::Classification(labels),
+        (VisionKind::Classification, None) => {
+            anyhow::bail!("{family} classification requires the original affine head")
+        }
+        (VisionKind::Features, classifier_labels) => SourceOutput::Features {
+            classifier_labels,
+            layout: if profile.supports_token_features && c.reshape_last_stage == Some(false) {
+                SpatialFeatureLayout::Tokens
+            } else {
+                SpatialFeatureLayout::Nchw
+            },
+        },
+    };
     let geometry = Geometry {
         pixel_channels: channels,
         stages,
         activation,
-        labels,
+        output,
         epsilon,
         qkv_bias,
     };
     Ok(Box::new(move |source| {
         let model = define(source, geometry, profile)?;
         Ok(VisionDefinition::from_builder(move |limits| {
-            Ok(super::VisionGeometry::spatial(model.build(limits)?))
+            let graph = model.build(limits)?;
+            Ok(match output {
+                SourceOutput::Features {
+                    layout: SpatialFeatureLayout::Tokens,
+                    ..
+                } => super::VisionGeometry::dynamic_tokens(graph),
+                _ => super::VisionGeometry::spatial(graph),
+            })
         }))
     }))
 }
@@ -386,9 +438,16 @@ fn define(
     let family = profile.family;
     ensure!(
         source.tensors().count() <= 16_384,
-        "{family} checkpoint exceeds the 16384-tensor limit; select a bounded classifier"
+        "{family} checkpoint exceeds the 16384-tensor limit; select a smaller original model"
     );
-    let patch_key = |layout: &Layout| format!("{}.proj.weight", (layout.patch)(0));
+    let original_name = |name: String| {
+        if geometry.output.wrapped() {
+            format!("{}.{name}", profile.key)
+        } else {
+            name
+        }
+    };
+    let patch_key = |layout: &Layout| original_name(format!("{}.proj.weight", (layout.patch)(0)));
     let mut matches = profile.layouts.iter().filter_map(|layout| {
         let key = patch_key(layout);
         source
@@ -398,14 +457,14 @@ fn define(
     });
     let (layout, key) = matches.next().filter(|_| matches.next().is_none()).with_context(|| {
         let expected = profile.layouts.iter().map(patch_key).collect::<Vec<_>>();
-        format!("{family} classifier requires exactly one original patch key from {expected:?}; restore an unmixed source namespace")
+        format!("{family} requires exactly one original patch key from {expected:?}; restore an unmixed source namespace")
     })?;
     let mut roles = Roles::new(source, &key, Some(DataType::Float32))?;
     let mut channels = geometry.pixel_channels;
     let mut stages = Vec::with_capacity(geometry.stages.len());
     for (i, stage) in geometry.stages.into_iter().enumerate() {
         let width = stage.width;
-        let patch = (layout.patch)(i);
+        let patch = original_name((layout.patch)(i));
         let patch_norm = norm(&mut roles, &format!("{patch}.layer_norm"), width)?;
         let patch = spatial_projection(
             &mut roles,
@@ -415,10 +474,10 @@ fn define(
             stage.patch / 2,
             1,
         )?;
-        let output_norm = norm(&mut roles, &(layout.norm)(i), width)?;
+        let output_norm = norm(&mut roles, &original_name((layout.norm)(i)), width)?;
         let mut blocks = Vec::with_capacity(stage.depth);
         for j in 0..stage.depth {
-            let root = (layout.block)(i, j);
+            let root = original_name((layout.block)(i, j));
             let role = |suffix| format!("{root}.{suffix}");
             let adaptive = matches!(stage.reduction, Reduction::Adaptive);
             let kernel = match stage.reduction {
@@ -483,16 +542,33 @@ fn define(
             output_norm,
         });
     }
-    let classifier = roles.linear("classifier", geometry.labels, channels, true)?;
+    let output = match geometry.output {
+        SourceOutput::Classification(labels) => {
+            SpatialVisionOutput::Classifier(roles.linear("classifier", labels, channels, true)?)
+        }
+        SourceOutput::Features {
+            classifier_labels,
+            layout,
+        } => {
+            if let Some(labels) = classifier_labels {
+                let classifier = roles.linear("classifier", labels, channels, true)?;
+                roles.bindings.remove(&classifier.weight);
+                if let Some(bias) = classifier.bias {
+                    roles.bindings.remove(&bias);
+                }
+            }
+            SpatialVisionOutput::Features(layout)
+        }
+    };
     if let Some(name) = roles.source.keys().next() {
         anyhow::bail!(
-            "unexpected {family} classifier tensor {name:?}; restore the original weights for the selected checkpoint namespace and geometry"
+            "unexpected {family} tensor {name:?}; restore the original weights for the selected checkpoint namespace and geometry"
         );
     }
     Ok(SpatialReductionVision {
         pixel_channels: geometry.pixel_channels,
         stages,
-        classifier,
+        output,
         epsilon: geometry.epsilon,
         tensors: roles.bindings,
     })

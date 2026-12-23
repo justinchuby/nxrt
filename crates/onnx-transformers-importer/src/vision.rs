@@ -208,6 +208,7 @@ pub fn import_beit_masked_image_checkpoint(
             .context("BEiT masked image graph must have a fixed pixel grid")?,
         patch_count: built
             .tokens
+            .and_then(TokenCount::fixed)
             .context("BEiT masked image graph must declare its patch count")?,
         vocabulary_size: built.projected_width,
     })
@@ -228,6 +229,8 @@ pub enum ImageFeatureLayout {
         sequence_length: usize,
         hidden_size: usize,
     },
+    /// `[1, sequence, features]` with sequence length derived from the image.
+    DynamicTokens { hidden_size: usize },
     /// `[1, channels, height, width]` before any pooling or classifier.
     Nchw { channels: usize },
 }
@@ -262,22 +265,39 @@ pub fn import_image_feature_checkpoint(
         graph,
         weights,
         pixel_dimensions: built.pixel_dimensions,
-        layout: built.tokens.map_or(
-            ImageFeatureLayout::Nchw {
+        layout: match built.tokens {
+            None => ImageFeatureLayout::Nchw {
                 channels: built.projected_width,
             },
-            |sequence_length| ImageFeatureLayout::Tokens {
+            Some(TokenCount::Fixed(sequence_length)) => ImageFeatureLayout::Tokens {
                 sequence_length,
                 hidden_size: built.projected_width,
             },
-        ),
+            Some(TokenCount::Dynamic) => ImageFeatureLayout::DynamicTokens {
+                hidden_size: built.projected_width,
+            },
+        },
     })
 }
 
 pub(crate) struct VisionGeometry {
     pixel_dimensions: Option<(usize, usize)>,
-    tokens: Option<usize>,
+    tokens: Option<TokenCount>,
     projected_width: usize,
+}
+
+enum TokenCount {
+    Fixed(usize),
+    Dynamic,
+}
+
+impl TokenCount {
+    fn fixed(self) -> Option<usize> {
+        match self {
+            Self::Fixed(n) => Some(n),
+            Self::Dynamic => None,
+        }
+    }
 }
 
 impl VisionGeometry {
@@ -290,7 +310,7 @@ impl VisionGeometry {
         (
             Self {
                 pixel_dimensions: Some(pixel_dimensions),
-                tokens,
+                tokens: tokens.map(TokenCount::Fixed),
                 projected_width,
             },
             graph,
@@ -303,6 +323,17 @@ impl VisionGeometry {
                 pixel_dimensions: None,
                 tokens: None,
                 projected_width: channels,
+            },
+            graph,
+        )
+    }
+
+    fn dynamic_tokens((graph, hidden_size): (Graph, usize)) -> (Self, Graph) {
+        (
+            Self {
+                pixel_dimensions: None,
+                tokens: Some(TokenCount::Dynamic),
+                projected_width: hidden_size,
             },
             graph,
         )
@@ -350,7 +381,7 @@ fn build_vision(
             (
                 VisionGeometry {
                     pixel_dimensions: Some(built.pixel_dimensions),
-                    tokens: Some(built.patch_rows),
+                    tokens: Some(TokenCount::Fixed(built.patch_rows)),
                     projected_width: built.projected_width,
                 },
                 graph,
