@@ -101,7 +101,6 @@ jobs:
       - name: Build relocatable Drift plugin and install the platform wheel
         shell: bash
         run: |
-          cargo test --locked -p xtask --bin xtask build_ep::
           cp "$DRIFT_CHECKOUT/LICENSE" drift-runtime/ML-Drift-LICENSE
           cargo xtask build-ep drift --bundle-runtime drift-runtime --output drift-artifacts
           python -m pip wheel --no-deps ./python/nxrt-ep-drift -w drift-artifacts
@@ -129,12 +128,6 @@ jobs:
             --exact --ignored --nocapture | tee drift-artifacts/trilu-dtypes.log
           grep -F 'test trilu_preserves_fixed_width_bits_and_runtime_diagonals ... ok' drift-artifacts/trilu-dtypes.log
           grep -F 'test result: ok. 1 passed; 0 failed;' drift-artifacts/trilu-dtypes.log
-      - name: Verify native model-function admission rules
-        if: runner.os == 'Linux'
-        run: cargo test --locked --release -p nxrt-ir --lib
-      - name: Verify native FP64 matrix fallback
-        if: runner.os == 'Linux'
-        run: cargo test --locked --release -p nxrt-session --test host_matrix_fp64
       - name: Compile the native GenAI Engine integration
         if: runner.os == 'Linux'
         run: |

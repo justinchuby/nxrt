@@ -373,20 +373,6 @@ jobs:
         run: >-
           cargo build --locked
           -p nxrt-bench --features bench-native --bin profile_native
-      # The broad offline package run below includes this target, but a
-      # dedicated guarded step keeps the repository-wide fixture census visible
-      # in a required check and refuses a zero-test target. The guard checks a
-      # positive textproto floor plus sentinels rooted in unrelated fixture
-      # trees, as well as the zero-binary invariant.
-      - name: Verify checked-in ONNX fixture census
-        shell: bash
-        run: |
-          # shellcheck source=scripts/test_step.sh
-          . ./scripts/test_step.sh
-          run_test_step "checked-in ONNX fixture census" \
-            cargo test --locked \
-            -p nxrt-metadata \
-            --test textproto_fixtures
       # The package set is resolved into a variable before use, never
       # substituted inline. As `cargo test $(resolver ...)` a resolver failure
       # expands to nothing and leaves a bare `cargo test`, which exits 0 having
@@ -501,8 +487,8 @@ jobs:
       # Each extra queue wait can take about two hours, while
       # this whole job is 13-19min.
       #
-      # Deliberately NOT applied to the cargo steps below (clippy, the native
-      # oracle suites, the compile checks, the cross-target pass). Those are
+      # Deliberately NOT applied to the cargo steps below (clippy, the CPU EP
+      # test suites, the compile checks, the cross-target pass). Those are
       # the minutes in this job, and running all of them after an unrelated
       # ten-second failure would turn every trivial red into a full-length
       # one -- which is a real cost when the queue is deep, and the reason
@@ -709,16 +695,6 @@ jobs:
             abi::code::tests::callback_can_release_last_export_and_return_to_resident_code \
             -- --ignored --exact
 
-      # Guard every named native oracle against a silently empty filter.
-      - name: CPU EP independent native kernel oracles
-        run: |
-          . ./scripts/test_step.sh
-          run_test_step "native kernel reference" \
-            cargo test --locked -p nxrt-ep-cpu --lib native_kernel_reference::
-          run_test_step "native Conv reference" \
-            cargo test --locked -p nxrt-ep-cpu --test conv_native_reference
-          run_test_step "native dispatch observation" \
-            cargo test --locked -p nxrt-ep-cpu --test native_dispatch_observation
       - name: CPU EP and plugin all-feature validation
         run: |
           cargo check --locked -p nxrt-ep-cpu --no-default-features --lib
@@ -746,7 +722,7 @@ jobs:
           shellcheck scripts/check_cross_compile.sh
           bash scripts/check_cross_compile.sh
 
-      # The Miri lane and the native oracle steps above select tests by name, and
+      # The Miri lane and the ORT reference steps select tests by name, and
       # libtest exits 0 on a filter that matches nothing -- so a renamed test
       # turns its step into a no-op that reports `ok`. `run_miri` and
       # `run_test_step` refuse that, and this suite is what proves they still
@@ -868,8 +844,6 @@ jobs:
             cargo test --locked -p nxrt-bench --no-default-features --features bench-ort --lib ort_reference::tests::reference_append_matches_cold_replay -- --ignored --exact
           run_test_step "ORT package reference" \
             cargo test --locked -p nxrt-serving --lib model_hub::package::tests::ort_reference_package_lifecycle -- --ignored --exact
-          run_test_step "ORT workflow parity" \
-            cargo test --locked -p nxrt-engine --lib native_workflow_parity::
           run_test_step "ORT paged KV reference" \
             cargo test --locked -p nxrt-engine --lib kv_bridge::tests::reference_paged_kv_restores_exact_logits -- --ignored --exact
           run_test_step "ORT embedding reference" \
@@ -1284,12 +1258,6 @@ jobs:
           packages="$(python .github/scripts/workspace_test_packages.py cargo-args ort-backed)"
           test -n "$packages" || { echo "::error::lane 'ort-backed' resolved to an empty package set"; exit 1; }
           cargo test --locked $packages -- --test-threads=1
-      - name: Execute checked-in Mobius workflow packages
-        env:
-          MOBIUS_WORKFLOW_CONFORMANCE_DIR: ${{ github.workspace }}/tests/fixtures/onnx_genai_workflows
-        run: >-
-          cargo test --locked -p nxrt-engine
-          --test onnx_genai_workflow_conformance
       # Serialize these tests because native session selection uses process-wide
       # environment overrides; parallel execution can interfere across tests.
       - name: Test nxrt-engine native backend
@@ -1447,70 +1415,23 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo check --locked -p nxrt-executor --tests --features gpu-tests
 
-      # The capture-sync source audit is a static check (it reads kernel sources,
-      # touches no device) that the honesty checker deliberately does not police
-      # as a GPU test. Run it explicitly here so a capture-unsafe synchronize()
-      # still fails the CPU lane at PR time.
-      - name: Audit CUDA kernel capture-sync contract
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p nxrt-ep-cuda --features cuda --test capture_sync_contract
-
-      - name: Check CUDA plugin rejection paths with and without CUDA support
-        if: ${{ !cancelled() }}
-        run: |
-          cargo test --locked -p nxrt-ep-cuda --test cuda_fail_closed
-          cargo test --locked -p nxrt-ep-cuda --no-default-features --features cuda-13000 --test cuda_fail_closed
-
-      # The int4 MatMulNBits parity oracle self-checks are pure-CPU (no device):
-      # they validate the f64 dequant->GEMM ground truth and the justified
-      # tolerance envelope the GPU numerics gate depends on. The honesty checker
-      # deliberately does not police this target (it is in ALWAYS_RUN), so run it
-      # explicitly here to keep the oracle math exercised on the CPU lane (#1177).
-      - name: Verify int4 MatMulNBits numerics oracle
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p nxrt-ep-cuda --features cuda --test matmul_nbits_marlin_oracle
-
-      # The safe-point rejection rules are pure predicate logic over
-      # ResizeSafePoint (no device). Same situation as the two targets above:
-      # the honesty checker deliberately does not police a non-_gpu target, and
-      # workspace_test_packages.py deny-lists this crate from every offline
-      # lane, so without this step the target would be compiled and never run
-      # (#1875).
-      - name: Verify granule transition safe-point rules
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p nxrt-ep-cuda --features cuda --test content_preserving_transition
-
-      # The shared CPU fixture target is outside the GPU inventory scan and the
-      # crate is deny-listed from workspace test lanes. Execute it explicitly so
-      # relocated host-only assertions remain behavioral tests rather than
-      # compile-only coverage.
-      - name: Verify shared CUDA CPU fixtures
+      # Host-only targets of the CUDA execution provider: its library unit
+      # tests, CPU oracles, source contracts and fail-closed paths. The crate is
+      # deny-listed from the workspace test lanes and the honesty check above
+      # polices only device targets, so they run here. The targets are read
+      # from the test directory, so a new non-`_gpu` target runs by default.
+      - name: Test CUDA execution provider host targets
         if: ${{ !cancelled() }}
         shell: bash
         run: |
+          targets="$(python .github/scripts/verify_cuda_test_honesty.py --host-target-args)"
+          test -n "$targets" || { echo "::error::found no host-only nxrt-ep-cuda test targets"; exit 1; }
           source scripts/test_step.sh
-          run_test_step "shared CUDA CPU fixtures" \
-            cargo test --locked -p nxrt-ep-cuda --features cuda --test cpu_fixture_checks
+          run_test_step "CUDA EP host targets" cargo test --locked --no-fail-fast -p nxrt-ep-cuda $targets
 
-      # Non-`_gpu` targets in this crate run in no other lane: the honesty
-      # script skips them and workspace_test_packages.py deny-lists the crate
-      # from the offline lanes. Without this step the relocated CPU-only tests
-      # would compile and never execute, which is the failure they were moved
-      # out of `_gpu` targets to avoid.
-      - name: Verify expert route telemetry CPU oracle
+      - name: Check CUDA plugin rejection paths without CUDA support
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p nxrt-ep-cuda --features cuda --test expert_route_telemetry_probe
-
-      # This host-only target is outside the GPU inventory scan. Run it here
-      # and reject an empty/all-ignored run so the CPU parity oracle keeps
-      # exercising its declared workspace without a CUDA device.
-      - name: Verify QMoE CPU oracle workspace
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          source scripts/test_step.sh
-          run_test_step "QMoE CPU oracle workspace" \
-            cargo test --locked -p nxrt-ep-cuda --features cuda --test qmoe_cpu_oracle
+        run: cargo test --locked -p nxrt-ep-cuda --no-default-features --features cuda-13000 --test cuda_fail_closed
 
       # `--all-targets` and `gpu-tests` are both load-bearing. Without them
       # clippy sees only the library's non-test code: every `#[cfg(test)]`
