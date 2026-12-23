@@ -208,6 +208,11 @@ also accepts an explicit stream, completed resident inputs, and exclusive
 output and scratch allocations from the same registered Device runtime.
 Scratch loans are whole allocations supplied in callback request order,
 preserving their device allocator's alignment without suballocating them.
+A caller can run an explicit, byte-budgeted warmup outside capture to learn
+the actual scratch requests and keep the resulting loans. After fencing each
+subsequent dispatch, it can reuse those same loans without guessing scratch
+sizes from source operators. The observed workspace is not guaranteed for
+different geometry or value-dependent requests.
 Enqueue does not allocate Device backing, stage tensors, or flush the stream
 in the Native bridge; the caller explicitly finishes the submission before
 using any output. An undersized workspace fails rather than falling back to

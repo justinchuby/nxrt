@@ -12,6 +12,13 @@ pub struct PluginDeviceStream {
 /// the allocation; it cannot alias a published read-only resident tensor.
 pub struct PluginDeviceAllocation(DeviceBuffer);
 
+impl PluginDeviceAllocation {
+    /// Byte capacity available to a compiled Device port or scratch request.
+    pub fn byte_len(&self) -> usize {
+        self.0.len
+    }
+}
+
 /// One Compute call with its state and all ports prepared on the caller's
 /// stream. No Device allocation or transfer is done by the host at enqueue.
 pub struct PreparedDeviceDispatch {
@@ -23,6 +30,29 @@ struct BoundCall {
     context: HostKernelContext<'static>,
 }
 
+impl BoundCall {
+    fn check_scratch(&self) -> Result<()> {
+        let scratch = self
+            .context
+            .device_scratch
+            .as_ref()
+            .expect("bound scratch")
+            .borrow();
+        match &scratch.backing {
+            ScratchBacking::Borrowed(loans) if loans.refused => Err(kernel_error(
+                "Device Compute ignored a refused scratch request; withhold the outputs and correct the scratch bindings",
+            )),
+            ScratchBacking::Warmup(warmup) => match &warmup.refusal {
+                Some(reason) => Err(kernel_error(format!(
+                    "Device Compute ignored a failed scratch request: {reason}"
+                ))),
+                None => Ok(()),
+            },
+            _ => Ok(()),
+        }
+    }
+}
+
 /// A submitted dispatch whose buffers must remain live until the explicit
 /// completion fence. Dropping it without fencing quarantines the runtime.
 #[must_use = "finish the submitted Device dispatch before releasing its buffers"]
@@ -30,10 +60,72 @@ pub struct PendingDeviceDispatch {
     submitted: Option<(BoundCall, Result<()>)>,
 }
 
+/// An explicit, budgeted trial run on the caller's Device stream. It may
+/// allocate scratch and waits for completion; do not run it during capture.
+pub struct PreparedDeviceWarmup(PreparedDeviceDispatch);
+
+/// Completed resident outputs and exclusive scratch allocations in callback
+/// request order. No allocation can be reused before the stream is fenced.
+pub struct CompletedDeviceDispatch {
+    pub outputs: Vec<PluginDeviceTensor>,
+    pub scratch: Vec<PluginDeviceAllocation>,
+}
+
+pub(in crate::abi) enum DispatchWorkspace<'a> {
+    Loans(&'a mut Vec<PluginDeviceAllocation>),
+    Warmup { byte_limit: usize },
+}
+
+pub(super) struct DispatchWarmup {
+    allocator: Rc<DeviceAllocator>,
+    loans: Vec<PluginDeviceAllocation>,
+    limit: usize,
+    remaining: usize,
+    refusal: Option<String>,
+}
+
+impl DispatchWarmup {
+    pub(super) fn note_refusal(&mut self, error: &EpError) {
+        if self.refusal.is_none() {
+            self.refusal = Some(error.to_string());
+        }
+    }
+
+    pub(super) fn allocate(
+        &mut self,
+        info: *const ort::OrtMemoryInfo,
+        bytes: usize,
+        live: &mut HashSet<*mut c_void>,
+    ) -> Result<*mut c_void> {
+        if let Some(reason) = &self.refusal {
+            return Err(kernel_error(format!(
+                "Device warmup scratch has already failed: {reason}"
+            )));
+        }
+        let result = (|| {
+            let remaining = self.remaining.checked_sub(bytes.max(1)).ok_or_else(|| {
+                kernel_error(format!(
+                    "Device warmup scratch request for {bytes} bytes exceeds the remaining {} bytes of its {}-byte budget; increase the workspace allowance or select another region",
+                    self.remaining, self.limit,
+                ))
+            })?;
+            let allocation = self.allocator.allocate_scratch(info, bytes, live)?;
+            let token = allocation.token;
+            self.loans.push(PluginDeviceAllocation(allocation));
+            self.remaining = remaining;
+            Ok(token)
+        })();
+        if let Err(error) = &result {
+            self.note_refusal(error);
+        }
+        result
+    }
+}
+
 pub(super) struct DispatchScratch {
     loans: Vec<PluginDeviceAllocation>,
     next: usize,
-    refused: bool,
+    pub(super) refused: bool,
 }
 
 impl DispatchScratch {
@@ -196,7 +288,7 @@ pub(in crate::abi) fn prepare_dispatch(
     stream: &PluginDeviceStream,
     inputs: &[&PluginDeviceTensor],
     outputs: &mut Vec<PluginDeviceAllocation>,
-    scratch: &mut Vec<PluginDeviceAllocation>,
+    workspace: DispatchWorkspace<'_>,
 ) -> Result<PreparedDeviceDispatch> {
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("prepared Device runtime");
@@ -248,8 +340,10 @@ pub(in crate::abi) fn prepare_dispatch(
             )));
         }
     }
-    for allocation in scratch.iter() {
-        check_allocation(allocation)?;
+    if let DispatchWorkspace::Loans(scratch) = &workspace {
+        for allocation in scratch.iter() {
+            check_allocation(allocation)?;
+        }
     }
     let state = State::create(shared)?;
     let outputs = partition
@@ -263,11 +357,20 @@ pub(in crate::abi) fn prepare_dispatch(
     context.device_scratch = Some(RefCell::new(DeviceScratch {
         info: boundary.info,
         live,
-        backing: ScratchBacking::Borrowed(DispatchScratch {
-            loans: std::mem::take(scratch),
-            next: 0,
-            refused: false,
-        }),
+        backing: match workspace {
+            DispatchWorkspace::Loans(scratch) => ScratchBacking::Borrowed(DispatchScratch {
+                loans: std::mem::take(scratch),
+                next: 0,
+                refused: false,
+            }),
+            DispatchWorkspace::Warmup { byte_limit } => ScratchBacking::Warmup(DispatchWarmup {
+                allocator: stream.allocator.clone(),
+                loans: Vec::new(),
+                limit: byte_limit,
+                remaining: byte_limit,
+                refusal: None,
+            }),
+        },
     }));
     Ok(PreparedDeviceDispatch {
         call: Some(BoundCall { state, context }),
@@ -296,15 +399,35 @@ impl PreparedDeviceDispatch {
             runtime,
             shared.index,
             |context| unsafe { (shared.compute)(shared.info, dispatch.state.raw, context) },
-        );
+        )
+        .and_then(|()| dispatch.check_scratch());
         Ok(pending)
+    }
+}
+
+impl PreparedDeviceWarmup {
+    pub(in crate::abi) fn new(dispatch: PreparedDeviceDispatch) -> Self {
+        Self(dispatch)
+    }
+
+    /// Run once and explicitly fence. The returned loans are those actually
+    /// requested at this geometry, not a certificate for other inputs or runs.
+    pub fn run(&mut self) -> Result<CompletedDeviceDispatch> {
+        self.0.enqueue()?.finish_with_scratch()
     }
 }
 
 impl PendingDeviceDispatch {
     /// Explicitly fence this dispatch's stream. Publish completed residents
     /// only after both Compute and the fence succeed.
-    pub fn finish(mut self) -> Result<Vec<PluginDeviceTensor>> {
+    pub fn finish(self) -> Result<Vec<PluginDeviceTensor>> {
+        Ok(self.finish_with_scratch()?.outputs)
+    }
+
+    /// Fence this dispatch and return its completed outputs and scratch loans.
+    /// Loans remain exclusive and can be bound again, without allocating new
+    /// backing, after the fence proves completion.
+    pub fn finish_with_scratch(mut self) -> Result<CompletedDeviceDispatch> {
         let (dispatch, _) = self.submitted.as_ref().expect("pending Device dispatch");
         let shared = dispatch.state.shared.clone();
         let boundary = shared
@@ -329,13 +452,8 @@ impl PendingDeviceDispatch {
             };
             return Err(reservation.quarantine(dispatch, error));
         }
-        let published = submitted.and_then(|()| {
-            let scratch = dispatch.context.device_scratch.as_ref().expect("bound scratch").borrow();
-            if matches!(&scratch.backing, ScratchBacking::Borrowed(loans) if loans.refused) {
-                return Err(kernel_error("Device Compute did not propagate a refused scratch request; withhold the outputs and correct the scratch bindings"));
-            }
-            dispatch.context.acquired_device_outputs().map(|_| ())
-        });
+        let published =
+            submitted.and_then(|()| dispatch.context.acquired_device_outputs().map(|_| ()));
         if let Err(error) = published {
             drop(dispatch);
             return Err(error);
@@ -343,13 +461,24 @@ impl PendingDeviceDispatch {
         shared
             .calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let BoundCall { state, context } = dispatch;
+        let BoundCall { state, mut context } = dispatch;
         drop(state);
-        Ok(context
+        let scratch = context
+            .device_scratch
+            .take()
+            .expect("bound scratch")
+            .into_inner();
+        let scratch = match scratch.backing {
+            ScratchBacking::Borrowed(loans) => loans.loans,
+            ScratchBacking::Warmup(warmup) => warmup.loans,
+            _ => unreachable!("prepared dispatch uses bound or warmup workspace"),
+        };
+        let outputs = context
             .take_device_outputs()
             .into_iter()
             .map(resident_output)
-            .collect())
+            .collect();
+        Ok(CompletedDeviceDispatch { outputs, scratch })
     }
 }
 

@@ -557,6 +557,47 @@ impl PreparedDeviceInvocation {
         scratch: &mut Vec<super::PluginDeviceAllocation>,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
     ) -> Result<super::PreparedDeviceDispatch> {
+        self.prepare_dispatch_with_workspace(
+            stream,
+            inputs,
+            outputs,
+            super::device::DispatchWorkspace::Loans(scratch),
+            extents,
+        )
+    }
+
+    /// Prepare a cold trial on the exact caller stream. Its explicit `run` may
+    /// allocate Device scratch up to `scratch_byte_limit` in requested bytes,
+    /// subject to the allocator's physical budget. It returns real outputs
+    /// and the scratch loans observed for this invocation after fencing.
+    pub fn prepare_bound_warmup(
+        &self,
+        stream: &super::PluginDeviceStream,
+        inputs: &[&super::PluginDeviceTensor],
+        outputs: &mut Vec<super::PluginDeviceAllocation>,
+        scratch_byte_limit: usize,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PreparedDeviceWarmup> {
+        self.prepare_dispatch_with_workspace(
+            stream,
+            inputs,
+            outputs,
+            super::device::DispatchWorkspace::Warmup {
+                byte_limit: scratch_byte_limit,
+            },
+            extents,
+        )
+        .map(super::PreparedDeviceWarmup::new)
+    }
+
+    fn prepare_dispatch_with_workspace(
+        &self,
+        stream: &super::PluginDeviceStream,
+        inputs: &[&super::PluginDeviceTensor],
+        outputs: &mut Vec<super::PluginDeviceAllocation>,
+        workspace: super::device::DispatchWorkspace<'_>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PreparedDeviceDispatch> {
         if !self.host_slots.is_empty() {
             return Err(super::device::kernel_error(
                 "bound dispatch requires resident output dispositions; request explicit readback after finishing the dispatch",
@@ -568,7 +609,7 @@ impl PreparedDeviceInvocation {
             .as_ref()
             .expect("prepared Device invocation");
         let partition = contract.invocation_partition(extents)?;
-        super::device::prepare_dispatch(shared, &partition, stream, inputs, outputs, scratch)
+        super::device::prepare_dispatch(shared, &partition, stream, inputs, outputs, workspace)
     }
 
     /// Prepare an explicitly certified one-entry paired recurrent recorder.
