@@ -633,15 +633,17 @@ fn all_declared_groups_must_match_their_own_parent_and_capacity() -> Result<()> 
     for mut session in [recognized, explicit] {
         assert_eq!(session.plan().operations().len(), 6);
         let mut run = |other: &[f32]| {
-            session.run(&[
-                ("past_key_values.0.key", &f(&[1., 2.])),
-                ("past_key_values.0.value", &f(&[4., 8.])),
-                ("past_key_values.1.key", &f(other)),
-                ("past_key_values.1.value", &f(other)),
-                ("q", &f(&[0.])),
-                ("k", &f(&[3.])),
-                ("v", &f(&[6.])),
-            ])
+            session
+                .run(&[
+                    ("past_key_values.0.key", &f(&[1., 2.])),
+                    ("past_key_values.0.value", &f(&[4., 8.])),
+                    ("past_key_values.1.key", &f(other)),
+                    ("past_key_values.1.value", &f(other)),
+                    ("q", &f(&[0.])),
+                    ("k", &f(&[3.])),
+                    ("v", &f(&[6.])),
+                ])
+                .map_err(|e| e.to_string())
         };
         let before = run(&[1.]).unwrap();
         assert_eq!(before[0].to_vec_f32(), [6.]);
@@ -650,7 +652,7 @@ fn all_declared_groups_must_match_their_own_parent_and_capacity() -> Result<()> 
         assert_eq!(before[3].to_vec_f32(), [4., 8., 6.]);
         assert_eq!(before[4].to_vec_f32(), [1., 6.]);
         assert_eq!(before[5].to_vec_f32(), [1., 3.]);
-        assert!(run(&[1., 2.]).unwrap_err().to_string().contains("capacity"));
+        assert!(run(&[1., 2.]).unwrap_err().contains("capacity"));
         for (a, b) in before.iter().zip(run(&[1.]).unwrap()) {
             assert_eq!(a.as_bytes(), b.as_bytes());
         }

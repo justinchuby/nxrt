@@ -6,8 +6,9 @@ application:
 - `author` composes a new gated residual topology with `Module`, selects it
   through the optional host, and lowers a custom PT2 tensor op to standard
   ONNX. It also checks dispatch, cancellation, limits, missing owners and
-  required semantic rejection. A second example emits portable ONNX and an
-  opt-in pkg.nxrt.state v1 graph from the same KV declarations.
+  required semantic rejection. A second example builds one graph, writes
+  the opt-in pkg.nxrt.state v1 variant, then consumes the same component
+  with `expand_kv()` to emit portable ONNX without a second forward.
 - `checkpoint` registers its own manifest convention and Transformers config
   resolver. It reuses the built-in typed dense model over admitted SafeTensors.
   The result keeps its original owner after the host is dropped.

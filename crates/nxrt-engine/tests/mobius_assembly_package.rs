@@ -238,7 +238,7 @@ fn native_reopens_manifest_assembly_with_shared_original_weights() -> anyhow::Re
     Ok(())
 }
 
-fn kv_variant(encoding: nxrt_mobius::state::StateEncoding) -> anyhow::Result<Graph> {
+fn kv_variant() -> anyhow::Result<ComponentArtifact> {
     use nxrt_mobius::{
         builder::{GraphBuilder, Limits, Module, Parameter},
         component::TensorBinding,
@@ -295,12 +295,11 @@ fn kv_variant(encoding: nxrt_mobius::state::StateEncoding) -> anyhow::Result<Gra
     let result = g.ops().add(&y, &bias)?;
     g.output("out", &result)?;
     g.kv_output(&cache, &next)?;
-    Ok(g.finish_component_with_encoding(encoding)?.into_parts().0)
+    Ok(g.finish_component_with_encoding(nxrt_mobius::state::StateEncoding::ExperimentalV1)?)
 }
 
 #[test]
 fn portable_and_explicit_kv_variants_share_packaged_projection_and_bias() -> anyhow::Result<()> {
-    use nxrt_mobius::state::StateEncoding;
     use nxrt_session::{DevicePreference, InferenceSession, Tensor};
     use onnx_model_package::{ModelPackage, SelectionRequest};
     let source = tempfile::tempdir()?;
@@ -310,28 +309,36 @@ fn portable_and_explicit_kv_variants_share_packaged_projection_and_bias() -> any
     let shared = dir.path().join("shared");
     fs::create_dir(&shared)?;
     let locations = [(original.canonicalize()?, WEIGHTS.to_owned())].into();
-    for (file, encoding) in [
-        ("portable.onnx", StateEncoding::Portable),
-        ("state.onnx", StateEncoding::ExperimentalV1),
-    ] {
-        let (graph, owner) = bind_graph_keyed_weights(
-            kv_variant(encoding)?,
-            &[KeyedWeightFile::safetensors(&original)],
-            None,
-            &Default::default(),
-        )?;
-        let model = Model::new(&graph).with_weights(&owner);
-        fs::write(
-            shared.join(file),
-            encode_model_with_external_data(&model, &locations)?,
-        )?;
+    {
+        let (explicit, owner) = kv_variant()?.bind_weights(|g| -> anyhow::Result<_> {
+            Ok(bind_graph_keyed_weights(
+                g,
+                &[KeyedWeightFile::safetensors(&original)],
+                None,
+                &Default::default(),
+            )?)
+        })?;
+        let write = |file: &str, component: &ComponentArtifact| -> anyhow::Result<()> {
+            let model = Model::new(component.graph()).with_weights(&owner);
+            fs::write(
+                shared.join(file),
+                encode_model_with_external_data(&model, &locations)?,
+            )?;
+            Ok(())
+        };
+        write("state.onnx", &explicit)?;
+        let (portable, plan) = explicit.expand_kv()?;
+        assert_eq!(plan.operations().len(), 3);
+        assert_eq!(portable.parameters().len(), 2);
+        assert_eq!(portable.kv_feedback()?.len(), 1);
+        write("portable.onnx", &portable)?;
     }
     fs::copy(&original, shared.join(WEIGHTS))?;
     source.close()?;
     use onnx_model_package::{PreparedArtifact, PreparedSelection, PreparedTarget};
     let target = PreparedTarget {
         graph: "fixture-graph".into(),
-        weights: "fixture-bias".into(),
+        weights: "fixture-projection-and-bias".into(),
         semantics: "full-attention-v1".into(),
         provider_abi: "cpu-1".into(),
         compiler_abi: "compiler-1".into(),

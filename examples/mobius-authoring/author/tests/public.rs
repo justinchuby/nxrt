@@ -529,43 +529,43 @@ fn rejected_assemblies_release_provisional_owners() {
 fn kv_component_emits_portable_and_explicit_variants() -> Result<(), Box<dyn Error>> {
     use nxrt_mobius::state::{KvSpec, StateEncoding};
     use std::num::NonZeroUsize;
-    for (name, encoding) in [
-        ("feedback.onnx", StateEncoding::Portable),
-        ("feedback-state.onnx", StateEncoding::ExperimentalV1),
-    ] {
-        let mut g = GraphBuilder::new(Limits {
-            max_nodes: 8,
-            max_inline_bytes: 0,
-        });
-        let p = g.symbol("prior")?;
-        let past = g.kv_input(
-            "history",
-            0,
-            KvSpec {
-                batch: 1.into(),
-                heads: NonZeroUsize::MIN,
-                key_width: NonZeroUsize::MIN,
-                value_width: NonZeroUsize::MIN,
-                capacity: NonZeroUsize::new(2).unwrap(),
-            },
-            p,
-        )?;
-        let mut input = |name| g.input(name, DataType::Float32, vec![1.into(); 4]);
-        let q = input("query")?;
-        let k = input("key")?;
-        let v = input("value")?;
-        let next = g.ops().kv_append(&past, &k, &v)?;
-        let y = g.ops().kv_attention(&q, &next, None)?;
-        g.output("result", &y)?;
-        g.kv_output(&past, &next)?;
-        let component = g.finish_component_with_encoding(encoding)?;
-        let graph = component.graph();
-        assert_eq!(graph.opset_import(""), Some(29));
-        assert_eq!(
-            graph.opset_import("pkg.nxrt.state"),
-            matches!(encoding, StateEncoding::ExperimentalV1).then_some(1)
-        );
-        fs::write(artifact(name), encode_model(&Model::new(graph))?)?;
-    }
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 8,
+        max_inline_bytes: 0,
+    });
+    let p = g.symbol("prior")?;
+    let past = g.kv_input(
+        "history",
+        0,
+        KvSpec {
+            batch: 1.into(),
+            heads: NonZeroUsize::MIN,
+            key_width: NonZeroUsize::MIN,
+            value_width: NonZeroUsize::MIN,
+            capacity: NonZeroUsize::new(2).unwrap(),
+        },
+        p,
+    )?;
+    let mut input = |name| g.input(name, DataType::Float32, vec![1.into(); 4]);
+    let q = input("query")?;
+    let k = input("key")?;
+    let v = input("value")?;
+    let next = g.ops().kv_append(&past, &k, &v)?;
+    let y = g.ops().kv_attention(&q, &next, None)?;
+    g.output("result", &y)?;
+    g.kv_output(&past, &next)?;
+    let component = g.finish_component_with_encoding(StateEncoding::ExperimentalV1)?;
+    assert_eq!(component.graph().opset_import("pkg.nxrt.state"), Some(1));
+    fs::write(
+        artifact("feedback-state.onnx"),
+        encode_model(&Model::new(component.graph()))?,
+    )?;
+    let (portable, plan) = component.expand_kv()?;
+    assert_eq!(plan.operations().len(), 3);
+    assert_eq!(portable.kv_feedback()?.len(), 1);
+    let graph = portable.graph();
+    assert_eq!(graph.opset_import(""), Some(29));
+    assert_eq!(graph.opset_import("pkg.nxrt.state"), None);
+    fs::write(artifact("feedback.onnx"), encode_model(&Model::new(graph))?)?;
     Ok(())
 }

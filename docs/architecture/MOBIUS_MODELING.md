@@ -452,6 +452,20 @@ The shared dense decoder now has four explicit optional typed normalization slot
 
 ## Sharing a package across execution profiles
 
+When distributing both KV encodings, author the forward once. Finish
+with `StateEncoding::ExperimentalV1`, bind external weights once and write
+that component. Then consume it with `ComponentArtifact::expand_kv` and
+write the resulting portable component with the same weight owner. The
+conversion preserves public ports, roles and parameter IDs. A portable-only
+export still uses `finish_component()` directly.
+
+`ComponentArtifact::kv_feedback()` resolves the final input/output IDs and
+per-layer capacities from bounded append declarations. It pairs Key and
+Value by role within a layer, independent of declaration order. Assembly
+and expansion check these bindings against the experimental graph. A
+mismatched writer or bound must be corrected at the source. The returned
+IDs are local to that graph and must be resolved again after a reload.
+
 Resolve the semantic variant first. A portable graph and its experimental
 state graph can share the same external ranges. They still require independent
 graph validation. The [state operators](STATE_OPERATORS.md) example tests

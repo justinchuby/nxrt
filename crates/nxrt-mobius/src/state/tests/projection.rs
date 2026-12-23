@@ -7,7 +7,7 @@ use nxrt_ir::{
     state::{KvFeedback, expand_kv, recognize_kv},
 };
 
-fn graph(encoding: StateEncoding) -> Result<Graph> {
+fn component(encoding: StateEncoding) -> Result<ComponentArtifact> {
     let mut g = builder();
     let b = g.symbol("batch")?;
     let p = g.symbol("past")?;
@@ -52,7 +52,11 @@ fn graph(encoding: StateEncoding) -> Result<Graph> {
     let context = g.ops().kv_attention(&q, &next, Some(&mask))?;
     g.output("context", &context)?;
     g.kv_output(&past, &next)?;
-    Ok(g.finish_component_with_encoding(encoding)?.into_parts().0)
+    g.finish_component_with_encoding(encoding)
+}
+
+fn graph(encoding: StateEncoding) -> Result<Graph> {
+    Ok(component(encoding)?.into_parts().0)
 }
 
 fn feedback(g: &Graph) -> KvFeedback {
@@ -197,5 +201,56 @@ fn mask_uses_the_same_graph_and_version_as_the_query() -> Result<()> {
     let mask = g.kv_visibility_input("mask", &q, &cache)?;
     let next = g.ops().kv_append(&cache, &q, &q)?;
     assert!(g.ops().kv_attention(&q, &next, Some(&mask)).is_err());
+    Ok(())
+}
+
+#[test]
+fn projection_expansion_keeps_aliases_and_rejects_inconsistent_feedback() -> Result<()> {
+    let explicit = component(StateEncoding::ExperimentalV1)?;
+    let (g, mut groups) = explicit.into_parts();
+    groups[0].ports.reverse();
+    let explicit = ComponentArtifact::from_parts(g, groups);
+    let bindings = explicit.kv_feedback()?;
+    let expected = feedback(explicit.graph());
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].past, expected.past);
+    assert_eq!(bindings[0].present, expected.present);
+    assert_eq!(bindings[0].capacity, expected.capacity);
+    let (portable, plan) = explicit.expand_kv()?;
+    assert_eq!(plan.operations().len(), 3);
+    assert!(recognize_kv(portable.graph(), &portable.kv_feedback()?).is_some());
+    assert!(portable.expand_kv().is_err());
+
+    for (case, reason) in [
+        "capacity",
+        "bounds",
+        "role",
+        "append semantics",
+        "incomplete",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (graph, mut groups) = component(StateEncoding::ExperimentalV1)?.into_parts();
+        let group = &mut groups[0];
+        match case {
+            0 => {
+                for p in &mut group.ports {
+                    p.maximum_extent = Some(9);
+                }
+            }
+            1 => group.ports[0].maximum_extent = None,
+            2 => group.ports[1].role = group.ports[0].role,
+            3 => group.update = Some(StateUpdate::Replace),
+            _ => group.ports[1].layer = Some(1),
+        }
+        let err = ComponentArtifact::validate_graph("block", &graph, &groups).unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        assert!(
+            ComponentArtifact::from_parts(graph, groups)
+                .expand_kv()
+                .is_err()
+        );
+    }
     Ok(())
 }
