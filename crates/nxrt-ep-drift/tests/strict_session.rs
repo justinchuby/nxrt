@@ -26345,3 +26345,52 @@ fn strict_selection_scans_keep_indices_and_visible_prefixes() -> anyhow::Result<
     assert_eq!(out[3].to_vec_f32(), [10., 19., 27.]);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_projection_after_variable_slice_rebinds_rows() -> anyhow::Result<()> {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_named_value("x", DataType::Float32, static_shape([5, 2]));
+    let w = g.create_named_value("w", DataType::Float32, static_shape([2, 2]));
+    let start = g.create_named_value("start", DataType::Int64, static_shape([1]));
+    let end = g.create_named_value("end", DataType::Int64, static_shape([1]));
+    let rows = Dim::Symbolic(g.intern_symbol("rows"));
+    let [slice, first, result] = ["slice", "first", "result"]
+        .map(|name| g.create_named_value(name, DataType::Float32, vec![rows, Dim::Static(2)]));
+    g.set_inputs(vec![x, w, start, end]);
+    g.set_outputs(vec![first, result]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Slice",
+        vec![Some(x), Some(start), Some(end)],
+        vec![slice],
+    ));
+    for (id, input, output) in [(1, slice, first), (2, first, result)] {
+        g.insert_node(Node::new(
+            NodeId(id),
+            "MatMul",
+            vec![Some(input), Some(w)],
+            vec![output],
+        ));
+    }
+
+    let mut session = strict_test_builder()?(g)?;
+    let x = Tensor::from_f32(&[5, 2], &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10.])?;
+    let w = Tensor::from_f32(&[2, 2], &[0., 2., 1., 0.])?;
+    for (lo, hi) in [(0, 1), (1, 5), (2, 3), (0, 4)] {
+        let start = Tensor::from_i64(&[1], &[lo])?;
+        let end = Tensor::from_i64(&[1], &[hi])?;
+        let outputs = session.run(&[("x", &x), ("w", &w), ("start", &start), ("end", &end)])?;
+        assert_eq!(outputs.len(), 2);
+        let mut expected = x.to_vec_f32()[2 * lo as usize..2 * hi as usize].to_vec();
+        for output in outputs {
+            for pair in expected.chunks_exact_mut(2) {
+                pair[0] *= 2.;
+                pair.swap(0, 1);
+            }
+            assert_eq!(output.to_vec_f32(), expected);
+        }
+    }
+    Ok(())
+}
