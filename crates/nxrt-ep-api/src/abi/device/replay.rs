@@ -5,7 +5,7 @@ use crate::device_recording::{
     ReplayScratchSpec, ReplayStatePair, ReplaySubmission,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -1950,8 +1950,7 @@ impl PreparedDeviceReplay {
             bank.recorded_source = Some(source);
         }
         let state = bank.state.as_ref().expect("retained state");
-        let mut context = HostKernelContext::device(bound, outputs);
-        context.device_scratch = Some(RefCell::new(DeviceScratch {
+        let scratch = DeviceScratch {
             info: boundary.info,
             live,
             backing: ScratchBacking::Replay(ScratchLoans {
@@ -1959,7 +1958,8 @@ impl PreparedDeviceReplay {
                 next: 0,
                 rejected: false,
             }),
-        }));
+        };
+        let mut context = HostKernelContext::device(bound, outputs, Some(scratch));
         context.device_replay = Some(ReplaySubmission {
             stream: 0,
             plan: shared.info.addr(),
@@ -2018,11 +2018,7 @@ impl PreparedDeviceReplay {
             compute_and_flush(&mut context, runtime, shared.index, |context| unsafe {
                 (shared.compute)(shared.info, state.raw, context)
             })?;
-            let scratch = context
-                .device_scratch
-                .as_ref()
-                .expect("replay scratch")
-                .borrow();
+            let scratch = context.device_scratch().expect("replay scratch").borrow();
             let ScratchBacking::Replay(replay) = &scratch.backing else {
                 unreachable!("retained scratch");
             };

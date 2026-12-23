@@ -1133,7 +1133,7 @@ impl PluginCompiledKernel {
             self.shared.host_provider.as_ref(),
             self.shared.scratch_peak.as_ref(),
             execution.workspace(),
-        );
+        )?;
         let mut states = self.shared.states.lock().map_err(|_| {
             EpError::KernelFailed(
                 "plugin fused-subgraph state mutex was poisoned; recreate the session".into(),

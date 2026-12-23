@@ -848,39 +848,35 @@ pub(super) unsafe extern "C" fn host_kernel_context_get_scratch_buffer(
             );
         }
         let context = unsafe { &*context.cast::<HostKernelContext>() };
-        if let Some(scratch) = &context.device_scratch {
-            let Ok(mut scratch) = scratch.try_borrow_mut() else {
+        let allocation = match &context.workspace {
+            InvocationWorkspace::Device(owner) => {
+                let Ok(mut scratch) = owner.try_borrow_mut() else {
+                    return status_error(
+                        "KernelContext_GetScratchBuffer: device scratch allocation is already active; do not reenter this callback",
+                    );
+                };
+                scratch.allocate(info, bytes)
+            }
+            _ if info != host_cpu_memory_info() => {
                 return status_error(
-                    "KernelContext_GetScratchBuffer: device scratch allocation is already active; do not reenter this callback",
+                    "KernelContext_GetScratchBuffer: invalid context/output or foreign memory device; supply this Host bridge's CPU memory-info handle and live callback pointers",
                 );
-            };
-            return match scratch.allocate(info, bytes) {
-                Ok(pointer) => {
-                    unsafe { *out = pointer };
-                    ptr::null_mut()
-                }
-                Err(error) => status_error(&format!("KernelContext_GetScratchBuffer: {error}")),
-            };
-        }
-        if info != host_cpu_memory_info() {
-            return status_error(
-                "KernelContext_GetScratchBuffer: invalid context/output or foreign memory device; supply this Host bridge's CPU memory-info handle and live callback pointers",
-            );
-        }
-        let Some(scratch) = &context.scratch else {
-            return status_error(
-                "KernelContext_GetScratchBuffer: no configured Host workspace source; compile the plugin with this session's Host execution provider",
-            );
-        };
-        let mut scratch = match scratch.lock() {
-            Ok(scratch) => scratch,
-            Err(_) => {
+            }
+            InvocationWorkspace::Host(owner) => {
+                let Ok(mut scratch) = owner.lock() else {
+                    return status_error(
+                        "KernelContext_GetScratchBuffer: scratch ownership lock was poisoned; recreate this plugin execution plan",
+                    );
+                };
+                scratch.allocate(bytes)
+            }
+            InvocationWorkspace::Unconfigured => {
                 return status_error(
-                    "KernelContext_GetScratchBuffer: scratch ownership lock was poisoned; recreate this plugin execution plan",
+                    "KernelContext_GetScratchBuffer: no configured Host workspace source; compile the plugin with this session's Host execution provider",
                 );
             }
         };
-        match scratch.allocate(bytes) {
+        match allocation {
             Ok(ptr) => {
                 unsafe {
                     *out = ptr;

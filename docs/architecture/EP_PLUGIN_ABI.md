@@ -224,6 +224,13 @@ the actual scratch requests and keep the resulting loans. After fencing each
 subsequent dispatch, it can reuse those same loans without guessing scratch
 sizes from source operators. The observed workspace is not guaranteed for
 different geometry or value-dependent requests.
+Each Native Compute context holds one workspace owner. Host invocations
+serialize scratch callbacks and retire pooled loans after Compute. Device
+invocations keep the selected allocator, caller loans or replay slots on the
+submission thread through the fence. The shared ORT scratch callback checks
+the descriptor against that owner. A Host completion cannot release Device
+loans, and contexts without a workspace reject allocation.
+
 The caller can also recover an output's original allocation after completion.
 Recovery fails without consuming the resident if a prepared or submitted
 reader still owns it. A completed input can likewise be reclaimed and

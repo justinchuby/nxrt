@@ -1,7 +1,6 @@
 use super::*;
 mod feedback;
 pub use feedback::FixedDeviceFeedback;
-use std::cell::RefCell;
 
 /// Caller-owned stream and allocator from one exact compiled Device runtime.
 /// This object and its allocations stay on the creating thread.
@@ -96,8 +95,7 @@ impl BoundCall {
     fn check_scratch(&self) -> Result<()> {
         let scratch = self
             .context
-            .device_scratch
-            .as_ref()
+            .device_scratch()
             .expect("bound scratch")
             .borrow();
         match &scratch.backing {
@@ -127,11 +125,7 @@ impl BoundCall {
             state, mut context, ..
         } = self;
         drop(state);
-        let scratch = context
-            .device_scratch
-            .take()
-            .expect("bound scratch")
-            .into_inner();
+        let scratch = context.take_device_scratch();
         let scratch = match scratch.backing {
             ScratchBacking::Borrowed(loans) => loans.loans,
             ScratchBacking::Warmup(warmup) => warmup.loans,
@@ -539,7 +533,7 @@ impl PluginDeviceStream {
             }
             if admission == SequenceAdmission::Fixed
                 && !matches!(
-                    &call.context.device_scratch.as_ref().expect("bound scratch").borrow().backing,
+                    &call.context.device_scratch().expect("bound scratch").borrow().backing,
                     ScratchBacking::Borrowed(scratch) if scratch.loans.is_empty()
                 )
             {
@@ -552,8 +546,7 @@ impl PluginDeviceStream {
             }
             let scratch = call
                 .context
-                .device_scratch
-                .as_ref()
+                .device_scratch()
                 .expect("bound scratch")
                 .borrow();
             let mut forwarded_tokens = HashSet::new();
@@ -615,10 +608,9 @@ impl PluginDeviceStream {
             let context = &mut calls[call].context;
             context.device_inputs_mut()[slot] = Some(input);
             context
-                .device_scratch
-                .as_mut()
+                .device_scratch()
                 .expect("bound scratch")
-                .get_mut()
+                .borrow_mut()
                 .live
                 .insert(token);
         }
@@ -1230,9 +1222,7 @@ fn bind_call(
         .device
         .as_ref()
         .expect("Device stream");
-    let mut context = HostKernelContext::device(inputs, outputs);
-    context.stream = Some(ComputeStream::Shared(stream.stream.clone()));
-    context.device_scratch = Some(RefCell::new(DeviceScratch {
+    let scratch = DeviceScratch {
         info: boundary.info,
         live,
         backing: match workspace {
@@ -1249,7 +1239,9 @@ fn bind_call(
                 refusal: None,
             }),
         },
-    }));
+    };
+    let mut context = HostKernelContext::device(inputs, outputs, Some(scratch));
+    context.stream = Some(ComputeStream::Shared(stream.stream.clone()));
     BoundCall {
         state,
         context,
@@ -1409,4 +1401,44 @@ impl<C: AsRef<[BoundCall]>> Drop for PendingCalls<C> {
             eprintln!("{error}");
         }
     }
+}
+
+#[test]
+fn host_completion_and_reentrant_allocation_cannot_retire_device_loans() {
+    use crate::abi::host;
+    let descriptor = memory_info::host_cpu_memory_info();
+    let owner = DeviceScratch {
+        info: descriptor,
+        live: HashSet::new(),
+        backing: ScratchBacking::Borrowed(DispatchScratch {
+            loans: vec![],
+            next: 0,
+            refused: false,
+        }),
+    };
+    let mut context = HostKernelContext::device(vec![], vec![], Some(owner));
+    let error = context.finish_scratch(true).unwrap_err();
+    assert!(error.to_string().contains("Device submission"));
+    {
+        let scratch = context.device_scratch().unwrap().borrow_mut();
+        let api = unsafe { &*host::ort_api() };
+        let mut out = ptr::dangling_mut::<c_void>();
+        let status = unsafe {
+            api.KernelContext_GetScratchBuffer.unwrap()(
+                ptr::from_ref(&context).cast(),
+                descriptor,
+                4,
+                &mut out,
+            )
+        };
+        assert!(!status.is_null());
+        host::release_status(status);
+        assert!(out.is_null());
+        assert!(
+            matches!(&scratch.backing,ScratchBacking::Borrowed(loans) if !loans.refused && loans.next == 0)
+        );
+    }
+    let owner = context.take_device_scratch();
+    assert!(matches!(owner.backing, ScratchBacking::Borrowed(_)));
+    assert!(context.device_scratch().is_none());
 }
