@@ -196,6 +196,15 @@ fn bind_partition(
         dtype,
         program,
         feeds,
+        restore_nan: g
+            .outputs()
+            .iter()
+            .map(|&id| {
+                g.value(id)
+                    .producer()
+                    .is_some_and(|node| lower::needs_nan_restore(g.node(node)))
+            })
+            .collect(),
         output_shapes: if dtype == DataType::Float32 {
             g.outputs()
                 .iter()
@@ -244,6 +253,7 @@ struct Partition {
     feeds: Vec<Feed>,
     outputs: Vec<ane::TensorData>,
     output_shapes: Vec<Vec<usize>>,
+    restore_nan: Vec<bool>,
     arity: usize,
 }
 impl Kernel for Partition {
@@ -386,15 +396,25 @@ impl Partition {
         })
     }
     fn read(&self, outputs: &mut [TensorMut]) -> Result<()> {
-        for (out, buffer) in outputs.iter_mut().zip(&self.outputs) {
+        for ((out, buffer), restore) in outputs.iter_mut().zip(&self.outputs).zip(&self.restore_nan)
+        {
             if self.dtype == DataType::Float32 && buffer.spec().is_contiguous() {
                 let data = buffer.as_f32_slice().map_err(error)?;
                 host::write_dense_bytes(out, bytemuck::cast_slice(&data[..]))?;
                 continue;
             }
-            let bytes = buffer
+            let mut bytes = buffer
                 .read_bytes()
                 .map_err(|e| error(format!("reading output IOSurface: {e}")))?;
+            if *restore {
+                // Undo the reserved negative probability before publishing
+                // the already dense FP16 readback. No additional tensor copy.
+                for lane in bytes.as_chunks_mut::<2>().0 {
+                    if *lane == half::f16::NEG_ONE.to_ne_bytes() {
+                        *lane = half::f16::NAN.to_ne_bytes();
+                    }
+                }
+            }
             host::write_dense_bytes(out, &bytes)?;
         }
         Ok(())

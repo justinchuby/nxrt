@@ -60,9 +60,11 @@ variable pointing to trusted native code.
   single-output LayerNormalization (opset 17+, last axis, vector scale and
   optional vector bias). The compiler makes the final hardware feasibility
   check. Compilation errors propagate to the caller.
-- `ai.onnx.ml::TreeEnsemble-5` lowers one FP16 tree with one target and `SUM`
-  into static feature slices, comparisons, and selections. Larger forests
-  and other aggregate functions need a traversal-based EP.
+- `ai.onnx.ml::TreeEnsemble-5` lowers bounded FP16 forests into feature
+  slices, comparisons and selections. SUM folds constant roots in order
+  when at most one tree varies. Other sums use device arithmetic and may
+  differ at FP16 rounding ties. SOFTMAX_ZERO requires a terminal result
+  because the surface reader restores undefined probabilities to NaN.
 - Host tensors cross the plugin boundary. The kernel stages inputs and outputs
   through reusable IOSurfaces and waits for completion on every call. Inline
   immutable weights become constants. Session-certified immutable boundary
