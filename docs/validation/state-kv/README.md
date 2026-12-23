@@ -470,6 +470,34 @@ Use the same Metal setup and three partition settings as above, with
 exact test name. The local debug plugin for this run was
 `9a48c5983b067874e2d78c6c937d1fd8c76d88ffbac8124f830a4bc3dbc86197`.
 
+### Persistent reader bindings
+
+Run `cargo test --locked -p nxrt-engine --test state_kv_pages replica::dispatch`.
+The same two-reader fixture above exercises Native CPU persistent I/O with
+each source encoding. The six ports require 2,160 bytes. A 2,159-byte
+limit fails before binding allocation. Counts below are bytes per batch
+observed through the binding API, excluding executor workspace and private
+copies.
+
+|Batch|Live K/V|Zero fill|Query and mask uploads|Context downloads|
+|---|---:|---:|---:|---:|
+|First|720|1,200|256|192|
+|Reversed, after one branch commits|120|0|256|192|
+
+The initial INT32 block table costs 16 more bytes. Subsequent writes cover
+changed words. The second batch keeps the common 16 rows in place. It
+rewrites one row for the cancelled branch and two for the extended branch.
+Both readers share each update.
+
+The mock provider fails after a ranged write has modified its destination.
+The retry must initialize the entire pool and table. A second test fails
+inside reader two, checks both heads and page counts, and retries with
+new values on a fresh bound session. The ordinary tensor session also
+supports retry on its original executor. These tests cover synchronous
+CPU transfers. The Metal controls above exercise shared tensors. Hardware
+capture, accelerator transfer savings and end-to-end latency for the
+persistent path remain unverified.
+
 ## Streaming convolution across sessions
 
 [The fixture](../../../crates/nxrt-mobius/src/state/tests/conformance/stream.rs)
