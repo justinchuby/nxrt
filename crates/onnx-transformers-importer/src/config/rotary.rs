@@ -156,7 +156,7 @@ impl Config {
             profile.class
         );
         match params.kind(field)? {
-            "default" if field == "rope_parameters" => {
+            "default" => {
                 ensure!(
                     params.factor.is_none()
                         && params.low_freq_factor.is_none()

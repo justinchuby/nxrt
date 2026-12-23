@@ -129,6 +129,7 @@ pub(crate) struct Config {
     no_rope_layers: Option<Vec<u8>>,
     no_rope_layer_interval: Option<usize>,
     attention_bias: Option<bool>,
+    attention_out_bias: Option<bool>,
     qkv_bias: Option<bool>,
     use_bias: Option<bool>,
     use_qkv_bias: Option<bool>,

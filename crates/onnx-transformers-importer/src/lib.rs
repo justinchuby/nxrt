@@ -659,9 +659,17 @@ fn definition(
                 None,
             ),
             config::Normalization::PreOffsetRms(offset) => (
-                Some(roles.offset_rms_norm(&key("input_layernorm"), hidden, offset)?),
+                Some(roles.offset_rms_norm(
+                    &key(geometry.tensor_roles.attention_input_norm),
+                    hidden,
+                    offset,
+                )?),
                 None,
-                Some(roles.offset_rms_norm(&key("post_attention_layernorm"), hidden, offset)?),
+                Some(roles.offset_rms_norm(
+                    &key(geometry.tensor_roles.ffn_input_norm),
+                    hidden,
+                    offset,
+                )?),
                 None,
             ),
             config::Normalization::SandwichRms {

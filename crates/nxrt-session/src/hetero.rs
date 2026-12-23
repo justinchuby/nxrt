@@ -4876,6 +4876,7 @@ impl RegionRouting {
             let part = &self.partitions[index];
             let mut transfers = 0;
             let (value, bytes) = binding.run(
+                index,
                 &part.input_feeds,
                 run.extents,
                 self.readback_owner(),

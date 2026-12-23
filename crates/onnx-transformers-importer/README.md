@@ -199,9 +199,15 @@ embedding multiplier to the original embedding dtype before Float32 compute.
 Gemma 2 reuses these rules and additionally keeps its pre- and post-branch
 normalization, alternating local attention, query scale, and independent
 attention and logits caps. Null caps remain disabled.
+VaultGemma keeps alternating local attention and independent caps, but uses
+offset RMSNorm only before each sublayer, including the original
+`pre_feedforward_layernorm`.
 Text-only Gemma 3 additionally applies offset RMSNorm to each Q/K head and
 supports independent default or linear RoPE for full and sliding layers.
 Multimodal Gemma 3 checkpoints are not admitted by this text profile.
+Seed-OSS supports the original gated SiLU causal checkpoint with an explicit
+`head_dim`. Its Q/K/V biases and attention output bias are independent, and
+the projected query width may differ from the residual width.
 Outside the Conv1D profiles, projections retain Transformers' `[output, input]` rows even
 for square matrices. The model uses the same Mobius dense decoder as GGUF,
 but each importer keeps the checkpoint's own rotary basis. The graph has

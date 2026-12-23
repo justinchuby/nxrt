@@ -555,6 +555,35 @@ mod oracle {
         f
     }
 
+    pub fn seed_oss(output_bias: bool) -> Fixture {
+        let mut fixture = super::fixture();
+        fixture.rotary_split_half = true;
+        fixture.query_heads = Some(3);
+        let query = 3 * HEAD;
+        for layer in 0..super::LAYERS {
+            for (role, shape) in [
+                ("attn_q", [query, fixture.hidden]),
+                ("attn_output", [fixture.hidden, query]),
+            ] {
+                let key = format!("blk.{layer}.{role}.weight");
+                fixture.wire.retain(|(name, ..)| name != &key);
+                fixture.add(key, &shape, false);
+            }
+            if output_bias {
+                fixture.add(
+                    format!("blk.{layer}.attn_output.bias"),
+                    &[fixture.hidden],
+                    false,
+                );
+            } else {
+                for (role, width) in [("attn_q", query), ("attn_k", HEAD), ("attn_v", HEAD)] {
+                    fixture.add(format!("blk.{layer}.{role}.bias"), &[width], false);
+                }
+            }
+        }
+        fixture
+    }
+
     pub fn gemma2(explicit: bool) -> Fixture {
         let mut fixture = super::fixture();
         fixture.rotary_split_half = true;
@@ -2635,6 +2664,89 @@ fn gemma_sandwich_key(key: &str) -> String {
         name.replace(".post_attention_layernorm.", ".pre_feedforward_layernorm.")
     } else {
         name
+    }
+}
+
+#[test]
+fn vaultgemma_keeps_pre_ffn_offset_norm_and_alternating_attention() {
+    let root = tempfile::tempdir().unwrap();
+    let mut fixture = oracle::gemma2(false);
+    fixture.post_attention_norm = false;
+    fixture.post_ffn_norm = false;
+    fixture.wire.retain(|(key, ..)| {
+        !key.ends_with(".post_attention_norm.weight") && !key.ends_with(".post_ffw_norm.weight")
+    });
+    for (key, values) in &mut fixture.weights {
+        if key.contains("norm") {
+            for value in values {
+                *value -= 1.;
+            }
+        }
+    }
+    let tensors = hf_tensors_with_keys(&fixture, false, "F32", gemma_sandwich_key);
+    for (key, values) in &mut fixture.weights {
+        if key.contains("norm") {
+            for value in values {
+                *value += 1.;
+            }
+        }
+    }
+    let mut cfg = config();
+    cfg["model_type"] = json!("vaultgemma");
+    cfg["architectures"] = json!(["VaultGemmaForCausalLM"]);
+    cfg.as_object_mut().unwrap().remove("hidden_act");
+    cfg["hidden_activation"] = json!("gelu_pytorch_tanh");
+    cfg["head_dim"] = json!(HEAD);
+    cfg["sliding_window"] = json!(2);
+    cfg["query_pre_attn_scalar"] = json!(25.);
+    cfg["attn_logit_softcapping"] = json!(fixture.attention_softcap);
+    cfg["final_logit_softcapping"] = json!(fixture.final_softcap);
+    let windows = write_checkpoint(root.path(), &cfg, &tensors, false);
+    let admission = Arc::new(Admission::default());
+    let imported = import(root.path(), admission.clone());
+    assert_original(&imported, &tensors, &windows, &admission, 1, false);
+    assert_eq!(imported.model.graph.opset_import(""), Some(29));
+    for opt in ["none", "all"] {
+        check_trace(
+            imported.model.graph.clone(),
+            imported.weights.clone(),
+            opt,
+            &fixture,
+            false,
+        );
+    }
+}
+
+#[test]
+fn seed_oss_separates_bias_roles_with_a_query_width_larger_than_hidden() {
+    for output_bias in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = oracle::seed_oss(output_bias);
+        let tensors = hf_tensors(&fixture, false, "F32");
+        let mut cfg = config();
+        cfg["model_type"] = json!("seed_oss");
+        cfg["architectures"] = json!(["SeedOssForCausalLM"]);
+        cfg["head_dim"] = json!(HEAD);
+        cfg["num_attention_heads"] = json!(3);
+        cfg["rope_scaling"] = json!({"rope_type":"default"});
+        if output_bias {
+            cfg["attention_bias"] = json!(false);
+            cfg["attention_out_bias"] = json!(true);
+        }
+        let windows = write_checkpoint(root.path(), &cfg, &tensors, false);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(&imported, &tensors, &windows, &admission, 1, false);
+        assert_eq!(imported.model.graph.opset_import(""), Some(29));
+        for opt in ["none", "all"] {
+            check_trace(
+                imported.model.graph.clone(),
+                imported.weights.clone(),
+                opt,
+                &fixture,
+                false,
+            );
+        }
     }
 }
 
