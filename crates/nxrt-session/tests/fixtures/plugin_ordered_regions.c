@@ -9,6 +9,70 @@ static uint8_t ordered(const OrtNodeComputeInfo *actual, uintptr_t stream) {
     return mode == 20 && !dynamic_scratch && actual == &info && stream;
 }
 
+// Only the explicit queues fixture offers the optional cross-stream tail.
+// Model completion of a pending increment at the device dependency.
+struct QueueSignal {
+    OrtSyncNotificationImpl table;
+    struct ResidentStream *producer;
+    bool active;
+};
+
+static uint8_t queue_edge(const OrtNodeComputeInfo *from, uintptr_t src,
+                          const OrtNodeComputeInfo *to, uintptr_t dst) {
+    return ordered(from, src) && ordered(to, dst) && src != dst &&
+           ((struct ResidentStream *)src)->api.CreateNotification;
+}
+
+static void release_signal(OrtSyncNotificationImpl *raw) { free(raw); }
+
+static OrtStatus *activate_signal(OrtSyncNotificationImpl *raw) {
+    struct QueueSignal *signal = (struct QueueSignal *)raw;
+    if (!signal->producer->pending)
+        return api->CreateStatus(ORT_FAIL, "signal before producer Compute");
+    signal->active = true;
+    return NULL;
+}
+
+static OrtStatus *wait_signal(OrtSyncNotificationImpl *raw, OrtSyncStream *stream) {
+    struct QueueSignal *signal = (struct QueueSignal *)raw;
+    struct ResidentStream *src = signal->producer;
+    void *dst = api->SyncStream_GetHandle(stream);
+    if (!signal->active || !dst || dst == src || !src->pending)
+        return api->CreateStatus(ORT_FAIL, "invalid queue dependency");
+    *src->pending += 1;
+    src->pending = NULL;
+    return NULL;
+}
+
+static OrtStatus *create_signal(OrtSyncStreamImpl *stream, OrtSyncNotificationImpl **out) {
+    struct QueueSignal *signal = calloc(1, sizeof(*signal));
+    if (!signal) return api->CreateStatus(ORT_FAIL, "fixture signal allocation failed");
+    signal->table = (OrtSyncNotificationImpl){
+        .ort_version_supported = ORT_API_VERSION, .Release = release_signal,
+        .Activate = activate_signal, .WaitOnDevice = wait_signal,
+    };
+    signal->producer = (struct ResidentStream *)stream;
+    *out = &signal->table;
+    return NULL;
+}
+
+static OrtStatus *flush_queue(OrtSyncStreamImpl *stream) {
+    struct ResidentStream *queue = (struct ResidentStream *)stream;
+    // A wait can already have consumed this queue's pending increment.
+    if (!queue->pending) return NULL;
+    CHECK(stream_flush(stream));
+    queue->pending = NULL;
+    return NULL;
+}
+
+static OrtStatus *create_queue(OrtEpFactory *factory, const OrtMemoryDevice *device,
+                               const OrtKeyValuePairs *options, OrtSyncStreamImpl **out) {
+    CHECK(create_stream(factory, device, options, out));
+    (*out)->CreateNotification = create_signal;
+    (*out)->Flush = flush_queue;
+    return NULL;
+}
+
 static OrtStatus *record_deferred(OrtEpFactory *factory, uintptr_t handle,
                                   const OrtNodeComputeInfo *const *infos, size_t count,
                                   void *context, NxrtRecordBoundDeviceCallsV1 record, void **out) {
@@ -49,14 +113,16 @@ static int32_t deferred_api(NxrtBoundDeviceGraphApiV1 *out) {
 
 static OrtStatus *governed(const void *memory, const char *name,
                            const OrtApiBase *base, OrtEpFactory **out) {
+    bool queues = name && !strcmp(name, "queues");
     dynamic_scratch = name && !strcmp(name, "dynamic");
     require_scope = name && !strcmp(name, "scoped");
     allow_record = require_scope || (name && !strcmp(name, "record"));
     fail_deferred_compile = name && !strcmp(name, "fail-compile");
     synchronous_deferred = name && (!strcmp(name, "synchronous") || !strcmp(name, "synchronous-failure"));
     CHECK(nxrt_ep_create_governed_factory_v1(
-        memory, dynamic_scratch || allow_record || fail_deferred_compile || synchronous_deferred
+        memory, queues || dynamic_scratch || allow_record || fail_deferred_compile || synchronous_deferred
             ? "ordered" : name, base, out));
+    if (queues) (*out)->CreateSyncStreamForDevice = create_queue;
     if (synchronous_deferred) {
         (*out)->IsStreamAware = NULL;
         // Fail after one successful run, on the second download into reused ports.
@@ -105,7 +171,9 @@ int32_t nxrt_ep_query_extensions_v1(NxrtEpExtensionsV1 *out, char *error, size_t
                         NXRT_EP_EXT_CAP_INDEPENDENT_COMPUTE_INFOS_V1 |
                         NXRT_EP_EXT_CAP_ORDERED_DEVICE_COMPUTE_V1 |
                         NXRT_EP_EXT_CAP_GOVERNED_FACTORY_V1 |
-                        NXRT_EP_EXT_CAP_BOUND_DEVICE_GRAPH_V1;
+                        NXRT_EP_EXT_CAP_BOUND_DEVICE_GRAPH_V1 |
+                        NXRT_EP_EXT_CAP_DEVICE_QUEUE_EDGE_V1;
+    out->device_queue_edge = queue_edge;
     out->query_bound_device_graph_api = deferred_api;
     out->independent_compute_infos = independent;
     out->ordered_device_compute = ordered;
