@@ -425,8 +425,16 @@ impl AttentionSpec {
                 key_prefix.unwrap_or_else(|| key_layout.into()),
                 mask_limit.clone(),
             )?;
-            let probability =
-                lowering::softmax_with_bound(builder, logits, None, false, bound, mask_limit)?;
+            let probability = if metal_subgroup
+                && queries > 1
+                && past > 0
+                && total_keys >= 256
+                && builder.supports_x_workgroup(32)?
+            {
+                lowering::simd_row_softmax(builder, logits)?
+            } else {
+                lowering::softmax_with_bound(builder, logits, None, false, bound, mask_limit)?
+            };
             lowering::values_with_bound(
                 builder,
                 probability,
