@@ -100,6 +100,7 @@ struct AcceleratorEp {
     device: DeviceId,
     reported_device_type: Option<DeviceType>,
     legacy_default_domain: Option<&'static str>,
+    legacy_optimizer_decline: Option<&'static str>,
 }
 
 impl AcceleratorEp {
@@ -149,6 +150,7 @@ impl AcceleratorEp {
             device: DeviceId::new(DeviceType::Mlx, 0),
             reported_device_type: None,
             legacy_default_domain: None,
+            legacy_optimizer_decline: None,
         }
     }
 
@@ -309,6 +311,12 @@ impl ExecutionProvider for AcceleratorEp {
         _: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
         _: nxrt_ep_api::GraphPreparationScope,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
+        if let Some(reason) = self.legacy_optimizer_decline {
+            return Err(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
+                provider: self.name().into(),
+                reason: reason.into(),
+            });
+        }
         if let Some(domain) = self.legacy_default_domain {
             for mut node in graph.nodes_mut().filter(|node| node.domain() == domain) {
                 node.set_domain("");
@@ -9705,8 +9713,6 @@ fn ordered_terminal_fallback_prepares_an_operator_without_a_raw_source_offer() {
     graph.set_opset_import("fixture.relu", 1);
     let id = graph.nodes().keys().next().unwrap();
     graph.node_mut(id).set_domain("fixture.relu");
-    let ordered = crate::ExecutionProviderOrder::new(Arc::new(AcceleratorEp::new(vec![])))
-        .then(Arc::new(AcceleratorEp::new(vec![])));
     let forks = Arc::new(AtomicUsize::new(0));
     let mut fallback = AcceleratorEp::new(vec!["Relu"]);
     fallback.device = DeviceId::cpu();
@@ -9715,11 +9721,19 @@ fn ordered_terminal_fallback_prepares_an_operator_without_a_raw_source_offer() {
     fallback.host_compiler_fork_failure =
         Some("the terminal fallback must not fork a region compiler");
     let fallback: Arc<dyn ExecutionProvider> = Arc::new(fallback);
-    let build = |hetero_enabled, fallback| {
+    let build = |hetero_enabled, cuda_primary, fallback| {
+        let mut primary = AcceleratorEp::new(vec![]);
+        if cuda_primary {
+            primary.device = DeviceId::cpu();
+            primary.reported_device_type = Some(DeviceType::Cuda);
+            primary.legacy_optimizer_decline = Some("CUDA cannot prepare the whole source");
+        }
+        let ordered = crate::ExecutionProviderOrder::new(Arc::new(primary))
+            .then(Arc::new(AcceleratorEp::new(vec![])));
         crate::session_build::build_ordered_with_mode(
             graph.clone(),
             weights(),
-            ordered.clone(),
+            ordered,
             false,
             hetero_enabled,
             fallback,
@@ -9727,8 +9741,8 @@ fn ordered_terminal_fallback_prepares_an_operator_without_a_raw_source_offer() {
             &OnnxLoadLimits::default(),
         )
     };
-    for hetero_enabled in [false, true] {
-        let mut session = build(hetero_enabled, Some(fallback.clone())).unwrap();
+    for (hetero_enabled, cuda_primary) in [(false, false), (true, false), (true, true)] {
+        let mut session = build(hetero_enabled, cuda_primary, Some(fallback.clone())).unwrap();
         assert!(session.single().is_some());
         assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
         assert_eq!(forks.load(Ordering::Relaxed), 0);
@@ -9738,7 +9752,7 @@ fn ordered_terminal_fallback_prepares_an_operator_without_a_raw_source_offer() {
             [0., 2., 0., 4.]
         );
     }
-    let error = build(true, None)
+    let error = build(true, false, None)
         .err()
         .expect("no terminal fallback was configured");
     assert!(

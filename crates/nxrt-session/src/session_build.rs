@@ -644,6 +644,7 @@ fn build_ordered_with_policy(
             }
         }
     }
+    let mut use_configured_whole_fallback = false;
     if split_eligible && hetero_enabled {
         let cpu = resolve_cpu_fallback(selected.fallback_ep.as_ref())?;
         let slots = std::iter::once(Arc::clone(&primary))
@@ -693,6 +694,7 @@ fn build_ordered_with_policy(
             }
             Err(error @ SessionError::UnsupportedOp { .. }) if selected.fallback_ep.is_some() => {
                 tracing::trace!(%error, "letting the configured whole fallback prepare an unclaimed source");
+                use_configured_whole_fallback = true;
                 Ok(None)
             }
             Ok(_) => Ok(None),
@@ -705,7 +707,7 @@ fn build_ordered_with_policy(
         }
     }
 
-    if primary.device_type() == DeviceType::Cuda {
+    if primary.device_type() == DeviceType::Cuda && !use_configured_whole_fallback {
         // Preserve the legacy CUDA placement report on whole-session fallback.
         // Going directly to the single executor also avoids the automatic
         // host-string split for graphs known to be outside the split subset.
