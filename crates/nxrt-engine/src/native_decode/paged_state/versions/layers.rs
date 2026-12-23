@@ -1,0 +1,227 @@
+//! Dependent layers and an immutable carry share one committed boundary.
+//! A later query may depend on earlier contexts, so bind it only when ready.
+use super::super::{Candidate, PagedKvStep, geometries};
+use super::{PagedHistory, PagedKvStore};
+use anyhow::{Context, Result, ensure};
+use nxrt_ir::state::{KvRowInputs, KvRowRegion};
+use nxrt_kv::{MaterializedKv, paged_cache::TokenAppend};
+use nxrt_session::state::{StateConflict, StateHandle, StateProgram, VersionPin, WriteTicket};
+use std::{cell::Cell, num::NonZeroUsize, sync::Arc};
+
+/// One logical cut. Keep the sequence private so a KV-only rewind cannot
+/// pair a shorter history with a later recurrent state. Restore a whole pin.
+pub struct PagedBundle<C> {
+    history: PagedHistory,
+    carry: C,
+}
+
+impl<C> PagedBundle<C> {
+    pub fn rows(&self) -> usize {
+        self.history.rows()
+    }
+    pub fn carry(&self) -> &C {
+        &self.carry
+    }
+    pub fn export(&self) -> Result<MaterializedKv> {
+        self.history.export()
+    }
+}
+
+pub struct PagedLayers {
+    store: PagedKvStore,
+    steps: Vec<PagedKvStep>,
+}
+
+impl PagedKvStore {
+    /// Programs follow physical KV layer order, one per exported pair.
+    /// Several attention readers of one pair belong to the same program.
+    pub fn bind_layers(&self, programs: Vec<StateProgram<KvRowRegion>>) -> Result<PagedLayers> {
+        let layers = geometries(self.borrow()?.cache())?.len();
+        ensure!(
+            programs.len() == layers,
+            "paged store has {layers} layers but got {} programs, bind one per exported KV pair in order",
+            programs.len()
+        );
+        Ok(PagedLayers {
+            store: self.clone(),
+            steps: programs.into_iter().map(PagedKvStep::new).collect(),
+        })
+    }
+}
+
+impl PagedLayers {
+    /// Use () for pure KV or supply a complete immutable initial carry.
+    pub fn start<C>(&self, carry: C) -> Result<StateHandle<PagedBundle<C>>> {
+        Ok(StateHandle::new(PagedBundle {
+            history: self.store.empty_history()?,
+            carry,
+        }))
+    }
+
+    /// Run a bounded chunk under a single reservation and private fork.
+    /// The caller computes the next owned carry and an inspectable output
+    /// per token. No external effects or mutation of earlier carries.
+    pub fn stage<C, I, R>(
+        &self,
+        ticket: WriteTicket<PagedBundle<C>>,
+        inputs: &[I],
+        mut advance: impl FnMut(&mut PagedLayerStep<'_>, &C, &I) -> Result<(C, R)>,
+    ) -> Result<PendingPagedLayers<C, R>> {
+        ticket.ensure_active()?;
+        let base = ticket.base().get();
+        if !Arc::ptr_eq(&self.store.0, &base.history.store.0) {
+            return Err(StateConflict::Foreign.into());
+        }
+        ensure!(
+            !inputs.is_empty(),
+            "empty paged stack, supply at least one token"
+        );
+        let length = base
+            .rows()
+            .checked_add(inputs.len())
+            .context("paged stack length overflow, reduce the chunk")?;
+        let mut loan = self.store.borrow()?;
+        let cache = loan.cache();
+        cache.validate_attention_cut(base.history.sequence, base.rows(), 0, 0)?;
+        let candidate = Candidate::fork(cache, base.history.sequence, base.rows())?;
+        let seq = candidate.sequence();
+        let mut carries = Vec::new();
+        let mut outputs = Vec::new();
+        for (offset, input) in inputs.iter().enumerate() {
+            ticket.ensure_active()?;
+            let mut step = PagedLayerStep {
+                token: candidate.cache.begin_token(seq).with_context(|| {
+                    format!(
+                        "reserve paged stack token {offset} at position {}",
+                        base.rows() + offset
+                    )
+                })?,
+                steps: &self.steps,
+                bytes_read: &candidate.bytes_read,
+                active: &|| ticket.ensure_active(),
+                failed: false,
+            };
+            let previous = carries.last().unwrap_or(&base.carry);
+            let (carry, output) = advance(&mut step, previous, input).with_context(|| {
+                format!(
+                    "advance paged stack token {offset} at position {}",
+                    step.position()
+                )
+            })?;
+            ticket.ensure_active()?;
+            ensure!(
+                !step.failed,
+                "paged stack token {offset} suppressed a layer failure, discard the attempt and retry"
+            );
+            step.token
+                .finish()
+                .with_context(|| format!("finish paged stack token {offset}"))?;
+            carries.push(carry);
+            outputs.push(output);
+        }
+        let bytes_read = candidate.bytes_read.get();
+        let history = PagedHistory {
+            store: self.store.clone(),
+            sequence: candidate.commit(),
+            length,
+        };
+        drop(loan);
+        ticket.ensure_active()?;
+        Ok(PendingPagedLayers {
+            ticket,
+            history,
+            carries,
+            outputs,
+            bytes_read,
+        })
+    }
+}
+
+/// Invocation-scoped authority to dispatch each layer exactly once.
+pub struct PagedLayerStep<'a> {
+    token: TokenAppend<'a>,
+    steps: &'a [PagedKvStep],
+    bytes_read: &'a Cell<usize>,
+    active: &'a dyn Fn() -> Result<(), StateConflict>,
+    failed: bool,
+}
+
+impl PagedLayerStep<'_> {
+    pub fn position(&self) -> usize {
+        self.token.position()
+    }
+
+    /// Every error invalidates this attempt, even if the caller catches it.
+    pub fn run(&mut self, layer: usize, inputs: KvRowInputs<'_>) -> Result<Vec<Vec<f32>>> {
+        ensure!(
+            !self.failed,
+            "previous layer failed, retry the entire paged step"
+        );
+        self.failed = true;
+        (self.active)()?;
+        ensure!(
+            layer == self.token.written(),
+            "got KV layer {layer}, dispatch layer {} next in store order",
+            self.token.written()
+        );
+        let geom = self
+            .token
+            .next_geometry()
+            .context("all KV layers already ran, end this token")?;
+        let step = &self.steps[layer];
+        let rows = step
+            .program
+            .region()
+            .bind(
+                self.position(),
+                geom.num_kv_heads,
+                geom.key_width,
+                geom.value_width,
+                inputs,
+            )
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("bind KV layer {layer}"))?;
+        let result = step
+            .dispatch_layer(&rows, &mut self.token, self.bytes_read)
+            .with_context(|| format!("execute KV layer {layer}"))?;
+        (self.active)()?;
+        self.failed = false;
+        Ok(result)
+    }
+}
+
+/// Each legal nonempty cut has an exact carry, never a truncated final carry.
+#[must_use = "publish a complete cut or drop to abort all groups"]
+pub struct PendingPagedLayers<C, R> {
+    ticket: WriteTicket<PagedBundle<C>>,
+    history: PagedHistory,
+    carries: Vec<C>,
+    outputs: Vec<R>,
+    bytes_read: usize,
+}
+
+impl<C, R> PendingPagedLayers<C, R> {
+    pub fn outputs(&self) -> &[R] {
+        &self.outputs
+    }
+    pub fn bytes_read(&self) -> usize {
+        self.bytes_read
+    }
+
+    pub fn publish_prefix(mut self, accepted: NonZeroUsize) -> Result<VersionPin<PagedBundle<C>>> {
+        self.ticket.ensure_active()?;
+        let count = accepted.get();
+        ensure!(
+            count <= self.carries.len(),
+            "cannot accept {count} tokens from {} staged boundaries, choose a shorter cut",
+            self.carries.len()
+        );
+        let cut = self.ticket.base().get().rows() + count;
+        self.history.trim(cut)?;
+        let carry = self.carries.swap_remove(count - 1);
+        Ok(self.ticket.publish_pinned(PagedBundle {
+            history: self.history,
+            carry,
+        })?)
+    }
+}

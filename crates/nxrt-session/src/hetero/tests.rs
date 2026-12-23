@@ -5001,7 +5001,7 @@ fn borrowed_host_output_is_copied_before_publication() {
     let value = ResidentValue {
         owner,
         buffer: Some(borrowed),
-        _shared: None,
+        shared: None,
         dtype: DataType::Float32,
         shape: vec![1],
     };

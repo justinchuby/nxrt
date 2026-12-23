@@ -1065,3 +1065,189 @@ completion_gate_test!(
     5,
     false
 );
+
+struct MixedFixture {
+    session: crate::InferenceSession,
+    shape: [usize; 1],
+    memory: CpuBufferMemory,
+    manager: ProcessMemoryManager,
+    books: Arc<LedgerGovernor>,
+}
+
+fn mixed_fixture() -> MixedFixture {
+    use nxrt_ir::{Attribute, static_shape};
+    let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap();
+    let manager = ProcessMemoryManager::new().unwrap();
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        64 << 20,
+        0,
+    )));
+    let memory = CpuBufferMemory::governed(&manager, books.clone()).unwrap();
+    let cpu = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(
+            CpuMemoryResources::default()
+                .with_buffer_memory(memory.clone())
+                .unwrap(),
+        )
+        .unwrap(),
+    );
+    let plugin = Arc::new(
+        crate::PluginExecutionProvider::new(
+            crate::plugin_interop::NativePluginSpec::host(
+                path.into(),
+                None,
+                "mlx",
+                "mlx",
+                Default::default(),
+                crate::plugin_interop::PluginPlacement::AllowCpuFallback,
+            )
+            .unwrap(),
+            cpu,
+        )
+        .unwrap(),
+    );
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    // The CPU cast produces a full Host page. MLX claims Mul and Neg.
+    let shape = [usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap() / 4];
+    let x = g.create_named_value("x", DataType::Float8E4M3FN, static_shape(shape));
+    let f = g.create_named_value("f", DataType::Float32, static_shape(shape));
+    let square = g.create_named_value("square", DataType::Float32, static_shape(shape));
+    let y = g.create_named_value("y", DataType::Float32, static_shape(shape));
+    g.add_input(x);
+    g.add_output(y);
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![f]);
+    cast.attributes.insert(
+        "to".into(),
+        Attribute::Int(i64::from(DataType::Float32.to_onnx())),
+    );
+    g.insert_node(cast);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(f), Some(f)],
+        vec![square],
+    ));
+    g.insert_node(Node::new(NodeId(0), "Neg", vec![Some(square)], vec![y]));
+    let session = crate::InferenceSession::builder()
+        .model_graph(g, Arc::new(WeightStore::new()))
+        .execution_provider(plugin)
+        .build()
+        .unwrap();
+    let report = session.heterogeneous_placement_report().unwrap();
+    assert!(
+        report.contains("2 partition(s)")
+            && report.contains("borrowing shared Host boundaries")
+            && report.contains("2 node(s) on mlx")
+            && report.contains("1 node(s) on cpu_ep"),
+        "{report}"
+    );
+    MixedFixture {
+        session,
+        shape,
+        memory,
+        manager,
+        books,
+    }
+}
+
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH, fresh trace and actual Metal"]
+fn mlx_mixed_session_imports_warmed_cpu_boundary() {
+    let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").unwrap();
+    let MixedFixture {
+        mut session,
+        shape,
+        memory,
+        manager,
+        books,
+    } = mixed_fixture();
+    for (i, (byte, expected)) in [(0x38, -1.0f32), (0x40, -4.), (0x44, -9.)]
+        .into_iter()
+        .enumerate()
+    {
+        if i != 0 {
+            session.warmup(&[]).unwrap();
+        }
+        let x = Tensor::from_raw(
+            DataType::Float8E4M3FN,
+            shape.to_vec(),
+            &vec![byte; shape[0]],
+        )
+        .unwrap();
+        let y = session
+            .run_host_inputs(&[("x", x.borrow_host().unwrap())])
+            .unwrap();
+        assert_eq!(y[0].to_vec_f32(), vec![expected; shape[0]]);
+    }
+    drop(session);
+    memory.trim_idle(u64::MAX).unwrap();
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    assert_eq!(books.used(Tier::Host), 0);
+    let events: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
+    let modes = events
+        .iter()
+        .filter(|e| e["cat"] == "ep.input_wrap")
+        .map(|e| e["args"]["mode"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(modes, ["scoped", "created", "reused"]);
+    assert!(events.iter().any(|e| e["cat"] == "ep.path"
+        && e["args"]["path"] == "general"
+        && e["args"]["cache"] == "HIT"));
+}
+
+#[test]
+#[ignore = "requires the completion-test-probe plugin in a fresh process and actual Metal"]
+fn mlx_mixed_failed_join_blocks_cpu_overwrite() {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    let path = std::path::PathBuf::from(std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap());
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let MixedFixture {
+            mut session, shape, ..
+        } = mixed_fixture();
+        session.warmup(&[]).unwrap();
+        let mut run = |byte| {
+            let x = Tensor::from_raw(
+                DataType::Float8E4M3FN,
+                shape.to_vec(),
+                &vec![byte; shape[0]],
+            )
+            .unwrap();
+            session.run_host_inputs(&[("x", x.borrow_host().unwrap())])
+        };
+        run(0x38).unwrap();
+        ready_tx.send(()).unwrap();
+        go_rx.recv().unwrap();
+        let failure = run(0x40).expect_err("injected join failure");
+        let retry = run(0x44).expect_err("CPU must not overwrite a pending MLX read");
+        done_tx
+            .send((failure.to_string(), retry.to_string()))
+            .unwrap();
+    });
+    ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let probe = CompletionProbe::install(&path, 3);
+    go_tx.send(()).unwrap();
+    let done = done_rx.recv_timeout(Duration::from_secs(10));
+    let encoded = probe.encoded();
+    probe.open();
+    worker.join().unwrap();
+    let (failure, retry) = done.expect("failed join must quarantine without waiting for the gate");
+    assert!(encoded);
+    assert!(failure.contains("join failure"), "{failure}");
+    assert!(retry.contains("unresolved device work"), "{retry}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe.value().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The second Cast wrote 2. A premature third producer would have written 3.
+    assert_eq!(probe.value(), Some(2.));
+}

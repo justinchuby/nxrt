@@ -2372,7 +2372,7 @@ struct ResidentValue {
     owner: Arc<dyn ExecutionProvider>,
     buffer: Option<DeviceBuffer>,
     // Retire the borrowed handle before the physical storage and its grant.
-    _shared: Option<Arc<SharedBacking>>,
+    shared: Option<Arc<SharedBacking>>,
 }
 
 impl ResidentValue {
@@ -2399,7 +2399,7 @@ impl ResidentValue {
             shape,
             owner,
             buffer: Some(buffer),
-            _shared: None,
+            shared: None,
         })
     }
 
@@ -3416,7 +3416,18 @@ impl HeterogeneousExecutor {
             // SAFETY: `resident` owns the allocation through the synchronous
             // child run. Cross-provider borrows require the verified shared
             // Host allocator, and liveness releases only after bindings drop.
-            bindings.push(unsafe { child.device_binding_from_external_memory(spec)? });
+            let mut binding = unsafe { child.device_binding_from_external_memory(spec)? };
+            if let Some(owner) = resident
+                .shared
+                .as_deref()
+                .and_then(SharedBacking::registered_input)
+            {
+                // SAFETY: this descriptor borrows the exact managed allocation
+                // that produced the resident. Retention grants lifetime only.
+                unsafe { binding.retain_scoped_input_owner(owner) };
+                binding.require_usable()?;
+            }
+            bindings.push(binding);
         }
         for (value, resident) in &output_residents {
             let spec = ExternalMemorySpec::output(

@@ -1531,6 +1531,15 @@ impl ExecutionProvider for CpuExecutionProvider {
         }
     }
 
+    #[cfg(unix)]
+    fn host_input_granularity(&self) -> Option<usize> {
+        self.context.resources.buffer_memory()?;
+        // SAFETY: sysconf reads the Host mapping granularity without any pointers.
+        usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+            .ok()
+            .filter(|page| page.is_power_of_two())
+    }
+
     fn stable_input_backing<'a>(
         &self,
         buffer: &'a DeviceBuffer,

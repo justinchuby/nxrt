@@ -570,6 +570,11 @@ impl Bucket {
                     &w.output_stride,
                     host,
                 );
+            } else if populated != 0 {
+                // Read-only history has no dense present to publish.
+                prefix = Prefix::Refresh {
+                    populated: past.min(populated) * p.row_bytes,
+                };
             }
             // Use the device's host-visible allocation directly. Its address
             // stays registered with the Metal backend across decode calls.
@@ -1052,7 +1057,8 @@ fn metal_read_only_half_history_preserves_heads_and_rewinds() -> anyhow::Result<
             .downcast_ref::<SymbolicGraph>()
             .unwrap();
         let mut executable = None;
-        for past in [3, 15, 1, 7] {
+        // Switch to different values at the same length, then rewind.
+        for (past, shift) in [(3, 0.), (15, 0.), (1, 0.), (7, 0.), (7, 8.), (3, 0.)] {
             let shapes = [
                 [2, 4, 3, 4],
                 [2, 2, past, 4],
@@ -1069,7 +1075,7 @@ fn metal_read_only_half_history_preserves_heads_and_rewinds() -> anyhow::Result<
                         .map(|i| {
                             let head = i / (shape[2] * shape[3]);
                             encode(match port {
-                                3 => head as f32,
+                                3 => head as f32 + shift,
                                 4 => head as f32 + 16.,
                                 _ => 0.,
                             })
@@ -1100,7 +1106,7 @@ fn metal_read_only_half_history_preserves_heads_and_rewinds() -> anyhow::Result<
             );
             kernel.execute(&feeds, &mut [output])?;
             for (i, v) in out.into_iter().enumerate() {
-                let expected = (i / 36) as f32 + 16. / (past + 1) as f32;
+                let expected = (i / 36) as f32 + (16. + shift * past as f32) / (past + 1) as f32;
                 assert_eq!(v, encode(expected), "{dtype:?} past {past} index {i}");
             }
             let cache = symbolic.specializations.lock().unwrap();

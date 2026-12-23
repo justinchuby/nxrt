@@ -4,7 +4,7 @@ use super::super::{Candidate, geometry};
 use super::{PagedHistory, PagedKvSession};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::state::{BoundKvRows, KvRowInputs};
-use nxrt_kv::{KvCacheOps, PagedKvCache};
+use nxrt_kv::PagedKvCache;
 use nxrt_session::state::{
     StateConflict, StateHandle, StateVersion, VersionPin, WriteCancellation, WriteTicket,
 };
@@ -186,12 +186,7 @@ impl PendingPagedChunk {
         );
         if accepted.get() < self.contexts.len() {
             let cut = self.ticket.base().get().length + accepted.get();
-            self.next
-                .store
-                .borrow()?
-                .cache()
-                .rewind_to(self.next.sequence, cut)?;
-            self.next.length = cut;
+            self.next.trim(cut)?;
         }
         Ok(self.ticket.publish_pinned(self.next)?)
     }

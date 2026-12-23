@@ -2,7 +2,7 @@ use super::*;
 use nxrt_engine::native_decode::{PagedHistory, PagedKvStore};
 use nxrt_session::state::{StateConflict, StateHandle, WriteOutcome, WriteTicket};
 
-fn program(encoding: StateEncoding) -> anyhow::Result<StateProgram<KvRowRegion>> {
+pub(super) fn program(encoding: StateEncoding) -> anyhow::Result<StateProgram<KvRowRegion>> {
     let graph = fixture(encoding)?;
     let feedback = graph
         .opset_import(nxrt_ir::state::DOMAIN)
