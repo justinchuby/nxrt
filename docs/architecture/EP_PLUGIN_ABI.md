@@ -467,6 +467,18 @@ rule applies to a whole graph and a region between Host producers and
 consumers. Preparation rejects resident Device edges when the factory lacks
 stream support. Failure to open an advertised stream propagates.
 
+Direct invocations, prepared dispatches and retained replay reserve the
+same runtime before invoking the plugin. The transaction mutex protects
+only state transitions. Plugin callbacks, including external acquisition,
+Compute and Flush, run without that mutex. Reentry on the same runtime
+returns a busy error without opening a stream or changing the active
+bindings. A retained replay keeps its original stream across invocations.
+
+A successful fence permits retirement of a rejected call only when the
+binding contract allows discarding its writes. A failed fence preserves
+both the original rejection and the fence error and quarantines the live
+owners. A later transfer failure still needs its own completion proof.
+
 Both kinds of factory use the same exclusive port loans, bound Compute
 call and output acquisition checks. An explicit execution lane can reuse
 idle allocations of the required size. A synchronous lane also retains

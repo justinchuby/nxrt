@@ -2,7 +2,7 @@
 
 load("@crates//:crates.bzl", "aliases", "all_crate_deps", "crate_edition")
 load("@rules_rust//rust:defs.bzl", "rust_test")
-load(":packages.bzl", "TEST_CONFIGS")
+load(":packages.bzl", "PACKAGES", "TEST_CONFIGS")
 
 # Build script outputs that Cargo would hand to these libraries.
 _SCRIPTS = {
@@ -51,15 +51,38 @@ def label(name, config = None):
         return ":{}.{}-tests".format(name, config)
     return ":" + (name + "-lib" if name in ["nxrt", "nxrt-router"] else name)
 
-def bin_label(package, binary):
-    return ":nxrt-server-bin" if package == "nxrt-server" else ":" + binary
+def _library_target(name):
+    spec = PACKAGES.get(name, {})
+    types = spec.get("types", [])
+    return "lib" in spec and ("lib" in types or "rlib" in types or types == ["cdylib"])
 
-def _platform_deps(edges, config):
-    deps = [label(d, config) for d in edges.get("common", [])]
+def bin_label(_package, binary):
+    """Return the label of a Cargo binary, suffixed when a library target has its name."""
+    return ":{}-bin".format(binary) if _library_target(binary) and label(binary) == ":" + binary else ":" + binary
+
+def _by_platform(edges, convert = lambda d: d):
+    deps = [convert(d) for d in edges.get("common", [])]
     for platform in ["apple", "linux"]:
         if platform in edges:
-            deps += select({":" + platform: [label(d, config) for d in edges[platform]], "//conditions:default": []})
+            deps += select({":" + platform: [convert(d) for d in edges[platform]], "//conditions:default": []})
     return deps
+
+def _platform_deps(edges, config):
+    return _by_platform(edges, lambda d: label(d, config))
+
+def requires(config):
+    """Skip a target unless `--//bazel:features` enables its configuration's features.
+
+    Args:
+        config: Test configuration from TEST_CONFIGS, or None.
+    """
+    compatible = []
+    for feature in TEST_CONFIGS[config].get("features", []) if config else []:
+        compatible += select({
+            ":features/" + feature: [],
+            "//conditions:default": ["@platforms//:incompatible"],
+        })
+    return compatible
 
 def crate_options(name, spec, config = None):
     """Compiler attributes shared by a package's libraries, binaries and tests.
@@ -70,7 +93,12 @@ def crate_options(name, spec, config = None):
         config: Test configuration from TEST_CONFIGS, or None.
     """
     path = spec["path"]
-    extra = TEST_CONFIGS[config]["extra"].get(name, []) if config else []
+    resolved = TEST_CONFIGS[config] if config else {}
+    extra = resolved.get("extra", {}).get(name, [])
+
+    # Optional dependencies that the configuration's features enable.
+    enabled = _platform_deps(resolved.get("deps", {}).get(name, {}), config)
+    enabled += _by_platform(resolved.get("crates", {}).get(name, {}))
 
     # xtask launches Cargo at runtime from the checkout. Never bake in
     # the temporary execution root of the compiler action.
@@ -85,7 +113,7 @@ def crate_options(name, spec, config = None):
         aliases = {":nxrt-ane-bindings": "ane"} if name == "nxrt-ep-ane" else aliases(package_name = path),
         version = spec["version"],
         edition = crate_edition(package_name = path),
-        deps = _platform_deps(spec["deps"], config) + _SCRIPTS.get(name, []) + all_crate_deps(package_name = path, normal = True),
+        deps = _platform_deps(spec["deps"], config) + enabled + _SCRIPTS.get(name, []) + all_crate_deps(package_name = path, normal = True),
     )
 
 def _shared_library_file_impl(ctx):
@@ -103,8 +131,23 @@ shared_library_file = rule(
 def _shared_label(name):
     return ":{}-cdylib".format(name)
 
+def _test_transition_impl(settings, _attr):
+    # compilation_mode arrives as an enum, not a string.
+    if str(settings["//command_line_option:compilation_mode"]) == "opt":
+        return {"//bazel:single_codegen_unit": False}
+
+    # Keep the configuration, and its output paths, of `bazel build`.
+    return {"//bazel:single_codegen_unit": settings["//bazel:single_codegen_unit"]}
+
+# Tests skip the release-only single codegen unit even under `-c opt`.
+_test_transition = transition(
+    implementation = _test_transition_impl,
+    inputs = ["//command_line_option:compilation_mode", "//bazel:single_codegen_unit"],
+    outputs = ["//bazel:single_codegen_unit"],
+)
+
 def _cargo_test_impl(ctx):
-    test = ctx.attr.test
+    test = ctx.attr.test[0]
     binary = test[DefaultInfo].files_to_run.executable
     windows = ctx.target_platform_has_constraint(ctx.attr._windows[platform_common.ConstraintValueInfo])
     if windows:
@@ -140,7 +183,7 @@ cargo_test = rule(
     implementation = _cargo_test_impl,
     test = True,
     attrs = {
-        "test": attr.label(mandatory = True),
+        "test": attr.label(mandatory = True, cfg = _test_transition),
         "directory": attr.string(mandatory = True),
         "_windows": attr.label(default = "@platforms//os:windows"),
     },
@@ -169,7 +212,7 @@ def crate_tests(name, spec, library):
     # Checked-in paths outside the package that its sources name.
     shared = native.glob(test.get("data", []), allow_empty = True)
     data = files + shared
-    dev = _platform_deps(test.get("dev", {}), config) + all_crate_deps(package_name = path, normal_dev = True)
+    external_dev = all_crate_deps(package_name = path, normal_dev = True)
     macros = all_crate_deps(package_name = path, proc_macro_dev = True)
     renamed = aliases(package_name = path, normal_dev = True)
     env = {"CARGO_PKG_NAME": name}
@@ -188,11 +231,11 @@ def crate_tests(name, spec, library):
         inherited += ["CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "HOME", "USERPROFILE"]
         tags = tags + ["no-sandbox"]
 
-    def merged(attrs, deps):
+    def merged(attrs, deps, config):
         attrs = dict(attrs)
         attrs.pop("version")
         attrs["rustc_env"] = {k: v for k, v in dict(attrs["rustc_env"], **env).items() if k != "CARGO" or name not in _WITHOUT_CARGO}
-        attrs["deps"] = deps + dev
+        attrs["deps"] = deps + _platform_deps(test.get("dev", {}), config) + external_dev
         attrs["proc_macro_deps"] = attrs["proc_macro_deps"] + macros
         attrs["aliases"] = attrs["aliases"] | renamed
         attrs["compile_data"] = [f for f in files + shared if f not in attrs["srcs"]]
@@ -204,11 +247,12 @@ def crate_tests(name, spec, library):
             **attrs
         )
 
-    def declare(target, tags, **attrs):
-        rust_test(name = "_" + target, tags = [t for t in tags if t != "manual"] + ["manual"], **attrs)
+    def declare(target, tags, target_compatible_with = [], **attrs):
+        rust_test(name = "_" + target, tags = [t for t in tags if t != "manual"] + ["manual"], target_compatible_with = target_compatible_with, **attrs)
         cargo_test(
             name = target,
             test = ":_" + target,
+            target_compatible_with = target_compatible_with,
             directory = path,
             args = [a for t in _SKIPPED.get(target, []) for a in ["--skip", t]],
             size = "medium",
@@ -217,37 +261,51 @@ def crate_tests(name, spec, library):
         )
 
     tests = []
-    own = []
     if library:
-        declare(name + "-test", tags, **merged(library, library["deps"]))
+        declare(name + "-test", tags, **merged(library, library["deps"], config))
         tests.append(name + "-test")
-        if "lib" in spec["types"] or "rlib" in spec["types"]:
-            own = [label(name, config)]
-    options = crate_options(name, spec, config)
-    deps = options["deps"] + own
+    rlib = "lib" in spec.get("types", []) or "rlib" in spec.get("types", [])
+
+    def options(config):
+        attrs = crate_options(name, spec, config)
+        attrs["deps"] = attrs["deps"] + ([label(name, config)] if rlib else [])
+        return attrs
+
+    # Required-features targets build in their own configuration and are
+    # skipped unless `--//bazel:features` enables it.
+    bin_configs = spec.get("bin_features", {})
     for binary in test.get("bins", []):
         target = "{}-test-bin-{}".format(name, binary)
+        binary_config = bin_configs.get(binary, config)
+        attrs = options(binary_config)
         declare(
             target,
             crate_name = binary.replace("-", "_"),
             crate_root = spec["bins"][binary],
             tags = tags,
-            **merged(dict(options, srcs = native.glob([path + "/src/**/*.rs"])), deps)
+            target_compatible_with = requires(bin_configs.get(binary)),
+            **merged(dict(attrs, srcs = native.glob([path + "/src/**/*.rs"])), attrs["deps"], binary_config)
         )
         tests.append(target)
-    binaries = spec.get("bins", {})
-    exes = {"CARGO_BIN_EXE_" + b: root + "$(rootpath {})".format(bin_label(name, b)) for b in binaries}
     sources = native.glob([path + "/tests/**/*.rs"], allow_empty = True)
-    for suite, root in test.get("tests", {}).items():
+    test_configs = test.get("features", {})
+    for suite, source in test.get("tests", {}).items():
         target = "{}-test-{}".format(name, suite)
-        attrs = merged(dict(options, srcs = sources if root in sources else sources + [root]), deps)
-        attrs["data"] = data + [bin_label(name, b) for b in binaries]
-        attrs["rustc_env"] = dict(attrs["rustc_env"], **exes)
+        suite_config = test_configs.get(suite, config)
+        features = TEST_CONFIGS[test_configs[suite]]["features"] if suite in test_configs else []
+
+        # As `cargo test`, only the binaries whose required features are on.
+        binaries = [b for b in spec.get("bins", {}) if b not in bin_configs or all([f in features for f in TEST_CONFIGS[bin_configs[b]]["features"]])]
+        attrs = options(suite_config)
+        attrs = merged(dict(attrs, srcs = sources if source in sources else sources + [source]), attrs["deps"], suite_config)
+        attrs["data"] = attrs["data"] + [bin_label(name, b) for b in binaries]
+        attrs["rustc_env"] = dict(attrs["rustc_env"], **{"CARGO_BIN_EXE_" + b: root + "$(rootpath {})".format(bin_label(name, b)) for b in binaries})
         declare(
             target,
             crate_name = suite.replace("-", "_"),
-            crate_root = root,
+            crate_root = source,
             tags = tags + (["manual"] if suite in manual else []),
+            target_compatible_with = requires(test_configs.get(suite)),
             **attrs
         )
         if suite not in manual:

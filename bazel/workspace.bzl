@@ -2,7 +2,7 @@
 
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_shared_library", "rust_static_library")
 load(":packages.bzl", "PACKAGES", "TEST_CONFIGS")
-load(":rust.bzl", "bin_label", "crate_options", "crate_tests", "label", "shared_library_file")
+load(":rust.bzl", "bin_label", "crate_options", "crate_tests", "label", "requires", "shared_library_file")
 
 _BINARIES = [binary for spec in PACKAGES.values() for binary in spec.get("bins", {})]
 _MANUAL = ["nxrt-ep-mlx", "nxrt-mlx-sys"]
@@ -52,9 +52,11 @@ def _declare(name, spec):
             if name in test_config["variants"]:
                 # Only tests link these, so `//...` builds them on demand.
                 rust_library(name = label(name, config)[1:], testonly = True, tags = ["manual"], **_library(name, spec, config))
-    options = crate_options(name, spec)
-    deps = options.pop("deps") + ([label(name)] if rlib else [])
     for binary, src in spec.get("bins", {}).items():
+        # Binaries with required features build in their own configuration.
+        config = spec.get("bin_features", {}).get(binary)
+        options = crate_options(name, spec, config)
+        deps = options.pop("deps") + ([label(name, config)] if rlib else [])
         rust_binary(
             name = bin_label(name, binary)[1:],
             crate_name = binary.replace("-", "_"),
@@ -62,11 +64,15 @@ def _declare(name, spec):
             srcs = native.glob([path + "/src/**/*.rs"]),
             deps = deps,
             tags = tags,
+            testonly = config != None,
+            target_compatible_with = requires(config),
             **options
         )
     crate_tests(name, spec, _library(name, spec, spec.get("test", {}).get("config")) if "lib" in spec else None)
 
 def workspace_crates():
-    """Declare all default library, binary and test targets from Cargo metadata."""
+    """Declare all library, binary and test targets from Cargo metadata."""
+    for feature in sorted({f: None for c in TEST_CONFIGS.values() for f in c.get("features", [])}.keys()):
+        native.config_setting(name = "features/" + feature, flag_values = {"//bazel:features": feature})
     for name, spec in PACKAGES.items():
         _declare(name, spec)

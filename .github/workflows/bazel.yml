@@ -2,6 +2,9 @@ name: Bazel
 
 on:
   workflow_dispatch:
+  # Run the full suite on main daily, including tests that no PR touched.
+  schedule:
+    - cron: "17 7 * * *"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
