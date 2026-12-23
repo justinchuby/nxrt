@@ -617,3 +617,120 @@ cargo test --release --locked -p nxrt-mobius --lib host_stream_handoff
 # Pass the executable printed on the Running unittests line above.
 python3 docs/validation/state-kv/stream_probe.py /path/to/nxrt_mobius-test > stream.csv
 ```
+
+## Typed streams and ordinary tensor execution
+
+Does the synchronous [state program](../../architecture/STATE_OPERATORS.md#selecting-a-gpu-filter)
+avoid a transfer when one filter consumes another's output? The
+[fixture](../../../crates/nxrt-ep-drift/src/operators/causal_conv/state/tests/probe.rs)
+builds the same ONNX 29 graph for every arm. A single FP32 initializer
+holds three taps [¼, −½, 1] per channel. Dilation 1 then 2 gives separate
+raw and filtered histories of 256 and 512 bytes. Each call accepts all
+128 samples on each of 32 channels. A scalar reference checks all 4,096
+output values and 192 history values exactly on each of 74 calls.
+
+```text
+ordinary    signal + two histories → InferenceSession → signal + two histories
+typed       ticket → filter 1 → Host signal → filter 2 → publish both histories
+```
+
+The ordinary controls move the two output tensors into the next call.
+Metal requires exclusive plugin placement. We run the normal graph as one
+partition and also disable partition compilation to separate the cost of
+two executions. The typed arms select both filters on one explicit Rust
+provider. Each measured step includes reservation, staging and publication.
+Inputs already have their native representation at the start of each timer.
+Input generation and all correctness checks run outside the timed step.
+
+### Findings on Apple M5 Ultra
+
+On macOS 27.2.1, the typed CPU path had lower warm p50 in all six pairs.
+On Metal, the whole tensor graph won all six pairs. Keep whole-graph
+execution available when placing a typed region. A useful next step is
+one EP offer for all filters with a common accepted cut. Keep intermediate
+signals on the accelerator and export the required histories. A later
+decision may still need the single-filter path or retained samples.
+
+[All 30 process measurements](typed_stream.csv) used production sources at
+`86d5011c8` with this test fixture, release mode, and ORT unavailable.
+Cells are medians of six process values, with the p50 range in parentheses.
+Cold total is the median of paired setup plus first-call times. Peak RSS
+comes from macOS `/usr/bin/time -l` and includes process startup, libraries
+and validation. GPU allocation peaks were not measured.
+
+|Path|Setup ms|First µs|Cold total ms|Warm p50 µs (range)|Warm p95 µs|Peak RSS MiB|
+|---|---:|---:|---:|---:|---:|---:|
+|CPU tensors|5.81|71.52|5.88|6.06 (5.42–6.71)|6.98|18.04|
+|CPU typed|0.26|16.73|0.28|4.58 (4.25–4.71)|4.71|10.73|
+|Metal tensors, whole|96.58|9,747|106.28|283 (252–330)|1,065|269.09|
+|Metal tensors, split|39.24|63,227|103.10|457 (448–480)|1,760|260.39|
+|Metal typed|92.76|5,895|98.70|450 (445–503)|1,654|250.48|
+
+The split and typed Metal p50 ranges overlap. The split path defers
+compilation to the first call. Both tensor arms include the session and
+dynamic plugin layers. The typed path uses an in-process Rust compiler.
+These comparisons describe complete paths for this small graph. They
+cannot isolate the overhead of a write ticket, or predict another model.
+
+### What crossed the boundary
+
+Separate traces recorded 74 calls in each arm. Each row below describes
+one chunk. `host_input_bytes` counts copies into the backend and
+`repacked_bytes` describes a subset of those bytes. The two counters
+overlap. Runs are native executable calls, independent of command buffer
+splits introduced by tracing.
+
+|Metal path|Calls|Runs per chunk|Host input bytes|Repacked bytes|GPU copy dispatches in / out|
+|---|---:|---:|---:|---:|---:|
+|Whole, first|1|1|17,152|16,384|0 / 1|
+|Whole, remaining|73|1|16,384|16,384|0 / 1|
+|Split tensors|74|2|34,304|0|0 / 0|
+|Typed|74|2|34,304|0|0 / 0|
+
+The whole graph reused 768 history bytes after the first call and reported
+17,152 Host download bytes every time. Each two-run path reported 17,024
+then 17,280 Host input bytes every call. That is two signals of 16,384
+bytes each, two uses of the 384-byte taps and both histories. Their zero
+GPU copy-dispatch counts still allow Host copies. These standalone kernels
+have no graph download counter. A full intermediate signal crosses the
+Host boundary, accounting for 16,384 of the 17,920 extra input bytes
+relative to the warm whole graph.
+
+Every address check observed zero bytes relocated. The typed adapter
+still [builds new histories](../../../crates/nxrt-session/src/state/conv_chain.rs)
+from the raw samples before publication. Replacing publication alone
+cannot remove the intermediate transfer. No zero-copy claim follows.
+
+|Release artifact|SHA-256|
+|---|---|
+|Unit test executable|`d30770574333cecc09e8c987d48be1e449d3b5b6760e6f0dcc4d83d8d7b8d4f0`|
+|Drift plugin|`6950598a46e993a3441db062756abe491925680393b8913c6bf6fd2519bdc645`|
+|Metal backend|`a21b9ace21a33f507b22b9d7ddc22b1183ce8a27197209ee2e44f84c56d6753d`|
+
+### Reproduce the comparison
+
+Use Apple Silicon with a trusted ML Drift v5 Metal backend. All arms use
+one release test executable. Build the tensor plugin from the same tree.
+
+```sh
+export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort
+export NXRT_ML_DRIFT_BACKEND_LIBRARY=/path/to/libnxrt_drift_metal.dylib
+cargo build --release --locked -p nxrt-ep-drift --no-default-features
+export NXRT_TEST_PLUGIN_PATH="$PWD/target/release/libnxrt_ep_drift.dylib"
+cargo test --release --locked -p nxrt-ep-drift --no-default-features --lib --no-run
+# Use the printed unit test executable and a new directory.
+python3 docs/validation/state-kv/typed_stream.py /path/to/drift-test /tmp/stream-results
+```
+
+The [driver](typed_stream.py) holds the shared Darwin host lock, checks
+artifact hashes before each launch, requires GPU utilization at most 10%
+and waits for local Rust and Clang compilation to finish. The idle check
+is a sample. Other desktop activity may still occur during a call.
+The driver collects transfer traces separately, then runs six rounds
+without tracing, reversing CPU order and using each permutation of the
+three Metal cases once. Every case gets a fresh process. System and shader
+caches may already be warm. Setup covers graph and provider construction,
+placement and any eager compilation. First call includes lazy compilation.
+Skip eight more calls and take nearest-rank p50 and p95 over 64 calls.
+Call 74 checks history addresses before and after publication or tensor
+replacement. This measures relocation at that boundary only.
