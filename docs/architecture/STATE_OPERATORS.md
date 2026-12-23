@@ -1388,9 +1388,10 @@ adapter. No physical port enters the source model or the state schema.
 Inspect `reader.graph()` for placement. This is an explicit tensor bridge,
 separate from the synchronous Rust EP row callback.
 
-The current contract covers one FP32 layer, one query position per
-lineage, a fixed batch size and independent output readers. Each reader
-receives its own Boolean visibility intersected with the live length.
+The contract covers one FP32 layer, a fixed total query count and
+independent output readers. Use `stage` for one position per lineage or
+`stage_chunks` for different counts. Each reader receives its own Boolean
+visibility intersected with the live length at that position.
 The runtime holds the tickets and private sequences until all synchronous
 reads return. A binding, capacity, append, dispatch or completion error
 releases the entire attempt. After staging returns, cancellation can still
@@ -1401,6 +1402,55 @@ remain under one bundle. No async access may escape a call.
 only Rust row callback reads and is zero on this path. Use provider
 diagnostics for input packing. Neither counter measures GPU bandwidth.
 See [validation](../validation/state-kv/README.md#tentative-row-dispatch).
+
+#### Verify several positions in one read
+
+When Q, K and V are already available for each position, one verification
+call can cover several positions of a branch. A later query may depend on
+earlier results of another layer. Finish that dependency before submitting
+the call. The adapter never invents a missing query or samples a token.
+
+For example, set both `ReplicaLayout.batch` and `queries` to four. A
+single graph can read three positions for A and one for B, or two each.
+The graph batch counts queries. The tickets count independent decisions.
+
+```text
+lineage          A (16 past)              B (16 past)
+private append   a₁    a₂    a₃           b₁
+table rows       0,1   0,1   0,1          0,2
+visible length   17    18    19           17
+                  └────── one read per output ─┘
+decision         accept 2                 cancel
+new head         18                       16
+```
+
+```rust
+let (chunks, writes) = reader.stage_chunks([
+    (ticket_a, &feeds_a[..3]),
+    (ticket_b, &feeds_b[..1]),
+])?;
+for chunk in chunks {
+    if let Some(n) = decide(chunk.contexts()) {
+        let pin = chunk.publish_prefix(n)?;
+        consume(pin);
+    }
+}
+```
+
+Validate all rows before forking. Append to one private sequence per
+ticket, then repeat its block table references for the queries. Only
+the table, pools, Q and mask enter the read graph. A query at position
+`p` can see at most positions `0..=p`, even when the final page contains
+later values. A dense reader may multiply hidden values by zero, so reject
+nonfinite K/V after the first position in a chunk and use sequential
+dispatch for such inputs. The table and masks grow with the query count
+and capacity. A tensor-only provider may materialize dense gathered rows.
+Size this path for bounded verification batches.
+
+Contexts follow ticket, token and graph output order. The same
+`PendingPagedChunk` used by direct row dispatch trims a rejected suffix
+without replay. Drop the candidate to accept zero. See the
+[ragged and page-boundary tests](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/chunks.rs).
 
 #### Reusing bindings across batches
 
