@@ -1494,6 +1494,15 @@ impl NativeDecodeSession {
                 "prefix handoff requires the same Host memory authority and process manager. Open both decoders from one prepared model or explicitly bind the destination's shared allocator before prefill"
             );
         }
+        for name in self.state_bindings.replacements() {
+            anyhow::ensure!(
+                self.state_bindings
+                    .get(name)
+                    .zip(next.state_bindings.get(name))
+                    .is_some_and(|(a, b)| a.same_reset_image(b)),
+                "fixed state '{name}' has incompatible initializer, dtype or shape. Use the same replacement contract for both decoders"
+            );
+        }
         for session in [&mut *self, &mut *next] {
             session.session.ensure_original_host_arena()?;
             anyhow::ensure!(
@@ -1537,13 +1546,12 @@ impl NativeDecodeSession {
                     .get(name)
                     .context("missing fixed state payload")?;
                 anyhow::ensure!(
-                    binding.is_zero_seed()
-                        && tensor.dtype == binding.dtype()
+                    tensor.dtype == binding.dtype()
                         && tensor.shape == binding.seed_shape()
                         && tensor.layout.is_contiguous(&tensor.shape)
                         && Arc::strong_count(tensor) == 1
                         && Arc::weak_count(tensor) == 0,
-                    "prefix handoff requires an exclusive contiguous fixed KV tensor for {name}"
+                    "prefix handoff requires an exclusive contiguous fixed tensor for {name}. Release snapshots and bind the original replacement shape"
                 );
             }
         }

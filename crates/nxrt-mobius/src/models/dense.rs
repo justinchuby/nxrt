@@ -5135,6 +5135,32 @@ mod tests {
             assert!(graph.inputs().contains(&past));
             assert_eq!(graph.value(past).name.as_deref(), Some(port.input.as_str()));
         }
+        // The capacity lowering slices only reads. A circular write or
+        // mismatched slot count must decline before any reader changes.
+        let lower = nxrt_ir::state::lower_fixed_attention_prefix;
+        let mut lowered = graph.clone();
+        assert!(lower(&mut lowered, 63).is_err());
+        assert_eq!(lowered.num_nodes(), graph.num_nodes());
+        let v = attention.inputs()[2].unwrap();
+        let writer = graph.value(v).producer().unwrap();
+        lowered
+            .node_mut(writer)
+            .attributes_mut()
+            .insert("mode".into(), Attribute::String(b"circular".to_vec()));
+        assert!(lower(&mut lowered, 64).is_err());
+        assert_eq!(lowered.num_nodes(), graph.num_nodes());
+        assert_eq!(lowered.node(attention.id()).inputs(), attention.inputs());
+        let mut lowered = graph.clone();
+        lower(&mut lowered, 64).unwrap();
+        assert_eq!(lowered.outputs(), graph.outputs());
+        for i in [1, 2, 3] {
+            let old = attention.inputs()[i].unwrap();
+            let read = lowered.node(attention.id()).inputs()[i].unwrap();
+            let slice = lowered.node(lowered.value(read).producer().unwrap());
+            assert_eq!(slice.op_type, "Slice");
+            assert_eq!(slice.inputs()[0], Some(old));
+            assert_eq!(lowered.value(old).shape(), graph.value(old).shape());
+        }
         assert!(build(true, Some("mask")).is_err());
         assert!(
             !build(false, None)?
