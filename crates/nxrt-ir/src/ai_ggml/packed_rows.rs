@@ -28,7 +28,7 @@ impl PackedRows {
             ));
         }
         let (block, _) = format.block();
-        if width == 0 || width % block != 0 {
+        if width == 0 || !width.is_multiple_of(block) {
             return Err(format!(
                 "{} rows need a positive width divisible by {block}, got {width}; select a floating-point storage type for this tensor",
                 format.name()

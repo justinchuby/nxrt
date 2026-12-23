@@ -199,6 +199,19 @@ fn empty(dtype: DataType, width: usize) -> Tensor {
     Tensor::from_raw(dtype, vec![1, 1, 0, width], &[]).unwrap()
 }
 
+// Different query lengths can change FP32 reduction order. Only attention
+// outputs have a rounding allowance. Stored rows must remain byte-exact.
+fn assert_attention_matches(actual: &[f32], expected: &[f32], packed_value: bool) {
+    assert_eq!(actual.len(), expected.len());
+    for (index, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+        let tolerance = 8.0 * f32::EPSILON * b.abs().max(1.0);
+        assert!(
+            b.is_finite() && (a - b).abs() <= tolerance,
+            "packed_value={packed_value}, attention output {index}: {a} vs {b} exceeds {tolerance}"
+        );
+    }
+}
+
 #[test]
 fn packed_and_mixed_state_match_across_prefill_chunks_and_store_exact_rows() {
     for packed_value in [false, true] {
@@ -227,7 +240,7 @@ fn packed_and_mixed_state_match_across_prefill_chunks_and_store_exact_rows() {
         let (second, k2, v2) = run(&mut session, 2..5, (k1, v1));
         let (third, k3, v3) = run(&mut session, 5..6, (k2, v2));
         let chunked = [first, second, third].concat();
-        assert_eq!(chunked, whole, "packed_value={packed_value}");
+        assert_attention_matches(&chunked, &whole, packed_value);
         assert_eq!(k3.as_bytes(), key.as_bytes());
         assert_eq!(v3.as_bytes(), value.as_bytes());
 
@@ -247,8 +260,10 @@ fn packed_and_mixed_state_match_across_prefill_chunks_and_store_exact_rows() {
             &value.as_bytes()[..2 * value_bytes],
         )
         .unwrap();
-        let (tail, _, _) = run(&mut session, 2..6, (prefix, value_prefix));
-        assert_eq!(tail, whole[2 * Q_HEADS * WIDTH..]);
+        let (tail, replay_key, replay_value) = run(&mut session, 2..6, (prefix, value_prefix));
+        assert_attention_matches(&tail, &whole[2 * Q_HEADS * WIDTH..], packed_value);
+        assert_eq!(replay_key.as_bytes(), key.as_bytes());
+        assert_eq!(replay_value.as_bytes(), value.as_bytes());
     }
 }
 
