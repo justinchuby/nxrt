@@ -96,6 +96,11 @@ offer unpriced.
 
 `HostRegionOffers::query` binds discovery to a source snapshot, its model
 path and initializer store, and the configured provider instances.
+It preserves the original offers. If a candidate claims across preferred
+higher-priority cuts with fixed ports and private shape relations, discovery
+also asks it once for offers around those cuts.
+For example, linked CPU can offer both the whole graph and the residual after
+an accelerator region, letting the same search price either cover.
 `HostRegionOffers::plan` compares complete covers of those offers after
 the caller admits their memory and residency. Its `PlacementControl` applies
 pins, exclusions, and exclusive placement, including the active phase's hard

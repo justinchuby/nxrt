@@ -363,10 +363,11 @@ fn paged(
     let after = meter.page_traffic();
     assert_eq!(after.cow_bytes, plan.cow_bytes() * count as u64);
     assert_eq!(after.cow_pages, if n == 16 { 0 } else { count as u64 });
-    assert_eq!(after.snapshot_bytes, after.cow_bytes);
+    assert_eq!(after.snapshot_bytes, 0);
+    assert_eq!(after.snapshot_pages, 0);
     assert_eq!(after.migration_pages, 0);
     assert_eq!(after.store_bytes, 3 * 640);
-    assert_eq!(after.peak_store_bytes, after.store_bytes + plan.cow_bytes());
+    assert_eq!(after.peak_store_bytes, after.store_bytes);
     let seed = base.get().export()?;
     let expected = Oracle::new(&work.prefix);
     assert_eq!(seed.layers[0].key, expected.key);

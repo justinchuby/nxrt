@@ -153,10 +153,8 @@ fn fork_estimates_match_private_pages_through_full_staging_and_abort() -> anyhow
         let staged = traffic.page_traffic();
         assert_eq!(staged.cow_bytes - before.cow_bytes, cost.cow_bytes());
         assert_eq!(staged.cow_pages - before.cow_pages, u64::from(tail != 0));
-        assert_eq!(
-            staged.snapshot_bytes - before.snapshot_bytes,
-            cost.cow_bytes()
-        );
+        assert_eq!(staged.snapshot_bytes, 0);
+        assert_eq!(staged.snapshot_pages, 0);
         assert_eq!(staged.migration_bytes, 0);
         assert_eq!(staged.store_bytes, 8 * bytes);
         assert_eq!(pool.live_page_counts()?.0, 2 + cost.private_pages());
@@ -172,7 +170,7 @@ fn fork_estimates_match_private_pages_through_full_staging_and_abort() -> anyhow
         }
         assert_eq!(traffic.page_traffic(), staged);
     }
-    assert_eq!(traffic.page_traffic().peak_store_bytes, 9 * bytes);
+    assert_eq!(traffic.page_traffic().peak_store_bytes, 8 * bytes);
     assert!(history.fork_cost(20, NonZeroUsize::MIN).is_err());
     assert!(history.fork_cost(19, NonZeroUsize::MAX).is_err());
     #[cfg(target_pointer_width = "64")]
