@@ -724,7 +724,46 @@ impl OutboundGraphReader {
             .then_some(MetadataLayout { dtype, dims, bytes })
     }
 
-    /// SAFETY: `graph` is the live Compile callback graph used to construct `self`.
+    /// SAFETY: api and graph belong to the live capability or compilation callback that
+    /// produced this reader. Payloads are borrowed for this call only.
+    pub(crate) unsafe fn with_partition_weights<T>(
+        &self,
+        api: *const ort::OrtApi,
+        graph: *const ort::OrtGraph,
+        enabled: bool,
+        run: impl FnOnce(&nxrt_ep_api::provider::PartitionWeights<'_>) -> T,
+    ) -> Result<T, String> {
+        let mut ids = Vec::new();
+        if enabled {
+            for (&id, weight) in self.graph.initializers() {
+                let value = self.graph.value(id);
+                if value.producer().is_none()
+                    && !self.graph.uses(id).is_empty()
+                    && !matches!(weight, nxrt_ir::WeightRef::Inline(_))
+                    && value
+                        .name
+                        .as_ref()
+                        .is_some_and(|n| self.constant_initializer_names.contains(n))
+                {
+                    ids.push(id);
+                }
+            }
+        }
+        if ids.is_empty() {
+            return Ok(run(&HashMap::new()));
+        }
+        // SAFETY: the host storage stays live through run. Its result
+        // cannot reference the callback's short-lived byte slices.
+        unsafe {
+            self.with_weight_bytes_from_api(api, graph, &ids, |payloads| {
+                let weights = payloads.into_iter().map(|w| (w.id, w.bytes)).collect();
+                Ok(run(&weights))
+            })
+        }
+        .inspect_err(|reason| trace_metadata_failure("partition initializer storage", reason))
+    }
+
+    /// SAFETY: `graph` is the live callback graph used to construct `self`.
     pub(crate) unsafe fn with_weight_bytes(
         &self,
         graph: *const ort::OrtGraph,
@@ -734,13 +773,13 @@ impl OutboundGraphReader {
         unsafe { self.with_weight_bytes_from_api(crate::status::host_api(), graph, ids, upload) }
     }
 
-    unsafe fn with_weight_bytes_from_api(
+    unsafe fn with_weight_bytes_from_api<T>(
         &self,
         api: *const ort::OrtApi,
         graph: *const ort::OrtGraph,
         ids: &[ValueId],
-        upload: impl FnOnce(Vec<BorrowedWeight<'_>>) -> Result<(), String>,
-    ) -> Result<(), String> {
+        upload: impl FnOnce(Vec<BorrowedWeight<'_>>) -> Result<T, String>,
+    ) -> Result<T, String> {
         let mut pending = ids
             .iter()
             .map(|&id| {
@@ -2437,7 +2476,30 @@ mod tests {
         assert_eq!(large.initializer_reads.load(Ordering::Relaxed), 1);
         assert_eq!(large.data_reads.load(Ordering::Relaxed), 1);
 
+        for enabled in [false, true] {
+            let count = unsafe {
+                reader.with_partition_weights(&api, info.cast(), enabled, |weights| {
+                    if enabled {
+                        assert_eq!(weights[&weight].as_ptr(), large.data[1..].as_ptr());
+                    }
+                    weights.len()
+                })
+            }
+            .unwrap();
+            assert_eq!(count, usize::from(enabled));
+            assert_eq!(large.data_reads.load(Ordering::Relaxed), 1 + count);
+        }
         let mut reader = reader;
+        let names = std::mem::take(&mut reader.constant_initializer_names);
+        unsafe {
+            reader.with_partition_weights(&api, info.cast(), true, |weights| {
+                assert!(weights.is_empty())
+            })
+        }
+        .unwrap();
+        assert_eq!(large.data_reads.load(Ordering::Relaxed), 2);
+        reader.constant_initializer_names = names;
+
         let mut graph = Graph::new();
         let x = graph.create_named_value("x", DataType::Float32, nxrt_ir::static_shape([1]));
         graph.add_input(x);

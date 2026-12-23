@@ -10,7 +10,7 @@ pub(crate) struct Fourier {
 }
 
 impl Fourier {
-    pub(super) fn detect(g: &Graph, n: &Node, out: ValueId) -> Option<(usize, Self)> {
+    pub(super) fn detect(g: &Source, n: &Node, out: ValueId) -> Option<(usize, Self)> {
         if n.op_type != "Concat" || g.outputs().contains(&out) {
             return None;
         }

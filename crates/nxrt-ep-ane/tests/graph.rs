@@ -103,12 +103,12 @@ fn strict_graph() -> Result<(), Box<dyn std::error::Error>> {
     let kernel = if dtype == Float32 {
         ep.compile_fp32_with_fp16_compute(&g)?
     } else {
-        ep.compile_claimed_partition(&g)?
+        ep.compile_claimed_partition(&g, &Default::default())?
             .ok_or("ANE declined whole graph")?
     };
     println!("{} nodes, compile {:?}", g.num_nodes(), start.elapsed());
     if dtype != Float32 {
-        assert!(ep.admits_whole_partition(&g));
+        assert!(ep.admits_whole_partition(&g, &Default::default()));
     }
     let layout = |&v| {
         let dims = g

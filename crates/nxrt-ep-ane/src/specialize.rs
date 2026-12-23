@@ -3,7 +3,8 @@
 use super::{error, lower};
 use ane::{DataType::Float32, Graph as Builder, Tensor};
 use half::f16;
-use nxrt_ir::{DataType, Graph, Node, TensorData, ValueId, WeightRef};
+use nxrt_ep_api::provider::PartitionWeights;
+use nxrt_ir::{DataType, Graph, Node, ValueId, WeightRef};
 use std::collections::{HashMap, HashSet};
 
 mod fourier;
@@ -55,21 +56,55 @@ fn producer<'a>(g: &'a Graph, id: ValueId, op: &str) -> Result<&'a Node> {
         .ok_or_else(|| format!("expected standard {op} producing {id:?}"))?;
     Ok(n)
 }
-fn constant(g: &Graph, id: ValueId, dtype: DataType) -> Result<&TensorData> {
-    if g.is_constant_initializer(id)
-        && let Some(WeightRef::Inline(w)) = g.initializer(id)
-        && w.dtype == dtype
-        && w.dims == dims(g, id)?
-        && w.checked_expected_bytes() == Some(w.data.len())
-    {
-        return Ok(w);
-    }
-    Err(format!(
-        "resolve {id:?} to an immutable inline {dtype:?} initializer with matching dimensions"
-    )
-    .into())
+// Callback payloads are separate from owned IR. No borrowed address can
+// enter an initializer, a retained graph or a compiled kernel.
+struct Source<'a> {
+    graph: &'a Graph,
+    weights: Option<&'a PartitionWeights<'a>>,
 }
-fn ints(g: &Graph, id: ValueId) -> Result<Vec<i64>> {
+impl std::ops::Deref for Source<'_> {
+    type Target = Graph;
+    fn deref(&self) -> &Graph {
+        self.graph
+    }
+}
+impl<'a> From<&'a Graph> for Source<'a> {
+    fn from(graph: &'a Graph) -> Self {
+        Self {
+            graph,
+            weights: None,
+        }
+    }
+}
+struct Constant<'a> {
+    dims: Vec<usize>,
+    data: &'a [u8],
+}
+fn constant<'a>(g: &'a Source<'_>, id: ValueId, dtype: DataType) -> Result<Constant<'a>> {
+    let shape = dims(g, id)?;
+    if g.is_constant_initializer(id) && g.value(id).dtype() == dtype {
+        let bytes = match g.initializer(id) {
+            Some(WeightRef::Inline(w)) if w.dtype == dtype && w.dims == shape => Some(&w.data[..]),
+            Some(
+                WeightRef::External {
+                    dtype: dt, dims, ..
+                }
+                | WeightRef::Unresolved { dtype: dt, dims },
+            ) if *dt == dtype && *dims == shape => g.weights.and_then(|ws| ws.get(&id).copied()),
+            _ => None,
+        };
+        if let Some(data) = bytes
+            && nxrt_ir::checked_expected_bytes(dtype, &shape) == Some(data.len())
+        {
+            return Ok(Constant { dims: shape, data });
+        }
+    }
+    Err(
+        format!("resolve {id:?} to an immutable {dtype:?} initializer with matching dimensions")
+            .into(),
+    )
+}
+fn ints(g: &Source, id: ValueId) -> Result<Vec<i64>> {
     let w = constant(g, id, DataType::Int64)?;
     if w.dims.len() > 1 || w.data.len() > 8 * 8 {
         return Err("expected scalar or short INT64 metadata for rank <=4".into());
@@ -79,11 +114,11 @@ fn ints(g: &Graph, id: ValueId) -> Result<Vec<i64>> {
         .map(|x| i64::from_le_bytes(x.try_into().unwrap()))
         .collect())
 }
-fn floats(g: &Graph, id: ValueId) -> Result<&[f32]> {
+fn floats<'a>(g: &'a Source<'_>, id: ValueId) -> Result<&'a [f32]> {
     let w = constant(g, id, DataType::Float32)?;
-    bytemuck::try_cast_slice(&w.data).map_err(|_| "expected aligned inline FP32 data".into())
+    bytemuck::try_cast_slice(w.data).map_err(|_| "expected aligned FP32 data".into())
 }
-fn scalar_float(g: &Graph, id: ValueId) -> Result<f32> {
+fn scalar_float(g: &Source, id: ValueId) -> Result<f32> {
     if !dims(g, id)?.is_empty() {
         return Err(format!("expected an immutable FP32 scalar at {id:?}").into());
     }
@@ -151,7 +186,7 @@ fn logistic(b: &Builder, x: &Tensor) -> Result<Tensor> {
 // Keep the flattened time dimension internal. Arbitrary operators must not
 // observe a different rank, reduction axis, or broadcasting convention.
 fn time_layout(
-    g: &Graph,
+    g: &Source,
     n: &Node,
     region: Option<&Region>,
     tiled: &HashMap<ValueId, [usize; 2]>,
@@ -188,7 +223,7 @@ fn tiled_time(logical: &[usize], physical: &[usize]) -> bool {
     matches!((logical,physical),([b,c,n],[a,d,h,w]) if b==a && c==d && h.checked_mul(*w)==Some(*n))
 }
 struct Compiler<'a> {
-    g: &'a Graph,
+    g: &'a Source<'a>,
     b: Builder,
     values: HashMap<ValueId, Tensor>,
 }
@@ -638,6 +673,35 @@ fn promoted_inputs(g: &Graph, order: &[nxrt_ir::NodeId]) -> Result<HashSet<Value
 }
 
 fn build(g: &Graph) -> Result<lower::Plan> {
+    build_source(&Source::from(g))
+}
+pub(super) fn borrowed_plan(
+    g: &Graph,
+    weights: &PartitionWeights<'_>,
+) -> nxrt_ep_api::Result<lower::Plan> {
+    if weights.is_empty() {
+        return plan(g);
+    }
+    let mut private = g.clone();
+    let mut slots = Vec::new();
+    for (slot, &id) in g.inputs().iter().enumerate() {
+        if !weights.contains_key(&id) {
+            slots.push(slot);
+        }
+    }
+    private.set_inputs(slots.iter().map(|&i| g.inputs()[i]).collect());
+    let mut plan = build_source(&Source {
+        graph: &private,
+        weights: Some(weights),
+    })
+    .map_err(error)?;
+    // The ABI still supplies every original boundary slot.
+    for (slot, _) in plan.inputs.values_mut() {
+        *slot = slots[*slot];
+    }
+    Ok(plan)
+}
+fn build_source(g: &Source) -> Result<lower::Plan> {
     if g.inputs().is_empty() || g.outputs().is_empty() {
         return Err("provide a graph with runtime inputs and computed outputs".into());
     }

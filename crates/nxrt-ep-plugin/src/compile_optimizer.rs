@@ -211,6 +211,7 @@ fn optimize_routed<'a>(
 /// per-node claims. Source kernels eliminated by fusion need not execute.
 pub(crate) fn rewritten_whole_graph_claim(
     original: &Graph,
+    weights: &nxrt_ep_api::provider::PartitionWeights<'_>,
     metadata: &HashMap<String, Arc<nxrt_ir::TensorData>>,
     constants: &HashSet<String>,
     provider: &dyn ExecutionProvider,
@@ -239,7 +240,7 @@ pub(crate) fn rewritten_whole_graph_claim(
     }
     source.set_inputs(inputs);
     let seeded = seed_metadata(&source, metadata);
-    if !provider.admits_whole_partition(seeded.as_ref()) {
+    if !provider.admits_whole_partition(seeded.as_ref(), weights) {
         if prepare_lowered_host_region(&source, metadata, provider, entries, exclusions)?.is_some()
         {
             return whole_graph_claim(original);
@@ -2142,6 +2143,7 @@ mod tests {
             let claim = rewritten_whole_graph_claim(
                 &fixture.graph,
                 &HashMap::new(),
+                &HashMap::new(),
                 &HashSet::new(),
                 &provider,
                 &[],
@@ -2172,6 +2174,7 @@ mod tests {
             rewritten_whole_graph_claim(
                 &fixture.graph,
                 &HashMap::new(),
+                &HashMap::new(),
                 &HashSet::new(),
                 &provider,
                 &[],
@@ -2184,6 +2187,7 @@ mod tests {
         observable.add_output(fixture.selected);
         let claim = rewritten_whole_graph_claim(
             &observable,
+            &HashMap::new(),
             &HashMap::new(),
             &HashSet::new(),
             &provider,
@@ -2318,7 +2322,11 @@ mod tests {
             ) -> nxrt_ep_api::Result<Box<dyn nxrt_ep_api::Kernel>> {
                 self.inner.get_kernel(node, shapes, opset)
             }
-            fn admits_whole_partition(&self, graph: &Graph) -> bool {
+            fn admits_whole_partition(
+                &self,
+                graph: &Graph,
+                _weights: &nxrt_ep_api::provider::PartitionWeights<'_>,
+            ) -> bool {
                 graph.nodes().values().all(|node| {
                     node.op_type != "Reshape"
                         || node
@@ -2363,17 +2371,33 @@ mod tests {
             inner: nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap(),
         };
 
-        let claim = rewritten_whole_graph_claim(&graph, &metadata, &constants, &provider, &[], &[])
-            .unwrap()
-            .expect("seeded constant initializer shape must pass admits_whole_partition");
+        let claim = rewritten_whole_graph_claim(
+            &graph,
+            &HashMap::new(),
+            &metadata,
+            &constants,
+            &provider,
+            &[],
+            &[],
+        )
+        .unwrap()
+        .expect("seeded constant initializer shape must pass admits_whole_partition");
         assert_eq!(claim.node_ids.len(), 1);
         assert_eq!(claim.output_values, vec![y]);
 
         // Without metadata proving target_shape is constant, admission must decline.
         assert!(
-            rewritten_whole_graph_claim(&graph, &HashMap::new(), &constants, &provider, &[], &[])
-                .unwrap()
-                .is_none()
+            rewritten_whole_graph_claim(
+                &graph,
+                &HashMap::new(),
+                &HashMap::new(),
+                &constants,
+                &provider,
+                &[],
+                &[]
+            )
+            .unwrap()
+            .is_none()
         );
     }
 }

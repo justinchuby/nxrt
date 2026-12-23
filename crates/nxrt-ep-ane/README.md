@@ -80,8 +80,10 @@ computation on supported static graphs with FP32 ports. Omitting the option
 or setting it to `0` keeps the default FP16-only plugin contract. Each new
 session reads its own value. The plugin requires fixed boundary shapes and
 can embed only the immutable constants available through the graph callbacks.
-For large convolution filters or projections, use the in-process API with
-the original weight storage.
+For large filters and projections the plugin borrows host-certified immutable
+bytes during discovery and compilation. It keeps no host pointer after either
+callback. The ANE program still owns its packed constants. Overridable inputs
+are never borrowed as weights.
 
 Call `AneExecutionProvider::compile_fp32_with_fp16_compute` explicitly on a
 loaded graph with inline weights. This opt-in path compiles one ANE
