@@ -8,6 +8,8 @@ pub use feedback::{
     FeedbackSession, GraphStateBinding, PublishedStep, StateDecision, StateExtent, TensorSlot,
     TensorState, TensorStateSpec,
 };
+mod region;
+pub use region::{StateDecline, StateProgram, StateSelection};
 mod publication;
 pub use publication::{
     StateConflict, StateHandle, StateVersion, VersionPin, WriteCancellation, WriteOutcome,

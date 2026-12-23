@@ -177,6 +177,17 @@ mod error {
     pub enum SessionError {
         #[error(transparent)]
         StateConflict(#[from] crate::state::StateConflict),
+
+        #[error(
+            "state profile {profile} failed during {phase} on {provider}: {source}. Discard this attempt and check the provider and binding before retrying"
+        )]
+        StateProvider {
+            profile: &'static str,
+            phase: &'static str,
+            provider: String,
+            #[source]
+            source: nxrt_ep_api::EpError,
+        },
         #[error("Host cover alternative #{index}: {source}")]
         HostCoverAlternative {
             index: usize,
