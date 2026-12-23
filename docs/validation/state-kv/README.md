@@ -471,6 +471,43 @@ Use the same Metal setup and three partition settings as above, with
 exact test name. The local debug plugin for this run was
 `9a48c5983b067874e2d78c6c937d1fd8c76d88ffbac8124f830a4bc3dbc86197`.
 
+### Ragged prefix decisions
+
+The [chunk fixture](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/chunks.rs)
+compares a single four-query execution per reader with serial CPU appends.
+It checks every FP32 context within 0.00003 and the final exported K and V
+exactly. Both source encodings use four query heads, two KV heads, widths
+2 and 3 and two readers. One sees just the current position. The other
+sees every causal position. The first batch verifies three tokens on A
+and one on B, accepts two on A and cancels B. The second batch replaces
+the rejected suffix and verifies two tokens per branch in reverse order.
+
+|Batch|Physical pages refreshed|Live K/V bytes written into the replica|
+|---|---:|---:|
+|A × 3, B × 1|3|800|
+|B × 2, A × 2|2|240|
+
+The assertions cover both Host tensors and persistent bindings on Native
+CPU. Counts describe one projection shared by both readers. They exclude
+padding clears, copies within a provider and the source store's private
+page forks. A separate 19-query graph starts empty, accepts 0, 15, 16,
+17 or 19 rows on 16-row pages, then resumes on CPU with a new value.
+The failure fixture checks invalid later inputs and an injected second
+reader error before verifying a successful retry.
+
+Run `cargo test --locked -p nxrt-engine --test state_kv_pages replica::dispatch::chunks`
+with ORT unavailable. For Metal, use the plugin setup above and run under
+the shared host lock.
+
+```sh
+for mode in 1 0; do
+    NXRT_DRIFT_COMPILE_PARTITION="$mode" NXRT_DRIFT_METAL_TIMING=1 \
+    NXRT_DRIFT_METAL_TRANSFER_TIMING=1 \
+    cargo test --locked -p nxrt-engine --test state_kv_pages -- \
+        --ignored replica::dispatch::chunks::metal_ --test-threads=1 --nocapture || break
+done
+```
+
 ### Persistent reader bindings
 
 Run `cargo test --locked -p nxrt-engine --test state_kv_pages replica::dispatch`.

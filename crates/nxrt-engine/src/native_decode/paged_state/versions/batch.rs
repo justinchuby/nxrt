@@ -1,9 +1,9 @@
 //! Ragged causal chunks. One ticket and one private page fork per lineage,
 //! even when several one-token invocations run against the same candidate.
 use super::super::{Candidate, geometry};
-use super::{PagedHistory, PagedKvSession};
+use super::{PagedHistory, PagedKvSession, PagedKvStore};
 use anyhow::{Context, Result, ensure};
-use nxrt_ir::state::{BoundKvRows, KvRowInputs};
+use nxrt_ir::state::{BoundKvRows, KvRowInputs, KvRowRegion};
 use nxrt_kv::PagedKvCache;
 use nxrt_session::state::{
     StateConflict, StateHandle, StateVersion, VersionPin, WriteCancellation, WriteTicket,
@@ -30,6 +30,52 @@ pub struct BoundPagedBatch<'a> {
     members: Vec<Member<'a>>,
 }
 
+impl PagedKvStore {
+    // Direct execution keeps one vector per member. Replica execution
+    // appends to a single query batch. Both must prove the same cuts.
+    pub(super) fn bind_chunk_rows<'a>(
+        &self,
+        cache: &PagedKvCache,
+        region: &'a KvRowRegion,
+        index: usize,
+        base: &PagedHistory,
+        steps: &[KvRowInputs<'a>],
+        rows: &mut Vec<BoundKvRows<'a>>,
+    ) -> Result<()> {
+        let layer = geometry(cache)?;
+        if !Arc::ptr_eq(&self.0, &base.store.0) {
+            return Err(StateConflict::Foreign.into());
+        }
+        ensure!(
+            !steps.is_empty(),
+            "paged chunk {index} is empty, omit idle members"
+        );
+        cache.validate_attention_cut(base.sequence, base.length, 0, 0)?;
+        // Grow only as concrete steps pass the region capacity guard.
+        for (offset, &feeds) in steps.iter().enumerate() {
+            let prefix = base
+                .length
+                .checked_add(offset)
+                .context("paged chunk position overflow, reduce the chunk length")?;
+            rows.push(
+                region
+                    .bind(
+                        prefix,
+                        layer.num_kv_heads,
+                        layer.key_width,
+                        layer.value_width,
+                        feeds,
+                    )
+                    .map_err(anyhow::Error::msg)
+                    .with_context(|| {
+                        format!("bind paged chunk {index} token {offset} at position {prefix}")
+                    })?,
+            );
+        }
+        Ok(())
+    }
+}
+
 impl PagedKvSession {
     /// Reject aliases, stale versions, foreign stores or any invalid token
     /// before dispatching the first member. No cache identifiers escape.
@@ -39,42 +85,17 @@ impl PagedKvSession {
         let tickets = StateHandle::reserve_many(&writers)?;
         let mut loan = self.store.borrow()?;
         let cache = loan.cache();
-        let layer = geometry(cache)?;
         let mut members = Vec::with_capacity(chunks.len());
         for (index, (chunk, ticket)) in chunks.iter().zip(tickets).enumerate() {
-            let base = ticket.base().get();
-            if !Arc::ptr_eq(&self.store.0, &base.store.0) {
-                return Err(StateConflict::Foreign.into());
-            }
-            ensure!(
-                !chunk.steps.is_empty(),
-                "paged chunk {index} is empty, omit idle members"
-            );
-            cache.validate_attention_cut(base.sequence, base.length, 0, 0)?;
-            // Grow only as concrete steps pass the region capacity guard.
             let mut rows = Vec::new();
-            for (offset, &feeds) in chunk.steps.iter().enumerate() {
-                let prefix = base
-                    .length
-                    .checked_add(offset)
-                    .context("paged chunk position overflow, reduce the chunk length")?;
-                rows.push(
-                    self.step
-                        .program
-                        .region()
-                        .bind(
-                            prefix,
-                            layer.num_kv_heads,
-                            layer.key_width,
-                            layer.value_width,
-                            feeds,
-                        )
-                        .map_err(anyhow::Error::msg)
-                        .with_context(|| {
-                            format!("bind paged chunk {index} token {offset} at position {prefix}")
-                        })?,
-                );
-            }
+            self.store.bind_chunk_rows(
+                cache,
+                self.step.program.region(),
+                index,
+                ticket.base().get(),
+                chunk.steps,
+                &mut rows,
+            )?;
             members.push(Member { ticket, rows });
         }
         Ok(BoundPagedBatch {
@@ -159,10 +180,10 @@ pub struct PagedChunkOutcome {
 /// reject the whole chunk without advancing the epoch.
 #[must_use]
 pub struct PendingPagedChunk {
-    ticket: WriteTicket<PagedHistory>,
-    next: PagedHistory,
-    contexts: Vec<Vec<Vec<f32>>>,
-    bytes_read: usize,
+    pub(super) ticket: WriteTicket<PagedHistory>,
+    pub(super) next: PagedHistory,
+    pub(super) contexts: Vec<Vec<Vec<f32>>>,
+    pub(super) bytes_read: usize,
 }
 
 impl PendingPagedChunk {
