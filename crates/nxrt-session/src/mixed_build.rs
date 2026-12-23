@@ -56,13 +56,13 @@ pub(super) fn try_build_ordered_host_split(
     let Some((fallback, requested)) = slots.split_last() else {
         return Ok(None);
     };
-    if requested.iter().any(|slot| {
-        !slot.provider.device_id().is_host_accessible()
-            || slot.provider.host_region_compiler().is_none()
-    }) || graph
-        .nodes()
-        .values()
-        .any(|node| node.has_runtime_artifact())
+    if requested
+        .iter()
+        .any(|slot| !slot.provider.device_id().is_host_accessible())
+        || graph
+            .nodes()
+            .values()
+            .any(|node| node.has_runtime_artifact())
         || nxrt_executor::contains_model_function_calls(graph)
     {
         return Ok(None);
@@ -88,19 +88,27 @@ pub(super) fn try_build_ordered_host_split(
         }
         Err(error) => return Err(error),
     };
-    build(
+    match HeterogeneousExecutor::build_with_logging(
         plan,
         graph,
         weights,
         &providers,
-        cpu,
         None,
         log_growing_symbols,
         preparation,
         limits,
         None,
-    )
-    .map(Some)
+        Some(cpu),
+    ) {
+        Ok(execution) => SessionPlan::mixed(execution, cpu).map(Some),
+        Err(SessionError::OrderedProviderDeclined { reason }) => {
+            // Ordinary placement may select different boundaries. No accepted
+            // Host offer has been compiled in this abandoned attempt.
+            tracing::trace!(%reason, "declining ordered Host cover with an extracted region");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn authorize_cuda_fallback(
@@ -530,6 +538,7 @@ pub(super) fn build(
         preparation,
         limits,
         shared_weights,
+        None,
     )?;
     SessionPlan::mixed(heterogeneous, cpu)
 }
