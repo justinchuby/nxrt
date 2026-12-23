@@ -320,6 +320,14 @@ a retained lane release these loans at completion. Failed submissions never
 return loans to the lane. An unproven fence quarantines the submitted owners.
 The ordered and captured paths still require their own certificates.
 
+A retained lane can also reclaim eager Device inputs and outputs after
+the final consumer or output readback. Only exclusive, fenced allocations
+enter the lane's free list. Both ordered and dynamic calls rebind exact
+byte lengths on the same runtime. Each upload still copies the current
+input. A miss drops incompatible idle ports before allocating, so the
+free list cannot accumulate a separate pool for each port size. Enabling
+capture releases idle ports. Private capture bindings never enter the pool.
+
 The opt-in `InferenceSession::try_from_device_regions` entry point discovers Device
 offers first and asks the Host compiler to cover remaining source nodes.
 The Native governed plugin can report partial proposals on a query-only

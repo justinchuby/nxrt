@@ -7837,6 +7837,7 @@ fn session_lanes_validate_and_rebind_without_device_resources_on_host() {
                 .unwrap();
             assert_byte_identical(&scoped, &expected);
             assert!(lane.device.stream.is_none());
+            assert!(lane.device.workspace.is_none());
             assert!(lane.device.fixed_sequences.is_none());
         }
         let result = std::thread::spawn(move || session.run(&[("x", &input)]).unwrap())
@@ -8189,9 +8190,11 @@ fn mixed_host_alias_rejects_cross_region_mutation_before_dispatch() {
 fn deferred_region_session(
     path: std::path::PathBuf,
     profile: &str,
+    host_reads_y: bool,
 ) -> (
     crate::InferenceSession,
     Arc<nxrt_memory_governor::LeaseLedger>,
+    impl Fn() -> [usize; 4],
 ) {
     use crate::{
         InferenceSession, PluginExecutionProvider,
@@ -8204,6 +8207,18 @@ fn deferred_region_session(
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(7), 64 << 20, 0, 0);
     let memory =
         GovernedDeviceMemory::new(7, Arc::new(LedgerGovernor::new(ledger.clone()))).unwrap();
+    // SAFETY: this test owns the fixture. Its callback synchronously
+    // writes four counts and cannot outlive the library.
+    let fixture = unsafe { libloading::Library::new(&path) }.unwrap();
+    let stats = move || {
+        let mut counts = [0; 4];
+        unsafe {
+            fixture
+                .get::<unsafe extern "C" fn(*mut usize)>(b"fixture_append_stats\0")
+                .unwrap()(counts.as_mut_ptr());
+        }
+        counts
+    };
     // SAFETY: the local fixture defers the final increment to Flush and
     // certifies ordered dispatch only for its scratch-free profile.
     let spec = unsafe {
@@ -8238,7 +8253,13 @@ fn deferred_region_session(
         vec![Some(a), Some(idx)],
         vec![b],
     ));
-    let dependent = graph.insert_node(Node::new(NodeId(2), "Add", vec![Some(y), Some(b)], vec![z]));
+    let addend = if host_reads_y { y } else { a };
+    let dependent = graph.insert_node(Node::new(
+        NodeId(2),
+        "Add",
+        vec![Some(addend), Some(b)],
+        vec![z],
+    ));
     let limits = OnnxLoadLimits::default();
     let weights = Arc::new(WeightStore::new());
     let host = Arc::new(
@@ -8258,7 +8279,7 @@ fn deferred_region_session(
         },
         SourceRegionClaim {
             node_ids: vec![dependent],
-            input_values: vec![y, b],
+            input_values: vec![addend, b],
             output_values: vec![z],
             lowered_work: None,
         },
@@ -8285,7 +8306,47 @@ fn deferred_region_session(
             .collect::<Vec<_>>(),
         [writer, independent, dependent]
     );
-    (session, ledger)
+    (session, ledger, stats)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn mixed_lane_reclaims_direct_outputs_only_after_readback() {
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "direct-regions",
+        "plugin_ordered_regions.c",
+    );
+    let (mut session, ledger, stats) = deferred_region_session(path, "ordered", false);
+    let a = Tensor::from_f32(&[1], &[4.]).unwrap();
+    let idx = Tensor::from_i64(&[1], &[0]).unwrap();
+    let first = Tensor::from_f32(&[1], &[2.]).unwrap();
+    let second = Tensor::from_f32(&[1], &[9.]).unwrap();
+    let inputs = [("a", &a), ("x", &first), ("idx", &idx)];
+    let reference = session.run(&inputs).unwrap();
+    assert_eq!(ledger.used(Tier::Device), 0);
+
+    let mut lane = session.execution_lane();
+    let snapshot = lane.run(&inputs).unwrap();
+    let before = stats();
+    let changed = lane
+        .run(&[("a", &a), ("x", &second), ("idx", &idx)])
+        .unwrap();
+    assert_eq!(changed[1].to_vec_f32(), [10.]);
+    assert_eq!(snapshot[1].to_vec_f32(), [3.]);
+    assert_byte_identical(&reference, &snapshot);
+    assert_eq!(stats()[0], before[0]);
+    assert_eq!(ledger.used(Tier::Device), 8);
+
+    lane.enable_fixed_sequence_capture().unwrap();
+    assert_eq!(ledger.used(Tier::Device), 0);
+    // This singleton declines capture and uses ordinary ordered ports.
+    assert_byte_identical(&lane.run(&inputs).unwrap(), &reference);
+    assert_eq!(stats()[0] - before[0], 2);
+    assert_eq!(ledger.used(Tier::Device), 8);
+    let workspace = lane.device.workspace.as_deref_mut().unwrap();
+    assert!(workspace.take_port(16).is_none());
+    assert_eq!(ledger.used(Tier::Device), 0);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -8296,17 +8357,7 @@ fn mixed_lane_reuses_fenced_scratch_and_rechecks_each_request() {
         "dynamic-regions",
         "plugin_ordered_regions.c",
     );
-    // SAFETY: this test owns the image and its stats callback writes four counts.
-    let fixture = unsafe { libloading::Library::new(&path) }.unwrap();
-    let stats =
-        unsafe { fixture.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_append_stats\0") }
-            .unwrap();
-    let allocations = || {
-        let mut counts = [0; 4];
-        unsafe { stats(counts.as_mut_ptr()) };
-        counts[0]
-    };
-    let (mut session, ledger) = deferred_region_session(path, "dynamic");
+    let (mut session, ledger, stats) = deferred_region_session(path, "dynamic", true);
     let a = Tensor::from_f32(&[1], &[4.]).unwrap();
     let idx = Tensor::from_i64(&[1], &[0]).unwrap();
     let mut lane = session.execution_lane();
@@ -8315,19 +8366,21 @@ fn mixed_lane_reuses_fenced_scratch_and_rechecks_each_request() {
         lane.run(&[("a", &a), ("x", &x), ("idx", &idx)])
             .map(|out| out.iter().map(|v| v.to_vec_f32()[0]).collect::<Vec<_>>())
     };
-    // Each run allocates its current input and output. The third allocation
-    // is necessary only on the first request or a changed scratch extent.
+    // Two four-byte ports stay live. Only a new scratch extent needs
+    // another allocation, even when an invocation skips scratch entirely.
     for (x, bytes, expected) in [
-        (2., 8, 3),
-        (5., 8, 2),
-        (10., 16, 3),
-        (11., 16, 2),
-        (0., 0, 2),
-        (3., 8, 3),
+        (2., 16, 3),
+        (5., 16, 0),
+        (10., 24, 1),
+        (11., 24, 0),
+        (0., 8, 0),
+        (3., 16, 1),
     ] {
-        let before = allocations();
+        let before = stats();
         assert_eq!(run(x).unwrap(), [x + 5., x + 1., 4.]);
-        assert_eq!(allocations() - before, expected, "input {x}");
+        let after = stats();
+        assert_eq!(after[0] - before[0], expected, "input {x}");
+        assert_eq!((after[1] - before[1], after[2] - before[2]), (4, 4));
         assert_eq!(ledger.used(Tier::Device), bytes);
     }
     assert!(
@@ -8337,8 +8390,10 @@ fn mixed_lane_reuses_fenced_scratch_and_rechecks_each_request() {
             .contains("failed after enqueue")
     );
     assert_eq!(ledger.used(Tier::Device), 0);
+    let before = stats();
     assert_eq!(run(7.).unwrap(), [12., 8., 4.]);
-    assert_eq!(ledger.used(Tier::Device), 8);
+    assert_eq!(stats()[0] - before[0], 3);
+    assert_eq!(ledger.used(Tier::Device), 16);
     drop(lane);
     assert_eq!(ledger.used(Tier::Device), 0);
 }
@@ -8351,7 +8406,7 @@ fn ordered_device_fence_follows_independent_cpu_and_precedes_dependent_cpu() {
         "ordered-regions",
         "plugin_ordered_regions.c",
     );
-    let (mut session, ledger) = deferred_region_session(path, "ordered");
+    let (mut session, ledger, stats) = deferred_region_session(path, "ordered", true);
     let mut lane = session.execution_lane();
     let mut run = |x: f32, idx: i64| {
         let x = Tensor::from_f32(&[1], &[x]).unwrap();
@@ -8361,6 +8416,10 @@ fn ordered_device_fence_follows_independent_cpu_and_precedes_dependent_cpu() {
             .map(|out| out.iter().map(|v| v.to_vec_f32()[0]).collect::<Vec<_>>())
     };
     assert_eq!(run(2., 0).unwrap(), [7., 3., 4.]);
+    assert_eq!(ledger.used(Tier::Device), 8);
+    let before = stats();
+    assert_eq!(run(3., 0).unwrap(), [8., 4., 4.]);
+    assert_eq!(stats()[0], before[0]);
     let error = run(5., 1).unwrap_err().to_string();
     assert!(error.contains("out of"), "{error}");
     assert_eq!(ledger.used(Tier::Device), 0);
