@@ -20,6 +20,7 @@ use crate::{Result, SessionError};
 
 #[path = "mixed_build.rs"]
 mod mixed;
+pub(crate) use mixed::compiled_host_fallback;
 
 #[derive(Clone, Copy)]
 struct BuildPlacement {

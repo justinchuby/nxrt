@@ -1713,6 +1713,18 @@ fn explicit_cuda_missing_plugin_never_falls_back() -> Result<(), Box<dyn std::er
 }
 
 #[cfg(feature = "cuda")]
+fn heterogeneous_placement_disabled() -> bool {
+    std::env::var_os("NXRT_HETERO").is_some_and(|value| {
+        !value.to_str().is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on"
+            )
+        })
+    })
+}
+
+#[cfg(feature = "cuda")]
 fn explicit_cuda_preference() -> nxrt_session::DevicePreference {
     nxrt_session::DevicePreference::Explicit {
         device_type: DeviceType::Cuda,
@@ -1725,38 +1737,38 @@ fn explicit_cuda_preference() -> nxrt_session::DevicePreference {
 #[ignore = "requires device 0 and the configured CUDA cdylib discoverable by ordinary Session selection"]
 fn explicit_cuda_device_preferences_use_the_configured_plugin()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut session = InferenceSession::builder()
-        .model_graph(relu_graph(2), Default::default())
-        .device(explicit_cuda_preference())
-        .build()?;
-    assert!(session.execution_provider_fallback_report().is_none());
-    let node = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .expect("one CUDA partition");
-    let artifact = node
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("explicit CUDA must load a Device plugin partition");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-    let x = Tensor::from_f32(&[2], &[-2., 3.])?;
-    assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [0., 3.]);
-    let mut preferred = InferenceSession::builder()
-        .model_graph(relu_graph(2), Default::default())
-        .device(nxrt_session::DevicePreference::Gpu { index: Some(0) })
-        .build()?;
-    assert!(preferred.execution_provider_fallback_report().is_none());
-    let partition = preferred
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("generic GPU selection must load a Device plugin partition");
-    assert_eq!(partition.kernel().registered_device_ordinal(), Some(0));
-    assert_eq!(preferred.run(&[("x", &x)])?[0].to_vec_f32(), [0., 3.]);
+    for (preference, strict) in [
+        (explicit_cuda_preference(), true),
+        (
+            nxrt_session::DevicePreference::Gpu { index: Some(0) },
+            false,
+        ),
+    ] {
+        let mut session = InferenceSession::builder()
+            .model_graph(relu_graph(2), Default::default())
+            .device(preference)
+            .runtime_policy(nxrt_session::SessionRuntimePolicy::default().with_require_cuda(strict))
+            .build()?;
+        assert!(session.execution_provider_fallback_report().is_none());
+        {
+            let plan = session
+                .heterogeneous_plan()
+                .expect("one ordinary CUDA region");
+            assert_eq!(plan.partitions.len(), 1);
+            assert_eq!(plan.partitions[0].device.device_type, DeviceType::Cuda);
+            assert_eq!(plan.partitions[0].device.index, 0);
+            assert!(plan.transfers.is_empty());
+            let mut lane = session.execution_lane();
+            lane.enable_fixed_sequence_capture()?;
+            for (values, expected) in [([-2., 3.], [0., 3.]), ([4., -5.], [4., 0.])] {
+                let x = Tensor::from_f32(&[2], &values)?;
+                assert_eq!(lane.run(&[("x", &x)])?[0].to_vec_f32(), expected);
+                assert_eq!(lane.captured_device_sequence_count(), 1);
+            }
+        }
+        let x = Tensor::from_f32(&[2], &[-2., 3.])?;
+        assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [0., 3.]);
+    }
     Ok(())
 }
 
@@ -1830,14 +1842,7 @@ fn built_in_cuda_selects_a_complete_mixed_region_cover() -> Result<(), Box<dyn s
             .build(),
     );
     let session = builder().build();
-    if std::env::var_os("NXRT_HETERO").is_some_and(|value| {
-        !value.to_str().is_some_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "on"
-            )
-        })
-    }) {
+    if heterogeneous_placement_disabled() {
         assert_strict_decline(session);
         return Ok(());
     }

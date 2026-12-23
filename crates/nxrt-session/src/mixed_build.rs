@@ -1,11 +1,12 @@
 use super::*;
 use crate::hetero::{
-    HeterogeneousExecutor, HeterogeneousPlan, PlacementDecision, ProviderPlacement,
+    DeviceCoverPolicy, HeterogeneousExecutor, HeterogeneousPlan, PlacementDecision,
+    ProviderPlacement,
 };
 use crate::plugin_provider::MixedDeviceMemory;
 use nxrt_ep_api::EpId;
 
-fn compiled_host_fallback(
+pub(crate) fn compiled_host_fallback(
     host: &Arc<dyn ExecutionProvider>,
     weights: &Arc<WeightStore>,
     limits: &nxrt_loader::OnnxLoadLimits,
@@ -244,20 +245,24 @@ pub(super) fn build_with_placement(
         .map(SessionPlan::Selected)
 }
 
+struct CertifiedDevice<'a> {
+    plugin: &'a crate::PluginExecutionProvider,
+    memory: MixedDeviceMemory,
+    policy: DeviceCoverPolicy,
+}
+
 fn certified_device_settings<'a>(
     graph: &Graph,
     ep: &'a dyn ExecutionProvider,
     environment: &SessionBuildEnvironment,
-) -> Result<Option<(&'a crate::PluginExecutionProvider, MixedDeviceMemory)>> {
+) -> Result<Option<CertifiedDevice<'a>>> {
     let mode = environment.placement_mode;
     let selected = &environment.selected;
-    if mode.require_cuda
-        || !mode.hetero_enabled
+    if (mode.require_cuda && ep.device_type() != DeviceType::Cuda)
         || mode.ordered_probe
         || mode.preserve_single_opset
         || selected.node_state_scope.is_some()
         || selected.execution_resources.is_some()
-        || selected.shared_weights.is_some()
     {
         return Ok(None);
     }
@@ -269,6 +274,17 @@ fn certified_device_settings<'a>(
     };
     let Some(memory) = plugin.certified_mixed_device_memory()? else {
         return Ok(None);
+    };
+    // A shared weight group cannot acquire unregistered Host children.
+    // Strict placement still uses the region lane when the factory is funded.
+    let policy = if mode.require_cuda || !mode.hetero_enabled || selected.shared_weights.is_some() {
+        #[cfg(target_os = "linux")]
+        if matches!(memory, MixedDeviceMemory::Probe { .. }) {
+            return Ok(None);
+        }
+        DeviceCoverPolicy::WholeDevice
+    } else {
+        DeviceCoverPolicy::AllowHostCompilerFork
     };
     if graph
         .nodes()
@@ -299,7 +315,11 @@ fn certified_device_settings<'a>(
         );
         return Ok(None);
     }
-    Ok(Some((plugin, memory)))
+    Ok(Some(CertifiedDevice {
+        plugin,
+        memory,
+        policy,
+    }))
 }
 
 fn build_exclusive(
@@ -308,7 +328,11 @@ fn build_exclusive(
     ep: Arc<dyn ExecutionProvider>,
     environment: SessionBuildEnvironment,
 ) -> Result<SessionPlan> {
-    let Some((plugin, memory)) = certified_device_settings(&graph, ep.as_ref(), &environment)?
+    let Some(CertifiedDevice {
+        plugin,
+        memory,
+        policy,
+    }) = certified_device_settings(&graph, ep.as_ref(), &environment)?
     else {
         return build_selected_for_session(
             graph,
@@ -323,55 +347,60 @@ fn build_exclusive(
     let selected = environment.selected;
     let limits = selected.load_limits;
     let model_path = selected.model_path.clone();
-    // Let the ordinary path prepare and try the full program first. Only a
-    // typed coverage decline authorizes retrying the original source regions.
-    let decline = match build_selected_for_session(
-        graph.clone(),
-        weights.clone(),
-        ep.clone(),
-        mode,
-        selected,
-    ) {
-        Ok(exec) => return Ok(SessionPlan::Selected(exec)),
-        Err(
-            decline @ SessionError::Optimize(
-                nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. },
-            ),
-        ) => decline,
-        Err(error) => return Err(error),
-    };
     let cpu = plugin.host_context();
-    let Some(compiler) = compiled_host_fallback(cpu, &weights, &limits)? else {
-        return Err(decline);
+    // The strict plugin has no host-side optimization hook. Keep Native
+    // operator validation ahead of the first GetCapability, as in selection.
+    nxrt_loader::validate_native_operators(&graph)?;
+    let plan = |device, scratch_bytes| {
+        // SAFETY: certified_device_settings checked independent Compile
+        // batches on this pinned image. The probed factory retains it too.
+        unsafe {
+            HeterogeneousExecutor::build_automatic_for_session(
+                &graph,
+                &weights,
+                cpu.clone(),
+                device,
+                scratch_bytes,
+                &limits,
+                model_path.as_deref(),
+                mode.preparation,
+                mode.log_growing_symbols,
+                policy,
+            )
+        }
     };
-    let (device, scratch_bytes): (Arc<dyn ExecutionProvider>, _) = match memory {
-        MixedDeviceMemory::Governed(scratch_bytes) => (ep.clone(), scratch_bytes),
+    let cover = match memory {
+        MixedDeviceMemory::Governed(scratch_bytes) => {
+            plan(ep.clone(), scratch_bytes)?.ok_or_else(|| SessionError::Internal(format!(
+                "provider '{}' lost its validated Device graph during placement. Rebuild with static tensor ports",
+                plugin.name(),
+            )))?
+        }
         #[cfg(target_os = "linux")]
         MixedDeviceMemory::Probe { ordinal } => {
+            // A standard factory has no admitted Device budget. Keep its
+            // whole-provider priority until a typed coverage decline.
+            let decline = match build_selected_for_session(
+                graph.clone(),
+                weights.clone(),
+                ep.clone(),
+                mode,
+                selected,
+            ) {
+                Ok(exec) => return Ok(SessionPlan::Selected(exec)),
+                Err(
+                    decline @ SessionError::Optimize(
+                        nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. },
+                    ),
+                ) => decline,
+                Err(error) => return Err(error),
+            };
             let (governed, scratch_bytes) = plugin.probe_governed_mixed_device(ordinal)
                 .map_err(|error| SessionError::ExecutionProviderUnavailable(format!(
                     "{decline}; could not fund mixed Device placement on ordinal {ordinal}: {error}"
                 )))?;
-            (Arc::new(governed), scratch_bytes)
+            plan(Arc::new(governed), scratch_bytes)?.ok_or(decline)?
         }
-    };
-    // SAFETY: both governed registrations use the exact image that certified
-    // independent Compile batches. No allocation from the whole attempt is reused.
-    let cover = unsafe {
-        HeterogeneousExecutor::build_automatic_for_session(
-            &graph,
-            &weights,
-            compiler,
-            device,
-            scratch_bytes,
-            &limits,
-            model_path.as_deref(),
-            mode.preparation,
-            mode.log_growing_symbols,
-        )?
-    };
-    let Some(cover) = cover else {
-        return Err(decline);
     };
     SessionPlan::mixed(cover, cpu)
 }

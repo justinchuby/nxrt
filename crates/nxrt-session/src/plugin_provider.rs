@@ -66,6 +66,14 @@ pub struct StrictDeviceRegionOffer<'a> {
     geometry: PluginDeviceGeometry,
 }
 
+pub(crate) enum DeviceOffers<'a> {
+    Whole(StrictDeviceRegionOffer<'a>),
+    Cuts {
+        whole_decline: EpError,
+        offers: Vec<StrictDeviceRegionOffer<'a>>,
+    },
+}
+
 enum StrictDeviceRegions<'a> {
     Remaining {
         retained: &'a [&'a [NodeId]],
@@ -440,7 +448,9 @@ impl PluginExecutionProvider {
         graph: &'a Graph,
         initializers: &'a dyn InitializerResolver,
         model_path: Option<&Path>,
-    ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
+        policy: crate::hetero::DeviceCoverPolicy,
+    ) -> nxrt_ep_api::Result<DeviceOffers<'a>> {
+        use crate::hetero::DeviceCoverPolicy;
         use nxrt_ep_api::abi::{OrtGraphView, SubgraphClaim};
         let model_path = resolve_device_model_path(model_path)?;
         let Some((_, geometry)) = self.spec().contract().resident_binding() else {
@@ -473,23 +483,43 @@ impl PluginExecutionProvider {
             geometry,
         };
 
-        if let StrictDeviceRegionDiscovery::Complete(claim) = probe.confirm(
+        let whole_decline = match probe.confirm(
             &projection,
             Some(initializers),
             model_path.as_deref(),
             domain,
         )? {
-            let runtime_inputs = claim.input_values.clone();
-            let members: Vec<_> = view.nodes().collect();
-            let source = SourceRegionClaim::from_membership(&view, &members, |_| true);
-            let mut claim = SourceRegionClaim::from(claim);
-            claim.input_values.extend(
-                source
-                    .input_values
-                    .into_iter()
-                    .filter(|&id| graph.is_initializer(id)),
-            );
-            return Ok(vec![offer(&projection, claim, runtime_inputs, true)]);
+            StrictDeviceRegionDiscovery::Complete(claim) => {
+                let runtime_inputs = claim.input_values.clone();
+                let members: Vec<_> = view.nodes().collect();
+                let source = SourceRegionClaim::from_membership(&view, &members, |_| true);
+                let mut claim = SourceRegionClaim::from(claim);
+                claim.input_values.extend(
+                    source
+                        .input_values
+                        .into_iter()
+                        .filter(|&id| graph.is_initializer(id)),
+                );
+                return Ok(DeviceOffers::Whole(offer(
+                    &projection,
+                    claim,
+                    runtime_inputs,
+                    true,
+                )));
+            }
+            // Ordinary execution must never recover from a malformed
+            // complete boundary by trying a different cut.
+            StrictDeviceRegionDiscovery::Declined(error) => match (&policy, &error) {
+                (DeviceCoverPolicy::SuppliedHostCompiler, _) => error,
+                (_, EpError::DeviceClaimDeclined(_)) => error,
+                _ => return Err(error),
+            },
+        };
+        if matches!(policy, DeviceCoverPolicy::WholeDevice) {
+            return Ok(DeviceOffers::Cuts {
+                whole_decline,
+                offers: Vec::new(),
+            });
         }
 
         let candidates = StrictDeviceProbe::source_candidates(
@@ -563,7 +593,10 @@ impl PluginExecutionProvider {
             }
         }
         if claims.is_empty() {
-            return Ok(Vec::new());
+            return Ok(DeviceOffers::Cuts {
+                whole_decline,
+                offers: Vec::new(),
+            });
         }
         let coalesced = partition.coalesce_claims(&claims).ok_or_else(|| {
             EpError::KernelFailed(format!(
@@ -588,7 +621,10 @@ impl PluginExecutionProvider {
                 }));
             }
         }
-        Ok(result)
+        Ok(DeviceOffers::Cuts {
+            whole_decline,
+            offers: result,
+        })
     }
 
     fn discover_strict_device_regions<'a>(
@@ -848,8 +884,8 @@ impl PluginExecutionProvider {
     }
 
     /// Permit automatic Host/Device region placement for this governed
-    /// strict-static registration when the session enables heterogeneous
-    /// placement. This loads and pins the exact plugin image to check its
+    /// strict-static registration. Disabling heterogeneous placement keeps
+    /// only whole-program offers. This pins the exact plugin image to check its
     /// independent ComputeInfo guarantee. A whole Device graph remains
     /// preferred; an incomplete mixed cover does not authorize all-CPU fallback.
     pub fn with_mixed_device_placement(
