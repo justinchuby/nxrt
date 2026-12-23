@@ -12,10 +12,11 @@ use nxrt_mobius::{
 use serde::{Deserialize, de::IgnoredAny};
 use std::collections::BTreeMap;
 
-pub(crate) const REGISTRATION: FamilyRegistration =
-    FamilyRegistration::new("beit").with_vision(prepare);
-
-const PATCH: &str = "beit.embeddings.patch_embeddings.projection";
+pub(crate) const BEIT: FamilyRegistration = FamilyRegistration::new(BEIT_SOURCE.model_type)
+    .with_vision(|bytes, kind| prepare(bytes, kind, BEIT_SOURCE));
+pub(crate) const DATA2VEC_VISION: FamilyRegistration =
+    FamilyRegistration::new(DATA2VEC_SOURCE.model_type)
+        .with_vision(|bytes, kind| prepare(bytes, kind, DATA2VEC_SOURCE));
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +39,7 @@ struct Config {
     use_relative_position_bias: Option<bool>,
     use_shared_relative_position_bias: Option<bool>,
     use_mask_token: Option<bool>,
+    is_decoder: Option<bool>,
     output_attentions: Option<bool>,
     output_hidden_states: Option<bool>,
     pruned_heads: Option<BTreeMap<usize, Vec<usize>>>,
@@ -91,39 +93,46 @@ struct Config {
     _name_or_path: Option<IgnoredAny>,
 }
 
-pub(crate) fn prepare(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> {
+fn prepare(bytes: &[u8], kind: VisionKind, source: SourceProfile) -> Result<PreparedVision> {
+    let family = source.family;
     ensure!(
         kind == VisionKind::Classification,
-        "BEiT import exposes classifier logits only; use the image classification importer"
+        "{family} import exposes classifier logits only; use the image classification importer"
     );
-    let c: Config = serde_json::from_slice(bytes)
-        .context("read BEiT config.json; supply the original data-only classifier config")?;
+    let c: Config = serde_json::from_slice(bytes).with_context(|| {
+        format!("read {family} config.json; supply the original data-only classifier config")
+    })?;
     ensure!(
-        c.model_type == "beit"
-            && matches!(c.architectures.as_slice(), [name] if name == "BeitForImageClassification"),
-        "BEiT import requires model_type=beit with architecture BeitForImageClassification; got {:?} {:?}",
+        c.model_type == source.model_type && c.architectures == [source.architecture],
+        "{family} import requires model_type={} with architecture {}; got {:?} {:?}",
+        source.model_type,
+        source.architecture,
         c.model_type,
         c.architectures
     );
     ensure!(
         !c.use_mask_token.unwrap_or(false),
-        "BEiT use_mask_token=true is outside the unmasked classification profile; supply an original classifier without a mask token"
+        "{family} use_mask_token=true is outside the unmasked classification profile; supply an original classifier without a mask token"
+    );
+    ensure!(
+        !c.is_decoder.unwrap_or(false),
+        "{family} is_decoder=true is outside the bidirectional classifier profile; restore the original encoder config"
     );
     ensure!(
         !c.output_attentions.unwrap_or(false) && !c.output_hidden_states.unwrap_or(false),
-        "BEiT output_attentions and output_hidden_states are unsupported; use a logits-only classifier config"
+        "{family} output_attentions and output_hidden_states are unsupported; use a logits-only classifier config"
     );
     ensure!(
         c.pruned_heads.as_ref().is_none_or(BTreeMap::is_empty),
-        "BEiT pruned_heads is unsupported; supply an original unpruned classifier"
+        "{family} pruned_heads is unsupported; supply an original unpruned classifier"
     );
     let dtype = declared_dtype(c.dtype.as_deref(), c.torch_dtype.as_deref())?;
     ensure!(
         dtype == Some(DataType::Float32),
-        "BEiT config dtype {dtype:?} is unsupported: this profile requires explicit Float32 and original Float32 weights for matching attention and pooling computation"
+        "{family} config dtype {dtype:?} is unsupported: this profile requires explicit Float32 and original Float32 weights for matching attention and pooling computation"
     );
     let (image, patch, _) = square_patch_grid(
-        "BEiT",
+        family,
         &c.image_size,
         &Size::Scalar(c.patch_size),
         c.num_channels,
@@ -133,16 +142,20 @@ pub(crate) fn prepare(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> 
         (1..=512).contains(&c.num_hidden_layers)
             && c.intermediate_size > 0
             && i64::try_from(c.intermediate_size).is_ok(),
-        "BEiT needs 1–512 layers and a positive Int64 intermediate_size; got layers {}, intermediate_size {}",
+        "{family} needs 1–512 layers and a positive Int64 intermediate_size; got layers {}, intermediate_size {}",
         c.num_hidden_layers,
         c.intermediate_size
     );
     let head_dim = if let Some(width) = c.head_dim {
+        ensure!(
+            source.explicit_head_dim,
+            "{family} derives head width from hidden_size and num_attention_heads and does not use head_dim={width}; restore the original config"
+        );
         width
     } else {
         ensure!(
             c.num_attention_heads > 0 && c.hidden_size.is_multiple_of(c.num_attention_heads),
-            "BEiT hidden_size {} must divide into num_attention_heads {} without an explicit head_dim",
+            "{family} hidden_size {} must divide into num_attention_heads {} without an explicit head_dim",
             c.hidden_size,
             c.num_attention_heads
         );
@@ -157,7 +170,7 @@ pub(crate) fn prepare(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> 
         head_dim,
     )?;
     let labels = label_rows(
-        "BEiT",
+        family,
         c.num_labels,
         c.id2label.as_ref(),
         c.label2id.as_ref(),
@@ -165,18 +178,18 @@ pub(crate) fn prepare(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> 
     let epsilon = c.layer_norm_eps.unwrap_or(1e-12);
     ensure!(
         epsilon.is_finite() && epsilon > 0.,
-        "BEiT layer_norm_eps={epsilon} must be finite and positive; restore the original epsilon"
+        "{family} layer_norm_eps={epsilon} must be finite and positive; restore the original epsilon"
     );
     let scale_init = c.layer_scale_init_value.unwrap_or(0.1);
     ensure!(
         scale_init.is_finite(),
-        "BEiT layer_scale_init_value={scale_init} must be finite; restore the original config"
+        "{family} layer_scale_init_value={scale_init} must be finite; restore the original config"
     );
     let activation = match c.hidden_act.as_deref().unwrap_or("gelu") {
         "gelu" => Activation::GeluErf,
         "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
         other => anyhow::bail!(
-            "BEiT hidden_act={other:?} is unsupported; supply an original GELU classifier"
+            "{family} hidden_act={other:?} is unsupported; supply an original GELU classifier"
         ),
     };
     let geometry = Geometry {
@@ -187,14 +200,42 @@ pub(crate) fn prepare(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> 
         activation,
         layer_scale: scale_init > 0.,
     };
-    Ok(Box::new(move |source| {
-        let model = definition(c, geometry, source)?;
+    Ok(Box::new(move |weights| {
+        let model = definition(c, geometry, source, weights)?;
         Ok(VisionDefinition::from_builder(move |limits| {
             let (graph, dims, labels) = model.build(limits)?;
             Ok(super::VisionGeometry::projected(graph, dims, None, labels))
         }))
     }))
 }
+
+#[derive(Clone, Copy)]
+struct SourceProfile {
+    family: &'static str,
+    model_type: &'static str,
+    architecture: &'static str,
+    root: &'static str,
+    layouts: &'static [Names],
+    explicit_head_dim: bool,
+}
+
+const BEIT_SOURCE: SourceProfile = SourceProfile {
+    family: "BEiT",
+    model_type: "beit",
+    architecture: "BeitForImageClassification",
+    root: "beit",
+    layouts: &[CURRENT, LEGACY],
+    explicit_head_dim: true,
+};
+
+const DATA2VEC_SOURCE: SourceProfile = SourceProfile {
+    family: "Data2Vec Vision",
+    model_type: "data2vec-vision",
+    architecture: "Data2VecVisionForImageClassification",
+    root: "data2vec_vision",
+    layouts: &[LEGACY],
+    explicit_head_dim: false,
+};
 
 struct Geometry {
     patch: usize,
@@ -214,7 +255,7 @@ struct Names {
 }
 
 const CURRENT: Names = Names {
-    layers: "beit.layers",
+    layers: "layers",
     attention: [
         "attention.q_proj",
         "attention.k_proj",
@@ -222,12 +263,12 @@ const CURRENT: Names = Names {
         "attention.o_proj",
     ],
     feed_forward: ["mlp.fc1", "mlp.fc2"],
-    shared_bias: "beit.shared_position_bias",
+    shared_bias: "shared_position_bias",
     local_bias: "relative_position_bias",
 };
 
 const LEGACY: Names = Names {
-    layers: "beit.encoder.layer",
+    layers: "encoder.layer",
     attention: [
         "attention.attention.query",
         "attention.attention.key",
@@ -235,7 +276,7 @@ const LEGACY: Names = Names {
         "attention.output.dense",
     ],
     feed_forward: ["intermediate.dense", "output.dense"],
-    shared_bias: "beit.encoder.relative_position_bias",
+    shared_bias: "encoder.relative_position_bias",
     local_bias: "attention.attention.relative_position_bias",
 };
 
@@ -257,45 +298,48 @@ fn bias_table(roles: &mut Roles<'_>, stem: &str, grid: &FixedGrid, heads: usize)
     if let Some(tensor) = roles.source.remove(index.as_str()) {
         ensure!(
             tensor.dtype == DataType::Int64 && tensor.shape == [grid.tokens(), grid.tokens()],
-            "BEiT legacy buffer {index:?} must have original Int64 shape [{0}, {0}]; restore the checkpoint's derived buffer",
+            "legacy relative-bias buffer {index:?} must have original Int64 shape [{0}, {0}]; restore the checkpoint's derived buffer",
             grid.tokens()
         );
     }
     Ok(table)
 }
 
-fn definition(c: Config, g: Geometry, source: &AdmittedSafeTensors) -> Result<RelativeBiasVision> {
+fn definition(
+    c: Config,
+    g: Geometry,
+    profile: SourceProfile,
+    source: &AdmittedSafeTensors,
+) -> Result<RelativeBiasVision> {
+    let family = profile.family;
     ensure!(
         source.tensors().count() <= 16_384,
-        "BEiT checkpoint exceeds the 16384-tensor limit; select a supported classifier"
+        "{family} checkpoint exceeds the 16384-tensor limit; select a supported classifier"
     );
-    let mut roles = Roles::new(source, &format!("{PATCH}.weight"), Some(DataType::Float32))?;
-    let (current, legacy) = (
+    let name = |role: &str| format!("{}.{role}", profile.root);
+    let patch = name("embeddings.patch_embeddings.projection");
+    let mut roles = Roles::new(source, &format!("{patch}.weight"), Some(DataType::Float32))?;
+    let mut layouts = profile.layouts.iter().filter(|layout| {
         roles
             .source
-            .contains_key("beit.layers.0.layernorm_before.weight"),
-        roles
-            .source
-            .contains_key("beit.encoder.layer.0.layernorm_before.weight"),
-    );
-    let names = match (current, legacy) {
-        (true, false) => CURRENT,
-        (false, true) => LEGACY,
-        _ => anyhow::bail!(
-            "BEiT requires one original layer namespace, beit.layers or beit.encoder.layer; restore the full unmixed classifier checkpoint"
-        ),
-    };
+            .contains_key(name(&format!("{}.0.layernorm_before.weight", layout.layers)).as_str())
+    });
+    let matching = layouts.next().filter(|_| layouts.next().is_none());
+    let names = matching.with_context(|| {
+        let expected = profile.layouts.iter().map(|layout| name(layout.layers)).collect::<Vec<_>>();
+        format!("{family} requires exactly one original layer namespace from {expected:?}; restore the full unmixed classifier checkpoint")
+    })?;
     let hidden = c.hidden_size;
     let attn = g.grid.attention_width();
-    let patch_weight = roles.take(&format!("{PATCH}.weight"), &[hidden, 3, g.patch, g.patch])?;
-    let patch_bias = roles.take(&format!("{PATCH}.bias"), &[hidden])?;
-    let class_token = roles.take("beit.embeddings.cls_token", &[1, 1, hidden])?;
+    let patch_weight = roles.take(&format!("{patch}.weight"), &[hidden, 3, g.patch, g.patch])?;
+    let patch_bias = roles.take(&format!("{patch}.bias"), &[hidden])?;
+    let class_token = roles.take(&name("embeddings.cls_token"), &[1, 1, hidden])?;
     let absolute_positions = c
         .use_absolute_position_embeddings
         .unwrap_or(false)
         .then(|| {
             roles.take(
-                "beit.embeddings.position_embeddings",
+                &name("embeddings.position_embeddings"),
                 &[1, g.grid.tokens(), hidden],
             )
         })
@@ -306,23 +350,24 @@ fn definition(c: Config, g: Geometry, source: &AdmittedSafeTensors) -> Result<Re
         .then(|| {
             bias_table(
                 &mut roles,
-                names.shared_bias,
+                &name(names.shared_bias),
                 &g.grid,
                 c.num_attention_heads,
             )
         })
         .transpose()?;
     let pooling = if c.use_mean_pooling.unwrap_or(true) {
-        Pooling::MeanPatches(norm(&mut roles, "beit.pooler.layernorm", hidden)?)
+        Pooling::MeanPatches(norm(&mut roles, &name("pooler.layernorm"), hidden)?)
     } else {
-        Pooling::ClassToken(norm(&mut roles, "beit.layernorm", hidden)?)
+        Pooling::ClassToken(norm(&mut roles, &name("layernorm"), hidden)?)
     };
     let classifier = roles.linear("classifier", g.labels, hidden, true)?;
     let [query, key, value, output] = names.attention;
     let [up, down] = names.feed_forward;
     let mut blocks = Vec::with_capacity(c.num_hidden_layers);
     for i in 0..c.num_hidden_layers {
-        let path = |role: &str| format!("{}.{i}.{role}", names.layers);
+        let base = name(&format!("{}.{i}", names.layers));
+        let path = |role: &str| format!("{base}.{role}");
         blocks.push(RelativeBiasBlock {
             before_attention: norm(&mut roles, &path("layernorm_before"), hidden)?,
             query: roles.linear(&path(query), attn, hidden, true)?,
@@ -356,7 +401,7 @@ fn definition(c: Config, g: Geometry, source: &AdmittedSafeTensors) -> Result<Re
     }
     if let Some(name) = roles.source.keys().next() {
         anyhow::bail!(
-            "unexpected BEiT tensor {name:?}; restore the unmixed classifier weights and matching bias, layer-scale and pooling config"
+            "unexpected {family} tensor {name:?}; restore the unmixed classifier weights and matching bias, layer-scale and pooling config"
         );
     }
     Ok(RelativeBiasVision {

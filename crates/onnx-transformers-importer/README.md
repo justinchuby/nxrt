@@ -300,10 +300,16 @@ the original identity head returns the pooled features as `logits`. The learned
 probe is not part of this graph.
 
 Image classification also supports the documented Float32 profiles for BEiT,
-EfficientNet, MobileViT, RegNet, SegFormer, SigLIP, and Swin. These retain each
+Data2Vec Vision, EfficientNet, MobileViT, RegNet, SegFormer, SigLIP, and Swin. These retain each
 model's original attention, convolution, and pooling behavior. Supply the
 checkpoint's expected RGB geometry: profiles that need a fixed grid reject
 unsupported resolutions rather than resizing or changing attention.
+
+`Data2VecVisionForImageClassification` uses its original `data2vec_vision`
+SafeTensors namespace and Float32 `pixel_values` `[1, 3, size, size]`. It preserves
+per-layer and shared relative position bias, layer scales, and class-token
+or patch-mean pooling. Base-model features and segmentation are not part of
+this classifier route.
 
 The LeViT and DINOv3 ViT feature profiles return final token rows. DINOv3
 preserves register tokens and applies rotary positions to patch tokens only.

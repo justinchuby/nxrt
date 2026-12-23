@@ -10,8 +10,8 @@ use crate::{
     siglip,
     t5::{self, PreparedEncoderDecoder},
     vision::{
-        PreparedVision, VisionKind, beit, clip_vision, convnext, dinov2, dinov3_vit, efficientnet,
-        levit, mobilenet, mobilevit, poolformer, qwen2_vl_tower, regnet, resnet, segformer,
+        PreparedVision, VisionKind, clip_vision, convnext, dinov2, dinov3_vit, efficientnet, levit,
+        mobilenet, mobilevit, poolformer, qwen2_vl_tower, regnet, relative_bias, resnet, segformer,
         siglip_vision, siglip2_vision, swin, vit,
     },
     waveform, whisper,
@@ -111,7 +111,7 @@ impl FamilyRegistration {
 pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("albert").with_encoder(albert::prepare, true),
     absolute_seq2seq::BART,
-    beit::REGISTRATION,
+    relative_bias::BEIT,
     FamilyRegistration::new("bert").with_encoder(bert::prepare, true),
     bert_generation::REGISTRATION,
     absolute_seq2seq::BLENDERBOT,
@@ -127,6 +127,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     dac::REGISTRATION,
     FamilyRegistration::new("data2vec-text").with_encoder(roberta::prepare_data2vec_text, true),
     waveform::DATA2VEC_AUDIO,
+    relative_bias::DATA2VEC_VISION,
     FamilyRegistration::new("deberta").with_encoder(deberta::prepare_original, true),
     FamilyRegistration::new("deberta-v2").with_encoder(deberta::prepare_v2, true),
     FamilyRegistration::new("deit").with_vision(vit::prepare_deit),

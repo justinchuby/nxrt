@@ -1,4 +1,3 @@
-pub(crate) mod beit;
 pub(crate) mod clip_vision;
 pub(crate) mod convnext;
 pub(crate) mod dinov2;
@@ -10,6 +9,7 @@ pub(crate) mod mobilevit;
 pub(crate) mod poolformer;
 pub(crate) mod qwen2_vl_tower;
 pub(crate) mod regnet;
+pub(crate) mod relative_bias;
 pub(crate) mod resnet;
 pub(crate) mod segformer;
 pub(crate) mod siglip2_vision;
