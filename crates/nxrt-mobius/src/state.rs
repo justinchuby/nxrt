@@ -27,7 +27,7 @@ use crate::{
     component::ComponentArtifact,
     nn::SlidingWindowMask,
 };
-use nxrt_ir::state::KvOp;
+use nxrt_ir::state::{IndexedMode, KvOp, KvWrite};
 use nxrt_ir::{Attribute, DataType, Dim, Shape, ValueId};
 use nxrt_metadata::{
     BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin,
@@ -402,8 +402,8 @@ impl GraphBuilder {
         let explicit =
             matches!(encoding, StateEncoding::ExperimentalV1) && !declarations.is_empty();
         if explicit {
-            // Each import adds one node. Append and projection replace two
-            // Concats, and each read replaces one Attention.
+            // Each import adds one node. Update and projection replace two
+            // tensor writes, and each read replaces one Attention.
             self.check_extra_nodes(
                 kv.iter()
                     .filter(|op| matches!(op, KvOp::Import { .. }))
@@ -412,7 +412,7 @@ impl GraphBuilder {
             let successors: std::collections::HashSet<_> = kv
                 .iter()
                 .filter_map(|op| match op {
-                    KvOp::Append { next, .. } => Some(*next),
+                    KvOp::Update { next, .. } => Some(*next),
                     _ => None,
                 })
                 .collect();
@@ -422,7 +422,7 @@ impl GraphBuilder {
                     .is_none_or(|out| !matches!(out, [k,v] if successors.contains(&[*k,*v])))
             }) {
                 return Err(MobiusError::UnsupportedStateExport(
-                    "pkg.nxrt.state v1 requires a bounded kv_input and a kv_append successor for each feedback group; use Portable for other transitions",
+                    "pkg.nxrt.state v1 requires a bounded KV input and a kv_append or kv_indexed_update successor for each feedback group; use Portable for other transitions",
                 ));
             }
         }
@@ -512,12 +512,6 @@ impl KvSpec {
             ..self.into()
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IndexedMode {
-    Linear,
-    Circular,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -872,7 +866,7 @@ impl GraphBuilder {
                 port("value", StatePortRole::Value, spec.value_width),
             ],
         )?;
-        if update == KvUpdate::Append {
+        if matches!(update, KvUpdate::Append | KvUpdate::Indexed(_)) {
             let [k, v] = &edge.values;
             self.states.kv.push(KvOp::Import {
                 pair: [self.check(k)?, self.check(v)?],
@@ -985,7 +979,8 @@ impl OpBuilder<'_> {
         let [pk, pv] = past.operands();
         let k = append_component(self, pk, key)?;
         let v = append_component(self, pv, value)?;
-        self.builder.states.kv.push(KvOp::Append {
+        self.builder.states.kv.push(KvOp::Update {
+            write: KvWrite::Append,
             past: [self.builder.check(pk)?, self.builder.check(pv)?],
             step: [self.builder.check(key)?, self.builder.check(value)?],
             next: [self.builder.check(&k)?, self.builder.check(&v)?],
@@ -1107,9 +1102,18 @@ impl OpBuilder<'_> {
         let [pk, pv] = past.operands();
         let batch = rank4(self, pk, "indexed KV storage")?.shape[0].clone();
         self.kv_control(start, &batch, "write offsets")?;
-        let key = indexed_component(self, pk, key, start, mode)?;
-        let value = indexed_component(self, pv, value, start, mode)?;
-        Ok(past.successor([key, value]))
+        let k = indexed_component(self, pk, key, start, mode)?;
+        let v = indexed_component(self, pv, value, start, mode)?;
+        self.builder.states.kv.push(KvOp::Update {
+            write: KvWrite::Indexed {
+                start: self.builder.check(start)?,
+                mode,
+            },
+            past: [self.builder.check(pk)?, self.builder.check(pv)?],
+            step: [self.builder.check(key)?, self.builder.check(value)?],
+            next: [self.builder.check(&k)?, self.builder.check(&v)?],
+        });
+        Ok(past.successor([k, v]))
     }
 
     /// Write one physical slot per query row, not a contiguous slice at a start
@@ -1417,10 +1421,7 @@ fn indexed_component(
     start: &Value,
     mode: IndexedMode,
 ) -> Result<Value> {
-    let mode = match mode {
-        IndexedMode::Linear => "linear",
-        IndexedMode::Circular => "circular",
-    };
+    let mode = mode.as_str();
     op.onnx(
         "TensorScatter",
         &[past.into(), update.into(), start.into()],

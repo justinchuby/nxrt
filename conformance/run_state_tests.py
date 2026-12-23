@@ -22,6 +22,10 @@ CASES = {
     "kv_explicit": 5,
     "kv_linear": 5,
     "kv_circular": 5,
+    "kv_linear_explicit": 5,
+    "kv_circular_explicit": 5,
+    "kv_linear_expanded": 5,
+    "kv_circular_expanded": 5,
     "philox_block": 3,
     "philox_tensor": 6,
     "philox_loop": 5,
@@ -125,7 +129,7 @@ def replay(runner: Path, directory: Path, count: int):
     graph = model.graph
     imports = {o.domain: o.version for o in model.opset_import}
     explicit = "pkg.nxrt.state" in imports
-    assert explicit == (directory.name == "test_kv_explicit"), (path, imports)
+    assert explicit == directory.name.endswith("_explicit"), (path, imports)
     for index, dataset in enumerate(datasets(directory, count)):
         # Each invocation starts empty so missing outputs cannot pass via stale files.
         with tempfile.TemporaryDirectory() as scratch:
@@ -183,7 +187,7 @@ def main():
             replay(args.runner.resolve(), vectors / f"test_{name}", count)
         shutil.copytree(root, args.output, dirs_exist_ok=True)
     print(
-        f"Passed {sum(CASES.values())} Native datasets and the default-admission negative control"
+        f"Passed {sum(CASES.values())} Native datasets and default-admission negative controls"
     )
 
 

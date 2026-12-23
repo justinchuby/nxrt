@@ -6,6 +6,7 @@ use super::*;
 pub struct KvPlan {
     pub(super) ops: Vec<KvOp>,
     ports: HashMap<ValueId, Port>,
+    offsets: HashMap<ValueId, (String, Dim)>,
 }
 
 #[derive(Debug)]
@@ -28,11 +29,11 @@ enum Role {
     Output,
 }
 
-/// A borrowed tensor binding. Only a Boolean visibility mask needs host data.
+/// A borrowed tensor binding. Masks and write offsets require contiguous Host bytes.
 pub struct Binding<'a> {
     pub dtype: DataType,
     pub shape: &'a [usize],
-    pub mask: Option<&'a [u8]>,
+    pub data: Option<&'a [u8]>,
 }
 
 impl KvPlan {
@@ -42,6 +43,7 @@ impl KvPlan {
 
     pub(super) fn new(g: &Graph, ops: Vec<KvOp>) -> Result<Self, String> {
         let mut ports = HashMap::new();
+        let mut offsets = HashMap::new();
         let mut names = HashSet::new();
         for &id in g.inputs() {
             let name = g
@@ -84,7 +86,36 @@ impl KvPlan {
                         add(id, DataType::Float32, Role::Input)?;
                     }
                 }
-                KvOp::Append { step, next, .. } => {
+                KvOp::Update {
+                    step, next, write, ..
+                } => {
+                    if let KvWrite::Indexed { start, .. } = write {
+                        let v = g
+                            .try_value(start)
+                            .ok_or_else(|| error(format!("unknown KVUpdate start {start:?}")))?;
+                        let Some([batch]) = v.tensor_shape().map(|s| s.as_slice()) else {
+                            return Err(error(format!(
+                                "KVUpdate start {start:?} must be an Int64 [B] vector"
+                            )));
+                        };
+                        if !v.is_graph_input()
+                            || g.is_initializer(start)
+                            || v.tensor_dtype() != Some(DataType::Int64)
+                        {
+                            return Err(error(format!(
+                                "KVUpdate start {start:?} must be an Int64 graph input without an initializer"
+                            )));
+                        }
+                        offsets.insert(
+                            start,
+                            (
+                                v.name.clone().ok_or_else(|| {
+                                    error(format!("unnamed KVUpdate start {start:?}"))
+                                })?,
+                                *batch,
+                            ),
+                        );
+                    }
                     for id in step {
                         add(id, DataType::Float32, Role::Row)?;
                     }
@@ -106,13 +137,25 @@ impl KvPlan {
                 }
             }
         }
-        let plan = Self { ops, ports };
+        let plan = Self {
+            ops,
+            ports,
+            offsets,
+        };
         plan.check(|_| None, false)?;
         Ok(plan)
     }
 
-    /// Imported histories use their physical extent as the number of live
-    /// rows. An unrelated feedback slot may use separate capacity and length.
+    /// A shape-only signature cannot prove visibility or write addresses.
+    pub fn has_value_guards(&self) -> bool {
+        !self.offsets.is_empty()
+            || self
+                .ports
+                .values()
+                .any(|p| matches!(p.source, Source::Feed(_, DataType::Bool)))
+    }
+
+    /// Both histories and fixed banks require the full supplied tensor. An unrelated feedback slot may use separate capacity and length.
     pub fn imports_history(&self, input: &str) -> bool {
         self.ops.iter().any(|op| match op {
             KvOp::Import { pair, .. } => pair
@@ -124,7 +167,7 @@ impl KvPlan {
 
     /// Check a one-to-one input -> output mapping against source identities,
     /// before using graph results as feedback. A caller can choose any one
-    /// exported descendant, but both halves must come from the same append.
+    /// exported descendant, but both halves must come from the same update.
     /// Unrelated tensor feedback and unbound KV pairs remain legal.
     pub fn validate_feedback(&self, links: &[(&str, &str)]) -> Result<(), String> {
         let mut inputs = HashSet::new();
@@ -148,7 +191,7 @@ impl KvPlan {
                     roots.insert(pair, names);
                     pending.extend(names.into_iter().filter(|name| inputs.contains(name)));
                 }
-                KvOp::Append { past, next, .. } => {
+                KvOp::Update { past, next, .. } => {
                     let names = roots[&past];
                     roots.insert(next, names);
                     let sources = next.map(|id| match &self.ports[&id].source {
@@ -171,7 +214,7 @@ impl KvPlan {
         }
         if let Some(name) = pending.into_iter().next() {
             return Err(error(format!(
-                "KV input {name:?} needs a complete exported append pair"
+                "KV input {name:?} needs a complete exported update pair"
             )));
         }
         Ok(())
@@ -240,7 +283,7 @@ impl KvPlan {
                         id,
                         (
                             name,
-                            feed.mask.ok_or_else(|| {
+                            feed.data.ok_or_else(|| {
                                 error(format!("mask {name:?} needs readable Boolean data"))
                             })?,
                         ),
@@ -276,7 +319,12 @@ impl KvPlan {
                         )));
                     }
                 }
-                KvOp::Append { past, step, next } => {
+                KvOp::Update {
+                    past,
+                    step,
+                    next,
+                    write,
+                } => {
                     let capacity = caps[&past];
                     let (k, v) = pair(past, &facts)?;
                     let (nk, nv) = pair(step, &facts)?;
@@ -287,18 +335,47 @@ impl KvPlan {
                             .all(|&i| agree(k[i], nk[i]) && agree(v[i], nv[i]))
                     {
                         return Err(error(format!(
-                            "KVAppend {step:?} must match {past:?} with 1..={capacity} new rows"
+                            "KV write {step:?} must match {past:?} with 1..={capacity} new rows"
                         )));
                     }
-                    let length = match (k[2], nk[2]) {
-                        (Some(p), Some(t)) => {
-                            let end = p.checked_add(t).filter(|&end| end <= capacity)
+                    let length = match write {
+                        KvWrite::Indexed { start, mode } => {
+                            let (name, dim) = &self.offsets[&start];
+                            if !agree(k[2], Some(capacity))
+                                || !agree(v[2], Some(capacity))
+                                || !agree(k[0], dim.as_static())
+                            {
+                                return Err(error(format!(
+                                    "KVUpdate {next:?} requires a full bank of {capacity} rows and one offset per lane in {name:?}"
+                                )));
+                            }
+                            if bound {
+                                let (Some(batch), Some(rows)) = (k[0], nk[2]) else {
+                                    return Err(error(format!(
+                                        "unresolved KVUpdate geometry for {next:?}"
+                                    )));
+                                };
+                                if let Dim::Symbolic(symbol) = dim
+                                    && *symbols.entry(*symbol).or_insert(batch) != batch
+                                {
+                                    return Err(error(format!(
+                                        "KVUpdate offset {name:?} violates batch symbol {symbol:?}, expected {batch}"
+                                    )));
+                                }
+                                check_offsets(name, inputs(name), mode, batch, rows, capacity)?;
+                            }
+                            Some(capacity)
+                        }
+                        KvWrite::Append => match (k[2], nk[2]) {
+                            (Some(p), Some(t)) => {
+                                let end = p.checked_add(t).filter(|&end| end <= capacity)
                                 .ok_or_else(|| error(format!(
                                     "KVAppend {next:?} length {p}+{t} exceeds capacity {capacity}"
                                 )))?;
-                            Some(end)
-                        }
-                        _ => None,
+                                Some(end)
+                            }
+                            _ => None,
+                        },
                     };
                     for (id, mut expected) in [(next[0], k), (next[1], v)] {
                         expected[2] = length;
@@ -360,6 +437,37 @@ impl KvPlan {
         }
         Ok(())
     }
+}
+
+fn check_offsets(
+    name: &str,
+    feed: Option<Binding<'_>>,
+    mode: IndexedMode,
+    batch: usize,
+    rows: usize,
+    capacity: usize,
+) -> Result<(), String> {
+    let bytes = feed
+        .filter(|v| v.dtype == DataType::Int64 && v.shape == [batch])
+        .and_then(|v| v.data)
+        .filter(|data| batch.checked_mul(8) == Some(data.len()))
+        .ok_or_else(|| {
+            error(format!(
+                "KVUpdate requires readable Int64 [{batch}] offsets in {name:?}"
+            ))
+        })?;
+    // Row count was checked against the bound. Compare to the last legal
+    // start so even INT64_MAX plus a multi-row chunk cannot overflow.
+    for (lane, &word) in bytes.as_chunks::<8>().0.iter().enumerate() {
+        let offset = i64::from_ne_bytes(word);
+        if offset < 0 || (mode == IndexedMode::Linear && offset > (capacity - rows) as i64) {
+            return Err(error(format!(
+                "KVUpdate {name:?} lane {lane} offset {offset} cannot write {rows} rows in {} mode at capacity {capacity}, use nonnegative offsets and keep linear writes in bounds",
+                mode.as_str()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn verify(

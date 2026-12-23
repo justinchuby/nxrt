@@ -202,15 +202,15 @@ done
 
 The [ONNX feedback discussion draft](onnx-feedback.md) gives a terminal-state
 counterexample, an opset-29 recovery graph and a reproducible comparison
-of 17 models and 138 Native CPU datasets. The draft identifies limitations
+of 21 models and 158 Native CPU datasets. The draft identifies limitations
 of the ONNX reference evaluator for empty scans and padded recurrent inputs.
 The [RNG example](onnx-rng.md) isolates the effects of changing draw boundaries.
 
 For KV specifically, run the [example and vector generator](../../architecture/STATE_OPERATORS.md#reproduce-the-checks).
 Each KV directory contains a model and five datasets ordered by graph input
 and output. The four growing-cache models use the same inputs. Expected outputs come from
-a separate FP64 softmax reference rounded to FP32. The explicit model
-requires the supplied Python operators or an implementing runtime. All five
+a separate FP64 softmax reference rounded to FP32. The three explicit models
+require the supplied Python operators or an implementing runtime. All seven
 standard models, including [linear and circular replacement](../../architecture/STATE_OPERATORS.md#linear-and-circular-kv-snapshots),
 run with the stock ONNX reference evaluator. Shape checks
 on standard models cannot enforce a caller's maximum history length.
@@ -218,13 +218,13 @@ on standard models cannot enforce a caller's maximum history length.
 |Question|Existing representation|What this experiment adds|
 |---|---|---|
 |Which tensor comes back on the next call?|[State bindings proposal](https://github.com/onnx/onnx/issues/8973)|The caller supplies the pair and a bound. A declaration alone cannot authorize mutation of an old version.|
-|How do I overwrite a fixed bank?|[ONNX KV guidance](https://onnx.ai/onnx/technical/kv_cache.html)|Keep indexed replacement and unwritten slots intact. The append recognizer declines this case.|
+|How do I overwrite a fixed bank?|[ONNX KV guidance](https://onnx.ai/onnx/technical/kv_cache.html)|KVUpdate proves paired TensorScatter writes and preserves unwritten slots. Append-only kernels decline this case.|
 |How do two readers use one new history?|Standard Concat and Attention with shared SSA inputs|A typed version makes the shared transition explicit. A page implementation can keep the successor resident. Standard tensors still describe all observable results.|
 |How do I recover a prefix of a recurrence?|[Recurrent trajectory request](https://github.com/onnx/onnx/issues/8757)|The hybrid fixture replays from a checkpoint. The [trajectory example](onnx-feedback.md) uses LinearAttention-29 states and raw convolution inputs to recover each row directly.|
 
 Under the [ONNX operator criteria](https://onnx.ai/onnx/repo-docs/AddNewOp.html),
 this evidence supports interoperable feedback and further testing of recovery
-cuts. It does not demonstrate a need to standardize four new serialized
+cuts. It does not demonstrate a need to standardize new serialized
 operators. In particular the Metal run uses ordinary tensor expansion. An
 upstream proposal would still need independent backend review and a concrete
 case where bindings and existing operators cannot express the required result.

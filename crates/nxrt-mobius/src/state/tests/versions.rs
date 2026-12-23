@@ -494,7 +494,7 @@ fn attention_past_present_is_one_append_and_one_read_only_when_equivalent() -> R
         .build_kv_graph(graph, Arc::new(WeightStore::new()), &[binding])
         .unwrap();
     assert!(
-        matches!(s.plan().operations(),[KvOp::Import{..},KvOp::Append{next,..},KvOp::Attention{state,..}] if next==state)
+        matches!(s.plan().operations(),[KvOp::Import{..},KvOp::Update{write:KvWrite::Append,next,..},KvOp::Attention{state,..}] if next==state)
     );
     let input = |data: &[f32]| Tensor::from_f32(&[1, 1, data.len(), 1], data).unwrap();
     let out = s
@@ -686,7 +686,7 @@ fn feedback_proves_every_append_even_without_an_attention_reader() -> Result<()>
         let recovered = recognize_kv(&graph, &feedback).unwrap();
         assert_eq!(recovered.operations().len(), plan.operations().len());
         assert!(matches!(recovered.operations(),
-            [KvOp::Import{..}, KvOp::Append{next,..}, KvOp::Append{past,..}, rest @ ..]
+            [KvOp::Import{..}, KvOp::Update{write:KvWrite::Append,next,..}, KvOp::Update{write:KvWrite::Append,past,..}, rest @ ..]
                 if next == past && rest.len() == usize::from(read)));
         let mut sessions = [
             cpu().build_state_graph(original, weights.clone()).unwrap(),

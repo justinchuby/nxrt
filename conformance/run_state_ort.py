@@ -155,7 +155,7 @@ def main():
     args = parser.parse_args()
     if not __debug__:
         parser.error("run Python without -O to enable conformance assertions")
-    standard = {k: n for k, n in CASES.items() if k != "kv_explicit"}
+    standard = {k: n for k, n in CASES.items() if not k.endswith("_explicit")}
     for name, count in standard.items():
         replay(args.backend / f"test_{name}", count)
     print(
