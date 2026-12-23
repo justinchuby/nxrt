@@ -205,10 +205,21 @@ pub unsafe fn check(
             session(provider.clone()).is_err(),
             "a strict registration alone must not permit Host fallback"
         );
-        let ordinary = session(certified);
-        if std::env::var("NXRT_HETERO").as_deref() == Ok("0") {
-            assert!(ordinary.is_err(), "opt-out must keep strict placement");
-        } else {
+        for preference in [Some(certified), None] {
+            let ordinary = match preference {
+                Some(certified) => session(certified),
+                None => InferenceSession::builder()
+                    .model_graph(source.clone(), weights.clone())
+                    .device(nxrt_session::DevicePreference::Explicit {
+                        device_type,
+                        index: 0,
+                    })
+                    .build(),
+            };
+            if std::env::var("NXRT_HETERO").as_deref() == Ok("0") {
+                assert!(ordinary.is_err(), "opt-out must keep strict placement");
+                continue;
+            }
             let mut mixed = ordinary?;
             let report = mixed
                 .heterogeneous_placement_report()

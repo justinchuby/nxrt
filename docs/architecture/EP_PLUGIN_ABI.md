@@ -267,6 +267,11 @@ uses the existing Device memory envelope as the maximum scratch allowance for
 one region. A plugin that does not advertise the guarantee remains strict. The
 session tries the ordinary whole-provider build first and searches the original
 source for a mixed cover only on a coverage decline, never after failed Compile.
+Built-in ROCm keeps its standard factory for the whole-provider attempt. On
+a coverage decline, a supporting image reports the selected ordinal's free
+physical memory through `CAP_PROBE_DEVICE_MEMORY_V1`; the same pinned image
+then uses a governed factory funded by that snapshot for the mixed retry.
+An older ROCm image without the probe keeps its original strict path.
 Heterogeneous placement must be enabled. Ordinary `run` opens its thread-local
 Device stream before any region executes; explicit execution lanes may retain a
 stream across calls. Neither path authorizes mixed device-graph capture.
