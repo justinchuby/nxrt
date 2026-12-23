@@ -10,6 +10,53 @@ pub struct PluginDeviceStream {
     transfers: Rc<SyncTransfers>,
 }
 
+/// Completed, exclusive ports for one execution lane. A size miss retires
+/// incompatible idle ports rather than accumulating one pool per geometry.
+#[derive(Default)]
+pub struct PluginDevicePorts {
+    idle: Vec<PluginDeviceAllocation>,
+    inline: Option<Rc<InlineResources>>,
+}
+
+struct InlineResources {
+    allocator: Rc<DeviceAllocator>,
+    transfers: SyncTransfers,
+}
+
+impl PluginDevicePorts {
+    /// Return one exact-sized loan. The binding site checks allocator identity.
+    pub fn take(&mut self, bytes: usize) -> Option<PluginDeviceAllocation> {
+        if let Some(index) = self.idle.iter().rposition(|p| p.byte_len() == bytes) {
+            return Some(self.idle.swap_remove(index));
+        }
+        self.idle.clear();
+        None
+    }
+
+    /// Retain only a tensor whose last reader has retired.
+    pub fn reclaim(&mut self, tensor: PluginDeviceTensor) {
+        if let Ok(port) = tensor.try_into_allocation() {
+            self.idle.push(port);
+        }
+    }
+
+    /// Release all idle ports before changing the lane's binding policy.
+    pub fn clear(&mut self) {
+        self.idle.clear();
+        self.inline = None;
+    }
+
+    /// Number of idle exclusive allocations available for subsequent runs.
+    pub fn len(&self) -> usize {
+        self.idle.len()
+    }
+
+    /// Whether this lane holds no idle Device allocations.
+    pub fn is_empty(&self) -> bool {
+        self.idle.is_empty()
+    }
+}
+
 /// Exclusive, uninitialized Device backing. Preparing a dispatch consumes
 /// the allocation; it cannot alias a published read-only resident tensor.
 pub struct PluginDeviceAllocation(pub(super) DeviceBuffer);
@@ -82,21 +129,21 @@ struct BoundCall {
 
 impl BoundCall {
     fn compute(&mut self) -> Result<()> {
+        self.compute_outputs().map(|_| ())
+    }
+
+    fn compute_outputs(&mut self) -> Result<&[HostOrtValue]> {
         let shared = &self.state.shared;
         invoke_device_compute(
             &mut self.context,
             &shared.runtime,
             shared.index,
             |context| unsafe { (shared.compute)(shared.info, self.state.raw, context) },
-        )
-        .and_then(|()| {
-            self.context
-                .device_scratch()
-                .expect("bound scratch")
-                .borrow()
-                .require_complete()
-        })
-        .and_then(|()| self.context.acquired_device_outputs().map(|_| ()))
+        )?;
+        if let Some(scratch) = self.context.device_scratch() {
+            scratch.borrow().require_complete()?;
+        }
+        self.context.acquired_device_outputs()
     }
 
     fn record_completion(&self) {
@@ -333,7 +380,7 @@ impl DispatchScratch {
     }
 }
 
-struct DispatchReservation<'a>(Option<&'a DeviceBoundary>);
+pub(super) struct DispatchReservation<'a>(Option<&'a DeviceBoundary>);
 
 impl DeviceBoundary {
     fn try_transaction(&self) -> Result<std::sync::MutexGuard<'_, DeviceTransaction>> {
@@ -349,11 +396,16 @@ impl DeviceBoundary {
 }
 
 impl<'a> DispatchReservation<'a> {
-    fn acquire(boundary: &'a DeviceBoundary, phase: DeviceTransaction) -> Result<Self> {
+    pub(super) fn acquire(boundary: &'a DeviceBoundary, phase: DeviceTransaction) -> Result<Self> {
         let mut guard = boundary.try_transaction()?;
+        if *guard == DeviceTransaction::Quarantined {
+            return Err(kernel_error(
+                "Device runtime is Quarantined because a previous submission has no completion receipt. Restart the process before retrying",
+            ));
+        }
         if *guard != DeviceTransaction::Idle {
             return Err(kernel_error(format!(
-                "Device runtime is {:?}; finish any active submission or restart after quarantine before using the stream",
+                "Device runtime is {:?}; finish the active submission before retrying",
                 *guard,
             )));
         }
@@ -366,6 +418,10 @@ impl<'a> DispatchReservation<'a> {
     }
 
     fn quarantine(mut self, owners: impl Sized, error: EpError) -> EpError {
+        self.quarantine_active(owners, error)
+    }
+
+    pub(super) fn quarantine_active(&mut self, owners: impl Sized, error: EpError) -> EpError {
         let boundary = self.0.take().expect("active Device reservation");
         let mut guard = boundary
             .transaction
@@ -1173,6 +1229,108 @@ impl FixedDeviceSequence {
     }
 }
 
+// Synchronous factories have no queue fence. Bind the same exclusive
+// ports as streamed dispatch, but keep every Device view private until
+// Compute and the complete set of Host downloads have returned.
+pub(super) fn run_inline(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    inputs: Vec<PluginDeviceInput<'_>>,
+    mut readbacks: Vec<HostOrtValue>,
+    ports: &mut PluginDevicePorts,
+    before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
+) -> Result<Vec<HostOrtValue>> {
+    let runtime = &shared.runtime;
+    let boundary = runtime.device.as_ref().expect("Device boundary");
+    let mut reservation =
+        DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
+    let resources = match &ports.inline {
+        Some(owner) if Arc::ptr_eq(&owner.allocator.runtime, runtime) => owner.clone(),
+        Some(_) => {
+            return Err(kernel_error(
+                "synchronous ports belong to a different Device runtime; use the original lane or clear its idle ports",
+            ));
+        }
+        None => ports
+            .inline
+            .insert(Rc::new(InlineResources {
+                allocator: DeviceAllocator::create(runtime, boundary.info)?,
+                transfers: SyncTransfers::default(),
+            }))
+            .clone(),
+    };
+    let mut allocate = |spec: &TensorSpec| -> Result<PluginDeviceAllocation> {
+        match ports.take(spec.len) {
+            Some(loan) => {
+                loan.0.validate_binding(runtime, spec)?;
+                Ok(loan)
+            }
+            None => resources
+                .allocator
+                .allocate(spec, boundary.info, &mut HashSet::new())
+                .map(PluginDeviceAllocation),
+        }
+    };
+    let loans = contract
+        .inputs
+        .iter()
+        .map(&mut allocate)
+        .collect::<Result<Vec<_>>>()?;
+    let mut outputs = contract
+        .outputs
+        .iter()
+        .map(allocate)
+        .collect::<Result<Vec<_>>>()?;
+    let action = "device-to-Host readback";
+    let transfer = resources.transfers.take_readback(runtime, action)?;
+    let mut resident = Vec::with_capacity(inputs.len());
+    for (index, (input, port)) in inputs.into_iter().zip(loans).enumerate() {
+        let PluginDeviceInput::Host(bytes) = input else {
+            unreachable!()
+        };
+        let spec = &contract.inputs[index];
+        resident.push(upload_reserved(
+            &mut reservation,
+            shared,
+            spec,
+            index,
+            ResidentUploadStorage::Caller(&mut Some(port)),
+            &resources.transfers,
+            |idle| staged_value(spec, bytes, idle),
+        )?);
+    }
+    let mut call = prepare_call(
+        shared,
+        contract,
+        resident.iter().map(DeviceDispatchInput::Resident),
+        &mut outputs,
+        None,
+    )?;
+    let written = match call.compute_outputs() {
+        Ok(written) => written,
+        Err(error) => return Err(reservation.quarantine(call, error)),
+    };
+    if let Err(error) = before_readback(&mut readbacks) {
+        return Err(reservation.quarantine((call, transfer, readbacks), error));
+    }
+    for (src, dst) in written.iter().zip(&mut readbacks) {
+        if let Err(error) = transfer.copy(shared.index, action, src, dst) {
+            return Err(reservation.quarantine((call, transfer, readbacks), error));
+        }
+    }
+    resources.transfers.readback.set(Some(transfer));
+    call.record_completion();
+    drop(call.state);
+    for output in call.context.take_device_outputs() {
+        ports.reclaim(resident_output(output));
+    }
+    for input in resident {
+        ports.reclaim(input);
+    }
+    drop(reservation);
+    Ok(readbacks)
+}
+
 pub(in crate::abi) fn prepare_dispatch<'a>(
     shared: &Arc<PluginKernelShared>,
     partition: &Partition,
@@ -1181,13 +1339,39 @@ pub(in crate::abi) fn prepare_dispatch<'a>(
     outputs: &mut Vec<PluginDeviceAllocation>,
     workspace: DispatchWorkspace<'_>,
 ) -> Result<PreparedDeviceDispatch> {
-    let runtime = &shared.runtime;
-    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
-    if !Arc::ptr_eq(&stream.stream.runtime, runtime) {
+    if !Arc::ptr_eq(&stream.stream.runtime, &shared.runtime) {
         return Err(kernel_error(
             "dispatch stream belongs to a different Device runtime; use a stream opened by the compiled invocation",
         ));
     }
+    let boundary = shared
+        .runtime
+        .device
+        .as_ref()
+        .expect("prepared Device runtime");
+    let _reservation =
+        DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
+    let call = prepare_call(
+        shared,
+        partition,
+        inputs,
+        outputs,
+        Some((stream, workspace)),
+    )?;
+    Ok(PreparedDeviceDispatch { call: Some(call) })
+}
+
+// The reservation covers all binding and state creation. Inline execution
+// has neither a native stream nor the stream-backed scratch extension.
+fn prepare_call<'a>(
+    shared: &Arc<PluginKernelShared>,
+    partition: &Partition,
+    inputs: impl ExactSizeIterator<Item = DeviceDispatchInput<'a>>,
+    outputs: &mut Vec<PluginDeviceAllocation>,
+    queued: Option<(&PluginDeviceStream, DispatchWorkspace<'_>)>,
+) -> Result<BoundCall> {
+    let runtime = &shared.runtime;
+    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
     if inputs.len() != partition.inputs.len() || outputs.len() != partition.outputs.len() {
         return Err(kernel_error(format!(
             "Device dispatch expects {} inputs and {} outputs, got {} and {}; bind all compiled ports in order",
@@ -1197,8 +1381,6 @@ pub(in crate::abi) fn prepare_dispatch<'a>(
             outputs.len(),
         )));
     }
-    let _reservation =
-        DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
     let mut live = HashSet::new();
     let mut forwarded = Vec::new();
     let inputs = partition
@@ -1245,9 +1427,12 @@ pub(in crate::abi) fn prepare_dispatch<'a>(
             )));
         }
     }
-    let (loans, mut remaining) = match &workspace {
-        DispatchWorkspace::Loans(loans) => (loans.as_slice(), None),
-        DispatchWorkspace::Budgeted { loans, byte_limit } => (loans.as_slice(), Some(*byte_limit)),
+    let (loans, mut remaining) = match &queued {
+        Some((_, DispatchWorkspace::Loans(loans))) => (loans.as_slice(), None),
+        Some((_, DispatchWorkspace::Budgeted { loans, byte_limit })) => {
+            (loans.as_slice(), Some(*byte_limit))
+        }
+        None => (&[][..], None),
     };
     for allocation in loans {
         check_allocation(allocation)?;
@@ -1264,30 +1449,28 @@ pub(in crate::abi) fn prepare_dispatch<'a>(
         .zip(std::mem::take(outputs))
         .map(|(spec, output)| spec.value(HostOrtValueStorage::BoundDeviceOutput(Rc::new(output.0))))
         .collect::<Result<_>>()?;
-    Ok(PreparedDeviceDispatch {
-        call: Some(bind_call(
-            state, stream, inputs, outputs, live, workspace, forwarded,
-        )),
-    })
+    Ok(bind_call(state, inputs, outputs, live, queued, forwarded))
 }
 
 fn bind_call(
     state: State,
-    stream: &PluginDeviceStream,
     inputs: Vec<Option<HostOrtValue>>,
     outputs: Vec<HostOrtValue>,
     live: HashSet<*mut c_void>,
-    workspace: DispatchWorkspace<'_>,
+    queued: Option<(&PluginDeviceStream, DispatchWorkspace<'_>)>,
     forwarded: Vec<ForwardedInput>,
 ) -> BoundCall {
-    let boundary = stream
-        .stream
-        .runtime
-        .device
+    let stream = queued
         .as_ref()
-        .expect("Device stream");
-    let scratch = DeviceScratch {
-        info: boundary.info,
+        .map(|(s, _)| ComputeStream::Shared(s.stream.clone()));
+    let scratch = queued.map(|(stream, workspace)| DeviceScratch {
+        info: state
+            .shared
+            .runtime
+            .device
+            .as_ref()
+            .expect("Device boundary")
+            .info,
         live,
         backing: match workspace {
             DispatchWorkspace::Loans(scratch) => ScratchBacking::Borrowed(DispatchScratch {
@@ -1299,9 +1482,9 @@ fn bind_call(
                 DynamicScratch::new(stream.allocator.clone(), std::mem::take(loans), byte_limit),
             ),
         },
-    };
-    let mut context = state.context(inputs, outputs, Some(scratch));
-    context.stream = Some(ComputeStream::Shared(stream.stream.clone()));
+    });
+    let mut context = state.context(inputs, outputs, scratch);
+    context.stream = stream;
     BoundCall {
         state,
         context,

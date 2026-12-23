@@ -511,8 +511,8 @@ mod bound;
 mod replay;
 pub use bound::{
     CompletedDeviceDispatch, DeviceDispatchInput, FixedDeviceFeedback, FixedDeviceSequence,
-    PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceStream, PreparedBudgetedDispatch,
-    PreparedDeviceDispatch,
+    PendingDeviceDispatch, PluginDeviceAllocation, PluginDevicePorts, PluginDeviceStream,
+    PreparedBudgetedDispatch, PreparedDeviceDispatch,
 };
 pub(super) use bound::{DispatchWorkspace, prepare_dispatch};
 pub use replay::{
@@ -1775,28 +1775,7 @@ fn submit(
             check_resident_input(runtime, boundary.info, spec, value, &mut live)?;
         }
     }
-    let stream = InvocationStream::create(runtime, boundary)?;
-    if stream.is_none() {
-        // All transfers must complete synchronously. No Device allocation
-        // can enter or escape this invocation through a caller's binding.
-        let all_host = match &completion {
-            SubmissionCompletion::Readback(_) => true,
-            SubmissionCompletion::Selective(slots) => slots
-                .iter()
-                .map(|(slot, _)| *slot)
-                .eq(0..contract.output_count()),
-            SubmissionCompletion::Resident => false,
-        };
-        if !all_host
-            || inputs
-                .iter()
-                .any(|input| !matches!(input, SubmissionInput::Staged(_) | SubmissionInput::Empty))
-        {
-            return Err(kernel_error(
-                "resident or external Device bindings require a stream-aware plugin with Flush; supply Host inputs and request every output on Host",
-            ));
-        }
-    }
+    let stream = InvocationStream::create(runtime, boundary)?.ok_or_else(requires_stream)?;
     let allocator = DeviceAllocator::create(runtime, boundary.info)?;
     let mut uploads = Vec::new();
     let mut device_inputs = Vec::with_capacity(inputs.len());
@@ -1852,7 +1831,7 @@ fn submit(
                 .bind(runtime, spec)
         })
         .collect::<Result<_>>()?;
-    let scratch = stream.as_ref().map(|_| DeviceScratch {
+    let scratch = Some(DeviceScratch {
         info: boundary.info,
         live,
         // Ordinary invocations are constrained by their governed allocator.
@@ -1864,7 +1843,7 @@ fn submit(
     });
     let state = State::create(shared)?;
     let mut context = state.context(device_inputs, outputs, scratch);
-    context.stream = stream.map(ComputeStream::Owned);
+    context.stream = Some(ComputeStream::Owned(stream));
     if !producers.is_empty() {
         let stream = context.stream.as_ref().ok_or_else(|| {
             kernel_error("external producer requires a stream-aware Device invocation")
@@ -2183,8 +2162,8 @@ pub(super) fn upload_resident_input(
     })
 }
 
-// Only internal staging runs under the runtime lock. User fill callbacks
-// have already returned before this point.
+// Caller fill callbacks finish before reservation. No transaction mutex
+// is held across allocator or transfer callbacks.
 fn upload_prepared(
     shared: &Arc<PluginKernelShared>,
     spec: &TensorSpec,
@@ -2195,27 +2174,30 @@ fn upload_prepared(
 ) -> Result<PluginDeviceTensor> {
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("prepared Device runtime");
-    let mut transaction = boundary.transaction.lock().map_err(|_| {
-        kernel_error("Device transaction lock is poisoned; restart before uploading an input")
-    })?;
-    match *transaction {
-        DeviceTransaction::Idle => {}
-        DeviceTransaction::Acquiring => {
-            return Err(kernel_error(
-                "Device invocation is reserved by an external producer; retry after acquisition",
-            ));
-        }
-        DeviceTransaction::PreparingDispatch | DeviceTransaction::PendingDispatch => {
-            return Err(kernel_error(
-                "a Device dispatch is pending; finish it before uploading an input",
-            ));
-        }
-        DeviceTransaction::Quarantined => {
-            return Err(kernel_error(
-                "Device invocation has no completion receipt; restart before uploading an input",
-            ));
-        }
-    }
+    let mut reservation =
+        bound::DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
+    upload_reserved(
+        &mut reservation,
+        shared,
+        spec,
+        slot,
+        storage,
+        transfers,
+        stage,
+    )
+}
+
+fn upload_reserved(
+    reservation: &mut bound::DispatchReservation<'_>,
+    shared: &Arc<PluginKernelShared>,
+    spec: &TensorSpec,
+    slot: usize,
+    storage: ResidentUploadStorage<'_>,
+    transfers: &SyncTransfers,
+    stage: impl FnOnce(Option<HostStaging>) -> Result<HostOrtValue>,
+) -> Result<PluginDeviceTensor> {
+    let runtime = &shared.runtime;
+    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
     if let ResidentUploadStorage::Caller(loan) = &storage {
         loan.as_ref()
             .ok_or_else(|| {
@@ -2249,11 +2231,7 @@ fn upload_prepared(
     // The Device profile guarantees a copy without an invocation stream is
     // synchronous. On failure retain both endpoints just as submit does.
     if let Err(error) = transfer.copy(shared.index, action, &source, &mut device) {
-        return Err(quarantine_submission(
-            &mut transaction,
-            (source, device, transfer),
-            error,
-        ));
+        return Err(reservation.quarantine_active((source, device, transfer), error));
     }
     transfers.recycle_upload(source, transfer);
     Ok(resident_output(device))
@@ -2265,8 +2243,26 @@ pub(super) fn execute_prepared_device<T: ReadbackTarget>(
     inputs: Vec<PluginDeviceInput<'_>>,
     host_slots: &[usize],
     target: T,
+    ports: &mut PluginDevicePorts,
 ) -> Result<Vec<PluginDeviceOutput<T::Output>>> {
-    let completion = if host_slots.is_empty() {
+    let completion = if !shared
+        .runtime
+        .device
+        .as_ref()
+        .expect("Device boundary")
+        .stream_aware
+    {
+        if !host_slots.iter().copied().eq(0..contract.output_count()) {
+            return Err(requires_stream());
+        }
+        SubmissionCompletion::Readback(
+            contract
+                .outputs
+                .iter()
+                .map(|spec| target.prepare_readback(spec))
+                .collect::<Result<_>>()?,
+        )
+    } else if host_slots.is_empty() {
         SubmissionCompletion::Resident
     } else {
         let staging = host_slots
@@ -2275,7 +2271,7 @@ pub(super) fn execute_prepared_device<T: ReadbackTarget>(
             .collect::<Result<Vec<_>>>()?;
         SubmissionCompletion::Selective(staging)
     };
-    let values = submit_device_inputs(shared, contract, inputs, completion)?;
+    let values = submit_device_inputs(shared, contract, inputs, completion, ports, |_| Ok(()))?;
     Ok(values
         .into_iter()
         .map(|value| match &value.storage {
@@ -2292,6 +2288,8 @@ fn submit_device_inputs(
     contract: &Partition,
     inputs: Vec<PluginDeviceInput<'_>>,
     completion: SubmissionCompletion,
+    ports: &mut PluginDevicePorts,
+    before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
 ) -> Result<Vec<HostOrtValue>> {
     if inputs.len() != contract.inputs.len() {
         return Err(kernel_error(format!(
@@ -2300,27 +2298,52 @@ fn submit_device_inputs(
             inputs.len()
         )));
     }
+    let inline = !shared
+        .runtime
+        .device
+        .as_ref()
+        .expect("Device boundary")
+        .stream_aware;
+    for (index, (spec, input)) in contract.inputs.iter().zip(&inputs).enumerate() {
+        match input {
+            PluginDeviceInput::Host(bytes) if bytes.len() != spec.len => {
+                return Err(kernel_error(format!(
+                    "Host input {index} needs {} bytes for {:?} {:?}, got {}",
+                    spec.len,
+                    spec.dtype,
+                    spec.shape,
+                    bytes.len()
+                )));
+            }
+            PluginDeviceInput::Resident(_) if inline => return Err(requires_stream()),
+            _ => {}
+        }
+    }
+    if inline {
+        let SubmissionCompletion::Readback(readbacks) = completion else {
+            return Err(requires_stream());
+        };
+        return bound::run_inline(shared, contract, inputs, readbacks, ports, before_readback);
+    }
     let inputs = contract
         .inputs
         .iter()
         .zip(inputs)
-        .enumerate()
-        .map(|(index, (spec, input))| match input {
+        .map(|(spec, input)| match input {
             PluginDeviceInput::Resident(PluginDeviceTensor(value)) => {
                 Ok(SubmissionInput::Resident(value))
             }
-            PluginDeviceInput::Host([]) if spec.len == 0 => Ok(SubmissionInput::Empty),
-            PluginDeviceInput::Host(bytes) if bytes.len() == spec.len => stage_input(spec, bytes),
-            PluginDeviceInput::Host(bytes) => Err(kernel_error(format!(
-                "Host input {index} needs {} bytes for {:?} {:?}, got {}",
-                spec.len,
-                spec.dtype,
-                spec.shape,
-                bytes.len()
-            ))),
+            PluginDeviceInput::Host([]) => Ok(SubmissionInput::Empty),
+            PluginDeviceInput::Host(bytes) => stage_input(spec, bytes),
         })
         .collect::<Result<_>>()?;
-    submit(shared, contract, inputs, completion, |_| Ok(()))
+    submit(shared, contract, inputs, completion, before_readback)
+}
+
+fn requires_stream() -> EpError {
+    kernel_error(
+        "resident or external Device bindings require a stream-aware plugin with Flush; supply Host inputs and request every output on Host",
+    )
 }
 
 pub(super) fn execute_external_to_device(
@@ -2433,18 +2456,19 @@ pub(super) fn execute(
         // TensorView promises a live payload, and the exact CPU device and dense
         // geometry were checked above. No plugin address is ever read here.
         let bytes = unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), spec.len) };
-        host_inputs.push(stage_input(spec, bytes)?);
+        host_inputs.push(PluginDeviceInput::Host(bytes));
     }
     let staging = contract
         .outputs
         .iter()
         .map(|spec| spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?)))
         .collect::<Result<_>>()?;
-    let staging = submit(
+    let staging = submit_device_inputs(
         shared,
         contract,
         host_inputs,
         SubmissionCompletion::Readback(staging),
+        &mut PluginDevicePorts::default(),
         before_readback,
     )?;
     // Publish only after all readbacks have succeeded.
