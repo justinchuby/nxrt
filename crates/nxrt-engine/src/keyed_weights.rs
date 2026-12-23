@@ -42,7 +42,7 @@ impl GraphWeightFiles {
         metadata: &InferenceMetadata,
         selected: impl Fn(&str) -> bool,
     ) -> Result<Self> {
-        if metadata.graph_weights.is_empty() {
+        if !metadata.graph_weights.keys().any(|name| selected(name)) {
             return Ok(Self::default());
         }
         if let Err(errors) = nxrt_metadata::validate_metadata(metadata) {

@@ -2,7 +2,7 @@
 use super::*;
 use nxrt_loader::{OnnxLoadLimits, PackageGraphs};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_model_io::{PipelineAssets, PipelineModelDirectory};
+use nxrt_model_io::PipelineAssets;
 use nxrt_session::{ExecutionProviderOrder, state::KvOwner};
 use std::path::Path;
 
@@ -23,13 +23,16 @@ pub struct ManagedLoadOptions {
 impl ManagedWorkflow {
     /// Open the root program (None) or one named additional workflow.
     /// All graph files and external backing must remain immutable while in use.
-    pub fn open_directory(
+    pub fn open_package(
         root: &Path,
         entrypoint: Option<&str>,
         mut options: ManagedLoadOptions,
     ) -> Result<Self> {
-        let directory = PipelineModelDirectory::load_entrypoint(root, entrypoint, &options.limits)
-            .with_context(|| format!("load workflow {entrypoint:?} under '{}'", root.display()))?;
+        let (assets, root_source) =
+            PipelineAssets::load_entrypoint(root, entrypoint, &options.limits).with_context(
+                || format!("load workflow {entrypoint:?} under '{}'", root.display()),
+            )?;
+        let directory = &assets.directory;
         let metadata = directory
             .metadata
             .as_ref()
@@ -75,7 +78,7 @@ impl ManagedWorkflow {
             metadata,
             |path| artifacts.contains(path),
         )?;
-        let mut source = PackageGraphs::new(&directory.root, options.mapping_admission)?;
+        let mut source = PackageGraphs::new(root_source, options.mapping_admission);
         let mut opaque = BTreeMap::new();
         let mut tensors = BTreeMap::new();
         for (id, path) in &directory.model_paths {
@@ -111,7 +114,6 @@ impl ManagedWorkflow {
                 opaque.insert(id.clone(), session);
             }
         }
-        let assets = PipelineAssets::with_graph_io(directory, options.limits, Default::default())?;
         Self::finish(
             w,
             compiled,
