@@ -530,6 +530,8 @@ substituting a text or image-classifier graph:
 | SigLIP and SigLIP2 text | `import_siglip_text_checkpoint` | Text IDs and bidirectional key visibility mask |
 | Data2Vec Audio | `import_data2vec_audio_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
 | WavLM | `import_wavlm_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
+| UniSpeech | `import_unispeech_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
+| UniSpeech-SAT | `import_unispeech_sat_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
 | Qwen2-VL visual tower | `import_qwen2_vl_tower_checkpoint` | Packed patches and the matching temporal/spatial grid |
 
 These entry points expose features, not audio transcription or multimodal
@@ -553,24 +555,26 @@ physical position, even when it is padding; it does not search for EOS or
 L2-normalize the embedding.
 
 `import_waveform_ctc_checkpoint` accepts adapter-free Float32 Wav2Vec2, HuBERT,
-Data2Vec Audio, and WavLM CTC checkpoints. It returns raw
+Data2Vec Audio, WavLM, UniSpeech, and UniSpeech-SAT CTC checkpoints. It returns raw
 frame logits, the original blank token ID, and the convolution geometry.
 Use the valid waveform length to determine the output frame count before
 CTC collapse or beam search. HuBERT's positional BatchNorm variant is not
-supported. Wav2Vec2 and HuBERT profiles use weight-normalized positional
-convolution and support stable pre-norm. Data2Vec Audio uses its original
+supported. Wav2Vec2, HuBERT, UniSpeech, and UniSpeech-SAT use weight-normalized
+positional convolution and support stable pre-norm. Data2Vec Audio uses its original
 grouped positional convolution stack with non-affine LayerNorm.
 WavLM keeps its shared signed relative-bias table and distinct query-dependent
 gates for each layer. Its graph caps quadratic score tensors at 64 Mi elements
 per batch; shorten the waveform or reduce the batch if a request exceeds it.
 
 `import_waveform_classification_checkpoint` returns sequence logits for
-Wav2Vec2, HuBERT, Data2Vec Audio, and WavLM, or frame logits for Wav2Vec2,
-Data2Vec Audio, and WavLM frame classification.
+Wav2Vec2, HuBERT, Data2Vec Audio, WavLM, UniSpeech, and UniSpeech-SAT, or frame
+logits for Wav2Vec2, Data2Vec Audio, WavLM, and UniSpeech-SAT frame classification.
 It preserves the original softmax-weighted block inputs and outputs when
 `use_weighted_layer_sum` is enabled. Sequence pooling averages projected
 frames and excludes right padding when a waveform attention mask is supplied.
-Frame logits retain the full frame width, including padded queries.
+Frame logits retain the full frame width, including padded queries. UniSpeech
+pretraining heads and the UniSpeech-SAT XVector speaker head are not part of
+these routes.
 
 ## Encoder-decoder generation
 

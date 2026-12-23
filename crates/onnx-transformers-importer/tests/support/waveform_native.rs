@@ -3,8 +3,9 @@ use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, WaveformMask, import_data2vec_audio_checkpoint, import_hubert_checkpoint,
-    import_wav2vec2_checkpoint, import_waveform_classification_checkpoint,
-    import_waveform_ctc_checkpoint, import_wavlm_checkpoint,
+    import_unispeech_checkpoint, import_unispeech_sat_checkpoint, import_wav2vec2_checkpoint,
+    import_waveform_classification_checkpoint, import_waveform_ctc_checkpoint,
+    import_wavlm_checkpoint,
 };
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
@@ -537,17 +538,42 @@ fn write(root: &Path, weights: &Weights, cfg: &Value) {
     write_mapped_checkpoint(root, weights, cfg, |name| Some(name.into()), &[]);
 }
 
+fn unispeech_training_metadata(cfg: &mut Value, family: &str) {
+    match family {
+        "unispeech" => cfg["num_ctc_classes"] = json!(17),
+        "unispeech-sat" => {
+            cfg["num_clusters"] = json!(504);
+            cfg["mask_time_prob"] = json!(0.);
+        }
+        _ => {}
+    }
+}
+
 #[test]
-fn wav2vec2_waveform_features_and_mask_match_scalar_oracle() {
-    for (layer_norm, kernel, bias, legacy) in [(false, 4, false, false), (true, 3, true, true)] {
+fn waveform_features_and_mask_match_scalar_oracle() {
+    for (family, class, layer_norm, kernel, bias, legacy) in [
+        ("wav2vec2", "Wav2Vec2Model", false, 4, false, false),
+        ("wav2vec2", "Wav2Vec2Model", true, 3, true, true),
+        ("unispeech", "UniSpeechModel", false, 4, false, false),
+        ("unispeech-sat", "UniSpeechSatModel", true, 3, true, true),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let w = fixture(layer_norm, kernel, bias, legacy);
-        write(root.path(), &w, &config(layer_norm, kernel, bias));
+        let mut cfg = config(layer_norm, kernel, bias);
+        cfg["model_type"] = json!(family);
+        cfg["architectures"] = json!([class]);
+        unispeech_training_metadata(&mut cfg, family);
+        write(root.path(), &w, &cfg);
+        let import = match family {
+            "unispeech" => import_unispeech_checkpoint,
+            "unispeech-sat" => import_unispeech_sat_checkpoint,
+            _ => import_wav2vec2_checkpoint,
+        };
         let bytes = fs::read(root.path().join("model.safetensors")).unwrap();
         let data = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
         let header: Value = serde_json::from_slice(&bytes[8..data]).unwrap();
         for mode in [WaveformMask::RightPadded, WaveformMask::Unmasked] {
-            let imported = import_wav2vec2_checkpoint(
+            let imported = import(
                 root.path(),
                 Arc::new(Admission),
                 ImportOptions::default(),
@@ -642,7 +668,7 @@ fn wav2vec2_waveform_features_and_mask_match_scalar_oracle() {
                     for (i, (a, b)) in actual.to_vec_f32().into_iter().zip(expected).enumerate() {
                         assert!(
                             (a - b).abs() < 5e-4,
-                            "{name}[{i}] ({mode:?}, kernel {kernel}): Native={a} scalar={b}"
+                            "{class} {name}[{i}] ({mode:?}, kernel {kernel}): Native={a} scalar={b}"
                         );
                     }
                 }
@@ -706,6 +732,27 @@ fn waveform_classifiers_match_raw_tap_mixing_and_masked_mean() {
             false,
             false,
         ),
+        (
+            "unispeech",
+            "UniSpeechForSequenceClassification",
+            true,
+            true,
+            true,
+        ),
+        (
+            "unispeech-sat",
+            "UniSpeechSatForSequenceClassification",
+            true,
+            false,
+            false,
+        ),
+        (
+            "unispeech-sat",
+            "UniSpeechSatForAudioFrameClassification",
+            false,
+            true,
+            false,
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
         let mut cfg = config(true, 4, true);
@@ -717,6 +764,7 @@ fn waveform_classifiers_match_raw_tap_mixing_and_masked_mean() {
         cfg["id2label"] = json!({"0":"one","1":"two","2":"three"});
         cfg["label2id"] = json!({"one":0,"two":1,"three":2});
         cfg["problem_type"] = json!("single_label_classification");
+        unispeech_training_metadata(&mut cfg, family);
         let mut w = if family == "data2vec-audio" {
             stacked_fixture(&mut cfg, 4, true)
         } else if family == "wavlm" {
@@ -924,6 +972,8 @@ fn waveform_ctc_logits_match_scalar_post_and_pre_norm_backbones() {
         ("hubert", "HubertForCTC", true),
         ("data2vec-audio", "Data2VecAudioForCTC", false),
         ("wavlm", "WavLMForCTC", false),
+        ("unispeech", "UniSpeechForCTC", false),
+        ("unispeech-sat", "UniSpeechSatForCTC", true),
     ] {
         let root = tempfile::tempdir().unwrap();
         let mut cfg = config(true, 4, true);
@@ -932,6 +982,7 @@ fn waveform_ctc_logits_match_scalar_post_and_pre_norm_backbones() {
         cfg["do_stable_layer_norm"] = json!(pre);
         cfg["vocab_size"] = json!(LABELS);
         cfg["pad_token_id"] = json!(4);
+        unispeech_training_metadata(&mut cfg, family);
         let mut w = if family == "data2vec-audio" {
             stacked_fixture(&mut cfg, 4, true)
         } else if family == "wavlm" {
@@ -944,6 +995,7 @@ fn waveform_ctc_logits_match_scalar_post_and_pre_norm_backbones() {
             w.remove("feature_projection.layer_norm.weight").unwrap();
             w.remove("feature_projection.layer_norm.bias").unwrap();
         }
+
         w.insert(
             "lm_head.weight".into(),
             SourceTensor {
@@ -1051,6 +1103,27 @@ fn waveform_ctc_logits_match_scalar_post_and_pre_norm_backbones() {
             }
         }
     }
+}
+
+#[test]
+fn unispeech_sat_retains_the_original_specaugment_role_at_zero_mask_probability() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(false, 4, false);
+    cfg["model_type"] = json!("unispeech-sat");
+    cfg["architectures"] = json!(["UniSpeechSatModel"]);
+    unispeech_training_metadata(&mut cfg, "unispeech-sat");
+    let mut weights = fixture(false, 4, false, false);
+    weights.remove("masked_spec_embed").unwrap();
+    write(root.path(), &weights, &cfg);
+    let Err(err) = import_unispeech_sat_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+        WaveformMask::Unmasked,
+    ) else {
+        panic!("zero-mask UniSpeech-SAT configs still declare the original SpecAugment tensor");
+    };
+    assert!(format!("{err:#}").contains("masked_spec_embed"), "{err:#}");
 }
 
 #[test]
