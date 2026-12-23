@@ -1,4 +1,6 @@
 //! Valid-strided waveform stem, frame projection, and a bidirectional Transformer.
+mod relative;
+
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -7,6 +9,8 @@ use crate::{
     nn::{Activation, LayerNorm, Linear, Mlp, read_parameter},
 };
 use nxrt_ir::{Attribute, DataType, Graph};
+use relative::RelativeAttention;
+pub use relative::{GatedRelativePosition, RelativeGate};
 use std::collections::BTreeMap;
 
 const DTYPE: DataType = DataType::Float32;
@@ -69,6 +73,7 @@ pub struct WaveformTransformerEncoder {
     pub feature_norm: Option<AffineNorm>,
     pub feature_projection: LinearWeights,
     pub position: PositionEmbedding,
+    pub relative_position: Option<GatedRelativePosition>,
     pub normalization: EncoderNormalization,
     pub heads: usize,
     pub layers: Vec<TransformerLayer>,
@@ -401,6 +406,7 @@ impl WaveformTransformerEncoder {
         residual: Value,
         mask: Option<&Value>,
         width: usize,
+        relative: Option<RelativeAttention<'_>>,
     ) -> Result<Value> {
         let project = |op: &mut OpBuilder<'_>, weights: &LinearWeights, input: Value| {
             let linear = self.linear(weights)?;
@@ -421,23 +427,34 @@ impl WaveformTransformerEncoder {
         };
         let query = project(op, &layer.query, attention_input.clone())?;
         let key = project(op, &layer.key, attention_input.clone())?;
-        let value = project(op, &layer.value, attention_input)?;
+        let value = project(op, &layer.value, attention_input.clone())?;
         let heads = self.heads as i64;
-        let attended = sdpa(
-            op,
-            &query,
-            &key,
-            &value,
-            SdpaOptions {
-                layout: SdpaLayout::Packed {
-                    query_heads: heads,
-                    kv_heads: heads,
-                },
+        let attended = if let Some(relative) = relative {
+            self.gated_attention(
+                op,
+                &attention_input,
+                [&query, &key, &value],
                 mask,
-                scale: None,
-                right_aligned_causal: None,
-            },
-        )?;
+                relative,
+                width,
+            )?
+        } else {
+            sdpa(
+                op,
+                &query,
+                &key,
+                &value,
+                SdpaOptions {
+                    layout: SdpaLayout::Packed {
+                        query_heads: heads,
+                        kv_heads: heads,
+                    },
+                    mask,
+                    scale: None,
+                    right_aligned_causal: None,
+                },
+            )?
+        };
         let attended = project(op, &layer.output, attended)?;
         let x = op.add(&residual, &attended)?;
         let x = if pre {
@@ -541,9 +558,13 @@ impl WaveformTransformerEncoder {
                 None
             };
             let mut mixed = layer_weights.as_ref().map(|weights| weighted(op, &x, weights, 0)).transpose()?;
+            let bias = self.relative_position.as_ref().map(|spec| {
+                self.relative_bias(op, &x, spec).map(|bias| (spec, bias))
+            }).transpose()?;
             for (i, layer) in self.layers.iter().enumerate() {
                 x = op.with_scope(format!("transformer/{i}"), |op| {
-                    self.layer(op, layer, x, keys.as_ref(), width)
+                    let relative = bias.as_ref().map(|(spec, bias)| RelativeAttention { bias, gate: &spec.gates[i] });
+                    self.layer(op, layer, x, keys.as_ref(), width, relative)
                 })?;
                 if let (Some(weights), Some(sum)) = (&layer_weights, &mut mixed) {
                     let term = weighted(op, &x, weights, i + 1)?;

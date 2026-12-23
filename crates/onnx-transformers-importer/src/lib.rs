@@ -74,7 +74,7 @@ pub use waveform::{
     ImportedWaveformClassifier, ImportedWaveformCtc, ImportedWaveformFeatures, WaveformGeometry,
     WaveformMask, import_data2vec_audio_checkpoint, import_hubert_checkpoint,
     import_wav2vec2_checkpoint, import_waveform_classification_checkpoint,
-    import_waveform_ctc_checkpoint,
+    import_waveform_ctc_checkpoint, import_wavlm_checkpoint,
 };
 pub use whisper::{
     ImportedWhisperCheckpoint, ImportedWhisperEncoder, import_whisper_checkpoint,
