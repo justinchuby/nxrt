@@ -1008,7 +1008,8 @@ impl PlacementPlanner {
             return Ok(None);
         }
         if fixed_owner.is_none()
-            && (!can_compete
+            && (!source.subgraphs().is_empty()
+                || !can_compete
                 || (unpinned && (!context.compare_unpinned_covers || owners.len() < 2)))
         {
             return Ok(None);

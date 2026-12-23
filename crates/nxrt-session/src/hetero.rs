@@ -703,10 +703,7 @@ pub(crate) fn plan_ordered_host_cover(
         && compile_fallback.is_none()
         && let [provider] = providers
     {
-        validate_region_source(graph, std::slice::from_ref(provider), limits)?;
-        validate_tensor_program_boundary(graph, true)?;
-        validate_immutable_initializer_inputs(graph)?;
-        validate_host_region_ports(graph, graph.inputs().iter().chain(graph.outputs()).copied())?;
+        validate_source_for_whole_host_region(graph, std::slice::from_ref(provider), limits)?;
         require_host_region_compiler(provider)?;
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
         let offers =
@@ -714,9 +711,10 @@ pub(crate) fn plan_ordered_host_cover(
         let cache = source_view_cache(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
         let ports = OrtGraphView::new(&view);
-        if let Some(offer) = offers.into_iter().find(|offer| {
-            offer.node_ids.len() == graph.num_nodes() && ports.exact_source_ports(offer)
-        }) {
+        if let Some(offer) = offers
+            .into_iter()
+            .find(|offer| is_exact_whole_host_offer(&ports, graph.num_nodes(), offer))
+        {
             let region = compiled_host_partition(provider, offer, None);
             return bind_discovered_host_cover(
                 graph,
@@ -1933,6 +1931,8 @@ impl HostRegionOffers {
     /// its own compiling fork on the original execution context; the snapshot
     /// retains that fork for pricing and compilation. An optional model path
     /// must be absolute so discovery and compilation resolve the same artifacts.
+    /// Graphs with private control-flow bodies return only exact whole-graph
+    /// offers, with no residual queries.
     pub fn query(
         graph: &Graph,
         weights: Arc<WeightStore>,
@@ -1954,6 +1954,9 @@ impl HostRegionOffers {
     /// placement controls. Excluded providers are not queried, and an offer
     /// that disagrees with a pin cannot become a retained cut. A compatible
     /// residual of such an offer may still be discovered.
+    /// Pins select top-level source nodes, not nodes inside private bodies.
+    /// For graphs with private control-flow bodies, all selected pins must
+    /// agree on one provider because offers cover the whole graph.
     ///
     /// Use the same controls when comparing the resulting covers. Discovery
     /// does not authorize or compile any cover. It rejects memory ceilings
@@ -2022,20 +2025,29 @@ impl HostRegionOffers {
                 provider: candidate.provider.clone(),
             })
             .collect();
-        validate_source_for_host_regions(&source, &providers, limits)?;
+        let whole_graph_nodes = if source.subgraphs().is_empty() {
+            validate_source_for_host_regions(&source, &providers, limits)?;
+            None
+        } else {
+            validate_source_for_whole_host_region(&source, &providers, limits)?;
+            Some(source.nodes().keys().collect::<Vec<_>>())
+        };
+        let admission_nodes = whole_graph_nodes.as_deref().unwrap_or_default();
         let planner = PlacementPlanner::new(candidates.clone()).with_control(control);
         let constraints = planner.host_cover_constraints(&source)?;
         let cache = source_view_cache(&source)?;
         let view = nxrt_ir::GraphView::new(&source, &cache);
         let ports = OrtGraphView::new(&view);
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
-        let shape_cuts = HostShapeCuts::new(&source);
+        let shape_cuts = std::cell::OnceCell::new();
         let mut offers = Vec::new();
         let mut preferred = Vec::<Partition>::new();
         let mut occupied = HashSet::new();
         for (mut provider, candidate) in providers.into_iter().zip(&mut candidates) {
-            if !admits_members(provider.ep, &[])
-                || constraints.region_violation(provider.ep, &[]).is_some()
+            if !admits_members(provider.ep, admission_nodes)
+                || constraints
+                    .region_violation(provider.ep, admission_nodes)
+                    .is_some()
             {
                 continue;
             }
@@ -2057,6 +2069,21 @@ impl HostRegionOffers {
                 &resolver,
                 model_path,
             )?;
+            if whole_graph_nodes.is_some() {
+                offers.extend(
+                    claims
+                        .into_iter()
+                        .filter(|claim| {
+                            is_exact_whole_host_offer(&ports, source.num_nodes(), claim)
+                        })
+                        .map(|claim| HostRegionOffer {
+                            provider: provider.clone(),
+                            claim,
+                            closed: true,
+                        }),
+                );
+                continue;
+            }
             let retain_hints = !provider.provider.requires_exclusive_graph_claim()
                 && occupied.len() < source.num_nodes();
             if retain_hints
@@ -2097,7 +2124,10 @@ impl HostRegionOffers {
                     if constraints.region_violation(provider.ep, &claim.node_ids).is_some() {
                         return false;
                     }
-                    if let Err(error) = shape_cuts.validate(claim) {
+                    if let Err(error) = shape_cuts
+                        .get_or_init(|| HostShapeCuts::new(&source))
+                        .validate(claim)
+                    {
                         tracing::trace!(provider = provider.provider.name(), %error, "not retaining a Host discovery hint");
                         return false;
                     }
@@ -2568,6 +2598,25 @@ fn validate_source_for_host_regions(
     validate_region_source(graph, providers, limits)?;
     validate_mixed_tensor_graph(graph)?;
     validate_static_values(graph, graph.inputs().iter().chain(graph.outputs()).copied())
+}
+
+fn validate_source_for_whole_host_region(
+    graph: &Graph,
+    providers: &[ProviderPlacement],
+    limits: &OnnxLoadLimits,
+) -> Result<()> {
+    validate_region_source(graph, providers, limits)?;
+    validate_tensor_program_boundary(graph, true)?;
+    validate_immutable_initializer_inputs(graph)?;
+    validate_host_region_ports(graph, graph.inputs().iter().chain(graph.outputs()).copied())
+}
+
+fn is_exact_whole_host_offer(
+    ports: &OrtGraphView<'_, '_>,
+    source_nodes: usize,
+    offer: &SourceRegionClaim,
+) -> bool {
+    offer.node_ids.len() == source_nodes && ports.exact_source_ports(offer)
 }
 
 fn validate_region_source(
