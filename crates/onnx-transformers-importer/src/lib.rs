@@ -88,6 +88,7 @@ pub use resolver::{ArchitectureResolvers, CheckpointTensors};
 pub use siglip::{ImportedSiglip, SiglipVisionInput, import_siglip_checkpoint};
 pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint};
 pub use vision::clip_vision::{ImportedClipVision, import_clip_vision_checkpoint};
+pub use vision::mgp_str::{ImportedMgpStr, import_mgp_str_checkpoint};
 pub use vision::qwen2_vl_tower::{ImportedQwen2VlTower, import_qwen2_vl_tower_checkpoint};
 pub use vision::siglip_vision::{ImportedSiglipVision, import_siglip_vision_checkpoint};
 pub use vision::siglip2_vision::{
