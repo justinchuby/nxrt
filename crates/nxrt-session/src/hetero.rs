@@ -706,6 +706,35 @@ impl SessionExecutionLane<'_> {
         })
     }
 
+    /// Retire the captured executable that starts at this zero-based plan
+    /// region. Preserve its bindings for ordinary certified dispatch and
+    /// leave other sequences unchanged. Returns `false` if the Device region
+    /// does not start a live capture. Start a new lane to capture it again.
+    pub fn retire_fixed_sequence_capture(&mut self, first_region: usize) -> Result<bool> {
+        let valid = matches!(
+            &*self.plan,
+            crate::session_plan::SessionPlan::Mixed { execution, .. }
+                if execution.partitions.get(first_region)
+                    .is_some_and(|part| matches!(part.runner, PartitionRunner::Device(_)))
+        );
+        if !valid {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: format!(
+                    "region #{first_region} is not a Device region in this lane; use a Device region index from the mixed session plan"
+                ),
+            });
+        }
+        let Some(FixedSequence::Prepared { sequence, .. }) = self
+            .device
+            .fixed_sequences
+            .as_mut()
+            .and_then(|sequences| sequences.get_mut(&first_region))
+        else {
+            return Ok(false);
+        };
+        Ok(sequence.retire_capture()?)
+    }
+
     /// Run with the same input validation and output order as the session.
     pub fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
         self.plan

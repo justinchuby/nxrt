@@ -1987,10 +1987,6 @@ fn check_mixed_capture_host_consumer(
     calls: usize,
     later_device_consumer: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use nxrt_ep_api::abi::PluginDeviceGeometry;
-    use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::LeaseLedger;
-
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
@@ -2038,43 +2034,7 @@ fn check_mixed_capture_host_consumer(
     }
     graph.set_outputs(outputs);
 
-    let provider = governed_legacy_provider(
-        LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0),
-        PluginDeviceGeometry::Static,
-    )?;
-    let limits = nxrt_loader::OnnxLoadLimits::default();
-    let weights = Arc::new(nxrt_loader::WeightStore::new());
-    let host = Arc::new(
-        CpuExecutionProvider::initialized_with_resources(Default::default())?
-            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
-                weights.clone(),
-                limits,
-            ))),
-    );
-    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
-    let retained: Vec<_> = device_regions.iter().map(|one| one.as_slice()).collect();
-    let host_offers = nxrt_ep_api::SourceRegionClaim::query_with_retained_regions(
-        host.as_ref(),
-        &graph,
-        &resolver,
-        None,
-        &retained,
-    )?;
-    assert_eq!(host_offers.len(), 1);
-    assert_eq!(host_offers[0].node_ids, [consumer]);
-    // SAFETY: this test runs the first-party CUDA plugin with independent
-    // ComputeInfo ownership for each Compile on the governed runtime.
-    let mut cover = unsafe {
-        InferenceSession::from_selected_device_regions(
-            &graph,
-            &weights,
-            host,
-            host_offers,
-            provider,
-            64 << 10,
-            &limits,
-        )
-    }?;
+    let mut cover = build_mixed_capture_fixture(&graph, &device_regions, consumer)?;
     let plan = cover.heterogeneous_plan().expect("mixed Device placement");
     let transfers = &plan.transfers;
     assert_eq!(transfers.len(), 1 + usize::from(later_device_consumer));
@@ -2169,6 +2129,159 @@ fn check_mixed_capture_host_consumer(
         if later_device_consumer { 0 } else { 2 * calls },
         "one readback per captured output; Relu publication reuses the Host consumer's readback"
     );
+    Ok(())
+}
+
+fn build_mixed_capture_fixture(
+    graph: &Graph,
+    device_regions: &[[NodeId; 1]],
+    consumer: NodeId,
+) -> Result<InferenceSession, Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::PluginDeviceGeometry;
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::LeaseLedger;
+
+    let provider = governed_legacy_provider(
+        LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0),
+        PluginDeviceGeometry::Static,
+    )?;
+    let limits = nxrt_loader::OnnxLoadLimits::default();
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                limits,
+            ))),
+    );
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let retained: Vec<_> = device_regions.iter().map(|one| one.as_slice()).collect();
+    let host_offers = nxrt_ep_api::SourceRegionClaim::query_with_retained_regions(
+        host.as_ref(),
+        graph,
+        &resolver,
+        None,
+        &retained,
+    )?;
+    assert_eq!(host_offers.len(), 1);
+    assert_eq!(host_offers[0].node_ids, [consumer]);
+    // SAFETY: this test runs the first-party CUDA plugin with independent
+    // ComputeInfo ownership for each Compile on the governed runtime.
+    Ok(unsafe {
+        InferenceSession::from_selected_device_regions(
+            graph,
+            &weights,
+            host,
+            host_offers,
+            provider,
+            64 << 10,
+            &limits,
+        )
+    }?)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn selected_mixed_cuda_lane_retires_only_the_requested_capture()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, z, sigmoid, relu_x, tanh, relu_z, shifted] =
+        ["x", "z", "sigmoid", "relu_x", "tanh", "relu_z", "shifted"]
+            .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+    graph.set_inputs(vec![x, z]);
+    graph.set_outputs(vec![sigmoid, relu_x, tanh, relu_z, shifted]);
+    let device_regions = [
+        ("Sigmoid", x, sigmoid),
+        ("Relu", x, relu_x),
+        ("Tanh", z, tanh),
+        ("Relu", z, relu_z),
+    ]
+    .map(|(op, input, output)| {
+        [graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]))]
+    });
+    let consumer = graph.insert_node(Node::new(
+        NodeId(0),
+        "Softplus",
+        vec![Some(relu_x)],
+        vec![shifted],
+    ));
+    let mut session = build_mixed_capture_fixture(&graph, &device_regions, consumer)?;
+    let plan = session
+        .heterogeneous_plan()
+        .expect("mixed Device placement");
+    let start = |node| {
+        plan.partitions
+            .iter()
+            .position(|part| part.nodes == [node])
+            .expect("one source node per region")
+    };
+    let first = start(device_regions[0][0]);
+    let member = start(device_regions[1][0]);
+    let second = start(device_regions[2][0]);
+    let host = start(consumer);
+    let end = plan.partitions.len();
+    let mut lane = session.execution_lane();
+    assert!(!lane.retire_fixed_sequence_capture(first)?);
+    for invalid in [host, end] {
+        assert!(matches!(
+            lane.retire_fixed_sequence_capture(invalid),
+            Err(nxrt_session::SessionError::HeterogeneousExecutionUnsupported { .. })
+        ));
+    }
+    lane.enable_fixed_sequence_capture()?;
+
+    let (trace, events) = nxrt_tracer::TraceContext::in_memory();
+    trace.set_enabled(true);
+    let _span = trace.span("test.mixed_capture_retirement", "test");
+    let x = Tensor::from_f32(&[2], &[-1., 1.])?;
+    let z = Tensor::from_f32(&[2], &[3., -2.])?;
+    let prior = lane.run(&[("x", &x), ("z", &z)])?;
+    assert_eq!(lane.captured_device_sequence_count(), 2);
+    assert!(!lane.retire_fixed_sequence_capture(member)?);
+    assert!(lane.retire_fixed_sequence_capture(first)?);
+    assert!(!lane.retire_fixed_sequence_capture(first)?);
+    assert_eq!(lane.captured_device_sequence_count(), 1);
+
+    for (x_values, z_values, captured) in [([4., -1.], [-3., 5.], 1), ([0., -2.], [6., -1.], 0)] {
+        let x = Tensor::from_f32(&[2], &x_values)?;
+        let z = Tensor::from_f32(&[2], &z_values)?;
+        let outputs = lane.run(&[("x", &x), ("z", &z)])?;
+        let expected = [
+            x_values.map(|x| 1. / (1. + (-x).exp())),
+            x_values.map(|x| x.max(0.)),
+            z_values.map(f32::tanh),
+            z_values.map(|z| z.max(0.)),
+            x_values.map(|x| x.max(0.).exp().ln_1p()),
+        ];
+        assert_eq!(outputs.len(), expected.len());
+        for (tensor, expected) in outputs.iter().zip(expected) {
+            for (actual, expected) in tensor.to_vec_f32().into_iter().zip(expected) {
+                assert!((actual - expected).abs() <= 2e-6);
+            }
+        }
+        assert_eq!(lane.captured_device_sequence_count(), captured);
+        if captured == 1 {
+            assert!(lane.retire_fixed_sequence_capture(second)?);
+        }
+    }
+    assert_eq!(prior[1].to_vec_f32(), [0., 1.]);
+    assert_eq!(prior[3].to_vec_f32(), [3., 0.]);
+    for (name, count) in [
+        ("session.fixed_device_sequence_prepare", 2),
+        ("session.fixed_device_sequence_run", 3),
+        ("session.device_sequence_replay", 1),
+    ] {
+        assert_eq!(
+            events
+                .events()
+                .iter()
+                .filter(|event| event.name == name)
+                .count(),
+            count,
+            "{name}"
+        );
+    }
     Ok(())
 }
 

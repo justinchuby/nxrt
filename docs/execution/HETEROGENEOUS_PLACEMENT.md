@@ -359,6 +359,9 @@ the copy path. Caller inputs and initializers retain their original owners.
   records `captured`. Subsequent calls use `session.device_sequence_replay`
   or `session.fixed_device_sequence_run` according to the retained execution
   mode. Each trace records the number of submitted regions in `calls`.
+  `retire_fixed_sequence_capture` takes the sequence's first region index
+  from the mixed plan. It releases that executable only; its bindings stay
+  available for ordinary certified dispatch and other captures keep replaying.
 - Placement estimates charge an inbound realization to its first consuming
   partition. Unknown link rates or symbolic transfer sizes remain unknown,
   rather than appearing as free copies or one-element estimates.
