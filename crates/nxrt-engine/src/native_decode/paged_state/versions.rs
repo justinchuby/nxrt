@@ -1,6 +1,9 @@
 //! One cache authority for immutable page versions shared by sibling programs.
 //! Never expose sequence IDs through this API. A lineage fork initially owns
 //! the same version, and only a staged append creates another page sequence.
+mod batch;
+pub use batch::{BoundPagedBatch, PagedChunk, PagedChunkOutcome, PendingPagedChunk};
+
 use super::{PagedKvStep, geometry};
 use anyhow::{Result, ensure};
 use nxrt_ir::state::KvRowRegion;

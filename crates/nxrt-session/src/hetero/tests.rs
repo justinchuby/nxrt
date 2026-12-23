@@ -1044,6 +1044,51 @@ fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
             .build()
             .unwrap();
         assert!(Arc::ptr_eq(bound.initializer_store(), &weights));
+        let cpu = crate::session_build::auto_detect_cpu_ep().unwrap();
+        let configured = crate::InferenceSession::from_graph_with_provider(
+            graph.clone(),
+            weights.clone(),
+            Path::new("."),
+            cpu.clone(),
+            None,
+        )
+        .unwrap();
+        fn linked_cpu(provider: &dyn ExecutionProvider) -> &CpuExecutionProvider {
+            provider
+                .as_any()
+                .and_then(|provider| provider.downcast_ref::<CpuExecutionProvider>())
+                .unwrap()
+        }
+        let configured_from_bytes = cpu_builder()
+            .model_bytes(bytes.clone())
+            .execution_provider(cpu.clone())
+            .build()
+            .unwrap();
+        let direct_with_fallback = crate::InferenceSession::from_graph_with_provider(
+            graph.clone(),
+            weights.clone(),
+            Path::new("."),
+            cpu.clone(),
+            Some(cpu.clone()),
+        )
+        .unwrap();
+        let uninitialized = Arc::new(CpuExecutionProvider::new().unwrap());
+        let uninitialized_direct = crate::InferenceSession::from_graph_with_provider(
+            graph.clone(),
+            weights,
+            Path::new("."),
+            uninitialized.clone(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            linked_cpu(configured.exec.memory_owner())
+                .shares_host_allocation_context(linked_cpu(cpu.as_ref()))
+        );
+        assert!(
+            linked_cpu(configured_from_bytes.exec.memory_owner())
+                .shares_host_allocation_context(linked_cpu(cpu.as_ref()))
+        );
         let modes = [
             (crate::InferenceSession::from_graph(graph).unwrap(), true),
             (
@@ -1051,10 +1096,14 @@ fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
                 true,
             ),
             (bound, true),
+            (configured, true),
+            (configured_from_bytes, true),
+            (direct_with_fallback, false),
+            (uninitialized_direct, false),
             (
                 cpu_builder()
                     .model_bytes(bytes)
-                    .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
+                    .execution_provider(uninitialized)
                     .build()
                     .unwrap(),
                 false,
@@ -1272,10 +1321,22 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
         .collect();
     assert_eq!(physical, [1., 0., 79., 3., 0., 83.]);
 
+    let custom = CpuExecutionProvider::initialized_with_resources(Default::default())
+        .unwrap()
+        .with_graph_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+            weights(),
+            OnnxLoadLimits::default(),
+        )));
     for session in [
         crate::InferenceSession::builder()
             .model(&whole)
+            .execution_provider(Arc::new(custom))
+            .build()
+            .unwrap(),
+        crate::InferenceSession::builder()
+            .model(&whole)
             .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
+            .cpu_fallback_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
             .build()
             .unwrap(),
         crate::InferenceSession::builder()
@@ -1312,6 +1373,7 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
     let mut ordinary_strings = crate::InferenceSession::builder()
         .model(&string_ports)
         .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
+        .cpu_fallback_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
         .build()
         .unwrap();
     assert!(strings.exec.adopted_native_host_program());
@@ -1395,6 +1457,7 @@ fn automatic_file_cpu_preserves_portable_random_state() {
     let mut ordinary = crate::InferenceSession::builder()
         .model(&path.0)
         .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
+        .cpu_fallback_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
         .build()
         .unwrap();
     assert!(adopted.exec.adopted_native_host_program());
@@ -1500,6 +1563,7 @@ fn automatic_file_cpu_preserves_nested_portable_state() {
     let mut ordinary = crate::InferenceSession::builder()
         .model(&path.0)
         .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
+        .cpu_fallback_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
         .build()
         .unwrap();
     assert!(adopted.exec.adopted_native_host_program());
@@ -4766,6 +4830,12 @@ fn mixed_inputs_fail_before_first_dispatch_and_remain_replaceable() {
     ] {
         let error = executor.run(&feeds).unwrap_err().to_string();
         assert!(error.contains(reason), "{error}");
+        let views = feeds
+            .iter()
+            .map(|&(name, tensor)| (name, tensor.borrow_host().unwrap()))
+            .collect::<Vec<_>>();
+        let error = executor.run_host_inputs(&views).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
         assert!(
             executor
                 .native_regions()
@@ -4774,7 +4844,22 @@ fn mixed_inputs_fail_before_first_dispatch_and_remain_replaceable() {
         );
     }
     for feeds in [[("x", &x), ("late", &other)], [("late", &x), ("x", &other)]] {
-        assert_byte_identical(&executor.run(&feeds).unwrap(), &reference(&graph, &feeds));
+        let expected = reference(&graph, &feeds);
+        let returned = {
+            let mut padded = feeds[1].1.as_bytes().to_vec();
+            padded.extend_from_slice(&[0xab; 16]);
+            let view = crate::HostTensorRef::new(DataType::Float32, &[4], &padded).unwrap();
+            let outputs = executor
+                .run_host_inputs(&[
+                    (feeds[0].0, feeds[0].1.borrow_host().unwrap()),
+                    (feeds[1].0, view),
+                ])
+                .unwrap();
+            padded.fill(0);
+            outputs
+        };
+        assert_byte_identical(&returned, &expected);
+        assert_byte_identical(&executor.run(&feeds).unwrap(), &expected);
     }
 }
 
@@ -6612,7 +6697,7 @@ fn guard_enabled_mixed_fails_closed() {
 }
 
 #[test]
-fn borrowed_host_input_api_rejects_a_mixed_plan_before_running_it() {
+fn mixed_host_views_rebind_without_enabling_capture() {
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let accelerator: Arc<dyn ExecutionProvider> = Arc::new(AcceleratorEp::new(vec!["Relu", "Neg"]));
     let mut executor = crate::session_build::build_with_heterogeneous_enabled(
@@ -6626,14 +6711,16 @@ fn borrowed_host_input_api_rejects_a_mixed_plan_before_running_it() {
     assert!(executor.heterogeneous_placement_report().is_some());
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     let view = crate::HostTensorRef::new(DataType::Float32, &[4], input.as_bytes()).unwrap();
-    let error = executor
-        .run_host_inputs(&[("x", view)])
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("heterogeneous plan") && error.contains("owned Tensor"),
-        "{error}"
-    );
+    let first = executor.run_host_inputs(&[("x", view)]).unwrap();
+    assert!(executor.run_scoped_host_inputs(&[("x", view)]).is_err());
+    let next = {
+        let changed = Tensor::from_f32(&[4], &[7., -5., 3., 0.]).unwrap();
+        executor
+            .run_host_inputs(&[("x", changed.borrow_host().unwrap())])
+            .unwrap()
+    };
+    assert_eq!(first[0].to_vec_f32(), [-0., -2., -0., -4.]);
+    assert_eq!(next[0].to_vec_f32(), [-7., -0., -3., -0.]);
     let Err(error) = executor.try_capture_with_device_bindings(&[("x", &input)], &mut []) else {
         panic!("mixed capture must not enter the selected executor");
     };

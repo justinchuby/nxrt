@@ -9001,6 +9001,17 @@ fn check_matrix_cpu_fallback(
         assert_eq!(output[0].shape, expected.shape);
         assert_eq!(output[0].as_bytes(), expected.as_bytes());
         assert_eq!(output[1].to_vec_f32(), [12., 24.]);
+
+        let changed = Tensor::from_f32(&[2], &[-1., 3.])?;
+        let mut borrowed = Vec::new();
+        for &(name, tensor) in inputs.iter().rev() {
+            let input = if name == "gpu_a" { &changed } else { tensor };
+            borrowed.push((name, input.borrow_host()?));
+        }
+        let rebound = session.run_host_inputs(&borrowed)?;
+        assert_eq!(rebound[0].as_bytes(), expected.as_bytes());
+        assert_eq!(rebound[1].to_vec_f32(), [6., 28.]);
+        assert_eq!(output[1].to_vec_f32(), [12., 24.]);
     }
     println!(
         "PASS: strict Drift rejects FP64 CDist/Inverse and oversized symbolic FP32 Inverse; mixed sessions route all three to CPU"

@@ -1509,6 +1509,7 @@ impl SessionBuilder {
         let prefer_compiled_cpu = matches!(
             &self.execution_policy,
             ExecutionPolicy::Auto(DevicePreference::Auto | DevicePreference::Cpu)
+                | ExecutionPolicy::Explicit(_)
         ) && level == OptimizationLevel::All
             && opset_conversion == OpsetConversionPolicy::Auto
             && !ep_context_config.enable
@@ -2747,7 +2748,7 @@ impl InferenceSession {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
-                try_root_cpu_program: false,
+                try_root_cpu_program: fallback.is_none(),
                 preparation: PreparationOptions::default(),
                 load_limits: nxrt_loader::OnnxLoadLimits::default(),
                 runtime_policy: SessionRuntimePolicy::default(),
@@ -2985,7 +2986,8 @@ impl InferenceSession {
     /// Uses ordinary storage planning: executor-owned input staging may remain
     /// allocated across calls. This differs from `run_scoped_host_inputs`, whose
     /// eligible Host inputs enter the invocation-scoped external-binding path.
-    /// Heterogeneous plans require owned Tensor inputs via `run`.
+    /// Mixed plans validate every input before dispatch and borrow the same
+    /// views for each region. Graph outputs always own their storage.
     pub fn run_host_inputs(&mut self, inputs: &[(&str, HostTensorRef<'_>)]) -> Result<Vec<Tensor>> {
         self.exec.run_host_inputs(inputs)
     }
