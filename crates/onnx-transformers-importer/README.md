@@ -259,6 +259,11 @@ variant averages raw logits from the original CLS and distillation heads.
 Float32 checkpoints without a precision field must explicitly declare
 `dtype: "float32"` (or `torch_dtype: "float32"`) in their local config.
 
+`IJepaModel` and `IJepaForImageClassification` use a fixed square RGB patch
+grid without a class token. Features contain only final normalized raster
+patches. The classifier averages those token rows before applying the
+original affine head.
+
 `PoolFormerModel` and `PoolFormerForImageClassification` support symbolic
 image height and width. Patch convolutions, single-group normalization, and
 optional LayerScale retain their original weights. Pooling excludes padding

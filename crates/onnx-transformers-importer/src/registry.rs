@@ -460,6 +460,7 @@ const VISION_PREPARERS: &[(&str, VisionPrepare)] = &[
     ("vit", vit::prepare),
     ("vit_msn", vit::prepare_msn),
     ("deit", vit::prepare_deit),
+    ("ijepa", vit::prepare_ijepa),
     ("resnet", resnet::prepare),
     ("mobilenet_v2", mobilenet::prepare),
     ("poolformer", poolformer::prepare),
