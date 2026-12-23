@@ -3,6 +3,11 @@
 //! [StateHandle] optionally coordinates publication across executors.
 //! Use immutable bundles that own their backing and allocation credits.
 //! Providers must retain each in-flight use until completion, even on abort.
+mod invoke;
+pub use invoke::{
+    InvocationOutputs, InvocationPort, InvocationSession, InvocationType, KvOwner, KvRowStore,
+    RowAppend, StateValue, StoredKv,
+};
 mod conv_chain;
 pub use conv_chain::{ConvChain, ConvChainState, StagedConvChain};
 mod feedback;

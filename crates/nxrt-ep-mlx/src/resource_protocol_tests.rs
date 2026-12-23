@@ -291,6 +291,49 @@ unsafe extern "C" fn same_input(
     ptr::null_mut()
 }
 #[test]
+fn synchronous_history_requires_the_exact_registered_view_without_retaining() {
+    let api = api();
+    let mut table = backing_table();
+    table.context_input_info = Some(input_info);
+    let (owner, released, bytes) = fixture(&api, &table);
+    let mapping = unsafe { (&*owner.raw.cast::<Arc<Mapping>>()).clone() };
+    let mut live = LiveInput {
+        mapping,
+        info: owner.info,
+    };
+    live.info.origin_offset = 4;
+    live.info.range_offset = 4;
+    live.info.range_bytes -= 4;
+    let base = live.info.base;
+    let check = |live: &LiveInput, ptr, len| {
+        let resources = OperationResources {
+            native: None,
+            inputs: Some(InputContext {
+                ort: &api,
+                api: &table,
+                context: std::ptr::from_ref(live).cast_mut().cast(),
+            }),
+        };
+        resources.require_original_input(0, ptr, len)
+    };
+    let ptr = base.wrapping_byte_add(4);
+    check(&live, ptr, bytes - 4).unwrap();
+    assert!(check(&live, base, bytes - 4).is_err());
+    assert!(check(&live, ptr, bytes - 8).is_err());
+    live.info.range_offset = 0;
+    assert!(check(&live, ptr, bytes - 4).is_err());
+    live.info.range_offset = 4;
+    live.info.range_bytes += 1;
+    assert!(check(&live, ptr, bytes - 3).is_err());
+    live.info.present = 0;
+    assert!(check(&live, ptr, bytes - 3).is_err());
+    assert_eq!(live.mapping.retains.load(Ordering::SeqCst), 0);
+    drop(live);
+    drop(owner);
+    assert_eq!(released.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn owned_input_cache_hits_do_not_retain_again_and_escaped_array_owns_the_mapping() {
     let api = api();
     let mut table = backing_table();

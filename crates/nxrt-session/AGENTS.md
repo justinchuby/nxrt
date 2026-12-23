@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Bind named tensor and opaque inputs to a validated graph without a workflow. Return immutable values scoped to explicit owners. Keep source guards on tensor projections, select compatible row programs before lowering, and leave page allocation with the store.
 - Keep fenced resident outputs private until publication. Offer optional bounded Host inspection inside the decision and recheck the ticket and destination before handing out Device handles.
 - Expose passive in-process write receipts without retaining model state or granting cancellation. Keep operation IDs, request digests and response storage outside the coordinator.
 - Plan growth across static Device profiles under the original write ticket. Bound the explicit Host bridge and new Device inputs, retain destination bindings through completion and publish only the first successful successor.

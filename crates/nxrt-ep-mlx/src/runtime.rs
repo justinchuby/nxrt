@@ -615,39 +615,35 @@ unsafe fn compute_body(
         plan.input_wraps.prune();
         plan.output_wraps.prune();
         let seq_len = crate::compiled::detect_seq_len(info.ort_api, kctx, &plan);
-        let generation_key =
-            crate::compiled::detect_attention_generation_key(info.ort_api, kctx, &plan);
-        let new_generation =
-            crate::compiled::detect_attention_self_past_len(info.ort_api, kctx, &plan) == Some(0)
-                || generation_key != plan.compiled.stable_generation_key;
-        if new_generation {
-            reset_stable_cross_caches(&mut plan, generation_key);
-        }
-        let mut run_stream = info
-            .run_stream
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let mut decode_stream = info
-            .decode_stream
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let stream = if use_dedicated_decode_stream(plan.dedicated_decode_stream, seq_len) {
-            decode_stream.get_or_insert_with(Stream::new_gpu).as_raw()
-        } else {
-            run_stream
+        // Synchronous Host publication uses no MLX stream. Keep the
+        // chosen stream locked through translation and evaluation. An
+        // injected completion probe still runs before any visible write.
+        let decode = use_dedicated_decode_stream(plan.dedicated_decode_stream, seq_len);
+        let cpu = plan.requires_cpu_stream;
+        let execution = std::cell::LazyCell::new(|| {
+            let slot = if decode {
+                &info.decode_stream
+            } else {
+                &info.run_stream
+            };
+            let mut owner = slot.lock().unwrap_or_else(|error| error.into_inner());
+            let stream = owner
                 .get_or_insert_with(|| {
-                    if plan.requires_cpu_stream {
+                    if decode {
+                        Stream::new_gpu()
+                    } else if cpu {
                         Stream::new_default_cpu()
                     } else {
                         Stream::new_default_gpu()
                     }
                 })
-                .as_raw()
-        };
+                .as_raw();
+            (owner, stream)
+        });
 
         #[cfg(feature = "completion-test-probe")]
         {
-            let probe_stream = Stream::retained(stream);
+            let probe_stream = Stream::retained(execution.1);
             let outcome = probe_stream.and_then(|stream| {
                 // Fused inputs follow node use order. An index expression
                 // can precede the actual registered state on the boundary.
@@ -664,12 +660,21 @@ unsafe fn compute_body(
         tr.sample_gpu_counters();
         if let Some(write) = &plan.row_write {
             // The Native Host context retains every loan through Compute.
-            match write.publish(info.ort_api, kctx) {
+            match write.publish(info.ort_api, kctx, resources) {
                 Ok(true) => return ptr::null_mut(),
                 Ok(false) => {}
                 Err(error) => return ep_fail_status(api, error),
             }
         }
+        let generation_key =
+            crate::compiled::detect_attention_generation_key(info.ort_api, kctx, &plan);
+        let new_generation =
+            crate::compiled::detect_attention_self_past_len(info.ort_api, kctx, &plan) == Some(0)
+                || generation_key != plan.compiled.stable_generation_key;
+        if new_generation {
+            reset_stable_cross_caches(&mut plan, generation_key);
+        }
+        let stream = execution.1;
         let native_batch_supported = !plan.native_attention_decode
             || crate::compiled::detect_batch_size(info.ort_api, kctx, &plan) == Some(1);
         if plan.compiled.enabled && seq_len == Some(1) && native_batch_supported {
