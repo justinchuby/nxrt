@@ -1439,11 +1439,8 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
                 self.name(),
             )));
         }
-        if execution_resources.is_some() {
-            return Err(EpError::KernelFailed(format!(
-                "plugin '{}' cannot compile an explicit Host offer with prepared resource scopes; use unscoped Host placement or the plugin's whole-graph resource path",
-                self.name(),
-            )));
+        if let Some(resources) = execution_resources {
+            resources.validate_provider(self)?;
         }
         let initializers = context.initializer_resolver().ok_or_else(|| {
             EpError::KernelFailed(format!(
@@ -1454,7 +1451,7 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
         let members: HashSet<_> = claim.node_ids.iter().copied().collect();
         let matcher = self.identity.function_matcher();
         let spec = self.spec();
-        let compilation = PluginExecutionPlan::compile_selected_host_claims(
+        let mut compilation = PluginExecutionPlan::compile_selected_host_claims(
             graph,
             Some(initializers),
             self.library()?,
@@ -1475,13 +1472,16 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
                 }
             },
         )?;
-        let [reported] = compilation.claims() else {
+        if compilation.claims().len() != 1 {
             return Err(EpError::KernelFailed(format!(
                 "provider '{}' did not reproduce the selected Host claim for nodes {:?} with its ordered ports; replan placement against the current plugin and graph",
                 self.name(),
                 claim.node_ids,
             )));
-        };
+        }
+        if let Some(resources) = execution_resources {
+            compilation.bind_host_resources(resources.clone())?;
+        }
         let artifact = compilation.retain_partition(0, self.identity.clone())?;
         if artifact.kernel().has_kernel_sized_outputs() {
             return Err(EpError::KernelFailed(format!(
@@ -1490,13 +1490,33 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
                 claim.node_ids,
             )));
         }
-        let mut node = compiled_partition_node(reported, artifact, spec.device_type(), 0);
+        let mut node =
+            compiled_partition_node(&compilation.claims()[0], artifact, spec.device_type(), 0);
         node.version = Some(1);
         Ok(node)
     }
 }
 
 impl ExecutionProvider for PluginExecutionProvider {
+    fn optimize_graph(
+        &self,
+        graph: &mut Graph,
+        _context: &PassContext,
+        execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
+        _scope: nxrt_ep_api::GraphPreparationScope,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        for node in graph.nodes().values().filter(|node| is_plugin_fused(node)) {
+            PluginPartitionArtifact::for_owner(node, &self.identity)
+                .and_then(|artifact| {
+                    artifact
+                        .kernel()
+                        .check_bound_resources(execution_resources.map(Arc::as_ref))
+                })
+                .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
+        }
+        Ok(())
+    }
+
     fn host_region_compiler(&self) -> Option<&dyn nxrt_ep_api::HostRegionCompiler> {
         self.spec().contract().host_accessible().then_some(self)
     }

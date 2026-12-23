@@ -490,8 +490,9 @@ pub(super) struct PluginKernelShared {
     pub(super) dynamic_output_dtypes: Option<Vec<nxrt_ir::DataType>>,
     pub(super) host_provider: Arc<dyn crate::ExecutionProvider>,
     pub(super) resource_domain: Option<crate::resources::ResourceDomain>,
-    // Retained through State release, fixed replay and ambiguous completion.
-    pub(super) device_resources: Option<Arc<crate::resources::ExecutionResources>>,
+    // Bound once for a selected region. Ordinary per-call Host kernels
+    // continue to use the envelope from their caller.
+    pub(super) bound_resources: Option<Arc<crate::resources::ExecutionResources>>,
     pub(super) scratch_peak: Arc<AtomicUsize>,
     pub(super) input_bindings: super::host::CompiledInputBindings,
     pub(super) context_scratch: Mutex<Vec<super::host::HostContextScratch>>,
@@ -502,6 +503,28 @@ unsafe impl Send for PluginKernelShared {}
 unsafe impl Sync for PluginKernelShared {}
 
 impl PluginKernelShared {
+    pub(super) fn bind_resources(
+        &mut self,
+        resources: Arc<crate::resources::ExecutionResources>,
+    ) -> Result<()> {
+        if self.bound_resources.is_some() {
+            return Err(super::device::kernel_error(
+                "this plugin kernel already has a resource envelope. Compile a fresh program to change scopes",
+            ));
+        }
+        if !self
+            .resource_domain
+            .as_ref()
+            .is_some_and(|domain| resources.uses_domain(domain))
+        {
+            return Err(super::device::kernel_error(
+                "Plugin execution resources require the compiled program's governed model domain. Prepare scopes with the original Host provider",
+            ));
+        }
+        self.bound_resources = Some(resources);
+        Ok(())
+    }
+
     pub(super) fn call_create_state(&self, state: &mut *mut c_void) -> ort::OrtStatusPtr {
         // The ABI gives CreateState a mutable handle, but the host context
         // only exposes the immutable fused name during this call.
@@ -1070,21 +1093,21 @@ impl PluginCompiledKernel {
         shared.device_contract.as_ref().ok_or_else(|| super::device::kernel_error(
             "binding Device resources requires a strict Device kernel. Pass Host resources through the invocation context",
         ))?.resident_output_count()?;
-        if shared.device_resources.is_some() {
-            return Err(super::device::kernel_error(
-                "this Device kernel already has a resource envelope. Compile a fresh program to change scopes",
-            ));
-        }
-        if !shared
-            .resource_domain
-            .as_ref()
-            .is_some_and(|domain| resources.uses_domain(domain))
+        shared.bind_resources(resources)
+    }
+
+    /// Check a retained region before adopting its graph in another executor.
+    pub fn check_bound_resources(
+        &self,
+        actual: Option<&crate::resources::ExecutionResources>,
+    ) -> Result<()> {
+        if let Some(expected) = self.shared.bound_resources.as_deref()
+            && !actual.is_some_and(|actual| std::ptr::eq(expected, actual))
         {
-            return Err(super::device::kernel_error(
-                "Device execution resources require the compiled program's governed model domain. Prepare scopes with the original Host provider",
+            return Err(EpError::KernelFailed(
+                "compiled plugin region requires its original prepared resource envelope. Recompile the source graph with the current scopes".into(),
             ));
         }
-        shared.device_resources = Some(resources);
         Ok(())
     }
 
@@ -1280,7 +1303,9 @@ impl PluginCompiledKernel {
         mut context: HostKernelContext<'a>,
         execution: crate::resources::KernelExecutionContext<'a>,
     ) -> Result<HostKernelContext<'a>> {
-        if let Some(resources) = execution.resources() {
+        if self.shared.bound_resources.is_some() {
+            self.check_bound_resources(execution.resources())?;
+        } else if let Some(resources) = execution.resources() {
             let domain = self.shared.resource_domain.as_ref().ok_or_else(|| EpError::KernelFailed(
                 "plugin received native resources but compilation had no governed model domain; compile with the configured governed Host provider".into()))?;
             if !resources.uses_domain(domain) {

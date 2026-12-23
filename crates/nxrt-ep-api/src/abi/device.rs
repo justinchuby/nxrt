@@ -3141,7 +3141,7 @@ mod tests {
                     name: "unused".into(),
                 }),
                 resource_domain: None,
-                device_resources: None,
+                bound_resources: None,
                 scratch_peak: Default::default(),
                 input_bindings: super::super::host::CompiledInputBindings::default(),
                 context_scratch: Mutex::new(Vec::new()),

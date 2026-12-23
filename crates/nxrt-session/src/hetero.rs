@@ -3631,6 +3631,11 @@ impl HeterogeneousExecutor {
                         part.ep.0,
                     ))
                 })?;
+                // Check every participant before the first Host Compile. An
+                // unused fallback need not join the caller's resource domain.
+                if let Some(resources) = &execution_resources {
+                    resources.validate_provider(provider.as_ref())?;
+                }
                 if part.execution == PartitionExecution::CompiledDevice
                     && !device_kernels.contains_key(&part.nodes[0])
                 {

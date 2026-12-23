@@ -186,6 +186,33 @@ static void submit_pair(const struct PairCall *call) {
     call->stream->increment = *call->x;
 }
 
+static OrtStatus *check_prepared_scope(OrtKernelContext *context) {
+    const void *capability;
+    CHECK(api->GetExecutionProviderApi("nxrt", NXRT_RESOURCE_API_VERSION, &capability));
+    const NxrtResourceApi *resources = capability;
+    if (!resources || resources->version != NXRT_RESOURCE_API_VERSION ||
+        resources->struct_size < sizeof(*resources))
+        return api->CreateStatus(ORT_FAIL, "scoped fixture needs the complete resource API v1");
+    uint32_t present = 0;
+    CHECK(resources->context_has_resources(context, &present));
+    if (!present) return api->CreateStatus(ORT_FAIL, "missing prepared execution resources");
+    NxrtResourceSlot slot = { .struct_size = sizeof(slot), .device_kind = NXRT_DEVICE_CPU,
+                              .resource_class = NXRT_RESOURCE_SESSION_WORKSPACE };
+    memset(slot.binding, 23, sizeof(slot.binding));
+    const NxrtScope *scope;
+    CHECK(resources->context_scope(context, &slot, &scope));
+    NxrtScopeInfo details = { .struct_size = sizeof(details) };
+    CHECK(resources->scope_info(scope, &details));
+    if (details.funded_bytes != 64 || !details.native_handle ||
+        *(const uint8_t *)details.native_handle != 7)
+        return api->CreateStatus(ORT_FAIL, "expected the original 64-byte fixture arena");
+    NxrtOwnedScope *retained;
+    CHECK(resources->retain_scope(context, scope, &retained));
+    CHECK(resources->release_scope(retained));
+    seen_scope = details.identity;
+    return NULL;
+}
+
 static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContext *context) {
     if (mode == 21) {
         // Two Add nodes. The larger profile reverses the output ports.
@@ -220,32 +247,8 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         queue->fail_flush = ++staged_compute_calls == growth_fail_fence_at;
         return NULL;
     }
+    if (require_scope) CHECK(check_prepared_scope(context));
     if (mode == 20) {
-        if (require_scope) {
-            const void *capability;
-            CHECK(api->GetExecutionProviderApi("nxrt", NXRT_RESOURCE_API_VERSION, &capability));
-            const NxrtResourceApi *resources = capability;
-            if (!resources || resources->version != NXRT_RESOURCE_API_VERSION ||
-                resources->struct_size < sizeof(*resources))
-                return api->CreateStatus(ORT_FAIL, "scoped fixture needs the complete resource API v1");
-            uint32_t present = 0;
-            CHECK(resources->context_has_resources(context, &present));
-            if (!present) return api->CreateStatus(ORT_FAIL, "missing prepared Device resources");
-            NxrtResourceSlot slot = { .struct_size = sizeof(slot), .device_kind = NXRT_DEVICE_CPU,
-                                      .resource_class = NXRT_RESOURCE_SESSION_WORKSPACE };
-            memset(slot.binding, 23, sizeof(slot.binding));
-            const NxrtScope *scope;
-            CHECK(resources->context_scope(context, &slot, &scope));
-            NxrtScopeInfo details = { .struct_size = sizeof(details) };
-            CHECK(resources->scope_info(scope, &details));
-            if (details.funded_bytes != 64 || !details.native_handle ||
-                *(const uint8_t *)details.native_handle != 7)
-                return api->CreateStatus(ORT_FAIL, "expected the original 64-byte fixture arena");
-            NxrtOwnedScope *retained;
-            CHECK(resources->retain_scope(context, scope, &retained));
-            CHECK(resources->release_scope(retained));
-            seen_scope = details.identity;
-        }
         const OrtValue *input;
         const void *x;
         void *stream, *y;
@@ -1040,9 +1043,10 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
            name && !strcmp(name, "batch-failure") ? 14 :
            name && !strcmp(name, "batch-success") ? 15 :
            name && !strcmp(name, "missing-release") ? 16 :
-           name && !strcmp(name, "host-add") ? 17 :
+           name && (!strcmp(name, "host-add") || !strcmp(name, "host-scoped-add")) ? 17 :
            name && !strncmp(name, "growth-", 7) ? 21 :
            (pair_feed || pair_decline || (name && !strcmp(name, "feedback-pair"))) ? 18 : 0;
+    if (mode == 17) require_scope = !strcmp(name, "host-scoped-add");
     if (mode == 14 || mode == 15) {
         batch_compiles = batch_releases = live_batch_infos = invalid_batch_release = 0;
         staged_infos[0] = staged_infos[1] = NULL;

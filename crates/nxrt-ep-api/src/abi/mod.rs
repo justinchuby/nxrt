@@ -1836,7 +1836,7 @@ impl PluginExecutionPlan {
                 runtime: Arc::clone(&inner),
                 host_provider: host_provider.clone(),
                 resource_domain: resource_domain.clone(),
-                device_resources: None,
+                bound_resources: None,
                 scratch_peak: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 input_bindings: std::mem::take(&mut input_bindings[index]),
                 context_scratch: Mutex::new(Vec::new()),

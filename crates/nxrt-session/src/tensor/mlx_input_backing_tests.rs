@@ -153,6 +153,28 @@ fn released(
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
+fn prepared_resources(
+    path: &std::ffi::OsStr,
+    cpu: &dyn ExecutionProvider,
+) -> Arc<ExecutionResources> {
+    let factory = NativeArenaFactory::load(path).unwrap();
+    let domain = cpu.resource_domain().unwrap().clone();
+    let funding = domain.funding(DeviceKey::HOST).unwrap();
+    let scopes = [
+        ResourceClass::Weights,
+        ResourceClass::SessionWorkspace,
+        ResourceClass::StepWorkspace,
+    ]
+    .into_iter()
+    .map(|class| {
+        factory
+            .prepare_scope(&funding, class, nxrt_ep_api::CapacityRange::exact(8 << 20))
+            .unwrap()
+    })
+    .collect();
+    Arc::new(ExecutionResources::new(domain, scopes).unwrap())
+}
+
 fn check(compiled: bool) {
     let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE")
         .expect("supply a fresh trace path for this exact test process");
@@ -180,22 +202,7 @@ fn check(compiled: bool) {
     );
     let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH")
         .expect("select the resource-enabled owner consumer candidate");
-    let factory = NativeArenaFactory::load(&path).unwrap();
-    let domain = cpu.resource_domain().unwrap().clone();
-    let funding = domain.funding(DeviceKey::HOST).unwrap();
-    let scopes = [
-        ResourceClass::Weights,
-        ResourceClass::SessionWorkspace,
-        ResourceClass::StepWorkspace,
-    ]
-    .into_iter()
-    .map(|class| {
-        factory
-            .prepare_scope(&funding, class, nxrt_ep_api::CapacityRange::exact(8 << 20))
-            .unwrap()
-    })
-    .collect();
-    let resources = Arc::new(ExecutionResources::new(domain, scopes).unwrap());
+    let resources = prepared_resources(&path, cpu.as_ref());
     let plugin = Arc::new(
         crate::PluginExecutionProvider::new(
             crate::plugin_interop::NativePluginSpec::host(
@@ -276,8 +283,6 @@ fn check(compiled: bool) {
     drop(final_input);
     released(&manager, &memory, final_identity);
     drop(cpu);
-    drop(funding);
-    drop(factory);
     memory.trim_idle(u64::MAX).unwrap();
     assert_eq!(manager.process_used(Tier::Host), 0);
     assert_eq!(books.used(Tier::Host), 0);
@@ -1287,7 +1292,7 @@ struct MixedFixture {
     books: Arc<LedgerGovernor>,
 }
 
-fn mixed_fixture(with_factor: bool) -> MixedFixture {
+fn mixed_fixture(with_factor: bool, scoped: bool) -> MixedFixture {
     use nxrt_ir::{Attribute, static_shape};
     let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap();
     let manager = ProcessMemoryManager::new().unwrap();
@@ -1306,6 +1311,7 @@ fn mixed_fixture(with_factor: bool) -> MixedFixture {
         )
         .unwrap(),
     );
+    let resources = scoped.then(|| prepared_resources(&path, cpu.as_ref()));
     let plugin = Arc::new(
         crate::PluginExecutionProvider::new(
             crate::plugin_interop::NativePluginSpec::host(
@@ -1351,11 +1357,13 @@ fn mixed_fixture(with_factor: bool) -> MixedFixture {
         vec![square],
     ));
     g.insert_node(Node::new(NodeId(0), "Neg", vec![Some(square)], vec![y]));
-    let session = crate::InferenceSession::builder()
+    let mut builder = crate::InferenceSession::builder()
         .model_graph(g, Arc::new(WeightStore::new()))
-        .execution_provider(plugin)
-        .build()
-        .unwrap();
+        .execution_provider(plugin);
+    if let Some(resources) = &resources {
+        builder = builder.execution_resources(resources.clone());
+    }
+    let session = builder.build().unwrap();
     let report = session.heterogeneous_placement_report().unwrap();
     assert!(
         report.contains("2 partition(s)")
@@ -1364,6 +1372,15 @@ fn mixed_fixture(with_factor: bool) -> MixedFixture {
             && report.contains("1 node(s) on cpu_ep"),
         "{report}"
     );
+    if let Some(resources) = &resources {
+        assert_eq!(session.exec.native_regions().count(), 2);
+        for region in session.exec.native_regions() {
+            assert!(Arc::ptr_eq(
+                region.execution_resources().unwrap(),
+                resources
+            ));
+        }
+    }
     MixedFixture {
         session,
         shape,
@@ -1376,6 +1393,16 @@ fn mixed_fixture(with_factor: bool) -> MixedFixture {
 #[test]
 #[ignore = "requires NXRT_MLX_PLUGIN_PATH, fresh trace and actual Metal"]
 fn mlx_mixed_session_imports_warmed_cpu_boundary() {
+    check_mixed_imports(false);
+}
+
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH, fresh trace and actual Metal"]
+fn mlx_scoped_mixed_session_imports_warmed_cpu_boundary() {
+    check_mixed_imports(true);
+}
+
+fn check_mixed_imports(scoped: bool) {
     let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").unwrap();
     let MixedFixture {
         mut session,
@@ -1383,7 +1410,7 @@ fn mlx_mixed_session_imports_warmed_cpu_boundary() {
         memory,
         manager,
         books,
-    } = mixed_fixture(true);
+    } = mixed_fixture(true, scoped);
     // z is a direct graph input of the second region. Its registered owner
     // must survive routing alongside f, the warmed CPU-produced boundary.
     let cpu = CpuExecutionProvider::initialized_with_resources(
@@ -1457,7 +1484,7 @@ fn mlx_mixed_failed_join_blocks_cpu_overwrite() {
     let worker = std::thread::spawn(move || {
         let MixedFixture {
             mut session, shape, ..
-        } = mixed_fixture(false);
+        } = mixed_fixture(false, false);
         session.warmup(&[]).unwrap();
         let mut run = |byte| {
             let x = Tensor::from_raw(
