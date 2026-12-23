@@ -4,6 +4,11 @@ use super::*;
 // A region replaces only the requested result. Shared intermediate values
 // stay live when another consumer (or a graph output) needs them.
 pub(super) enum Region {
+    WidthUpsample(ValueId),
+    TiledConvTranspose {
+        source: ValueId,
+        tile: usize,
+    },
     Framed {
         signal: ValueId,
         indices: ValueId,
@@ -61,7 +66,9 @@ impl Region {
             Self::QueryTiles { inputs, .. } => return inputs,
             Self::Stack(values) => return values,
             Self::Framed { signal, .. } | Self::Spectrum { signal, .. } => signal,
-            Self::SpatialMax { source, .. }
+            Self::WidthUpsample(source)
+            | Self::TiledConvTranspose { source, .. }
+            | Self::SpatialMax { source, .. }
             | Self::TransposeChannels(source)
             | Self::GroupView { source, .. }
             | Self::ProjectionSlice { source, .. }
@@ -77,6 +84,18 @@ impl Region {
         let id = input(n, 0)?;
         let prev = |v, op| producer(g, v, op);
         match n.op_type.as_str() {
+            "ConvTranspose"
+                if lower::static_convolution(g, n)
+                    && n.attr("strides")
+                        .and_then(|a| a.as_ints())
+                        .is_some_and(|s| matches!(s,[1,k] if *k>2))
+                    && dims(g, input(n, 1)?)?.len() == 4 =>
+            {
+                Ok(Some(Self::WidthUpsample(id)))
+            }
+            "ConvTranspose" if let Some(tile) = vision::transpose_tile(g, n)? => {
+                Ok(Some(Self::TiledConvTranspose { source: id, tile }))
+            }
             "MatMul"
                 if let Ok(sm) = prev(id, "Softmax")
                     && let scores = input(sm, 0)?
@@ -588,6 +607,12 @@ impl Compiler<'_> {
         let g = self.g;
         let shape = dims(g, out)?;
         match r {
+            Region::WidthUpsample(_) => {
+                vision::width_upsample(g, b, producer(g, out, "ConvTranspose")?, &x)
+            }
+            Region::TiledConvTranspose { tile, .. } => {
+                vision::tiled_conv_transpose(g, b, producer(g, out, "ConvTranspose")?, &x, tile)
+            }
             Region::QueryTiles { tile, .. } => Ok(lower::tiled_attention(
                 b, &x, &others[0], &others[1], false, tile,
             )?),

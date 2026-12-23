@@ -112,26 +112,59 @@ fn gather_repeats(g: &Graph, node: &Node, version: u64) -> Result<usize> {
     Ok(repeats)
 }
 
-/// ANE convolution descriptors expect OIHW. An immutable OHWI source can
-/// supply those bytes while constructing the constant, without a MIL transpose.
-pub(super) fn filter_source(g: &Graph, view: ValueId) -> Option<ValueId> {
+/// Pack private OHWI views directly as OIHW (Conv) or IOHW (ConvTranspose).
+pub(super) fn filter_source(g: &Graph, view: ValueId) -> Option<(ValueId, bool)> {
     let uses = g.uses(view);
     let [(id, 1)] = uses.as_slice() else {
         return None;
     };
     let conv = g.node(*id);
-    if conv.op_type != "Conv" {
-        return None;
-    }
     let (_, source) = nxrt_ir::conv::channels_last_filter(g, conv)?;
-    g.is_constant_initializer(source).then_some(source)
+    g.is_constant_initializer(source)
+        .then_some((source, conv.op_type == "ConvTranspose"))
 }
 
-pub(super) fn filter_indices([oc, ic, h, w]: [usize; 4]) -> impl Iterator<Item = usize> {
+pub(super) fn filter_indices(
+    [outer, inner, h, w]: [usize; 4],
+    transposed: bool,
+) -> impl Iterator<Item = usize> {
     let taps = h * w;
-    (0..oc).flat_map(move |o| {
-        (0..ic).flat_map(move |i| (0..taps).map(move |tap| (o * taps + tap) * ic + i))
+    (0..outer).flat_map(move |a| {
+        (0..inner).flat_map(move |b| {
+            let (o, i, channels) = if transposed {
+                (b, a, outer)
+            } else {
+                (a, b, inner)
+            };
+            (0..taps).map(move |tap| (o * taps + tap) * channels + i)
+        })
     })
+}
+
+pub(super) fn static_convolution(g: &Graph, n: &Node) -> bool {
+    let [Some(x), Some(w), rest @ ..] = n.inputs() else {
+        return false;
+    };
+    let rank = |id| g.value(id).tensor_shape().map(Vec::len);
+    rank(*x) == rank(*w)
+        && (g.is_constant_initializer(*w) || filter_source(g, *w).is_some())
+        && rest
+            .iter()
+            .all(|v| v.is_some_and(|id| g.is_constant_initializer(id)))
+}
+
+// A reshape of the weight in MIL would lose its compile-time constant status.
+// Insert the singleton height while binding a private NCW filter instead.
+pub(super) fn constant_shape(g: &Graph, id: ValueId, mut dims: Vec<usize>) -> Vec<usize> {
+    if dims.len() == 3
+        && !g.value(id).is_graph_output()
+        && g.uses(id).iter().all(|&(node, slot)| {
+            slot == 1 && matches!(g.node(node).op_type.as_str(), "Conv" | "ConvTranspose")
+        })
+    {
+        dims.insert(2, 1);
+    }
+    dims
 }
 
 // Capability checks run the same shape and operator checks, without copying weights.
@@ -160,7 +193,7 @@ pub(super) fn plan(g: &Graph, materialize: bool) -> Result<Plan> {
         let version = g.effective_opset(node).unwrap_or(0);
         if node.op_type == "Transpose"
             && (7..=29).contains(&version)
-            && let Some(raw) = filter_source(g, out)
+            && let Some((raw, transposed)) = filter_source(g, out)
         {
             let dims: [usize; 4] = shape(g, out)?
                 .try_into()
@@ -180,7 +213,7 @@ pub(super) fn plan(g: &Graph, materialize: bool) -> Result<Plan> {
             }
             let packed = materialize.then(|| {
                 let mut bytes = Vec::with_capacity(w.data.len());
-                for i in filter_indices(dims) {
+                for i in filter_indices(dims, transposed) {
                     bytes.extend_from_slice(&w.data[i * 2..i * 2 + 2]);
                 }
                 bytes
@@ -194,13 +227,11 @@ pub(super) fn plan(g: &Graph, materialize: bool) -> Result<Plan> {
             None
         };
         let mut args = Vec::new();
-        if node.op_type == "Conv"
-            && node.inputs().iter().skip(1).any(|v| {
-                !v.is_some_and(|id| g.is_constant_initializer(id) || filter_source(g, id).is_some())
-            })
+        if matches!(node.op_type.as_str(), "Conv" | "ConvTranspose") && !static_convolution(g, node)
         {
             return Err(error(format!(
-                "Conv at {id:?} requires immutable weights and bias"
+                "{} at {id:?} requires immutable filters matching input rank and optional constant bias",
+                node.op_type
             )));
         }
         for (index, slot) in node.inputs().iter().enumerate() {
@@ -228,7 +259,11 @@ pub(super) fn plan(g: &Graph, materialize: bool) -> Result<Plan> {
                             "invalid initializer {value:?}; expected FP16 {dims:?}"
                         )));
                     }
-                    source(&b, &dims, materialize.then_some(&w.data[..]))?
+                    source(
+                        &b,
+                        &constant_shape(g, value, dims),
+                        materialize.then_some(&w.data[..]),
+                    )?
                 } else {
                     let &i = boundary
                         .get(&value)
@@ -357,24 +392,17 @@ fn spatial_padding(n: &Node, args: &[Tensor], mode: &str) -> Result<Node> {
     Ok(explicit)
 }
 
-fn convolution(
-    b: &Builder,
+pub(super) fn convolution_descriptor(
     n: &Node,
-    x: &Tensor,
-    w: &Tensor,
-    bias: Option<&Tensor>,
-    materialize: bool,
-) -> Result<Tensor> {
+    temporal: bool,
+    weight: [usize; 4],
+) -> Result<ane::Convolution2dDescriptor> {
     let invalid = || {
-        error(
-            "Conv requires NCHW, OIHW, explicit spatial padding, positive strides, dilations and group, and optional channel bias",
-        )
+        error(format!(
+            "invalid {} attributes for filter {weight:?}; use explicit padding, positive strides and dilations and matching kernel shape",
+            n.op_type
+        ))
     };
-    let input: [usize; 4] = x.shape().try_into().map_err(|_| invalid())?;
-    let weight: [usize; 4] = w.shape().try_into().map_err(|_| invalid())?;
-    if bias.is_some_and(|v| v.shape() != [weight[0]]) {
-        return Err(invalid());
-    }
     let mut d = ane::Convolution2dDescriptor::default();
     let extent = |v: i64| {
         i32::try_from(v)
@@ -385,10 +413,15 @@ fn convolution(
     };
     for (key, a) in &n.attributes {
         match (key.as_str(), a.as_ints()) {
-            ("kernel_shape", Some([h, l])) if [extent(*h)?, extent(*l)?] == weight[2..] => {}
-            ("strides", Some([h, l])) => d.strides = [extent(*h)?, extent(*l)?],
-            ("dilations", Some([h, l])) => d.dilations = [extent(*h)?, extent(*l)?],
-            ("pads", Some([t, l, u, r])) => {
+            ("kernel_shape", Some([l])) if temporal && extent(*l)? == weight[3] => {}
+            ("strides", Some([l])) if temporal => d.strides[1] = extent(*l)?,
+            ("dilations", Some([l])) if temporal => d.dilations[1] = extent(*l)?,
+            ("pads", Some([l, r])) if temporal => d.padding = [0, 0, extent(*l)?, extent(*r)?],
+            ("kernel_shape", Some([h, l]))
+                if !temporal && [extent(*h)?, extent(*l)?] == weight[2..] => {}
+            ("strides", Some([h, l])) if !temporal => d.strides = [extent(*h)?, extent(*l)?],
+            ("dilations", Some([h, l])) if !temporal => d.dilations = [extent(*h)?, extent(*l)?],
+            ("pads", Some([t, l, u, r])) if !temporal => {
                 d.padding = [extent(*t)?, extent(*u)?, extent(*l)?, extent(*r)?]
             }
             ("group", _) => d.groups = extent(a.as_int().ok_or_else(invalid)?)?,
@@ -396,13 +429,76 @@ fn convolution(
             _ => return Err(invalid()),
         }
     }
-    let out = d.output_shape(input, weight).map_err(error)?;
-    if materialize {
-        b.convolution_2d(x, w, bias, &d)
-    } else {
-        b.placeholder(out, Float16)
+    Ok(d)
+}
+
+fn convolution(
+    b: &Builder,
+    n: &Node,
+    x: &Tensor,
+    w: &Tensor,
+    bias: Option<&Tensor>,
+    materialize: bool,
+) -> Result<Tensor> {
+    let invalid = || {
+        error(format!(
+            "{} requires NCW or NCHW, a matching constant filter, explicit spatial padding, positive strides, dilations and group, and optional channel bias",
+            n.op_type
+        ))
+    };
+    let transposed = n.op_type == "ConvTranspose";
+    let temporal = x.shape().len() == 3;
+    let input = match *x.shape() {
+        [batch, c, width] => [batch, c, 1, width],
+        [batch, c, h, width] => [batch, c, h, width],
+        _ => return Err(invalid()),
+    };
+    let weight: [usize; 4] = w.shape().try_into().map_err(|_| invalid())?;
+    if temporal && weight[2] != 1 {
+        return Err(invalid());
     }
-    .map_err(error)
+    let d = convolution_descriptor(n, temporal, weight)?;
+    if transposed && d.strides.iter().any(|&s| s > 2) {
+        return Err(error(
+            "native ANE ConvTranspose can miscompute large strides; use width phase lowering or another provider",
+        ));
+    }
+    let transpose = ane::ConvolutionTranspose2dDescriptor {
+        groups: d.groups,
+        padding: d.padding,
+        strides: d.strides,
+        dilations: d.dilations,
+        ..Default::default()
+    };
+    let out = if transposed {
+        transpose.output_shape(input, weight)
+    } else {
+        d.output_shape(input, weight)
+    }
+    .map_err(error)?;
+    if bias.is_some_and(|v| v.shape() != [out[1]]) || (temporal && out[2] != 1) {
+        return Err(invalid());
+    }
+    let expanded;
+    let x = if temporal {
+        expanded = b.reshape(x, input).map_err(error)?;
+        &expanded
+    } else {
+        x
+    };
+    let y = if !materialize {
+        b.placeholder(out, Float16)
+    } else if transposed {
+        b.convolution_transpose_2d(x, w, bias, &transpose)
+    } else {
+        b.convolution_2d(x, w, bias, &d)
+    }
+    .map_err(error)?;
+    if temporal {
+        b.reshape(&y, [out[0], out[1], out[3]]).map_err(error)
+    } else {
+        Ok(y)
+    }
 }
 
 /// Core signatures whose accepted attributes have the same semantics since opset 7.
@@ -578,7 +674,7 @@ pub(super) fn op(
             }
         }
         ("GroupNormalization", _) => return group_normalization::lower(b, n, version, args),
-        ("Conv", [x, w, rest @ ..]) if rest.len() <= 1 => {
+        ("Conv" | "ConvTranspose", [x, w, rest @ ..]) if rest.len() <= 1 => {
             return convolution(b, n, x, w, rest.first(), materialize);
         }
         ("AveragePool" | "MaxPool", [x]) if x.shape().len() == 4 => {
