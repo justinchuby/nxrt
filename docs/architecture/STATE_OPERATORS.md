@@ -486,6 +486,61 @@ when the cache returns. The last pin may outlive every executor and still
 export its exact K and V with `history.export()`. This materializes the full
 sequence. The governor grant follows the pool until its final owner drops.
 
+### Independent paged chunks
+
+The scheduler may reorder requests and choose different proposal counts.
+A batch position is temporary. The expected version identifies the lineage
+and epoch that may advance. A cloned handle follows the same lineage, while
+a fork can share its pages and still write independently.
+
+```text
+                    prefix     proposals      visible after each append
+A at epoch i          15         a b c             16  17  18
+B at epoch j          32         d                 33
+                              │
+                 one private fork per member
+                              │
+                  accept B(1), then A(1)
+                              │
+             B at j+1 has 33, A at i+1 has 16
+```
+
+```rust
+let av = a.version()?;
+let bv = b.version()?;
+let a_steps = [&fa[..], &fb[..], &fc[..]];
+let b_steps = [&fd[..]];
+let batch = session.bind_batch(&[
+    PagedChunk { handle: &a, expected: &av, steps: &a_steps },
+    PagedChunk { handle: &b, expected: &bv, steps: &b_steps },
+])?;
+let outcomes = batch.stage()?;
+for outcome in outcomes.into_iter().rev() {
+    let pending = outcome.staged?;
+    inspect(&outcome.base, pending.contexts());
+    let accepted = pending.publish_prefix(NonZeroUsize::MIN)?;
+    record(accepted);
+}
+```
+
+Each feed contains one named row per input of the same proven region.
+`StateHandle::reserve_many` checks for overlapping writers and reserves in
+stable order. Binding checks every member and token before dispatch. An
+invalid binding releases every reservation. The caller can obtain
+attempt-specific cancellation handles from `batch.cancellations()`.
+
+The CPU reference runs successive one-token calls under one exclusive
+cache loan. Every query sees exactly the prefix through its own append.
+An execution failure retires that member's fork and returns a typed error
+alongside its base version. Peers have separate outcomes. To reject a
+whole proposal, drop its candidate. To accept a nonempty prefix, trim
+the private tail and publish once. Reads include discarded proposals.
+A concurrent cancellation may still win until the commit.
+
+This API is for independent single-layer FP32 KV histories. It provides
+no fused batch kernel or cross-request atomic commit. Keep coupled groups
+such as recurrence, sampler and KV under a single publication boundary.
+
 ## Accepting only part of a candidate
 
 The Mobius test `speculative_cuts_replay_hybrid_state_and_keep_the_decision_draws`

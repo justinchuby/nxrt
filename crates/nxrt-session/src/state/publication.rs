@@ -19,6 +19,10 @@ pub enum StateConflict {
     Stale { expected: u64, actual: u64 },
     #[error("another writer reserved this state, wait for its outcome before retrying")]
     Busy,
+    #[error(
+        "batch members {first} and {second} target the same state, combine their writes or fork an independent lineage"
+    )]
+    DuplicateWriter { first: usize, second: usize },
     #[error("the write was cancelled, discard the candidate and acquire a fresh ticket")]
     Cancelled,
     #[error("the lineage was revoked, bind a new handle")]
@@ -189,6 +193,38 @@ impl<T> StateHandle<T> {
             base,
             next_epoch,
         })
+    }
+
+    /// Reserve distinct independent writers in a consistent order and return
+    /// them in the caller's order. On error every partial reservation is
+    /// released. Publication is still per ticket. Coupled updates belong
+    /// under one handle containing the entire bundle.
+    pub fn reserve_many(
+        members: &[(&Self, &StateVersion)],
+    ) -> Result<Vec<WriteTicket<T>>, StateConflict> {
+        // Only compare addresses of live, strongly held heads. A fork can
+        // share the same payload while owning a completely different head.
+        let identity = |index: usize| {
+            let (handle, _) = members[index];
+            Arc::as_ptr(&handle.0)
+        };
+        let mut order: Vec<_> = (0..members.len()).collect();
+        order.sort_by_key(|&index| identity(index));
+        for pair in order.windows(2) {
+            if identity(pair[0]) == identity(pair[1]) {
+                return Err(StateConflict::DuplicateWriter {
+                    first: pair[0],
+                    second: pair[1],
+                });
+            }
+        }
+        let mut tickets = Vec::with_capacity(order.len());
+        for index in order {
+            let (handle, expected) = members[index];
+            tickets.push((index, handle.reserve(expected)?));
+        }
+        tickets.sort_unstable_by_key(|&(index, _)| index);
+        Ok(tickets.into_iter().map(|(_, ticket)| ticket).collect())
     }
 
     /// End admission for all clones. Existing immutable pins remain valid.
