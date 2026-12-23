@@ -409,8 +409,16 @@ fn certified_device_settings<'a>(
     // Splitting cannot change the verified function catalog. Shared weights
     // follow the session guard through both Device cuts and Host preparation.
     let preserve_whole_program = nxrt_executor::contains_model_function_calls(graph);
+    let can_govern_cuts = match memory {
+        DevicePlacement::Whole => false,
+        DevicePlacement::Governed(_) => true,
+        // Only automatic placement may negotiate a governed replacement for
+        // an initially provider-owned factory.
+        #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+        DevicePlacement::Probe { .. } => matches!(mode.selection, Selection::Automatic),
+    };
     let single_device = |slot| {
-        if matches!(memory, DevicePlacement::Governed(_)) && !preserve_whole_program {
+        if can_govern_cuts && !preserve_whole_program {
             DeviceCoverPolicy::DeviceOnly(slot)
         } else {
             DeviceCoverPolicy::WholeDevice(slot)
@@ -550,13 +558,23 @@ pub(super) fn build_whole_candidate(
                     decline @ SessionError::Optimize(
                         nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. },
                     ),
-                ) if matches!(policy, DeviceCoverPolicy::AllowHostCompilerFork) => decline,
+                ) if matches!(
+                    policy,
+                    DeviceCoverPolicy::AllowHostCompilerFork | DeviceCoverPolicy::DeviceOnly(_)
+                ) =>
+                {
+                    decline
+                }
                 Err(error) => return Err(error),
             };
-            let (governed, scratch_bytes) = plugin.probe_governed_mixed_device(ordinal)
-                .map_err(|error| SessionError::ExecutionProviderUnavailable(format!(
-                    "{decline}; could not fund mixed Device placement on ordinal {ordinal}: {error}"
-                )))?;
+            let (governed, scratch_bytes) =
+                plugin
+                    .probe_governed_mixed_device(ordinal)
+                    .map_err(|error| {
+                        SessionError::ExecutionProviderUnavailable(format!(
+                            "{decline}; could not fund Device regions on ordinal {ordinal}: {error}"
+                        ))
+                    })?;
             plan(Arc::new(governed), scratch_bytes, policy)?
         }
     };

@@ -152,6 +152,7 @@ static OrtStatus *configured(const void *memory, const char *name,
     CHECK(CreateEpFactories(name, base, NULL, out, 1, &factories));
     mode = 20;
     fail_deferred_compile = name && !strcmp(name, "fail-compile");
+    duplicate_deferred_claim = name && !strcmp(name, "duplicate-claim");
     return NULL;
 }
 
