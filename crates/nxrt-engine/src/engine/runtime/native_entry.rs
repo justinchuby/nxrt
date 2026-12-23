@@ -632,7 +632,7 @@ impl Engine {
         self.resolve_native_speculation_options(&mut options);
         reject_native_request_speculation(&options)?;
         self.apply_eos_defaults(&mut options)?;
-        let supplied = self.tokenize_prompt(&request.prompt)?;
+        let supplied = self.tokenize_owned_prompt(request.prompt)?;
         let prompt_tokens = match target {
             NativeSessionTarget::Conversation(id) => normalize_session_prompt(
                 &self

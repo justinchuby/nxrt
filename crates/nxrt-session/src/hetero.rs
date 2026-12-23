@@ -45,7 +45,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use nxrt_ep_api::abi::{
-    NativeLeafRegionOffers, OrtGraphView, PluginDeviceAllocation, PluginOutputDisposition,
+    NativeLeafRegionOffers, OrtGraphView, PluginDeviceAllocation, PluginDevicePorts,
+    PluginOutputDisposition,
 };
 use nxrt_ep_api::executor_artifacts::ExecutorKernelScope;
 use nxrt_ep_api::{DeviceBuffer, DeviceId, DeviceType, EpId, ExecutionProvider, SourceRegionClaim};
@@ -3408,7 +3409,7 @@ impl DevicePorts {
         resolved
             .output_bytes()
             .map(
-                |bytes| match workspace.as_deref_mut().and_then(|w| w.take_port(bytes)) {
+                |bytes| match workspace.as_deref_mut().and_then(|w| w.ports.take(bytes)) {
                     Some(port) => Ok(port),
                     None => stream.allocate(bytes).map_err(Into::into),
                 },
@@ -3423,31 +3424,13 @@ pub(crate) struct DeviceLane {
     fixed_sequences: Option<HashMap<usize, FixedSequence>>,
     // Only an explicitly retained lane can see the same region again.
     workspace: Option<Box<DeviceWorkspace>>,
-    submission: Option<DeviceSubmission>,
-}
-
-enum DeviceSubmission {
-    Stream(nxrt_ep_api::abi::PluginDeviceStream),
-    Synchronous,
+    stream: Option<nxrt_ep_api::abi::PluginDeviceStream>,
 }
 
 #[derive(Default)]
 struct DeviceWorkspace {
     region_scratch: HashMap<usize, Vec<PluginDeviceAllocation>>,
-    ports: Vec<PluginDeviceAllocation>,
-}
-
-impl DeviceWorkspace {
-    // One lane has a single runtime. Port backing is untyped and validated
-    // again by the runtime when bound. Never keep a bank for every size:
-    // drop idle, incompatible loans before growing the live port set.
-    fn take_port(&mut self, bytes: usize) -> Option<PluginDeviceAllocation> {
-        if let Some(index) = self.ports.iter().rposition(|p| p.byte_len() == bytes) {
-            return Some(self.ports.swap_remove(index));
-        }
-        self.ports.clear();
-        None
-    }
+    ports: PluginDevicePorts,
 }
 
 enum FixedSequence {
@@ -3489,9 +3472,7 @@ impl RegionValue {
         match (self, workspace) {
             (Self::Buffer(resident), _) => return resident.release(),
             (Self::Opaque(tensor), Some(workspace)) => {
-                if let Ok(port) = tensor.try_into_allocation() {
-                    workspace.ports.push(port);
-                }
+                workspace.ports.reclaim(tensor);
             }
             _ => {}
         }
@@ -4098,24 +4079,23 @@ impl HeterogeneousExecutor {
         &self.graph
     }
 
-    fn open_device_submission(&self) -> Result<DeviceSubmission> {
+    fn open_device_stream(&self) -> Result<Option<nxrt_ep_api::abi::PluginDeviceStream>> {
         let partition = &self.partitions[self
             .first_device
             .expect("selected Device cover has a Device partition")];
         let PartitionRunner::Device(call) = &partition.runner else {
             unreachable!("selected Device partition");
         };
-        let stream = call.invocation.try_open_device_stream().map_err(|error| {
+        if !call.invocation.kernel().supports_device_stream() {
+            return Ok(None);
+        }
+        call.invocation.open_device_stream().map(Some).map_err(|error| {
             let provider = self.providers[&partition.partition.ep].name();
             SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
                     "provider '{provider}' could not open the planned Device stream: {error}; select a stream-capable plugin or use a CPU session"
                 ),
             }
-        })?;
-        Ok(match stream {
-            Some(stream) => DeviceSubmission::Stream(stream),
-            None => DeviceSubmission::Synchronous,
         })
     }
 
@@ -4179,7 +4159,7 @@ impl HeterogeneousExecutor {
         let bytes = match source {
             RegionValue::Readback(bytes) => bytes,
             RegionValue::Opaque(device) => {
-                let Some(DeviceSubmission::Stream(stream)) = &lane.submission else {
+                let Some(stream) = &lane.stream else {
                     return Err(SessionError::Internal(
                         "resident output lost its Device stream. Rebuild the execution lane".into(),
                     ));
@@ -4598,7 +4578,7 @@ impl HeterogeneousExecutor {
             let bytes = self.device_input_bytes(input, inputs, residents)?;
             let mut port = workspace
                 .as_deref_mut()
-                .and_then(|w| w.take_port(bytes.len()));
+                .and_then(|w| w.ports.take(bytes.len()));
             let tensor = resolved.upload_input(stream, slot, bytes, &mut port)?;
             residents.insert(
                 (input.value, part.partition.ep),
@@ -4615,55 +4595,53 @@ impl HeterogeneousExecutor {
         run: &mut DeviceRun<'_, '_>,
         lane: &mut DeviceLane,
     ) -> Result<usize> {
-        let stream = match lane
-            .submission
-            .as_ref()
-            .expect("prepared Device submission")
-        {
-            DeviceSubmission::Stream(stream) => stream,
-            DeviceSubmission::Synchronous => {
-                use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput};
-                let part = &self.partitions[index];
-                let PartitionRunner::Device(call) = &part.runner else {
-                    unreachable!("selected Device region");
-                };
-                let mut transfers = 0;
-                let inputs = part
-                    .input_feeds
-                    .iter()
-                    .map(|input| {
-                        transfers +=
-                            usize::from(matches!(input.source, InputSource::Materialize(_)));
-                        self.device_input_bytes(input, run.inputs, run.residents)
-                            .map(PluginDeviceInput::Host)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let invocation = &call.invocation;
-                let outputs = invocation.run_in(
-                    inputs,
-                    invocation.requires_extents().then_some(run.extents),
-                    self.readback_owner(),
-                )?;
-                if outputs.len() != part.output_values.len() {
-                    return Err(SessionError::Internal(format!(
-                        "synchronous Device region {index} returned {} of {} outputs. Check the compiled port list",
-                        outputs.len(),
-                        part.output_values.len()
-                    )));
-                }
-                for (&value, output) in part.output_values.iter().zip(outputs) {
-                    let PluginDeviceOutput::Host(bytes) = output else {
-                        return Err(SessionError::Internal(format!(
-                            "synchronous Device region {index} returned a resident output #{}. Request all outputs on Host",
-                            value.0
-                        )));
-                    };
-                    run.residents
-                        .insert((value, part.partition.ep), RegionValue::Readback(bytes));
-                }
-                self.last_transfer_count += transfers;
-                return Ok(1);
+        let Some(stream) = &lane.stream else {
+            use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput};
+            let part = &self.partitions[index];
+            let PartitionRunner::Device(call) = &part.runner else {
+                unreachable!("selected Device region");
+            };
+            let mut transfers = 0;
+            let inputs = part
+                .input_feeds
+                .iter()
+                .map(|input| {
+                    transfers += usize::from(matches!(input.source, InputSource::Materialize(_)));
+                    self.device_input_bytes(input, run.inputs, run.residents)
+                        .map(PluginDeviceInput::Host)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let invocation = &call.invocation;
+            let mut temporary = PluginDevicePorts::default();
+            let ports = lane
+                .workspace
+                .as_mut()
+                .map_or(&mut temporary, |workspace| &mut workspace.ports);
+            let outputs = invocation.run_in(
+                inputs,
+                invocation.requires_extents().then_some(run.extents),
+                self.readback_owner(),
+                ports,
+            )?;
+            if outputs.len() != part.output_values.len() {
+                return Err(SessionError::Internal(format!(
+                    "synchronous Device region {index} returned {} of {} outputs. Check the compiled port list",
+                    outputs.len(),
+                    part.output_values.len()
+                )));
             }
+            for (&value, output) in part.output_values.iter().zip(outputs) {
+                let PluginDeviceOutput::Host(bytes) = output else {
+                    return Err(SessionError::Internal(format!(
+                        "synchronous Device region {index} returned a resident output #{}. Request all outputs on Host",
+                        value.0
+                    )));
+                };
+                run.residents
+                    .insert((value, part.partition.ep), RegionValue::Readback(bytes));
+            }
+            self.last_transfer_count += transfers;
+            return Ok(1);
         };
         if let Some(sequences) = &mut lane.fixed_sequences {
             match self.try_run_fixed_sequence(index, run, stream, sequences) {
@@ -5174,9 +5152,7 @@ impl HeterogeneousExecutor {
                 None,
             );
         };
-        if self.first_device.is_some_and(|index| {
-            matches!(&self.partitions[index].runner, PartitionRunner::Device(call) if call.invocation.kernel().supports_device_stream())
-        }) {
+        if self.first_device.is_some() {
             lane.workspace.get_or_insert_default();
         }
         let result = self.execute_bound_plan(inputs, extents, lane, target, None);
@@ -5232,8 +5208,8 @@ impl HeterogeneousExecutor {
         mut append: Option<fixed_append::Submission<'_, '_>>,
     ) -> Result<()> {
         self.transfers.settle()?;
-        if append.is_none() && self.first_device.is_some() && lane.submission.is_none() {
-            lane.submission = Some(self.open_device_submission()?);
+        if append.is_none() && self.first_device.is_some() && lane.stream.is_none() {
+            lane.stream = self.open_device_stream()?;
         }
 
         let mut residents = RegionValues::new();

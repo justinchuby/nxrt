@@ -467,6 +467,14 @@ rule applies to a whole graph and a region between Host producers and
 consumers. Preparation rejects resident Device edges when the factory lacks
 stream support. Failure to open an advertised stream propagates.
 
+Both kinds of factory use the same exclusive port loans, bound Compute
+call and output acquisition checks. An explicit execution lane can reuse
+idle allocations of the required size. A synchronous lane also retains
+its allocator and transfer handles. It returns loans to the pool only
+after all downloads succeed. A missing completion quarantines the live
+bindings and prevents reuse. Dropping a healthy lane releases its idle
+storage. Ordinary `run` retains none across invocations.
+
 For stream-aware plugins, `InferenceSession::execution_lane` retains the stream on the calling thread
 across invocations. Only `enable_fixed_sequence_capture` requests capture.
 The plugin must admit the ordered sequence and capture separately, including
