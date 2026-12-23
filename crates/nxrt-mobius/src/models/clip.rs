@@ -133,6 +133,8 @@ pub struct ResamplerWeights {
 
 #[derive(Clone, Debug)]
 pub enum VisionProjector {
+    /// Affine classifier over the final class token, not over raster patches.
+    ClassTokenLinear(LinearWeights),
     /// Two-layer MLP with optional spatial patch merging (pixel-unshuffle) and optional pre-norm.
     /// Covers CLIP/LLaVA, Phi4, Janus-Pro, InternVL, Qwen2VL, Qwen2.5VL, Qwen3VL, LFM2, LFM3VL,
     /// D1-Omni, GLM4V/5V, KimiVL/K2.5, HunyuanVL, PaddleOCR, DotsOCR, DeepSeek4V, Nemotron-VL,
@@ -452,22 +454,27 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
         PositionEmbeddingKind::None => {}
         PositionEmbeddingKind::Table1D { key, resize_2d } => {
             let ps = shape(&d, key)?;
-            require(
-                key,
-                ps.len() == 2 && ps[1] == d.hidden,
-                "1D position table must be [rows, hidden]",
-            )?;
+            let rows = match ps {
+                [rows, hidden] if *hidden == d.hidden => *rows,
+                [1, rows, hidden] if !resize_2d && *hidden == d.hidden => *rows,
+                _ => {
+                    return Err(bad(
+                        key,
+                        "1D position table must be [rows, hidden] or fixed [1, rows, hidden]",
+                    ));
+                }
+            };
             if !*resize_2d {
                 require(
                     key,
-                    ps[0] == positions,
+                    rows == positions,
                     "position table must include every patch (and leading/trailing CLS if present)",
                 )?;
             } else {
-                let side = (ps[0] as f64).sqrt().round() as usize;
+                let side = rows.isqrt();
                 require(
                     key,
-                    ps[0] == positions || (side * side == ps[0] && side > 0),
+                    rows == positions || (side * side == rows && side > 0),
                     "resizable 2D position table must be a perfect square grid or exact patch count",
                 )?;
             }
@@ -609,6 +616,20 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
     let trunk_out_width = d.hidden * tap_mult;
 
     let (output_tokens, projected) = match &d.projector {
+        VisionProjector::ClassTokenLinear(projection) => {
+            require(
+                "classifier",
+                has_cls,
+                "class-token classification requires a declared class token",
+            )?;
+            let (labels, input) = validate_linear(&d, projection, &mut used)?;
+            require(
+                "classifier",
+                input == trunk_out_width && labels > 0,
+                "classifier must map the final class-token width to a positive label count",
+            )?;
+            (1, labels)
+        }
         VisionProjector::Mlp {
             pre_norm,
             first,
@@ -1801,7 +1822,8 @@ impl ClipEncoder {
             PosModule::None => combined,
             PosModule::Table1D { param, resize_2d } => {
                 let pos = nn::read_parameter(op, param, DataType::Float32)?;
-                let pos_rows = param.binding().logical_shape[0];
+                let shape = &param.binding().logical_shape;
+                let pos_rows = shape[shape.len() - 2];
                 let expected = n_patches + usize::from(has_cls);
                 let pos = if *resize_2d && pos_rows != expected {
                     // Bilinear resize square 2D position table `[S*S, C]` -> `[grid*grid, C]`.
@@ -2131,6 +2153,10 @@ enum AvgPoolProj {
 
 #[derive(Clone)]
 enum ProjectorModule {
+    ClassTokenLinear {
+        index: i64,
+        projection: Linear,
+    },
     Mlp {
         pre_norm: Option<NormLayer>,
         mlp: Mlp,
@@ -2215,6 +2241,14 @@ impl ProjectorModule {
         runtime_merged_grid: Option<&RuntimeGrid>,
     ) -> Result<Value> {
         match self {
+            Self::ClassTokenLinear { index, projection } => {
+                let cls = op.onnx(
+                    "Gather",
+                    &[Input::Value(&x), Input::I64(*index)],
+                    &[("axis", Attribute::Int(1))],
+                )?;
+                projection.forward(op, cls)
+            }
             Self::Mlp {
                 pre_norm,
                 mlp,
@@ -2630,6 +2664,14 @@ impl ClipModel {
         let in_channels = d.hidden * tap_mult;
 
         let projector = match &d.projector {
+            VisionProjector::ClassTokenLinear(projection) => ProjectorModule::ClassTokenLinear {
+                index: if matches!(d.class_token, ClassTokenPlacement::Suffix(_)) {
+                    -1
+                } else {
+                    0
+                },
+                projection: affine_module(d, projection)?,
+            },
             VisionProjector::Mlp {
                 pre_norm,
                 first,
@@ -3125,7 +3167,11 @@ impl ClipModel {
         };
         let mut projected = self.projector.forward(
             op,
-            features.patch_features.clone(),
+            if matches!(self.projector, ProjectorModule::ClassTokenLinear { .. }) {
+                features.encoder_features.clone()
+            } else {
+                features.patch_features.clone()
+            },
             self.encoder.grid,
             merged.as_ref(),
         )?;
@@ -3260,7 +3306,12 @@ impl VisionTask {
         let projected = graph
             .ops()
             .reshape_to(&features.image_features, &[-1, model.projected as i64])?;
-        graph.output("image_features", &projected)?;
+        let output = if matches!(model.projector, ProjectorModule::ClassTokenLinear { .. }) {
+            "logits"
+        } else {
+            "image_features"
+        };
+        graph.output(output, &projected)?;
         if self.observations {
             graph.output("encoder_input", &features.encoder_input)?;
             graph.output("encoder_features", &features.encoder_features)?;

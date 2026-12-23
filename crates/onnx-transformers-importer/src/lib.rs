@@ -13,6 +13,7 @@ mod opt;
 mod registry;
 mod resolver;
 mod t5;
+mod vision;
 
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
@@ -52,6 +53,7 @@ pub use encoder::{
 };
 pub use resolver::{ArchitectureResolvers, CheckpointTensors};
 pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint};
+pub use vision::{ImportedImageClassifier, import_image_classification_checkpoint};
 
 const CONFIG: &str = "config.json";
 const SINGLE: &str = "model.safetensors";

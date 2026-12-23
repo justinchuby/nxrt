@@ -17,6 +17,8 @@ mod mpnet;
 mod sequence_classification;
 #[path = "support/t5_native.rs"]
 mod t5;
+#[path = "support/vit_native.rs"]
+mod vit;
 
 const HIDDEN: usize = 4;
 const INTERMEDIATE: usize = 6;

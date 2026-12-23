@@ -1,0 +1,233 @@
+use super::{
+    Admission, EPSILON, HEADS, HIDDEN, INTERMEDIATE, LAYERS, SourceTensor, Weights, gelu_exact,
+    linear, norm, reference_blocks_with_layout, weights, write_mapped_checkpoint,
+};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use onnx_transformers_importer::{ImportOptions, import_image_classification_checkpoint};
+use serde_json::json;
+use std::sync::Arc;
+
+const IMAGE: usize = 4;
+const PATCH: usize = 2;
+const CHANNELS: usize = 3;
+const POSITIONS: usize = 5;
+const LABELS: usize = 3;
+
+fn fixture(qkv_bias: bool) -> Weights {
+    let mut w = weights();
+    w.retain(|name, _| name.starts_with("encoder.layer."));
+    if !qkv_bias {
+        for (name, tensor) in &mut w {
+            if name.contains(".attention.self.") && name.ends_with(".bias") {
+                tensor.values.fill(0.);
+            }
+        }
+    }
+    for (name, shape, seed) in [
+        ("patch.weight", &[HIDDEN, CHANNELS, PATCH, PATCH][..], 3),
+        ("patch.bias", &[HIDDEN][..], 4),
+        ("cls", &[1, 1, HIDDEN][..], 5),
+        ("positions", &[1, POSITIONS, HIDDEN][..], 6),
+        ("final_norm.weight", &[HIDDEN][..], 7),
+        ("final_norm.bias", &[HIDDEN][..], 8),
+        ("classifier.weight", &[LABELS, HIDDEN][..], 9),
+        ("classifier.bias", &[LABELS][..], 10),
+    ] {
+        let values = (0..shape.iter().product())
+            .map(|i| {
+                ((i * 13 + seed * 5) % 29) as f32 * 0.045 - 0.6
+                    + if name == "final_norm.weight" { 1. } else { 0. }
+            })
+            .collect();
+        w.insert(
+            name.into(),
+            SourceTensor {
+                shape: shape.to_vec(),
+                values,
+            },
+        );
+    }
+    w
+}
+
+fn source_name(name: &str, current: bool) -> Option<String> {
+    match name {
+        "patch.weight" => Some("vit.embeddings.patch_embeddings.projection.weight".into()),
+        "patch.bias" => Some("vit.embeddings.patch_embeddings.projection.bias".into()),
+        "cls" => Some("vit.embeddings.cls_token".into()),
+        "positions" => Some("vit.embeddings.position_embeddings".into()),
+        "final_norm.weight" => Some("vit.layernorm.weight".into()),
+        "final_norm.bias" => Some("vit.layernorm.bias".into()),
+        name if name.starts_with("classifier.") => Some(name.into()),
+        name => {
+            if current && name.contains(".attention.self.") && name.ends_with(".bias") {
+                return None;
+            }
+            let name = name
+                .replace(".attention.output.LayerNorm.", ".layernorm_before.")
+                .replace(".output.LayerNorm.", ".layernorm_after.");
+            let name = if current {
+                name.replace("encoder.layer.", "layers.")
+                    .replace(".attention.self.query.", ".attention.q_proj.")
+                    .replace(".attention.self.key.", ".attention.k_proj.")
+                    .replace(".attention.self.value.", ".attention.v_proj.")
+                    .replace(".attention.output.dense.", ".attention.o_proj.")
+                    .replace(".intermediate.dense.", ".mlp.fc1.")
+                    .replace(".output.dense.", ".mlp.fc2.")
+            } else {
+                name.replace(".attention.self.", ".attention.attention.")
+            };
+            Some(format!("vit.{name}"))
+        }
+    }
+}
+
+fn reference(w: &Weights, pixels: &[f32]) -> Vec<f32> {
+    let positions = &w["positions"].values;
+    let cls = w["cls"]
+        .values
+        .iter()
+        .zip(positions)
+        .map(|(a, b)| a + b)
+        .collect();
+    let mut rows = vec![cls];
+    for y in 0..IMAGE / PATCH {
+        for x in 0..IMAGE / PATCH {
+            let mut patch = Vec::new();
+            for channel in 0..CHANNELS {
+                for dy in 0..PATCH {
+                    for dx in 0..PATCH {
+                        patch.push(
+                            pixels[(channel * IMAGE + y * PATCH + dy) * IMAGE + x * PATCH + dx],
+                        );
+                    }
+                }
+            }
+            let start = rows.len() * HIDDEN;
+            let row = linear(w, "patch", &patch)
+                .into_iter()
+                .zip(&positions[start..start + HIDDEN])
+                .map(|(a, b)| a + b)
+                .collect();
+            rows.push(row);
+        }
+    }
+    let rows = reference_blocks_with_layout(
+        w,
+        rows,
+        &[1; POSITIONS],
+        EPSILON,
+        0..LAYERS,
+        (gelu_exact, |_, _, _| 0.),
+        true,
+    );
+    linear(w, "classifier", &norm(w, "final_norm", &rows[0], EPSILON))
+}
+
+#[test]
+fn vit_preserves_patch_coordinates_and_classifies_the_final_cls_token() {
+    let shape = [1, CHANNELS, IMAGE, IMAGE];
+    let pixels: Vec<_> = (0..shape.iter().product())
+        .map(|i| ((i * 11) % 31) as f32 * 0.08 - 0.9)
+        .collect();
+    for current in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let weights = fixture(!current);
+        let mut cfg = json!({
+            "model_type":"vit", "architectures":["ViTForImageClassification"], "image_size":IMAGE,
+            "patch_size":PATCH, "num_channels":CHANNELS, "hidden_size":HIDDEN, "num_hidden_layers":LAYERS,
+            "num_attention_heads":HEADS, "intermediate_size":INTERMEDIATE, "qkv_bias":!current,
+            "layer_norm_eps":EPSILON, "hidden_act":"gelu", "dtype":"float32",
+            "id2label":{"0":"crane","1":"crane","2":"other"}, "label2id":{"crane":1,"other":2},
+        });
+        if current {
+            cfg["image_size"] = json!([IMAGE, IMAGE]);
+            cfg["patch_size"] = json!([PATCH, PATCH]);
+        }
+        write_mapped_checkpoint(
+            root.path(),
+            &weights,
+            &cfg,
+            |name| source_name(name, current),
+            &[],
+        );
+        let imported = import_image_classification_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|error| panic!("{error:#}"));
+        assert_eq!(imported.pixel_dimensions, (IMAGE, IMAGE));
+        assert_eq!(imported.num_labels, LABELS);
+        assert_eq!(imported.graph.opset_import(""), Some(29));
+        assert!(
+            imported
+                .graph
+                .nodes()
+                .values()
+                .all(|n| n.is_default_domain())
+        );
+        for (name, tensor) in &weights {
+            let Some(name) = source_name(name, current) else {
+                continue;
+            };
+            let bound = imported.weights.named_initializer(&name).unwrap();
+            assert_eq!(bound.weight().dims(), tensor.shape);
+            assert_eq!(
+                imported.weights.bytes(bound.weight()).unwrap(),
+                tensor
+                    .values
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                imported
+                    .weights
+                    .external_mmap_provenance(bound.weight())
+                    .is_some()
+            );
+        }
+        let expected = reference(&weights, &pixels);
+        let input = Tensor::from_f32(&shape, &pixels).unwrap();
+        for opt in ["none", "all"] {
+            let mut runtime = InferenceSession::builder()
+                .model_graph(imported.graph.clone(), imported.weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", opt)
+                .build()
+                .unwrap();
+            assert_eq!(runtime.outputs()[0].name, "logits");
+            let out = runtime.run(&[("pixel_values", &input)]).unwrap();
+            let [logits] = out.as_slice() else {
+                panic!("expected one ViT output")
+            };
+            assert_eq!(logits.shape, [1, LABELS]);
+            for (i, (&a, &b)) in logits.to_vec_f32().iter().zip(&expected).enumerate() {
+                assert!(
+                    (a - b).abs() < 5e-4,
+                    "{opt} classifier[{i}]: Native={a} scalar={b}"
+                );
+            }
+        }
+        if !current {
+            let invalid = tempfile::tempdir().unwrap();
+            cfg["image_size"] = json!([IMAGE, IMAGE + PATCH]);
+            write_mapped_checkpoint(
+                invalid.path(),
+                &weights,
+                &cfg,
+                |n| source_name(n, current),
+                &[],
+            );
+            let error = import_image_classification_checkpoint(
+                invalid.path(),
+                Arc::new(Admission),
+                ImportOptions::default(),
+            )
+            .err()
+            .expect("fixed square-image profile must reject a rectangular input declaration");
+            assert!(format!("{error:#}").contains("is not square"));
+        }
+    }
+}

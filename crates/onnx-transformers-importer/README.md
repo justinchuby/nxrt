@@ -215,6 +215,16 @@ schema, register its preparation function in `CAUSAL_PREPARERS` instead.
 Keep tensor roles in the importer and graph lowering in Mobius. The same
 registry reserves all built-in keys from custom registration.
 
+## Image classification
+
+`import_image_classification_checkpoint` imports `ViTForImageClassification`.
+Supply Float32 `pixel_values` in `[1, 3, height, width]` order, already resized
+and normalized using the checkpoint's image processor. The first profile uses
+the original square image and patch sizes without position interpolation. The
+opset-29 graph preserves the patch convolution, class token and position table,
+and returns raw `[1, num_labels]` logits from the final class token. Float32
+checkpoints require an explicit `dtype` or `torch_dtype` declaration.
+
 ## Feature extraction
 
 `import_encoder_checkpoint` exports the encoder trunk from local `AlbertModel`,
