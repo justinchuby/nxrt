@@ -26348,6 +26348,40 @@ fn strict_selection_scans_keep_indices_and_visible_prefixes() -> anyhow::Result<
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_predicate_rebinds_across_shared_storage_limit() -> anyhow::Result<()> {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let rows = Dim::Symbolic(g.intern_symbol("rows"));
+    let x = g.create_named_value("x", DataType::Int64, vec![rows, Dim::Static(1)]);
+    let y = g.create_named_value("y", DataType::Int64, static_shape([1, 4]));
+    let z = g.create_named_value("z", DataType::Bool, vec![rows, Dim::Static(4)]);
+    g.set_inputs(vec![x, y]);
+    g.set_outputs(vec![z]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Equal",
+        vec![Some(x), Some(y)],
+        vec![z],
+    ));
+    let mut session = strict_test_builder()?(g)?;
+    let values = [i64::MIN, -1, 1 << 54, (1 << 54) + 1];
+    let y = Tensor::from_i64(&[1, 4], &values)?;
+    for rows in [256, 257, 37, 257] {
+        let data: Vec<_> = values.into_iter().cycle().take(rows).collect();
+        let x = Tensor::from_i64(&[rows, 1], &data)?;
+        let out = session.run(&[("x", &x), ("y", &y)])?;
+        let expected: Vec<_> = data
+            .into_iter()
+            .flat_map(|a| values.map(|b| u8::from(a == b)))
+            .collect();
+        assert_eq!(out[0].shape, [rows, 4]);
+        assert_eq!(out[0].as_bytes(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_concat_rebinds_between_slab_and_interleaved_layouts() -> anyhow::Result<()> {
     let mut g = Graph::new();
     g.set_opset_import("", 29);

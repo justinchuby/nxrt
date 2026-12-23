@@ -1,6 +1,8 @@
 //! Dense access to host-backed tensor views, including unaligned and strided storage.
 //! The owning caller must have checked the view against its backing allocation.
 
+use std::borrow::Cow;
+
 use super::{TensorMut, TensorView};
 use crate::{EpError, Result};
 use nxrt_ir::DataType;
@@ -326,6 +328,31 @@ pub fn elem_size(dtype: DataType) -> Result<usize> {
 /// interpreting them, so it serves the pure data-movement ops (Unsqueeze,
 /// Expand, Slice, Cast source read) uniformly across dtypes.
 pub fn to_dense_bytes(view: &TensorView) -> Result<Vec<u8>> {
+    match dense_bytes(view)? {
+        Cow::Owned(bytes) => Ok(bytes),
+        Cow::Borrowed(bytes) => {
+            let mut out = reserve_bytes(view, bytes.len())?;
+            out.extend_from_slice(bytes);
+            Ok(out)
+        }
+    }
+}
+
+fn reserve_bytes(view: &TensorView, total_bytes: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_bytes).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "CPU byte read: failed to allocate {total_bytes} bytes for shape {:?}",
+            view.shape
+        ))
+    })?;
+    Ok(out)
+}
+
+/// Read fixed-width Host elements in row-major order. Contiguous inputs
+/// borrow their byte range. Only strided inputs require a dense copy.
+/// Finish reading before writing to any alias of the input storage.
+pub fn dense_bytes<'a>(view: &'a TensorView<'_>) -> Result<Cow<'a, [u8]>> {
     view.validate()?;
     if !view.device.is_host_accessible() {
         return Err(EpError::InvalidTensorView {
@@ -338,7 +365,7 @@ pub fn to_dense_bytes(view: &TensorView) -> Result<Vec<u8>> {
     let esize = elem_size(view.dtype)?;
     let (n, total_bytes) = checked_dense_byte_len(view.shape, esize)?;
     if n == 0 {
-        return Ok(Vec::new());
+        return Ok(Cow::Borrowed(&[]));
     }
     if total_bytes > isize::MAX as usize {
         return Err(EpError::KernelFailed(format!(
@@ -346,36 +373,17 @@ pub fn to_dense_bytes(view: &TensorView) -> Result<Vec<u8>> {
             view.shape
         )));
     }
-    let mut out = Vec::new();
-    out.try_reserve_exact(total_bytes).map_err(|_| {
-        EpError::KernelFailed(format!(
-            "CPU byte read: failed to allocate {total_bytes} bytes for shape {:?}",
-            view.shape
-        ))
-    })?;
-    out.resize(total_bytes, 0u8);
-    // Byte origin of the element at logical index 0 (applies `byte_offset`).
     let origin = view.data_ptr::<u8>();
     if view.is_contiguous() {
-        // Contiguous row-major: the byte origin addresses `n * esize`
-        // consecutive bytes, so one bulk copy replaces the per-element strided
-        // walk. The walk below costs an `elem_offset` dot product, a
-        // one-element `copy_nonoverlapping`, and a `next_index` carry chain per
-        // element, which dominates whole-tensor reads of large weights -- a
-        // 3584x3584 `Uint8` operand is 12.8M iterations of that loop. This
-        // mirrors the fast paths `to_dense_f32` and `write_dense_bytes` already
-        // have; `to_dense_bytes` was the one whole-tensor mover missing it.
-        //
-        // SAFETY: identical read assumptions to the strided loop below -- the
-        // validated view describes `total_bytes` readable, contiguous bytes
-        // starting at `origin`, bounds-checked against the backing allocation by
-        // the owning EP (ep-api safety invariant #1). `u8` has no invalid bit
-        // patterns and `out` is a fresh, uniquely-owned buffer of the same
-        // length, so the regions cannot overlap.
-        let src = unsafe { std::slice::from_raw_parts(origin, total_bytes) };
-        out.copy_from_slice(src);
-        return Ok(out);
+        // SAFETY: the owning EP validates the backing range. The checked
+        // contiguous Host view spans total_bytes initialized bytes from
+        // its effective origin (including byte_offset). u8 needs no alignment.
+        return Ok(Cow::Borrowed(unsafe {
+            std::slice::from_raw_parts(origin, total_bytes)
+        }));
     }
+    let mut out = reserve_bytes(view, total_bytes)?;
+    out.resize(total_bytes, 0u8);
     let mut idx = vec![0usize; view.shape.len()];
     let mut w = 0usize;
     loop {
@@ -394,7 +402,7 @@ pub fn to_dense_bytes(view: &TensorView) -> Result<Vec<u8>> {
             break;
         }
     }
-    Ok(out)
+    Ok(Cow::Owned(out))
 }
 
 /// Write a dense, row-major byte buffer into `out`, applying the output view's
@@ -472,4 +480,35 @@ fn require_dtype(got: DataType, want: DataType, ctx: &str) -> Result<()> {
         });
     }
     Ok(())
+}
+
+#[test]
+fn dense_bytes_borrow_the_logical_origin_and_pack_only_strides() {
+    use crate::{DeviceId, DevicePtr};
+    let data = [9u8, 3, 7, 4, 1];
+    let view = TensorView::new(
+        DevicePtr(data.as_ptr().cast()),
+        DataType::Uint8,
+        &[2],
+        &[1],
+        DeviceId::cpu(),
+    )
+    .with_byte_offset(1);
+    let bytes = dense_bytes(&view).unwrap();
+    assert!(matches!(bytes, Cow::Borrowed(_)));
+    assert_eq!(bytes.as_ptr(), data[1..].as_ptr());
+    assert_eq!(&*bytes, &[3, 7]);
+    assert_eq!(to_dense_bytes(&view).unwrap(), [3, 7]);
+    let reverse = TensorView::new(
+        DevicePtr(data.as_ptr().cast()),
+        DataType::Uint8,
+        &[2],
+        &[-2],
+        DeviceId::cpu(),
+    )
+    .with_byte_offset(3);
+    let bytes = dense_bytes(&reverse).unwrap();
+    assert!(matches!(bytes, Cow::Owned(_)));
+    assert_eq!(&*bytes, &[4, 3]);
+    assert_eq!(to_dense_bytes(&reverse).unwrap(), [4, 3]);
 }

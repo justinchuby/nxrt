@@ -289,6 +289,13 @@ struct DynamicSelect {
     compiled: Mutex<Option<SelectKernel>>,
 }
 
+// Bound the expanded result, including broadcast work. Even four full
+// eight-byte operands (three inputs and one output) fit the layout budget.
+fn compact_predicate(elements: Option<usize>) -> bool {
+    const MAX_ELEMENTS: usize = MAX_HOST_LAYOUT_BYTES / (4 * size_of::<u64>());
+    elements.is_some_and(|n| (1..=MAX_ELEMENTS).contains(&n))
+}
+
 impl Kernel for DynamicSelect {
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
         let [output] = outputs else {
@@ -302,13 +309,7 @@ impl Kernel for DynamicSelect {
                 "ML Drift comparison or Where received unsupported input dtypes {types:?}; bind operands supported by this provider"
             )));
         }
-        // Metadata results already reside on Host. Avoid a shader for a
-        // small nonempty result while keeping zero-size and GPU routes intact.
-        const MAX_HOST_SCALAR_ELEMENTS: usize = 64;
-        if output
-            .checked_numel()
-            .is_some_and(|elements| (1..=MAX_HOST_SCALAR_ELEMENTS).contains(&elements))
-        {
+        if compact_predicate(output.checked_numel()) {
             return self.select.host_operation().execute(inputs, output);
         }
         let dtype = if self.select == SelectOp::Where {
@@ -378,4 +379,14 @@ impl Kernel for DynamicSelect {
             })
             .execute(inputs, outputs)
     }
+}
+
+#[test]
+fn compact_predicate_bounds_the_expanded_shape() {
+    let limit = MAX_HOST_LAYOUT_BYTES / (4 * size_of::<u64>());
+    assert!(compact_predicate(Some(1)));
+    assert!(compact_predicate(Some(limit)));
+    assert!(!compact_predicate(Some(limit + 1)));
+    assert!(!compact_predicate(Some(0)));
+    assert!(!compact_predicate(None));
 }
