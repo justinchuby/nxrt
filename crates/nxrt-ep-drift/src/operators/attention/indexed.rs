@@ -1,5 +1,5 @@
 //! Read logical K/V through a common Gather table. Only the private
-//! Gather -> Reshape edges disappear. The table stays live on every call.
+//! Gather -> Reshape -> optional Transpose edges disappear. The table stays live on every call.
 use super::*;
 use nxrt_ir::{
     Graph, NodeId, ValueId, WeightRef, as_static_shape,
@@ -67,7 +67,7 @@ fn shape(g: &Graph, id: ValueId, dtype: DataType) -> Option<Vec<usize>> {
 }
 
 struct Read {
-    nodes: [NodeId; 2],
+    nodes: Vec<NodeId>,
     pool: ValueId,
     table: ValueId,
     physical: Vec<usize>,
@@ -85,7 +85,24 @@ fn read(g: &Graph, output: ValueId) -> Option<Read> {
             && !g.outputs().contains(&id))
         .then_some(n)
     };
-    let reshape = private(output)?;
+    // Token-major pages become [batch, time, head, width] after
+    // flattening blocks and rows. Even when time == heads the axis
+    // permutation is part of the proof, not inferable from extents.
+    let last = private(output)?;
+    let (reshape, transpose) = if last.op_type == "Transpose" {
+        let &[Some(x)] = last.inputs() else {
+            return None;
+        };
+        if g.effective_opset(last)? == 0
+            || last.attributes.len() != 1
+            || last.attr("perm")?.as_ints()? != [0, 2, 1, 3]
+        {
+            return None;
+        }
+        (private(x)?, Some(last.id()))
+    } else {
+        (last, None)
+    };
     let &[Some(rows), Some(dims)] = reshape.inputs() else {
         return None;
     };
@@ -104,8 +121,7 @@ fn read(g: &Graph, output: ValueId) -> Option<Read> {
         return None;
     };
     let physical = shape(g, pool, DataType::Float32)?;
-    // Multiple KV heads require a transpose before the reshape.
-    let &[_, size, 1, width] = physical.as_slice() else {
+    let &[_, size, heads, width] = physical.as_slice() else {
         return None;
     };
     let &[batch, columns] = shape(g, table, DataType::Int32)?.as_slice() else {
@@ -115,20 +131,32 @@ fn read(g: &Graph, output: ValueId) -> Option<Read> {
     let WeightRef::Inline(tensor) = g.initializers().get(&dims)? else {
         return None;
     };
-    if logical != [batch, 1, columns.checked_mul(size)?, width]
-        || shape(g, rows, DataType::Float32)? != [batch, columns, size, 1, width]
+    let time = columns.checked_mul(size)?;
+    let reshaped = if transpose.is_some() {
+        [batch, time, heads, width]
+    } else if heads == 1 || time == 1 {
+        // A singleton axis can change position without moving any elements.
+        [batch, heads, time, width]
+    } else {
+        return None;
+    };
+    if logical != [batch, heads, time, width]
+        || shape(g, reshape.outputs()[0]?, DataType::Float32)? != reshaped
+        || shape(g, rows, DataType::Float32)? != [batch, columns, size, heads, width]
         || shape(g, dims, DataType::Int64)? != [4]
         || tensor.dtype != DataType::Int64
         || tensor.dims != [4]
         || !nxrt_ir::read_vec_le::<i64>(&tensor.data)
             .ok()?
             .into_iter()
-            .eq(logical.iter().map(|&x| x as i64))
+            .eq(reshaped.map(|x| x as i64))
     {
         return None;
     }
+    let mut nodes = vec![gather.id(), reshape.id()];
+    nodes.extend(transpose);
     Some(Read {
-        nodes: [gather.id(), reshape.id()],
+        nodes,
         pool,
         table,
         physical,
@@ -196,10 +224,10 @@ fn group(g: &Graph, n: &Node) -> Option<(Vec<NodeId>, Node)> {
         mask,
         pages,
     }));
-    Some((
-        vec![k.nodes[0], k.nodes[1], v.nodes[0], v.nodes[1], n.id()],
-        fused,
-    ))
+    let mut nodes = k.nodes;
+    nodes.extend(v.nodes);
+    nodes.push(n.id());
+    Some((nodes, fused))
 }
 
 impl OptimizationPass for Fuse {
@@ -270,16 +298,20 @@ mod tests {
 
     // Two query heads, unequal K/V widths and an index crossing an int4 boundary.
     fn graph() -> Graph {
+        with_heads(1, 2)
+    }
+
+    fn with_heads(heads: usize, queries: usize) -> Graph {
         let mut g = Graph::new();
         g.set_opset_import("", 29);
-        let q = g.create_value(DataType::Float32, static_shape([2, 2, 1, 4]));
+        let q = g.create_value(DataType::Float32, static_shape([2, queries, 1, 4]));
         let table = g.create_value(DataType::Int32, static_shape([2, 3]));
         g.add_input(q);
         g.add_input(table);
         let [k, v] = [4, 3].map(|width| {
-            let pool = g.create_value(DataType::Float32, static_shape([3, 2, 1, width]));
+            let pool = g.create_value(DataType::Float32, static_shape([3, 2, heads, width]));
             g.add_input(pool);
-            let x = g.create_value(DataType::Float32, static_shape([2, 3, 2, 1, width]));
+            let x = g.create_value(DataType::Float32, static_shape([2, 3, 2, heads, width]));
             g.insert_node(Node::new(
                 NodeId(0),
                 "Gather",
@@ -287,17 +319,30 @@ mod tests {
                 vec![x],
             ));
             let dims = g.create_value(DataType::Int64, static_shape([4]));
-            g.set_initializer(dims, dimensions([2, 1, 6, width as i64]));
-            let y = g.create_value(DataType::Float32, static_shape([2, 1, 6, width]));
+            let shape = if heads == 1 {
+                [2, 1, 6, width]
+            } else {
+                [2, 6, heads, width]
+            };
+            g.set_initializer(dims, dimensions(shape.map(|n| n as i64)));
+            let y = g.create_value(DataType::Float32, static_shape(shape));
             g.insert_node(Node::new(
                 NodeId(0),
                 "Reshape",
                 vec![Some(x), Some(dims)],
                 vec![y],
             ));
-            y
+            if heads == 1 {
+                return y;
+            }
+            let z = g.create_value(DataType::Float32, static_shape([2, heads, 6, width]));
+            let mut t = Node::new(NodeId(0), "Transpose", vec![Some(y)], vec![z]);
+            t.attributes
+                .insert("perm".into(), nxrt_ir::Attribute::Ints(vec![0, 2, 1, 3]));
+            g.insert_node(t);
+            z
         });
-        let out = g.create_value(DataType::Float32, static_shape([2, 2, 1, 3]));
+        let out = g.create_value(DataType::Float32, static_shape([2, queries, 1, 3]));
         g.insert_node(Node::new(
             NodeId(0),
             "Attention",
@@ -326,6 +371,41 @@ mod tests {
         let mut untrusted = Node::new(n.id(), OP, n.inputs().to_vec(), g.outputs().to_vec());
         untrusted.set_domain(crate::drift::DRIFT_DOMAIN);
         assert!(Plan::resolve(&g, &untrusted).is_none());
+    }
+
+    #[test]
+    fn grouped_and_independent_heads_require_a_proven_axis_order() {
+        for (heads, queries) in [(2, 4), (3, 3), (6, 12)] {
+            let mut g = with_heads(heads, queries);
+            rewrite(&mut g);
+            assert_eq!(g.num_nodes(), 1);
+            let plan = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
+            assert_eq!(plan.geometry[..3], [2, queries as i32, heads as i32]);
+            assert_eq!(plan.inputs[2], [3, 2, heads, 3]);
+        }
+        // Six heads and six rows. All three mutations preserve shape.
+        for case in 0..3 {
+            let mut g = with_heads(6, 12);
+            let attention = g.value(g.outputs()[0]).producer().unwrap();
+            let y = g.node(attention).inputs()[1].unwrap();
+            let transpose = g.value(y).producer().unwrap();
+            let x = g.node(transpose).inputs()[0].unwrap();
+            match case {
+                0 => {
+                    g.node_mut(transpose)
+                        .attributes_mut()
+                        .insert("perm".into(), nxrt_ir::Attribute::Ints(vec![0, 1, 2, 3]));
+                }
+                1 => {
+                    g.replace_input(attention, 1, Some(x));
+                    g.remove_node(transpose);
+                }
+                _ => g.add_output(x),
+            }
+            let before = g.num_nodes();
+            rewrite(&mut g);
+            assert_eq!(g.num_nodes(), before);
+        }
     }
 
     #[test]
