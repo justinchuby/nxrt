@@ -20,6 +20,7 @@ pub mod encoder;
 mod fixed_attention;
 pub mod grid_rotary_vision;
 pub mod grouped_bottleneck_vision;
+pub mod hifi_gan;
 pub mod hybrid;
 pub mod mobilenet;
 pub mod patch_fold_vision;

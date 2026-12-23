@@ -596,6 +596,16 @@ kernel-count prefix and sample standard deviation. Supply at least
 visible samples per row when using right padding. The training objective is
 not part of the graph.
 
+## Vocoding
+
+`import_speecht5_vocoder_checkpoint` imports Float32 SpeechT5 HiFi-GAN
+generator weights from dense SafeTensors. It accepts both the current
+`speecht5_hifigan` and original `hifigan` config keys. Pass Float32
+`spectrogram` as `[batch, frames, mel_bins]` in the checkpoint's log-mel
+format. It returns `waveform` as `[batch, samples]`, with the checkpoint
+sample rate and sample-count geometry. The text-to-mel model and PyTorch
+`.bin` loading are outside this route.
+
 ## Encoder-decoder generation
 
 `import_whisper_checkpoint` imports a Float32 `WhisperForConditionalGeneration`
