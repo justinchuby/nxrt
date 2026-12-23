@@ -2473,7 +2473,7 @@ impl Engine {
     /// reports a non-zero capacity is not thereby in use, which is exactly the
     /// reading that makes an inactive mechanism look active.
     pub fn pages_kv(&self) -> bool {
-        self.kv_model.is_some() && self.kv_cache.page_table.tensor_config.is_some()
+        self.kv_model.is_some() && !self.kv_cache.page_table.layer_configs.is_empty()
     }
 
     /// External KV connector activity from the most recent generation.

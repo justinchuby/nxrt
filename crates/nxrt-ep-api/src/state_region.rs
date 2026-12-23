@@ -107,13 +107,13 @@ impl StateRegion for KvRowRegion {
             || result.len() != queries.len()
             || result
                 .iter()
-                .zip(queries)
-                .any(|(out, q)| out.len() != q.len())
+                .any(|out| out.len() != invocation.rows.context_len())
         {
             return Err(EpError::KernelFailed(format!(
-                "{} requires one successful append and {} complete context rows in output order, discard this candidate",
+                "{} requires one successful append and {} complete context rows of {} elements in output order, discard this candidate",
                 Self::PROFILE,
-                queries.len()
+                queries.len(),
+                invocation.rows.context_len()
             )));
         }
         Ok(())

@@ -218,6 +218,21 @@ caller's current input, a resident value, or a planned transfer. Only the
 first consumer on a destination requests a copy. A shared Host edge keeps
 the producer's allocation and owner.
 
+For a private, fixed-size value crossing a single Host provider pair,
+the plan can use the plugin's shared tensor allocator in either direction.
+Both endpoints must share the allocating context and the same Host funding
+authority and process manager. The allocator must certify CPU access and
+the dtype. The runtime checks the extent and alignment before binding.
+Graph outputs, transfers and multi-destination values keep their ordinary
+storage. An unavailable optional grant also leaves the ordinary path intact.
+
+A fresh shared allocation holds a step workspace grant through its last
+reader. Explicit session warmup can instead retain a fixed allocation and
+one session workspace grant per eligible value. Repeated warmup preserves
+those owners. A new writer requires exclusive access, and a failed run never
+publishes the private bytes. A shared Host address alone does not guarantee
+direct GPU binding. The backend can still stage an incompatible layout.
+
 Each invocation stores values by source value and owning EP. The plan
 records the last consumer of each realization independently. When a region
 completes, the owner can release a source even if a copy still has readers.

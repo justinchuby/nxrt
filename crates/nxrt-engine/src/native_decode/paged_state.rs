@@ -7,7 +7,8 @@ use nxrt_ep_api::{
 };
 use nxrt_ir::state::{BoundKvRows, KvRowRegion};
 use nxrt_kv::{
-    KvCacheOps, KvDType, KvError, KvKind, LayerKv, LayerKvDType, PagedKvCache, SequenceId,
+    KvCacheOps, KvDType, KvError, KvKind, LayerKv, LayerKvDType, LayerTensorConfig, PagedKvCache,
+    SequenceId,
 };
 use nxrt_session::{SessionError, state::StateProgram};
 use std::cell::Cell;
@@ -22,15 +23,13 @@ pub struct PagedKvStep {
     program: StateProgram<KvRowRegion>,
 }
 
-fn geometry(cache: &PagedKvCache) -> Result<(usize, usize)> {
+fn geometry(cache: &PagedKvCache) -> Result<LayerTensorConfig> {
     let table = &cache.page_table;
     let [layer] = table.layer_configs.as_slice() else {
         anyhow::bail!("paged KV step requires exactly one layer")
     };
-    let (h, d) = (layer.num_kv_heads, layer.head_dim);
     ensure!(
-        h > 0
-            && d > 0
+        layer.validate()
             && table.page_size > 0
             && table.quant_config.as_ref().and_then(|q| q.layer(0))
                 == Some(LayerKvDType {
@@ -39,7 +38,7 @@ fn geometry(cache: &PagedKvCache) -> Result<(usize, usize)> {
                 }),
         "paged KV step requires positive dimensions and FP32 key and value storage"
     );
-    Ok((h, d))
+    Ok(*layer)
 }
 
 impl PagedKvStep {
@@ -56,12 +55,18 @@ impl PagedKvStep {
         parent: SequenceId,
         inputs: &[(&str, &[f32])],
     ) -> Result<StagedKvStep<'a>> {
-        let (h, d) = geometry(cache)?;
+        let layer = geometry(cache)?;
         let p = cache.len(parent)?;
         let rows = self
             .program
             .region()
-            .bind(p, h, d, inputs)
+            .bind(
+                p,
+                layer.num_kv_heads,
+                layer.key_width,
+                layer.value_width,
+                inputs,
+            )
             .map_err(anyhow::Error::msg)?;
         cache.validate_attention_cut(parent, p, 0, 0)?;
         let mut candidate = Candidate::fork(cache, parent, p)?;

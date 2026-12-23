@@ -3845,6 +3845,20 @@ fn shared_host_boundary_requires_the_same_fallback_instance_at_build() {
     .unwrap();
     assert!(shared.transfers.is_empty());
 
+    let sum = shared.partitions[0].outputs[0];
+    assert_eq!(
+        shared::private_edges(&graph, &shared).get(&sum),
+        Some(&(host.ep, cpu.ep))
+    );
+    let mut escaping = graph.clone();
+    escaping.add_output(sum);
+    assert!(shared::private_edges(&escaping, &shared).is_empty());
+    let mut fanout = shared.clone();
+    let mut extra = fanout.partitions[1].clone();
+    extra.ep = EpId(2);
+    fanout.partitions.push(extra);
+    assert!(shared::private_edges(&graph, &fanout).is_empty());
+
     let replacement = cpu_slot(1);
     assert_eq!(replacement.provider.device_id(), cpu.provider.device_id());
     assert!(!Arc::ptr_eq(&replacement.provider, &cpu.provider));
@@ -3852,6 +3866,7 @@ fn shared_host_boundary_requires_the_same_fallback_instance_at_build() {
     let copied = plan_automatic_host_split(&graph, &providers, &weights, &limits, None)
         .unwrap()
         .unwrap();
+    assert!(shared::private_edges(&graph, &copied).is_empty());
     assert_eq!(copied.transfers.len(), 1);
     let Err(error) = execute(&shared, &graph, &weights, &providers, &[], &limits) else {
         panic!("replacing a provider must invalidate the old Host allocator proof");
@@ -4956,8 +4971,7 @@ fn completed_host_output_moves_its_exact_buffer_and_retires_once() {
     let mut provider = AcceleratorEp::new(vec![]);
     provider.device = DeviceId::cpu();
     let owner = Arc::new(provider);
-    let mut value =
-        ResidentValue::allocate(EpId(0), DataType::Float32, vec![1], owner.clone()).unwrap();
+    let mut value = ResidentValue::allocate(DataType::Float32, vec![1], owner.clone()).unwrap();
     owner
         .copy_from_host(&3.5f32.to_le_bytes(), value.buffer_mut())
         .unwrap();
@@ -4987,6 +5001,7 @@ fn borrowed_host_output_is_copied_before_publication() {
     let value = ResidentValue {
         owner,
         buffer: Some(borrowed),
+        _shared: None,
         dtype: DataType::Float32,
         shape: vec![1],
     };

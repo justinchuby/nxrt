@@ -1486,38 +1486,20 @@ pub(crate) fn governor_kv_config(
         return Ok(ModelKvConfig::unknown(tokens_per_page));
     };
 
-    let page_size = tokens_per_page;
-    let mut page_size_bytes = 0_u64;
-    for layer in &kv_model.layer_configs {
-        let heads = u64::try_from(layer.num_kv_heads)
-            .context("KV head count does not fit Resource Governor accounting")?;
-        let head_dim = u64::try_from(layer.head_dim)
-            .context("KV head dimension does not fit Resource Governor accounting")?;
-        let values = 2_u64
-            .checked_mul(heads)
-            .and_then(|value| value.checked_mul(page_size))
-            .and_then(|value| value.checked_mul(head_dim))
-            .context("KV page value count overflowed Resource Governor accounting")?;
-        let layer_bytes = match config.kv_cache_dtype {
-            KvDType::Fp8E4M3FnUnit => Some(values),
-            KvDType::BF16 | KvDType::F16 => values.checked_mul(2),
-            KvDType::F32 => values.checked_mul(4),
-            KvDType::Int8 | KvDType::Fp8E4M3Fn | KvDType::Fp8E5M2 => {
-                let scales = 2_u64
-                    .checked_mul(heads)
-                    .and_then(|value| value.checked_mul(page_size))
-                    .and_then(|value| value.checked_mul(4))
-                    .context(
-                        "KV quantization scale size overflowed Resource Governor accounting",
-                    )?;
-                values.checked_add(scales)
-            }
-        }
-        .context("KV page byte size overflowed Resource Governor accounting")?;
-        page_size_bytes = page_size_bytes
-            .checked_add(layer_bytes)
-            .context("total KV page byte size overflowed Resource Governor accounting")?;
-    }
+    // Use the allocator's component plan, including both widths and any
+    // per-head scales. Reject a saturated estimate before issuing credits.
+    let quant =
+        nxrt_kv::KvQuantConfig::homogeneous(config.kv_cache_dtype, kv_model.layer_configs.len());
+    let page_size_bytes = nxrt_kv::PageTable::planned_pool_bytes(
+        config.page_size,
+        1,
+        &kv_model.layer_configs,
+        Some(&quant),
+    );
+    anyhow::ensure!(
+        page_size_bytes != u64::MAX,
+        "KV page byte size overflowed Resource Governor accounting. Reduce the page or layer dimensions"
+    );
     Ok(ModelKvConfig::known(page_size_bytes, tokens_per_page))
 }
 
@@ -2298,10 +2280,7 @@ mod tests {
                 page_size: 0,
                 dtype: KvDType::F32,
             },
-            layer_configs: vec![nxrt_kv::LayerTensorConfig {
-                num_kv_heads: 1,
-                head_dim: 1,
-            }],
+            layer_configs: vec![nxrt_kv::LayerTensorConfig::new(1, 1)],
             native_kv_tensors: Vec::new(),
             layers: Vec::new(),
         };
@@ -2330,10 +2309,7 @@ mod tests {
                 page_size: config.page_size,
                 dtype: KvDType::F32,
             },
-            layer_configs: vec![nxrt_kv::LayerTensorConfig {
-                num_kv_heads: 2,
-                head_dim: 4,
-            }],
+            layer_configs: vec![nxrt_kv::LayerTensorConfig::new(2, 4)],
             native_kv_tensors: vec![
                 crate::kv_sizing::KvTensorSpec {
                     name: "key".into(),
@@ -2388,10 +2364,7 @@ mod tests {
                 page_size: 16,
                 dtype: KvDType::F32,
             },
-            layer_configs: vec![nxrt_kv::LayerTensorConfig {
-                num_kv_heads: 2,
-                head_dim: 4,
-            }],
+            layer_configs: vec![nxrt_kv::LayerTensorConfig::new(2, 4)],
             native_kv_tensors: specs,
             layers: Vec::new(),
         }
@@ -2411,6 +2384,28 @@ mod tests {
                 crate::kv_sizing::KvDimension::Context,
                 crate::kv_sizing::KvDimension::Fixed(head_dim),
             ],
+        }
+    }
+
+    #[test]
+    fn page_admission_charges_each_component_and_scale_once() {
+        let mut model = native_kv_model_with_specs(vec![]);
+        model.layer_configs = vec![nxrt_kv::LayerTensorConfig::with_widths(2, 4, 8)];
+        for (dtype, bytes) in [(KvDType::F32, 96), (KvDType::F16, 48), (KvDType::Int8, 40)] {
+            let config = EngineConfig {
+                kv_cache_dtype: dtype,
+                ..Default::default()
+            };
+            assert_eq!(
+                governor_kv_config(Some(&model), &config)
+                    .unwrap()
+                    .bytes_per_token(),
+                Some(bytes)
+            );
+        }
+        model.layer_configs[0].value_width = usize::MAX;
+        if usize::BITS == 64 {
+            assert!(governor_kv_config(Some(&model), &EngineConfig::default()).is_err());
         }
     }
 

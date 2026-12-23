@@ -6,7 +6,7 @@
 //! `head_dim = 512`** (KV layers 4, 9, 14, 19, 24, 29, 34). The exact per-layer
 //! head sizes are read structurally by the engine's KV bridge from each
 //! `present.N.key` output shape — never from a model name or a fixed value
-//! (`nxrt-engine/src/kv_bridge.rs::layer_configs_from_key_outputs`,
+//! (`nxrt-engine/src/kv_bridge.rs::layer_config_from_outputs`,
 //! RULES.md §2: head size is a fully runtime per-attention-op parameter). This
 //! lock proves the whole mixed-head decode end-to-end, and in particular that
 //! the `head_dim = 512` full-attention layers run on the **fused split-K decode
