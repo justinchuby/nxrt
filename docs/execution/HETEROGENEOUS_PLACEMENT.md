@@ -337,6 +337,11 @@ or failing submission or completion keeps the previous version visible.
 This gives explicit feedback the ordinary tensor transfer plan. It does
 not grant access to a private Device port or alias a committed buffer.
 
+For [temporary synchronous Host replay](../architecture/SESSION_HOST_ARENA.md),
+the whole session shares a bounded ticket. The normal region scheduler handles
+both borrowed inputs and caller-bound outputs. Private execution preserves
+the ordinary plan's prepared scratch and never writes its warmed boundaries.
+
 ### Caller-owned Host state
 
 Whole and mixed plans take the same `RegionInputs` alongside external state.

@@ -496,6 +496,13 @@ impl Executor {
     }
 
     pub fn finish_device_validation_boundary(&mut self) -> Result<()> {
+        self.settle_device_validation()?;
+        self.release_workspaces()
+    }
+
+    /// A private arena must park an active reservation before the ordinary
+    /// release policy can recycle it into the provider's idle pool.
+    pub(super) fn settle_device_validation(&mut self) -> Result<()> {
         if self.supports_synchronous_host_storage()
             && self.provider_artifacts.is_initial_unfinalized()
             && self.pending_device_validation.is_none()
@@ -506,11 +513,10 @@ impl Executor {
             // still finalize their actual-shape artifact epoch before dispatch.
             self.ep.sync()?;
             self.workspace_completion = WorkspaceCompletion::Completed;
-            return self.release_workspaces();
+            return Ok(());
         }
         let route_residency = self.provider_artifacts.route_residency()?;
-        self.finish_device_validation_boundary_with(route_residency)?;
-        self.release_workspaces()
+        self.finish_device_validation_boundary_with(route_residency)
     }
 
     fn finish_device_validation_boundary_with(

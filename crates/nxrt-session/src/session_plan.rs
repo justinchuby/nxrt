@@ -200,7 +200,57 @@ impl SessionPlan {
         self.native.iter_mut()
     }
 
+    pub(crate) fn validate_temporary_host_arena(
+        &self,
+        funding: &nxrt_ep_api::resources::ResourceFunding,
+    ) -> Result<Option<crate::HostTensorAllocator>> {
+        for region in &self.native {
+            region.validate_temporary_host_arena_funding(funding)?;
+        }
+        self.routes
+            .as_ref()
+            .map(|routes| routes.private_output_allocator(&self.native, funding))
+            .transpose()
+    }
+
+    pub(crate) fn begin_temporary_host_arena(
+        &mut self,
+        funding: &nxrt_ep_api::resources::ResourceFunding,
+        maximum_runs: usize,
+    ) -> Result<crate::HostArenaTicket> {
+        let outputs = self.validate_temporary_host_arena(funding)?;
+        let ticket = crate::executor::HostArenaTicket::begin(
+            self.instance_id(),
+            &mut self.native,
+            funding,
+            maximum_runs,
+        )?;
+        if let Some(routes) = &mut self.routes {
+            routes.private_outputs = outputs;
+        }
+        Ok(crate::HostArenaTicket(ticket))
+    }
+
+    pub(crate) fn finish_temporary_host_arena(
+        &mut self,
+        ticket: crate::HostArenaTicket,
+    ) -> Result<()> {
+        ticket.0.finish(self.instance_id(), &mut self.native)?;
+        if let Some(routes) = &mut self.routes {
+            routes.private_outputs = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_original_host_arena(&self) -> Result<()> {
+        self.native
+            .iter()
+            .try_for_each(Executor::ensure_original_host_arena)?;
+        Ok(())
+    }
+
     pub(crate) fn warmup(&mut self) -> Result<()> {
+        self.ensure_original_host_arena()?;
         for region in self.native_regions_mut() {
             region.warmup()?;
         }
@@ -309,6 +359,7 @@ impl SessionPlan {
         bindings: &mut [DeviceIoBinding],
         lane: Option<&mut DeviceLane>,
     ) -> Result<crate::WorkspacePreparationReport> {
+        self.ensure_original_host_arena()?;
         match &mut self.routes {
             Some(routes) => routes.prepare_workspaces(&mut self.native, inputs, bindings, lane),
             None => Ok(self.native[0].prepare_with_device_bindings(inputs, bindings)?),
