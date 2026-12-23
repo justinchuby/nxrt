@@ -6,7 +6,8 @@ use super::{
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
-    ImportOptions, import_image_classification_checkpoint, import_image_feature_checkpoint,
+    ImportOptions, import_clip_vision_checkpoint, import_image_classification_checkpoint,
+    import_image_feature_checkpoint,
 };
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
@@ -17,6 +18,7 @@ const CHANNELS: usize = 3;
 const ROWS: usize = 1 + (IMAGE / PATCH) * (IMAGE / PATCH);
 const LABELS: usize = 3;
 const POSITION_IDS: &str = "vision_model.embeddings.position_ids";
+const PROJECTION: usize = 6;
 
 fn config() -> Value {
     json!({
@@ -254,6 +256,194 @@ fn classification_error(root: &Path) -> String {
             .err()
             .expect("reject an unsupported CLIP checkpoint");
     format!("{error:#}")
+}
+
+#[test]
+fn clip_vision_normalizes_only_the_class_row_and_projects_with_original_weights() {
+    let shape = [2, CHANNELS, IMAGE, IMAGE];
+    let pixels: Vec<_> = (0..shape.iter().product())
+        .map(|i| ((i * 13 + 19) % 31) as f32 * 0.079 - 0.9)
+        .collect();
+    let input = Tensor::from_f32(&shape, &pixels).unwrap();
+    for (projected, paired) in [(false, false), (true, false), (true, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let mut w = fixture();
+        w.remove("classifier.weight").unwrap();
+        w.remove("classifier.bias").unwrap();
+        let mut cfg = config()["vision_config"].clone();
+        if paired {
+            cfg["projection_dim"] = json!(2);
+            cfg = json!({
+                "model_type":"clip", "architectures":["CLIPModel"], "vision_config":cfg,
+                "vision_config_dict":null, "text_config":{"model_type":"clip_text_model"},
+                "torch_dtype":"float32", "projection_dim":PROJECTION
+            });
+        } else {
+            cfg["architectures"] = json!([if projected {
+                "CLIPVisionModelWithProjection"
+            } else {
+                "CLIPVisionModel"
+            }]);
+            cfg["dtype"] = json!("float32");
+            cfg["projection_dim"] = json!(PROJECTION);
+        }
+        let key = "visual_projection.weight";
+        if projected {
+            w.insert(
+                key.into(),
+                SourceTensor {
+                    shape: vec![PROJECTION, HIDDEN],
+                    values: (0..PROJECTION * HIDDEN)
+                        .map(|i| ((i * 11 + 3) % 29) as f32 * 0.048 - 0.63)
+                        .collect(),
+                },
+            );
+        }
+        let disk = |name: &str| {
+            if name == key {
+                Some(key.to_owned())
+            } else {
+                source_name(name).map(|s| {
+                    if projected {
+                        s
+                    } else {
+                        s.strip_prefix("vision_model.").unwrap().to_owned()
+                    }
+                })
+            }
+        };
+        let extra = [("text_model.sample.weight", &[1][..], &[0.2][..])];
+        write_mapped_checkpoint(
+            root.path(),
+            &w,
+            &cfg,
+            disk,
+            if paired { &extra } else { &[] },
+        );
+        let imported = import_clip_vision_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(imported.image_size, IMAGE);
+        assert_eq!(imported.projected_width, projected.then_some(PROJECTION));
+        assert_eq!(imported.graph.opset_import(""), Some(29));
+        assert!(
+            imported
+                .graph
+                .nodes()
+                .values()
+                .all(|n| n.is_default_domain())
+        );
+        assert!(imported.weights.named_initializer(extra[0].0).is_none());
+        let file = fs::read(root.path().join("model.safetensors")).unwrap();
+        let body = 8 + u64::from_le_bytes(file[..8].try_into().unwrap()) as usize;
+        let header: Value = serde_json::from_slice(&file[8..body]).unwrap();
+        for (role, data) in &w {
+            let name = disk(role).unwrap();
+            let bound = imported.weights.named_initializer(&name).unwrap();
+            let (_, offset, len) = imported
+                .weights
+                .external_mmap_provenance(bound.weight())
+                .unwrap();
+            assert_eq!(bound.weight().dims(), data.shape);
+            assert_eq!(
+                (offset, len),
+                (
+                    body + header[&name]["data_offsets"][0].as_u64().unwrap() as usize,
+                    data.values.len() * 4,
+                )
+            );
+        }
+        let rows: Vec<_> = pixels
+            .chunks_exact(CHANNELS * IMAGE * IMAGE)
+            .map(|p| reference_tokens(&w, p))
+            .collect();
+        let hidden: Vec<_> = rows.iter().flatten().flatten().copied().collect();
+        let pooled: Vec<_> = rows
+            .iter()
+            .flat_map(|x| {
+                let cls = norm(&w, "post_norm", &x[0], EPSILON);
+                if projected {
+                    w[key]
+                        .values
+                        .chunks_exact(HIDDEN)
+                        .map(|w| w.iter().zip(&cls).map(|(a, b)| a * b).sum())
+                        .collect()
+                } else {
+                    cls
+                }
+            })
+            .collect();
+        for opt in ["none", "all"] {
+            let mut session = InferenceSession::builder()
+                .model_graph(imported.graph.clone(), imported.weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", opt)
+                .build()
+                .unwrap();
+            assert_eq!(
+                session
+                    .outputs()
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect::<Vec<_>>(),
+                if projected {
+                    ["image_embeds", "last_hidden_state"]
+                } else {
+                    ["last_hidden_state", "pooler_output"]
+                }
+            );
+            let actual = session.run(&[("pixel_values", &input)]).unwrap();
+            if projected {
+                assert_eq!(actual[0].shape, [2, PROJECTION]);
+                assert_eq!(actual[1].shape, [2, ROWS, HIDDEN]);
+            } else {
+                assert_eq!(actual[0].shape, [2, ROWS, HIDDEN]);
+                assert_eq!(actual[1].shape, [2, HIDDEN]);
+            }
+            for (tensor, expected) in actual.iter().zip(if projected {
+                [&pooled, &hidden]
+            } else {
+                [&hidden, &pooled]
+            }) {
+                let values = tensor.to_vec_f32();
+                assert_eq!(values.len(), expected.len());
+                for (i, (&a, &b)) in values.iter().zip(expected).enumerate() {
+                    assert!(
+                        (a - b).abs() < 5e-5,
+                        "{opt} position {i}: Native={a} scalar={b}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn clip_vision_rejects_missing_original_cls_norm() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config()["vision_config"].clone();
+    cfg["architectures"] = json!(["CLIPVisionModel"]);
+    cfg["dtype"] = json!("float32");
+    let w = fixture();
+    write_mapped_checkpoint(
+        root.path(),
+        &w,
+        &cfg,
+        |name| {
+            (!name.starts_with("classifier.") && name != "post_norm.weight")
+                .then(|| source_name(name).unwrap())
+        },
+        &[],
+    );
+    let Err(err) =
+        import_clip_vision_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+    else {
+        panic!("CLS pooling must bind the original normalization");
+    };
+    assert!(format!("{err:#}").contains("post_layernorm.weight"));
 }
 
 #[test]

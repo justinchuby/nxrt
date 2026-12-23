@@ -131,7 +131,7 @@ fn default_eos() -> Option<u32> {
     Some(49_407)
 }
 
-fn metadata_field(name: &str) -> bool {
+pub(crate) fn metadata_field(name: &str) -> bool {
     matches!(
         name,
         "_name_or_path"

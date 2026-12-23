@@ -1,5 +1,5 @@
 pub(crate) mod beit;
-pub(crate) mod clip_classifier;
+pub(crate) mod clip_vision;
 pub(crate) mod convnext;
 pub(crate) mod dinov2;
 pub(crate) mod dinov3_vit;
