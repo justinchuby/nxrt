@@ -293,6 +293,12 @@ position table with antialiasing and returns post-LayerNorm patch features
 and optionally the masked probe pooler output. Use `import_siglip_checkpoint`
 for joint scoring rather than raw tower features.
 
+`import_siglip2_image_classification_checkpoint` uses the same packed inputs
+for `Siglip2ForImageClassification`. It averages only visible final patch
+rows and returns raw `logits` from the original affine head. With zero labels,
+the original identity head returns the pooled features as `logits`. The learned
+probe is not part of this graph.
+
 Image classification also supports the documented Float32 profiles for BEiT,
 EfficientNet, MobileViT, RegNet, SegFormer, SigLIP, and Swin. These retain each
 model's original attention, convolution, and pooling behavior. Supply the

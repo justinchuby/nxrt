@@ -2007,7 +2007,11 @@ fn encoder_key_mask(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
     op.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[1, 2])], &[])
 }
 
-fn mean_pool(op: &mut OpBuilder<'_>, rows: Value, mask: Option<&Value>) -> Result<Value> {
+pub(crate) fn mean_pool(
+    op: &mut OpBuilder<'_>,
+    rows: Value,
+    mask: Option<&Value>,
+) -> Result<Value> {
     let Some(mask) = mask else {
         return op.onnx(
             "ReduceMean",
