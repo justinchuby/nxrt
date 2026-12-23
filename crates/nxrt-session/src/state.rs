@@ -6,7 +6,7 @@
 mod feedback;
 pub use feedback::resident::{
     PendingResidentStep, PublishedResidentStep, ReadyResidentStep, ResidentFeedbackCycle,
-    ResidentFeedbackSession, ResidentState,
+    ResidentFeedbackSession, ResidentHandoff, ResidentReplica, ResidentState, ResidentTransfer,
 };
 pub use feedback::{
     FeedbackSession, GraphStateBinding, PublishedStep, StagedFeedback, StateDecision, StateExtent,

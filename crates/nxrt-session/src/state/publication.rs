@@ -257,6 +257,16 @@ impl<T> StateHandle<T> {
         if source.get() != &replica {
             return Err(StateConflict::Inexact);
         }
+        self.install_verified_replica(source, replica)
+    }
+
+    /// Only for state adapters which have completed a lossless transfer of
+    /// this exact pin. Never expose unchecked installation to callers.
+    pub(super) fn install_verified_replica(
+        &self,
+        source: &VersionPin<T>,
+        replica: T,
+    ) -> Result<(), StateConflict> {
         let replica = Arc::new(replica);
         let retired = {
             let mut head = lock(&self.0);

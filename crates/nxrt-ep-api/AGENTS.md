@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Keep Device transfer provenance, synchronous staging and quarantine with the owning runtime. Share read-only backing only within that exact runtime.
 - Keep both fixed Device feedback directions private. Prove destination exclusivity before capture, dispatch and replay. Only expose fenced read-only tensors to the caller.
 - Define opt-in Rust state region probe, compile and synchronous dispatch contracts. Borrow store views for one invocation. Keep publication and concrete page ownership outside provider code.
 - Consume shared Rust wire types from nxrt-api. Keep official header comparison and ORT runtime loading out of the provider interface.
