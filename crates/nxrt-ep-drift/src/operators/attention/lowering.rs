@@ -872,6 +872,82 @@ pub(crate) fn softmax<B: AttentionBuilder>(
     softmax_with_bound(builder, scores, sink, exporter, false, None)
 }
 
+/// Use one SIMD group per row to scan and normalize long attention rows.
+/// Broadcast exponentials in key order to keep the scalar FP32 sum.
+pub(crate) fn simd_row_softmax(
+    builder: &mut crate::drift::builder::Builder,
+    scores: crate::drift::builder::Value,
+) -> Result<crate::drift::builder::Value> {
+    use crate::drift::builder::{Scalar, Tensor};
+    let shape @ [_, heads, queries, _] = scores.shape();
+    let source = r#"
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGroupId<1>();
+  int y = ucl::GetGroupId<2>();
+  int lane = ucl::GetLocalId<0>();
+  int blocks = args.scores.Slices();
+  int keys = args.scores.Channels();
+  float peak = -INFINITY;
+  int last_nan = -1;
+  for (int i = lane; i < blocks; i += 32) {
+    float4 s = args.scores.Read(x, y, i, 0);
+    for (int j = 0; j < 4; ++j) {
+      if (i * 4 + j >= keys) break;
+      uint bits = as_type<uint>(s[j]);
+      if ((bits & 0x7fffffffu) > 0x7f800000u) last_nan = i * 4 + j;
+      else peak = max(peak, s[j]);
+    }
+  }
+  peak = simd_max(peak);
+  last_nan = simd_max(last_nan);
+  if (last_nan >= 0 || as_type<uint>(peak) == 0xff800000u) {
+    float fill = last_nan < 0 ? 0.0f : args.scores.Read(x, y, last_nan >> 2, 0)[last_nan & 3];
+    for (int i = lane; i < blocks; i += 32)
+      args.output.Write(float4(fill), x, y, i, 0);
+    return;
+  }
+  bool infinite = as_type<uint>(peak) == 0x7f800000u;
+  float total = 0.0f;
+  for (int base = 0; base < blocks; base += 32) {
+    int n = min(32, blocks - base);
+    float4 p = float4(0.0f);
+    if (lane < n) {
+      float4 s = args.scores.Read(x, y, base + lane, 0);
+      p = infinite ? select(float4(0.0f), float4(1.0f), s == peak) : exp(s - peak);
+      if (base + lane == blocks - 1)
+        for (int j = keys - (blocks - 1) * 4; j < 4; ++j) p[j] = 0.0f;
+    }
+    for (int j = 0; j < n; ++j) {
+      float4 w = simd_shuffle(p, ushort(j));
+      total += w.x;
+      total += w.y;
+      total += w.z;
+      total += w.w;
+    }
+  }
+  for (int i = lane; i < blocks; i += 32) {
+    float4 s = args.scores.Read(x, y, i, 0);
+    float4 p = infinite ? select(float4(0.0f), float4(1.0f), s == peak) : exp(s - peak);
+    if (i == blocks - 1)
+      for (int j = keys - (blocks - 1) * 4; j < 4; ++j) p[j] = 0.0f;
+    args.output.Write(p / total, x, y, i, 0);
+  }
+}
+"#;
+    // SAFETY: one complete SIMD group per head and query. Every lane
+    // addresses a distinct in-bounds vector, including the padded tail.
+    let output = unsafe {
+        builder.shader(
+            source,
+            &[(c"scores", &scores)],
+            &[(c"output", Tensor::new(shape, Scalar::F32)?)],
+            Some([32, queries as u32, heads as u32]),
+            Some([32, 1, 1]),
+        )?
+    };
+    Ok(output[0].clone())
+}
+
 pub(crate) fn softmax_with_bound<B: AttentionBuilder>(
     builder: &mut B,
     scores: B::Port,
