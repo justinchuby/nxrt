@@ -3,7 +3,7 @@ use super::{ClipDefinition, ClipModel, VisionProjector, bad, resolve_complete_pa
 use crate::{
     Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
-    functional::{WeightOrientation, linear},
+    functional::{SdpaLayout, SdpaOptions, WeightOrientation, linear, sdpa},
     nn::{LayerNorm, Linear, Mlp, read_parameter, split_last},
 };
 use nxrt_ir::{DataType, Graph};
@@ -60,7 +60,12 @@ impl ProbePool {
         })
     }
 
-    fn encode(&self, op: &mut OpBuilder<'_>, tokens: &Value) -> Result<Value> {
+    pub(super) fn encode(
+        &self,
+        op: &mut OpBuilder<'_>,
+        tokens: &Value,
+        visibility: Option<&Value>,
+    ) -> Result<Value> {
         let width = self.hidden as i64;
         let weight = read_parameter(op, &self.qkv_weight, FLOAT)?;
         let bias = read_parameter(op, &self.qkv_bias, FLOAT)?;
@@ -96,7 +101,21 @@ impl ProbePool {
         let shape = op.shape(&prefix)?;
         let q = op.onnx("Expand", &[(&q).into(), (&shape).into()], &[])?;
         let q = op.reshape_to(&q, &[-1, 1, width])?;
-        let context = op.packed_attention(&q, &k, &v, self.heads, None)?;
+        let context = sdpa(
+            op,
+            &q,
+            &k,
+            &v,
+            SdpaOptions {
+                layout: SdpaLayout::Packed {
+                    query_heads: self.heads,
+                    kv_heads: self.heads,
+                },
+                mask: visibility,
+                scale: None,
+                right_aligned_causal: None,
+            },
+        )?;
         let residual = self.out.forward(op, context)?;
         let normalized = self.norm.forward(op, residual.clone())?;
         let update = self.mlp.forward(op, normalized)?;
@@ -181,7 +200,7 @@ impl ProbeVisionTower {
         let pooled = self
             .pooler
             .as_ref()
-            .map(|pool| pool.encode(&mut op, &hidden))
+            .map(|pool| pool.encode(&mut op, &hidden, None))
             .transpose()?;
         Ok((hidden, pooled))
     }

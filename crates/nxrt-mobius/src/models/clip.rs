@@ -6,6 +6,7 @@
 //! or decoder ABI live here. Quantized (`pkg.gguf`) and floating weights both lower
 //! cleanly through `nn::Linear`.
 pub mod contrastive;
+pub mod packed_patches;
 pub mod pooled;
 pub mod probe;
 

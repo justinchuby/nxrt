@@ -463,43 +463,60 @@ impl VisionProfile {
         if !self.config.vision_use_head {
             return Ok(None);
         }
-        let hidden = self.config.hidden_size;
-        let mlp = self.config.intermediate_size;
-        let mut parameter = |role: &str, shape: &[usize]| {
-            roles.take_parameter(&format!("{prefix}head.{role}"), shape)
-        };
-        let probe = parameter("probe", &[1, 1, hidden])?;
-        let weight = parameter("attention.in_proj_weight", &[3 * hidden, hidden])?;
-        let bias = parameter("attention.in_proj_bias", &[3 * hidden])?;
-        let out = Linear::new(
-            parameter("attention.out_proj.weight", &[hidden, hidden])?,
-            Some(parameter("attention.out_proj.bias", &[hidden])?),
-            FLOAT,
-        )?;
-        let norm = LayerNorm::new(
-            parameter("layernorm.weight", &[hidden])?,
-            Some(parameter("layernorm.bias", &[hidden])?),
-            self.config.layer_norm_eps,
-            FLOAT,
-        )?;
-        let expand = Linear::new(
-            parameter("mlp.fc1.weight", &[mlp, hidden])?,
-            Some(parameter("mlp.fc1.bias", &[mlp])?),
-            FLOAT,
-        )?;
-        let contract = Linear::new(
-            parameter("mlp.fc2.weight", &[hidden, mlp])?,
-            Some(parameter("mlp.fc2.bias", &[hidden])?),
-            FLOAT,
-        )?;
-        Ok(Some(ProbePool::new(
-            probe,
-            weight,
-            bias,
-            out,
-            norm,
-            Mlp::new(expand, contract, self.activation)?,
+        Ok(Some(bind_probe_pooler(
+            roles,
+            prefix,
+            self.config.hidden_size,
+            self.config.intermediate_size,
             self.config.num_attention_heads,
+            self.config.layer_norm_eps,
+            self.activation,
         )?))
     }
+}
+
+pub(super) fn bind_probe_pooler(
+    roles: &mut Roles<'_>,
+    prefix: &str,
+    hidden: usize,
+    mlp: usize,
+    heads: usize,
+    epsilon: f32,
+    activation: Activation,
+) -> Result<ProbePool> {
+    let mut parameter =
+        |role: &str, shape: &[usize]| roles.take_parameter(&format!("{prefix}head.{role}"), shape);
+    let probe = parameter("probe", &[1, 1, hidden])?;
+    let weight = parameter("attention.in_proj_weight", &[3 * hidden, hidden])?;
+    let bias = parameter("attention.in_proj_bias", &[3 * hidden])?;
+    let out = Linear::new(
+        parameter("attention.out_proj.weight", &[hidden, hidden])?,
+        Some(parameter("attention.out_proj.bias", &[hidden])?),
+        FLOAT,
+    )?;
+    let norm = LayerNorm::new(
+        parameter("layernorm.weight", &[hidden])?,
+        Some(parameter("layernorm.bias", &[hidden])?),
+        epsilon,
+        FLOAT,
+    )?;
+    let expand = Linear::new(
+        parameter("mlp.fc1.weight", &[mlp, hidden])?,
+        Some(parameter("mlp.fc1.bias", &[mlp])?),
+        FLOAT,
+    )?;
+    let contract = Linear::new(
+        parameter("mlp.fc2.weight", &[hidden, mlp])?,
+        Some(parameter("mlp.fc2.bias", &[hidden])?),
+        FLOAT,
+    )?;
+    Ok(ProbePool::new(
+        probe,
+        weight,
+        bias,
+        out,
+        norm,
+        Mlp::new(expand, contract, activation)?,
+        heads,
+    )?)
 }

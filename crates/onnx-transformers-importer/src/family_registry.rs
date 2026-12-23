@@ -12,7 +12,7 @@ use crate::{
     vision::{
         PreparedVision, VisionKind, beit, clip_vision, convnext, dinov2, dinov3_vit, efficientnet,
         levit, mobilenet, mobilevit, poolformer, qwen2_vl_tower, regnet, resnet, segformer,
-        siglip_vision, swin, vit,
+        siglip_vision, siglip2_vision, swin, vit,
     },
     waveform, whisper,
 };
@@ -177,6 +177,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     siglip_vision::REGISTRATION,
     siglip_text::SIGLIP2_PAIRED,
     siglip_text::SIGLIP2_TEXT,
+    siglip2_vision::REGISTRATION,
     squeezebert::REGISTRATION,
     swin::REGISTRATION,
     FamilyRegistration::new("t5").with_encoder_decoder(t5::prepare),
