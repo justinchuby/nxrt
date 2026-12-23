@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Expose proven input constraints and concrete successor geometry from the same KV plan used for dispatch. Keep the admitted graph paired with its plan until lowering.
 - Own state schemas, plan-local version dependencies, structural proofs, binding checks and exact tensor decomposition. Keep provider and lifetime policy out.
 - Typed graph input and output declarations shared by ingress and execution adapters. Keep port interpretation with the caller.
 - Typed operands and fixed payload order for the private `SampleLogits` operator. Sampling policy and random number generation stay with the caller.

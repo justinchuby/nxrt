@@ -52,9 +52,75 @@ Delivery order and acceptance gates
 
 The initial native profile covers bounded FP32 append and attention. Its
 schema, [Mobius authoring](MOBIUS_MODELING.md#authoring-native-kv), shared
-plan, CPU page dispatch and tensor lowering are available. General named
-invocation, managed package bindings and migration of existing tensor model
-families are separate delivery steps.
+plan, [raw invocation](#named-invocation-without-a-manifest), CPU page dispatch
+and tensor lowering are available. Managed packages and migration of
+existing tensor model families are separate delivery steps.
+
+## Named invocation without a manifest
+
+A caller that owns the loop supplies one `KvOwner` per native input.
+Use the same authority for the same logical resource in compatible
+sessions. Giving two owners the same dimensions or the same allocator
+does not authorize handoff. Cloning an owner grants compatibility but
+does not give anyone a live value. Only the caller chooses which version
+to supply next.
+
+```rust
+// The graph and its external weights come from the ordinary ONNX loader.
+// providers is a caller-selected ExecutionProviderOrder.
+let owner = KvOwner::dense(4096.try_into()?);
+let mut session = InvocationSession::new(
+    graph, weights, providers, &[("history", owner.clone())],
+)?;
+let initial = session.empty("history")?;
+let first = session.invoke(&prompt, &[("history", &initial)])?;
+let prefix = first.state("next")?.clone();
+drop(first);
+let a = session.invoke(&left, &[("history", &prefix)])?;
+let b = session.invoke(&right, &[("history", &prefix)])?;
+let context = a.tensor("context")?;
+let [k, v] = b.state("next")?.export()?;
+```
+
+Use `inputs()` and `outputs()` to inspect original names and types. For
+KVCache, inspect the qualified opaque type, caller limit and inferred
+logical dimensions. `requirements.empty_history()` reports when a complete
+empty value can be requested from the graph facts alone. Supply missing
+facts with `empty_with` or pass an explicit FP32 pair to `initial`. A
+direct reader of an input needs a nonempty history. A read-only call
+returns ordinary outputs without a dummy successor. `StateValue` pins
+the backing after its producer is gone. `export` returns independent
+Host tensors. No version is published by `invoke`.
+
+```text
+     typed bindings + caller-owned retained history
+                           |
+             original plan checks shapes, capacity,
+                 masks and each successor length
+                    /                   \
+       claimed single row            tensor provider
+         private page fork       map opaque ports to K,V
+          shared readers           execute and import
+                    \                   /
+                named outputs and immutable versions
+```
+
+For page-backed execution use `KvOwner::with_store(limit, store)` with
+an `Arc<PagedKvStore>`. The adapter currently supports a single layer
+and batch one with FP32 rows. A complete compatible claim uses the
+existing EP row compiler. It appends into a private fork, without
+exporting the parent. For dynamic graphs the first wider call builds
+and caches a tensor projection. A later single row can still take the
+direct path. `row_provider()` and `has_tensor_projection()` distinguish
+these capabilities. A declined claim, an uncovered graph or an explicit
+dense owner uses tensor execution. This can materialize full histories.
+A failed dispatch or allocation returns an error and drops the candidate.
+It cannot trigger another execution or change a retained value.
+
+The [executable examples](../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs)
+cover different session lifetimes, paged forks, a tensor-only provider,
+alternating dynamic chunk sizes, nonzero read-only inputs and page limits.
+Ordinary tensor-only applications continue using `InferenceSession::run`.
 
 ## Version semantics
 

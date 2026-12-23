@@ -111,6 +111,8 @@ fn closed_proof_never_skips_an_export_or_assumes_port_order() -> anyhow::Result<
     Ok(())
 }
 
+#[path = "state_kv_pages/invoke.rs"]
+mod invoke;
 #[path = "state_kv_pages/native.rs"]
 mod native;
 
