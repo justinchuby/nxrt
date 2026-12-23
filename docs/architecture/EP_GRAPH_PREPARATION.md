@@ -298,7 +298,9 @@ as IR with its original weights. The compiler checks the tensor ports and
 private graph bodies when deciding whether to offer the root; the session
 only chooses when to request a whole program. The whole source can contain
 disconnected components; ordinary mixed-region discovery still partitions them
-separately. Symbolic dimensions, initializer defaults, tensor
+separately. The offer describes node-produced ports, while the root can also
+return caller inputs and initializers in their original output order.
+Symbolic dimensions, initializer defaults, tensor
 control flow, and portable state for top-level or nested random streams
 remain part of the session interface. Straight-line roots can resolve unknown
 tensor ranks from the current invocation; roots with nested bodies still

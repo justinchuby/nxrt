@@ -740,6 +740,21 @@ impl NativeGraphCompiler {
         if graph.nodes().is_empty() || graph.outputs().is_empty() {
             return Err("a whole Host program needs source nodes and a public output".into());
         }
+        let mut has_computed_output = false;
+        for &id in graph.outputs() {
+            let value = graph.value(id);
+            if value.producer().is_some() {
+                has_computed_output = true;
+            } else if !value.is_graph_input() && !graph.is_initializer(id) {
+                return Err(format!(
+                    "root Host output {:?} ({id:?}) has no producer; return a computed value, graph input, or initializer",
+                    value.name,
+                ));
+            }
+        }
+        if !has_computed_output {
+            return Err("a whole Host region needs at least one node-produced output".into());
+        }
         let flat_root = graph.subgraphs().is_empty();
         if !flat_root
             && let Some(&id) = graph

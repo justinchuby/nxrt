@@ -1028,13 +1028,15 @@ fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
     split.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![neg]));
     split.add_output(neg);
     let mut forwarding = graph.clone();
-    forwarding.add_output(x);
+    let constant = forwarding.create_named_value("constant", DataType::Float32, static_shape([1]));
+    forwarding.set_initializer(constant, inline_f32(&[1], &[11.]));
+    forwarding.set_outputs(vec![x, sum, weight, constant]);
 
     let short = Tensor::from_f32(&[2], &[0., 1.]).unwrap();
     let long = Tensor::from_f32(&[3], &[4., 5., 6.]).unwrap();
     let override_weight = Tensor::from_f32(&[3], &[1., 10., 100.]).unwrap();
     let cpu_builder = || crate::InferenceSession::builder().device(crate::DevicePreference::Cpu);
-    for (graph, adopts_root) in [(graph, true), (split, true), (forwarding, false)] {
+    for (graph, forwards) in [(graph, false), (split, false), (forwarding, true)] {
         let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
         let weights = Arc::new(nxrt_loader::WeightStore::new());
         let bound = cpu_builder()
@@ -1043,15 +1045,12 @@ fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
             .unwrap();
         assert!(Arc::ptr_eq(bound.initializer_store(), &weights));
         let modes = [
-            (
-                crate::InferenceSession::from_graph(graph).unwrap(),
-                adopts_root,
-            ),
+            (crate::InferenceSession::from_graph(graph).unwrap(), true),
             (
                 cpu_builder().model_bytes(bytes.clone()).build().unwrap(),
-                adopts_root,
+                true,
             ),
-            (bound, adopts_root),
+            (bound, true),
             (
                 cpu_builder()
                     .model_bytes(bytes)
@@ -1063,21 +1062,22 @@ fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
         ];
         for (mut session, expected_root) in modes {
             assert_eq!(session.exec.adopted_native_host_program(), expected_root);
-            assert_eq!(
-                session.run(&[("x", &short)]).unwrap()[0].to_vec_f32(),
-                [2., 4.]
-            );
-            assert_eq!(
-                session
-                    .run(&[("x", &long), ("weight", &override_weight)])
-                    .unwrap()[0]
-                    .to_vec_f32(),
-                [5., 15., 106.]
-            );
-            assert_eq!(
-                session.run(&[("x", &short)]).unwrap()[0].to_vec_f32(),
-                [2., 4.]
-            );
+            let defaults = [("x", &short)];
+            let overridden = [("x", &long), ("weight", &override_weight)];
+            for (inputs, expected_sum, expected_weight) in [
+                (defaults.as_slice(), &[2., 4.][..], &[2., 3.][..]),
+                (overridden.as_slice(), &[5., 15., 106.], &[1., 10., 100.]),
+                (defaults.as_slice(), &[2., 4.], &[2., 3.]),
+            ] {
+                let outputs = session.run(inputs).unwrap();
+                assert_eq!(outputs[usize::from(forwards)].to_vec_f32(), expected_sum,);
+                if forwards {
+                    assert_eq!(outputs.len(), 4);
+                    assert_eq!(outputs[0].to_vec_f32(), inputs[0].1.to_vec_f32());
+                    assert_eq!(outputs[2].to_vec_f32(), expected_weight);
+                    assert_eq!(outputs[3].to_vec_f32(), [11.]);
+                }
+            }
         }
     }
 }
