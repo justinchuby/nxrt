@@ -10,7 +10,7 @@ pub(crate) const SMALL_GROUP_ROWS: i32 = 4;
 
 enum RoutingValues {
     ValidatedHost(Vec<i64>),
-    ProvenDevice { rows_per_expert_bound: i32 },
+    ProvenDevice,
 }
 
 pub(crate) struct Routing {
@@ -19,7 +19,7 @@ pub(crate) struct Routing {
     pub selections: i32,
 }
 
-pub(crate) fn device_decode_geometry(m: i32, slots: i32, n: i32, k_contiguous: bool) -> bool {
+pub(crate) fn device_matvec_geometry(m: i32, slots: i32, n: i32, k_contiguous: bool) -> bool {
     m > 0
         && slots > 0
         && n > 0
@@ -31,25 +31,13 @@ pub(crate) fn device_decode_geometry(m: i32, slots: i32, n: i32, k_contiguous: b
 }
 
 impl Routing {
-    /// Caller retains local TopK provenance, verifies its live expert extent, and bounds
-    /// expert multiplicity by the product of the TopK input's non-selection dimensions.
-    pub(crate) fn proven_device(
-        indices: mlx::mlx_array,
-        selections: i32,
-        rows_per_expert_bound: i32,
-    ) -> Self {
+    /// Caller verified local TopK provenance, live expert extent and vector grid.
+    pub(crate) fn proven_device(indices: mlx::mlx_array, selections: i32) -> Self {
         Self {
             indices,
             selections,
-            values: RoutingValues::ProvenDevice {
-                rows_per_expert_bound,
-            },
+            values: RoutingValues::ProvenDevice,
         }
-    }
-
-    fn device_proven(&self) -> bool {
-        matches!(self.values, RoutingValues::ProvenDevice { rows_per_expert_bound }
-            if (1..=SMALL_GROUP_ROWS).contains(&rows_per_expert_bound))
     }
 }
 
@@ -191,9 +179,11 @@ impl Matmul<'_> {
             ("GROUPED", i32::from(self.routing.is_some())),
             ("K_CONTIGUOUS", i32::from(self.k_contiguous)),
         ];
-        let device_decode = self.routing.is_some_and(|r| r.device_proven());
+        let device_routes = self
+            .routing
+            .is_some_and(|r| matches!(r.values, RoutingValues::ProvenDevice));
         let vector = self.k_contiguous
-            && (routes <= SMALL_GROUP_ROWS || device_decode)
+            && (routes <= SMALL_GROUP_ROWS || device_routes)
             && total.checked_mul(32).is_some();
         let (grid, group, name, source, kind) = if vector {
             let indices = self

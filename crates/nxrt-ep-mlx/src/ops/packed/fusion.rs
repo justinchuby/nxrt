@@ -326,16 +326,13 @@ struct DeviceRouteProof {
     proof: nxrt_ir::index_provenance::TopKIndexProof,
 }
 impl DeviceRouteProof {
-    fn decode_rows(&self, shape: &[i32], experts: i32) -> Option<i32> {
+    fn rows_per_expert_bound(&self, shape: &[i32], experts: i32) -> Option<i32> {
         let rows = self
             .proof
             .rows_per_index(shape, usize::try_from(experts).ok()?)
             .ok()?
             .get();
-        let rows = i32::try_from(rows).ok()?;
-        (1..=fused::SMALL_GROUP_ROWS)
-            .contains(&rows)
-            .then_some(rows)
+        i32::try_from(rows).ok()
     }
 }
 fn device_route_proof(input: &TensorRef, routing: &RoutingGraph) -> Option<DeviceRouteProof> {
@@ -1299,17 +1296,22 @@ fn product(
     } else {
         None
     };
-    let device_route = if grouped && pattern.k_contiguous(k, n, trans_b) && gpu::is_gpu(ctx)? {
-        if let Some(proof) = &pattern.device_routes {
-            let scores = ctx.resolve(&proof.scores)?;
-            proof.decode_rows(&ctx.shape_of(scores), pattern.shape[0])
-        } else {
-            None
-        }
+    let device_route = if grouped
+        && let Some(proof) = &pattern.device_routes
+        && pattern.k_contiguous(k, n, trans_b)
+        && gpu::is_gpu(ctx)?
+    {
+        let scores = ctx.resolve(&proof.scores)?;
+        // Eager prefill batches many rows per expert on the host. A shape-keyed
+        // trace can instead read one live TopK ID per route in the vector kernel,
+        // independent of how many other rows select the same expert.
+        proof
+            .rows_per_expert_bound(&ctx.shape_of(scores), pattern.shape[0])
+            .is_some_and(|rows| ctx.shape_keyed_compile() || rows <= fused::SMALL_GROUP_ROWS)
     } else {
-        None
+        false
     };
-    let routing = if let Some(rows_per_expert_bound) = device_route {
+    let routing = if device_route {
         let indices = ctx.resolve(&node.inputs[2])?;
         let shape = ctx.shape_of(indices);
         if !matches!(
@@ -1326,12 +1328,8 @@ fn product(
             bias.map(|b| wide(&ctx.shape_of(b))).as_deref(),
             None,
         )?;
-        if fused::device_decode_geometry(m, shape[1], n, true) {
-            Some(Routing::proven_device(
-                ctx.contiguous(indices)?,
-                shape[1],
-                rows_per_expert_bound,
-            ))
+        if fused::device_matvec_geometry(m, shape[1], n, true) {
+            Some(Routing::proven_device(ctx.contiguous(indices)?, shape[1]))
         } else {
             Some(routing(ctx, node, &xs, &[pattern.shape[0], k, n], bias)?)
         }
@@ -1545,9 +1543,9 @@ mod certification_tests {
             .collect();
         let proof = device_route_proof(&reference("t"), &RoutingGraph::new(&producers)).unwrap();
         assert_eq!(proof.scores.name, "scores");
-        assert_eq!(proof.decode_rows(&[1, 3], 3), Some(1));
-        assert_eq!(proof.decode_rows(&[1, 4], 3), None);
-        assert_eq!(proof.decode_rows(&[], 3), None);
+        assert_eq!(proof.rows_per_expert_bound(&[1, 3], 3), Some(1));
+        assert_eq!(proof.rows_per_expert_bound(&[1, 4], 3), None);
+        assert_eq!(proof.rows_per_expert_bound(&[], 3), None);
         assert!(device_route_proof(&reference("values"), &RoutingGraph::new(&producers)).is_none());
         assert!(
             device_route_proof(&reference("outside"), &RoutingGraph::new(&producers)).is_none()
@@ -1582,14 +1580,14 @@ mod certification_tests {
             device_route_proof(&reference("indices"), &RoutingGraph::new(&producers)).unwrap()
         };
         let positive = axis_proof(1);
-        assert_eq!(positive.decode_rows(&[2, 3, 2], 3), Some(4));
-        assert_eq!(positive.decode_rows(&[2], 3), None);
-        assert_eq!(positive.decode_rows(&[2, 3, 3], 3), None); // large R retains tiled routing
-        assert_eq!(positive.decode_rows(&[i32::MAX, 3, 2], 3), None); // product overflow
-        assert_eq!(positive.decode_rows(&[0, 3, 2], 3), None);
-        assert_eq!(positive.decode_rows(&[-1, 3, 2], 3), None);
+        assert_eq!(positive.rows_per_expert_bound(&[2, 3, 2], 3), Some(4));
+        assert_eq!(positive.rows_per_expert_bound(&[2], 3), None);
+        assert_eq!(positive.rows_per_expert_bound(&[2, 3, 3], 3), Some(6));
+        assert_eq!(positive.rows_per_expert_bound(&[i32::MAX, 3, 2], 3), None); // product overflow
+        assert_eq!(positive.rows_per_expert_bound(&[0, 3, 2], 3), None);
+        assert_eq!(positive.rows_per_expert_bound(&[-1, 3, 2], 3), None);
         let invalid_axis = axis_proof(i64::MIN);
-        assert_eq!(invalid_axis.decode_rows(&[1, 3], 3), None);
+        assert_eq!(invalid_axis.rows_per_expert_bound(&[1, 3], 3), None);
     }
 
     #[test]
@@ -1655,9 +1653,9 @@ mod certification_tests {
             device_route_proof(&reference("routes"), &RoutingGraph::new(&producers))
         };
         let proof = prove(&reflected).unwrap();
-        assert_eq!(proof.decode_rows(&[2, 3], 3), Some(2));
-        assert_eq!(proof.decode_rows(&[2, 4], 4), None);
-        assert_eq!(proof.decode_rows(&[5, 3], 3), None);
+        assert_eq!(proof.rows_per_expert_bound(&[2, 3], 3), Some(2));
+        assert_eq!(proof.rows_per_expert_bound(&[2, 4], 4), None);
+        assert_eq!(proof.rows_per_expert_bound(&[5, 3], 3), Some(5));
         let mut overridable = reflected.clone();
         overridable.inputs[0].source = Src::CtxInput;
         assert!(prove(&overridable).is_none());
@@ -1775,13 +1773,13 @@ mod certification_tests {
     }
 
     #[test]
-    fn device_decode_geometry_uses_rows_layout_and_checked_grid_not_slot_threshold() {
+    fn device_matvec_geometry_uses_rows_layout_and_checked_grid_not_slot_threshold() {
         for slots in [1, 3, 8, 17] {
-            assert!(fused::device_decode_geometry(1, slots, 256, true));
+            assert!(fused::device_matvec_geometry(1, slots, 256, true));
         }
-        assert!(fused::device_decode_geometry(4, 8, 256, true));
-        assert!(fused::device_decode_geometry(8, 1, 256, true));
-        assert!(fused::device_decode_geometry(24, 1, 256, true));
+        assert!(fused::device_matvec_geometry(4, 8, 256, true));
+        assert!(fused::device_matvec_geometry(8, 1, 256, true));
+        assert!(fused::device_matvec_geometry(24, 1, 256, true));
         for (m, s, n, contiguous) in [
             (0, 8, 256, true),
             (1, 0, 256, true),
@@ -1789,7 +1787,7 @@ mod certification_tests {
             (1, 8, 256, false),
             (4, i32::MAX, 256, true),
         ] {
-            assert!(!fused::device_decode_geometry(m, s, n, contiguous));
+            assert!(!fused::device_matvec_geometry(m, s, n, contiguous));
         }
     }
 
@@ -2185,8 +2183,6 @@ mod certification_tests {
         let stream = Stream::new_default_gpu();
         let mut plan = crate::engine::Plan::new(Vec::new());
         let mut previous = Vec::new();
-        let mut deferred_shapes = std::collections::HashSet::new();
-        let mut packed_family_ready = false;
         for (step, &rows) in shapes.iter().enumerate() {
             // Fresh Compute arrays with the same retained executable cache.
             let mut ctx = TranslationContext::new(
@@ -2196,9 +2192,7 @@ mod certification_tests {
                 stream.as_raw(),
                 &crate::resources::OperationResources::UNMANAGED,
             );
-            if !grouped || rows <= fused::SMALL_GROUP_ROWS {
-                ctx.set_general_trace(); // Supported paths cannot read Host payload/routes.
-            }
+            ctx.set_general_trace(); // No Host reads of the packed payload or live routes.
             let packed = ctx.keep(Array::from_data(
                 bytes.as_ptr().cast(),
                 &[bytes.len() as i32],
@@ -2235,9 +2229,7 @@ mod certification_tests {
             if retrace_steps.contains(&step) {
                 assert_eq!(
                     witness,
-                    if grouped && rows > fused::SMALL_GROUP_ROWS {
-                        Some(KernelKind::Tiled)
-                    } else if force_dense_fallback && rows > 4 {
+                    if force_dense_fallback && rows > 4 {
                         None
                     } else {
                         Some(KernelKind::Matvec)
@@ -2246,33 +2238,11 @@ mod certification_tests {
                 );
                 assert!(counts.iter().sum::<u64>() > previous.iter().sum::<u64>());
             } else {
-                assert_eq!(
-                    witness,
-                    if grouped && rows > fused::SMALL_GROUP_ROWS {
-                        Some(KernelKind::Tiled)
-                    } else {
-                        None
-                    },
-                    "cached traceable shapes replay compiled packed ops; deferred Host-route shapes remain eager"
-                );
-                assert_eq!(
-                    counts, previous,
-                    "S3 -> S1 -> S3 must reuse S3's exact grid specialization"
-                );
+                assert_eq!(witness, None, "cache hits must replay the compiled kernel");
+                assert_eq!(counts, previous, "reuse the exact grid for S={rows}");
             }
             previous = counts;
-            if grouped && rows > fused::SMALL_GROUP_ROWS {
-                if deferred_shapes.insert(rows) {
-                    packed_family_ready = false;
-                }
-            } else {
-                packed_family_ready = true;
-            }
-            assert_eq!(
-                schedule.packed_native_families(),
-                usize::from(packed_family_ready),
-                "new Host-data failures must destroy only their native family; repeated known rejection must preserve the usable decode family"
-            );
+            assert_eq!(schedule.packed_native_families(), 1);
             let y = ctx.resolve(&reference("result")).unwrap();
             let decoded_shape = if grouped {
                 vec![experts, n, k]
@@ -2296,7 +2266,7 @@ mod certification_tests {
             for row in 0..rows {
                 for slot in 0..selections {
                     let expert = if grouped {
-                        (experts - 1 - slot - row - step as i32 + 2 * experts) % experts
+                        (experts - 1 - slot - row - step as i32).rem_euclid(experts)
                     } else {
                         0
                     };
@@ -2487,8 +2457,13 @@ mod certification_tests {
     }
 
     #[test]
-    fn regional_packed_host_prefill_defers_only_its_signature_and_decode_still_captures_on_gpu() {
-        captured_shape_sequence(true, false, &[5, 1, 5, 1, 6, 1, 1], &[0, 1, 4, 5]);
+    fn regional_packed_prefill_keeps_routes_on_device_and_reuses_decode_on_gpu() {
+        captured_shape_sequence(
+            true,
+            false,
+            &[5, 1, 5, 1, 4, 1, 33, 5, 33, 1],
+            &[0, 1, 4, 6],
+        );
     }
 
     #[test]
@@ -2532,10 +2507,10 @@ mod certification_tests {
     }
 
     #[test]
-    fn regional_packed_private_scores_and_fallback_match_scalar_on_gpu() {
+    fn regional_packed_private_scores_match_scalar_across_matvec_and_prefill_on_gpu() {
         device_routed_topk_case(2, false, true, true);
         device_routed_topk_case(3, true, true, true);
-        device_routed_topk_case(5, true, false, true);
+        device_routed_topk_case(5, true, true, true);
     }
 
     #[test]

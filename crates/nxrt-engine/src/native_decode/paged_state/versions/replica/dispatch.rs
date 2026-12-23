@@ -2,7 +2,7 @@
 //! execution provider. Only the store stages writes. One read program runs
 //! once per reader, against the same frozen batch of tentative successors.
 use super::super::super::{Candidate, geometry};
-use super::super::PendingPagedStep;
+use super::super::{PendingPagedChunk, PendingPagedStep};
 use super::bound::BoundPools;
 use super::{PagedHistory, PagedKvStore, PagedReplica, ReplicaLayout, ReplicaWrites};
 use anyhow::{Context, Result, ensure};
@@ -18,7 +18,7 @@ use nxrt_session::{
 };
 use std::{num::NonZeroUsize, sync::Arc};
 
-/// Explicit synchronous placement for one KV pair and one step per lineage.
+/// Explicit synchronous placement for one KV pair and a fixed total query count.
 /// The reader owns reusable scratch and replica slots, never a committed head.
 pub struct ReplicaRowSession {
     region: KvRowRegion,
@@ -87,7 +87,7 @@ impl PagedKvStore {
     ) -> Result<ReplicaRowSession> {
         ensure!(
             layout.queries == layout.batch,
-            "paged row dispatch needs one query position per member, set queries equal to batch"
+            "paged row dispatch needs one table row per query, set batch and queries to the total token count"
         );
         let (layer, size) = {
             let mut loan = self.borrow()?;
@@ -184,63 +184,89 @@ impl ReplicaRowSession {
         &mut self,
         batch: Vec<(WriteTicket<PagedHistory>, KvRowInputs<'_>)>,
     ) -> Result<(Vec<PendingPagedStep>, ReplicaWrites)> {
-        let layout = self.reader.layout;
-        ensure!(
-            batch.len() == layout.batch,
-            "paged row batch has {} members, supply exactly {}",
-            batch.len(),
-            layout.batch
-        );
+        let (chunks, writes) =
+            self.stage_chunks(batch.into_iter().map(|(ticket, row)| (ticket, [row])))?;
+        let steps = chunks
+            .into_iter()
+            .map(|mut chunk| PendingPagedStep {
+                ticket: chunk.ticket,
+                next: chunk.next,
+                contexts: chunk.contexts.pop().expect("one row per step"),
+                bytes_read: chunk.bytes_read,
+            })
+            .collect();
+        Ok((steps, writes))
+    }
+
+    /// Stage independent, nonempty chunks in input order. The total number
+    /// of ready query rows must equal the compiled batch size. Each lineage
+    /// gets one private fork and can publish a different leading cut.
+    pub fn stage_chunks<'a, T: AsRef<[KvRowInputs<'a>]>>(
+        &mut self,
+        batch: impl IntoIterator<Item = (WriteTicket<PagedHistory>, T)>,
+    ) -> Result<(Vec<PendingPagedChunk>, ReplicaWrites)> {
+        let total = self.reader.layout.queries;
         let store = PagedKvStore(self.reader.store.upgrade().ok_or(StateConflict::Foreign)?);
         let mut loan = store.borrow()?;
         let cache = loan.cache();
-        let layer = geometry(cache)?;
         let capacity = self.reader.mask.shape[3];
-        let mut rows = Vec::with_capacity(batch.len());
-        // Check all bindings before reserving even the first private page.
-        for (index, (ticket, inputs)) in batch.iter().enumerate() {
+        let mut rows = Vec::new();
+        let mut members = Vec::new();
+        // Validate the entire workload before the first fork. Every accepted
+        // member consumes at least one of the compiled query rows.
+        for (index, (ticket, chunk)) in batch.into_iter().enumerate() {
             ticket.ensure_active()?;
             let base = ticket.base().get();
-            if !Arc::ptr_eq(&store.0, &base.store.0) {
-                return Err(StateConflict::Foreign.into());
-            }
+            let chunk = chunk.as_ref();
             ensure!(
-                base.length < capacity,
+                chunk.len() <= total - rows.len(),
+                "paged chunk {index} exceeds the {total} compiled query rows, reduce the batch"
+            );
+            ensure!(
+                chunk.len() <= capacity.saturating_sub(base.length),
                 "paged row {index} would exceed {capacity} slots, increase blocks_per_sequence before appending"
             );
-            cache.validate_attention_cut(base.sequence, base.length, 0, 0)?;
-            rows.push(
-                self.region
-                    .bind(
-                        base.length,
-                        layer.num_kv_heads,
-                        layer.key_width,
-                        layer.value_width,
-                        *inputs,
-                    )
-                    .map_err(anyhow::Error::msg)
-                    .with_context(|| {
-                        format!("bind paged row {index} at position {}", base.length)
-                    })?,
-            );
+            let start = rows.len();
+            store.bind_chunk_rows(cache, &self.region, index, base, chunk, &mut rows)?;
+            // Dense fallback can multiply a hidden future value by zero.
+            // A nonfinite suffix would then corrupt an earlier context.
+            for (offset, row) in rows[start..].iter().enumerate().skip(1) {
+                ensure!(
+                    row.step().into_iter().flatten().all(|v| v.is_finite()),
+                    "paged row {index} token {offset} contains nonfinite future KV, use sequential dispatch"
+                );
+            }
+            members.push((ticket, chunk.len()));
         }
-        let mut pending = Vec::with_capacity(batch.len());
-        for ((ticket, _), row) in batch.into_iter().zip(&rows) {
-            ticket.ensure_active()?;
-            let fork = Candidate::fork(cache, ticket.base().get().sequence, row.prefix())?;
-            let [key, value] = row.step();
+        ensure!(
+            rows.len() == total,
+            "paged batch has {} queries, supply exactly {total}",
+            rows.len()
+        );
+        let mut pending = Vec::with_capacity(members.len());
+        let mut start = 0;
+        for (ticket, count) in members {
+            let base = ticket.base().get();
+            let fork = Candidate::fork(cache, base.sequence, base.length)?;
             let child = fork.sequence();
-            fork.cache
-                .append_token_kv(child, &[LayerKv { key, value }])?;
+            for row in &rows[start..start + count] {
+                ticket.ensure_active()?;
+                let [key, value] = row.step();
+                fork.cache
+                    .append_token_kv(child, &[LayerKv { key, value }])?;
+            }
+            start += count;
             let next = PagedHistory {
                 store: store.clone(),
                 sequence: fork.commit(),
-                length: row.prefix() + 1,
+                length: base.length + count,
             };
-            pending.push(PendingPagedStep {
+            pending.push(PendingPagedChunk {
                 ticket,
                 next,
-                contexts: Vec::with_capacity(self.region.readers()),
+                contexts: (0..count)
+                    .map(|_| Vec::with_capacity(self.region.readers()))
+                    .collect(),
                 bytes_read: 0,
             });
         }
@@ -249,7 +275,9 @@ impl ReplicaRowSession {
         for step in &pending {
             step.ticket.ensure_active()?;
             ensure!(
-                step.contexts.len() == self.region.readers(),
+                step.contexts
+                    .iter()
+                    .all(|c| c.len() == self.region.readers()),
                 "incomplete paged KV outputs, check provider completion before retrying"
             );
         }
@@ -263,16 +291,21 @@ impl RowReader {
         &mut self,
         store: &PagedKvStore,
         rows: &[BoundKvRows<'_>],
-        pending: &mut [PendingPagedStep],
+        pending: &mut [PendingPagedChunk],
     ) -> Result<ReplicaWrites> {
         let query_buffer = &mut self.query;
         let mask_buffer = &mut self.mask;
         let session = &mut self.session;
         let capacity = mask_buffer.shape[3];
         let heads = rows[0].region().query_heads();
+        // Flatten queries onto the graph batch axis. Repeat only the table
+        // references. Replica placement deduplicates the physical pages.
+        // The read graph never consumes write slots or sequence cursors.
         let inputs = pending
             .iter()
-            .map(|p| p.next.replica_input(NonZeroUsize::MIN))
+            .flat_map(|p| {
+                std::iter::repeat_n(p.next.replica_input(NonZeroUsize::MIN), p.contexts.len())
+            })
             .collect::<Vec<_>>();
         enum Reader<'a> {
             Tensors(super::ReplicaView<'a>),
@@ -293,8 +326,10 @@ impl RowReader {
         for reader in 0..rows[0].queries().len() {
             let q = query_buffer.unique_host_bytes_mut()?;
             let mask = mask_buffer.unique_host_bytes_mut()?;
-            for (i, (step, row)) in pending.iter().zip(rows).enumerate() {
-                step.ticket.ensure_active()?;
+            for chunk in pending.iter() {
+                chunk.ticket.ensure_active()?;
+            }
+            for (i, row) in rows.iter().enumerate() {
                 let query = row.queries()[reader];
                 let stride = std::mem::size_of_val(query.values);
                 for (dst, x) in q[i * stride..(i + 1) * stride]
@@ -304,7 +339,7 @@ impl RowReader {
                     dst.copy_from_slice(&x.to_le_bytes());
                 }
                 let (live, padding) =
-                    mask[i * capacity..(i + 1) * capacity].split_at_mut(step.next.length);
+                    mask[i * capacity..(i + 1) * capacity].split_at_mut(row.prefix() + 1);
                 if let Some(visible) = query.visibility {
                     live.copy_from_slice(visible);
                 } else {
@@ -348,8 +383,9 @@ impl RowReader {
             );
             let bytes = context.try_as_host_bytes()?;
             let stride = rows[0].context_len() * size_of::<f32>();
-            for (step, part) in pending.iter_mut().zip(bytes.chunks_exact(stride)) {
-                step.contexts.push(nxrt_ir::read_vec_le::<f32>(part)?);
+            let outputs = pending.iter_mut().flat_map(|chunk| &mut chunk.contexts);
+            for (contexts, part) in outputs.zip(bytes.chunks_exact(stride)) {
+                contexts.push(nxrt_ir::read_vec_le::<f32>(part)?);
             }
         }
         Ok(writes)
