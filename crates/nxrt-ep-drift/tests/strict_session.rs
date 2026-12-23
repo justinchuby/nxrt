@@ -15900,29 +15900,20 @@ fn strict_narrow_add_refuses_unbounded_caller_output() -> anyhow::Result<()> {
         vec![Some(left), Some(right)],
         vec![output],
     ));
-    let error = match InferenceSession::builder()
+    let error = InferenceSession::builder()
         .model_graph(graph, Arc::new(Default::default()))
         .execution_provider(provider)
         .cpu_fallback_provider(cpu)
         .build()
-    {
-        Ok(mut session) => {
-            let bytes = vec![0; 65_536 * 2];
-            let left = Tensor::from_raw(dtype, vec![65_536, 1], &bytes)?;
-            let right = Tensor::from_raw(dtype, vec![1, 65_536], &bytes)?;
-            session
-                .run(&[("left", &left), ("right", &right)])
-                .expect_err("oversized narrow Add must not run")
-        }
-        Err(error) => error,
-    };
+        .err()
+        .context("strict Drift must refuse the unbounded Add before executing any input")?;
     assert_eq!(
         allocator.rejected.load(Ordering::Relaxed),
         0,
         "Native Session requested the oversized output before validating Add: {error:#}"
     );
     assert!(
-        format!("{error:#}").contains("GetCapability claimed no nodes"),
+        format!("{error:#}").contains("(Add); CPU fallback is disabled"),
         "{error:#}"
     );
     Ok(())

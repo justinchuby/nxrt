@@ -9,7 +9,7 @@ use nxrt_ep_api::{
     GraphKernelScope, Kernel, KernelFactory, KernelMatch, Result, TensorMut, TensorView,
     WorkspacePlanning, resources::ExecutionResources,
 };
-use nxrt_ep_ops::current_node::{CurrentNode, current_node, route};
+use nxrt_ep_ops::current_node::route;
 use nxrt_ep_ops::tensor_metadata::TensorMetadataQuery;
 use nxrt_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape};
 use nxrt_memory_api::DeviceAllocator;
@@ -1211,20 +1211,28 @@ impl ExecutionProvider for DriftProvider {
     }
 
     fn claim_graph(&self, graph: &nxrt_ir::Graph) -> Result<Vec<nxrt_ir::NodeId>> {
-        // Graph ops exist only at the current opset; legacy nodes run through
-        // the per-node path, which converts them privately.
+        // One-node conversion keeps port identities. Graph-dependent
+        // rewrites still require a fully current private region.
         let mut claims: Vec<_> = graph
             .nodes()
             .values()
             .filter(|node| {
                 let opset = graph.effective_opset(node).unwrap_or(0);
-                matches!(
-                    current_node(node, opset, self.name()),
-                    CurrentNode::Unchanged
-                ) && registry::GraphOp::resolve(graph, node, opset, || {
-                    self.backend.supports_whole_graph()
+                route(
+                    node,
+                    opset,
+                    self.name(),
+                    |current, version| {
+                        registry::GraphOp::resolve_ports(graph, current, version).is_some()
+                    },
+                    |_| false,
+                )
+                .unwrap_or_else(|| {
+                    registry::GraphOp::resolve(graph, node, opset, || {
+                        self.backend.supports_whole_graph()
+                    })
+                    .is_some()
                 })
-                .is_some()
             })
             .map(|node| node.id())
             .collect();
@@ -1303,7 +1311,18 @@ impl ExecutionProvider for DriftProvider {
             request.node,
             opset,
             self.name(),
-            |node, opset| self.get_kernel(node, shapes, opset),
+            |node, opset| {
+                if let Some(op) = registry::GraphOp::resolve_ports(request.graph, node, opset) {
+                    op.prepare(
+                        self,
+                        nxrt_ep_api::GraphKernelRequest { node, ..request },
+                        shapes,
+                        opset,
+                    )
+                } else {
+                    self.get_kernel(node, shapes, opset)
+                }
+            },
             |reason| Err(EpError::KernelFailed(reason)),
         ) {
             return kernel;
