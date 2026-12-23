@@ -3,9 +3,9 @@ use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, WaveformMask, import_data2vec_audio_checkpoint, import_hubert_checkpoint,
-    import_unispeech_checkpoint, import_unispeech_sat_checkpoint, import_wav2vec2_checkpoint,
-    import_waveform_classification_checkpoint, import_waveform_ctc_checkpoint,
-    import_waveform_xvector_checkpoint, import_wavlm_checkpoint,
+    import_sew_checkpoint, import_unispeech_checkpoint, import_unispeech_sat_checkpoint,
+    import_wav2vec2_checkpoint, import_waveform_classification_checkpoint,
+    import_waveform_ctc_checkpoint, import_waveform_xvector_checkpoint, import_wavlm_checkpoint,
 };
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
@@ -1124,6 +1124,302 @@ fn unispeech_sat_retains_the_original_specaugment_role_at_zero_mask_probability(
         panic!("zero-mask UniSpeech-SAT configs still declare the original SpecAugment tensor");
     };
     assert!(format!("{err:#}").contains("masked_spec_embed"), "{err:#}");
+}
+
+const SEW_UP: &str = "encoder.upsample.projection";
+
+fn sew_fixture(factor: usize, kernel: usize, identity: bool) -> Weights {
+    let mut w = fixture(true, kernel, true, false);
+    if identity {
+        let last = "feature_extractor.conv_layers.1";
+        let weight = w.get_mut(&format!("{last}.conv.weight")).unwrap();
+        weight.shape[0] = HIDDEN;
+        weight.values.extend([0.13, -0.07, 0.19, 0.02, -0.31, 0.27]);
+        for (name, value) in [
+            (format!("{last}.conv.bias"), -0.19),
+            (format!("{last}.layer_norm.weight"), 1.15),
+            (format!("{last}.layer_norm.bias"), 0.14),
+            ("feature_projection.layer_norm.weight".into(), 1.13),
+            ("feature_projection.layer_norm.bias".into(), 0.12),
+        ] {
+            let tensor = w.get_mut(&name).unwrap();
+            tensor.shape[0] = HIDDEN;
+            tensor.values.push(value);
+        }
+        w.remove("feature_projection.projection.weight").unwrap();
+        w.remove("feature_projection.projection.bias").unwrap();
+    }
+    sew_affine(&mut w, SEW_UP, HIDDEN * factor, HIDDEN);
+    w
+}
+
+fn sew_affine(w: &mut Weights, name: &str, output: usize, input: usize) {
+    for (suffix, shape) in [("weight", vec![output, input]), ("bias", vec![output])] {
+        let values = (0..shape.iter().product())
+            .map(|i| ((i * 13 + 19) % 31) as f32 * 0.051 - 0.53)
+            .collect();
+        w.insert(format!("{name}.{suffix}"), SourceTensor { shape, values });
+    }
+}
+
+fn sew_key(name: &str, task_head: bool) -> String {
+    if name == "layer_weights"
+        || ["lm_head.", "projector.", "classifier."]
+            .iter()
+            .any(|stem| name.starts_with(stem))
+    {
+        return name.into();
+    }
+    let name = name
+        .replace("feature_projection.layer_norm.", "layer_norm.")
+        .replace("feature_projection.projection.", "feature_projection.");
+    if task_head {
+        format!("sew.{name}")
+    } else {
+        name
+    }
+}
+
+fn sew_oracle(
+    w: &Weights,
+    samples: &[f32],
+    valid: usize,
+    factor: usize,
+    kernel: usize,
+) -> Vec<Vec<f32>> {
+    let features = stem(w, samples, true);
+    let mut x = if w.contains_key("feature_projection.projection.weight") {
+        features
+            .iter()
+            .map(|f| linear(w, "feature_projection.projection", f))
+            .collect()
+    } else {
+        features
+    };
+    for row in &mut x[valid..] {
+        row.fill(0.);
+    }
+    let position = weight_normalized_position(w, &x, kernel, false);
+    let short: Vec<_> = x
+        .chunks_exact(factor)
+        .zip(position.iter().step_by(factor))
+        .map(|(rows, pos)| {
+            let sum: Vec<_> = pos
+                .iter()
+                .enumerate()
+                .map(|(c, p)| rows.iter().map(|x| x[c]).sum::<f32>() / factor as f32 + p)
+                .collect();
+            norm(w, "encoder.layer_norm", &sum, EPS)
+        })
+        .collect();
+    let visible = valid.div_ceil(factor).min(short.len());
+    let short = scalar_attention_ffn(w, short, visible, false);
+    if w.contains_key("layer_weights") {
+        return short;
+    }
+    let mut restored: Vec<_> = short
+        .iter()
+        .flat_map(|row| {
+            linear(w, SEW_UP, row)
+                .chunks_exact(HIDDEN)
+                .map(|chunk| chunk.iter().copied().map(gelu_exact).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    restored.resize_with(x.len(), || vec![0.; HIDDEN]);
+    restored
+}
+
+#[test]
+fn sew_restores_tail_and_classifies_source_weighted_taps() {
+    let samples = 29;
+    let lengths = [17, samples];
+    let wave: Vec<_> = (0..2 * samples)
+        .map(|i| (i as f32 * 0.37).sin() + 0.3 * (i as f32 * 0.33).cos())
+        .collect();
+    let keep: Vec<i64> = lengths
+        .iter()
+        .flat_map(|&n| (0..samples).map(move |i| i64::from(i < n)))
+        .collect();
+    let input = Tensor::from_f32(&[2, samples], &wave).unwrap();
+    let mask = Tensor::from_i64(&[2, samples], &keep).unwrap();
+    for (class, factor, kernel, identity, weighted) in [
+        ("SEWModel", 3, 3, true, false),
+        ("SEWModel", 1, 4, false, false),
+        ("SEWForCTC", 2, 4, false, false),
+        ("SEWForSequenceClassification", 2, 4, false, false),
+        ("SEWForSequenceClassification", 2, 4, false, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = config(true, kernel, true);
+        cfg["model_type"] = json!("sew");
+        cfg["architectures"] = json!([class]);
+        cfg["feature_extractor_type"] = json!("Wav2Vec2FeatureExtractor");
+        cfg["squeeze_factor"] = json!(factor);
+        if identity {
+            cfg["conv_dim"][1] = json!(HIDDEN);
+        }
+        let mut w = sew_fixture(factor, kernel, identity);
+        let (base, ctc) = (class == "SEWModel", class == "SEWForCTC");
+        if ctc {
+            cfg["vocab_size"] = json!(LABELS);
+            cfg["pad_token_id"] = json!(1);
+            sew_affine(&mut w, "lm_head", LABELS, HIDDEN);
+        } else if !base {
+            cfg["classifier_proj_size"] = json!(FEATURES);
+            cfg["use_weighted_layer_sum"] = json!(weighted);
+            sew_affine(&mut w, "projector", FEATURES, HIDDEN);
+            sew_affine(&mut w, "classifier", 2, FEATURES);
+            if weighted {
+                w.insert(
+                    "layer_weights".into(),
+                    SourceTensor {
+                        shape: vec![2],
+                        values: vec![-0.4, 0.72],
+                    },
+                );
+            }
+        }
+        write_mapped_checkpoint(
+            root.path(),
+            &w,
+            &cfg,
+            |name| Some(sew_key(name, !base)),
+            &[],
+        );
+        for mode in [WaveformMask::RightPadded, WaveformMask::Unmasked] {
+            let admission = Arc::new(Admission);
+            let opts = ImportOptions::default();
+            let (graph, weights, geometry) = if base {
+                let model = import_sew_checkpoint(root.path(), admission, opts, mode)
+                    .unwrap_or_else(|e| panic!("{e:#}"));
+                (model.graph, model.weights, model.geometry)
+            } else if ctc {
+                let model = import_waveform_ctc_checkpoint(root.path(), admission, opts, mode)
+                    .unwrap_or_else(|e| panic!("{e:#}"));
+                assert_eq!((model.vocab_size, model.blank_token_id), (LABELS, 1));
+                (model.graph, model.weights, model.geometry)
+            } else {
+                let model =
+                    import_waveform_classification_checkpoint(root.path(), admission, opts, mode)
+                        .unwrap_or_else(|e| panic!("{e:#}"));
+                assert_eq!(model.num_labels, 2);
+                assert!(!model.per_frame);
+                (model.graph, model.weights, model.geometry)
+            };
+            assert_eq!(geometry.minimum_samples(2), 5 + 4 * (factor - 1));
+            assert_eq!(graph.opset_import(""), Some(29));
+            assert!(graph.nodes().values().all(|node| node.is_default_domain()));
+            let key = sew_key(&format!("{SEW_UP}.weight"), !base);
+            let init = weights.named_initializer(&key);
+            if weighted {
+                assert!(init.is_none(), "raw taps must bypass upsampling");
+            } else {
+                let w = init.unwrap();
+                assert_eq!(w.weight().dims(), [HIDDEN * factor, HIDDEN]);
+                assert!(weights.external_mmap_provenance(w.weight()).is_some());
+            }
+            let expected: Vec<_> = wave
+                .chunks_exact(samples)
+                .zip(lengths)
+                .flat_map(|(row, valid)| {
+                    let valid = geometry
+                        .frames(if mode == WaveformMask::RightPadded {
+                            valid
+                        } else {
+                            samples
+                        })
+                        .unwrap();
+                    let rows = sew_oracle(&w, row, valid, factor, kernel);
+                    if base {
+                        if !rows.len().is_multiple_of(factor) {
+                            assert_eq!(rows.last().unwrap(), &vec![0.; HIDDEN]);
+                        }
+                        rows.into_iter().flatten().collect()
+                    } else if ctc {
+                        rows.iter()
+                            .flat_map(|row| linear(&w, "lm_head", row))
+                            .collect()
+                    } else {
+                        let mut sum = [0.; FEATURES];
+                        let count = valid.min(rows.len());
+                        for row in &rows[..count] {
+                            for (a, b) in sum.iter_mut().zip(linear(&w, "projector", row)) {
+                                *a += b / count as f32;
+                            }
+                        }
+                        linear(&w, "classifier", &sum)
+                    }
+                })
+                .collect();
+            let mut feeds = vec![("input_values", &input)];
+            if mode == WaveformMask::RightPadded {
+                feeds.push(("attention_mask", &mask));
+            }
+            let f = geometry.frames(samples).unwrap();
+            let shape = if base {
+                vec![2, f, HIDDEN]
+            } else if ctc {
+                vec![2, f, LABELS]
+            } else {
+                vec![2, 2]
+            };
+            for opt in ["none", "all"] {
+                let mut session = InferenceSession::builder()
+                    .model_graph(graph.clone(), weights.clone())
+                    .device(DevicePreference::Cpu)
+                    .option("optimization", opt)
+                    .build()
+                    .unwrap();
+                assert_eq!(
+                    session.outputs()[0].name,
+                    if base { "last_hidden_state" } else { "logits" }
+                );
+                let actual = session.run(&feeds).unwrap();
+                let [output] = actual.as_slice() else {
+                    panic!("expected one SEW output")
+                };
+                assert_eq!(output.shape, shape);
+                let values = output.to_vec_f32();
+                assert_eq!(values.len(), expected.len());
+                for (i, (&a, &b)) in values.iter().zip(&expected).enumerate() {
+                    assert!(
+                        (a - b).abs() < 5e-4,
+                        "{class} {weighted} {mode:?} {opt} {i}: Native={a} scalar={b}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sew_rejects_zero_squeeze_or_missing_upsample_weights() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(true, 4, true);
+    cfg["model_type"] = json!("sew");
+    cfg["architectures"] = json!(["SEWModel"]);
+    let mut w = sew_fixture(2, 4, false);
+    w.remove(&format!("{SEW_UP}.weight")).unwrap();
+    for (factor, expected) in [(0, "squeeze_factor"), (2, SEW_UP)] {
+        cfg["squeeze_factor"] = json!(factor);
+        write_mapped_checkpoint(
+            root.path(),
+            &w,
+            &cfg,
+            |name| Some(sew_key(name, false)),
+            &[],
+        );
+        let Err(err) = import_sew_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+            WaveformMask::Unmasked,
+        ) else {
+            panic!("invalid SEW squeeze dimensions or missing original upsample must fail");
+        };
+        assert!(format!("{err:#}").contains(expected), "{err:#}");
+    }
 }
 
 fn xvector_fixture(cfg: &mut Value, family: &str, weighted: bool) -> Weights {

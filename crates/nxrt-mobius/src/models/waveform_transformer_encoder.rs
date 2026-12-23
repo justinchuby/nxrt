@@ -1,5 +1,6 @@
 //! Valid-strided waveform stem, frame projection, and a bidirectional Transformer.
 mod relative;
+mod squeeze;
 mod xvector;
 
 use crate::{
@@ -12,6 +13,7 @@ use crate::{
 use nxrt_ir::{Attribute, DataType, Graph};
 use relative::RelativeAttention;
 pub use relative::{GatedRelativePosition, RelativeGate};
+pub use squeeze::TemporalSqueeze;
 use std::collections::BTreeMap;
 pub use xvector::{TdnnLayer, XVectorHead, XVectorSampleRequirements};
 
@@ -73,8 +75,9 @@ pub struct WaveformTransformerEncoder {
     pub stem: Vec<StemConv>,
     pub stem_activation: Activation,
     pub feature_norm: Option<AffineNorm>,
-    pub feature_projection: LinearWeights,
+    pub feature_projection: Option<LinearWeights>,
     pub position: PositionEmbedding,
+    pub squeeze: Option<TemporalSqueeze>,
     pub relative_position: Option<GatedRelativePosition>,
     pub normalization: EncoderNormalization,
     pub heads: usize,
@@ -120,6 +123,7 @@ pub struct WaveformGeometry {
     receptive_field: usize,
     stride: usize,
     single_batch_min: usize,
+    encoder_min: usize,
 }
 
 impl WaveformGeometry {
@@ -134,11 +138,12 @@ impl WaveformGeometry {
 
     /// Minimum total waveform width; the batch itself must be nonempty.
     pub fn minimum_samples(self, batch: usize) -> usize {
-        if batch == 1 {
+        let stem_min = if batch == 1 {
             self.single_batch_min.max(self.receptive_field)
         } else {
             self.receptive_field
-        }
+        };
+        stem_min.max(self.encoder_min)
     }
 
     /// Compute the number of frames for a total or valid sample length.
@@ -311,7 +316,7 @@ impl WaveformTransformerEncoder {
     fn position(&self, op: &mut OpBuilder<'_>, input: &Value, width: usize) -> Result<Value> {
         match &self.position {
             PositionEmbedding::WeightNormalized(position) => {
-                self.weight_normalized_position(op, input, width, position)
+                self.weight_normalized_position(op, input, width, position, 1)
             }
             PositionEmbedding::LayerNormalizedStack {
                 layers,
@@ -337,7 +342,7 @@ impl WaveformTransformerEncoder {
                         }
                         let weight = read_parameter(op, &weight, DTYPE)?;
                         let bias = read_parameter(op, &self.parameter(&layer.bias, Some(&[width]))?, DTYPE)?;
-                        let x = Self::same_position_conv(op, &x, &weight, &bias, kernel, *groups)?;
+                        let x = Self::same_position_conv(op, &x, &weight, &bias, kernel, *groups, 1)?;
                         let x = op.transpose(&x, &[0, 2, 1])?;
                         let x = norm.forward(op, x)?;
                         let x = op.transpose(&x, &[0, 2, 1])?;
@@ -355,6 +360,7 @@ impl WaveformTransformerEncoder {
         input: &Value,
         width: usize,
         position: &PositionConv,
+        stride: i64,
     ) -> Result<Value> {
         let direction = self.parameter(&position.direction, None)?;
         let (out, kernel) = Self::conv_shape(&direction, width, position.groups)?;
@@ -376,7 +382,7 @@ impl WaveformTransformerEncoder {
         let scale = op.div(&magnitude, &l2)?;
         let weight = op.mul(&direction, &scale)?;
         let x = op.transpose(input, &[0, 2, 1])?;
-        let x = Self::same_position_conv(op, &x, &weight, &bias, kernel, position.groups)?;
+        let x = Self::same_position_conv(op, &x, &weight, &bias, kernel, position.groups, stride)?;
         let x = self.stem_activation.forward(op, x)?;
         op.transpose(&x, &[0, 2, 1])
     }
@@ -388,15 +394,17 @@ impl WaveformTransformerEncoder {
         bias: &Value,
         kernel: usize,
         groups: usize,
+        stride: i64,
     ) -> Result<Value> {
-        // Even kernels trim the final convolution row, equivalent to one less right pad.
+        // At unit stride one less right pad trims the extra even-kernel row.
+        // A squeezed encoder additionally slices to its complete pooling windows.
         conv(
             op,
             x,
             weight,
             Some(bias),
             ConvGeometry {
-                strides: &[1],
+                strides: &[stride],
                 dilations: &[1],
                 pads_begin: &[(kernel / 2) as i64],
                 pads_end: &[((kernel - 1) / 2) as i64],
@@ -512,6 +520,7 @@ impl WaveformTransformerEncoder {
             receptive_field: 1,
             stride: 1,
             single_batch_min: 1,
+            encoder_min: 1,
         };
         let (hidden, features, width, visible) = graph.ops().with_scope("waveform_encoder", |op| {
             let mut x = op.onnx("Unsqueeze", &[(&wave).into(), Input::Ints(&[1])], &[])?;
@@ -527,9 +536,9 @@ impl WaveformTransformerEncoder {
             } else {
                 features
             };
-            let projection = self.linear(&self.feature_projection)?;
-            let width = projection.output_width();
-            if projection.input_width() != channels
+            let projection = self.feature_projection.as_ref().map(|w| self.linear(w)).transpose()?;
+            let width = projection.as_ref().map_or(channels, Linear::output_width);
+            if projection.as_ref().is_some_and(|p| p.input_width() != channels)
                 || width == 0
                 || !width.is_multiple_of(self.heads)
                 || i64::try_from(width).is_err()
@@ -539,7 +548,11 @@ impl WaveformTransformerEncoder {
                     self.heads
                 )));
             }
-            let x = projection.forward(op, features.clone())?;
+            let x = if let Some(projection) = projection {
+                projection.forward(op, features.clone())?
+            } else {
+                features.clone()
+            };
             let (x, visible) = if let Some(mask) = mask.as_ref() {
                 let mask = frame_mask(op, mask, &features, geometry)?;
                 let keep = op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[2])], &[])?;
@@ -548,11 +561,17 @@ impl WaveformTransformerEncoder {
             } else {
                 (x, None)
             };
-            let keys = visible.as_ref().map(|mask| {
+            let (mut x, encoder_visible, original_length) = if let Some(squeeze) = &self.squeeze {
+                squeeze.set_minimum(&mut geometry)?;
+                let (x, keep, length) = squeeze.encode_input(self, op, &x, visible.as_ref(), width)?;
+                (x, keep, Some(length))
+            } else {
+                let position = self.position(op, &x, width)?;
+                (op.add(&x, &position)?, visible.clone(), None)
+            };
+            let keys = encoder_visible.as_ref().map(|mask| {
                 op.onnx("Unsqueeze", &[mask.into(), Input::Ints(&[1, 2])], &[])
             }).transpose()?;
-            let position = self.position(op, &x, width)?;
-            let mut x = op.add(&x, &position)?;
             if let EncoderNormalization::PostResidual { input } = &self.normalization {
                 x = self.norm(input, width)?.forward(op, x)?;
             }
@@ -582,11 +601,24 @@ impl WaveformTransformerEncoder {
                     *sum = op.add(sum, &term)?;
                 }
             }
-            if let Some(mixed) = mixed {
+            let visible = if let Some(mixed) = mixed {
                 x = mixed;
-            } else if let EncoderNormalization::PreResidual { output } = &self.normalization {
-                x = self.norm(output, width)?.forward(op, x)?;
-            }
+                if original_length.is_some() {
+                    // Raw weighted taps remain at encoder rate. The source
+                    // classification mask still compares against raw stem lengths.
+                    visible.map(|mask| squeeze::prefix_for(op, &mask, &x)).transpose()?
+                } else {
+                    visible
+                }
+            } else {
+                if let EncoderNormalization::PreResidual { output } = &self.normalization {
+                    x = self.norm(output, width)?.forward(op, x)?;
+                }
+                if let (Some(squeeze), Some(length)) = (&self.squeeze, original_length) {
+                    x = squeeze.restore(self, op, x, &length, width)?;
+                }
+                visible
+            };
             Ok((x, features, width, visible))
         })?;
         match ports.output {
