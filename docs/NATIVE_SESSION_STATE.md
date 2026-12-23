@@ -75,11 +75,26 @@ See the [100-turn and middle-edit traces](validation/state-kv/delta.md).
 
 ### Replacing or restoring a history
 
-Full replacement belongs to the generation transaction: failure or cancellation
-restores the previous committed session. Reuse requires the backend's actual
-materialized state and rewind capability. Non-addressable recurrent state can
-continue along its live prefix, but an unsupported rewind is refused rather than
-replaying arbitrary state or pretending a logical token count restored execution.
+Full replacement runs inside the generation transaction. Failure or cancellation
+restores the previous committed session. Dense KV can reuse a matching prefix
+when the backend supports the required rewind. A recurrent decoder can keep
+its live cursor for an exact continuation. A shorter token match alone cannot
+reconstruct its earlier state.
+
+Set `GenerateOptions.semantic_prefix_len` on the initial prompt and subsequent
+edits to identify a useful boundary, such as the end of stable instructions.
+The boundary must leave at least one input row for logits. On eligible Native
+Host graphs an edit can restore all state at this exact cut, even when the
+session already owns the active decoder. The package must permit reuse.
+The snapshot must match the prefix tokens, length, model, physical origin
+and conditioning. This cache skips graphs with hidden kernel progression or
+private proposer state requiring owner retention.
+
+With no recoverable cut, a supported full replacement reprocesses the
+complete prompt. A cache miss can prepare a new boundary for future turns.
+Only a committed turn publishes it. Explicit `cold_start` bypasses live
+and cached prefix reuse while preserving the requested logical input.
+An explicit session rewind still requires independent backend support.
 
 `Engine::session_position(session)` reads a `SessionPosition`, a logical token
 coordinate. It does not record token IDs, materialized KV, or an invocation

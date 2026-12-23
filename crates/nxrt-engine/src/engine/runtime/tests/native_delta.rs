@@ -484,3 +484,167 @@ fn middle_edit_recomputes_the_entire_dependent_suffix_at_the_expected_version() 
     assert_causal_state(&engine, id, &prompt, 1);
     Ok(())
 }
+
+#[test]
+fn active_recurrent_edit_restores_only_an_exact_joint_boundary() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), true)?;
+    let id = engine.create_session()?;
+    let full = |ids: &[TokenId]| {
+        let mut r = request(ids.to_vec(), SessionPromptMode::Full);
+        r.options.semantic_prefix_len = Some(3);
+        r
+    };
+    let old = [1, 2, 3, 4, 5, 6, 7];
+    let edited = [1, 2, 3, 21, 5, 6, 7];
+    let changed = [1, 2, 22, 21, 5, 6, 7];
+    let initial = engine.generate_in_session(id, full(&old))?;
+    assert_eq!(initial.prefix_cache_hit_len, 0);
+    assert_eq!(engine.native_recurrent_prefix_stats.stores, 1);
+    let original = engine.native_session.as_mut().unwrap().snapshot_past()?;
+    let version = engine.native_session_version(id)?;
+    let control = crate::GenerationControl::new();
+    let cancel = control.clone();
+    let control = control.with_checkpoint(move |point| {
+        if point == crate::GenerationBoundary::BeforeSemanticCommit {
+            assert!(cancel.cancel());
+        }
+        Ok(())
+    });
+    let err = engine
+        .generate_native_at_version(version, full(&edited), Some(control))
+        .unwrap_err();
+    assert!(err.is::<crate::GenerationCancelled>(), "{err:#}");
+    assert_eq!(engine.native_session_version(id)?, version);
+    assert_eq!(
+        engine
+            .native_session
+            .as_mut()
+            .unwrap()
+            .snapshot_past()?
+            .host_contents(),
+        original.host_contents()
+    );
+
+    let reference_dir = tempfile::tempdir()?;
+    let mut oracle = compressed_native_engine(reference_dir.path(), true)?;
+    for (ids, hit) in [(edited, 3), (changed, 0), (old, 3)] {
+        let base = engine.native_session_version(id)?;
+        let got = engine.generate_native_at_version(base, full(&ids), None)?;
+        assert_eq!(got.prefix_cache_hit_len, hit);
+        let timing = got.timings.unwrap();
+        assert_eq!(timing.cached_prompt_tokens, hit);
+        assert_eq!(timing.prompt_tokens, ids.len() - hit);
+        let session = oracle.create_session()?;
+        let fresh =
+            oracle.generate_in_session(session, request(ids.to_vec(), SessionPromptMode::Full))?;
+        assert_eq!(fresh.prefix_cache_hit_len, 0);
+        assert_eq!(fresh.token_ids, got.token_ids);
+        assert_eq!(
+            engine
+                .native_session
+                .as_mut()
+                .unwrap()
+                .snapshot_past()?
+                .host_contents(),
+            oracle
+                .native_session
+                .as_mut()
+                .unwrap()
+                .snapshot_past()?
+                .host_contents()
+        );
+    }
+    assert_eq!(engine.native_recurrent_prefix_stats.stores, 2);
+    // The current full cursor beats a requested earlier semantic boundary.
+    let lookups = engine.native_recurrent_prefix_stats.lookups;
+    let mut next = request(vec![8], SessionPromptMode::Append);
+    next.options.semantic_prefix_len = Some(3);
+    let append = engine.generate_in_session(id, next)?;
+    assert_eq!(append.prefix_cache_hit_len, old.len());
+    assert_eq!(engine.native_recurrent_prefix_stats.lookups, lookups);
+    Ok(())
+}
+
+#[test]
+fn named_cold_start_bypasses_both_live_and_saved_prefixes() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), true)?;
+    let id = engine.create_session()?;
+    let mut warm = request(vec![1, 2, 3, 4, 5, 6, 7], SessionPromptMode::Full);
+    warm.options.semantic_prefix_len = Some(3);
+    engine.generate_in_session(id, warm.clone())?;
+    let lookups = engine.native_recurrent_prefix_stats.lookups;
+    let mut cold = request(vec![8], SessionPromptMode::Append);
+    cold.options.cold_start = true;
+    cold.options.semantic_prefix_len = Some(3);
+    let first = engine.generate_in_session(id, cold)?;
+    assert_eq!(first.prefix_cache_hit_len, 0);
+    assert_eq!(first.timings.unwrap().prompt_tokens, 9);
+    warm.options.cold_start = true;
+    let other = engine.create_session()?;
+    let second = engine.generate_in_session(other, warm)?;
+    assert_eq!(second.prefix_cache_hit_len, 0);
+    assert_eq!(second.timings.unwrap().prompt_tokens, 7);
+    assert_eq!(engine.native_recurrent_prefix_stats.lookups, lookups);
+    Ok(())
+}
+
+#[test]
+fn recurrent_edit_rejects_a_short_snapshot_even_under_the_full_key() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), true)?;
+    let id = engine.create_session()?;
+    let original = [1, 2, 3, 4, 5, 6, 7];
+    let mut r = request(original.to_vec(), SessionPromptMode::Full);
+    r.options.semantic_prefix_len = Some(3);
+    engine.generate_in_session(id, r)?;
+    let version = engine.native_session_version(id)?;
+    let native = engine.native_session.as_mut().unwrap();
+    let saved = native.snapshot_past()?;
+    let short = native_semantic_prefix_key(native, &original[..3]);
+    let long = native_semantic_prefix_key(native, &original[..4]);
+    let (_, snapshot) = engine
+        .prefix_cache
+        .lookup_snapshot::<NativePrefixSnapshot>(&short)
+        .unwrap();
+    engine.prefix_cache.insert_snapshot(&long, snapshot);
+    let mut revised = request(vec![1, 2, 3, 4, 20, 6, 7], SessionPromptMode::Full);
+    revised.options.semantic_prefix_len = Some(4);
+    let error = engine
+        .generate_native_at_version(version, revised, None)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("differs in length"),
+        "{error:#}"
+    );
+    assert_eq!(engine.native_session_version(id)?, version);
+    assert_eq!(engine.native_recurrent_prefix_stats.hits, 0);
+    assert_eq!(
+        engine
+            .native_session
+            .as_mut()
+            .unwrap()
+            .snapshot_past()?
+            .host_contents(),
+        saved.host_contents()
+    );
+    Ok(())
+}
+
+#[test]
+fn recurrent_edit_obeys_disabled_snapshot_reuse() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), false)?;
+    let id = engine.create_session()?;
+    for middle in [4, 20] {
+        let mut r = request(vec![1, 2, 3, middle, 5, 6, 7], SessionPromptMode::Full);
+        r.options.semantic_prefix_len = Some(3);
+        let result = engine.generate_in_session(id, r)?;
+        assert_eq!(result.prefix_cache_hit_len, 0);
+        assert_eq!(result.timings.unwrap().prompt_tokens, 7);
+    }
+    assert_eq!(engine.native_recurrent_prefix_stats.lookups, 0);
+    assert_eq!(engine.native_recurrent_prefix_stats.stores, 0);
+    Ok(())
+}
