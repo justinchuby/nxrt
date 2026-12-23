@@ -28,6 +28,8 @@ pub mod hifi_gan;
 pub mod hybrid;
 pub mod mobilenet;
 pub mod patch_fold_vision;
+pub mod patch_scene_text;
+pub mod patch_token_encoder;
 pub mod poolformer;
 pub mod relative_bias_vision;
 pub mod resnet;

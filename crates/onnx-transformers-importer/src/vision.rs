@@ -4,6 +4,7 @@ pub(crate) mod dinov2;
 pub(crate) mod dinov3_vit;
 pub(crate) mod efficientnet;
 pub(crate) mod levit;
+pub(crate) mod mgp_str;
 pub(crate) mod mobilenet;
 pub(crate) mod mobilevit;
 pub(crate) mod poolformer;

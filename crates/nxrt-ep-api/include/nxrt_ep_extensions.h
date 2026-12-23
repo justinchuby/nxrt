@@ -43,7 +43,8 @@ extern "C" {
 #define NXRT_EP_EXT_CAP_PROBE_DEVICE_MEMORY_V1 (1ULL << 15)
 #define NXRT_EP_EXT_CAP_ORDERED_DEVICE_COMPUTE_V1 (1ULL << 16)
 #define NXRT_EP_EXT_CAP_BOUND_DEVICE_GRAPH_V1 (1ULL << 17)
-#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 18) - 1ULL)
+#define NXRT_EP_EXT_CAP_DEVICE_QUEUE_EDGE_V1 (1ULL << 18)
+#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 19) - 1ULL)
 
 struct OrtApiBase;
 struct OrtEpFactory;
@@ -259,6 +260,17 @@ typedef struct NxrtEpExtensionsV1 {
                                    uintptr_t native_stream);
   uint32_t reserved_bound_device_graph;
   int32_t (*query_bound_device_graph_api)(struct NxrtBoundDeviceGraphApiV1 *out);
+
+  uint32_t reserved_device_queue_edge;
+  /* Metadata only. Return 1 to allow these ordered Computes, in order,
+   * across these exact native streams in one runtime. The producer's ORT
+   * notification must enqueue a device-side dependency without a Host wait.
+   * Both streams must retain private work through their respective Flush,
+   * including partial submission. Return any other value to decline. */
+  uint8_t (*device_queue_edge)(const struct OrtNodeComputeInfo *producer,
+                               uintptr_t producer_stream,
+                               const struct OrtNodeComputeInfo *consumer,
+                               uintptr_t consumer_stream);
 } NxrtEpExtensionsV1;
 
 /* Populate *out and return 0 on success, or non-zero with a NUL-terminated

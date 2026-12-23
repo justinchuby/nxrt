@@ -55,6 +55,8 @@ mod levit;
 mod longformer;
 #[path = "support/masked_lm_native.rs"]
 mod masked_lm;
+#[path = "support/mgp_str_native.rs"]
+mod mgp_str_native;
 #[path = "support/mobilenet_native.rs"]
 mod mobilenet;
 #[path = "support/mobilevit_native.rs"]

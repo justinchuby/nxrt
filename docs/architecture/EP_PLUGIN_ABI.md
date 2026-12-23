@@ -259,9 +259,24 @@ It uses the size-negotiated `CAP_ORDERED_DEVICE_COMPUTE_V1` callback from the
 pinned image to check every live `ComputeInfo` on the exact native stream.
 The host limits this route to prebound, static strict Device invocations.
 A missing or declined certificate leaves all preparations usable with
-individual fences. A certified call needs no host-provided Device scratch.
+individual fences for calls without forwarded inputs. A forwarded consumer
+can be resubmitted with its producer on a compatible stream or prepared
+again after the producer finishes. A certified call needs no host-provided Device scratch.
 The certificate does not promise that backend initialization never synchronizes.
 It is independent of Compile-batch ownership and capture support.
+
+An explicitly prepared sequence can change queues inside one runtime.
+The first call uses the issuing stream. Each change also requires
+`CAP_DEVICE_QUEUE_EDGE_V1` for the adjacent compiled calls and their distinct
+native handles. This optional V1 tail certifies nonblocking ORT notifications.
+A generic notification that synchronizes the device cannot opt in.
+The host creates all notifications before consuming the calls, then runs
+`Activate` on each producer and `WaitOnDevice` on the next queue before its
+Compute. This orders the entire sequence, including non-adjacent reads.
+At publication the host flushes each touched queue once, including a queue
+whose wait may have failed after enqueue. An unknown fence retains all
+notifications, streams and calls. Ordinary session scheduling, caller-certified
+unsafe dispatch and fixed graph capture still use one stream.
 
 `prepare_fixed_sequence` retains the same certified compiled states and Device
 bindings across fenced runs. The sequence exposes only owned Host snapshots
