@@ -2,13 +2,62 @@
 use crate::{ComponentImplementation, OpaquePortBinding, WorkflowStoragePolicy, WorkflowView};
 use std::collections::BTreeMap;
 
-/// Component, then logical slot. Ports borrow the original declaration.
-pub type SlotBindings<'a> = BTreeMap<&'a str, BTreeMap<&'a str, &'a OpaquePortBinding>>;
+/// Owned, checked group declarations plus a component-to-slot index.
+/// Each port is stored once, under its owning slot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedOpaqueSlots {
+    groups: BTreeMap<String, crate::StateGroupContract<crate::OpaqueStateBinding>>,
+    /// Component -> logical slot -> containing group.
+    index: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl ResolvedOpaqueSlots {
+    pub fn groups(
+        &self,
+    ) -> &BTreeMap<String, crate::StateGroupContract<crate::OpaqueStateBinding>> {
+        &self.groups
+    }
+
+    pub fn components(&self) -> impl Iterator<Item = &str> {
+        self.index.keys().map(String::as_str)
+    }
+
+    pub fn bindings<'a>(
+        &'a self,
+        component: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a OpaquePortBinding)> {
+        self.index
+            .get(component)
+            .into_iter()
+            .flatten()
+            .map(move |(id, group)| {
+                (
+                    id.as_str(),
+                    &self.groups[group].binding.slots[id].bindings[component],
+                )
+            })
+    }
+}
 
 impl crate::WorkflowSpec {
     /// Includes both explicit tensor carries and managed opaque values.
     pub fn has_state(&self) -> bool {
         !self.state.is_empty() || !self.slot_groups.is_empty()
+    }
+
+    /// Resolve consistency dependencies across both graph interfaces.
+    pub(crate) fn group_recovery(&self, group: &str) -> Option<&crate::StateRecovery> {
+        self.slot_groups
+            .get(group)
+            .map(|g| &g.recovery)
+            .or_else(|| {
+                self.serving
+                    .as_ref()?
+                    .state_service
+                    .groups
+                    .get(group)
+                    .map(|g| &g.recovery)
+            })
     }
 
     pub(crate) fn uses_slots(&self, component: &str) -> bool {
@@ -22,9 +71,9 @@ impl crate::WorkflowSpec {
 }
 
 impl<'a> WorkflowView<'a> {
-    pub fn slot_bindings(self) -> Result<SlotBindings<'a>, String> {
+    pub(crate) fn resolve_slots(self) -> Result<ResolvedOpaqueSlots, String> {
         let w = self.program;
-        let mut resolved = SlotBindings::new();
+        let mut resolved = ResolvedOpaqueSlots::default();
         if w.slot_groups.is_empty() {
             return Ok(resolved);
         }
@@ -49,7 +98,7 @@ impl<'a> WorkflowView<'a> {
                 ));
             }
             for other in &g.recovery.coordinate_with {
-                if !w.slot_groups.contains_key(other) {
+                if w.group_recovery(other).is_none() {
                     return Err(format!(
                         "{path}.recovery.coordinate_with references unknown slot group {other:?}"
                     ));
@@ -112,7 +161,11 @@ impl<'a> WorkflowView<'a> {
                             return Err(format!("{first} and {source} both bind {name:?}"));
                         }
                     }
-                    resolved.entry(component).or_default().insert(id, binding);
+                    resolved
+                        .index
+                        .entry(component.clone())
+                        .or_default()
+                        .insert(id.clone(), group.clone());
                 }
             }
         }
@@ -128,6 +181,7 @@ impl<'a> WorkflowView<'a> {
                 }
             }
         }
+        resolved.groups = w.slot_groups.clone();
         Ok(resolved)
     }
 }
@@ -189,11 +243,88 @@ steps:
     }
 
     #[test]
+    fn one_plan_resolves_mixed_cycles_and_keeps_the_graph_abi() {
+        let opaque: WorkflowSpec = serde_yaml::from_str(PROGRAM).unwrap();
+        let mut tensor: crate::InferenceMetadata = serde_yaml::from_str(include_str!(
+            "../../../examples/inference_metadata/catalogue/20-qwen3_5-hybrid-speculative-decoding.yaml"
+        )).unwrap();
+        tensor
+            .speculative
+            .as_mut()
+            .unwrap()
+            .rollback_state
+            .insert("history".into());
+        let w = &mut tensor.pipeline.as_mut().unwrap().workflow;
+        w.components.extend(opaque.components);
+        w.slot_groups = opaque.slot_groups;
+        let groups = &mut w.serving.as_mut().unwrap().state_service.groups;
+        groups
+            .get_mut("causal_conv")
+            .unwrap()
+            .recovery
+            .coordinate_with = ["context".to_owned()].into();
+        w.slot_groups
+            .get_mut("context")
+            .unwrap()
+            .recovery
+            .coordinate_with = ["causal_conv".to_owned()].into();
+        crate::validate_metadata(&tensor).unwrap();
+        let w = &mut tensor.pipeline.as_mut().unwrap().workflow;
+        let compiled = compile_workflow(w.view()).unwrap();
+        let plan = compiled.state_plan();
+        assert_eq!(
+            plan.recovery_groups(["context"]).unwrap(),
+            ["context", "causal_conv"].into()
+        );
+        assert_eq!(
+            plan.recovery_groups(["causal_conv"]).unwrap(),
+            ["context", "causal_conv"].into()
+        );
+        assert!(plan.tensor_group("context").is_none());
+        let opaque = plan.opaque_slots();
+        assert_eq!(
+            opaque
+                .bindings("write")
+                .next()
+                .unwrap()
+                .1
+                .successor
+                .as_deref(),
+            Some("new")
+        );
+        assert!(
+            opaque
+                .bindings("read")
+                .next()
+                .unwrap()
+                .1
+                .successor
+                .is_none()
+        );
+        assert!(opaque.bindings("unknown").next().is_none());
+        w.slot_groups.clear();
+        let errors = crate::validate_metadata(&tensor).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("unknown workflow state 'history'")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("requires recovery with unknown group 'context'")),
+            "{errors:?}"
+        );
+        assert_eq!(plan.recovery_groups(["context"]).unwrap().len(), 2);
+    }
+
+    #[test]
     fn reject_ambiguous_or_unsafe_opaque_declarations() {
         let mut w: WorkflowSpec = serde_yaml::from_str(PROGRAM).unwrap();
         let slots = &mut w.slot_groups.get_mut("context").unwrap().binding.slots;
         slots.insert("duplicate".into(), slots["history"].clone());
-        let err = w.view().slot_bindings().unwrap_err();
+        let err = compile_workflow(w.view()).unwrap_err();
         assert!(
             err.contains("slots.history.bindings.read.input")
                 && err.contains("slots.duplicate.bindings.read.input"),

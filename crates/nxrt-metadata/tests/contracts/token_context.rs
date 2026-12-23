@@ -537,7 +537,10 @@ fn graph_internal_token_context_uses_generic_ports_and_state_groups() {
         assert_eq!(state.semantic_role, StateSemanticRole::TokenContextHistory);
         let service = state.service.as_ref().expect("history has a state service");
         assert_eq!(
-            plan.group(&service.group).unwrap().recovery.branch_access,
+            plan.tensor_group(&service.group)
+                .unwrap()
+                .recovery
+                .branch_access,
             nxrt_metadata::BranchAccess::Allowed
         );
         assert_eq!(state.update, StateUpdateRelation::Replace);

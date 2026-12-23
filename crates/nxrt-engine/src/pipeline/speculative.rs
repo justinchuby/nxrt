@@ -67,7 +67,7 @@ fn dense_prefix_axes(
             format!("rollback_state cell '{name}' requires an explicit state service group")
         })?;
         roots.insert(service.group.as_str());
-        let group = plan.group(&service.group).with_context(|| {
+        let group = plan.tensor_group(&service.group).with_context(|| {
             format!(
                 "rollback_state cell '{name}' has no resolved group '{}'",
                 service.group

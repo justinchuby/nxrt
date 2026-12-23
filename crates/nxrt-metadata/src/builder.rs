@@ -1292,7 +1292,7 @@ mod tests {
             .expect("full_kv group in ABI");
         let resolved =
             crate::state_plan::resolve_state_plan(&reparsed.pipeline.as_ref().unwrap().workflow);
-        let full = resolved.group("full_kv").unwrap();
+        let full = resolved.tensor_group("full_kv").unwrap();
         assert_eq!(full.binding.quantization, full_abi_group.quantization);
         assert_eq!(full.recovery, full_abi_group.recovery);
         assert_eq!(full.reuse, full_abi_group.reuse);

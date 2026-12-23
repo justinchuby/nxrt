@@ -636,7 +636,7 @@ pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String
                 group_name, group, workflow, errors,
             );
             for cascade in &group.recovery.coordinate_with {
-                if !state_service.groups.contains_key(cascade) {
+                if workflow.group_recovery(cascade).is_none() {
                     errors.push(format!(
                         "state service group '{group_name}' requires recovery with unknown group '{cascade}'"
                     ));

@@ -253,6 +253,7 @@ pub struct ResolvedStateCell {
 pub struct ResolvedStatePlan {
     cells: BTreeMap<String, ResolvedStateCell>,
     groups: BTreeMap<String, ResolvedStateGroup>,
+    opaque: crate::ResolvedOpaqueSlots,
     carry_sources: BTreeMap<(String, String), StateCarrySource>,
     terminal_candidates: BTreeMap<String, BTreeSet<TerminalCandidate>>,
     flow_errors: Vec<String>,
@@ -305,14 +306,24 @@ impl ResolvedStatePlan {
         &'a self,
         roots: impl IntoIterator<Item = &'a str>,
     ) -> Result<BTreeSet<&'a str>, &'a str> {
-        recovery_closure(roots, |group| self.group(group).map(|s| &s.recovery))
+        recovery_closure(roots, |group| self.recovery(group))
     }
 
-    pub fn group(&self, name: &str) -> Option<&ResolvedStateGroup> {
+    pub fn recovery(&self, name: &str) -> Option<&crate::StateRecovery> {
+        self.tensor_group(name)
+            .map(|s| &s.recovery)
+            .or_else(|| self.opaque.groups().get(name).map(|s| &s.recovery))
+    }
+
+    pub fn opaque_slots(&self) -> &crate::ResolvedOpaqueSlots {
+        &self.opaque
+    }
+
+    pub fn tensor_group(&self, name: &str) -> Option<&ResolvedStateGroup> {
         self.groups.get(name)
     }
 
-    pub fn groups(&self) -> impl Iterator<Item = (&str, &ResolvedStateGroup)> {
+    pub fn tensor_groups(&self) -> impl Iterator<Item = (&str, &ResolvedStateGroup)> {
         self.groups
             .iter()
             .map(|(name, group)| (name.as_str(), group))
@@ -364,6 +375,20 @@ struct StateFlowAnalysis {
 /// workflow bindings.  This function deliberately does not read
 /// `StateManagement`: allocation policy cannot change dataflow.
 pub fn resolve_state_plan(workflow: &WorkflowSpec) -> ResolvedStatePlan {
+    match workflow.view().resolve_slots() {
+        Ok(slots) => resolve_with_slots(workflow, slots),
+        Err(error) => {
+            let mut plan = resolve_with_slots(workflow, Default::default());
+            plan.flow_errors.push(error);
+            plan
+        }
+    }
+}
+
+pub(crate) fn resolve_with_slots(
+    workflow: &WorkflowSpec,
+    opaque: crate::ResolvedOpaqueSlots,
+) -> ResolvedStatePlan {
     let flow = analyze_state_flow(workflow);
     let groups = workflow
         .serving
@@ -537,6 +562,7 @@ pub fn resolve_state_plan(workflow: &WorkflowSpec) -> ResolvedStatePlan {
         );
     }
     ResolvedStatePlan {
+        opaque,
         cells,
         groups,
         carry_sources: flow.carry_sources,

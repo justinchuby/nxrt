@@ -14,7 +14,7 @@ fn resolved_recurrent_group_preserves_seed_and_graph_abi() {
     validate_metadata(&metadata).expect("catalogue workflow validates");
     let mut workflow = metadata.pipeline.unwrap().workflow;
     let plan = resolve_state_plan(&workflow);
-    let group = plan.group("linear_accumulator").unwrap();
+    let group = plan.tensor_group("linear_accumulator").unwrap();
     assert_eq!(group.binding.update, StateUpdate::Replace);
     assert!(group.binding.coordinate.is_none());
     assert!(group.binding.logical_lengths.is_none());
@@ -46,8 +46,11 @@ fn resolved_recurrent_group_preserves_seed_and_graph_abi() {
         .unwrap()
         .access = StatePortAccess::ReadOnly;
     let plan = resolve_state_plan(&workflow);
-    let port =
-        &plan.group("linear_accumulator").unwrap().binding.ports["model"]["linear_accumulator"];
+    let port = &plan
+        .tensor_group("linear_accumulator")
+        .unwrap()
+        .binding
+        .ports["model"]["linear_accumulator"];
     assert_eq!(port.port.output.as_deref(), Some("next_accumulator"));
     assert_eq!(port.successor(), None);
     assert_eq!(port.aliasing, StateAliasing::Forbidden);
