@@ -374,7 +374,7 @@ planner requests a Host compiler only for uncovered source nodes. A malformed
 complete boundary, failed capability callback or failed Compile ends construction.
 A coverage miss permits a search for cuts, never an all-CPU fallback.
 
-A session with a shared weight group accepts only the complete governed
+A session with a shared weight group accepts only the complete
 Device claim. It retains the original group guard. Preparing that invocation
 proves the plugin's semantic inventory is stateless, so explicit feedback can
 use the normal publication protocol. Plans with other participants retain
@@ -385,13 +385,19 @@ uses the existing Device memory envelope as the maximum scratch allowance for
 one region. A plugin that does not advertise the guarantee remains strict. The
 session exposes the actual assignment through `heterogeneous_plan()` even for
 one region. The source graph need not contain a synthetic plugin node.
-Built-in ROCm keeps its standard factory for the whole-provider attempt. On
-a coverage decline, a supporting image reports the selected ordinal's free
+For a whole Device program with the original session port order,
+`InferenceSession::prepare_resident_invocation` prepares an independent call
+against the compiled kernel. It does not publish session state.
+
+Built-in ROCm uses the same single-region lane with its standard factory,
+including provider-owned weights and scratch allocation. The compiled
+ordinal must match the requested device. Only a coverage decline with
+splitting enabled permits a retry. A supporting image reports the ordinal's free
 physical memory through `CAP_PROBE_DEVICE_MEMORY_V1`; the same pinned image
 then uses a governed factory funded by that snapshot for the mixed retry.
 An older ROCm image without the probe keeps its original strict path.
 Disabling heterogeneous placement with `NXRT_HETERO=0` or requiring CUDA
-prevents a split. An eligible complete governed program still uses the
+prevents a split. An eligible complete program still uses the
 single-region lane. Explicit and automatic placement produce the same session type. `from_selected_device_regions` can discover
 the remaining Device regions or confirm exact proposed Device cuts. Exact
 cuts must form a complete disjoint, acyclic cover with the Host offers;

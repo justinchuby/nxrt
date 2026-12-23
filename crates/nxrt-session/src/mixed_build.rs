@@ -276,12 +276,8 @@ fn certified_device_settings<'a>(
         return Ok(None);
     };
     // A shared weight group cannot acquire unregistered Host children.
-    // Strict placement still uses the region lane when the factory is funded.
+    // Strict placement still uses the region lane for a complete program.
     let policy = if mode.require_cuda || !mode.hetero_enabled || selected.shared_weights.is_some() {
-        #[cfg(target_os = "linux")]
-        if matches!(memory, MixedDeviceMemory::Probe { .. }) {
-            return Ok(None);
-        }
         DeviceCoverPolicy::WholeDevice
     } else {
         DeviceCoverPolicy::AllowHostCompilerFork
@@ -351,7 +347,7 @@ fn build_exclusive(
     // The strict plugin has no host-side optimization hook. Keep Native
     // operator validation ahead of the first GetCapability, as in selection.
     nxrt_loader::validate_native_operators(&graph)?;
-    let plan = |device, scratch_bytes| {
+    let plan = |device, scratch_bytes, policy| {
         // SAFETY: certified_device_settings checked independent Compile
         // batches on this pinned image. The probed factory retains it too.
         unsafe {
@@ -367,39 +363,32 @@ fn build_exclusive(
                 mode.log_growing_symbols,
                 policy,
             )
-        }
+        }?.ok_or_else(|| SessionError::Internal(format!(
+            "provider '{}' lost its validated Device graph during placement. Rebuild with static tensor ports",
+            plugin.name(),
+        )))
     };
     let cover = match memory {
-        MixedDeviceMemory::Governed(scratch_bytes) => {
-            plan(ep.clone(), scratch_bytes)?.ok_or_else(|| SessionError::Internal(format!(
-                "provider '{}' lost its validated Device graph during placement. Rebuild with static tensor ports",
-                plugin.name(),
-            )))?
-        }
-        #[cfg(target_os = "linux")]
+        MixedDeviceMemory::Governed(scratch_bytes) => plan(ep.clone(), scratch_bytes, policy)?,
+        #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
         MixedDeviceMemory::Probe { ordinal } => {
-            // A standard factory has no admitted Device budget. Keep its
-            // whole-provider priority until a typed coverage decline.
-            let decline = match build_selected_for_session(
-                graph.clone(),
-                weights.clone(),
-                ep.clone(),
-                mode,
-                selected,
-            ) {
-                Ok(exec) => return Ok(SessionPlan::Selected(exec)),
+            // The standard factory owns its allocations and may support kernels
+            // absent from the governed profile. Only a discovery decline can
+            // authorize a second factory, never a Compile or binding failure.
+            let decline = match plan(ep.clone(), usize::MAX, DeviceCoverPolicy::WholeDevice) {
+                Ok(cover) => return SessionPlan::mixed(cover, cpu),
                 Err(
                     decline @ SessionError::Optimize(
                         nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. },
                     ),
-                ) => decline,
+                ) if matches!(policy, DeviceCoverPolicy::AllowHostCompilerFork) => decline,
                 Err(error) => return Err(error),
             };
             let (governed, scratch_bytes) = plugin.probe_governed_mixed_device(ordinal)
                 .map_err(|error| SessionError::ExecutionProviderUnavailable(format!(
                     "{decline}; could not fund mixed Device placement on ordinal {ordinal}: {error}"
                 )))?;
-            plan(Arc::new(governed), scratch_bytes)?.ok_or(decline)?
+            plan(Arc::new(governed), scratch_bytes, policy)?
         }
     };
     SessionPlan::mixed(cover, cpu)
