@@ -598,7 +598,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             || request.output_storage != TensorBodyOutputStorage::KernelOwned
         {
             return Err(EpError::KernelFailed(
-                "root CPU compilation requires one complete unscoped Host graph with its original ordered ports".into(),
+                "root Host compilation requires one complete unscoped graph with its original ordered ports".into(),
             ).into());
         }
         if let Err(reason) = Self::validate_root_host_program(request.graph, leaf_provider.as_ref())
@@ -635,7 +635,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
                 .any(|&id| request.graph.value(id).name != executor.graph.value(id).name)
         {
             return Err(RuntimeError::UnsupportedModel {
-                reason: "whole CPU compilation changed the root source ports; preserve the model's declared I/O".into(),
+                reason: "whole Host compilation changed the root source ports; preserve the model's declared I/O".into(),
             }.into());
         }
         Ok(Some(Box::new(NativeRootHostProgram(executor))))
@@ -1440,7 +1440,7 @@ impl Executor {
     pub fn adopt_native_host_program(program: Box<dyn std::any::Any + Send>) -> Result<Self> {
         let program = program.downcast::<NativeRootHostProgram>().map_err(|_| {
             RuntimeError::Internal(
-                "whole CPU compilation did not return a native Host program; use the native graph compiler for root execution".into(),
+                "whole Host compilation did not return a native Host program; use the supplied graph compiler for root execution".into(),
             )
         })?;
         let mut executor = program.0;
