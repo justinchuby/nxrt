@@ -203,6 +203,9 @@ impl SessionPlan {
         for region in self.native_regions_mut() {
             region.warmup()?;
         }
+        if let Self::Mixed { execution, .. } = self {
+            execution.warmup_boundaries()?;
+        }
         Ok(())
     }
 

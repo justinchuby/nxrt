@@ -1109,7 +1109,7 @@ impl SelectedHostCover {
     /// regions keep their original source ports and use required rewrites only.
     /// The session uses the graph's I/O metadata and default runtime settings;
     /// model-container metadata is not part of an offer snapshot.
-    /// Use owned tensors with `InferenceSession::run`; persistent bindings and
+    /// Use `InferenceSession::run` or `run_host_inputs`. Persistent bindings and
     /// capture remain unavailable on this path.
     pub fn into_session(self) -> Result<crate::InferenceSession> {
         let source = self.plan.legalized_graph.as_ref().cloned().ok_or_else(|| {
@@ -2363,16 +2363,20 @@ fn extract_compiled_host_region(
     })
 }
 
+mod shared;
+use shared::{SharedBacking, SharedBoundaries};
+
 struct ResidentValue {
     dtype: DataType,
     shape: Vec<usize>,
     owner: Arc<dyn ExecutionProvider>,
     buffer: Option<DeviceBuffer>,
+    // Retire the borrowed handle before the physical storage and its grant.
+    _shared: Option<Arc<SharedBacking>>,
 }
 
 impl ResidentValue {
     fn allocate(
-        _ep: EpId,
         dtype: DataType,
         shape: Vec<usize>,
         owner: Arc<dyn ExecutionProvider>,
@@ -2395,6 +2399,7 @@ impl ResidentValue {
             shape,
             owner,
             buffer: Some(buffer),
+            _shared: None,
         })
     }
 
@@ -2832,6 +2837,7 @@ pub(crate) struct HeterogeneousExecutor {
     primary_device: DeviceId,
     providers: HashMap<EpId, Arc<dyn ExecutionProvider>>,
     partitions: Vec<PartitionExecutor>,
+    shared: SharedBoundaries,
     placement_report: String,
     last_transfer_count: usize,
     #[cfg(test)]
@@ -3076,7 +3082,9 @@ impl HeterogeneousExecutor {
         if !device_ports.is_empty() {
             plan_device_submissions(&mut partition_executors);
         }
+        let shared = SharedBoundaries::plan(&graph, &plan, &provider_by_ep)?;
         Ok(Self {
+            shared,
             inputs: TensorInputPlan::new(&graph),
             outputs: plan_outputs(&graph, &partition_executors)?,
             first_device: partition_executors
@@ -3096,6 +3104,10 @@ impl HeterogeneousExecutor {
             last_release_counts: HashMap::new(),
             device_scratch_bytes,
         })
+    }
+
+    pub(crate) fn warmup_boundaries(&mut self) -> Result<()> {
+        self.shared.warmup()
     }
 
     pub(crate) fn placement_report(&self) -> &str {
@@ -3226,7 +3238,7 @@ impl HeterogeneousExecutor {
                 let metadata = self.graph.value(value);
                 let shape = as_static_shape(metadata.shape()).expect("validated static shape");
                 let mut destination =
-                    ResidentValue::allocate(to_ep, metadata.dtype(), shape, owner.clone())?;
+                    ResidentValue::allocate(metadata.dtype(), shape, owner.clone())?;
                 self.with_device_readback(source, lane, |bytes| {
                     owner.copy_from_host(bytes, destination.buffer_mut())?;
                     Ok(())
@@ -3244,8 +3256,7 @@ impl HeterogeneousExecutor {
         let owner = Arc::clone(self.providers.get(&to_ep).ok_or_else(|| {
             SessionError::Internal(format!("missing destination EpId({})", to_ep.0))
         })?);
-        let mut destination =
-            ResidentValue::allocate(to_ep, source.dtype, source.shape.clone(), owner)?;
+        let mut destination = ResidentValue::allocate(source.dtype, source.shape.clone(), owner)?;
         let logical_bytes = source
             .shape
             .iter()
@@ -3364,10 +3375,10 @@ impl HeterogeneousExecutor {
             let owner = Arc::clone(self.providers.get(&ep).ok_or_else(|| {
                 SessionError::Internal(format!("missing partition EpId({})", ep.0))
             })?);
-            output_residents.push((
-                value,
-                ResidentValue::allocate(ep, metadata.dtype(), shape, owner)?,
-            ));
+            let resident = self
+                .shared
+                .resident(value, metadata.dtype(), shape, owner)?;
+            output_residents.push((value, resident));
         }
 
         let mut bindings: Vec<DeviceIoBinding> =

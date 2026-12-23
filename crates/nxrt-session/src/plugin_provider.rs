@@ -1117,6 +1117,25 @@ fn compiled_partition_node(
     node
 }
 
+struct SharedHostAllocator(Arc<PluginSharedTensorAllocator>);
+
+// SAFETY: construction requires explicit Host access and the exact fallback
+// context. The V2 ABI gives each tensor an exclusive stable address and
+// synchronous release. Its owner pins the allocator and plugin image.
+unsafe impl nxrt_ep_api::SharedHostAllocator for SharedHostAllocator {
+    fn supports_dtype(&self, dtype: DataType) -> bool {
+        self.0.supports_dtype(dtype)
+    }
+
+    fn allocate(
+        &self,
+        dtype: DataType,
+        shape: &[usize],
+    ) -> nxrt_ep_api::Result<Box<dyn nxrt_ep_api::ExternalDeviceAllocation + Send + Sync>> {
+        Ok(Box::new(self.0.allocate(dtype, shape)?))
+    }
+}
+
 impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
     fn shares_host_buffers_with(&self, fallback: &Arc<dyn ExecutionProvider>) -> bool {
         if Arc::ptr_eq(&self.cpu, fallback) {
@@ -1131,6 +1150,22 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
                 }),
             )
             .is_some_and(|(cpu, fallback)| cpu.shares_host_allocation_context(fallback))
+    }
+
+    fn shared_host_allocator(
+        &self,
+        peer: &Arc<dyn ExecutionProvider>,
+    ) -> nxrt_ep_api::Result<Option<Arc<dyn nxrt_ep_api::SharedHostAllocator>>> {
+        if !self.spec().contract().host_accessible() || !self.shares_host_buffers_with(peer) {
+            return Ok(None);
+        }
+        let Some(allocator) = self
+            .shared_tensor_allocator()?
+            .filter(|a| a.is_host_accessible())
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(SharedHostAllocator(allocator))))
     }
 
     fn automatic_host_fallback(&self) -> Option<Arc<dyn ExecutionProvider>> {
