@@ -590,9 +590,11 @@ impl ResolvedDeviceInvocation<'_> {
     }
 
     /// Seed an input, reusing a supplied exact backing or allocating on a miss.
-    /// Empty symbolic seeds reserve a token without copying any bytes.
+    /// The exact runtime's stream owns one reusable synchronous Host upload
+    /// workspace. Empty symbolic seeds reserve a token without copying bytes.
     pub fn upload_input(
         &self,
+        stream: &super::PluginDeviceStream,
         slot: usize,
         bytes: &[u8],
         loan: &mut Option<super::PluginDeviceAllocation>,
@@ -602,7 +604,14 @@ impl ResolvedDeviceInvocation<'_> {
         } else {
             super::device::ResidentUploadStorage::Allocate
         };
-        super::device::upload_resident_input(self.shared, &self.partition, slot, bytes, storage)
+        super::device::upload_resident_input(
+            self.shared,
+            &self.partition,
+            slot,
+            bytes,
+            storage,
+            Some(stream),
+        )
     }
 
     /// Prepare one fenced invocation with dynamic scratch outside capture.
@@ -985,7 +994,7 @@ impl PreparedDeviceInvocation {
             .as_ref()
             .expect("prepared Device invocation")
             .invocation_partition(extents)?;
-        super::device::upload_resident_input(shared, &contract, slot, bytes, storage)
+        super::device::upload_resident_input(shared, &contract, slot, bytes, storage, None)
     }
 
     /// Run with Host seeds or read-only residents in compiled input order.
@@ -1000,13 +1009,47 @@ impl PreparedDeviceInvocation {
         inputs: Vec<super::PluginDeviceInput<'_>>,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
     ) -> Result<Vec<super::PluginDeviceOutput>> {
+        self.run_to(
+            inputs,
+            extents,
+            super::device::StagedReadback,
+            &mut super::PluginDevicePorts::default(),
+        )
+    }
+
+    /// Read Host results directly into the supplying provider's owned buffers.
+    /// Every requested readback must succeed before any output can escape.
+    pub fn run_in(
+        &self,
+        inputs: Vec<super::PluginDeviceInput<'_>>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+        owner: &Arc<dyn crate::ExecutionProvider>,
+        ports: &mut super::PluginDevicePorts,
+    ) -> Result<Vec<super::PluginDeviceOutput<crate::HostOutputBytes>>> {
+        self.run_to(inputs, extents, owner, ports)
+    }
+
+    fn run_to<T: super::device::ReadbackTarget>(
+        &self,
+        inputs: Vec<super::PluginDeviceInput<'_>>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+        target: T,
+        ports: &mut super::PluginDevicePorts,
+    ) -> Result<Vec<super::PluginDeviceOutput<T::Output>>> {
         let shared = &self.kernel.shared;
         let partition = shared
             .device_contract
             .as_ref()
             .expect("prepared Device invocation")
             .invocation_partition(extents)?;
-        super::device::execute_prepared_device(shared, &partition, inputs, &self.host_slots)
+        super::device::execute_prepared_device(
+            shared,
+            &partition,
+            inputs,
+            &self.host_slots,
+            target,
+            ports,
+        )
     }
 }
 

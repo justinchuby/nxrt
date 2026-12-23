@@ -2822,6 +2822,18 @@ pub(crate) mod domain_tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn readback_address(path: &std::path::Path) -> impl Fn(usize) -> usize + use<> {
+        // SAFETY: tests build and own this image. The callback returns only
+        // address bits from the last two downloads on the calling thread.
+        let fixture = unsafe { libloading::Library::new(path) }.unwrap();
+        move |age| unsafe {
+            fixture
+                .get::<unsafe extern "C" fn(usize) -> usize>(b"fixture_readback_address\0")
+                .unwrap()(age)
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn device_fixture(label: &str) -> (impl Drop, PathBuf) {
         compile_device_fixture(label, "plugin_device_profile.c")
     }
@@ -3390,11 +3402,11 @@ pub(crate) mod domain_tests {
             let empty = resident
                 .resolve_resident(Some(&HashMap::from([(past, 0), (present, 1)])))
                 .unwrap();
-            let seed_port = empty.upload_input(0, &[], &mut None).unwrap();
-            let mut reclaimed = Some(seed_port.try_into_allocation().ok().unwrap());
-            let seed_port = empty.upload_input(0, &[], &mut reclaimed).unwrap();
-            assert!(reclaimed.is_none());
             let stream = resident.open_device_stream().unwrap();
+            let seed_port = empty.upload_input(&stream, 0, &[], &mut None).unwrap();
+            let mut reclaimed = Some(seed_port.try_into_allocation().ok().unwrap());
+            let seed_port = empty.upload_input(&stream, 0, &[], &mut reclaimed).unwrap();
+            assert!(reclaimed.is_none());
             let mut loans = vec![stream.allocate(size_of::<f32>()).unwrap()];
             let initial = empty
                 .prepare_budgeted_dispatch(&stream, &[&seed_port], &mut loans, &mut Vec::new(), 0)

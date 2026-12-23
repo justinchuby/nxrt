@@ -3,6 +3,58 @@
 use super::*;
 
 impl Engine {
+    /// Record the current boundary without copying state or materializing KV.
+    /// Capture this while the caller still owns the engine after generation,
+    /// before releasing it to other work. The session may later be evicted.
+    pub fn native_session_version(
+        &self,
+        session: SessionId,
+    ) -> anyhow::Result<NativeSessionVersion> {
+        anyhow::ensure!(
+            self.holds_decode_core() && self.native_default_session != Some(session),
+            "Native token deltas require a named decoder session. Open a conversation with create_session on a Native decoder"
+        );
+        let state = self.native_sessions.get(&session).with_context(|| format!(
+            "Native session {session} was closed, evicted or never opened. Open a new conversation and provide its complete prompt"
+        ))?;
+        healthy_native_identity(session, state)?;
+        Ok(NativeSessionVersion::capture(
+            self.session_fork_origin,
+            session,
+            state,
+        ))
+    }
+
+    /// Append already-tokenized input only if the observed conversation is
+    /// still current. The version selects the owner. A stale result cannot
+    /// target a peer with the same local id or a later reset generation.
+    ///
+    /// Callers must establish that rendering, tokenization, special tokens
+    /// and conditioning preserve the exact committed prefix. When uncertain,
+    /// use [Self::generate_in_session] with [SessionPromptMode::Full].
+    /// A [NativeDeltaConflict] precedes admission and all model work.
+    pub fn generate_native_delta(
+        &mut self,
+        expected: NativeSessionVersion,
+        request: GenerateRequest,
+    ) -> anyhow::Result<GenerateResult> {
+        let session = expected.session_id();
+        let current = self
+            .native_sessions
+            .get(&session)
+            .map(|state| NativeSessionVersion::capture(self.session_fork_origin, session, state));
+        if current != Some(expected) {
+            return Err(NativeDeltaConflict { session }.into());
+        }
+        anyhow::ensure!(
+            request.options.session_prompt_mode == SessionPromptMode::Append
+                && matches!(request.prompt, GeneratePrompt::TokenIds(_)),
+            "Native token delta requires TokenIds in Append mode. For text, edits or ambiguous boundaries send the complete prompt in Full mode via generate_in_session"
+        );
+        // This exclusive borrow spans validation, admission and publication.
+        self.generate_in_session(session, request)
+    }
+
     /// Create a new generation session.
     pub fn create_session(&mut self) -> anyhow::Result<SessionId> {
         // A package whose components the interpreter invokes has no paged KV
@@ -373,6 +425,16 @@ impl Engine {
         })
     }
 
+    pub(super) fn tokenize_owned_prompt(
+        &self,
+        prompt: GeneratePrompt,
+    ) -> anyhow::Result<Vec<TokenId>> {
+        match prompt {
+            GeneratePrompt::TokenIds(tokens) => Ok(tokens),
+            other => self.tokenize_prompt(&other),
+        }
+    }
+
     pub(super) fn tokenize_prompt(&self, prompt: &GeneratePrompt) -> anyhow::Result<Vec<TokenId>> {
         match prompt {
             GeneratePrompt::TokenIds(tokens) => Ok(tokens.clone()),
@@ -409,18 +471,28 @@ impl Engine {
     }
 }
 
+pub(super) fn session_prompt_len(
+    previous: usize,
+    supplied: usize,
+    mode: SessionPromptMode,
+) -> anyhow::Result<usize> {
+    match mode {
+        SessionPromptMode::Full => Ok(supplied),
+        SessionPromptMode::Append => previous
+            .checked_add(supplied)
+            .context("Append session prompt token count overflows, shorten the session or prompt"),
+    }
+}
+
 pub(super) fn normalize_session_prompt(
     previous: &[TokenId],
     supplied: Vec<TokenId>,
     mode: crate::SessionPromptMode,
 ) -> anyhow::Result<Vec<TokenId>> {
-    if mode == crate::SessionPromptMode::Full {
+    if mode == SessionPromptMode::Full || previous.is_empty() {
         return Ok(supplied);
     }
-    let size = previous
-        .len()
-        .checked_add(supplied.len())
-        .context("Append session prompt token count overflows; shorten the session or prompt")?;
+    let size = session_prompt_len(previous.len(), supplied.len(), mode)?;
     let mut full = Vec::new();
     full.try_reserve(size)
         .context("cannot allocate appended session prompt; shorten the session or prompt")?;

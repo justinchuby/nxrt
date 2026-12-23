@@ -2,37 +2,29 @@ name: Rust security audit
 
 on:
   schedule:
-    - cron: "0 6 * * 1"
+    - cron: "0 6 * * *"
   push:
     branches:
       - main
     # Not a required check. paths-ignore only applies to push/pull_request,
     # so schedule and workflow_dispatch runs below are unaffected.
-    paths-ignore:
-      - "docs/**"
-      - "wiki/**"
-      - "site/**"
-      - "**/*.md"
-      - "**/*.mdx"
-      - "**/*.markdown"
-      - "LICENSE"
-      - "NOTICE"
+    paths:
+      - "Cargo.lock"
+      - ".cargo/audit.toml"
+      - ".github/workflows/audit.yml"
   pull_request:
     types: [opened, synchronize, reopened]
-    paths-ignore:
-      - "docs/**"
-      - "wiki/**"
-      - "site/**"
-      - "**/*.md"
-      - "**/*.mdx"
-      - "**/*.markdown"
-      - "LICENSE"
-      - "NOTICE"
+    paths:
+      - "Cargo.lock"
+      - ".cargo/audit.toml"
+      - ".github/workflows/audit.yml"
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name == 'workflow_dispatch' }}
-  cancel-in-progress: true
+  # A pull request keeps only its newest run. Other events keep at most one run
+  # in progress and one pending per ref, instead of one run per commit.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

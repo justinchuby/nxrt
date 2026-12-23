@@ -73,6 +73,8 @@ struct AcceleratorEp {
     host_compiler_forks: Option<Arc<AtomicUsize>>,
     host_lowered_work: Option<Arc<[KernelStructure]>>,
     host_offers: Option<Vec<SourceRegionClaim>>,
+    host_retained_offers: Option<Vec<SourceRegionClaim>>,
+    exclusive_host: bool,
     compiled_host_claims: Mutex<Vec<SourceRegionClaim>>,
     compiled_host_folding_only: Mutex<Vec<bool>>,
     return_host_artifact: bool,
@@ -104,6 +106,8 @@ impl AcceleratorEp {
             host_compiler_forks: None,
             host_lowered_work: None,
             host_offers: None,
+            host_retained_offers: None,
+            exclusive_host: false,
             compiled_host_claims: Mutex::default(),
             compiled_host_folding_only: Mutex::default(),
             return_host_artifact: false,
@@ -185,12 +189,16 @@ impl ExecutionProvider for AcceleratorEp {
             .map(|_| self as &dyn nxrt_ep_api::HostRegionCompiler)
     }
 
+    fn requires_exclusive_graph_claim(&self) -> bool {
+        self.exclusive_host
+    }
+
     fn claim_source_regions(
         &self,
         graph: &Graph,
         _: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
         model_path: Option<&Path>,
-        _: &[&[NodeId]],
+        retained: &[&[NodeId]],
     ) -> EpResult<Vec<SourceRegionClaim>> {
         let Some(paths) = &self.host_model_paths else {
             return Ok(Vec::new());
@@ -199,6 +207,11 @@ impl ExecutionProvider for AcceleratorEp {
             .lock()
             .unwrap()
             .push(model_path.map(Path::to_path_buf));
+        if !retained.is_empty()
+            && let Some(offers) = &self.host_retained_offers
+        {
+            return Ok(offers.clone());
+        }
         if let Some(offers) = &self.host_offers {
             return Ok(offers.clone());
         }
@@ -3140,6 +3153,21 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
             assert_eq!(plan.plan().partitions[0].ep, EpId(1));
             let bound = nxrt_cost_model::Cost::lower_bound(Duration::from_micros(81), 66);
             assert_eq!(plan.estimated_cost(), Some(bound));
+            let breakdown = plan.cost_breakdown();
+            assert_eq!(
+                breakdown.regions,
+                [
+                    Some(PlacementCost::estimate(Duration::from_micros(50), 40)),
+                    Some(PlacementCost::estimate(Duration::from_micros(15), 10)),
+                ],
+            );
+            assert_eq!(
+                breakdown.transfers,
+                [Some(PlacementCost::lower_bound(
+                    Duration::from_micros(16),
+                    16
+                ))],
+            );
             let mut visits = 0;
             let searched = offers
                 .search(
@@ -3152,6 +3180,7 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
                 )
                 .unwrap();
             assert_eq!(searched.estimated_cost(), Some(bound));
+            assert_eq!(searched.cost_breakdown(), breakdown);
             assert_eq!(visits, 1, "a lower-bound winner keeps priority");
         }
     }
@@ -3164,6 +3193,8 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
         .unwrap();
     assert_eq!(no_baseline_price.plan().partitions[0].ep, EpId(3));
     assert_eq!(no_baseline_price.estimated_cost(), None);
+    assert_eq!(no_baseline_price.cost_breakdown().regions, [None]);
+    assert!(no_baseline_price.cost_breakdown().transfers.is_empty());
     let incomplete = offers
         .plan(
             [vec![offer(3)], vec![offer(1)]],
@@ -3362,6 +3393,277 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
 }
 
 #[test]
+fn host_cover_breakdown_keeps_components_when_the_total_overflows() {
+    let candidates = [
+        (vec!["Add"], u64::MAX),
+        (vec!["Relu"], 1),
+        (vec!["Add", "Relu"], 1),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (ops, bytes))| {
+        let mut provider = AcceleratorEp::new(ops);
+        provider.device = DeviceId::cpu();
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_lowered_work = Some(Arc::from([KernelStructure::from_bytes(bytes)
+            .with_flops(0)
+            .with_launch_count(0)]));
+        let mut profile = DeviceProfile::new("cover overflow");
+        profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+        EpCandidate::new(
+            EpId(index as u32),
+            Arc::new(provider),
+            EpHardwareProfile::from_device_profile(profile).with_dispatch_overhead(Duration::ZERO),
+        )
+    })
+    .collect();
+    let graph = primitive_add_relu_graph();
+    let snapshot =
+        HostRegionOffers::query(&graph, weights(), None, candidates, &Default::default()).unwrap();
+    let mut model = PlacementCostModel::new();
+    model.set_transfer_profile(
+        DeviceKey::cpu(),
+        DeviceKey::cpu(),
+        TransferProfile {
+            latency_base: Some(Duration::ZERO),
+            pageable_bandwidth: Some(1.0e6),
+            ..Default::default()
+        },
+    );
+    let selected = snapshot
+        .search(model, PlacementControl::default(), |_| Ok(true))
+        .unwrap();
+    assert_eq!(
+        selected.plan().partitions.len(),
+        2,
+        "an unpriced priority cover cannot be displaced"
+    );
+    let breakdown = selected.cost_breakdown();
+    assert_eq!(
+        breakdown
+            .regions
+            .iter()
+            .map(|price| price.unwrap().memory_bytes)
+            .collect::<Vec<_>>(),
+        [u64::MAX, 1],
+    );
+    assert_eq!(
+        breakdown.transfers,
+        [Some(PlacementCost::estimate(Duration::from_micros(16), 16))]
+    );
+    assert_eq!(selected.estimated_cost(), None);
+}
+
+#[test]
+fn host_cover_search_prices_linked_cpu_completion_against_its_whole_offer() {
+    let graph = primitive_add_relu_graph();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let mut accelerator = AcceleratorEp::new(vec!["Add"]);
+    accelerator.device = DeviceId::cpu();
+    accelerator.host_model_paths = Some(ModelPathLog::default());
+    accelerator.host_lowered_work = Some(Arc::from([KernelStructure::from_bytes(8)
+        .with_flops(0)
+        .with_launch_count(0)]));
+    accelerator.return_host_artifact = true;
+    let accelerator = Arc::new(accelerator);
+    let profile = |name, rate| {
+        let mut profile = DeviceProfile::new(name);
+        profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, rate)]);
+        profile.compute_throughput.set(DataType::Float32, rate);
+        EpHardwareProfile::from_device_profile(profile).with_dispatch_overhead(Duration::ZERO)
+    };
+    let snapshot = HostRegionOffers::query(
+        &graph,
+        weights.clone(),
+        None,
+        vec![
+            EpCandidate::new(EpId(0), accelerator.clone(), profile("accelerator", 2.0e6)),
+            EpCandidate::new(
+                EpId(1),
+                linked_compile_only_cpu(&weights, limits),
+                profile("CPU", 1.0e6),
+            ),
+        ],
+        &limits,
+    )
+    .unwrap();
+    let order = graph.topological_order().unwrap();
+    let cpu_offers: Vec<_> = snapshot
+        .offers()
+        .iter()
+        .filter(|offer| offer.ep() == EpId(1))
+        .map(|offer| offer.claim().node_ids.as_slice())
+        .collect();
+    assert_eq!(cpu_offers, [&order[..], &order[1..]]);
+    for (latency, expected) in [(200, &[EpId(1)][..]), (1, &[EpId(0), EpId(1)][..])] {
+        let mut model = PlacementCostModel::new();
+        model.set_transfer_profile(
+            DeviceKey::cpu(),
+            DeviceKey::cpu(),
+            TransferProfile {
+                latency_base: Some(Duration::from_micros(latency)),
+                pageable_bandwidth: Some(1.0e6),
+                ..Default::default()
+            },
+        );
+        let selected = snapshot
+            .search(model, PlacementControl::default(), |_| Ok(true))
+            .unwrap();
+        assert_eq!(
+            selected
+                .plan()
+                .partitions
+                .iter()
+                .map(|region| region.ep)
+                .collect::<Vec<_>>(),
+            expected,
+        );
+        assert_eq!(selected.plan().transfers.len(), expected.len() - 1);
+        assert!(
+            selected
+                .estimated_cost()
+                .is_some_and(|cost| !cost.is_lower_bound)
+        );
+        assert!(accelerator.compiled_host_claims.lock().unwrap().is_empty());
+        let mut session = selected.into_session().unwrap();
+        let x = Tensor::from_f32(&[4], &[2., 2., -15., 25.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [3., 0., 0., 5.]
+        );
+    }
+    let compiles = accelerator.compiled_host_claims.lock().unwrap();
+    assert_eq!(compiles.len(), 1);
+    assert_eq!(compiles[0].node_ids, order[..1]);
+}
+
+#[test]
+fn host_cover_discovery_honors_hard_controls_when_retaining_hints() {
+    use nxrt_cost_model::{ExecutionPhase, PhaseKind};
+
+    let graph = primitive_add_relu_graph();
+    let order = graph.topological_order().unwrap();
+    let [add, relu] = order.as_slice() else {
+        panic!("expected Add and Relu");
+    };
+    let paths = ModelPathLog::default();
+    let mut whole = AcceleratorEp::new(vec!["Add", "Relu"]);
+    whole.host_model_paths = Some(paths.clone());
+    let mut accelerator = AcceleratorEp::new(vec!["Add"]);
+    accelerator.host_model_paths = Some(ModelPathLog::default());
+    accelerator.return_host_artifact = true;
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let candidates = vec![
+        EpCandidate::from_provider(EpId(0), Arc::new(whole)),
+        EpCandidate::from_provider(EpId(1), Arc::new(accelerator)),
+        EpCandidate::from_provider(EpId(2), linked_compile_only_cpu(&weights, limits)),
+    ];
+    let selector = |id| crate::RegionSelector::Nodes([id].into());
+    let pinned = PlacementControl::new()
+        .pin_region(selector(*add), EpId(0))
+        .phase(ExecutionPhase::Decode { batch_size: 1 })
+        .phase_override(
+            PhaseKind::Decode,
+            crate::PhasePlacementOverride {
+                pinned_regions: vec![(selector(*add), EpId(1)), (selector(*relu), EpId(2))],
+                ..Default::default()
+            },
+        );
+    let unseeded =
+        HostRegionOffers::query(&graph, weights.clone(), None, candidates.clone(), &limits)
+            .unwrap();
+    assert!(
+        unseeded
+            .search(PlacementCostModel::new(), pinned.clone(), |_| Ok(true))
+            .is_err()
+    );
+    assert_eq!(paths.lock().unwrap().len(), 1);
+    for (control, expected_queries) in [
+        (pinned, 2),
+        (PlacementControl::new().exclude_ep(EpId(0)), 2),
+    ] {
+        let snapshot = HostRegionOffers::query_with_control(
+            &graph,
+            weights.clone(),
+            None,
+            candidates.clone(),
+            &limits,
+            control.clone(),
+        )
+        .unwrap();
+        assert_eq!(paths.lock().unwrap().len(), expected_queries);
+        let selected = snapshot
+            .search(PlacementCostModel::new(), control, |_| Ok(true))
+            .unwrap();
+        assert_eq!(selected.plan().partitions.len(), 2);
+        assert_eq!(selected.plan().node_placement[add], EpId(1));
+        assert_eq!(selected.plan().node_placement[relu], EpId(2));
+        let mut session = selected.into_session().unwrap();
+        let x = Tensor::from_f32(&[4], &[2., 2., -15., 25.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [3., 0., 0., 5.]
+        );
+    }
+
+    let exclusive = PlacementControl::new().require_exclusive(EpId(2));
+    let no_compiler = crate::session_build::auto_detect_cpu_ep().unwrap();
+    assert!(no_compiler.host_region_compiler().is_none());
+    let snapshot = HostRegionOffers::query_with_control(
+        &graph,
+        weights,
+        None,
+        vec![
+            EpCandidate::from_provider(EpId(0), no_compiler),
+            candidates[2].clone(),
+        ],
+        &limits,
+        exclusive.clone(),
+    )
+    .unwrap();
+    let selected = snapshot
+        .search(PlacementCostModel::new(), exclusive, |_| Ok(true))
+        .unwrap();
+    assert_eq!(selected.plan().partitions.len(), 1);
+    assert_eq!(selected.plan().partitions[0].ep, EpId(2));
+}
+
+#[test]
+fn host_cover_discovery_keeps_one_residual_for_identical_members_and_ports() {
+    let graph = build_chain(&["Relu", "Abs", "Neg"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let nodes: Vec<_> = view.nodes().collect();
+    let tail =
+        SourceRegionClaim::from_membership(&view, &nodes[1..], |node| nodes[1..].contains(&node));
+    let mut reversed = tail.clone();
+    reversed.node_ids.reverse();
+    let mut first = AcceleratorEp::new(vec!["Relu"]);
+    first.host_model_paths = Some(ModelPathLog::default());
+    let mut fallback = AcceleratorEp::new(vec!["Relu", "Abs", "Neg"]);
+    fallback.host_model_paths = Some(ModelPathLog::default());
+    fallback.host_retained_offers = Some(vec![reversed.clone(), tail]);
+    let snapshot = HostRegionOffers::query(
+        &graph,
+        weights(),
+        None,
+        vec![
+            EpCandidate::from_provider(EpId(0), Arc::new(first)),
+            EpCandidate::from_provider(EpId(1), Arc::new(fallback)),
+        ],
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    let [_, whole, residual] = snapshot.offers() else {
+        panic!("keep one residual and the original offers");
+    };
+    assert_eq!(whole.claim().node_ids.len(), 3);
+    assert_eq!(residual.claim(), &reversed);
+}
+
+#[test]
 fn linked_cpu_host_work_prices_only_supported_private_bodies() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 13);
@@ -3506,6 +3808,161 @@ fn linked_cpu_host_work_prices_only_supported_private_bodies() {
             .offers()
             .iter()
             .all(|offer| offer.claim().node_ids.len() == 2 && offer.claim().lowered_work.is_none())
+    );
+}
+
+#[test]
+fn host_cover_search_skips_mixed_offers_from_an_exclusive_provider() {
+    let graph = build_chain(&["Relu", "Abs"]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let nodes: Vec<_> = view.nodes().collect();
+    let offer = |members: &[nxrt_ir::NodeIndex]| {
+        SourceRegionClaim::from_membership(&view, members, |node| members.contains(&node))
+    };
+    let mut exclusive = AcceleratorEp::new(vec!["Relu", "Abs"]);
+    exclusive.host_model_paths = Some(ModelPathLog::default());
+    exclusive.host_offers = Some(vec![offer(&nodes[..1]), offer(&nodes)]);
+    exclusive.exclusive_host = true;
+    let exclusive = Arc::new(exclusive);
+    let mut tail = AcceleratorEp::new(vec!["Abs"]);
+    tail.host_model_paths = Some(ModelPathLog::default());
+    // These incompatible tails must not consume the bounded cover trials.
+    tail.host_offers = Some(vec![offer(&nodes[1..]); 70]);
+    let tail = Arc::new(tail);
+    let providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: exclusive.clone(),
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: tail.clone(),
+        },
+    ];
+    let candidates = providers
+        .iter()
+        .map(|slot| EpCandidate::from_provider(slot.ep, slot.provider.clone()))
+        .collect();
+    let snapshot =
+        HostRegionOffers::query(&graph, weights.clone(), None, candidates, &limits).unwrap();
+    let [first, whole, last, ..] = snapshot.offers() else {
+        panic!("expected a partial and complete exclusive offer and ordinary alternatives");
+    };
+    let priority = vec![first, last];
+    let model = PlacementCostModel::new();
+    let control = PlacementControl::default();
+    let plan = snapshot
+        .plan(
+            [priority.clone(), vec![whole]],
+            model.clone(),
+            control.clone(),
+        )
+        .unwrap();
+    assert_eq!(plan.plan().partitions.len(), 1);
+    assert_eq!(plan.plan().partitions[0].nodes, whole.claim.node_ids);
+    let mut admitted = 0;
+    let searched = snapshot
+        .search(model.clone(), control.clone(), |candidate| {
+            assert_eq!(
+                candidate.partitions.len(),
+                1,
+                "exclusive admission must precede the resource callback"
+            );
+            assert_eq!(candidate.partitions[0].ep, EpId(0));
+            admitted += 1;
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(admitted, 1);
+    assert_eq!(searched.plan().partitions[0].nodes, whole.claim.node_ids);
+
+    let pinned = control.clone().pin_region(
+        crate::RegionSelector::Nodes(last.claim.node_ids.iter().copied().collect()),
+        EpId(1),
+    );
+    let rejected = [
+        snapshot
+            .plan([priority], model.clone(), control)
+            .unwrap_err(),
+        snapshot
+            .search(model, pinned, |_| {
+                panic!("incompatible cover reached resource admission")
+            })
+            .unwrap_err(),
+        plan_with_selected_host_regions(
+            &graph,
+            &providers,
+            vec![
+                (first.ep(), first.claim.clone()),
+                (last.ep(), last.claim.clone()),
+            ],
+            &weights,
+            None,
+            &limits,
+        )
+        .unwrap_err(),
+    ];
+    for error in rejected {
+        assert!(
+            error
+                .to_string()
+                .contains("requires exclusive graph ownership"),
+            "{error}"
+        );
+    }
+    assert!(exclusive.compiled_host_claims.lock().unwrap().is_empty());
+    assert!(tail.compiled_host_claims.lock().unwrap().is_empty());
+}
+
+#[test]
+fn forwarding_only_host_cover_has_no_scoped_allocation_owner() {
+    use nxrt_ep_api::resources::{ExecutionResources, ResourceDomain};
+    use nxrt_memory_governor::ProcessMemoryManager;
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1]));
+    graph.add_input(x);
+    graph.add_output(x);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let snapshot = HostRegionOffers::query(
+        &graph,
+        weights.clone(),
+        None,
+        vec![EpCandidate::from_provider(
+            EpId(0),
+            linked_compile_only_cpu(&weights, limits),
+        )],
+        &limits,
+    )
+    .unwrap();
+    let select = || {
+        snapshot
+            .search(
+                PlacementCostModel::new(),
+                PlacementControl::default(),
+                |_| Ok(true),
+            )
+            .unwrap()
+    };
+    let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+    assert_eq!(
+        select().into_session().unwrap().run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [3.],
+    );
+    let manager = ProcessMemoryManager::new().unwrap();
+    let resources =
+        Arc::new(ExecutionResources::new(ResourceDomain::new(&manager), vec![]).unwrap());
+    let Err(error) = select().into_session_with_resources(resources) else {
+        panic!("a scoped cover needs a selected allocation provider");
+    };
+    assert!(
+        error.to_string().contains("select a nonempty cover"),
+        "{error}"
     );
 }
 
@@ -3759,10 +4216,10 @@ fn selected_host_offers_keep_their_lowered_work_after_topological_ordering() {
             .collect()
     };
     let uncalibrated = PlacementPlanner::new(candidates(&providers));
-    assert_eq!(
-        uncalibrated.estimate_lowered_cover(&graph, &plan).unwrap(),
-        None
-    );
+    let unpriced_copy = uncalibrated.lowered_cover_cost(&graph, &plan).unwrap();
+    assert!(unpriced_copy.regions.iter().all(Option::is_some));
+    assert_eq!(unpriced_copy.transfers, [None]);
+    assert_eq!(unpriced_copy.total, None);
 
     let mut model = PlacementCostModel::new();
     model.set_transfer_profile(
@@ -3802,6 +4259,7 @@ fn selected_host_offers_keep_their_lowered_work_after_topological_ordering() {
         .unwrap();
     let shared = selected.plan();
     assert!(shared.transfers.is_empty());
+    assert!(selected.cost_breakdown().transfers.is_empty());
     assert_eq!(
         PlacementPlanner::new(candidates_with_sharing)
             .estimate_lowered_cover(&graph, shared)
@@ -4062,6 +4520,35 @@ fn compiled_host_cover_keeps_data_dependent_shapes_inside_the_offer() {
     assert_eq!(seeds.len(), 1);
     let seed = seeds.pop().unwrap();
     assert_eq!(seed.node_ids, [nonzero, shape]);
+    let mut bad_hint = AcceleratorEp::new(vec!["NonZero"]);
+    bad_hint.host_model_paths = Some(ModelPathLog::default());
+    let mut hint = AcceleratorEp::new(vec!["NonZero", "Shape"]);
+    hint.host_model_paths = Some(ModelPathLog::default());
+    let snapshot = HostRegionOffers::query(
+        &graph,
+        weights.clone(),
+        None,
+        vec![
+            EpCandidate::from_provider(EpId(0), Arc::new(bad_hint)),
+            EpCandidate::from_provider(EpId(1), Arc::new(hint)),
+            EpCandidate::from_provider(EpId(2), providers[1].provider.clone()),
+        ],
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(snapshot.offers()[0].claim().node_ids, [nonzero]);
+    let ranked = snapshot
+        .search(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            |_| Ok(true),
+        )
+        .unwrap();
+    assert_eq!(ranked.plan().partitions.len(), 2);
+    assert_eq!(ranked.plan().partitions[0].nodes, [nonzero, shape]);
+    assert_eq!(ranked.plan().partitions[0].ep, EpId(1));
+    assert_eq!(ranked.plan().partitions[1].nodes, [neg]);
+    assert_eq!(ranked.plan().partitions[1].ep, EpId(2));
     let plan = plan_with_selected_host_regions(
         &graph,
         &providers,
@@ -4133,6 +4620,54 @@ fn compiled_host_cover_keeps_data_dependent_shapes_inside_the_offer() {
     )
     .unwrap_err();
     assert!(error.to_string().contains("spans Host regions"), "{error}");
+
+    let total = graph.create_named_value("total", DataType::Int64, static_shape([2]));
+    let add = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(y), Some(other_output)],
+        vec![total],
+    ));
+    graph.set_outputs(vec![total]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let offer = |members: &[NodeId]| {
+        let nodes: Vec<_> = members
+            .iter()
+            .map(|&id| view.node_index(id).unwrap())
+            .collect();
+        SourceRegionClaim::from_membership(&view, &nodes, |node| nodes.contains(&node))
+    };
+    let joined = [nonzero, shape, neg, other_nonzero, other_shape];
+    let mut snapshot_candidates: Vec<_> = [&joined[..3], &joined[..]]
+        .into_iter()
+        .enumerate()
+        .map(|(index, members)| {
+            let mut host = AcceleratorEp::new(vec!["NonZero", "Shape", "Neg"]);
+            host.host_model_paths = Some(ModelPathLog::default());
+            host.host_offers = Some(vec![offer(members)]);
+            EpCandidate::from_provider(EpId(index as u32), Arc::new(host))
+        })
+        .collect();
+    snapshot_candidates.push(EpCandidate::from_provider(
+        EpId(2),
+        providers[1].provider.clone(),
+    ));
+    let snapshot =
+        HostRegionOffers::query(&graph, weights, None, snapshot_candidates, &limits).unwrap();
+    assert_eq!(snapshot.offers()[0].claim().node_ids, joined[..3]);
+    let compared = snapshot
+        .search(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            |_| Ok(true),
+        )
+        .unwrap();
+    assert_eq!(compared.plan().partitions.len(), 2);
+    assert_eq!(compared.plan().partitions[0].nodes, joined);
+    assert_eq!(compared.plan().partitions[0].ep, EpId(1));
+    assert_eq!(compared.plan().partitions[1].nodes, [add]);
+    assert_eq!(compared.plan().partitions[1].ep, EpId(2));
 }
 
 #[test]
@@ -4532,7 +5067,7 @@ fn priority_offers_preserve_earlier_regions_without_closing_a_cycle() {
         &view,
         &plan.partitions[1..2],
         &HashSet::from([relu, add]),
-        &offers,
+        offers.iter(),
         None,
     )
     .unwrap();
@@ -8013,7 +8548,7 @@ fn session_lanes_validate_and_rebind_without_device_resources_on_host() {
                 .run_scoped_host_inputs(&[("x", input.borrow_host().unwrap())])
                 .unwrap();
             assert_byte_identical(&scoped, &expected);
-            assert!(lane.device.submission.is_none());
+            assert!(lane.device.stream.is_none());
             assert!(lane.device.workspace.is_none());
             assert!(lane.device.fixed_sequences.is_none());
         }
@@ -9020,6 +9555,7 @@ fn assigned_device_region_owns_slot_zero_and_cannot_advance() {
             None,
             None,
             Some(plan),
+            true, // Explicit placement must win even when Host root probing is enabled.
         )
     };
     let (graph, writer) = deferred_device_graph();
@@ -9309,6 +9845,7 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
             &label,
             "plugin_ordered_regions.c",
         );
+        let address = crate::plugin_provider::domain_tests::readback_address(&path);
         let (provider, ledger, stats) = deferred_region_provider(
             path,
             if fail {
@@ -9396,10 +9933,10 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
             assert_eq!(stats()[1..], [0, 0, 1]);
         }
         let mut lane = session.execution_lane();
-        for (step, x) in [3., -7.].into_iter().enumerate() {
+        for (step, x) in [3., -7., 5.].into_iter().enumerate() {
             let input = Tensor::from_f32(&[1], &[x]).unwrap();
             let inputs = [("x", &input)];
-            if fail {
+            if fail && step > 0 {
                 let mut sentinel = Tensor::from_f32(&[1], &[91.]).unwrap();
                 // SAFETY: the terminal CPU result has exclusive access to this
                 // independent destination until the synchronous run returns.
@@ -9416,29 +9953,46 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
                 .to_string();
                 assert_eq!(sentinel.to_vec_f32(), [91.]);
                 assert!(
-                    error.contains(if step == 0 {
+                    error.contains(if step == 1 {
                         "second slot"
                     } else {
-                        "quarantined"
+                        "Quarantined"
                     }),
                     "{error}"
                 );
-                assert_eq!(stats()[1..], [4, 8, 1]);
+                assert_eq!(stats(), [3, 8, 16, 1]);
+                assert!(lane.device.workspace.is_none());
+                assert_eq!(ledger.used(Tier::Device), 12);
                 continue;
             }
-            let values = lane
-                .run(&inputs)
-                .unwrap()
+            let results = lane.run(&inputs).unwrap();
+            assert_eq!(results[usize::from(mixed)].device_ptr().addr(), address(1));
+            assert_eq!(results.last().unwrap().device_ptr().addr(), address(0));
+            let values = results
                 .iter()
                 .map(|t| t.to_vec_f32()[0])
                 .collect::<Vec<_>>();
-            assert!(lane.device.workspace.is_none());
+            let workspace = lane.device.workspace.as_ref().unwrap();
+            assert_eq!(workspace.ports.len(), 3);
+            assert!(workspace.region_scratch.is_empty());
             if mixed {
                 assert_eq!(values, [x, 1. - x, x - 1., 2. - x]);
             } else {
                 assert_eq!(values, [x + 1., x + 2.]);
             }
-            assert_eq!(stats()[1..], [4 * (step + 1), 8 * (step + 1), 1]);
+            assert_eq!(stats(), [3, 4 * (step + 1), 8 * (step + 1), 1]);
+            assert_eq!(ledger.used(Tier::Device), 12);
+        }
+        drop(lane);
+        if !fail {
+            assert_eq!(ledger.used(Tier::Device), 0);
+            let input = Tensor::from_f32(&[1], &[4.]).unwrap();
+            let results = session.run(&[("x", &input)]).unwrap();
+            assert_eq!(
+                results.last().unwrap().to_vec_f32(),
+                [if mixed { -2. } else { 6. }]
+            );
+            assert_eq!(stats(), [6, 16, 32, 1]);
             assert_eq!(ledger.used(Tier::Device), 0);
         }
     }
@@ -9576,6 +10130,7 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
         "whole-regions",
         "plugin_ordered_regions.c",
     );
+    let address = crate::plugin_provider::domain_tests::readback_address(&path);
     let (graph, writer) = deferred_device_graph();
     let weights = weights();
     let limits = OnnxLoadLimits::default();
@@ -9638,6 +10193,7 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
         let first = Tensor::from_f32(&[1], &[3.]).unwrap();
         let second = Tensor::from_f32(&[1], &[8.]).unwrap();
         let reference = session.run(&[("x", &first)]).unwrap();
+        assert_eq!(reference[0].device_ptr().addr(), address(0));
         assert_eq!(reference[0].to_vec_f32(), [4.]);
         assert_eq!(ledger.used(Tier::Device), 0);
 
@@ -9645,6 +10201,7 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
         lane.enable_fixed_sequence_capture().unwrap();
         let before = stats();
         let snapshot = lane.run(&[("x", &first)]).unwrap();
+        assert_eq!(snapshot[0].device_ptr().addr(), address(0));
         assert!(matches!(
             lane.device.fixed_sequences.as_ref().unwrap().get(&0),
             Some(FixedSequence::Prepared { calls: 1, .. })
@@ -9653,6 +10210,8 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
         let outputs = lane
             .run_host_inputs(&[("x", second.borrow_host().unwrap())])
             .unwrap();
+        assert_eq!(outputs[0].device_ptr().addr(), address(0));
+        assert_ne!(outputs[0].device_ptr(), snapshot[0].device_ptr());
         assert_eq!(outputs[0].to_vec_f32(), [9.]);
         assert_byte_identical(&snapshot, &reference);
         let after = stats();
@@ -9963,7 +10522,7 @@ fn mixed_lane_reuses_fenced_scratch_and_rechecks_each_request() {
     assert_eq!(stats()[0] - before[0], 3);
     assert_eq!(ledger.used(Tier::Device), 16);
     let workspace = lane.device.workspace.as_deref_mut().unwrap();
-    assert!(workspace.take_port(16).is_none());
+    assert!(workspace.ports.take(16).is_none());
     assert_eq!(ledger.used(Tier::Device), 8);
     drop(lane);
     assert_eq!(ledger.used(Tier::Device), 0);
@@ -9977,14 +10536,17 @@ fn ordered_device_fence_follows_independent_cpu_and_precedes_dependent_cpu() {
         "ordered-regions",
         "plugin_ordered_regions.c",
     );
+    let address = crate::plugin_provider::domain_tests::readback_address(&path);
     let (mut session, ledger, stats) = deferred_region_session(path, "ordered", true);
     let mut lane = session.execution_lane();
     let mut run = |x: f32, idx: i64| {
         let x = Tensor::from_f32(&[1], &[x]).unwrap();
         let a = Tensor::from_f32(&[1], &[4.]).unwrap();
         let idx = Tensor::from_i64(&[1], &[idx]).unwrap();
-        lane.run(&[("a", &a), ("x", &x), ("idx", &idx)])
-            .map(|out| out.iter().map(|v| v.to_vec_f32()[0]).collect::<Vec<_>>())
+        lane.run(&[("a", &a), ("x", &x), ("idx", &idx)]).map(|out| {
+            assert_eq!(out[1].device_ptr().addr(), address(0));
+            out.iter().map(|v| v.to_vec_f32()[0]).collect::<Vec<_>>()
+        })
     };
     assert_eq!(run(2., 0).unwrap(), [7., 3., 4.]);
     assert_eq!(ledger.used(Tier::Device), 8);

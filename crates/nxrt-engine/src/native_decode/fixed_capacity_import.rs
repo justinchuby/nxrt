@@ -125,6 +125,57 @@ impl FixedCapacityHostDecoder {
         self.active.session.decode(tokens, self.current_len())
     }
 
+    /// Ensure space for an absolute token count on a live prefix. This never
+    /// submits tokens. Reuse a sufficient prepared target even when it is
+    /// smaller than the default bucket. Never discard a caller's reservation.
+    /// A failed transfer leaves the destination prepared for retry.
+    pub fn ensure_capacity(
+        &mut self,
+        required: usize,
+    ) -> anyhow::Result<nxrt_kv::KvCapacityGrowth> {
+        use nxrt_kv::{KvCapacityGrowth, KvCapacityPlan};
+        let old_capacity = self.capacity();
+        let target = match nxrt_kv::plan_kv_capacity(old_capacity, required, self.capacity_limit())
+        {
+            KvCapacityPlan::Unchanged => return Ok(KvCapacityGrowth::Unchanged),
+            KvCapacityPlan::Exceeded => return Err(self.capacity_exceeded(required)),
+            KvCapacityPlan::GrowTo(target) => target,
+        };
+        let valid_len = self.current_len();
+        anyhow::ensure!(
+            valid_len > 0,
+            "live growth requires a committed prefix. Open the decoder with an initial capacity of at least {required} for the first prefill"
+        );
+        if let Some(pending) = self.pending_capacity() {
+            anyhow::ensure!(
+                pending >= required,
+                "prepared capacity {pending} cannot fit {required} tokens. Call discard_growth() before requesting a larger destination"
+            );
+        } else {
+            self.prepare_growth(target)?;
+        }
+        self.grow()?;
+        Ok(KvCapacityGrowth::Grew {
+            old_capacity,
+            new_capacity: self.capacity(),
+            valid_len,
+        })
+    }
+
+    fn capacity_exceeded(&self, larger: usize) -> anyhow::Error {
+        let current = self.capacity();
+        if larger > self.ceiling {
+            return anyhow::anyhow!(
+                "fixed-capacity Host growth {current} -> {larger} exceeds the prepared context ceiling {}. Prepare the model with a context limit of at least {larger}, or request a smaller destination within this ceiling",
+                self.ceiling
+            );
+        }
+        let limit = self.capacity_limit();
+        anyhow::anyhow!(
+            "fixed-capacity Host growth {current} -> {larger} exceeds the fixed attention capacity limit {limit}. Choose a capacity at most {limit} or replay the prefix on the standard decoder"
+        )
+    }
+
     /// Compile and admit exactly one larger destination. The committed
     /// prefix is selected later, at grow(), so decoding may continue.
     pub fn prepare_growth(&mut self, larger: NonZeroUsize) -> anyhow::Result<()> {
@@ -137,16 +188,9 @@ impl FixedCapacityHostDecoder {
             larger.get() > current,
             "requested capacity {larger} must exceed the current capacity {current}"
         );
-        anyhow::ensure!(
-            larger.get() <= self.ceiling,
-            "fixed-capacity Host growth {current} -> {larger} exceeds the prepared context ceiling {}. Prepare the model with a context limit of at least {larger}, or request a smaller destination within this ceiling",
-            self.ceiling
-        );
-        let limit = self.capacity_limit();
-        anyhow::ensure!(
-            larger.get() <= limit,
-            "fixed-capacity Host growth {current} -> {larger} exceeds the fixed attention capacity limit {limit}. Choose a capacity at most {limit} or replay the prefix on the standard decoder"
-        );
+        if larger.get() > self.capacity_limit() {
+            return Err(self.capacity_exceeded(larger.get()));
+        }
         let target = (self.build)(larger)?;
         let transfer = self
             .active
@@ -1099,6 +1143,12 @@ fn exclusive_growth_keeps_other_owners_and_rejects_the_old_checkpoint() -> anyho
     assert_eq!(bounded.capacity_limit(), 2051);
     bounded.decode(&[0, 1])?;
     let version = bounded.active.session.past.version().unwrap();
+    let excess = bounded.ensure_capacity(2052).unwrap_err();
+    assert!(
+        excess
+            .to_string()
+            .contains("fixed attention capacity limit 2051")
+    );
     let err = bounded
         .prepare_growth(NonZeroUsize::new(2052).unwrap())
         .unwrap_err();
@@ -1113,8 +1163,14 @@ fn exclusive_growth_keeps_other_owners_and_rejects_the_old_checkpoint() -> anyho
     assert_eq!((bounded.capacity(), bounded.current_len()), (16, 2));
     assert_eq!(bounded.capacity_limit(), 2051);
     let limit = NonZeroUsize::new(bounded.capacity_limit()).unwrap();
-    bounded.prepare_growth(limit)?;
-    bounded.grow()?;
+    assert_eq!(
+        bounded.ensure_capacity(2051)?,
+        nxrt_kv::KvCapacityGrowth::Grew {
+            old_capacity: 16,
+            new_capacity: 2051,
+            valid_len: 2,
+        }
+    );
     assert_eq!((bounded.capacity(), bounded.current_len()), (2051, 2));
     let mut oracle = prepared.open_fixed_capacity_host_decoder(limit)?;
     oracle.decode(&[0, 1])?;
@@ -1230,6 +1286,21 @@ fn fixed_capacity_family_retries_after_a_second_partial_migration() -> anyhow::R
         assert!(decoder.prepare_growth(n(capacity)).is_err());
         assert_eq!(decoder.pending_capacity(), None);
     }
+    assert!(
+        decoder
+            .ensure_capacity(5)
+            .unwrap_err()
+            .to_string()
+            .contains("initial capacity")
+    );
+    assert!(
+        decoder
+            .ensure_capacity(17)
+            .unwrap_err()
+            .to_string()
+            .contains("context ceiling 16")
+    );
+    assert_eq!(decoder.pending_capacity(), None);
     decoder.prepare_growth(n(12))?;
     let unused = Arc::downgrade(&decoder.pending.as_ref().unwrap().plan.target);
     assert!(decoder.prepare_growth(n(8)).is_err());
@@ -1240,23 +1311,50 @@ fn fixed_capacity_family_retries_after_a_second_partial_migration() -> anyhow::R
     assert!(decoder.grow().is_err(), "no committed prefix yet");
     assert_eq!(decoder.pending_capacity(), Some(8));
     compare(&mut decoder, &[0, 1, 3])?;
+    assert_eq!(
+        decoder.ensure_capacity(4)?,
+        nxrt_kv::KvCapacityGrowth::Unchanged
+    );
+    assert!(
+        decoder
+            .ensure_capacity(9)
+            .unwrap_err()
+            .to_string()
+            .contains("discard_growth")
+    );
+    assert_eq!(decoder.pending_capacity(), Some(8));
     let retired = Arc::downgrade(&decoder.active.session.physical_output_origin);
-    decoder.grow()?;
+    assert_eq!(
+        decoder.ensure_capacity(5)?,
+        nxrt_kv::KvCapacityGrowth::Grew {
+            old_capacity: 4,
+            new_capacity: 8,
+            valid_len: 3,
+        }
+    );
     assert!(retired.upgrade().is_none());
     assert_eq!((decoder.capacity(), decoder.current_len()), (8, 3));
     compare(&mut decoder, &[2])?;
-    decoder.prepare_growth(n(16))?;
     compare(&mut decoder, &[4, 5])?;
     let version = decoder.active.session.past.version().unwrap();
     {
         let _fail = fail_host_fixed_restore_at(1);
-        assert!(format!("{:#}", decoder.grow().unwrap_err()).contains("failure at slot 1"));
+        assert!(
+            format!("{:#}", decoder.ensure_capacity(9).unwrap_err()).contains("failure at slot 1")
+        );
     }
     assert!(version.matches(&decoder.active.session.past));
     assert_eq!((decoder.capacity(), decoder.current_len()), (8, 6));
     assert_eq!(decoder.pending_capacity(), Some(16));
     compare(&mut decoder, &[6])?;
-    decoder.grow()?;
+    assert_eq!(
+        decoder.ensure_capacity(9)?,
+        nxrt_kv::KvCapacityGrowth::Grew {
+            old_capacity: 8,
+            new_capacity: 16,
+            valid_len: 7,
+        }
+    );
     assert_eq!((decoder.capacity(), decoder.current_len()), (16, 7));
     assert_eq!(decoder.pending_capacity(), None);
     compare(&mut decoder, &[1, 2])?;

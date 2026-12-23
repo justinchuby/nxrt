@@ -59,7 +59,8 @@ static OrtStatus *governed(const void *memory, const char *name,
             ? "ordered" : name, base, out));
     if (synchronous_deferred) {
         (*out)->IsStreamAware = NULL;
-        if (!strcmp(name, "synchronous-failure")) fail_copy_at = 3;
+        // Fail after one successful run, on the second download into reused ports.
+        if (!strcmp(name, "synchronous-failure")) fail_copy_at = 6;
     }
     return NULL;
 }

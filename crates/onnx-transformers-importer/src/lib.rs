@@ -14,6 +14,7 @@ mod gpt;
 mod gpt_neo;
 mod gpt_neox;
 mod hifi_gan;
+mod idefics3;
 mod mpt;
 mod openai_gpt;
 mod opt;
@@ -80,6 +81,7 @@ pub use encoder::{
     import_token_classification_checkpoint,
 };
 pub use hifi_gan::{ImportedHifiGan, VocoderGeometry, import_hifi_gan_checkpoint};
+pub use idefics3::{ImportedIdefics3Connector, import_idefics3_connector_checkpoint};
 pub use resolver::{ArchitectureResolvers, CheckpointTensors};
 pub use siglip::{ImportedSiglip, SiglipVisionInput, import_siglip_checkpoint};
 pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint};
@@ -92,8 +94,9 @@ pub use vision::siglip2_vision::{
 };
 pub use vision::{
     ImageFeatureLayout, ImportedBeitMaskedImage, ImportedImageClassifier, ImportedImageFeatures,
-    import_beit_masked_image_checkpoint, import_image_classification_checkpoint,
-    import_image_feature_checkpoint,
+    ImportedSegformerSegmentation, import_beit_masked_image_checkpoint,
+    import_image_classification_checkpoint, import_image_feature_checkpoint,
+    import_segformer_segmentation_checkpoint,
 };
 pub use waveform::{
     ImportedWaveformClassifier, ImportedWaveformCtc, ImportedWaveformFeatures,

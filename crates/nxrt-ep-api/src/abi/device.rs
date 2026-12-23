@@ -349,7 +349,7 @@ impl RegisteredDevice {
 pub(super) struct DeviceBoundary {
     pub(super) stream_aware: bool,
     pub(super) info: *const ort::OrtMemoryInfo,
-    pub(super) transaction: Mutex<DeviceTransaction>,
+    transaction: Mutex<DeviceTransaction>,
     allocations: Mutex<HashSet<usize>>,
 }
 
@@ -365,7 +365,7 @@ impl DeviceBoundary {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DeviceTransaction {
+enum DeviceTransaction {
     Idle,
     Acquiring,
     PreparingDispatch,
@@ -380,31 +380,6 @@ pub(super) struct InvocationStream {
     pub(super) raw: *mut ort::OrtSyncStreamImpl,
     release: unsafe extern "C" fn(*mut ort::OrtSyncStreamImpl),
     runtime: Arc<PluginRuntime>,
-}
-
-pub(super) enum ComputeStream {
-    Owned(InvocationStream),
-    Shared(Rc<InvocationStream>),
-}
-
-impl std::ops::Deref for ComputeStream {
-    type Target = InvocationStream;
-
-    fn deref(&self) -> &InvocationStream {
-        match self {
-            Self::Owned(stream) => stream,
-            Self::Shared(stream) => stream,
-        }
-    }
-}
-
-impl ComputeStream {
-    fn into_owned(self) -> InvocationStream {
-        match self {
-            Self::Owned(stream) => stream,
-            Self::Shared(_) => unreachable!("retained replay keeps its original owned stream"),
-        }
-    }
 }
 
 impl InvocationStream {
@@ -443,7 +418,7 @@ impl InvocationStream {
         )
     }
 
-    fn create(runtime: &Arc<PluginRuntime>, boundary: &DeviceBoundary) -> Result<Option<Self>> {
+    fn create(runtime: &Arc<PluginRuntime>, boundary: &DeviceBoundary) -> Result<Option<Rc<Self>>> {
         if !boundary.stream_aware {
             return Ok(None);
         }
@@ -483,7 +458,7 @@ impl InvocationStream {
                 "stream requires a compatible ABI, GetHandle, and Flush; use a complete stream-aware plugin",
             ));
         }
-        Ok(Some(owner))
+        Ok(Some(Rc::new(owner)))
     }
 
     fn flush(&self, index: usize) -> Result<()> {
@@ -511,8 +486,8 @@ mod bound;
 mod replay;
 pub use bound::{
     CompletedDeviceDispatch, DeviceDispatchInput, FixedDeviceFeedback, FixedDeviceSequence,
-    PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceStream, PreparedBudgetedDispatch,
-    PreparedDeviceDispatch,
+    PendingDeviceDispatch, PluginDeviceAllocation, PluginDevicePorts, PluginDeviceStream,
+    PreparedBudgetedDispatch, PreparedDeviceDispatch,
 };
 pub(super) use bound::{DispatchWorkspace, prepare_dispatch};
 pub use replay::{
@@ -543,9 +518,9 @@ pub enum PluginOutputDisposition {
 }
 
 /// One completed output, in compiled port order.
-pub enum PluginDeviceOutput {
+pub enum PluginDeviceOutput<Host = Vec<u8>> {
     /// Contiguous native-endian tensor bytes.
-    Host(Vec<u8>),
+    Host(Host),
     Resident(PluginDeviceTensor),
 }
 
@@ -755,7 +730,7 @@ fn same_unique_members<T: Copy + Eq + std::hash::Hash>(
 }
 
 #[derive(Clone)]
-struct TensorSpec {
+pub(super) struct TensorSpec {
     dtype: DataType,
     shape: Vec<usize>,
     len: usize,
@@ -1347,6 +1322,21 @@ struct State {
 }
 
 impl State {
+    fn compute(&self, context: &mut HostKernelContext<'_>) -> Result<()> {
+        let shared = &self.shared;
+        invoke_device_compute(context, &shared.runtime, shared.index, |context| unsafe {
+            (shared.compute)(shared.info, self.raw, context)
+        })
+    }
+
+    fn compute_and_flush(
+        &self,
+        context: &mut HostKernelContext<'_>,
+    ) -> std::result::Result<(), SubmissionFailure> {
+        let submitted = self.compute(context);
+        finish_compute(context, self.shared.index, submitted)
+    }
+
     fn context(
         &self,
         inputs: Vec<Option<HostOrtValue>>,
@@ -1381,9 +1371,16 @@ impl Drop for State {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static STAGING_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) struct HostStaging {
     data: std::ptr::NonNull<u8>,
     layout: std::alloc::Layout,
+    // The ABI may only see the current payload, even after a larger prefill.
+    len: usize,
 }
 
 impl HostStaging {
@@ -1399,8 +1396,12 @@ impl HostStaging {
     }
 
     fn allocate(layout: std::alloc::Layout) -> Result<Self> {
-        // TensorSpec proves a nonzero extent. Keep the original writable
-        // allocation pointer, not one derived from a shared byte borrow.
+        if layout.size() == 0 {
+            return Err(kernel_error(
+                "empty Host staging would have no storage; skip the transfer for a zero-length tensor",
+            ));
+        }
+        // Preserve the original writable allocation pointer.
         let data = std::ptr::NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }).ok_or_else(
             || {
                 kernel_error(format!(
@@ -1409,23 +1410,48 @@ impl HostStaging {
                 ))
             },
         )?;
-        Ok(Self { data, layout })
+        #[cfg(test)]
+        STAGING_ALLOCS.with(|n| n.set(n.get() + 1));
+        Ok(Self {
+            data,
+            layout,
+            len: layout.size(),
+        })
     }
 
-    /// Grow monotonically across the different sizes and alignments of the
-    /// fixed input ports. Only the written prefix belongs to the current view.
-    fn write_refill(&mut self, bytes: &[u8], alignment: usize) -> Result<()> {
-        if self.layout.size() < bytes.len() || self.layout.align() < alignment {
-            let len = self.layout.size().max(bytes.len());
-            let align = self.layout.align().max(alignment);
-            let layout = std::alloc::Layout::from_size_align(len, align).map_err(|e| {
-                kernel_error(format!("cannot grow fixed Device staging to {len} bytes aligned to {align}: {e}; reduce the input size"))
-            })?;
-            *self = Self::allocate(layout)?;
-        }
-        // SAFETY: the private allocation has sufficient extent and alignment.
-        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr(), bytes.len()) };
-        Ok(())
+    fn reclaim(source: HostOrtValue) -> Self {
+        let HostOrtValueStorage::Staging(owner) = source.storage else {
+            unreachable!("only owned staging enters the upload workspace")
+        };
+        owner
+    }
+
+    /// Keep the largest required extent and alignment across refills.
+    fn refill(previous: Option<Self>, bytes: &[u8], alignment: usize) -> Result<Self> {
+        let mut staging = match previous {
+            Some(owner)
+                if owner.layout.size() >= bytes.len() && owner.layout.align() >= alignment =>
+            {
+                owner
+            }
+            other => {
+                let (len, align) = other.as_ref().map_or((bytes.len(), alignment), |owner| {
+                    (
+                        owner.layout.size().max(bytes.len()),
+                        owner.layout.align().max(alignment),
+                    )
+                });
+                let layout = std::alloc::Layout::from_size_align(len, align).map_err(|e| {
+                    kernel_error(format!("invalid Device upload layout of {len} bytes aligned to {align}: {e}; reduce the input size"))
+                })?;
+                drop(other);
+                Self::allocate(layout)?
+            }
+        };
+        // SAFETY: this exclusive allocation has sufficient extent and alignment.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr(), bytes.len()) };
+        staging.len = bytes.len();
+        Ok(staging)
     }
 
     pub(super) fn ptr(&self) -> *mut u8 {
@@ -1433,7 +1459,7 @@ impl HostStaging {
     }
 
     pub(super) fn len(&self) -> usize {
-        self.layout.size()
+        self.len
     }
 }
 
@@ -1460,66 +1486,82 @@ fn quarantine_submission(
     ))
 }
 
-struct ComputeFailure {
-    error: EpError,
-    completed: bool,
+// A rejected submission and an uncertain completion have different
+// ownership rules even though neither can publish results. A new failure
+// (e.g. during a subsequent copy) requires its own completion proof.
+#[derive(Debug)]
+enum SubmissionFailure {
+    Retire(EpError),
+    Quarantine(EpError),
 }
 
-impl From<EpError> for ComputeFailure {
+impl From<EpError> for SubmissionFailure {
     fn from(error: EpError) -> Self {
-        Self {
-            error,
-            completed: false,
+        Self::Quarantine(error)
+    }
+}
+
+impl SubmissionFailure {
+    fn rejected(error: EpError, fence: Result<()>) -> Self {
+        match fence {
+            Ok(()) => Self::Retire(error),
+            Err(fence) => Self::Quarantine(kernel_error(format!(
+                "{error}; fencing the failed Device dispatch also failed: {fence}"
+            ))),
+        }
+    }
+
+    fn resolve(self, reservation: bound::DispatchReservation<'_>, owners: impl Sized) -> EpError {
+        match self {
+            Self::Retire(error) => error,
+            Self::Quarantine(error) => reservation.quarantine(owners, error),
         }
     }
 }
 
-fn compute_and_flush(
-    context: &mut HostKernelContext<'_>,
-    runtime: &PluginRuntime,
+fn after_fence(
+    submitted: Result<()>,
+    fence: Result<()>,
+) -> std::result::Result<(), SubmissionFailure> {
+    match submitted {
+        Err(error) => Err(SubmissionFailure::rejected(error, fence)),
+        Ok(()) => fence.map_err(SubmissionFailure::Quarantine),
+    }
+}
+
+fn finish_compute(
+    context: &HostKernelContext<'_>,
     index: usize,
-    compute: impl FnOnce(*mut ort::OrtKernelContext) -> ort::OrtStatusPtr,
-) -> std::result::Result<(), ComputeFailure> {
-    if let Err(error) = invoke_device_compute(context, runtime, index, compute) {
-        #[allow(
-            clippy::unnecessary_cast,
-            reason = "OrtErrorCode is platform-dependent"
-        )]
-        const INVALID_ARGUMENT: u32 = ort::ORT_INVALID_ARGUMENT as u32;
-        if (context.device_replay.is_some()
+    submitted: Result<()>,
+) -> std::result::Result<(), SubmissionFailure> {
+    // The ordinary plugin contract only permits recovery from rejected
+    // arguments. Replay has its own certified write bounds. A prepared
+    // dispatch explicitly owns every outstanding port until its fence.
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "OrtErrorCode is platform-dependent"
+    )]
+    const INVALID_ARGUMENT: u32 = ort::ORT_INVALID_ARGUMENT as u32;
+    if let Some(stream) = &context.stream
+        && (submitted.is_ok()
+            || context.device_replay.is_some()
             || matches!(
-                &error,
-                EpError::PluginExecutionFailed {
+                &submitted,
+                Err(EpError::PluginExecutionFailed {
                     code: INVALID_ARGUMENT,
                     ..
-                }
+                })
             ))
-            && let Some(stream) = &context.stream
-        {
-            return match stream.flush(index) {
-                Ok(()) => Err(ComputeFailure {
-                    error,
-                    completed: true,
-                }),
-                Err(fence) => Err(kernel_error(format!(
-                    "{error}; fencing rejected Device invocation failed: {fence}"
-                ))
-                .into()),
-            };
-        }
-        return Err(error.into());
-    }
-    if let Some(stream) = &context.stream {
-        stream.flush(index)?;
+    {
+        after_fence(submitted, stream.flush(index))?;
+    } else {
+        submitted?;
     }
     if let Some(scratch) = context.device_scratch() {
         scratch
             .borrow()
             .require_complete()
-            .map_err(|error| ComputeFailure {
-                error,
-                completed: true,
-            })?;
+            .map_err(SubmissionFailure::Retire)?;
     }
     Ok(())
 }
@@ -1546,18 +1588,72 @@ enum SubmissionInput<'a> {
     External(Box<dyn FnMut(usize) -> Result<usize>>),
 }
 
+/// Own the destination before submitting any transfer. Both implementations
+/// travel through the same completion and quarantine paths. Only a successful
+/// readback can turn this storage into a result.
+pub(super) trait ReadbackTarget: Copy {
+    type Output;
+    fn prepare_readback(self, spec: &TensorSpec) -> Result<HostOrtValue>;
+    fn finish(self, host: HostOrtValue) -> Self::Output;
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct StagedReadback;
+
+impl ReadbackTarget for StagedReadback {
+    type Output = Vec<u8>;
+
+    fn prepare_readback(self, spec: &TensorSpec) -> Result<HostOrtValue> {
+        spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))
+    }
+
+    fn finish(self, host: HostOrtValue) -> Vec<u8> {
+        let HostOrtValueStorage::Staging(bytes) = host.storage else {
+            unreachable!("private Host staging")
+        };
+        // SAFETY: the completed transfer initialized the owned staging range.
+        unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec()
+    }
+}
+
+impl ReadbackTarget for &Arc<dyn crate::ExecutionProvider> {
+    type Output = crate::HostOutputBytes;
+
+    fn prepare_readback(self, spec: &TensorSpec) -> Result<HostOrtValue> {
+        spec.value(HostOrtValueStorage::Output(
+            crate::host_output::HostAllocation::new(self, spec.len)?,
+        ))
+    }
+
+    fn finish(self, host: HostOrtValue) -> crate::HostOutputBytes {
+        let HostOrtValueStorage::Output(owner) = host.storage else {
+            unreachable!("provider-owned Host readback")
+        };
+        crate::HostOutputBytes::from_allocation(owner)
+    }
+}
+
 enum SubmissionCompletion {
     Readback(Vec<HostOrtValue>),
     Resident,
     Selective(Vec<(usize, HostOrtValue)>),
 }
 
+fn staged_value(
+    spec: &TensorSpec,
+    bytes: &[u8],
+    idle: Option<HostStaging>,
+) -> Result<HostOrtValue> {
+    debug_assert_eq!(spec.len, bytes.len());
+    spec.value(HostOrtValueStorage::Staging(HostStaging::refill(
+        idle,
+        bytes,
+        spec.dtype.byte_size(),
+    )?))
+}
+
 fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput<'static>> {
-    let staging = HostStaging::new(spec)?;
-    debug_assert_eq!(staging.len(), bytes.len());
-    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr(), bytes.len()) };
-    spec.value(HostOrtValueStorage::Staging(staging))
-        .map(|value| SubmissionInput::Staged(Some(value)))
+    staged_value(spec, bytes, None).map(|value| SubmissionInput::Staged(Some(value)))
 }
 
 fn seal_host_indices(staged: &HostOrtValue, spec: &TensorSpec, bound: i64) -> Result<()> {
@@ -1578,7 +1674,7 @@ fn seal_host_indices(staged: &HostOrtValue, spec: &TensorSpec, bound: i64) -> Re
         ));
     }
 
-    // SAFETY: stage_input just copied all initialized bytes into this owner.
+    // SAFETY: staging owns the initialized logical prefix checked above.
     let bytes = unsafe { std::slice::from_raw_parts(storage.ptr(), storage.len()) };
     for (offset, word) in bytes.chunks_exact(width).enumerate() {
         let raw = if spec.dtype == DataType::Int32 {
@@ -1653,60 +1749,17 @@ fn submit(
         || matches!(&completion, SubmissionCompletion::Selective(staging) if !staging.is_empty());
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("device runtime");
-    // Producers and unprocessed inputs must drop after the transaction guard.
     let mut producers = Vec::new();
     let mut inputs = inputs;
-    let mut transaction = boundary.transaction.lock().map_err(|_| {
-        kernel_error(
-            "transaction lock is poisoned; restart the process before using this device profile",
-        )
-    })?;
-    match *transaction {
-        DeviceTransaction::Idle => {}
-        DeviceTransaction::Acquiring => {
-            return Err(kernel_error(
-                "Device invocation is reserved by an external producer; retry after its acquisition completes",
-            ));
-        }
-        DeviceTransaction::PreparingDispatch | DeviceTransaction::PendingDispatch => {
-            return Err(kernel_error(
-                "a Device dispatch is pending; finish it before starting a new invocation",
-            ));
-        }
-        DeviceTransaction::Quarantined => {
-            return Err(kernel_error(
-                "a previous submission has no completion receipt; this plan is quarantined, restart the process before retrying",
-            ));
-        }
-    }
+    let mut reservation =
+        bound::DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
     let mut live = HashSet::new();
     for (spec, input) in contract.inputs.iter().zip(&inputs) {
         if let SubmissionInput::Resident(value) = input {
             check_resident_input(runtime, boundary.info, spec, value, &mut live)?;
         }
     }
-    let stream = InvocationStream::create(runtime, boundary)?;
-    if stream.is_none() {
-        // All transfers must complete synchronously. No Device allocation
-        // can enter or escape this invocation through a caller's binding.
-        let all_host = match &completion {
-            SubmissionCompletion::Readback(_) => true,
-            SubmissionCompletion::Selective(slots) => slots
-                .iter()
-                .map(|(slot, _)| *slot)
-                .eq(0..contract.output_count()),
-            SubmissionCompletion::Resident => false,
-        };
-        if !all_host
-            || inputs
-                .iter()
-                .any(|input| !matches!(input, SubmissionInput::Staged(_) | SubmissionInput::Empty))
-        {
-            return Err(kernel_error(
-                "resident or external Device bindings require a stream-aware plugin with Flush; supply Host inputs and request every output on Host",
-            ));
-        }
-    }
+    let stream = InvocationStream::create(runtime, boundary)?.ok_or_else(requires_stream)?;
     let allocator = DeviceAllocator::create(runtime, boundary.info)?;
     let mut uploads = Vec::new();
     let mut device_inputs = Vec::with_capacity(inputs.len());
@@ -1762,7 +1815,7 @@ fn submit(
                 .bind(runtime, spec)
         })
         .collect::<Result<_>>()?;
-    let scratch = stream.as_ref().map(|_| DeviceScratch {
+    let scratch = Some(DeviceScratch {
         info: boundary.info,
         live,
         // Ordinary invocations are constrained by their governed allocator.
@@ -1774,11 +1827,8 @@ fn submit(
     });
     let state = State::create(shared)?;
     let mut context = state.context(device_inputs, outputs, scratch);
-    context.stream = stream.map(ComputeStream::Owned);
+    context.stream = Some(stream.clone());
     if !producers.is_empty() {
-        let stream = context.stream.as_ref().ok_or_else(|| {
-            kernel_error("external producer requires a stream-aware Device invocation")
-        })?;
         let get_handle = unsafe { (*stream.raw).GetHandle }.expect("validated stream");
         let handle = unsafe { get_handle(stream.raw) } as usize;
         if handle == 0 {
@@ -1787,30 +1837,25 @@ fn submit(
             ));
         }
         let mut addresses = Vec::with_capacity(producers.len());
-        *transaction = DeviceTransaction::Acquiring;
-        drop(transaction);
-        let acquired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            for &index in &producers {
-                let SubmissionInput::External(producer) = &mut inputs[index] else {
-                    unreachable!("reserved producer input")
-                };
-                addresses.push((index, producer(handle)?));
-            }
-            Ok(())
-        }))
-        .unwrap_or_else(|_| {
-            Err(kernel_error(
-                "external producer panicked during stream acquisition",
-            ))
+        let acquired = reservation.acquire_external(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for &index in &producers {
+                    let SubmissionInput::External(producer) = &mut inputs[index] else {
+                        unreachable!("reserved producer input")
+                    };
+                    addresses.push((index, producer(handle)?));
+                }
+                Ok(())
+            }))
+            .unwrap_or_else(|_| {
+                Err(kernel_error(
+                    "external producer panicked during stream acquisition",
+                ))
+            })
         });
-        transaction = boundary
-            .transaction
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let acquired = acquired.and_then(|()| {
             for (index, address) in addresses {
                 let spec = &contract.inputs[index];
-                let stream = context.stream.as_ref().expect("retained stream");
                 stream.validate_external_device_range(runtime, address, spec.len)?;
                 let ptr = ptr::without_provenance_mut(address);
                 if !context
@@ -1834,54 +1879,28 @@ fn submit(
             Ok(())
         });
         if let Err(error) = acquired {
-            return match context
-                .stream
-                .as_ref()
-                .expect("retained stream")
-                .flush(shared.index)
-            {
-                Ok(()) => {
-                    *transaction = DeviceTransaction::Idle;
-                    Err(error)
-                }
-                Err(fence) => Err(quarantine_submission(
-                    &mut transaction,
-                    (state, context, inputs),
-                    kernel_error(format!(
-                        "{error}; fencing external acquisition failed: {fence}"
-                    )),
-                )),
-            };
+            return Err(
+                SubmissionFailure::rejected(error, stream.flush(shared.index))
+                    .resolve(reservation, (state, context, inputs)),
+            );
         }
     }
-    let submitted = (|| -> std::result::Result<(), ComputeFailure> {
-        let stream = context.stream.take();
-        let uploaded: Result<()> = (|| {
-            for (index, src) in &uploads {
-                transfer
-                    .as_ref()
-                    .expect("upload transfer")
-                    .copy_with_stream(
-                        shared.index,
-                        upload_action,
-                        src,
-                        context.device_inputs_mut()[*index]
-                            .as_mut()
-                            .expect("required input"),
-                        if legacy_readback {
-                            None
-                        } else {
-                            stream.as_deref()
-                        },
-                    )?;
-            }
-            Ok(())
-        })();
-        context.stream = stream;
-        uploaded?;
-        compute_and_flush(&mut context, runtime, shared.index, |context| unsafe {
-            (shared.compute)(shared.info, state.raw, context)
-        })?;
+    let submitted = (|| -> std::result::Result<(), SubmissionFailure> {
+        for (index, src) in &uploads {
+            transfer
+                .as_ref()
+                .expect("upload transfer")
+                .copy_with_stream(
+                    shared.index,
+                    upload_action,
+                    src,
+                    context.device_inputs_mut()[*index]
+                        .as_mut()
+                        .expect("required input"),
+                    (!legacy_readback).then_some(stream.as_ref()),
+                )?;
+        }
+        state.compute_and_flush(&mut context)?;
         let written = context.acquired_device_outputs()?;
         let copy = |src: &HostOrtValue, dst: &mut HostOrtValue| {
             transfer.as_ref().expect("readback transfer").copy(
@@ -1908,19 +1927,11 @@ fn submit(
         Ok(())
     })();
     if let Err(failure) = submitted {
-        if failure.completed {
-            // Return the validation error without readback or output publication.
-            // The successful invocation fence allows all owners to be released.
-            *transaction = DeviceTransaction::Idle;
-            return Err(failure.error);
-        }
-        return Err(quarantine_submission(
-            &mut transaction,
+        return Err(failure.resolve(
+            reservation,
             (state, context, transfer, uploads, completion, inputs),
-            failure.error,
         ));
     }
-    *transaction = DeviceTransaction::Idle;
     shared
         .calls
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1986,6 +1997,44 @@ fn resident_output(value: HostOrtValue) -> PluginDeviceTensor {
     })
 }
 
+// A stream and its fixed sequences share synchronous transfers. Check
+// each direction lazily, since a provider may support just one. Remove
+// owners before a copy and only return them after proven completion.
+#[derive(Default)]
+struct SyncTransfers {
+    upload: std::cell::Cell<Option<Transfer>>,
+    readback: std::cell::Cell<Option<Transfer>>,
+    staging: std::cell::Cell<Option<HostStaging>>,
+}
+
+impl SyncTransfers {
+    fn take_upload(&self, runtime: &Arc<PluginRuntime>, action: &str) -> Result<Transfer> {
+        match self.upload.take() {
+            Some(transfer) => Ok(transfer),
+            None => Transfer::for_upload(runtime, action),
+        }
+    }
+
+    fn take_readback(&self, runtime: &Arc<PluginRuntime>, action: &str) -> Result<Transfer> {
+        if let Some(transfer) = self.readback.take() {
+            return Ok(transfer);
+        }
+        let boundary = runtime.device.as_ref().expect("Device stream");
+        let transfer = Transfer::create(runtime)?;
+        transfer.check_pair(
+            action,
+            boundary.info.cast(),
+            memory_info::host_cpu_memory_info().cast(),
+        )?;
+        Ok(transfer)
+    }
+
+    fn recycle_upload(&self, source: HostOrtValue, transfer: Transfer) {
+        self.staging.set(Some(HostStaging::reclaim(source)));
+        self.upload.set(Some(transfer));
+    }
+}
+
 pub(super) enum ResidentUploadStorage<'a> {
     Allocate,
     Caller(&'a mut Option<PluginDeviceAllocation>),
@@ -2017,9 +2066,14 @@ pub(super) fn upload_filled_input(
     // SAFETY: this zeroed allocation owns precisely spec.len bytes. No
     // transfer or other view exists until the callback's borrow expires.
     fill(unsafe { std::slice::from_raw_parts_mut(staging.ptr(), staging.len()) })?;
-    upload_prepared(shared, spec, slot, ResidentUploadStorage::Allocate, || {
-        spec.value(HostOrtValueStorage::Staging(staging))
-    })
+    upload_prepared(
+        shared,
+        spec,
+        slot,
+        ResidentUploadStorage::Allocate,
+        &SyncTransfers::default(),
+        |_| spec.value(HostOrtValueStorage::Staging(staging)),
+    )
 }
 
 pub(super) fn upload_resident_input(
@@ -2028,6 +2082,7 @@ pub(super) fn upload_resident_input(
     slot: usize,
     bytes: &[u8],
     storage: ResidentUploadStorage<'_>,
+    stream: Option<&PluginDeviceStream>,
 ) -> Result<PluginDeviceTensor> {
     let spec = upload_spec(contract, slot)?;
     if bytes.len() != spec.len {
@@ -2039,46 +2094,52 @@ pub(super) fn upload_resident_input(
             bytes.len()
         )));
     }
-    upload_prepared(shared, spec, slot, storage, || {
-        let SubmissionInput::Staged(Some(source)) = stage_input(spec, bytes)? else {
-            unreachable!("nonempty input is staged")
-        };
-        Ok(source)
+    let transient = SyncTransfers::default();
+    let transfers = match stream {
+        Some(stream) => stream.transfers_for(shared)?,
+        None => &transient,
+    };
+    upload_prepared(shared, spec, slot, storage, transfers, |idle| {
+        staged_value(spec, bytes, idle)
     })
 }
 
-// Only internal staging runs under the runtime lock. User fill callbacks
-// have already returned before this point.
+// Caller fill callbacks finish before reservation. No transaction mutex
+// is held across allocator or transfer callbacks.
 fn upload_prepared(
     shared: &Arc<PluginKernelShared>,
     spec: &TensorSpec,
     slot: usize,
     storage: ResidentUploadStorage<'_>,
-    stage: impl FnOnce() -> Result<HostOrtValue>,
+    transfers: &SyncTransfers,
+    stage: impl FnOnce(Option<HostStaging>) -> Result<HostOrtValue>,
 ) -> Result<PluginDeviceTensor> {
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("prepared Device runtime");
-    let mut transaction = boundary.transaction.lock().map_err(|_| {
-        kernel_error("Device transaction lock is poisoned; restart before uploading an input")
-    })?;
-    match *transaction {
-        DeviceTransaction::Idle => {}
-        DeviceTransaction::Acquiring => {
-            return Err(kernel_error(
-                "Device invocation is reserved by an external producer; retry after acquisition",
-            ));
-        }
-        DeviceTransaction::PreparingDispatch | DeviceTransaction::PendingDispatch => {
-            return Err(kernel_error(
-                "a Device dispatch is pending; finish it before uploading an input",
-            ));
-        }
-        DeviceTransaction::Quarantined => {
-            return Err(kernel_error(
-                "Device invocation has no completion receipt; restart before uploading an input",
-            ));
-        }
-    }
+    let mut reservation =
+        bound::DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
+    upload_reserved(
+        &mut reservation,
+        shared,
+        spec,
+        slot,
+        storage,
+        transfers,
+        stage,
+    )
+}
+
+fn upload_reserved(
+    reservation: &mut bound::DispatchReservation<'_>,
+    shared: &Arc<PluginKernelShared>,
+    spec: &TensorSpec,
+    slot: usize,
+    storage: ResidentUploadStorage<'_>,
+    transfers: &SyncTransfers,
+    stage: impl FnOnce(Option<HostStaging>) -> Result<HostOrtValue>,
+) -> Result<PluginDeviceTensor> {
+    let runtime = &shared.runtime;
+    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
     if let ResidentUploadStorage::Caller(loan) = &storage {
         loan.as_ref()
             .ok_or_else(|| {
@@ -2100,8 +2161,8 @@ fn upload_prepared(
         return Ok(resident_output(take_backing()?.bind(runtime, spec)?));
     }
     let action = "resident Host upload";
-    let source = stage()?;
-    let transfer = Transfer::for_upload(runtime, action)?;
+    let transfer = transfers.take_upload(runtime, action)?;
+    let source = stage(transfers.staging.take())?;
     let tensor =
         HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
     let backing = take_backing()?;
@@ -2112,45 +2173,53 @@ fn upload_prepared(
     // The Device profile guarantees a copy without an invocation stream is
     // synchronous. On failure retain both endpoints just as submit does.
     if let Err(error) = transfer.copy(shared.index, action, &source, &mut device) {
-        return Err(quarantine_submission(
-            &mut transaction,
-            (source, device, transfer),
-            error,
-        ));
+        return Err(reservation.quarantine_active((source, device, transfer), error));
     }
+    transfers.recycle_upload(source, transfer);
     Ok(resident_output(device))
 }
 
-pub(super) fn execute_prepared_device(
+pub(super) fn execute_prepared_device<T: ReadbackTarget>(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
     inputs: Vec<PluginDeviceInput<'_>>,
     host_slots: &[usize],
-) -> Result<Vec<PluginDeviceOutput>> {
-    let completion = if host_slots.is_empty() {
+    target: T,
+    ports: &mut PluginDevicePorts,
+) -> Result<Vec<PluginDeviceOutput<T::Output>>> {
+    let completion = if !shared
+        .runtime
+        .device
+        .as_ref()
+        .expect("Device boundary")
+        .stream_aware
+    {
+        if !host_slots.iter().copied().eq(0..contract.output_count()) {
+            return Err(requires_stream());
+        }
+        SubmissionCompletion::Readback(
+            contract
+                .outputs
+                .iter()
+                .map(|spec| target.prepare_readback(spec))
+                .collect::<Result<_>>()?,
+        )
+    } else if host_slots.is_empty() {
         SubmissionCompletion::Resident
     } else {
         let staging = host_slots
             .iter()
-            .map(|&index| {
-                let spec = &contract.outputs[index];
-                Ok((
-                    index,
-                    spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?,
-                ))
-            })
+            .map(|&index| Ok((index, target.prepare_readback(&contract.outputs[index])?)))
             .collect::<Result<Vec<_>>>()?;
         SubmissionCompletion::Selective(staging)
     };
-    let values = submit_device_inputs(shared, contract, inputs, completion)?;
+    let values = submit_device_inputs(shared, contract, inputs, completion, ports, |_| Ok(()))?;
     Ok(values
         .into_iter()
         .map(|value| match &value.storage {
-            // SAFETY: successful submission completed all writes and staging owns
-            // this initialized byte range until the copy returns.
-            HostOrtValueStorage::Staging(bytes) => PluginDeviceOutput::Host(
-                unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec(),
-            ),
+            HostOrtValueStorage::Staging(_) | HostOrtValueStorage::Output(_) => {
+                PluginDeviceOutput::Host(target.finish(value))
+            }
             _ => PluginDeviceOutput::Resident(resident_output(value)),
         })
         .collect())
@@ -2161,6 +2230,8 @@ fn submit_device_inputs(
     contract: &Partition,
     inputs: Vec<PluginDeviceInput<'_>>,
     completion: SubmissionCompletion,
+    ports: &mut PluginDevicePorts,
+    before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
 ) -> Result<Vec<HostOrtValue>> {
     if inputs.len() != contract.inputs.len() {
         return Err(kernel_error(format!(
@@ -2169,27 +2240,52 @@ fn submit_device_inputs(
             inputs.len()
         )));
     }
+    let inline = !shared
+        .runtime
+        .device
+        .as_ref()
+        .expect("Device boundary")
+        .stream_aware;
+    for (index, (spec, input)) in contract.inputs.iter().zip(&inputs).enumerate() {
+        match input {
+            PluginDeviceInput::Host(bytes) if bytes.len() != spec.len => {
+                return Err(kernel_error(format!(
+                    "Host input {index} needs {} bytes for {:?} {:?}, got {}",
+                    spec.len,
+                    spec.dtype,
+                    spec.shape,
+                    bytes.len()
+                )));
+            }
+            PluginDeviceInput::Resident(_) if inline => return Err(requires_stream()),
+            _ => {}
+        }
+    }
+    if inline {
+        let SubmissionCompletion::Readback(readbacks) = completion else {
+            return Err(requires_stream());
+        };
+        return bound::run_inline(shared, contract, inputs, readbacks, ports, before_readback);
+    }
     let inputs = contract
         .inputs
         .iter()
         .zip(inputs)
-        .enumerate()
-        .map(|(index, (spec, input))| match input {
+        .map(|(spec, input)| match input {
             PluginDeviceInput::Resident(PluginDeviceTensor(value)) => {
                 Ok(SubmissionInput::Resident(value))
             }
-            PluginDeviceInput::Host([]) if spec.len == 0 => Ok(SubmissionInput::Empty),
-            PluginDeviceInput::Host(bytes) if bytes.len() == spec.len => stage_input(spec, bytes),
-            PluginDeviceInput::Host(bytes) => Err(kernel_error(format!(
-                "Host input {index} needs {} bytes for {:?} {:?}, got {}",
-                spec.len,
-                spec.dtype,
-                spec.shape,
-                bytes.len()
-            ))),
+            PluginDeviceInput::Host([]) => Ok(SubmissionInput::Empty),
+            PluginDeviceInput::Host(bytes) => stage_input(spec, bytes),
         })
         .collect::<Result<_>>()?;
-    submit(shared, contract, inputs, completion, |_| Ok(()))
+    submit(shared, contract, inputs, completion, before_readback)
+}
+
+fn requires_stream() -> EpError {
+    kernel_error(
+        "resident or external Device bindings require a stream-aware plugin with Flush; supply Host inputs and request every output on Host",
+    )
 }
 
 pub(super) fn execute_external_to_device(
@@ -2302,18 +2398,19 @@ pub(super) fn execute(
         // TensorView promises a live payload, and the exact CPU device and dense
         // geometry were checked above. No plugin address is ever read here.
         let bytes = unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), spec.len) };
-        host_inputs.push(stage_input(spec, bytes)?);
+        host_inputs.push(PluginDeviceInput::Host(bytes));
     }
     let staging = contract
         .outputs
         .iter()
         .map(|spec| spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?)))
         .collect::<Result<_>>()?;
-    let staging = submit(
+    let staging = submit_device_inputs(
         shared,
         contract,
         host_inputs,
         SubmissionCompletion::Readback(staging),
+        &mut PluginDevicePorts::default(),
         before_readback,
     )?;
     // Publish only after all readbacks have succeeded.
@@ -2367,6 +2464,38 @@ mod tests {
             if let Some(hook) = BOUND_REENTRY.with(|slot| slot.borrow_mut().take()) {
                 hook();
             }
+        }
+
+        // Verify both callbacks without a blocking lock or a panic across FFI.
+        // A nested stream request must see the reservation, even if the
+        // caller runs a direct invocation or retains the same replay stream.
+        fn probe_callbacks(shared: &Arc<PluginKernelShared>) -> Rc<Cell<usize>> {
+            fn arm(shared: Arc<PluginKernelShared>, hits: Rc<Cell<usize>>) {
+                BOUND_REENTRY.with(|slot| {
+                    slot.replace(Some(Box::new(move || {
+                        let boundary = shared.runtime.device.as_ref().unwrap();
+                        if !boundary
+                            .transaction
+                            .try_lock()
+                            .is_ok_and(|phase| *phase == DeviceTransaction::PendingDispatch)
+                        {
+                            return;
+                        }
+                        if !bound::PluginDeviceStream::try_open(&shared)
+                            .is_err_and(|e| e.to_string().contains("PendingDispatch"))
+                        {
+                            return;
+                        }
+                        hits.set(hits.get() + 1);
+                        if hits.get() == 1 {
+                            arm(shared, hits);
+                        }
+                    })));
+                });
+            }
+            let hits = Rc::new(Cell::new(0));
+            arm(shared.clone(), hits.clone());
+            hits
         }
 
         #[repr(C)]
@@ -2807,6 +2936,7 @@ mod tests {
             state: *mut c_void,
             ctx: *mut ort::OrtKernelContext,
         ) -> ort::OrtStatusPtr {
+            run_reentry_hook();
             let api = unsafe { &*host::ort_api() };
             let Ok(Some(binding)) =
                 (unsafe { super::super::device_submission::certified_replay(api, ctx) })
@@ -3195,7 +3325,13 @@ mod tests {
             Ok::<_, EpError>(output)
         };
         let seed = 42_u32.to_ne_bytes();
+        let hits = probe_callbacks(&kernel.shared);
         let first = run_single(PluginDeviceInput::Host(&seed)).unwrap();
+        assert_eq!(
+            hits.get(),
+            2,
+            "direct Compute and Flush must reject reentry"
+        );
         assert_eq!(SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed), 1);
         for _ in 0..2 {
             let second = run_single(PluginDeviceInput::Resident(&first)).unwrap();
@@ -3225,6 +3361,7 @@ mod tests {
             &[1],
             DeviceId::cpu(),
         );
+        let hits = probe_callbacks(&kernel.shared);
         execute(
             &kernel.shared,
             kernel
@@ -3239,6 +3376,11 @@ mod tests {
             |_| Ok(()),
         )
         .unwrap();
+        assert_eq!(
+            hits.get(),
+            2,
+            "staged Compute and Flush must reject reentry"
+        );
         assert_eq!(output, 81);
         assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(
@@ -3506,12 +3648,7 @@ mod tests {
                 *owner.device.as_ref().unwrap().transaction.lock().unwrap(),
                 DeviceTransaction::Idle
             );
-            BOUND_REENTRY.with(|slot| {
-                slot.replace(Some(Box::new(move || {
-                    let error = stream.allocate(4).err().unwrap().to_string();
-                    assert!(error.contains("inside another callback"), "{error}");
-                })));
-            });
+            check_reentry();
             run_single(PluginDeviceInput::Resident(&first)).unwrap();
         }
         let other = super::super::PluginCompiledKernel {
@@ -3916,9 +4053,21 @@ mod tests {
             let invocation = new_invocation(&mut factory, &mut ep);
             let stream = invocation.open_device_stream().unwrap();
             assert!(!invocation.supports_ordered_dispatch_on(&stream));
-            let seed = invocation
-                .upload_input(0, &7_u32.to_ne_bytes(), None)
+            let resolved = invocation.resolve_resident(None).unwrap();
+            let transfers = TRANSFERS_CREATED.with(Cell::get);
+            let staging = STAGING_ALLOCS.with(Cell::get);
+            let first = resolved
+                .upload_input(&stream, 0, &5_u32.to_ne_bytes(), &mut None)
                 .unwrap();
+            let seed_source = REFILL_SOURCE.with(Cell::get);
+            let mut loan = Some(first.try_into_allocation().ok().unwrap());
+            let seed = resolved
+                .upload_input(&stream, 0, &7_u32.to_ne_bytes(), &mut loan)
+                .unwrap();
+            assert!(loan.is_none());
+            assert_eq!(REFILL_SOURCE.with(Cell::get), seed_source);
+            assert_eq!(TRANSFERS_CREATED.with(Cell::get), transfers + 1);
+            assert_eq!(STAGING_ALLOCS.with(Cell::get), staging + 1);
             let prepare = |seed: &PluginDeviceTensor, mut scratch| {
                 invocation
                     .prepare_bound_dispatch(
@@ -4084,14 +4233,16 @@ mod tests {
             let allocations = DEVICE_ALLOCS.load(Relaxed);
             let copies = SYNCHRONOUS_COPIES.load(Relaxed);
             let transfers = TRANSFERS_CREATED.with(Cell::get);
+            let staging = STAGING_ALLOCS.with(Cell::get);
             fixed.refill_input(0, 0, &13_u32.to_ne_bytes()).unwrap();
             let source = REFILL_SOURCE.with(Cell::get);
-            assert_ne!(source, 0);
+            assert_eq!(source, seed_source);
             fixed.run().unwrap();
             // A later refill must use the same workspace and the new bytes.
             fixed.refill_input(0, 0, &changed).unwrap();
             assert_eq!(REFILL_SOURCE.with(Cell::get), source);
-            assert_eq!(TRANSFERS_CREATED.with(Cell::get), transfers + 1);
+            assert_eq!(TRANSFERS_CREATED.with(Cell::get), transfers);
+            assert_eq!(STAGING_ALLOCS.with(Cell::get), staging);
             assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 2);
             assert_eq!(LAST_SYNC_DESTINATION.with(Cell::get), input_address);
             assert!(fixed.readback(2, 0).is_err());
@@ -4099,6 +4250,9 @@ mod tests {
             assert_eq!(fixed.readback(0, 0).unwrap(), 12_u32.to_ne_bytes());
             assert_eq!(fixed.readback(1, 0).unwrap(), 13_u32.to_ne_bytes());
             assert_eq!(fixed.readback(2, 0).unwrap(), 12_u32.to_ne_bytes());
+            // These three readbacks reuse the checked reverse transfer while
+            // still returning independently owned snapshots.
+            assert_eq!(TRANSFERS_CREATED.with(Cell::get), transfers);
             assert_eq!(snapshot, 8_u32.to_ne_bytes());
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
             let releases = STATE_RELEASES.load(Relaxed);
@@ -4129,6 +4283,14 @@ mod tests {
             let next_invocation = new_invocation(&mut factory, &mut ep);
             let next_stream = next_invocation.open_device_stream().unwrap();
             CERTIFIED_STREAM.with(|expected| expected.set(LAST_STREAM.with(Cell::get)));
+            let error = resolved
+                .upload_input(&next_stream, 0, &changed, &mut None)
+                .err()
+                .unwrap();
+            assert!(
+                error.to_string().contains("different Device runtime"),
+                "{error}"
+            );
             let next_seed = next_invocation.upload_input(0, &changed, None).unwrap();
             let next_call = next_invocation
                 .prepare_bound_dispatch(
@@ -4429,11 +4591,24 @@ mod tests {
         assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), uploads);
         REPLAY_CALLS.with_borrow(|calls| assert!(calls.is_empty()));
         for p in 0..3 {
+            let before = STAGING_ALLOCS.with(Cell::get);
             let bytes = input(p as u32 + 1);
+            let hits = probe_callbacks(&compiled);
             let result = replay
                 .run(&[Some(&bytes), None, mask], &bindings(p, p + 1))
                 .unwrap();
+            assert_eq!(
+                hits.get(),
+                2,
+                "replayed Compute and Flush must reject reentry"
+            );
             assert_eq!(result[1].as_deref().unwrap(), &([1, 2, 3][..p + 1]));
+            // Two independent readbacks each time. The first valid step adds
+            // only the mask, reusing even the rejected index's staging.
+            assert_eq!(
+                STAGING_ALLOCS.with(Cell::get) - before,
+                2 + usize::from(p == 0)
+            );
         }
         REPLAY_CALLS.with_borrow(|calls| {
             let [
@@ -4968,10 +5143,18 @@ mod tests {
             output(step(&mut full, &[0, 1], &[1, 2], &[10, 20], 0.).unwrap()),
             [34, 33]
         );
+        let staging = STAGING_ALLOCS.with(Cell::get);
+        let position_source = FIXED_UPLOAD.with_borrow(|v| v.as_ref().unwrap().0);
         assert_eq!(
             output(step(&mut full, &[2, 3], &[3, 4], &[30, 40], 0.).unwrap()),
             [111, 110]
         );
+        assert_eq!(
+            FIXED_UPLOAD.with_borrow(|v| v.as_ref().unwrap().0),
+            position_source
+        );
+        // Only the independent Host snapshot still allocates.
+        assert_eq!(STAGING_ALLOCS.with(Cell::get), staging + 1);
         let uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
         let computes = FIXED_COMPUTES.load(std::sync::atomic::Ordering::Relaxed);
         let error = step(&mut full, &[4, 6], &[99, 99], &[99, 99], 0.)
@@ -5033,6 +5216,7 @@ mod tests {
                 output(step(&mut append, &[0, 1], &[1, 2], &[10, 20], 0.).unwrap()),
                 [34, 33]
             );
+            let prefill_source = FIXED_UPLOAD.with_borrow(|v| v.as_ref().unwrap().0);
             let snapshot = || APPEND_AUDIT.with_borrow(|cells| cells.unwrap());
             let before = [[1, 2, P, P, P, P], [10, 20, P, P, P, P]];
             assert_eq!(snapshot(), before);
@@ -5047,9 +5231,15 @@ mod tests {
                 assert!(append.truncate_fixed_prefix(3).is_err());
                 assert_eq!(snapshot(), [[1, 2, 7, 8, P, P], [10, 20, P, P, P, P]]);
             }
+            let staging = STAGING_ALLOCS.with(Cell::get);
             assert_eq!(
                 output(step(&mut append, &[2], &[3], &[30], 0.).unwrap()),
                 [67]
+            );
+            assert_eq!(STAGING_ALLOCS.with(Cell::get), staging + 1);
+            assert_eq!(
+                FIXED_UPLOAD.with_borrow(|v| v.as_ref().unwrap().0),
+                prefill_source
             );
             assert_eq!(snapshot(), [[1, 2, 3, 8, P, P], [10, 20, 30, P, P, P]]);
             append.truncate_fixed_prefix(1).unwrap();
@@ -5496,13 +5686,15 @@ mod tests {
         let runtime = make_runtime();
         let other_runtime = make_runtime();
         let mut no_stream = HostKernelContext::device(vec![], vec![], None);
-        let failure = compute_and_flush(&mut no_stream, &runtime, 0, |_| unsafe {
+        let submitted = invoke_device_compute(&mut no_stream, &runtime, 0, |_| unsafe {
             host::host_create_status(ort::ORT_INVALID_ARGUMENT, c"invalid index".as_ptr())
-        })
-        .expect_err("an invalid argument without a stream cannot prove completion");
-        assert!(!failure.completed);
+        });
+        let Err(SubmissionFailure::Quarantine(error)) = finish_compute(&no_stream, 0, submitted)
+        else {
+            panic!("an invalid argument without a stream cannot prove completion");
+        };
         let mut transaction = DeviceTransaction::Idle;
-        let error = quarantine_submission(&mut transaction, no_stream, failure.error);
+        let error = quarantine_submission(&mut transaction, no_stream, error);
         assert_eq!(transaction, DeviceTransaction::Quarantined);
         assert!(error.to_string().contains("invalid index"));
 
@@ -5531,7 +5723,7 @@ mod tests {
                 ))
                 .unwrap();
             let mut context = HostKernelContext::device(vec![], vec![output], None);
-            context.stream = Some(ComputeStream::Owned(InvocationStream {
+            context.stream = Some(Rc::new(InvocationStream {
                 raw: raw.cast(),
                 release,
                 runtime: runtime.clone(),
@@ -5577,7 +5769,7 @@ mod tests {
                     .to_string()
                     .contains("unexpected invocation range")
             );
-            let result = compute_and_flush(&mut context, &runtime, 0, |context| unsafe {
+            let submitted = invoke_device_compute(&mut context, &runtime, 0, |context| unsafe {
                 let api = &*host::ort_api();
                 let mut sync = ptr::null_mut();
                 let mut gpu = ptr::null_mut();
@@ -5595,11 +5787,13 @@ mod tests {
                     ptr::null_mut()
                 }
             });
+            let result = finish_compute(&context, 0, submitted);
             if fail {
                 let mut quarantined = DeviceTransaction::Idle;
-                let failure = result.expect_err("failed fence must reject completion");
-                assert!(!failure.completed);
-                let error = quarantine_submission(&mut quarantined, context, failure.error);
+                let Err(SubmissionFailure::Quarantine(error)) = result else {
+                    panic!("failed fence must reject completion");
+                };
+                let error = quarantine_submission(&mut quarantined, context, error);
                 assert_eq!(quarantined, DeviceTransaction::Quarantined);
                 assert!(error.to_string().contains("OrtSyncStreamImpl.Flush"));
                 if invalid {
@@ -5608,9 +5802,10 @@ mod tests {
                 assert!(!released.load(Ordering::Acquire));
             } else {
                 if invalid {
-                    let failure = result.expect_err("bad input must not publish an output");
-                    assert!(failure.completed);
-                    assert!(failure.error.to_string().contains("invalid index"));
+                    let Err(SubmissionFailure::Retire(error)) = result else {
+                        panic!("bad input must retire after a successful fence");
+                    };
+                    assert!(error.to_string().contains("invalid index"));
                 } else {
                     assert!(result.is_ok());
                 }
@@ -5902,15 +6097,16 @@ mod tests {
             len: 3,
         })
         .unwrap();
-        stage.write_refill(&[1; 33], 1).unwrap();
-        stage.write_refill(&[2; 8], 8).unwrap();
+        stage = HostStaging::refill(Some(stage), &[1; 33], 1).unwrap();
+        stage = HostStaging::refill(Some(stage), &[2; 8], 8).unwrap();
         let ptr = stage.ptr();
         assert_eq!(ptr.align_offset(8), 0);
         for (len, align) in [(33, 1), (8, 8), (16, 4), (3, 1)] {
             let bytes = vec![len as u8; len];
-            stage.write_refill(&bytes, align).unwrap();
+            stage = HostStaging::refill(Some(stage), &bytes, align).unwrap();
             assert_eq!(stage.ptr(), ptr);
-            assert_eq!(stage.len(), 33);
+            assert_eq!(stage.len(), len);
+            assert_eq!(stage.layout.size(), 33);
             assert_eq!(unsafe { std::slice::from_raw_parts(ptr, len) }, bytes);
         }
     }

@@ -34,6 +34,7 @@ pub mod rotary_register_vision;
 pub mod shifted_window_vision;
 pub mod sigmoid_vision_classifier;
 pub mod spatial_conv;
+pub mod spatial_fold_projection;
 pub mod spatial_reduction_vision;
 pub mod squeeze_excited_mbconv;
 

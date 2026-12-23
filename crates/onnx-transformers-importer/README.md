@@ -319,6 +319,14 @@ SegFormer with `reshape_last_stage=false` returns `[1, patches, hidden]`
 with a symbolic patch count. This route does not bind the classifier or
 return intermediate backbone stages.
 
+`import_segformer_segmentation_checkpoint` imports Float32
+`SegformerForSemanticSegmentation` checkpoints with spatial encoder outputs
+(`reshape_last_stage=true`, the default). The original decode head projects
+each stage, resizes to the first stage's grid with half-pixel bilinear
+coordinates, and fuses the maps in reverse stage order. It returns unresized
+`logits` `[1, labels, first_stage_height, first_stage_width]`; final resizing
+and class selection belong to the caller.
+
 `Data2VecVisionForImageClassification` uses its original `data2vec_vision`
 SafeTensors namespace and Float32 `pixel_values` `[1, 3, size, size]`. It preserves
 per-layer and shared relative position bias, layer scales, and class-token
@@ -630,6 +638,17 @@ kernel-count prefix and sample standard deviation. Supply at least
 `samples.total_samples` padded samples, and at least `samples.valid_samples`
 visible samples per row when using right padding. The training objective is
 not part of the graph.
+
+## Multimodal connectors
+
+`import_idefics3_connector_checkpoint` imports Idefics3's original
+bias-free post-vision-tower projection. Pass `vision_features` as
+`[images, side, side, vision_hidden_size]` with a positive side divisible
+by the configured `scale_factor`. It packs each patch group in row,
+column, channel order and returns `projected_features` as
+`[images, (side / scale_factor)^2, text_hidden_size]` in the checkpoint
+dtype. The vision tower, image-token splicing, and text decoder are not
+part of this component.
 
 ## Audio codecs
 

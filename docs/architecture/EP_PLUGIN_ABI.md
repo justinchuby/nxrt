@@ -272,14 +272,16 @@ at the same address only after outside owners and prepared readers release
 them. A refill updates every in-sequence reader of that input and invalidates
 the prior outputs. A forwarded input is not refillable.
 
-The first fixed input refill prepares one transfer object and a private Host
-staging allocation for that sequence. Synchronous completion allows later
-ports to reuse the same storage. Capacity and alignment grow to the largest
-requirements seen so far. Only the current port's bytes are visible to the
-transfer. A failed copy quarantines the workspace along with the bindings.
-This avoids repeated staging allocations after warmup while retaining up to
-the largest refilled input until sequence teardown. Snapshot readbacks still
-return independent owned storage.
+A resolved input upload and a fixed sequence refill share the issuing
+stream's private Host staging and transfer object. The stream must belong
+to the exact compiled runtime. These copies complete synchronously, so
+subsequent ports can reuse the same allocation. Capacity and alignment
+grow to the largest requirements observed on that stream. Only the current
+port's initialized bytes are visible to the transfer. A failed copy
+quarantines the workspace with the bindings. The last stream or sequence
+owner releases idle storage. The stream also retains a separately checked
+transfer for readbacks. Cross-runtime handoff uses the source stream's
+readback and the target stream's upload. Output snapshots remain independent.
 
 An application can explicitly `capture()` a warmed fixed sequence if the
 pinned image advertises `CAP_BOUND_DEVICE_GRAPH_V1` and accepts every compiled
@@ -335,6 +337,17 @@ uses. If a Host region already reads a Device graph output, its Host copy
 can serve publication. The Device allocation is then eligible for reuse
 after its final transfer or Device consumer. A graph output without such
 a mirror keeps its Device backing through readback.
+
+Native requests a private allocation from the receiving Host provider for
+each download, including synchronous regions, streams, captured sequences
+and fixed append replay. Once the transfer completes, a unique allocation
+of the expected byte length can move directly into a Host mirror or a
+published tensor in the same allocation domain. A shared allocation or a
+different owner requires a copy. The Host charge follows the payload even
+if the caller retains it after the lane and session have been dropped.
+This removes intermediate Host copies while preserving the Device transfer
+and completion boundary. An unresolved submission keeps its destination
+quarantined along with the other live bindings.
 
 The opt-in `InferenceSession::try_from_device_regions` entry point discovers Device
 offers first and asks the Host compiler to cover remaining source nodes.
@@ -448,11 +461,31 @@ The runtime records the factory's `IsStreamAware` capability during Device
 registration. Ordinary `run` opens a submission lane after input validation
 and before the first region executes. For a synchronous Device plugin
 without a stream, the plan stages external inputs and completed Host
-transfers in compiled port order. Every output must return to private Host
-staging before any downstream consumer or graph result sees it. The same
+transfers in compiled port order. Every output must finish downloading
+into private Host storage before any consumer or graph result sees it. The same
 rule applies to a whole graph and a region between Host producers and
 consumers. Preparation rejects resident Device edges when the factory lacks
 stream support. Failure to open an advertised stream propagates.
+
+Direct invocations, prepared dispatches and retained replay reserve the
+same runtime before invoking the plugin. The transaction mutex protects
+only state transitions. Plugin callbacks, including external acquisition,
+Compute and Flush, run without that mutex. Reentry on the same runtime
+returns a busy error without opening a stream or changing the active
+bindings. A retained replay keeps its original stream across invocations.
+
+A successful fence permits retirement of a rejected call only when the
+binding contract allows discarding its writes. A failed fence preserves
+both the original rejection and the fence error and quarantines the live
+owners. A later transfer failure still needs its own completion proof.
+
+Both kinds of factory use the same exclusive port loans, bound Compute
+call and output acquisition checks. An explicit execution lane can reuse
+idle allocations of the required size. A synchronous lane also retains
+its allocator and transfer handles. It returns loans to the pool only
+after all downloads succeed. A missing completion quarantines the live
+bindings and prevents reuse. Dropping a healthy lane releases its idle
+storage. Ordinary `run` retains none across invocations.
 
 For stream-aware plugins, `InferenceSession::execution_lane` retains the stream on the calling thread
 across invocations. Only `enable_fixed_sequence_capture` requests capture.
@@ -491,7 +524,17 @@ scratch slots; each slot has a checked logical extent within its reserved
 capacity. Two disjoint private KV banks carry the last completed state and
 receive the next result. The provider can update and reuse the HIP Graph
 executable across steps within
-the declared extents. It exposes no Device buffer handles; Host results and
+the declared extents.
+
+Retained replay can enqueue multiple uploads before the fence. Each
+nonempty Host input has separate staging that grows on demand within that
+port's admitted capacity. The next step refills the entire logical range
+before validation and upload. Signed index checks and append position
+checks inspect the exact staging sent to the plugin. Empty inputs skip
+upload and release stale staging. Recurrent zero seeds are temporary.
+Unproven completion quarantines every outstanding source with the plan.
+
+Replay exposes no Device buffer handles. Host results and
 new KV state are published only after completion and readback succeed. An
 unconfirmed submission quarantines its graph and backing instead of reusing
 them. Neither retained nor invocation-local execution captures the whole model,

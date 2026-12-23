@@ -131,7 +131,7 @@ fn device_resources_stay_with_the_program_through_replay_and_session_drop() {
         .build()
         .unwrap();
     let input = Tensor::from_f32(&[1], &[3.]).unwrap();
-    assert_eq!(second.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [4.]);
+    let retained = second.run(&[("x", &input)]).unwrap();
     assert_eq!(unsafe { seen() }, next_identity);
     drop(second);
     let outputs = direct
@@ -142,9 +142,14 @@ fn device_resources_stay_with_the_program_through_replay_and_session_drop() {
     );
     assert_eq!(unsafe { seen() }, identity);
     assert_eq!(stats()[3], 2);
-    assert_eq!(books.used(Tier::Host), 64);
+    // The second result outlives its session. Only its four payload bytes
+    // remain in the Host domain alongside the first invocation's workspace.
+    assert_eq!(books.used(Tier::Host), 64 + 4);
     drop(direct);
     assert!(weak.upgrade().is_none());
+    assert_eq!(books.used(Tier::Host), 4);
+    assert_eq!(retained[0].to_vec_f32(), [4.]);
+    drop(retained);
     assert_eq!(books.used(Tier::Host), 0);
 }
 
@@ -312,13 +317,13 @@ fn host_resources_survive_compiled_cpu_split_and_reject_rebinding() {
         .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
     graph.set_inputs(vec![x, bias]);
     graph.set_outputs(vec![y]);
-    graph.insert_node(Node::new(
+    let add = graph.insert_node(Node::new(
         NodeId(0),
         "Add",
         vec![Some(x), Some(bias)],
         vec![sum],
     ));
-    graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(sum)], vec![y]));
+    let relu = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(sum)], vec![y]));
     let store = weights();
     let build = |graph, resources| {
         crate::session_build::build_ordered_with_mode(
@@ -341,7 +346,7 @@ fn host_resources_survive_compiled_cpu_split_and_reject_rebinding() {
     unsafe { counts(calls.as_mut_ptr()) };
     assert_eq!(calls, [0; 3]);
     let (resources, identity) = envelope(&domain);
-    let mut plan = build(graph, Some(resources.clone())).unwrap();
+    let mut plan = build(graph.clone(), Some(resources.clone())).unwrap();
     let crate::session_plan::SessionPlan::Mixed { execution, .. } = &plan else {
         panic!("prepared plugin and CPU regions must share the source plan");
     };
@@ -380,6 +385,115 @@ fn host_resources_survive_compiled_cpu_split_and_reject_rebinding() {
     assert_eq!(calls[2], 1);
     drop(plan);
     drop(resources);
+
+    let constant = graph.create_named_value("constant", DataType::Float32, static_shape([2]));
+    graph.set_initializer(constant, inline_f32(&[2], &[10., 20.]));
+    graph.set_outputs(vec![y, x, constant, y]);
+
+    let limits = OnnxLoadLimits::default();
+    let primary: Arc<dyn ExecutionProvider> = plugin.clone();
+    let cpu_owner: Arc<dyn ExecutionProvider> = cpu.clone();
+    let compiled_cpu = crate::session_build::compiled_host_fallback(&cpu_owner, &store, &limits)
+        .unwrap()
+        .unwrap();
+    drop(cpu_owner);
+    let discover = |candidates| {
+        HostRegionOffers::query(&graph, store.clone(), None, candidates, &limits).unwrap()
+    };
+    let host_candidate = EpCandidate::from_provider(EpId(0), primary.clone());
+    let ungoverned = EpCandidate::from_provider(EpId(2), linked_compile_only_cpu(&store, limits));
+    let snapshot = discover(vec![
+        host_candidate.clone(),
+        EpCandidate::from_provider(EpId(1), compiled_cpu),
+        ungoverned.clone(),
+    ]);
+    let select = |snapshot: &HostRegionOffers, cpu| {
+        snapshot
+            .search(
+                PlacementCostModel::new(),
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([add].into()), EpId(0))
+                    .pin_region(crate::RegionSelector::Nodes([relu].into()), cpu),
+                |_| Ok(true),
+            )
+            .unwrap()
+    };
+    let foreign = Arc::new(ExecutionResources::new(ResourceDomain::new(&manager), vec![]).unwrap());
+    let error = select(&snapshot, EpId(1))
+        .into_session_with_resources(foreign)
+        .err()
+        .expect("reject a foreign cover scope");
+    assert!(
+        error.to_string().contains("different model domains"),
+        "{error}"
+    );
+    let incompatible = discover(vec![host_candidate, ungoverned]);
+    let error = select(&incompatible, EpId(2))
+        .into_session_with_resources(envelope(&domain).0)
+        .err()
+        .expect("reject a later participant without the model domain");
+    assert!(
+        error
+            .to_string()
+            .contains("cpu_ep' has no governed model domain"),
+        "{error}"
+    );
+    drop(incompatible);
+    unsafe { counts(calls.as_mut_ptr()) };
+    assert_eq!(
+        calls[2], 1,
+        "foreign resources must fail before compiling an accepted offer"
+    );
+
+    let (resources, identity) = envelope(&domain);
+    let retained = Arc::downgrade(&resources);
+    let mut selected = select(&snapshot, EpId(1))
+        .into_session_with_resources(resources)
+        .unwrap();
+    drop(snapshot);
+    assert!(Arc::ptr_eq(selected.exec.allocation_provider(), &primary));
+    let scoped = retained
+        .upgrade()
+        .expect("the selected session owns the scope");
+    for region in selected.exec.native_regions() {
+        assert!(Arc::ptr_eq(region.execution_resources().unwrap(), &scoped));
+    }
+    drop(scoped);
+    let binding = selected
+        .host_tensor_allocator()
+        .unwrap()
+        .from_f32(&[2], &[0., 0.])
+        .unwrap()
+        .managed_allocation_identity()
+        .unwrap()
+        .binding();
+    let input = Tensor::from_f32(&[2], &[5., -4.]).unwrap();
+    for outputs in [
+        selected.run(&[("x", &input), ("bias", &bias)]).unwrap(),
+        selected
+            .run_host_inputs(&[
+                ("x", input.borrow_host().unwrap()),
+                ("bias", bias.borrow_host().unwrap()),
+            ])
+            .unwrap(),
+    ] {
+        assert_eq!(
+            outputs.iter().map(Tensor::to_vec_f32).collect::<Vec<_>>(),
+            [vec![8., 0.], vec![5., -4.], vec![10., 20.], vec![8., 0.],]
+        );
+        for copy in &outputs[1..] {
+            assert_eq!(
+                copy.managed_allocation_identity().unwrap().binding(),
+                binding
+            );
+        }
+    }
+    assert_eq!(unsafe { seen() }, identity);
+    unsafe { counts(calls.as_mut_ptr()) };
+    assert_eq!(calls[2], 2);
+    drop(selected);
+    assert!(retained.upgrade().is_none());
+    drop(primary);
     drop(plugin);
     drop(cpu);
     drop(domain);

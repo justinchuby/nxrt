@@ -96,10 +96,21 @@ offer unpriced.
 
 `HostRegionOffers::query` binds discovery to a source snapshot, its model
 path and initializer store, and the configured provider instances.
+It preserves the original offers. If a candidate claims across preferred
+higher-priority cuts with fixed ports and private shape relations, discovery
+also asks it once for offers around those cuts.
+For example, linked CPU can offer both the whole graph and the residual after
+an accelerator region, letting the same search price either cover.
+When using hard placement controls, `query_with_control` applies them to
+discovery too: it skips disallowed providers and doesn't retain offers that
+conflict with pins as cuts. It rejects memory ceilings and soft preferences;
+use only hard controls here and pass those same controls to the comparison.
 `HostRegionOffers::plan` compares complete covers of those offers after
 the caller admits their memory and residency. Its `PlacementControl` applies
 pins, exclusions, and exclusive placement, including the active phase's hard
-overrides. An incompatible cover is skipped, never split or reassigned.
+overrides. A provider that requires exclusive graph ownership can only be
+selected in a cover it owns entirely. An incompatible cover is skipped, never
+split or reassigned.
 The comparison rejects memory ceilings and soft preferences rather than
 pretending to price memory it does not know. It neither rediscovers nor
 compiles the offers. A calibrated alternative must be strictly faster
@@ -110,12 +121,18 @@ bounds the additional trials, skips unschedulable covers, and checks memory
 and residency with the caller's admission callback before comparing costs.
 Both methods return a `SelectedHostCover` that exposes the selected estimate
 with its lower-bound flag (or no estimate when the cost is unknown). The
-estimate includes planned copy traffic, not residency or measured latency.
+`cost_breakdown()` keeps the individual region and copy estimates in plan
+order, including any unknown components. These are the estimates used for
+selection, not a second pricing pass, residency, or measured latency.
 The cover keeps the exact source, weights,
 and provider instances alive. `into_session()` compiles only its chosen offers
 and reuses those executables across calls to `run`; it does not rerun placement
-or require that the discovery snapshot stay alive. This explicit search does
-not change ordinary session placement.
+or require that the discovery snapshot stay alive. Use
+`into_session_with_resources()` to pass the same prepared resource envelope
+to every selected Host region. Domain mismatches fail before any region
+compiles; the first selected provider in candidate order owns session-level
+Host allocations, including byte-backed forwarded and repeated outputs.
+This explicit search does not change ordinary session placement.
 
 The highest-priority provider that supports a node owns it. Unsupported-by-all
 errors report the node/domain/opset, provider order, and each provider's decline

@@ -5395,22 +5395,38 @@ fn fixed_capacity_dense_grows_without_replay() -> anyhow::Result<()> {
             Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
         let mut grow = prepared.open_fixed_capacity_host_decoder(nz(4))?;
         let mut full = prepared.open_fixed_capacity_host_decoder(nz(16))?;
+        let mut automatic = prepared.open_fixed_capacity_host_decoder(nz(4))?;
         assert_eq!(grow.capacity_limit(), 16);
         assert_eq!(full.capacity_limit(), 16);
         drop(prepared);
         assert_eq!(grow.pending_capacity(), None);
         grow.prepare_growth(nz(8))?;
         for tokens in [&[0, 1, 3][..], &[2]] {
-            assert_eq!(grow.decode(tokens)?, full.decode(tokens)?);
+            let expected = full.decode(tokens)?;
+            assert_eq!(grow.decode(tokens)?, expected);
+            assert_eq!(automatic.decode(tokens)?, expected);
         }
         grow.grow()?;
         assert_eq!((grow.capacity(), grow.current_len()), (8, 4));
         grow.prepare_growth(nz(16))?;
-        assert_eq!(grow.decode(&[4, 5])?, full.decode(&[4, 5])?);
+        let expected = full.decode(&[4, 5])?;
+        assert_eq!(grow.decode(&[4, 5])?, expected);
+        assert_eq!(
+            automatic.ensure_capacity(6)?,
+            crate::KvCapacityGrowth::Grew {
+                old_capacity: 4,
+                new_capacity: nxrt_kv::kv_capacity_bucket(6, 16),
+                valid_len: 4,
+            }
+        );
+        assert_eq!(automatic.decode(&[4, 5])?, expected);
         grow.grow()?;
         assert_eq!((grow.capacity(), grow.current_len()), (16, 6));
         for tokens in [&[6][..], &[1], &[2, 3], &[5]] {
-            assert_eq!(grow.decode(tokens)?, full.decode(tokens)?);
+            let expected = full.decode(tokens)?;
+            assert_eq!(grow.decode(tokens)?, expected);
+            automatic.ensure_capacity(automatic.current_len() + tokens.len())?;
+            assert_eq!(automatic.decode(tokens)?, expected);
         }
     }
     Ok(())

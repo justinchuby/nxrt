@@ -6,6 +6,7 @@ on:
   schedule:
     - cron: "17 7 * * *"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - ".github/workflows/bazel.yml"
       - ".bazel*"
@@ -22,12 +23,19 @@ on:
       - "crates/nxrt-server/vendor/llama-chat/assets/**"
       - "crates/nxrt-ir/proto/**"
 
+concurrency:
+  # A pull request keeps only its newest run. Other events keep at most one run
+  # in progress and one pending per ref, instead of one run per commit.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
   rust:
     name: Bazel Rust targets (${{ matrix.os }})
+    if: github.event.pull_request.draft != true
     strategy:
       fail-fast: false
       matrix:

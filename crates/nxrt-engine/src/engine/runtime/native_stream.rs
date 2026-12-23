@@ -299,7 +299,7 @@ impl Engine {
         reject_native_request_speculation(&options)?;
         self.apply_eos_defaults(&mut options)?;
         options.max_context = self.max_context_for_request(&options);
-        let supplied = self.tokenize_prompt(&request.prompt)?;
+        let supplied = self.tokenize_owned_prompt(request.prompt)?;
         let prompt = match session_id {
             Some(id) => {
                 let history = &self

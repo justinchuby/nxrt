@@ -1164,12 +1164,24 @@ The binding check runs before fork. A partial final page uses copy-on-write.
 Additional readers consume that same successor without appending twice.
 Only the explicit export via `materialize_sequence` gathers a full history.
 
-The [page table](../../crates/nxrt-kv/src/page_table.rs) borrows the source
-and destination together after allocation. A split copies one full physical
-page, even when only three rows in a 16-row page are live. With a spare
-slot, reserve one temporary snapshot for restoring that slot on failure.
-The read-only source needs no extra copy. If the pool must grow or evict
-a page, budget the replacement, displaced storage and migration separately.
+The [page table](../../crates/nxrt-kv/src/page_table.rs) copies one physical
+page on a split, even when only three rows in a 16-row page are live.
+The source stays borrowed through synchronous completion. The destination
+strategy depends on what would have to be restored on failure.
+
+|Destination|Action before copy|Failure behavior|
+|---|---|---|
+|Free slot, both stores support atomic copy|Borrow both pages under the exclusive table loan|The copy leaves both payloads intact. The free list and generation change only on success.|
+|Free slot, either store may fail after writing|Reserve and clone the idle page|Restore the slot and push its ID back in the original position.|
+|New page, possible eviction|Reserve growth and protect any eviction victim|Drop the new page and restore the displaced store and its grant.|
+
+The built-in Host store checks all component lengths, including scales,
+before writing. A custom store must opt in to `supports_atomic_copy` on
+the strength of its complete synchronous overwrite contract. Host views
+and residency labels alone convey no such guarantee. Neither path clones
+the free lists. The rollback guarantee covers the page copy. Later kernel
+failure still discards the private branch through the state ticket.
+
 For both an aligned append and a split, reserve new backing before
 evicting a hot page. An ordinary allocation adds its grant to the pool
 after migration succeeds. A split holds the grant until the copy commits.
@@ -1203,8 +1215,10 @@ has no observer. Concurrent reads of individual counters can span events.
 The [fork test](../../crates/nxrt-engine/tests/state_kv_pages/batch.rs)
 uses eight 320-byte pages. At 16 rows the first append copies zero KV
 bytes. At 19 rows a single chunk copies 320 bytes even if it spans two
-private pages. The rollback clone raises store occupancy from 2,560 to
-2,880 bytes. Dropping the proposed update leaves the copy count intact.
+private pages. With a spare Host page, peak store occupancy stays at
+2,560 bytes. Dropping the proposed update leaves the copy count intact.
+The [fork comparison](../validation/state-kv/fork.md) uses different
+head geometry and reports the same counters with two attention readers.
 
 A mask belongs to a read. It never changes the stored history. For
 example, after two cached rows the next append gives three positions.

@@ -63,6 +63,13 @@ pub trait KvPageStore: fmt::Debug + Send + Sync {
     fn device_span(&self) -> Option<DevicePageSpan>;
     /// Copy this store's complete payload into an already allocated target.
     fn copy_to(&self, target: &mut dyn KvPageStore) -> Result<u64, KvError>;
+    /// Opt in only if a synchronous `copy_to` between two opted-in stores
+    /// completely overwrites an idle target without a prior reset, and any
+    /// error leaves both stores unchanged. Neither store may change size.
+    /// Host addressability alone does not guarantee this behavior.
+    fn supports_atomic_copy(&self) -> bool {
+        false
+    }
     /// Accept a complete payload from host-addressable storage.
     ///
     /// A future device store can implement this with an explicit host-to-device
@@ -240,6 +247,11 @@ impl KvPageStore for HostPageStore {
     fn copy_to(&self, target: &mut dyn KvPageStore) -> Result<u64, KvError> {
         target.copy_from_host(self.host_view().expect("host store"))?;
         Ok(self.allocated_bytes())
+    }
+
+    fn supports_atomic_copy(&self) -> bool {
+        // copy_from_host checks every slice length before the first write.
+        true
     }
 
     fn copy_from_host(&mut self, source: HostPageStoreView<'_>) -> Result<(), KvError> {
@@ -628,7 +640,8 @@ pub struct Page {
     pub id: PageId,
     /// Number of active references (for CoW).
     pub ref_count: u32,
-    /// How many token slots in this page are filled (0..=page_size).
+    /// Initialized physical span (0..=page_size). A sequence may see fewer
+    /// rows after a fork or rewind. Bound its reads by its own logical length.
     pub filled: usize,
     /// Last access timestamp (for LRU eviction).
     pub last_access: u64,
@@ -1218,12 +1231,11 @@ impl Clone for PageTable {
     }
 }
 
-pub(crate) struct PageAllocationCheckpoint {
+struct PageAllocationCheckpoint {
     device: Device,
     reused_page: Option<Page>,
     evicted_hot: Option<(PageId, Box<dyn KvPageStore>)>,
     observed_snapshot: Option<TemporaryStore>,
-    free_pages: HashMap<Device, Vec<PageId>>,
     stats: PageStats,
     clock: u64,
     next_page_id: PageId,
@@ -1325,14 +1337,52 @@ impl PageTable {
             .transpose()
     }
 
-    /// Resolve both pages after allocation, which may evict the source or
-    /// rehash the table. Keep the source borrowed until synchronous copy
-    /// completion. The allocation checkpoint protects the destination.
-    pub(crate) fn copy_page_for_write(
+    /// Split a shared page. With a compatible free slot, complete the only
+    /// fallible step before taking the slot or changing its generation.
+    pub(crate) fn copy_for_write(
         &mut self,
         source: PageId,
-        target: PageId,
-    ) -> Result<(), KvError> {
+        device: Device,
+    ) -> Result<PageId, KvError> {
+        if let Some(&target) = self.free_pages.get(&device).and_then(|ids| ids.last()) {
+            let from = self
+                .pages
+                .get(&source)
+                .ok_or(KvError::PageNotFound(source))?;
+            let to = self
+                .pages
+                .get(&target)
+                .ok_or(KvError::PageNotFound(target))?;
+            if to.ref_count != 0 || to.residency() != device {
+                return Err(KvError::MigrationLeaseInvariant(
+                    "copy-on-write destination is not idle on the requested tier, rebuild the page pool",
+                ));
+            }
+            if from.store.supports_atomic_copy() && to.store.supports_atomic_copy() {
+                self.copy_page_for_write(source, target)?;
+                let claimed = self
+                    .claim_free_page(device, |_| {})
+                    .expect("exclusive free list");
+                debug_assert_eq!(claimed, target);
+                self.record_allocation(Some(claimed));
+                return Ok(claimed);
+            }
+        }
+        // A potentially partial copy or a displaced eviction victim needs
+        // rollback storage. Growth can also evict the source, so resolve it
+        // again after allocation.
+        let (target, mut checkpoint) = self.allocate_for_copy(device)?;
+        if let Err(error) = self
+            .copy_page_for_write(source, target)
+            .and_then(|()| self.absorb_grant(checkpoint.persistent_growth.take()))
+        {
+            self.rollback_allocation(&mut checkpoint, target)?;
+            return Err(error);
+        }
+        Ok(target)
+    }
+
+    fn copy_page_for_write(&mut self, source: PageId, target: PageId) -> Result<(), KvError> {
         if source == target {
             return Err(KvError::MigrationLeaseInvariant(
                 "copy-on-write target aliases its source, rebuild the page pool",
@@ -1367,7 +1417,7 @@ impl PageTable {
             .map_err(KvError::MigrationPressure)
     }
 
-    pub(crate) fn allocate_for_copy(
+    fn allocate_for_copy(
         &mut self,
         device: Device,
     ) -> Result<(PageId, PageAllocationCheckpoint), KvError> {
@@ -1423,7 +1473,6 @@ impl PageTable {
             observed_snapshot,
             reused_page,
             evicted_hot,
-            free_pages: self.free_pages.clone(),
             stats: self.stats,
             clock: self.clock,
             next_page_id: self.next_page_id,
@@ -1439,13 +1488,6 @@ impl PageTable {
         Ok((page, checkpoint))
     }
 
-    pub(crate) fn commit_allocation(
-        &mut self,
-        checkpoint: &mut PageAllocationCheckpoint,
-    ) -> Result<(), KvError> {
-        self.absorb_grant(checkpoint.persistent_growth.take())
-    }
-
     fn absorb_grant(&mut self, grant: Option<MemoryLease>) -> Result<(), KvError> {
         let Some(growth) = grant else {
             return Ok(());
@@ -1459,7 +1501,7 @@ impl PageTable {
             .map_err(KvError::MigrationPressure)
     }
 
-    pub(crate) fn rollback_allocation(
+    fn rollback_allocation(
         &mut self,
         checkpoint: &mut PageAllocationCheckpoint,
         allocated_page: PageId,
@@ -1469,12 +1511,17 @@ impl PageTable {
                 t.replaces(self.pages[&allocated_page].allocated_bytes());
             }
             self.pages.insert(allocated_page, page);
+            // Reuse popped exactly the last slot. Growth and eviction do
+            // not mutate any free list.
+            self.free_pages
+                .entry(checkpoint.device)
+                .or_default()
+                .push(allocated_page);
         } else if let Some(page) = self.pages.remove(&allocated_page)
             && let Some(t) = &self.telemetry.0
         {
             t.remove_store(page.allocated_bytes());
         }
-        self.free_pages = std::mem::take(&mut checkpoint.free_pages);
         self.stats = checkpoint.stats;
         self.clock = checkpoint.clock;
         self.next_page_id = checkpoint.next_page_id;
@@ -1774,12 +1821,16 @@ impl PageTable {
         checkpoint: Option<&PageAllocationCheckpoint>,
     ) -> Option<PageId> {
         let allocated = self.allocate_page(device, checkpoint);
+        self.record_allocation(allocated);
+        allocated
+    }
+
+    fn record_allocation(&mut self, allocated: Option<PageId>) {
         match allocated {
             Some(_) => self.stats.allocations += 1,
             None => self.stats.allocation_failures += 1,
         }
         self.publish_counters();
-        allocated
     }
 
     /// Attach a dedicated lock-free telemetry mirror to this pool. Traffic
@@ -1898,23 +1949,30 @@ impl PageTable {
         self.publish_counters();
     }
 
+    fn claim_free_page(
+        &mut self,
+        device: Device,
+        initialize: impl FnOnce(&mut Page),
+    ) -> Option<PageId> {
+        let slots = self.free_pages.get_mut(&device)?;
+        let &id = slots.last()?;
+        let page = self.pages.get_mut(&id)?;
+        slots.pop();
+        page.ref_count = 1;
+        page.allocation_generation = page.allocation_generation.saturating_add(1);
+        initialize(page);
+        self.clock += 1;
+        page.last_access = self.clock;
+        self.note_ref_count_change(0, 1);
+        Some(id)
+    }
+
     fn allocate_page(
         &mut self,
         device: Device,
         checkpoint: Option<&PageAllocationCheckpoint>,
     ) -> Option<PageId> {
-        if let Some(free_list) = self.free_pages.get_mut(&device)
-            && let Some(page_id) = free_list.pop()
-        {
-            if let Some(page) = self.pages.get_mut(&page_id) {
-                page.ref_count = 1;
-                page.allocation_generation = page.allocation_generation.saturating_add(1);
-                page.reset_storage();
-                self.clock += 1;
-                page.last_access = self.clock;
-            }
-            // A page off the free list had a zero count by construction.
-            self.note_ref_count_change(0, 1);
+        if let Some(page_id) = self.claim_free_page(device, Page::reset_storage) {
             return Some(page_id);
         }
         if matches!(device, Device::Gpu(_)) {
@@ -2429,7 +2487,8 @@ mod migration_tests {
             self.inner.copy_to(target)
         }
 
-        fn copy_from_host(&mut self, _source: HostPageStoreView<'_>) -> Result<(), KvError> {
+        fn copy_from_host(&mut self, source: HostPageStoreView<'_>) -> Result<(), KvError> {
+            self.inner.copy_from_host(source)?;
             Err(KvError::PageStoreCopyUnsupported {
                 from: Device::Cpu,
                 to: self.residency(),
@@ -2529,6 +2588,10 @@ mod migration_tests {
     }
 
     fn mixed_table() -> (PageTable, PageId) {
+        mixed_pool(1)
+    }
+
+    fn mixed_pool(pages: usize) -> (PageTable, PageId) {
         let quant = KvQuantConfig {
             layers: vec![
                 LayerKvDType {
@@ -2543,7 +2606,7 @@ mod migration_tests {
         };
         let mut table = PageTable::new_with_layer_quant_config(
             2,
-            1,
+            pages,
             vec![LayerTensorConfig::new(1, 2), LayerTensorConfig::new(1, 2)],
             quant,
         )
@@ -2568,6 +2631,82 @@ mod migration_tests {
             view.fp8_data.to_vec(),
             view.quant_scales.to_vec(),
         )
+    }
+
+    #[test]
+    fn partial_target_failure_restores_the_same_free_slot_and_order() {
+        let (mut table, source) = mixed_pool(4);
+        let device = Device::Gpu(0);
+        let slots = table.free_pages[&device].clone();
+        let target = *slots.last().unwrap();
+        let page = table.pages.get_mut(&target).unwrap();
+        let generation = page.allocation_generation();
+        page.store = CopyFailureFactory
+            .create(device, page.store_layout)
+            .unwrap();
+        let clean = snapshot(page);
+        let meter = Arc::new(KvTelemetry::default());
+        table.attach_telemetry(meter.clone());
+        for attempt in 1..=2 {
+            assert!(matches!(
+                table.copy_for_write(source, device),
+                Err(KvError::PageStoreCopyUnsupported { .. })
+            ));
+            assert_eq!(table.free_pages[&device], slots);
+            assert_eq!(table.pages[&target].allocation_generation(), generation);
+            assert_eq!(snapshot(&table.pages[&target]), clean);
+            assert_eq!(meter.page_traffic().snapshot_pages, attempt);
+            assert_eq!(meter.page_traffic().cow_pages, 0);
+        }
+        assert_eq!(table.allocate(device), Some(target));
+    }
+
+    #[test]
+    fn atomic_split_rejects_the_last_component_before_writing_and_retries() {
+        let (mut table, source) = mixed_pool(4);
+        let device = Device::Gpu(0);
+        let slots = table.free_pages[&device].clone();
+        let target = *slots.last().unwrap();
+        let old_generation = table.pages[&target].allocation_generation();
+        let old_clock = table.clock;
+        let old_stats = table.stats();
+        let original = snapshot(&table.pages[&source]);
+        // The final scale array disagrees, while all earlier slice lengths
+        // match. A streaming validate-and-copy would already dirty the slot.
+        let layout = table.pages[&target].store_layout;
+        let mut short = layout;
+        short.scale_len -= 1;
+        table.pages.get_mut(&target).unwrap().store =
+            HostPageStoreFactory.create(device, short).unwrap();
+        let clean = snapshot(&table.pages[&target]);
+        let meter = Arc::new(KvTelemetry::default());
+        table.attach_telemetry(meter.clone());
+        let before = meter.page_traffic();
+        assert!(matches!(
+            table.copy_for_write(source, device),
+            Err(KvError::PageStoreLayoutMismatch)
+        ));
+        assert_eq!(meter.page_traffic(), before);
+        assert_eq!(snapshot(&table.pages[&target]), clean);
+        assert_eq!(snapshot(&table.pages[&source]), original);
+        assert_eq!(table.free_pages[&device], slots);
+        assert_eq!(table.pages[&target].allocation_generation(), old_generation);
+        assert_eq!(table.clock, old_clock);
+        assert_eq!(table.stats(), old_stats);
+
+        table.pages.get_mut(&target).unwrap().store =
+            HostPageStoreFactory.create(device, layout).unwrap();
+        table.attach_telemetry(meter.clone());
+        assert_eq!(table.copy_for_write(source, device).unwrap(), target);
+        assert_eq!(snapshot(&table.pages[&target]), original);
+        assert_ne!(table.pages[&target].allocation_generation(), old_generation);
+        assert_eq!(table.pages[&target].filled, 1);
+        assert_eq!(table.free_pages[&device], slots[..slots.len() - 1]);
+        assert_eq!(meter.page_traffic().snapshot_pages, 0);
+        assert_eq!(
+            meter.page_traffic().cow_bytes,
+            layout.host_allocated_bytes()
+        );
     }
 
     #[test]
