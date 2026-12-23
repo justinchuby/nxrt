@@ -3455,6 +3455,11 @@ mod tests {
             let allocations = DEVICE_ALLOCS.load(Relaxed);
             let copies = SYNCHRONOUS_COPIES.load(Relaxed);
             let flushes = FLUSHES.load(Relaxed);
+            let computes = COMPUTES.load(Relaxed);
+            let error = stream.run_certified_dispatches(&mut calls).err().unwrap();
+            assert!(error.to_string().contains("call 0 does not certify"));
+            assert_eq!(COMPUTES.load(Relaxed), computes);
+            assert_eq!(FLUSHES.load(Relaxed), flushes);
             // SAFETY: the mock records all deferred work on the supplied stream.
             let mut completed = unsafe { stream.run_dispatches(&mut calls) }
                 .unwrap()

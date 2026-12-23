@@ -609,6 +609,30 @@ impl ExportedComputeInfo {
         Some(unsafe { &*info.cast::<Self>() })
     }
 
+    /// Certify the direct, Device-resident tensor path of this compiled call.
+    /// Routed intermediates, staging of Host arguments, and workspace-bearing
+    /// kernels are outside this certificate.
+    #[doc(hidden)]
+    pub fn orders_device_dispatch_on(&self, native_stream: std::num::NonZeroUsize) -> bool {
+        let [entry] = self.entries.as_slice() else {
+            return false;
+        };
+        !self.host_accessible
+            && !self.device_recording
+            && !self.uses_state_scratch
+            && self.semantic_state.is_ok()
+            && self.routing.is_none()
+            && entry.input_slots.len() == entry.num_inputs
+            && entry.input_slots.iter().all(Option::is_some)
+            && entry.absent_output_slots.is_empty()
+            && matches!(
+                entry.shape_inference,
+                ShapeInference::StaticOutputs(_) | ShapeInference::SameAsInput(_)
+            )
+            && !entry.kernel.uses_workspace()
+            && entry.kernel.orders_device_dispatch_on(native_stream)
+    }
+
     /// Count the entire routed scratch boundary of the aggregate plan.
     #[doc(hidden)]
     pub fn replay_scratch_count(&self) -> Option<usize> {

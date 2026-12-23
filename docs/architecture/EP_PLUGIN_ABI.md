@@ -243,6 +243,14 @@ the producer fails or does not acquire all its outputs. No output is published
 unless the whole sequence succeeds. This is not capture admission or ordinary
 mixed-session scheduling.
 
+`run_certified_dispatches` admits the same sequence without a caller override.
+It uses the size-negotiated `CAP_ORDERED_DEVICE_COMPUTE_V1` callback from the
+pinned image to check every live `ComputeInfo` on the exact native stream.
+The host limits this route to prebound, static strict Device invocations.
+A missing or declined certificate leaves all preparations usable with
+individual fences. This capability is independent of Compile-batch ownership
+and capture support.
+
 An explicitly trusted plugin that supports successive independent `Compile`
 calls on the same EP can compile selected disjoint regions into one Device
 runtime. Each call still receives one complete region and owns its original

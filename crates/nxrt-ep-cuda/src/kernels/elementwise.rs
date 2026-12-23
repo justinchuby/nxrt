@@ -700,6 +700,14 @@ impl UnaryKernel {
 }
 
 impl Kernel for UnaryKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
+    fn orders_device_dispatch_on(&self, native_stream: std::num::NonZeroUsize) -> bool {
+        native_stream.get() == self.runtime.stream_ptr() as usize
+    }
+
     fn supports_metadata_output_shapes(&self) -> bool {
         self.op == UnaryOp::DecomposedSilu
     }

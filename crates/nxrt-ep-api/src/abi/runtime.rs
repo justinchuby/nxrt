@@ -569,6 +569,12 @@ impl PreparedDeviceInvocation {
         super::device::PluginDeviceStream::new(&self.kernel.shared)
     }
 
+    /// Whether this exact compiled invocation certifies prebound dispatch on
+    /// the supplied stream without an intervening fence.
+    pub fn supports_ordered_dispatch_on(&self, stream: &super::PluginDeviceStream) -> bool {
+        self.host_slots.is_empty() && stream.certifies_ordered_call(&self.kernel.shared)
+    }
+
     /// Bind one invocation with completed resident inputs and the caller's
     /// exclusive outputs and ordered whole-allocation scratch loans. Prepare
     /// outside graph capture. Validation or busy rejection leaves the loans
