@@ -960,6 +960,22 @@ pub enum StrictDeviceRegionDiscovery {
 
 type HostClaimSelector<'a> = dyn FnMut(&[SubgraphClaim], &mut [bool]) + 'a;
 
+/// One unpublished Compile callback. `PluginRuntime` owns its compute infos
+/// and initializer lifetimes until all staged groups are published together.
+#[derive(Default)]
+struct PendingPluginCompilation {
+    claims: Vec<SubgraphClaim>,
+    infos: Vec<*mut ort::OrtNodeComputeInfo>,
+    contexts: Vec<host::HostNodeComputeContext>,
+    input_bindings: Vec<host::CompiledInputBindings>,
+    output_allocations: Vec<Option<Vec<nxrt_ir::DataType>>>,
+    device_contract: Option<device::DeviceContract>,
+    staged_contracts: Vec<device::DeviceContract>,
+    ep_context_nodes: Vec<Option<PluginEpContextNode>>,
+    compatibility_info: Option<String>,
+    resource_domain: Option<crate::resources::ResourceDomain>,
+}
+
 fn query_plugin_support(runtime: &PluginRuntime, graph: &HostGraph<'_>) -> Result<HostSupportInfo> {
     let mut support = HostSupportInfo::default();
     // SAFETY: The live EP and graph projection outlive this callback. The
@@ -993,6 +1009,81 @@ fn strict_device_claim(graph: &Graph, support: HostSupportInfo) -> Result<Subgra
 }
 
 impl PluginExecutionPlan {
+    /// Compile selected strict Device regions as independent executables
+    /// sharing one registered runtime, allocator domain, and stream authority.
+    /// Each callback still receives one complete region. No kernel escapes if
+    /// any region is declined or fails to compile.
+    ///
+    /// # Safety
+    /// The plugin must keep earlier compute infos live across subsequent
+    /// GetCapability and Compile callbacks on the same EP, including failed
+    /// calls. Symbolic geometry requires the same
+    /// explicit-extent safety contract as [`Self::compile_with_explicit_device_extents`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn compile_strict_device_regions<G: std::borrow::Borrow<Graph>>(
+        graphs: impl IntoIterator<Item = Result<G>>,
+        initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
+        device_label: impl Into<String>,
+        host_provider: Arc<dyn ExecutionProvider>,
+        geometry: PluginDeviceGeometry,
+        model_path: Option<&Path>,
+    ) -> Result<Vec<PluginCompiledKernel>> {
+        Self::validate_host_provider(host_provider.as_ref())?;
+        if library.execution != PluginExecution::StrictDevice {
+            return Err(device::kernel_error(
+                "selected Device regions need a strict Device plugin registration; staged and Host profiles cannot share this runtime",
+            ));
+        }
+        if library
+            .session_options
+            .get("ep.context_enable")
+            .is_some_and(|value| value != "0")
+        {
+            return Err(device::kernel_error(
+                "selected Device region compilation does not export EPContext; use the whole-model export path",
+            ));
+        }
+        let mut graphs = graphs.into_iter().peekable();
+        if graphs.peek().is_none() {
+            return Ok(Vec::new());
+        }
+        let mut runtime = PluginRuntime::load_for_device_batch(library, registration_name)?;
+        let mut pending = Vec::new();
+        for (index, graph) in graphs.enumerate() {
+            let graph = graph?;
+            let prepared = Self::stage_compile(
+                &mut runtime,
+                graph.borrow(),
+                initializer_resolver,
+                PluginExecution::StrictDevice,
+                host_provider.as_ref(),
+                PluginClaimRequirement::AtLeastOneNode,
+                geometry == PluginDeviceGeometry::Symbolic,
+                model_path,
+                None,
+                index,
+            )
+            .map_err(|error| {
+                device::kernel_error(format!("selected Device region {index}: {error}"))
+            })?;
+            pending.push(prepared);
+        }
+        let runtime = Arc::new(runtime);
+        let label: Arc<str> = Arc::from(device_label.into());
+        pending
+            .into_iter()
+            .enumerate()
+            .map(|(index, prepared)| {
+                let (_, plan) = Self::publish_compile(runtime.clone(), prepared, host_provider.clone(), label.clone(), index)?;
+                plan.kernel(0).ok_or_else(|| {
+                    device::kernel_error(format!("selected Device region {index} did not compile a kernel; correct the plugin's complete-claim implementation"))
+                })
+            })
+            .collect()
+    }
+
     /// Ask a strict Device plugin if it can compile the entire source region
     /// at this geometry. The returned ports are the invocation boundary in
     /// declared order, excluding proven provider-owned initializers.
@@ -1293,21 +1384,59 @@ impl PluginExecutionPlan {
         model_path: Option<&Path>,
         select_host_claims: Option<&mut HostClaimSelector<'_>>,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
-        if host_provider.device_type() != nxrt_ir::DeviceType::Cpu {
-            return Err(EpError::KernelFailed(format!(
-                "plugin Host scratch source must be a CPU execution provider, got {:?}; pass this session’s configured Host provider",
-                host_provider.device_id()
-            )));
-        }
-        let device_label: Arc<str> = Arc::from(device_label);
-        let library_path = &library.path;
+        Self::validate_host_provider(host_provider.as_ref())?;
         if explicit_extents && library.execution != PluginExecution::StrictDevice {
             return Err(device::kernel_error(
                 "explicit extents require strict Device execution; opt in with with_device_execution, not staged Device execution",
             ));
         }
         let mut runtime = PluginRuntime::load_from_library(library, registration_name)?;
-        let device_contract = if library.execution == PluginExecution::StrictDevice {
+        let pending = Self::stage_compile(
+            &mut runtime,
+            graph,
+            initializer_resolver,
+            library.execution,
+            host_provider.as_ref(),
+            requirement,
+            explicit_extents,
+            model_path,
+            select_host_claims,
+            0,
+        )?;
+        Self::publish_compile(
+            Arc::new(runtime),
+            pending,
+            host_provider,
+            Arc::from(device_label),
+            0,
+        )
+    }
+
+    fn validate_host_provider(host_provider: &dyn ExecutionProvider) -> Result<()> {
+        if host_provider.device_type() != nxrt_ir::DeviceType::Cpu {
+            return Err(EpError::KernelFailed(format!(
+                "plugin Host scratch source must be a CPU execution provider, got {:?}; pass this session’s configured Host provider",
+                host_provider.device_id()
+            )));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_compile(
+        runtime: &mut PluginRuntime,
+        graph: &Graph,
+        initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        execution: PluginExecution,
+        host_provider: &dyn ExecutionProvider,
+        requirement: PluginClaimRequirement,
+        explicit_extents: bool,
+        model_path: Option<&Path>,
+        select_host_claims: Option<&mut HostClaimSelector<'_>>,
+        first_index: usize,
+    ) -> Result<PendingPluginCompilation> {
+        let library_path = &runtime.path;
+        let device_contract = if execution == PluginExecution::StrictDevice {
             let geometry = if explicit_extents {
                 PluginDeviceGeometry::Symbolic
             } else {
@@ -1328,11 +1457,11 @@ impl PluginExecutionPlan {
             reason,
         })?;
 
-        let mut support = query_plugin_support(&runtime, &host)?;
+        let mut support = query_plugin_support(runtime, &host)?;
         support.exclude_runtime_artifacts(graph)?;
         let (mut claims, staged_contracts) = if device_contract.is_some() {
             (vec![strict_device_claim(graph, support)?], Vec::new())
-        } else if library.execution == PluginExecution::StagedDevice {
+        } else if execution == PluginExecution::StagedDevice {
             let reported = support.into_claims_with_ownership(graph, EpId(0));
             let mut claims = Vec::with_capacity(reported.len());
             let mut contracts = Vec::with_capacity(reported.len());
@@ -1373,7 +1502,7 @@ impl PluginExecutionPlan {
             {
                 // Existing opaque nodes remain independently owned. There is
                 // no new Compile work, not an authorization to re-wrap them.
-                return Ok((claims, Self::without_claims(runtime)));
+                return Ok(PendingPluginCompilation::default());
             }
             return Err(EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
@@ -1389,7 +1518,7 @@ impl PluginExecutionPlan {
             let mut selected = selected.into_iter();
             claims.retain(|_| selected.next() == Some(true));
             if claims.is_empty() {
-                return Ok((claims, Self::without_claims(runtime)));
+                return Ok(PendingPluginCompilation::default());
             }
         }
 
@@ -1422,7 +1551,7 @@ impl PluginExecutionPlan {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        if library.execution == PluginExecution::StagedDevice
+        if execution == PluginExecution::StagedDevice
             && output_allocations.iter().any(Option::is_some)
         {
             return Err(device::kernel_error(
@@ -1453,7 +1582,7 @@ impl PluginExecutionPlan {
                 path: library_path.to_path_buf(),
                 reason,
             })?;
-            let bindings = if library.execution == PluginExecution::Host {
+            let bindings = if execution == PluginExecution::Host {
                 if requirement == PluginClaimRequirement::CompleteTensorBody {
                     let (compiled, bindings) = subgraph.bind_complete_claim(graph, claim)?;
                     compile_claim = compiled;
@@ -1468,7 +1597,7 @@ impl PluginExecutionPlan {
             subgraphs.push(subgraph);
 
             fused_nodes.push(
-                HostNode::fused(graph, &compile_claim, index).map_err(|reason| {
+                HostNode::fused(graph, &compile_claim, first_index + index).map_err(|reason| {
                     EpError::EpLoadFailed {
                         path: library_path.to_path_buf(),
                         reason,
@@ -1502,11 +1631,14 @@ impl PluginExecutionPlan {
         for subgraph in &subgraphs {
             subgraph.retain_initializer_owners(&mut runtime.initializer_owners);
         }
-        runtime.compute_infos = infos
+        let owned_infos: Vec<_> = infos
             .iter()
             .copied()
             .filter(|info| !info.is_null())
             .collect();
+        if !owned_infos.is_empty() {
+            runtime.compute_infos.push(owned_infos);
+        }
         // Reclaim any plugin-emitted EPContext OrtNodes before checking status
         // so error paths never leak heap allocations created by ModelEditorApi.
         let captured_ep_context_nodes: Vec<Option<PluginEpContextNode>> = ep_context_nodes
@@ -1545,10 +1677,57 @@ impl PluginExecutionPlan {
         } else {
             None
         };
-        let inner = Arc::new(runtime);
+        Ok(PendingPluginCompilation {
+            claims,
+            infos,
+            contexts: fused_nodes
+                .iter()
+                .map(|node| node.compute_context())
+                .collect(),
+            input_bindings,
+            output_allocations,
+            device_contract,
+            staged_contracts,
+            ep_context_nodes: captured_ep_context_nodes,
+            compatibility_info,
+            resource_domain: host.resource_domain.clone(),
+        })
+    }
+
+    fn publish_compile(
+        inner: Arc<PluginRuntime>,
+        pending: PendingPluginCompilation,
+        host_provider: Arc<dyn ExecutionProvider>,
+        device_label: Arc<str>,
+        first_index: usize,
+    ) -> Result<(Vec<SubgraphClaim>, Self)> {
+        if pending.infos.is_empty() {
+            return Ok((
+                pending.claims,
+                Self {
+                    inner,
+                    kernels: Vec::new(),
+                    ep_context_nodes: Vec::new(),
+                    compatibility_info: None,
+                },
+            ));
+        }
+        let PendingPluginCompilation {
+            claims,
+            infos,
+            contexts,
+            mut input_bindings,
+            mut output_allocations,
+            device_contract,
+            staged_contracts,
+            ep_context_nodes,
+            compatibility_info,
+            resource_domain,
+        } = pending;
+        let library_path = &inner.path;
         let semantic_api = semantic_state::load(inner.lib.as_ref());
         let mut kernels = Vec::with_capacity(infos.len());
-        for (index, info) in infos.into_iter().enumerate() {
+        for (index, (info, context)) in infos.into_iter().zip(contexts).enumerate() {
             // SAFETY: info is this pinned image's live, non-null Compile result.
             let semantic_state = unsafe { semantic_state::query(&semantic_api, info) };
             let contract = staged_contracts.get(index).or(device_contract.as_ref());
@@ -1570,21 +1749,21 @@ impl PluginExecutionPlan {
             kernels.push(Arc::new(PluginKernelShared {
                 runtime: Arc::clone(&inner),
                 host_provider: host_provider.clone(),
-                resource_domain: host.resource_domain.clone(),
+                resource_domain: resource_domain.clone(),
                 scratch_peak: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 input_bindings: std::mem::take(&mut input_bindings[index]),
                 context_scratch: Mutex::new(Vec::new()),
                 info,
                 semantic_state,
                 create_state,
-                compute_context: fused_nodes[index].compute_context(),
+                compute_context: context,
                 compute,
                 release_state: unsafe { (*info).ReleaseState },
                 states: Mutex::new(HashMap::new()),
-                index,
+                index: first_index + index,
                 calls: AtomicU64::new(0),
                 device_label: Arc::clone(&device_label),
-                dynamic_output_dtypes: output_allocations[index].clone(),
+                dynamic_output_dtypes: output_allocations[index].take(),
                 device_contract: contract.cloned(),
             }));
         }
@@ -1593,19 +1772,10 @@ impl PluginExecutionPlan {
             Self {
                 inner,
                 kernels,
-                ep_context_nodes: captured_ep_context_nodes,
+                ep_context_nodes,
                 compatibility_info,
             },
         ))
-    }
-
-    fn without_claims(runtime: PluginRuntime) -> Self {
-        Self {
-            inner: Arc::new(runtime),
-            kernels: Vec::new(),
-            ep_context_nodes: Vec::new(),
-            compatibility_info: None,
-        }
     }
 
     /// Return a runnable kernel for the claim at `index`.
