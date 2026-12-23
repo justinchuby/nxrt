@@ -465,3 +465,89 @@ Use the same Metal setup and three partition settings as above, with
 `replica::dispatch::metal_runs_all_readers_before_publication` as the
 exact test name. The local debug plugin for this run was
 `9a48c5983b067874e2d78c6c937d1fd8c76d88ffbac8124f830a4bc3dbc86197`.
+
+## Streaming convolution across sessions
+
+[The fixture](../../../crates/nxrt-mobius/src/state/tests/conformance/stream.rs)
+uses two standard opset 29 `CausalConvWithState` nodes. The first consumes
+raw audio, the second consumes the first filter's output. Each of 32 channels
+uses taps [¼, −½, 1] with dilation 1 then 2. The two histories have different
+lengths (2 and 4), so a partial commit would mix two points in time. The
+reference advances a scalar sample at a time. Small integer inputs and binary
+fractions allow exact FP32 comparisons of every sample and both histories.
+
+```text
+CPU, width 1  →  drop source session  →  pin prefix and fork
+                       ├─ cancel after Metal results, retry with different input
+                       └─ run rejected input on sibling
+                  same Metal session, width 128
+                                ↓
+                  alternate branches on Metal, width 1
+                  restore empty state on one branch, run again
+                                ↓
+                  drop both Metal sessions, resume both on CPU
+                  verify pinned prefix and pre-reset snapshots
+```
+
+The device test requires exclusive plugin placement and inspects the prepared
+nodes. The CPU version runs by default. State crosses sessions through explicit
+Host tensors. Device completion precedes the publication decision. Cancellation
+here exercises a late veto, with no attempt to interrupt a GPU submission.
+Replaying `metal_stream_handoff` with `NXRT_DRIFT_COMPILE_PARTITION=0`
+and `=1` gave the same samples and histories. The trace counted 32 and
+16 Metal graph executions respectively for the same 16 device calls.
+
+### Measurement
+
+[Raw rows](stream.csv) on Apple M5 Ultra, macOS 27.2.1, release build on
+`278ba40a7` with this fixture, ORT unavailable. Each cell is the median of
+six fresh processes. Within each round, alternate tensors first and feedback
+first. Setup includes graph construction and placement. First call includes
+any lazy compilation. System and shader caches may already be warm. Peak RSS
+is the process high-water mark from macOS `/usr/bin/time -l`, including
+validation, plugin loading and setup. Device allocation peaks remain unmeasured.
+
+|Width 128|Setup ms|First µs|Warm p50 µs|Warm p95 µs|Peak RSS MiB|
+|---|---:|---:|---:|---:|---:|
+|Native CPU tensors|4.79|64.3|5.15|5.31|18.26|
+|Native CPU feedback|4.80|64.7|5.33|5.56|18.52|
+|Drift Metal tensors|57.46|8615|274.58|347.58|148.79|
+|Drift Metal feedback|56.59|8861|270.10|353.00|148.88|
+
+After the first call, skip eight calls and time 64, including replacement
+of both histories or reservation through publication. Generate inputs and
+check outputs outside each timer. The last untimed call compares the history
+addresses before and after publication. Both addresses stayed unchanged in
+all feedback processes. The tensor control moves the outputs directly.
+Metal p50 ranges overlap (254–284 and 263–291 µs), with one tensor p95 of
+1,042 µs. These observations describe this small graph only.
+
+Separate traced processes ran the same 74 calls per Metal arm. Both arms
+reused 768 convolution bytes on all 73 subsequent calls and reported zero
+new graph staging allocations from call three. Every call still repacked
+16,384 input bytes and copied 17,152 output bytes from Drift staging to Host
+(16,384 signal plus 768 histories). Publishing those outputs preserved their
+addresses, so optimizing the publication step alone would leave the staging
+copies. Alternating branches in the separate handoff test reduced reuse to
+at most 256 bytes per one-sample call. An executor-local cache must always
+validate the supplied history.
+
+### Reproduce on macOS
+
+Use a trusted Metal backend. The release plugin SHA-256 was
+`5b0fe27d1c391ebf9ef1cfe2b5aad6b4e6c176d68713a9619fc36a036d7ab66e`
+and the backend was `a21b9ace21a33f507b22b9d7ddc22b1183ce8a27197209ee2e44f84c56d6753d`.
+The [driver](stream_probe.py) holds the Darwin lock described above across
+the sweep, disables timing logs during measurement and prints separate
+transfer summaries on stderr. The one-minute load average was 3.36 before
+and after this run. Other background work is possible.
+
+```sh
+export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort
+cargo build --release --locked -p nxrt-ep-drift --no-default-features
+export NXRT_TEST_PLUGIN_PATH="$PWD/target/release/libnxrt_ep_drift.dylib"
+export NXRT_ML_DRIFT_BACKEND_LIBRARY=/path/to/libnxrt_drift_metal.dylib
+cargo test --release --locked -p nxrt-mobius --lib host_stream_handoff
+# Pass the executable printed on the Running unittests line above.
+python3 docs/validation/state-kv/stream_probe.py /path/to/nxrt_mobius-test > stream.csv
+```
