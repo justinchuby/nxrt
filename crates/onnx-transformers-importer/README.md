@@ -34,6 +34,11 @@ without a final LayerNorm. Both the original bare namespace and
 uses tanh-approximated GELU. This profile exposes token IDs and positions,
 not optional token-type embeddings.
 
+Standalone `BertGenerationDecoder` supports cached causal generation with the
+original embedding normalization after adding learned position embeddings.
+Tied and untied vocabulary heads keep their original tensors. Checkpoints
+requiring cross-attention or a paired encoder are not supported.
+
 GPT-2 uses learned absolute positions, fused Q/K/V, affine LayerNorm, and
 the original biased Conv1D projections. Its native `[input, output]` weights
 remain mapped in their original order and use `Gemm` without transposing the
@@ -211,16 +216,23 @@ from the Hub, run custom model code, load tokenizers, or support other RoPE
 scaling profiles, quantization, adapters, multimodal variants, or unlisted
 architectures.
 
-## Adding a decoder profile
+## Adding a model family
 
-Declare the built-in key and its source policies in `src/registry.rs`. Keep
+For a decoder that fits the existing dense policies, declare the built-in key
+and its source policies in `src/registry.rs`. Keep
 shared shape and dtype admission in `src/config.rs`; attention windows,
 normalization and gains, rotary parameters, and expert routing each have a
 separate module under `src/config/`. Reuse the existing policies where the
-checkpoint semantics match. When a family has a materially different source
-schema, register its preparation function in `CAUSAL_PREPARERS` instead.
-Keep tensor roles in the importer and graph lowering in Mobius. The same
-registry reserves all built-in keys from custom registration.
+checkpoint semantics match.
+
+Otherwise, put the preparation functions and one `FamilyRegistration` in the
+family's own module. Add that descriptor to `src/family_registry.rs`; a family
+with multiple tasks still has one key. This keeps independent implementations
+out of the shared registry. Both registry paths reserve their keys from custom
+registration. Keep tensor roles in the importer and graph lowering in Mobius.
+For stateful graphs, use Mobius's typed state operations and declare explicit
+input/output feedback. Keep the default export portable opset 29; experimental
+state encoding is opt-in and must be proved for the specific transition.
 
 ## Image classification and features
 
@@ -333,7 +345,6 @@ Talking-head projections are not supported.
 
 `BertGenerationEncoder` SafeTensors are supported for bidirectional features.
 The encoder uses sequence-order learned positions and has no token-type input.
-`BertGenerationDecoder` and paired encoder-decoder checkpoints are not supported.
 
 XLM-RoBERTa-XL and RoBERTa-PreLayerNorm normalize before attention and
 feed-forward branches and after the last encoder layer. RoBERTa-PreLayerNorm

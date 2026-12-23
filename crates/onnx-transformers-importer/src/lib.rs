@@ -1,11 +1,12 @@
 //! A local, data-only Transformers frontend for supported causal decoders.
+mod affine_decoder;
 mod alibi;
 mod bloom;
 mod config;
 mod encoder;
 mod falcon;
+mod family_registry;
 mod gpt;
-mod gpt_decoder;
 mod gpt_neo;
 mod gpt_neox;
 mod mpt;
@@ -318,6 +319,31 @@ impl<'a> Roles<'a> {
 }
 
 impl Roles<'_> {
+    fn omit_position_ids(
+        &mut self,
+        source: &AdmittedSafeTensors,
+        name: &str,
+        positions: usize,
+    ) -> Result<()> {
+        if let Some(tensor) = self.source.remove(name) {
+            ensure!(
+                tensor.dtype == DataType::Int64 && tensor.shape == [1, positions],
+                "legacy position buffer {name:?} must have original Int64 shape [1, {positions}]; restore the checkpoint's canonical buffer"
+            );
+            let bytes = source.tensor_bytes(name).with_context(|| {
+                format!("missing mapped bytes for {name:?}; restore the checkpoint's original position buffer")
+            })?;
+            ensure!(
+                bytes
+                    .chunks_exact(8)
+                    .enumerate()
+                    .all(|(i, value)| value == (i as i64).to_le_bytes()),
+                "legacy position buffer {name:?} is not the canonical sequence; restore the original positions"
+            );
+        }
+        Ok(())
+    }
+
     fn omit(&mut self, key: &str, shape: &[usize]) -> Result<()> {
         if self.source.contains_key(key) {
             let name = self.take(key, shape)?;

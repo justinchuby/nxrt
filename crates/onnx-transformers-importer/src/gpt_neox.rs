@@ -1,6 +1,6 @@
 use crate::{
-    DecoderDefinition, Roles, config::declared_dtype, gpt_decoder::omit_legacy_attention_buffers,
-    resolver::PreparedDecoder,
+    DecoderDefinition, Roles, affine_decoder::omit_legacy_attention_buffers,
+    config::declared_dtype, resolver::PreparedDecoder,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
