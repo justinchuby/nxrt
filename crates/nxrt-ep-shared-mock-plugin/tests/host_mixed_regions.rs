@@ -158,8 +158,7 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     )?;
     assert_eq!(plan.node_placement[&cpu_node], EpId(1));
     assert_eq!(plan.node_placement[&unselected], EpId(1));
-    assert_eq!(plan.transfers.len(), 1);
-    assert_eq!(plan.transfers[0].value, product);
+    assert!(plan.transfers.is_empty(), "CPU shares the plugin allocator");
     assert_eq!(unsafe { compiled() }, before);
     let mut changed_source = graph.clone();
     changed_source
@@ -185,7 +184,7 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     );
     assert_eq!(discovered.node_placement[&unselected], EpId(0));
     assert_eq!(discovered.node_placement[&cpu_node], EpId(1));
-    assert_eq!(discovered.transfers.len(), 1);
+    assert!(discovered.transfers.is_empty());
     let outputs = execute(&discovered, &graph, &weights, &providers, &inputs, &limits)?;
     assert_eq!(unsafe { compiled() } - before, 5);
     assert_eq!(outputs[0].to_vec_f32(), [-10., -21.]);

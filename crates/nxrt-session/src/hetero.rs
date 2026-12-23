@@ -204,33 +204,29 @@ pub struct HeterogeneousPlan {
     // The absolute source model path seen during Host capability discovery.
     host_model_path: Option<PathBuf>,
     host_offer_weights: Option<Weak<WeightStore>>,
-    shared_host_boundary: Option<SharedHostBoundary>,
+    shared_host_boundaries: Box<[(EpId, EpId)]>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SharedHostBoundary {
-    host: EpId,
-    fallback: EpId,
+fn shares_host_boundary(
+    from: &Arc<dyn ExecutionProvider>,
+    to: &Arc<dyn ExecutionProvider>,
+) -> bool {
+    let device = from.device_id();
+    device.is_host_accessible()
+        && device == to.device_id()
+        && (from
+            .host_region_compiler()
+            .is_some_and(|compiler| compiler.shares_host_buffers_with(to))
+            || to
+                .host_region_compiler()
+                .is_some_and(|compiler| compiler.shares_host_buffers_with(from)))
 }
 
-impl SharedHostBoundary {
-    fn between(host: &ProviderPlacement, fallback: &ProviderPlacement) -> Option<Self> {
-        let device = host.provider.device_id();
-        (device.is_host_accessible()
-            && device == fallback.provider.device_id()
-            && host
-                .provider
-                .host_region_compiler()?
-                .shares_host_buffers_with(&fallback.provider))
-        .then_some(Self {
-            host: host.ep,
-            fallback: fallback.ep,
-        })
-    }
-
-    fn covers(self, from: EpId, to: EpId) -> bool {
-        (from == self.host && to == self.fallback) || (from == self.fallback && to == self.host)
-    }
+fn host_provider(providers: &[ProviderPlacement], ep: EpId) -> Option<&Arc<dyn ExecutionProvider>> {
+    providers
+        .iter()
+        .find(|slot| slot.ep == ep)
+        .map(|slot| &slot.provider)
 }
 
 fn provider_partitions(
@@ -491,7 +487,7 @@ pub fn plan_with_host_region_discovery(
     limits: &OnnxLoadLimits,
 ) -> Result<HeterogeneousPlan> {
     let regions = discover_host_region_cover(graph, providers, weights, limits, None, false)?;
-    plan_selected_regions(graph.clone(), true, regions)
+    plan_host_cover(graph.clone(), regions, |ep| host_provider(providers, ep))
 }
 
 pub(crate) fn plan_automatic_host_split(
@@ -509,18 +505,8 @@ pub(crate) fn plan_automatic_host_split(
     {
         return Ok(None);
     }
-    let mut plan = plan_selected_regions(graph.clone(), true, regions)?;
+    let mut plan = plan_host_cover(graph.clone(), regions, |ep| host_provider(providers, ep))?;
     plan.host_model_path = model_path.map(Path::to_path_buf);
-    if let [host, fallback] = providers
-        && let Some(shared) = SharedHostBoundary::between(host, fallback)
-    {
-        let before = plan.transfers.len();
-        plan.transfers
-            .retain(|transfer| !shared.covers(transfer.from_ep, transfer.to_ep));
-        if plan.transfers.len() != before {
-            plan.shared_host_boundary = Some(shared);
-        }
-    }
     Ok(Some(plan))
 }
 
@@ -541,7 +527,7 @@ pub(crate) fn plan_ordered_host_split(
     {
         return Ok(None);
     }
-    let mut plan = plan_selected_regions(graph.clone(), true, regions)?;
+    let mut plan = plan_host_cover(graph.clone(), regions, |ep| host_provider(providers, ep))?;
     plan.host_model_path = model_path.map(Path::to_path_buf);
     Ok(Some(plan))
 }
@@ -626,7 +612,7 @@ pub fn plan_with_selected_host_regions(
             offer.source = Some(Arc::downgrade(&source));
         }
     }
-    let mut plan = plan_selected_regions(source, true, regions)?;
+    let mut plan = plan_host_cover(source, regions, |ep| host_provider(providers, ep))?;
     plan.host_model_path = model_path.map(Path::to_path_buf);
     plan.host_offer_weights = Some(Arc::downgrade(weights));
     Ok(plan)
@@ -1154,8 +1140,7 @@ impl HostRegionOffers {
                 index,
                 source: Box::new(source),
             };
-            let candidate =
-                plan_selected_regions(Arc::clone(&self.source), true, regions).map_err(context)?;
+            let candidate = self.finalize_cover(regions).map_err(context)?;
             if let Some(reason) = constraints.violation(&candidate) {
                 if first_decline.is_none() {
                     first_decline = Some((index, reason));
@@ -1242,7 +1227,7 @@ impl HostRegionOffers {
                     )
                 })
                 .collect();
-            let candidate = match plan_selected_regions(Arc::clone(&self.source), true, regions) {
+            let candidate = match self.finalize_cover(regions) {
                 Ok(candidate) => candidate,
                 Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
                     tracing::trace!(%placement_summary, "declining a complete Host cover");
@@ -1269,6 +1254,15 @@ impl HostRegionOffers {
                     "Host cover search found no complete schedulable, resource-admitted cover {reason}; supply explicit covers or relax placement constraints"
                 ),
             }
+        })
+    }
+
+    fn finalize_cover(&self, regions: Vec<Partition>) -> Result<HeterogeneousPlan> {
+        plan_host_cover(Arc::clone(&self.source), regions, |ep| {
+            self.candidates
+                .iter()
+                .find(|candidate| candidate.ep == ep)
+                .map(|candidate| &candidate.provider)
         })
     }
 
@@ -1833,8 +1827,34 @@ fn plan_selected_regions(
         legalized_graph: retain_source.then_some(planned_graph),
         host_model_path: None,
         host_offer_weights: None,
-        shared_host_boundary: None,
+        shared_host_boundaries: Box::default(),
     })
+}
+
+fn plan_host_cover<'a>(
+    source: impl Into<Arc<Graph>>,
+    regions: Vec<Partition>,
+    provider: impl Fn(EpId) -> Option<&'a Arc<dyn ExecutionProvider>>,
+) -> Result<HeterogeneousPlan> {
+    let mut plan = plan_selected_regions(source, true, regions)?;
+    let mut checked = HashMap::new();
+    plan.transfers.retain(|transfer| {
+        let pair = (transfer.from_ep, transfer.to_ep);
+        !*checked.entry(pair).or_insert_with(|| {
+            transfer.from.is_host_accessible()
+                && transfer.from == transfer.to
+                && provider(pair.0)
+                    .zip(provider(pair.1))
+                    .is_some_and(|(from, to)| shares_host_boundary(from, to))
+        })
+    });
+    let mut shared: Vec<_> = checked
+        .into_iter()
+        .filter_map(|(pair, shared)| shared.then_some(pair))
+        .collect();
+    shared.sort_unstable();
+    plan.shared_host_boundaries = shared.into_boxed_slice();
+    Ok(plan)
 }
 
 /// Outcome of classifying a graph against an ordered provider set for the
@@ -1986,7 +2006,7 @@ pub fn placement_summary(
         fallback_ops.into_iter().collect::<Vec<_>>().join(", ")
     };
 
-    let sharing = if plan.shared_host_boundary.is_some() {
+    let sharing = if !plan.shared_host_boundaries.is_empty() {
         "; borrowing shared Host boundaries"
     } else {
         ""
@@ -2397,17 +2417,15 @@ impl HeterogeneousExecutor {
             .map(|slot| (slot.ep, Arc::clone(&slot.provider)))
             .collect();
 
-        if let Some(shared) = plan.shared_host_boundary {
-            let host = providers.iter().find(|slot| slot.ep == shared.host);
-            let fallback = providers.iter().find(|slot| slot.ep == shared.fallback);
-            if host
-                .zip(fallback)
-                .and_then(|(host, fallback)| SharedHostBoundary::between(host, fallback))
-                != Some(shared)
+        for &(from, to) in plan.shared_host_boundaries.iter() {
+            if !provider_by_ep
+                .get(&from)
+                .zip(provider_by_ep.get(&to))
+                .is_some_and(|(from, to)| shares_host_boundary(from, to))
             {
                 return Err(SessionError::Internal(format!(
-                    "Host boundary sharing between EpId({}) and EpId({}) lost its allocator proof; replan with the configured CPU fallback",
-                    shared.host.0, shared.fallback.0,
+                    "Host boundary sharing between EpId({}) and EpId({}) lost its allocator proof; replan with the configured provider instances",
+                    from.0, to.0,
                 )));
             }
         }
@@ -2617,16 +2635,14 @@ impl HeterogeneousExecutor {
                     .input_feeds
                     .into_iter()
                     .map(|(value, name)| {
-                        let resident_ep = plan
-                            .shared_host_boundary
-                            .and_then(|shared| {
-                                graph
-                                    .value(value)
-                                    .producer()
-                                    .and_then(|producer| {
-                                        plan.node_placement.get(&producer).copied()
-                                    })
-                                    .filter(|&producer_ep| shared.covers(producer_ep, partition.ep))
+                        let resident_ep = graph
+                            .value(value)
+                            .producer()
+                            .and_then(|producer| plan.node_placement.get(&producer).copied())
+                            .filter(|&producer_ep| {
+                                plan.shared_host_boundaries
+                                    .binary_search(&(producer_ep, partition.ep))
+                                    .is_ok()
                             })
                             .unwrap_or(partition.ep);
                         (value, name, resident_ep)
