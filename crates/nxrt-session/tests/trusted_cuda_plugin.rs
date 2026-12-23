@@ -2110,14 +2110,20 @@ fn check_mixed_capture_host_consumer(
             }
         }
     }
-    assert_eq!(
-        events
-            .events()
-            .iter()
-            .filter(|event| event.name == "session.device_pair_replay")
-            .count(),
-        if later_device_consumer { 0 } else { 2 }
-    );
+    for name in [
+        "session.fixed_device_pair_prepare",
+        "session.device_pair_replay",
+    ] {
+        assert_eq!(
+            events
+                .events()
+                .iter()
+                .filter(|event| event.name == name)
+                .count(),
+            usize::from(!later_device_consumer),
+            "{name}"
+        );
+    }
     assert_eq!(
         events
             .events()
@@ -2408,14 +2414,19 @@ fn governed_cuda_certifies_only_the_exact_ordered_compute() -> Result<(), Box<dy
 
     let (mut sibling, input) = prepare([4., 0.])?;
     drop(input);
-    run(&mut sibling, [4., 0.])?;
-    assert!(sibling.capture()?);
+    sibling.run_with_capture_attempt()?;
+    assert!(sibling.is_captured());
+    let output = Tensor::from_raw(DataType::Float32, vec![2], &sibling.readback(0, 0)?)?;
+    assert!((output.to_vec_f32()[1] - 0.5).abs() <= 2e-6);
+    assert!(sibling.run_with_capture_attempt().is_err());
     refill(&mut fixed, [2., -2.])?;
     refill(&mut sibling, [-4., 0.5])?;
     refill(&mut fixed, [0., 4.])?;
     refill(&mut sibling, [3., -1.])?;
 
     assert!(fixed.retire_capture()?);
+    assert!(!fixed.is_captured());
+    assert!(sibling.is_captured());
     assert!(!fixed.retire_capture()?);
     assert!(fixed.readback(0, 0).is_err());
     assert!(

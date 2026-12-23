@@ -3745,6 +3745,14 @@ mod tests {
             let flushes = FLUSHES.load(Relaxed);
             let allocations = DEVICE_ALLOCS.load(Relaxed);
             let releases = STATE_RELEASES.load(Relaxed);
+            // The image certifies ordered Compute but has no graph API.
+            // A decline must publish the warmup without a second submission.
+            fixed.run_with_capture_attempt().unwrap();
+            assert!(!fixed.is_captured());
+            assert_eq!(fixed.readback(2, 0).unwrap(), 8_u32.to_ne_bytes());
+            assert_eq!(COMPUTES.load(Relaxed), computes + 3);
+            assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
+            assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
             for _ in 0..2 {
                 fixed.run().unwrap();
                 assert_eq!(fixed.readback(0, 0).unwrap(), 8_u32.to_ne_bytes());
@@ -3753,12 +3761,10 @@ mod tests {
                     .unwrap();
                 assert_eq!(word, 9);
             }
-            assert_eq!(COMPUTES.load(Relaxed), computes + 6);
-            assert_eq!(FLUSHES.load(Relaxed), flushes + 2);
+            assert_eq!(COMPUTES.load(Relaxed), computes + 9);
+            assert_eq!(FLUSHES.load(Relaxed), flushes + 3);
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
             assert_eq!(STATE_RELEASES.load(Relaxed), releases);
-            assert!(!fixed.capture().unwrap());
-            assert_eq!(fixed.readback(2, 0).unwrap(), 8_u32.to_ne_bytes());
             let pending = scratch_bound[0].enqueue().unwrap();
             let busy = fixed.run().unwrap_err();
             assert!(busy.to_string().contains("PendingDispatch"));
