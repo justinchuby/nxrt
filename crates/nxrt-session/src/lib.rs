@@ -2887,36 +2887,21 @@ impl InferenceSession {
 
         let exec = {
             let mut span = trace_span("session.executor_build", "session");
-            let compiled = if try_host_root {
-                crate::session_build::try_compile_host_root(
-                    &graph,
-                    &weights,
-                    &providers,
-                    preparation,
-                    &load_limits,
-                    model_path.as_deref(),
-                )?
-            } else {
-                None
-            };
-            let exec = if let Some(compiled) = compiled {
-                session_plan::SessionPlan::Selected(compiled)
-            } else {
-                crate::session_build::build_ordered(
-                    graph,
-                    weights,
-                    providers,
-                    fallback_provider,
-                    execution_resources,
-                    runtime_policy,
-                    preparation,
-                    ep_context_config.enable,
-                    &load_limits,
-                    model_path,
-                    shared_weights.clone(),
-                    placement_plan.as_ref().map(|p| p.heterogeneous.clone()),
-                )?
-            };
+            let exec = crate::session_build::build_ordered(
+                graph,
+                weights,
+                providers,
+                fallback_provider,
+                execution_resources,
+                runtime_policy,
+                preparation,
+                ep_context_config.enable,
+                &load_limits,
+                model_path,
+                shared_weights.clone(),
+                placement_plan.as_ref().map(|p| p.heterogeneous.clone()),
+                try_host_root,
+            )?;
             if let Some(span) = span.as_mut() {
                 span.set_args(Args::new().with("cache_entries", exec.cache_stats().entries as u64));
             }

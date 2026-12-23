@@ -100,7 +100,7 @@ fn check(
         .function_matcher()
         .expect("AMD image matcher");
     let mut projected = graph.clone();
-    attach_model_function_specializations(graph, graph, &mut projected, &matcher);
+    attach_model_function_specializations(graph, graph, &mut projected, Some(&matcher));
     assert_eq!(
         projected
             .node(node)

@@ -418,6 +418,22 @@ def policed_cuda_targets() -> list[Path]:
     return targets
 
 
+def host_test_targets() -> list[str]:
+    """Execution-provider integration targets that need neither a device nor ORT.
+
+    The complement of the policed CUDA targets, so a new host-only target runs
+    without a workflow edit. `CUDA_PLUGIN_TARGET` loads ONNX Runtime and a
+    device; it stays compile/list-only in `verify_production_feature_targets`.
+    """
+    return sorted(
+        path.stem
+        for path in TESTS.glob("*.rs")
+        if not path.stem.endswith("_gpu")
+        and not is_cuda_test_target(path.stem)
+        and path.stem != CUDA_PLUGIN_TARGET
+    )
+
+
 # `ignore` as an attribute token, not as English. The first version of this
 # scan searched the item's head for the substring "ignore", and so passed on a
 # test whose doc comment read "a kernel that ignored the attribute" -- the exact
@@ -2269,7 +2285,29 @@ def main() -> int:
         action="store_true",
         help="check the source for un-ignored CUDA tests; no cargo build, runs anywhere",
     )
+    parser.add_argument(
+        "--host-target-args",
+        action="store_true",
+        help="print `cargo test` target arguments for the host-only nxrt-ep-cuda tests",
+    )
     args = parser.parse_args()
+
+    if args.host_target_args:
+        targets = host_test_targets()
+        if not targets:
+            print(
+                f"found no host-only integration targets in {TESTS.relative_to(ROOT)}; "
+                "expected the non-`_gpu` CPU oracle and contract targets",
+                file=sys.stderr,
+            )
+            return 1
+        # One argument per line, LF-only, as workspace_test_packages.py emits
+        # package arguments for bash and PowerShell callers.
+        sys.stdout.buffer.write(
+            "\n".join(["--lib", *(arg for target in targets for arg in ("--test", target))]).encode()
+            + b"\n"
+        )
+        return 0
 
     self_test()
     if args.self_test:

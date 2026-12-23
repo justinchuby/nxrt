@@ -48,8 +48,8 @@
 # packages"); so is a wrong `--test <target>`. A wrong test filter is not. The
 # guard restores the symmetry.
 #
-# Named native oracle steps have the same exposure: guard every filter so a
-# renamed test cannot silently retire numerical and dispatch validation.
+# Name-filtered `cargo test` steps in ci.yml have the same exposure: guard
+# every filter so a renamed test cannot silently retire its validation.
 #
 # ── What counts as "ran" ───────────────────────────────────────────────────
 #

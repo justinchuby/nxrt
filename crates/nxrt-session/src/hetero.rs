@@ -44,7 +44,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
-use nxrt_ep_api::abi::{NativeLeafRegionOffers, OrtGraphView, PluginDeviceAllocation};
+use nxrt_ep_api::abi::{
+    NativeLeafRegionOffers, OrtGraphView, PluginDeviceAllocation, PluginOutputDisposition,
+};
 use nxrt_ep_api::executor_artifacts::ExecutorKernelScope;
 use nxrt_ep_api::{DeviceBuffer, DeviceId, DeviceType, EpId, ExecutionProvider, SourceRegionClaim};
 pub use nxrt_executor::ProviderPlacement;
@@ -3192,7 +3194,7 @@ pub(crate) struct DeviceLane {
 
 enum DeviceSubmission {
     Stream(nxrt_ep_api::abi::PluginDeviceStream),
-    Synchronous(nxrt_ep_api::abi::PreparedDeviceInvocation),
+    Synchronous,
 }
 
 #[derive(Default)]
@@ -3230,7 +3232,8 @@ type RegionValues = HashMap<(ValueId, EpId), RegionValue>;
 enum RegionValue {
     Buffer(ResidentValue),
     Opaque(nxrt_ep_api::abi::PluginDeviceTensor),
-    // Already fenced by retained replay. Reuse this one download across consumers.
+    // Synchronous execution and retained replay return a completed
+    // download that can serve multiple consumers.
     Readback(Vec<u8>),
     Strings(Tensor),
     FixedOutput {
@@ -3391,6 +3394,7 @@ fn plan_device_submissions(parts: &mut [PartitionExecutor]) {
 fn plan_releases(outputs: &[OutputSlot], parts: &mut [PartitionExecutor]) {
     let mut last = HashMap::new();
     for (index, part) in parts.iter().enumerate() {
+        let staged = matches!(&part.runner, PartitionRunner::Device(call) if !call.invocation.kernel().supports_device_stream());
         for input in &part.input_feeds {
             match input.source {
                 // External Host inputs are borrowed. Device uploads have
@@ -3403,7 +3407,11 @@ fn plan_releases(outputs: &[OutputSlot], parts: &mut [PartitionExecutor]) {
                 }
                 InputSource::External | InputSource::Resident => {}
             }
-            last.insert((input.value, input.owner), index);
+            // A synchronous upload lives inside Compute. Its Host source
+            // still retires above, but there is no separate Device loan.
+            if !staged {
+                last.insert((input.value, input.owner), index);
+            }
         }
     }
     for &slot in outputs {
@@ -3701,6 +3709,7 @@ impl HeterogeneousExecutor {
         let mut copies = HashSet::new();
         let mut partition_executors = Vec::with_capacity(plan.partitions.len());
         let mut device_ports = HashMap::new();
+        let mut device_disposition = None;
         for (index, (partition, (provider, offer))) in
             plan.partitions.iter().zip(bound_partitions).enumerate()
         {
@@ -3708,10 +3717,19 @@ impl HeterogeneousExecutor {
                 let (inputs, kernel) = device_kernels
                     .remove(&partition.nodes[0])
                     .expect("validated Device region");
-                let dispositions = vec![
-                    nxrt_ep_api::abi::PluginOutputDisposition::Resident;
-                    partition.outputs.len()
-                ];
+                let disposition = if kernel.supports_device_stream() {
+                    PluginOutputDisposition::Resident
+                } else {
+                    PluginOutputDisposition::Host
+                };
+                if *device_disposition.get_or_insert(disposition) != disposition {
+                    return Err(SessionError::HeterogeneousExecutionUnsupported {
+                        placement_summary: format!(
+                            "Device region {index} changed the submission lane's stream capability. Compile all Device regions on one runtime"
+                        ),
+                    });
+                }
+                let dispositions = vec![disposition; partition.outputs.len()];
                 let ports = DevicePorts::plan(
                     index,
                     partition.ep,
@@ -3719,21 +3737,34 @@ impl HeterogeneousExecutor {
                     &partition.outputs,
                     &mut device_ports,
                 );
+                let input_feeds = inputs
+                    .into_iter()
+                    .map(|value| {
+                        RegionInput::plan(
+                            &graph,
+                            &plan,
+                            &mut copies,
+                            partition,
+                            value,
+                            subgraph_value_name(value),
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if disposition == PluginOutputDisposition::Host
+                    && let Some(feed) = input_feeds
+                        .iter()
+                        .find(|feed| matches!(feed.source, InputSource::Resident))
+                {
+                    return Err(SessionError::HeterogeneousExecutionUnsupported {
+                        placement_summary: format!(
+                            "Device region {index} input '{}' requires a resident Device value. Select a stream-aware plugin or use a Host boundary",
+                            feed.name
+                        ),
+                    });
+                }
                 partition_executors.push(PartitionExecutor {
                     partition: partition.clone(),
-                    input_feeds: inputs
-                        .into_iter()
-                        .map(|value| {
-                            RegionInput::plan(
-                                &graph,
-                                &plan,
-                                &mut copies,
-                                partition,
-                                value,
-                                subgraph_value_name(value),
-                            )
-                        })
-                        .collect::<Result<_>>()?,
+                    input_feeds,
                     output_values: partition.outputs.clone(),
                     release_after: Vec::new(),
                     runner: PartitionRunner::Device(DeviceCall {
@@ -3765,7 +3796,7 @@ impl HeterogeneousExecutor {
 
         let outputs = plan_outputs(&graph, &partition_executors)?;
         plan_releases(&outputs, &mut partition_executors);
-        if !device_ports.is_empty() {
+        if device_disposition == Some(PluginOutputDisposition::Resident) {
             plan_device_submissions(&mut partition_executors);
         }
         let shared = SharedBoundaries::plan(&graph, &plan, &provider_by_ep)?;
@@ -3837,22 +3868,10 @@ impl HeterogeneousExecutor {
                 ),
             }
         })?;
-        if let Some(stream) = stream {
-            return Ok(DeviceSubmission::Stream(stream));
-        }
-        // Reject before executing any Host prefix. A synchronous plugin can
-        // publish one complete readback, never a resident edge.
-        let Some((_, kernel)) = self
-            .whole_device_kernel()
-            .filter(|_| self.graph.outputs().len() == 1)
-        else {
-            return Err(SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary: "synchronous Device execution requires one complete region and one Host output. Select a stream-capable plugin for routed ports or multiple outputs".into(),
-            });
-        };
-        Ok(DeviceSubmission::Synchronous(
-            kernel.prepare_device_invocation(&[nxrt_ep_api::abi::PluginOutputDisposition::Host])?,
-        ))
+        Ok(match stream {
+            Some(stream) => DeviceSubmission::Stream(stream),
+            None => DeviceSubmission::Synchronous,
+        })
     }
 
     pub(crate) fn primary_device(&self) -> DeviceId {
@@ -4220,6 +4239,60 @@ impl HeterogeneousExecutor {
         Ok(())
     }
 
+    fn device_input_bytes<'run>(
+        &self,
+        input: &RegionInput,
+        inputs: RegionInputs<'run>,
+        residents: &'run RegionValues,
+    ) -> Result<&'run [u8]> {
+        let RegionInput {
+            value,
+            name,
+            source,
+            ..
+        } = input;
+        match source {
+            InputSource::Resident => Err(SessionError::Internal(format!(
+                "Device input '{name}' requires a resident binding. Rebuild the region with a stream-aware plugin"
+            ))),
+            InputSource::External => {
+                let ProducerlessSource::ExternalInput(tensor) =
+                    Self::producerless_source(&self.graph, *value, &self.inputs, inputs)?
+                else {
+                    return Err(SessionError::Internal(format!(
+                        "Device initializer '{name}' was projected as a runtime input; compile with owned immutable initializers"
+                    )));
+                };
+                // TensorInputPlan checked dtype, shape and repeated symbols
+                // for this feed before resolving the compiled boundary.
+                Ok(tensor.host_bytes()?)
+            }
+            InputSource::Materialize(transfer) => {
+                let Some(RegionValue::Buffer(resident)) =
+                    residents.get(&(*value, transfer.from_ep))
+                else {
+                    return Err(SessionError::Internal(format!(
+                        "Device input '{name}' has no completed Host buffer on planned EpId({})",
+                        transfer.from_ep.0,
+                    )));
+                };
+                let metadata = self.graph.value(*value);
+                let shape = as_static_shape(metadata.shape()).expect("validated static shape");
+                let bytes = nxrt_ir::checked_expected_bytes(metadata.dtype(), &shape)
+                    .expect("validated Device port");
+                let buffer = resident.buffer();
+                if !buffer.device().is_host_accessible() || bytes > buffer.len() {
+                    return Err(SessionError::Internal(format!(
+                        "Device input '{name}' requires a contiguous completed Host buffer of {bytes} bytes for the planned upload",
+                    )));
+                }
+                // SAFETY: the source partition completed this fixed-width
+                // Host tensor and `resident` keeps the exact span alive.
+                Ok(unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast(), bytes) })
+            }
+        }
+    }
+
     fn upload_device_inputs(
         &self,
         extents: &HashMap<nxrt_ir::SymbolId, usize>,
@@ -4237,59 +4310,19 @@ impl HeterogeneousExecutor {
             .resolve_resident(call.invocation.requires_extents().then_some(extents))?;
         let mut transfers = 0;
         for (slot, input) in part.input_feeds.iter().enumerate() {
-            let RegionInput {
-                value,
-                name,
-                source,
-                ..
-            } = input;
-            let metadata = self.graph.value(*value);
-            let shape = || as_static_shape(metadata.shape()).expect("validated static shape");
-            let (bytes, transfer) = match source {
-                InputSource::Resident => continue,
-                InputSource::External => {
-                    let ProducerlessSource::ExternalInput(tensor) =
-                        Self::producerless_source(&self.graph, *value, &self.inputs, inputs)?
-                    else {
-                        return Err(SessionError::Internal(format!(
-                            "Device initializer '{name}' was projected as a runtime input; compile with owned immutable initializers"
-                        )));
-                    };
-                    // TensorInputPlan checked dtype, shape and repeated symbols
-                    // for this feed before resolving the compiled boundary.
-                    (tensor.host_bytes()?, false)
-                }
-                InputSource::Materialize(transfer) => {
-                    let Some(RegionValue::Buffer(resident)) =
-                        residents.get(&(*value, transfer.from_ep))
-                    else {
-                        return Err(SessionError::Internal(format!(
-                            "Device input '{name}' has no completed Host buffer on planned EpId({})",
-                            transfer.from_ep.0,
-                        )));
-                    };
-                    let bytes = nxrt_ir::checked_expected_bytes(metadata.dtype(), &shape())
-                        .expect("validated Device port");
-                    let buffer = resident.buffer();
-                    if !buffer.device().is_host_accessible() || bytes > buffer.len() {
-                        return Err(SessionError::Internal(format!(
-                            "Device input '{name}' requires a contiguous completed Host buffer of {bytes} bytes for the planned upload",
-                        )));
-                    }
-                    // SAFETY: the source partition completed this fixed-width
-                    // Host tensor and `resident` keeps the exact span alive.
-                    (
-                        unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast(), bytes) },
-                        true,
-                    )
-                }
-            };
+            if matches!(input.source, InputSource::Resident) {
+                continue;
+            }
+            let bytes = self.device_input_bytes(input, inputs, residents)?;
             let mut port = workspace
                 .as_deref_mut()
                 .and_then(|w| w.take_port(bytes.len()));
             let tensor = resolved.upload_input(slot, bytes, &mut port)?;
-            residents.insert((*value, part.partition.ep), RegionValue::Opaque(tensor));
-            transfers += usize::from(transfer);
+            residents.insert(
+                (input.value, part.partition.ep),
+                RegionValue::Opaque(tensor),
+            );
+            transfers += usize::from(matches!(input.source, InputSource::Materialize(_)));
         }
         Ok((resolved, transfers))
     }
@@ -4306,31 +4339,44 @@ impl HeterogeneousExecutor {
             .expect("prepared Device submission")
         {
             DeviceSubmission::Stream(stream) => stream,
-            DeviceSubmission::Synchronous(invocation) => {
+            DeviceSubmission::Synchronous => {
                 use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput};
-                let inputs = self
-                    .graph
-                    .inputs()
+                let part = &self.partitions[index];
+                let PartitionRunner::Device(call) = &part.runner else {
+                    unreachable!("selected Device region");
+                };
+                let mut transfers = 0;
+                let inputs = part
+                    .input_feeds
                     .iter()
-                    .map(|&value| {
-                        let tensor = self.inputs.feed(value, run.inputs).ok_or_else(|| {
-                            SessionError::Internal(format!(
-                                "missing synchronous Device input #{}. Supply every compiled input",
-                                value.0
-                            ))
-                        })?;
-                        Ok(PluginDeviceInput::Host(tensor.host_bytes()?))
+                    .map(|input| {
+                        transfers +=
+                            usize::from(matches!(input.source, InputSource::Materialize(_)));
+                        self.device_input_bytes(input, run.inputs, run.residents)
+                            .map(PluginDeviceInput::Host)
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let mut outputs =
+                let invocation = &call.invocation;
+                let outputs =
                     invocation.run(inputs, invocation.requires_extents().then_some(run.extents))?;
-                let Some(PluginDeviceOutput::Host(bytes)) = outputs.pop() else {
-                    return Err(SessionError::Internal("synchronous Device call omitted its Host result. Check the compiled output disposition".into()));
-                };
-                run.residents.insert(
-                    (self.graph.outputs()[0], self.partitions[index].partition.ep),
-                    RegionValue::Readback(bytes),
-                );
+                if outputs.len() != part.output_values.len() {
+                    return Err(SessionError::Internal(format!(
+                        "synchronous Device region {index} returned {} of {} outputs. Check the compiled port list",
+                        outputs.len(),
+                        part.output_values.len()
+                    )));
+                }
+                for (&value, output) in part.output_values.iter().zip(outputs) {
+                    let PluginDeviceOutput::Host(bytes) = output else {
+                        return Err(SessionError::Internal(format!(
+                            "synchronous Device region {index} returned a resident output #{}. Request all outputs on Host",
+                            value.0
+                        )));
+                    };
+                    run.residents
+                        .insert((value, part.partition.ep), RegionValue::Readback(bytes));
+                }
+                self.last_transfer_count += transfers;
                 return Ok(1);
             }
         };
@@ -4818,7 +4864,9 @@ impl HeterogeneousExecutor {
                 None,
             );
         };
-        if self.first_device.is_some() {
+        if self.first_device.is_some_and(|index| {
+            matches!(&self.partitions[index].runner, PartitionRunner::Device(call) if call.invocation.kernel().supports_device_stream())
+        }) {
             lane.workspace.get_or_insert_default();
         }
         let result = self.execute_bound_plan(inputs, extents, lane, target, None);
@@ -4918,9 +4966,7 @@ impl HeterogeneousExecutor {
                 }
             };
             next += submitted;
-            let private_ingress = ((append.is_some()
-                || matches!(lane.submission, Some(DeviceSubmission::Synchronous(_))))
-                && self.first_device == Some(start))
+            let private_ingress = (append.is_some() && self.first_device == Some(start))
                 || lane.fixed_sequences.as_ref().is_some_and(|sequences| {
                     matches!(sequences.get(&start), Some(FixedSequence::Prepared { .. }))
                 });

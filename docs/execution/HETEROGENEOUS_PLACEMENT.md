@@ -46,7 +46,11 @@ executor does not own before any of its offers are compiled.
 
 The ordered path selects the first configured EP that covers the whole graph,
 including managed strings and the bodies of control-flow nodes executed by the
-runtime. If none does, the session permits eligible static splits by default
+runtime. In eligible default sessions, each Host candidate can compile the
+whole source graph privately before its legacy compatibility path is tried.
+A root decline keeps that candidate's existing coverage check; an accepted
+root that fails compilation is terminal. If no provider covers the whole
+graph, the session permits eligible static splits by default
 across the configured EPs and the CPU fallback. Managed-string splits for a
 CUDA primary still use the existing CUDA/host placement path. Control-flow
 and sequence graphs cannot split; they use the existing CUDA-to-CPU fallback
