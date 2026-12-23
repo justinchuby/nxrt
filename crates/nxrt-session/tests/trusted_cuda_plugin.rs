@@ -2132,8 +2132,7 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_certifies_only_the_exact_ordered_compute() -> Result<(), Box<dyn std::error::Error>>
 {
-    use nxrt_ep_api::abi::FixedDeviceSequence;
-    use nxrt_ep_api::abi::{DeviceDispatchInput, PluginOutputDisposition};
+    use nxrt_ep_api::abi::{DeviceDispatchInput, FixedDeviceSequence, PluginOutputDisposition};
     use nxrt_memory_api::DeviceKey;
     use nxrt_memory_governor::LeaseLedger;
 
@@ -2183,7 +2182,9 @@ fn governed_cuda_certifies_only_the_exact_ordered_compute() -> Result<(), Box<dy
         ];
         Ok((stream.prepare_fixed_sequence(&mut calls)?, input))
     };
-    let run = |fixed: &mut FixedDeviceSequence, values: [f32; 2]| -> nxrt_ep_api::Result<()> {
+    let run = |fixed: &mut FixedDeviceSequence,
+               values: [f32; 2]|
+     -> Result<(), Box<dyn std::error::Error>> {
         fixed.run()?;
         let mut expected = values;
         for call in 0..2 {
@@ -2195,7 +2196,9 @@ fn governed_cuda_certifies_only_the_exact_ordered_compute() -> Result<(), Box<dy
         }
         Ok(())
     };
-    let refill = |fixed: &mut FixedDeviceSequence, values: [f32; 2]| -> nxrt_ep_api::Result<()> {
+    let refill = |fixed: &mut FixedDeviceSequence,
+                  values: [f32; 2]|
+     -> Result<(), Box<dyn std::error::Error>> {
         fixed.refill_input(0, 0, &values.map(f32::to_ne_bytes).concat())?;
         assert!(fixed.readback(0, 0).is_err());
         run(fixed, values)
@@ -2234,8 +2237,10 @@ fn governed_cuda_certifies_only_the_exact_ordered_compute() -> Result<(), Box<dy
         fixed.capture().is_err(),
         "recapture requires an ordinary warm run"
     );
+    refill(&mut sibling, [-0.5, 2.])?;
     refill(&mut fixed, [1., -3.])?;
     assert!(fixed.capture()?);
+    refill(&mut sibling, [2., 3.])?;
     drop(fixed);
     refill(&mut sibling, [0.25, 2.])?;
     refill(&mut sibling, [-3., -2.])?;
