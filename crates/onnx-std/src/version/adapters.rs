@@ -1361,6 +1361,12 @@ fn grid_sample20(node: &Node, graph: &mut Graph) -> Result<bool, ConvertError> {
 }
 
 fn group_norm21(node: &Node, graph: &mut Graph) -> Result<bool, ConvertError> {
+    if node.attr("stash_type").is_some() {
+        return Err(ConvertError::Adapter {
+            node: node.name.clone(),
+            message: "GroupNormalization before opset 21 cannot specify stash_type; remove the attribute or export opset 21 with per-channel affine parameters".into(),
+        });
+    }
     let Some(groups) = node.attr("num_groups").and_then(Attribute::as_int) else {
         return Err(ConvertError::Adapter {
             node: node.name.clone(),

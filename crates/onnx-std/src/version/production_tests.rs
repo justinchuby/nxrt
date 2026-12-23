@@ -335,6 +335,18 @@ fn group_norm_expands_group_parameters_and_preserves_stash_dtype() {
         &[y],
     );
     attr(&mut graph, id, "num_groups", Attribute::Int(2));
+    for converter in [VersionConverter::new(), VersionConverter::for_runtime()] {
+        let mut invalid = graph.clone();
+        attr(&mut invalid, id, "stash_type", Attribute::Int(1));
+        let report = converter.convert_graph(&mut invalid, 29).unwrap();
+        assert!(!report.is_success());
+        assert_eq!(invalid.opset_import(""), Some(20));
+        assert_eq!(invalid.num_nodes(), 1);
+        assert_eq!(
+            invalid.node(id).attr("stash_type").unwrap().as_int(),
+            Some(1)
+        );
+    }
     let mut symbolic = graph.clone();
     let channels = Dim::Symbolic(symbolic.intern_symbol("channels"));
     let symbolic_shape = vec![Dim::Static(2), channels, Dim::Static(3)];

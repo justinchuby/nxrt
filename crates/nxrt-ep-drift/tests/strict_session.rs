@@ -4377,7 +4377,13 @@ fn check_packed_instance_normalization(
         graph
     }
 
-    for (dtype, opset) in [(DataType::Float16, 6), (DataType::BFloat16, 22)] {
+    // The Native converter proves the 21 -> 22 revision changes only
+    // dtype admission. Check the full BF16 result on both sides.
+    for (dtype, opset) in [
+        (DataType::Float16, 6),
+        (DataType::BFloat16, 21),
+        (DataType::BFloat16, 22),
+    ] {
         let encode = |values: &[f32]| {
             values
                 .iter()
@@ -4426,7 +4432,6 @@ fn check_packed_instance_normalization(
         assert!(build(graph(dtype, opset, &[1, 2, 3], &[1, 2])).is_err());
         assert!(build(graph(dtype, opset, &[1, 2, 3], &[3])).is_err());
     }
-    assert!(build(graph(DataType::BFloat16, 21, &[1, 2, 3], &[2])).is_err());
     println!(
         "PASS: FP16/BF16 InstanceNormalization uses FP32 GPU statistics and exact channel affine shapes"
     );
@@ -5151,9 +5156,6 @@ fn check_packed_softmax(
                 (13, Some(1), &[1, 3, 3], 3, 3),
                 (13, Some(1), &[1, 0, 3], 0, 3),
             ] {
-                if dtype == DataType::BFloat16 && opset < 13 {
-                    continue;
-                }
                 let count: usize = shape.iter().product();
                 let mut expected = vec![0.; count];
                 if length != 0 {
@@ -5242,7 +5244,6 @@ fn check_packed_softmax(
             assert!(build(graph(op, dtype, 13, &[2, 3], Some(-3))).is_err());
             assert!(build(graph(op, dtype, 13, &[], None)).is_err());
         }
-        assert!(build(graph(op, DataType::BFloat16, 11, &[1, 3, 3], None)).is_err());
     }
     println!(
         "PASS: FP16/BF16 Softmax and LogSoftmax preserve versioned axes and stable accumulation"
@@ -5277,7 +5278,11 @@ fn check_packed_lp_normalization(
         graph
     }
 
-    for (dtype, opset) in [(DataType::Float16, 1), (DataType::BFloat16, 22)] {
+    for (dtype, opset) in [
+        (DataType::Float16, 1),
+        (DataType::BFloat16, 21),
+        (DataType::BFloat16, 22),
+    ] {
         let encode = |values: &[f32]| {
             values
                 .iter()
@@ -5330,7 +5335,6 @@ fn check_packed_lp_normalization(
         assert!(build(graph(dtype, opset, &[2, 3], None, Some(3))).is_err());
         assert!(build(graph(dtype, opset, &[], None, None)).is_err());
     }
-    assert!(build(graph(DataType::BFloat16, 21, &[3], None, None)).is_err());
     println!(
         "PASS: FP16/BF16 LpNormalization widens L1/L2 arithmetic and emits positive zero for zero norms"
     );
@@ -8832,7 +8836,9 @@ fn check_matrix_cpu_fallback(
     library: &std::path::Path,
     device: &str,
 ) -> anyhow::Result<()> {
-    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
     let fallback = Arc::new(PluginExecutionProvider::new(
         nxrt_session::plugin_interop::NativePluginSpec::host(
             library.to_owned(),
@@ -9126,7 +9132,9 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
         proto.functions.push(function);
         Ok(proto.encode_to_vec())
     };
-    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
     let provider = |placement| {
         PluginExecutionProvider::new(
             nxrt_session::plugin_interop::NativePluginSpec::host(

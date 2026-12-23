@@ -1234,6 +1234,20 @@ impl ExecutionProvider for DriftProvider {
         Ok(claims)
     }
 
+    // A legacy operator may lower to several current nodes. Let the
+    // shared runner check the entire expansion against the original ports
+    // when neither a whole Drift graph nor a single kernel can claim it.
+    fn lower_closed_region(
+        &self,
+        source: &nxrt_ir::Graph,
+    ) -> nxrt_ir::graph_rewrite::Result<Option<nxrt_ir::Graph>> {
+        let current = nxrt_ep_ops::optimize::current_opset(source, self.name())?;
+        Ok(match current.into_graph_with_static_shape_literals() {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(graph) => Some(graph),
+        })
+    }
+
     fn admits_whole_partition(&self, graph: &nxrt_ir::Graph) -> bool {
         current_opset(graph).is_ok_and(|graph| self.admits_current_partition(&graph))
     }
