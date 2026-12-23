@@ -5,7 +5,7 @@ use nxrt_ep_api::{
     EpError,
     state_region::{KvRowDispatch, KvRowReader, KvRowWriter},
 };
-use nxrt_ir::state::{BoundKvRows, KvRowRegion};
+use nxrt_ir::state::{BoundKvRows, KvRowInputs, KvRowRegion};
 use nxrt_kv::{
     KvCacheOps, KvDType, KvError, KvKind, LayerKv, LayerKvDType, LayerTensorConfig, PagedKvCache,
     SequenceId,
@@ -53,7 +53,7 @@ impl PagedKvStep {
         &self,
         cache: &'a mut PagedKvCache,
         parent: SequenceId,
-        inputs: &[(&str, &[f32])],
+        inputs: KvRowInputs<'_>,
     ) -> Result<StagedKvStep<'a>> {
         let layer = geometry(cache)?;
         let p = cache.len(parent)?;

@@ -2,7 +2,7 @@
 use super::*;
 use nxrt_engine::native_decode::PagedKvStore;
 use nxrt_ep_cpu::CpuExecutionProvider;
-use nxrt_ir::state::{KvFeedback, KvRowRegion};
+use nxrt_ir::state::{KvFeedback, KvRowInputs, KvRowRegion};
 use nxrt_kv::{KvDType, PageTensorConfig, PagedKvCache};
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits},
@@ -163,7 +163,7 @@ fn same_portable_graph_matches_tensor_history_and_logits_across_page_cuts() -> a
         let stage = || {
             pages.stage(
                 head.reserve(&version)?,
-                &[("q", &paged_query), ("k", &k), ("v", &v)],
+                KvRowInputs::unmasked(&[("q", &paged_query), ("k", &k), ("v", &v)]),
             )
         };
         if step == 4 {

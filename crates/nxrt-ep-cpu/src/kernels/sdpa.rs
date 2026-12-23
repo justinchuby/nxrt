@@ -552,43 +552,44 @@ pub fn sdpa_decode_row_accessor<'a>(
         q,
         |i, _| Ok(Some(k_row(i))),
         |i, _| Ok(Some(v_row(i))),
-        lo,
-        hi,
+        lo..hi,
         scale,
         softcap,
         exp,
         head_sink,
         output,
         &mut [],
+        &mut Vec::new(),
     );
 }
 
 /// Accessors either lend an FP32 row or fill the shared scratch row. Only
 /// one row is live during a dot product or weighted value accumulation.
+/// Supply the visible positions in logical order. Both passes replay that
+/// order so hidden positions require neither a K/V fetch nor an index array.
 #[allow(clippy::too_many_arguments)]
 pub fn try_sdpa_decode_row_accessor<'a, E>(
     q: &[f32],
     mut k_row: impl FnMut(usize, &mut [f32]) -> Result<Option<&'a [f32]>, E>,
     mut v_row: impl FnMut(usize, &mut [f32]) -> Result<Option<&'a [f32]>, E>,
-    lo: usize,
-    hi: usize,
+    positions: impl Iterator<Item = usize> + Clone,
     scale: f32,
     softcap: Option<f32>,
     exp: SoftmaxExp,
     head_sink: Option<f32>,
     output: &mut [f32],
     scratch: &mut [f32],
+    scores: &mut Vec<f32>,
 ) -> Result<(), E> {
-    debug_assert!(lo <= hi);
-
-    let mut scores = vec![0.0f32; hi - lo];
-    for (i, ks) in (lo..hi).enumerate() {
+    scores.clear();
+    scores.reserve(positions.size_hint().0);
+    for ks in positions.clone() {
         let mut score = dot_f32(q, k_row(ks, scratch)?.unwrap_or(scratch));
         score *= scale;
         if let Some(softcap) = softcap {
             score = softcap * (score / softcap).tanh();
         }
-        scores[i] = score;
+        scores.push(score);
     }
 
     let mut max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -596,7 +597,7 @@ pub fn try_sdpa_decode_row_accessor<'a, E>(
         max = max.max(sink);
     }
     let mut sum = 0.0f32;
-    for score in &mut scores {
+    for score in scores.iter_mut() {
         *score = exp.exp(*score - max);
         sum += *score;
     }
@@ -604,14 +605,13 @@ pub fn try_sdpa_decode_row_accessor<'a, E>(
         sum += exp.exp(sink - max);
     }
     if sum > 0.0 {
-        for score in &mut scores {
+        for score in scores.iter_mut() {
             *score /= sum;
         }
     }
 
     output.fill(0.0);
-    for (i, ks) in (lo..hi).enumerate() {
-        let probability = scores[i];
+    for (ks, &probability) in positions.zip(scores.iter()) {
         if probability == 0.0 {
             continue;
         }
