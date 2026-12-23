@@ -1,0 +1,193 @@
+use super::*;
+use nxrt_ir::state::{DOMAIN, KvOp, KvSource, NativeKvInput, VERSION, inspect_kv, lower_kv};
+
+fn row(g: &mut GraphBuilder, name: &str, d: usize) -> Result<Value> {
+    g.input(
+        name,
+        DataType::Float32,
+        vec![1.into(), 1.into(), 1.into(), d.into()],
+    )
+}
+
+#[test]
+fn versions_are_values_without_a_management_contract() -> Result<()> {
+    let mut g = builder();
+    let parent = g.kv_state_input("past")?;
+    let k = row(&mut g, "k", 2)?;
+    let v = row(&mut g, "v", 3)?;
+    let q = row(&mut g, "q", 2)?;
+    let left = parent.append(&mut g.ops(), &k, &v)?;
+    let right = parent.clone().append(&mut g.ops(), &q, &v)?;
+    let old = parent.attention(&mut g.ops(), &q, None)?;
+    let new = right.attention(&mut g.ops(), &q, None)?;
+    assert_eq!(
+        g.ops().type_info(&new)?.unwrap().shape[3],
+        Dim::Static(3).into()
+    );
+    g.kv_state_output("b", &right)?;
+    g.output("old", &old)?;
+    g.kv_state_output("a", &left)?;
+    g.output("new", &new)?;
+    let (graph, groups) = g.finish_component()?.into_parts();
+    assert!(groups.is_empty());
+    assert!(graph.model_metadata_props.is_empty());
+    assert_eq!(graph.opset_import(DOMAIN), Some(VERSION));
+    assert_eq!(graph.num_nodes(), 4);
+    let input = graph.inputs()[0];
+    let [b, old, a, new] = <[ValueId; 4]>::try_from(graph.outputs()).unwrap();
+    let binding = NativeKvInput {
+        input,
+        capacity: NonZeroUsize::new(8).unwrap(),
+    };
+    let plan = inspect_kv(&graph, &[binding]).unwrap();
+    let reads = plan
+        .source_operations()
+        .filter_map(|op| match op {
+            KvOp::Attention {
+                state: KvSource::Native(s),
+                output,
+                ..
+            } => Some((output, s)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(reads.contains(&(old, input)));
+    assert!(reads.contains(&(new, b)));
+    let export = lower_kv(graph, &[binding]).unwrap();
+    let [bk, bv] = export.ports[&b];
+    let [ak, av] = export.ports[&a];
+    assert_eq!(export.graph.outputs(), [bk, bv, old, ak, av, new]);
+    Ok(())
+}
+
+#[test]
+fn read_only_attention_needs_no_writer_or_feedback() -> Result<()> {
+    let mut g = builder();
+    let state = g.kv_state_input("encoder")?;
+    let q = row(&mut g, "query", 2)?;
+    let mask = g.input(
+        "visible",
+        DataType::Bool,
+        vec![1.into(), 1.into(), 1.into(), 2.into()],
+    )?;
+    let context = state.attention(&mut g.ops(), &q, Some(&mask))?;
+    g.output("result", &context)?;
+    let graph = g.finish()?;
+    let input = graph.inputs()[0];
+    let export = lower_kv(
+        graph,
+        &[NativeKvInput {
+            input,
+            capacity: NonZeroUsize::new(2).unwrap(),
+        }],
+    )
+    .unwrap();
+    let feeds = export.ports[&input].map(|id| export.graph.value(id).name.clone().unwrap());
+    let k = Tensor::from_f32(&[1, 1, 2, 2], &[1., 2., 3., 4.]).unwrap();
+    let v = Tensor::from_f32(&[1, 1, 2, 3], &[4., 5., 6., 7., 8., 9.]).unwrap();
+    let q = Tensor::from_f32(&[1, 1, 1, 2], &[0., 0.]).unwrap();
+    let mask = Tensor::from_raw(DataType::Bool, vec![1, 1, 1, 2], &[0, 1]).unwrap();
+    let out = session(export.graph)
+        .run(&[
+            (&feeds[0], &k),
+            (&feeds[1], &v),
+            ("query", &q),
+            ("visible", &mask),
+        ])
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].to_vec_f32(), [7., 8., 9.]);
+    Ok(())
+}
+
+#[test]
+fn rejected_edges_do_not_spend_the_build_budget() -> Result<()> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 1,
+        max_inline_bytes: 0,
+    });
+    let foreign = builder().kv_state_input("x")?;
+    let history = g.kv_state_input("history")?;
+    let k = row(&mut g, "k", 2)?;
+    let v = row(&mut g, "v", 3)?;
+    let raw = crate::builder::Operator {
+        domain: DOMAIN,
+        name: "KVAppend",
+        version: VERSION,
+        outputs: 1,
+    };
+    let err = g
+        .ops()
+        .op(raw, &[(&k).into(), (&v).into()], &[])
+        .unwrap_err();
+    assert!(err.to_string().contains("typed state edges"), "{err}");
+    assert!(foreign.append(&mut g.ops(), &k, &v).is_err());
+    assert!(history.attention(&mut g.ops(), &k, Some(&v)).is_err());
+    assert!(g.kv_state_output("passthrough", &history).is_err());
+    let next = history.append(&mut g.ops(), &k, &v)?;
+    assert!(next.attention(&mut g.ops(), &k, None).is_err());
+    g.kv_state_output("next", &next)?;
+    assert!(g.kv_state_output("duplicate", &next).is_err());
+    assert_eq!(g.finish()?.num_nodes(), 1);
+    Ok(())
+}
+
+#[test]
+fn private_intermediate_survives_reload_and_preserves_both_versions() -> Result<()> {
+    let mut g = builder();
+    let parent = g.kv_state_input("cache")?;
+    let k = row(&mut g, "k", 2)?;
+    let v = row(&mut g, "v", 3)?;
+    let first = parent.append(&mut g.ops(), &k, &v)?;
+    let second = first.append(&mut g.ops(), &k, &v)?;
+    let old = first.attention(&mut g.ops(), &k, None)?;
+    g.kv_state_output("next", &second)?;
+    g.output("old", &old)?;
+    let graph = g.finish()?;
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
+    let g = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+    let input = g.inputs()[0];
+    let last = g.outputs()[0];
+    let private = g.node(g.value(last).producer().unwrap()).inputs()[0].unwrap();
+    assert_ne!(private, input);
+    assert!(!g.outputs().contains(&private));
+    let export = lower_kv(
+        g,
+        &[NativeKvInput {
+            input,
+            capacity: NonZeroUsize::new(4).unwrap(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(export.ports.len(), 3);
+    let y = export.graph.outputs()[2];
+    let read = export.graph.node(export.graph.value(y).producer().unwrap());
+    assert_eq!(read.inputs()[1], Some(export.ports[&private][0]));
+    assert_ne!(read.inputs()[1], Some(export.ports[&last][0]));
+    Ok(())
+}
+
+#[test]
+fn both_finish_paths_reject_inconsistent_successors() -> Result<()> {
+    for component in [false, true] {
+        let mut g = builder();
+        let history = g.kv_state_input("history")?;
+        let k = row(&mut g, "k", 2)?;
+        let v = row(&mut g, "v", 3)?;
+        let a = history.append(&mut g.ops(), &k, &v)?;
+        let b = history.append(&mut g.ops(), &v, &k)?;
+        g.kv_state_output("a", &a)?;
+        g.kv_state_output("b", &b)?;
+        let err = if component {
+            g.finish_component().map(drop)
+        } else {
+            g.finish().map(drop)
+        }
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("incompatible KVCache geometry"),
+            "{err}"
+        );
+    }
+    Ok(())
+}

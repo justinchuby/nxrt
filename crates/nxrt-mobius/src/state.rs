@@ -1,4 +1,5 @@
 //! Graph-local state authoring. Execution and publication of state are caller-owned.
+pub use crate::builder::KvState;
 mod hidden;
 mod rng;
 pub(crate) mod rwkv;
@@ -856,7 +857,7 @@ impl GraphBuilder {
     }
 }
 
-fn rank4(op: &OpBuilder<'_>, value: &Value, role: &str) -> Result<TypeInfo> {
+pub(crate) fn rank4(op: &OpBuilder<'_>, value: &Value, role: &str) -> Result<TypeInfo> {
     op.type_info(value)?
         .filter(|t| t.dtype == DataType::Float32 && t.rank() == 4)
         .cloned()

@@ -5,52 +5,34 @@ use nxrt_ir::{
     state::{DOMAIN, NativeKvInput, VERSION, inspect_kv, kv_cache_type},
 };
 
-fn graph() -> Graph {
-    let mut g = Graph::new();
-    g.ir_version = Some(14);
-    g.set_opset_import("", 29);
-    g.set_opset_import(DOMAIN, VERSION);
-    let cache = |g: &mut Graph, name: &str| {
-        let id = g.create_named_value(name, DataType::Undefined, vec![]);
-        g.value_mut(id).set_declared_type(Some(kv_cache_type()));
-        id
-    };
-    let row = |g: &mut Graph, name: &str, heads: usize| {
-        g.create_named_value(
+fn graph() -> anyhow::Result<Graph> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 3,
+        max_inline_bytes: 0,
+    });
+    let past = g.kv_state_input("kv_tensor_0")?;
+    let mut row = |name: &str, heads: usize| {
+        g.input(
             name,
             DataType::Float32,
             vec![1.into(), heads.into(), 1.into(), 2.into()],
         )
     };
-    let past = cache(&mut g, "kv_tensor_0");
-    let next = cache(&mut g, "next");
-    let k = row(&mut g, "k", 1);
-    let v = row(&mut g, "v", 1);
-    let q = row(&mut g, "q", 2);
-    let q2 = row(&mut g, "q2", 2);
-    let y = row(&mut g, "context", 2);
-    let z = row(&mut g, "second", 2);
-    g.set_inputs(vec![past, k, v, q, q2]);
-    g.set_outputs(vec![y, z, next]);
-    let mut node = |name: &str, operands: &[ValueId], out| {
-        g.insert_node(
-            Node::new(
-                NodeId(0),
-                name,
-                operands.iter().copied().map(Some).collect(),
-                vec![out],
-            )
-            .with_domain(DOMAIN),
-        );
-    };
-    node("KVAppend", &[past, k, v], next);
-    node("KVAttention", &[q, next], y);
-    node("KVAttention", &[q2, next], z);
-    g
+    let k = row("k", 1)?;
+    let v = row("v", 1)?;
+    let q = row("q", 2)?;
+    let q2 = row("q2", 2)?;
+    let next = past.append(&mut g.ops(), &k, &v)?;
+    let y = next.attention(&mut g.ops(), &q, None)?;
+    let z = next.attention(&mut g.ops(), &q2, None)?;
+    g.output("context", &y)?;
+    g.output("second", &z)?;
+    g.kv_state_output("next", &next)?;
+    Ok(g.finish()?)
 }
 
 pub(super) fn reload() -> anyhow::Result<(Graph, NativeKvInput)> {
-    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph()))?;
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph()?))?;
     let g = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
     assert!(g.model_metadata_props.is_empty());
     let binding = NativeKvInput {
