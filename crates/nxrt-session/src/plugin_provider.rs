@@ -1,22 +1,26 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 #[cfg(test)]
 use nxrt_ep_api::abi::plugin_shape_graph;
 use nxrt_ep_api::abi::{
-    NativePluginProfile, NativePluginSpec, PLUGIN_FUSED_DOMAIN, PLUGIN_FUSED_OP, PluginLibrary,
-    PluginOutputDisposition, PluginPartitionArtifact, PreparedDeviceInvocation,
-    is_plugin_fused_node as is_plugin_fused, shared_tensor::PluginSharedTensorAllocator,
+    NativePluginProfile, NativePluginSpec, PLUGIN_FUSED_DOMAIN, PLUGIN_FUSED_OP,
+    PluginDeviceGeometry, PluginLibrary, PluginOutputDisposition, PluginPartitionArtifact,
+    PreparedDeviceInvocation, StrictDeviceRegionDiscovery, is_plugin_fused_node as is_plugin_fused,
+    shared_tensor::PluginSharedTensorAllocator,
 };
 use nxrt_ep_api::{
     CaptureRegionShapeStatus, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence,
-    KernelMatch, StructuralCaptureDecline, abi::PluginCompiledKernel, abi::PluginExecutionPlan,
+    KernelMatch, SourceRegionClaim, StructuralCaptureDecline, abi::PluginCompiledKernel,
+    abi::PluginExecutionPlan,
 };
 use nxrt_ir::{
     Attribute, DataType, DeviceId, DeviceType, Graph, Node, NodeId, Shape, TensorLayout, ValueId,
 };
 
-use nxrt_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext};
+use nxrt_ir::graph_rewrite::{InitializerResolver, OptimizationPass, OptimizerError, PassContext};
 use nxrt_tracer::{Args, annotate_current_span_with};
 
 const FUSION_ID_ATTR: &str = "native_plugin_fusion_id";
@@ -35,6 +39,114 @@ pub struct PluginExecutionProvider {
     function_matcher: std::sync::OnceLock<Option<PluginFunctionMatcher>>,
     fusion_min_net_score: i64,
     ep_context_override: Option<EpContextOverride>,
+}
+
+/// A strict Device offer bound to its provider, source projection, and
+/// initializer resolver. Selection does not let the caller replace any of
+/// those inputs or split the offered region before compilation.
+pub struct StrictDeviceRegionOffer<'a> {
+    provider: &'a PluginExecutionProvider,
+    source: &'a Graph,
+    whole_source: bool,
+    claim: SourceRegionClaim,
+    runtime_inputs: Vec<ValueId>,
+    verification: Vec<(NodeId, Option<std::num::NonZeroU8>)>,
+    initializers: &'a dyn InitializerResolver,
+    model_path: Option<Arc<Path>>,
+    geometry: PluginDeviceGeometry,
+}
+
+impl StrictDeviceRegionOffer<'_> {
+    pub fn claim(&self) -> &SourceRegionClaim {
+        &self.claim
+    }
+
+    /// Ordered invocation inputs, without the provider-owned initializers.
+    pub fn runtime_inputs(&self) -> &[ValueId] {
+        &self.runtime_inputs
+    }
+
+    fn materialize(&self) -> nxrt_ep_api::Result<Cow<'_, Graph>> {
+        let mut region = if self.whole_source {
+            Cow::Borrowed(self.source)
+        } else {
+            Cow::Owned(isolate_strict_device_region(self.source, &self.claim)?)
+        };
+        if !self.verification.is_empty() {
+            let region = region.to_mut();
+            for &(id, tag) in &self.verification {
+                region
+                    .node_mut(id)
+                    .set_verified_function_specialization(tag);
+            }
+        }
+        Ok(region)
+    }
+
+    /// Compile the selected region without probing any alternate region or
+    /// falling back. The strict compiler revalidates the complete boundary.
+    pub fn compile(self) -> nxrt_ep_api::Result<PluginCompiledKernel> {
+        use nxrt_ep_api::abi::PluginClaimRequirement;
+        let provider = self.provider;
+        let (spec, library) = provider
+            .identity
+            .effective_configuration(provider.ep_context_override.as_ref())?;
+        let graph = self.materialize()?;
+        let compilation = match self.geometry {
+            PluginDeviceGeometry::Static => {
+                PluginExecutionPlan::compile_with_device_label_and_model_path(
+                    &graph,
+                    Some(self.initializers),
+                    &library,
+                    spec.registration(),
+                    spec.device_label(),
+                    provider.cpu.clone(),
+                    PluginClaimRequirement::AtLeastOneNode,
+                    self.model_path.as_deref(),
+                )
+            }
+            PluginDeviceGeometry::Symbolic => {
+                // SAFETY: the provider's strict Device registration certifies
+                // explicit extent submission, exactly as in whole-session Compile.
+                unsafe {
+                    PluginExecutionPlan::compile_plan_with_explicit_device_extents_with_requirement(
+                        &graph,
+                        Some(self.initializers),
+                        &library,
+                        spec.registration(),
+                        spec.device_label(),
+                        provider.cpu.clone(),
+                        PluginClaimRequirement::AtLeastOneNode,
+                        self.model_path.as_deref(),
+                    )
+                }
+            }
+        }?;
+        compilation.plan().kernel(0).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "provider '{}' did not compile the selected Device region {:?}; query a new offer after correcting the provider configuration",
+                provider.name(),
+                self.claim.node_ids,
+            ))
+        })
+    }
+}
+
+fn isolate_strict_device_region(
+    graph: &Graph,
+    claim: &SourceRegionClaim,
+) -> Result<Graph, nxrt_ir::IrError> {
+    let mut region =
+        graph.isolate_region(&claim.node_ids, &claim.input_values, &claim.output_values)?;
+    region.set_inputs(
+        claim
+            .input_values
+            .iter()
+            .copied()
+            .filter(|id| !graph.is_initializer(*id) || graph.inputs().contains(id))
+            .collect(),
+    );
+    Ok(region)
 }
 
 struct PluginFunctionMatcher {
@@ -109,6 +221,24 @@ struct PluginIdentity {
 }
 
 impl PluginIdentity {
+    fn effective_configuration(
+        &self,
+        context: Option<&EpContextOverride>,
+    ) -> nxrt_ep_api::Result<(Cow<'_, NativePluginSpec>, Cow<'_, PluginLibrary>)> {
+        let library = self.library()?;
+        let spec = match context {
+            None => return Ok((Cow::Borrowed(&self.spec), Cow::Borrowed(library))),
+            Some(EpContextOverride::DumpTo(path)) => {
+                self.spec.with_ep_context_options(true, Some(path))?
+            }
+            Some(EpContextOverride::SuppressDump) => {
+                self.spec.with_ep_context_options(false, None)?
+            }
+        };
+        let library = library.clone().with_session_config(spec.options().clone());
+        Ok((Cow::Owned(spec), Cow::Owned(library)))
+    }
+
     fn library(&self) -> nxrt_ep_api::Result<&PluginLibrary> {
         if let Some(library) = self.image.get() {
             return Ok(library);
@@ -167,6 +297,104 @@ fn artifact_kernel(
 }
 
 impl PluginExecutionProvider {
+    /// Discover compilation-ready strict Device regions. Already retained
+    /// regions are indivisible and excluded from the returned offers. With
+    /// none retained, only a complete source claim is considered.
+    pub fn strict_device_region_offers<'a>(
+        &'a self,
+        graph: &'a Graph,
+        initializers: &'a dyn InitializerResolver,
+        model_path: Option<&Path>,
+        retained: &[&[NodeId]],
+    ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
+        let NativePluginProfile::StrictDevice { geometry, .. } = self.spec().profile() else {
+            return Err(EpError::KernelFailed(format!(
+                "provider '{}' is not configured for strict Device execution; use the strict Device profile to discover closed Device offers",
+                self.name(),
+            )));
+        };
+        let model_path: Option<Arc<Path>> = model_path
+            .map(|path| {
+                std::path::absolute(path).map(Arc::from).map_err(|error| {
+                    EpError::KernelFailed(format!(
+                        "cannot resolve strict Device model path '{}': {error}; supply an absolute source path",
+                        path.display(),
+                    ))
+                })
+            })
+            .transpose()?;
+        let cache = nxrt_ir::GraphViewCache::build(graph)?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let (spec, library) = self
+            .identity
+            .effective_configuration(self.ep_context_override.as_ref())?;
+        let matcher = self
+            .function_matcher
+            .get_or_init(|| self.identity.function_matcher());
+        let discover = |candidate: &Graph| -> nxrt_ep_api::Result<_> {
+            match PluginExecutionPlan::discover_strict_device_claim(
+                candidate,
+                Some(initializers),
+                &library,
+                spec.registration(),
+                *geometry,
+                model_path.as_deref(),
+                self.cpu.resource_domain(),
+            )? {
+                StrictDeviceRegionDiscovery::Complete(claim) => Ok(Some(claim)),
+                StrictDeviceRegionDiscovery::Declined(reason) => {
+                    tracing::trace!(provider = self.name(), %reason, "declining strict Device offer");
+                    Ok(None)
+                }
+            }
+        };
+        let offer = |region: &Graph, claim, runtime_inputs, whole_source| StrictDeviceRegionOffer {
+            provider: self,
+            source: graph,
+            whole_source,
+            claim,
+            runtime_inputs,
+            verification: region
+                .nodes()
+                .iter()
+                .filter_map(|(id, node)| {
+                    let tag = node.verified_function_specialization();
+                    (graph.node(id).verified_function_specialization() != tag).then_some((id, tag))
+                })
+                .collect(),
+            initializers,
+            model_path: model_path.clone(),
+            geometry: *geometry,
+        };
+        if retained.is_empty() {
+            let region = verified_plugin_projection(Cow::Borrowed(graph), matcher.as_ref());
+            let Some(mut claim) = discover(&region)? else {
+                return Ok(Vec::new());
+            };
+            let runtime_inputs = claim.input_values.clone();
+            let members: Vec<_> = view.nodes().collect();
+            let source = SourceRegionClaim::from_membership(&view, &members, |_| true);
+            claim.input_values.extend(
+                source
+                    .input_values
+                    .into_iter()
+                    .filter(|&id| graph.is_initializer(id)),
+            );
+            return Ok(vec![offer(&region, claim.into(), runtime_inputs, true)]);
+        }
+        let mut offers = Vec::new();
+        let partition = nxrt_ep_api::abi::OrtGraphView::new(&view);
+        for candidate in partition.partition_remaining_nodes(retained, |_| true)? {
+            let claim = candidate.into();
+            let region = isolate_strict_device_region(graph, &claim)?;
+            let region = verified_plugin_projection(Cow::Owned(region), matcher.as_ref());
+            if let Some(discovery) = discover(&region)? {
+                offers.push(offer(&region, claim, discovery.input_values, false));
+            }
+        }
+        Ok(offers)
+    }
+
     fn allows_cpu_fallback(&self) -> bool {
         self.identity.spec.profile().allows_cpu_fallback()
     }
@@ -707,8 +935,18 @@ impl ExecutionProvider for PluginExecutionProvider {
         graph: &Graph,
         initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
         model_path: Option<&std::path::Path>,
-        _retained: &[&[NodeId]],
+        retained: &[&[NodeId]],
     ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
+        if matches!(
+            self.spec().profile(),
+            NativePluginProfile::StrictDevice { .. }
+        ) {
+            return Ok(self
+                .strict_device_region_offers(graph, initializers, model_path, retained)?
+                .into_iter()
+                .map(|offer| offer.claim)
+                .collect());
+        }
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
             EpError::KernelFailed(format!(
                 "cannot query '{}' plugin capabilities for this graph: {error}; provide a valid graph",
@@ -716,7 +954,8 @@ impl ExecutionProvider for PluginExecutionProvider {
             ))
         })?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
-        let mut claims = nxrt_ep_api::abi::OrtGraphView::new(&view).query_plugin_capabilities(
+        let partition = nxrt_ep_api::abi::OrtGraphView::new(&view);
+        let mut claims = partition.query_plugin_capabilities(
             self.library()?,
             self.identity.spec.registration(),
             Some(initializers),
@@ -1172,6 +1411,21 @@ fn has_model_function_catalog(graph: &Graph) -> bool {
     !graph.model_functions.is_empty() || graph.subgraphs().values().any(has_model_function_catalog)
 }
 
+fn verified_plugin_projection<'graph>(
+    graph: Cow<'graph, Graph>,
+    matcher: Option<&PluginFunctionMatcher>,
+) -> Cow<'graph, Graph> {
+    if let Some(matcher) = matcher
+        && has_model_function_catalog(&graph)
+    {
+        let mut projection = graph.as_ref().clone();
+        attach_model_function_specializations(&graph, &graph, &mut projection, matcher);
+        Cow::Owned(projection)
+    } else {
+        graph
+    }
+}
+
 fn attach_model_function_specializations(
     graph: &Graph,
     inherited: &Graph,
@@ -1209,41 +1463,14 @@ impl OptimizationPass for PluginFusionPass {
         }
         use nxrt_ep_api::abi::PluginClaimRequirement;
         const MAX_EXCLUSIVE_MODEL_FUNCTION_EXPANSION_ROUNDS: usize = 8;
-        let overridden_spec;
-        let spec = match &self.ep_context_override {
-            Some(EpContextOverride::DumpTo(path)) => {
-                overridden_spec = self
-                    .identity
-                    .spec
-                    .with_ep_context_options(true, Some(path))
-                    .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
-                &overridden_spec
-            }
-            Some(EpContextOverride::SuppressDump) => {
-                overridden_spec = self
-                    .identity
-                    .spec
-                    .with_ep_context_options(false, None)
-                    .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
-                &overridden_spec
-            }
-            None => &self.identity.spec,
-        };
+        let (effective_spec, effective_library) = self
+            .identity
+            .effective_configuration(self.ep_context_override.as_ref())
+            .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
+        let spec = effective_spec.as_ref();
+        let library = effective_library.as_ref();
         let allow_cpu_fallback = spec.profile().allows_cpu_fallback();
         let staged_partitions = matches!(spec.profile(), NativePluginProfile::StagedDevice(_));
-        let base_library = self
-            .identity
-            .library()
-            .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
-        let overridden_library;
-        let library = if self.ep_context_override.is_some() {
-            overridden_library = base_library
-                .clone()
-                .with_session_config(spec.options().clone());
-            &overridden_library
-        } else {
-            base_library
-        };
         let cost_model = PluginFusionCostModel {
             plugin_device: spec.device_type(),
         };
@@ -1270,19 +1497,9 @@ impl OptimizationPass for PluginFusionPass {
             } else {
                 PluginClaimRequirement::AtLeastOneNode
             };
-            let projected;
-            let plugin_graph = if let Some(matcher) = self.function_matcher.as_ref()
-                && has_model_function_catalog(graph)
-            {
-                projected = {
-                    let mut projection = graph.clone();
-                    attach_model_function_specializations(graph, graph, &mut projection, matcher);
-                    projection
-                };
-                &projected
-            } else {
-                &*graph
-            };
+            let projection =
+                verified_plugin_projection(Cow::Borrowed(graph), self.function_matcher.as_ref());
+            let plugin_graph = projection.as_ref();
             let mut declined = Vec::new();
             let mut exclusive_host_coverage = None;
             let compilation = if spec.profile().uses_symbolic_geometry() {
@@ -1953,6 +2170,95 @@ mod domain_tests {
             )
         };
         let valid = graph(2);
+        let probe = |graph: &Graph, registration: &std::ffi::CStr| {
+            let discovery = PluginExecutionPlan::discover_strict_device_claim(
+                graph,
+                None,
+                &image,
+                Some(registration),
+                PluginDeviceGeometry::Static,
+                None,
+                None,
+            )?;
+            Ok::<_, EpError>(match discovery {
+                StrictDeviceRegionDiscovery::Complete(claim) => Some(claim),
+                StrictDeviceRegionDiscovery::Declined(_) => None,
+            })
+        };
+        let offer = probe(&valid, c"claim-only").unwrap().unwrap();
+        assert_eq!(offer.input_values, valid.inputs());
+        assert_eq!(offer.output_values, valid.outputs());
+        let error = compile(&valid, c"claim-only").err().unwrap().to_string();
+        assert!(
+            error.contains("claim-only fixture must not run Compile"),
+            "{error}"
+        );
+        assert!(probe(&valid, c"partial").unwrap().is_none());
+        assert!(probe(&graph(0), c"unavailable").unwrap().is_none());
+
+        let mut mixed = valid.clone();
+        let edge = mixed.outputs()[0];
+        let terminal = mixed.create_named_value("terminal", DataType::Float32, static_shape([2]));
+        let retained = [mixed.insert_node(Node::new(
+            NodeId(0),
+            "Abs",
+            vec![Some(edge)],
+            vec![terminal],
+        ))];
+        mixed.set_outputs(vec![terminal]);
+        let plugin =
+            PluginExecutionProvider::new(trusted_spec(Some("claim-only".into())), cpu.clone())
+                .unwrap();
+        let resolver =
+            nxrt_executor::WeightStoreInitializerResolver(&nxrt_loader::WeightStore::new());
+        let error = plugin
+            .claim_source_regions(&mixed, &resolver, None, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("wrong graph node count"), "{error}");
+        let offers = plugin
+            .claim_source_regions(&mixed, &resolver, None, &[&retained])
+            .unwrap();
+        let [offer] = offers.as_slice() else {
+            panic!("expected one source claim for the remaining Device region: {offers:?}");
+        };
+        assert_eq!(offer.node_ids.len(), 2);
+        assert!(
+            offer
+                .node_ids
+                .iter()
+                .all(|id| valid.try_node(*id).is_some())
+        );
+        assert_eq!(offer.input_values, valid.inputs());
+        assert_eq!(offer.output_values, [edge]);
+        let mut selected = plugin
+            .strict_device_region_offers(&mixed, &resolver, None, &[&retained])
+            .unwrap();
+        let selected = selected.pop().unwrap();
+        assert_eq!(selected.claim(), offer);
+        assert_eq!(selected.runtime_inputs(), valid.inputs());
+        let error = selected.compile().err().unwrap().to_string();
+        assert!(
+            error.contains("claim-only fixture must not run Compile"),
+            "{error}"
+        );
+        let plugin =
+            PluginExecutionProvider::new(trusted_spec(Some("path-aware".into())), cpu.clone())
+                .unwrap();
+        let mut path_offers = plugin
+            .strict_device_region_offers(
+                &mixed,
+                &resolver,
+                Some(Path::new("selected-source.onnx")),
+                &[&retained],
+            )
+            .unwrap();
+        let offer = path_offers.pop().unwrap();
+        assert_eq!(
+            offer.compile().unwrap().registered_device_ordinal(),
+            Some(7)
+        );
+
         let error = compile(&valid, c"domain-add-failure")
             .err()
             .unwrap()
@@ -2020,6 +2326,23 @@ mod domain_tests {
         assert!(
             missing_opt_in.contains("drop_constant_initializers"),
             "{missing_opt_in}"
+        );
+        assert!(probe(&weighted, c"whole").unwrap().is_none());
+        let offer = probe(&weighted, c"initializer").unwrap().unwrap();
+        assert_eq!(offer.input_values, [x, y]);
+        assert_eq!(offer.output_values, [out]);
+        let plugin =
+            PluginExecutionProvider::new(trusted_spec(Some("initializer".into())), cpu.clone())
+                .unwrap();
+        let mut offers = plugin
+            .strict_device_region_offers(&weighted, &resolver, None, &[])
+            .unwrap();
+        let offer = offers.pop().unwrap();
+        assert_eq!(offer.claim().input_values, [x, y, w]);
+        assert_eq!(offer.runtime_inputs(), [x, y]);
+        assert_eq!(
+            offer.compile().unwrap().registered_device_ordinal(),
+            Some(7)
         );
         let mut unresolved = weighted.clone();
         unresolved.set_initializer(

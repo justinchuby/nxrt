@@ -1355,11 +1355,30 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
         graph
             .model_functions
             .insert(ModelFunctionKey::from_function(&f), function);
+        let provider = Arc::new(PluginExecutionProvider::new(spec.clone(), cpu.clone())?);
+        if !gather && !tamper && !extra && !short {
+            let store = nxrt_loader::WeightStore::new();
+            let resolver = nxrt_executor::WeightStoreInitializerResolver(&store);
+            assert!(
+                graph
+                    .nodes()
+                    .values()
+                    .all(|node| node.verified_function_specialization().is_none())
+            );
+            let offers =
+                nxrt_ep_api::SourceRegionClaim::query(provider.as_ref(), &graph, &resolver, None)?;
+            assert_eq!(offers.len(), 1);
+            assert_eq!(offers[0].input_values, [x, weight]);
+            assert_eq!(offers[0].output_values, [y]);
+            assert!(
+                graph
+                    .nodes()
+                    .values()
+                    .all(|node| node.verified_function_specialization().is_none())
+            );
+        }
         let builder = InferenceSession::builder()
-            .execution_provider(Arc::new(PluginExecutionProvider::new(
-                spec.clone(),
-                cpu.clone(),
-            )?))
+            .execution_provider(provider)
             .option("optimization", "none");
         if tamper {
             // Isolate executable IR tampering without altering the canonical declaration.
@@ -1760,6 +1779,18 @@ fn governed_legacy_session(
     ledger: Arc<nxrt_memory_governor::LeaseLedger>,
     geometry: PluginDeviceGeometry,
 ) -> SessionResult {
+    Ok(InferenceSession::builder()
+        .model_graph(source, Default::default())
+        .execution_provider(governed_legacy_provider(ledger, geometry)?)
+        .option("optimization", "none")
+        .option("opset_conversion", "none")
+        .build()?)
+}
+
+fn governed_legacy_provider(
+    ledger: Arc<nxrt_memory_governor::LeaseLedger>,
+    geometry: PluginDeviceGeometry,
+) -> Result<Arc<PluginExecutionProvider>, Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::GovernedDeviceMemory;
     use nxrt_memory_governor::LedgerGovernor;
 
@@ -1778,12 +1809,7 @@ fn governed_legacy_session(
             geometry,
         )
     }?;
-    Ok(InferenceSession::builder()
-        .model_graph(source, Default::default())
-        .execution_provider(Arc::new(PluginExecutionProvider::new(spec, cpu)?))
-        .option("optimization", "none")
-        .option("opset_conversion", "none")
-        .build()?)
+    Ok(Arc::new(PluginExecutionProvider::new(spec, cpu)?))
 }
 
 fn check_governed_cuda_legacy_region(
@@ -1853,8 +1879,7 @@ fn check_governed_cuda_legacy_region(
     ));
 
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
-    let session = governed_legacy_session(
-        source,
+    let provider = governed_legacy_provider(
         ledger.clone(),
         if symbolic {
             PluginDeviceGeometry::Symbolic
@@ -1862,30 +1887,56 @@ fn check_governed_cuda_legacy_region(
             PluginDeviceGeometry::Static
         },
     )?;
-    assert!(session.execution_provider_fallback_report().is_none());
-    assert_eq!(session.graph().opset_import(""), Some(11));
-    assert_eq!(session.graph().inputs(), [x]);
-    if !with_weights {
-        assert!(session.graph().initializers().is_empty());
-    }
-    assert_eq!(session.graph().num_nodes(), 1);
-    let artifact = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("one CUDA artifact must cover the complete source region");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let mut mixed = source.clone();
+    let terminal = mixed.create_named_value(
+        "terminal",
+        DataType::Float32,
+        mixed.value(y).shape().to_vec(),
+    );
+    let retained = [mixed.insert_node(Node::new(NodeId(0), "Neg", vec![Some(y)], vec![terminal]))];
+    mixed.set_outputs(vec![terminal]);
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let offers = provider.strict_device_region_offers(&mixed, &resolver, None, &[&retained])?;
+    let Ok([offer]) = <[_; 1]>::try_from(offers) else {
+        panic!("the remaining region must be offered as one closed CUDA claim");
+    };
+    let claim = offer.claim();
+    assert_eq!(claim.node_ids.len(), source.num_nodes());
+    assert!(
+        claim
+            .node_ids
+            .iter()
+            .all(|id| source.try_node(*id).is_some())
+    );
+    assert_eq!(offer.runtime_inputs(), [x]);
+    assert_eq!(claim.input_values[0], x);
+    assert_eq!(claim.input_values.len(), 1 + source.initializers().len());
+    assert!(
+        source
+            .initializers()
+            .keys()
+            .all(|id| claim.input_values.contains(id))
+    );
+    assert_eq!(claim.output_values, [y]);
+    assert_eq!(
+        ledger.used(Tier::Device),
+        0,
+        "discovery must not upload private literals or weights"
+    );
+    let kernel = offer.compile()?;
+    assert_eq!(mixed.opset_import(""), Some(11));
+    assert_eq!(kernel.registered_device_ordinal(), Some(0));
+    drop(mixed);
+    drop(source);
+    drop(weights);
+    drop(provider);
     assert!(
         ledger.used(Tier::Device) > 0,
         "converted axes are funded on device"
     );
 
-    let invocation = artifact
-        .kernel()
-        .prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    let invocation = kernel.prepare_device_invocation(&[PluginOutputDisposition::Host])?;
     let cases: [(&[f32], &[f32]); 2] = if symbolic {
         [
             (&[-3., 2.], &[1., 5.]),
@@ -1923,7 +1974,7 @@ fn check_governed_cuda_legacy_region(
         );
     }
     drop(invocation);
-    drop(session);
+    drop(kernel);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while ledger.used(Tier::Device) != 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
