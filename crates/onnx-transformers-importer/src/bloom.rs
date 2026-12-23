@@ -217,6 +217,7 @@ fn definition(
                     )?,
                     groups: heads,
                     widths: [width; 3],
+                    output_biases: Default::default(),
                 },
                 output: roles.linear(&layer("self_attention.dense"), hidden, hidden, true)?,
                 query_key_norm: QueryKeyNorm::None,
