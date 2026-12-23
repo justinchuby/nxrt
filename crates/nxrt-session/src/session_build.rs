@@ -176,6 +176,30 @@ pub(super) fn try_compile_host_root(
             provider.name(),
         )));
     }
+    let root = executor.graph();
+    for (kind, source_ports, root_ports) in [
+        ("input", graph.inputs(), root.inputs()),
+        ("output", graph.outputs(), root.outputs()),
+    ] {
+        let expected = source_ports
+            .iter()
+            .map(|&id| graph.value(id).name.as_deref());
+        let actual = root_ports.iter().map(|&id| root.value(id).name.as_deref());
+        if !expected.clone().eq(actual.clone()) {
+            return Err(SessionError::Internal(format!(
+                "provider '{}' changed ordered {kind} ports in its Host root (expected {:?}, got {:?}); compile with the original named boundary",
+                provider.name(),
+                expected.collect::<Vec<_>>(),
+                actual.collect::<Vec<_>>(),
+            )));
+        }
+    }
+    if !root.preserves_varying_boundary_extents(graph) {
+        return Err(SessionError::Internal(format!(
+            "provider '{}' lost declared varying boundary extents in its Host root; preserve the source port and axis declarations during compilation",
+            provider.name(),
+        )));
+    }
     Ok(Some(executor))
 }
 
