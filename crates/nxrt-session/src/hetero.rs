@@ -68,8 +68,10 @@ use crate::tensor::{DeviceIoBinding, ExternalMemorySpec, Tensor};
 
 mod transfers;
 use transfers::{TransferBatch, TransferRecovery};
+mod fixed_append;
+pub use fixed_append::FixedAppendLane;
 mod host_bindings;
-use host_bindings::{HostBindings, HostPorts, RegionBindings};
+use host_bindings::{BoundaryPorts, HostBindings, RegionBindings};
 
 /// Exhaustive source classification for a value with no producing node.
 ///
@@ -2921,6 +2923,8 @@ type RegionValues = HashMap<(ValueId, EpId), RegionValue>;
 enum RegionValue {
     Buffer(ResidentValue),
     Opaque(nxrt_ep_api::abi::PluginDeviceTensor),
+    // Already fenced by retained replay. Reuse this one download across consumers.
+    Readback(Vec<u8>),
     Strings(Tensor),
     FixedOutput {
         sequence_start: usize,
@@ -3117,7 +3121,7 @@ fn plan_releases(graph: &Graph, parts: &mut [PartitionExecutor]) {
 pub(crate) struct HeterogeneousExecutor {
     transfers: TransferRecovery,
     inputs: TensorInputPlan,
-    host_ports: std::sync::OnceLock<HostPorts>,
+    boundary_ports: std::sync::OnceLock<BoundaryPorts>,
     outputs: Box<[OutputSlot]>,
     first_device: Option<usize>,
     graph: Arc<Graph>,
@@ -3424,7 +3428,7 @@ impl HeterogeneousExecutor {
             shared,
             transfers: TransferRecovery::default(),
             inputs: TensorInputPlan::new(&graph),
-            host_ports: Default::default(),
+            boundary_ports: Default::default(),
             outputs: plan_outputs(&graph, &partition_executors)?,
             first_device: partition_executors
                 .iter()
@@ -3529,6 +3533,7 @@ impl HeterogeneousExecutor {
         consume: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<T> {
         match source {
+            RegionValue::Readback(bytes) => consume(bytes),
             RegionValue::Opaque(device) => lane
                 .stream
                 .as_ref()
@@ -3583,7 +3588,7 @@ impl HeterogeneousExecutor {
         })?;
         let source = match source {
             RegionValue::Buffer(source) => source,
-            RegionValue::Opaque(_) | RegionValue::FixedOutput { .. } => {
+            RegionValue::Readback(_) | RegionValue::Opaque(_) | RegionValue::FixedOutput { .. } => {
                 if !transfer.to.is_host_accessible() || !owner.device_id().is_host_accessible() {
                     return Err(SessionError::Internal(format!(
                         "selected Device value #{} requires a non-Host destination; this cover supports only Device-to-Host transfer edges",
@@ -4339,8 +4344,8 @@ impl HeterogeneousExecutor {
         let mut outputs = Vec::with_capacity(self.outputs.len());
         let target = Publication::Tensors(&mut outputs);
         match lane {
-            Some(lane) => self.execute_bound_plan(inputs, lane, target)?,
-            None => self.execute_bound_plan(inputs, &mut DeviceLane::default(), target)?,
+            Some(lane) => self.execute_bound_plan(inputs, lane, target, None)?,
+            None => self.execute_bound_plan(inputs, &mut DeviceLane::default(), target, None)?,
         }
         Ok(outputs)
     }
@@ -4356,6 +4361,7 @@ impl HeterogeneousExecutor {
             inputs,
             &mut DeviceLane::default(),
             Publication::Values(&mut outputs),
+            None,
         )?;
         Ok(outputs)
     }
@@ -4365,9 +4371,10 @@ impl HeterogeneousExecutor {
         inputs: RegionInputs<'_>,
         lane: &mut DeviceLane,
         mut publication: Publication<'_>,
+        mut append: Option<fixed_append::Submission<'_, '_>>,
     ) -> Result<()> {
         self.transfers.settle()?;
-        if self.first_device.is_some() && lane.stream.is_none() {
+        if append.is_none() && self.first_device.is_some() && lane.stream.is_none() {
             lane.stream = Some(self.open_cover_stream()?);
         }
 
@@ -4378,11 +4385,17 @@ impl HeterogeneousExecutor {
         let mut next = 0;
         while next < self.partitions.len() {
             let start = next;
-            next += match self.partitions[start].runner {
-                PartitionRunner::Device(_) => {
+            next += match (&self.partitions[start].runner, append.as_mut()) {
+                (PartitionRunner::Device(_), Some(binding)) => {
+                    let (value, bytes) = binding.run(&self.inputs, inputs)?;
+                    let owner = self.partitions[start].partition.ep;
+                    residents.insert((value, owner), RegionValue::Readback(bytes));
+                    1
+                }
+                (PartitionRunner::Device(_), None) => {
                     self.run_device_regions(start, inputs, &mut residents, lane)?
                 }
-                PartitionRunner::Native(_) => {
+                (PartitionRunner::Native(_), _) => {
                     self.run_native_partition(
                         start,
                         inputs,
@@ -4396,9 +4409,12 @@ impl HeterogeneousExecutor {
             // Retire only after the entire submission has completed.
             for (index, part) in self.partitions.iter().enumerate().take(next).skip(start) {
                 for &key @ (value, owner) in &part.release_after {
-                    if lane.fixed_sequences.as_ref().is_some_and(|sequences| {
-                        matches!(sequences.get(&start), Some(FixedSequence::Prepared { .. }))
-                    }) && owner == part.partition.ep
+                    let private_ingress = (append.is_some() && self.first_device == Some(index))
+                        || lane.fixed_sequences.as_ref().is_some_and(|sequences| {
+                            matches!(sequences.get(&start), Some(FixedSequence::Prepared { .. }))
+                        });
+                    if private_ingress
+                        && owner == part.partition.ep
                         && self.graph.value(value).producer().is_none()
                     {
                         // The fixed sequence owns this private input across
@@ -4484,7 +4500,9 @@ impl HeterogeneousExecutor {
                         *self.last_release_counts.entry((value, ep)).or_default() += 1;
                     }
                     match resident {
-                        source @ (RegionValue::Opaque(_) | RegionValue::FixedOutput { .. }) => {
+                        source @ (RegionValue::Readback(_)
+                        | RegionValue::Opaque(_)
+                        | RegionValue::FixedOutput { .. }) => {
                             let metadata = self.graph.value(value);
                             let shape =
                                 as_static_shape(metadata.shape()).expect("validated static shape");

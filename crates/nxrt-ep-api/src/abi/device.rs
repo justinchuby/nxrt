@@ -4778,6 +4778,38 @@ mod tests {
             );
             assert_eq!(snapshot(), [[6, 4, 5, 8, P, P], [60, 40, 50, P, P, P]]);
             assert_eq!(DEVICE_ALLOCS.load(Relaxed) - allocated, 7);
+            append.truncate_fixed_prefix(0).unwrap();
+            step(&mut append, &[0, 1], &[1, 2], &[10, 20], 0.).unwrap();
+            let provisional = |turn: &mut PreparedDeviceReplayTurn<'_>, pos: i64| {
+                turn.run(
+                    &[
+                        None,
+                        None,
+                        Some(&7u16.to_ne_bytes()),
+                        Some(&70u16.to_ne_bytes()),
+                        Some(&0f32.to_ne_bytes()),
+                        Some(&pos.to_ne_bytes()),
+                    ],
+                    &HashMap::from([(query, 1)]),
+                )
+            };
+            {
+                let mut turn = append.begin_turn().unwrap();
+                assert_eq!(output(provisional(&mut turn, 2).unwrap()), [111]);
+                assert_eq!(output(provisional(&mut turn, 3).unwrap()), [188]);
+                // A downstream error drops the guard without publishing either row.
+            }
+            assert!(append.truncate_fixed_prefix(3).is_err());
+            let mut turn = append.begin_turn().unwrap();
+            provisional(&mut turn, 2).unwrap();
+            assert!(provisional(&mut turn, 2).is_err());
+            assert!(turn.commit().is_err());
+            let mut turn = append.begin_turn().unwrap();
+            provisional(&mut turn, 2).unwrap();
+            turn.commit().unwrap();
+            assert!(step(&mut append, &[2], &[3], &[30], 0.).is_err());
+            append.truncate_fixed_prefix(2).unwrap();
+            assert_eq!(DEVICE_ALLOCS.load(Relaxed) - allocated, 7);
             drop(append);
             assert_eq!(DEVICE_FREES.load(Relaxed) - freed, 7);
 

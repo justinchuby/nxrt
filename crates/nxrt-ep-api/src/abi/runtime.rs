@@ -547,6 +547,15 @@ pub struct PreparedDeviceInvocation {
 }
 
 impl PreparedDeviceInvocation {
+    /// Bind a different publication policy to the very same compiled region.
+    /// Revalidate all ports without reselecting or recompiling the provider.
+    pub fn with_output_dispositions(
+        &self,
+        dispositions: &[super::PluginOutputDisposition],
+    ) -> Result<Self> {
+        self.kernel.prepare_device_invocation(dispositions)
+    }
+
     /// Open an explicit submission stream for this exact strict Device runtime.
     pub fn open_device_stream(&self) -> Result<super::PluginDeviceStream> {
         super::device::PluginDeviceStream::new(&self.kernel.shared)
