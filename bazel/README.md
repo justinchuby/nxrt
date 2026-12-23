@@ -12,8 +12,8 @@ bazelisk test //:nxrt-cli-prompt //:nxrt-engine-speculative
 bazelisk test //...
 ```
 
-The [workspace inventory](packages.bzl) covers default libraries and binaries
-of all Cargo members. Use the package name for a library, e.g. `//:nxrt-engine`,
+The [workspace inventory](packages.bzl) covers default libraries, binaries
+and tests of all Cargo members. Use the package name for a library, e.g. `//:nxrt-engine`,
 and the executable name for a binary. The facade and router libraries use
 `//:nxrt-lib` and `//:nxrt-router-lib`. The standalone server executable uses
 `//:nxrt-server-bin`. Shared and static variants of a Rust library add
@@ -50,12 +50,50 @@ the full test matrix, doctests, wheel and release packaging, including
 vendored notice staging. Bazel builds Python extension libraries against the
 workspace stable ABI. The CLI and engine tests use checked-in tiny models.
 
+## Tests
+
+Every Cargo test target of the default build has a Bazel test.
+
+| Cargo | Bazel |
+| --- | --- |
+| Library unit tests | `//:<package>-test` |
+| Integration test `tests/<name>.rs` | `//:<package>-test-<name>` |
+| Binary unit tests | `//:<package>-test-bin-<binary>` |
+| `cargo test -p <package>` | `//:<package>-tests` |
+
+```sh
+bazelisk test //:nxrt-ep-cpu-tests
+bazelisk test //:nxrt-session-test-epcontext --test_arg=--exact --test_arg=<test name>
+```
+
+As under Cargo, each test runs from its package directory, here inside the
+runfiles tree, `CARGO_MANIFEST_DIR` is the absolute package directory in the
+checkout, `CARGO_BIN_EXE_<name>` names the package binaries and
+`CARGO_TARGET_TMPDIR` is the working directory. The generator declares the
+package files and the checked-in paths outside the package that its Rust
+sources name, so edits rebuild and rerun the affected tests. Paths built from
+`CARGO_MANIFEST_DIR` read the checkout, so the tests do not support remote
+execution. Tests that locate a plugin cdylib through its variable, such as
+`NXRT_CPU_PLUGIN_PATH` or `NXMEM_TESTPLUGIN_PATH`, get the Bazel-built library.
+Tests that start other programs inherit `PATH`, and tests that run Cargo are
+not sandboxed.
+
+When a dev-dependency enables extra features of a workspace crate, the
+package's tests link variants of that crate and of the workspace crates that
+depend on it, named `<crate>.<config>-tests` and listed in `TEST_CONFIGS`.
+Tests whose `required-features` are off by default are left to Cargo. Tests
+that link the MLX SDK and the opt-in targets below are tagged `manual`.
+
+Each integration test is a separately linked binary, as with Cargo. On Windows
+the debug test binaries and PDBs of `bazelisk test //...` take about 60 GB in
+the output base, and the disk cache keeps another copy.
+
 The modern GGUF architecture fixtures generate their own tiny models and run
 prefill and decode on the native CPU backend. The target is opt-in and excluded
 from `bazelisk test //...`. To run just the DeepSeek MLA fixture:
 
 ```sh
-bazelisk test //:onnx-gguf-importer-modern-architectures --test_arg=--exact --test_arg=deepseek2_mla_direct_and_lowrank_split_kv_b_execute
+bazelisk test //:onnx-gguf-importer-test-modern_gguf_architectures --test_arg=--exact --test_arg=deepseek2_mla_direct_and_lowrank_split_kv_b_execute
 ```
 
 ## Windows
@@ -112,7 +150,8 @@ entire `target` directory, which may contain nested working trees.
 | Rust source or a new module under an existing src tree | The source files. Bazel discovers them via globs. |
 | Member, dependency, default feature, version or binary | Cargo manifests, Cargo.lock if changed, generated `bazel/packages.bzl` and any updated `MODULE.bazel.lock`. |
 | Bazel dependency, compiler or Bazel version | `MODULE.bazel`, `rust-toolchain.toml` or `.bazelversion` as applicable, plus any updated `MODULE.bazel.lock`. |
-| Build script, platform condition, test data, new test suite or non-Rust input | Review `BUILD.bazel`, [workspace.bzl](workspace.bzl), [rust.bzl](rust.bzl) and [local.bzl](local.bzl). Declare sandbox inputs and SDK requirements explicitly. |
+| New test, dev-dependency or test fixture named by a relative path | Generated `bazel/packages.bzl`. |
+| Build script, platform condition, test data reached another way or non-Rust input | Review `BUILD.bazel`, [workspace.bzl](workspace.bzl), [rust.bzl](rust.bzl) and [local.bzl](local.bzl). Declare sandbox inputs and SDK requirements explicitly. |
 | Cache defaults, ignored packages or CI | `.bazelrc`, `.bazelignore` or `.github/workflows/bazel.yml` as applicable. |
 
 Update Cargo first. From the root run the following after manifest changes.
@@ -125,8 +164,9 @@ bazelisk test --lockfile_mode=error //...
 git diff -- Cargo.lock MODULE.bazel.lock bazel/packages.bzl
 ```
 
-The generator reads locked Cargo metadata and the normal dependency tree for
-all platforms. Cargo owns Cargo.lock. The rules resolve external dependencies
+The generator reads locked Cargo metadata, the normal dependency tree for
+all platforms and, for packages whose dev-dependencies enable features, the
+`cargo test -p` feature resolution. Cargo owns Cargo.lock. The rules resolve external dependencies
 through crate_universe. CI checks the generated inventory and both locks.
 Keep `bazel-*` output links, Cargo's target directory, SDK directories, user
 configuration and all local caches out of version control.
