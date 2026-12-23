@@ -166,8 +166,14 @@ pub(super) fn gather(g: &Graph, b: &Builder, n: &Node) -> Result<Tensor> {
     let [h, w] = dims(g, id)?[..] else {
         return Err("expected rank-two Gather indices".into());
     };
-    if axis(n, 2)? != 1 || dims(g, n.outputs()[0].unwrap())? != [rows, h, w] {
-        return Err("expected Gather on the last axis with matching output shape".into());
+    let axis = axis(n, 2)?;
+    let (bound, shape) = if axis == 0 {
+        (rows, [h, w, width])
+    } else {
+        (width, [rows, h, w])
+    };
+    if dims(g, n.outputs()[0].unwrap())? != shape {
+        return Err(format!("expected Gather axis {axis} output {shape:?}").into());
     }
     let values = floats(g, data)?;
     let table = constant(g, id, DataType::Int64)?;
@@ -176,12 +182,21 @@ pub(super) fn gather(g: &Graph, b: &Builder, n: &Node) -> Result<Tensor> {
         .chunks_exact(8)
         .map(|bytes| {
             let v = i64::from_le_bytes(bytes.try_into().unwrap());
-            nxrt_ir::try_resolve_axis(v, width).ok_or("Gather index outside source")
+            nxrt_ir::try_resolve_axis(v, bound).ok_or("Gather index outside source")
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    if axis == 0 {
+        return embed(
+            b,
+            &shape,
+            indices
+                .into_iter()
+                .flat_map(|i| values[i * width..(i + 1) * width].iter().copied()),
+        );
+    }
     embed(
         b,
-        &[rows, h, w],
+        &shape,
         values
             .chunks_exact(width)
             .flat_map(|row| indices.iter().map(move |&i| row[i])),
