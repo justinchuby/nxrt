@@ -508,6 +508,27 @@ for mode in 1 0; do
 done
 ```
 
+Both chunk tests passed with exclusive Drift Metal placement in both
+modes on the M5 Ultra above. These totals sum every `drift-metal inputs=`
+record in each test. The ragged test combines shared tensors and persistent
+Host bindings across both encodings. The 19-row test uses shared tensors
+with the portable encoding. Each cut runs both readers before acceptance.
+
+|Case|Partition compilation|Reader calls|Graphs|Submissions|Host input bytes|Repacked bytes|
+|---|---|---:|---:|---:|---:|---:|
+|Ragged|Enabled|16|16|48|25,856|25,600|
+|Ragged|Disabled|16|48|144|108,544|108,544|
+|19 rows|Enabled|10|10|30|30,400|30,400|
+|19 rows|Disabled|10|30|90|276,640|276,640|
+
+In the split path the counts include intermediate graph inputs. They are
+not a measure of physical memory traffic. This debug run checks parity
+and packing only. Build with `--features workflow-test-support` at
+`1ef5af228`, ORT unavailable, and use the backend in the first table.
+The test executable and debug plugin had SHA-256 digests
+`3e93bf059a3a2878d21e0fdcfb21ae4fd4dceb466986e26ddede40ea02ba48b8`
+and `0e9afa0c89c5585eee4744c0f0ef4de38d5ae861d803e7a377b5ad1b710eab76`.
+
 ### Persistent reader bindings
 
 Run `cargo test --locked -p nxrt-engine --test state_kv_pages replica::dispatch`.
