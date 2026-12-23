@@ -14,14 +14,25 @@ pub enum RelativeProjection {
     Separate(LinearWeights),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisentangledScale {
+    QueriesAndPositionQueries,
+    KeysAndRelativeScores,
+}
+
 #[derive(Clone, Debug)]
 pub struct DisentangledPosition {
     pub table: String,
     pub norm: Option<super::NormSpec>,
     pub max_distance: usize,
     pub buckets: Option<usize>,
+    pub scale: DisentangledScale,
     pub content_to_position: Option<RelativeProjection>,
     pub position_to_content: Option<RelativeProjection>,
+}
+
+fn scaled(op: &mut OpBuilder<'_>, value: &Value, scale: f32) -> Result<Value> {
+    op.onnx("Mul", &[value.into(), Input::F32(scale)], &[])
 }
 
 fn bucket(delta: i64, buckets: Option<usize>, max_distance: usize) -> i64 {
@@ -126,12 +137,16 @@ impl NonCausalEncoder {
         } else {
             embeddings
         };
-        let kt = op.transpose(k, &[0, 1, 3, 2])?;
-        let kt = op.onnx(
-            "Mul",
-            &[(&kt).into(), Input::F32(layer.attention_scale)],
-            &[],
-        )?;
+        let query_scaled = spec.scale == DisentangledScale::QueriesAndPositionQueries;
+        let mut kt = op.transpose(k, &[0, 1, 3, 2])?;
+        let queries;
+        let q = if query_scaled {
+            queries = scaled(op, q, layer.attention_scale)?;
+            &queries
+        } else {
+            kt = scaled(op, &kt, layer.attention_scale)?;
+            q
+        };
         let mut scores = op.onnx("MatMul", &[q.into(), (&kt).into()], &[])?;
         let target = op.shape(&scores)?;
         for (projection, indices, content, position_is_key) in [
@@ -157,7 +172,10 @@ impl NonCausalEncoder {
                 &[rows, layer.heads as i64, layer.head_width as i64],
             )?;
             let heads = op.transpose(&heads, &[1, 2, 0])?;
-            let heads = op.onnx("Unsqueeze", &[(&heads).into(), Input::Ints(&[0])], &[])?;
+            let mut heads = op.onnx("Unsqueeze", &[(&heads).into(), Input::Ints(&[0])], &[])?;
+            if query_scaled && !position_is_key {
+                heads = scaled(op, &heads, layer.attention_scale)?;
+            }
             let positional = op.onnx("MatMul", &[content.into(), (&heads).into()], &[])?;
             let indices = op.onnx("Expand", &[indices.into(), (&target).into()], &[])?;
             let selected = op.onnx(
@@ -165,17 +183,15 @@ impl NonCausalEncoder {
                 &[(&positional).into(), (&indices).into()],
                 &[("axis", Attribute::Int(-1))],
             )?;
-            let bias = if position_is_key {
+            let mut bias = if position_is_key {
                 selected
             } else {
                 op.transpose(&selected, &[0, 1, 3, 2])?
             };
-            let scaled = op.onnx(
-                "Mul",
-                &[(&bias).into(), Input::F32(layer.attention_scale)],
-                &[],
-            )?;
-            scores = op.add(&scores, &scaled)?;
+            if !query_scaled {
+                bias = scaled(op, &bias, layer.attention_scale)?;
+            }
+            scores = op.add(&scores, &bias)?;
         }
         if let Some(keys) = key_mask {
             let queries = op.transpose(keys, &[0, 1, 3, 2])?;

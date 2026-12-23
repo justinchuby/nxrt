@@ -5,7 +5,7 @@ mod convolution;
 mod disentangled;
 
 pub use convolution::FirstLayerConvolution;
-pub use disentangled::{DisentangledPosition, RelativeProjection};
+pub use disentangled::{DisentangledPosition, DisentangledScale, RelativeProjection};
 
 use crate::{
     MobiusError, Result,
@@ -498,6 +498,24 @@ impl NonCausalEncoder {
         let weight = self.param(&w.weight)?;
         let bias = w.bias.as_deref().map(|b| self.param(b)).transpose()?;
         Linear::new(weight, bias, DataType::Float32)
+    }
+
+    fn make_grouped_projection(
+        &self,
+        weights: &LinearWeights,
+        groups: usize,
+        widths: [usize; 3],
+        biases: &[Option<String>; 3],
+    ) -> Result<crate::nn::Projection3> {
+        let [query, key, value] = biases
+            .each_ref()
+            .map(|name| name.as_deref().map(|name| self.param(name)).transpose());
+        crate::nn::Projection3::grouped(
+            self.make_linear(weights)?,
+            groups,
+            widths,
+            [query?, key?, value?],
+        )
     }
 
     fn prediction_transform(
@@ -1013,9 +1031,9 @@ impl NonCausalEncoder {
                             }
                             (q, k, v)
                         }
-                        QkvWeights::Grouped { projection, groups, widths } => {
-                            let qkv = crate::nn::Projection3::grouped(
-                                self.make_linear(projection)?, *groups, *widths,
+                        QkvWeights::Grouped { projection, groups, widths, output_biases } => {
+                            let qkv = self.make_grouped_projection(
+                                projection, *groups, *widths, output_biases,
                             )?.forward(ascope, attn_in)?;
                             (qkv.query, qkv.key, qkv.value)
                         }
@@ -1685,13 +1703,16 @@ impl NonCausalEncoder {
                                     projection,
                                     groups,
                                     widths,
+                                    output_biases,
                                 } => {
-                                    let qkv = crate::nn::Projection3::grouped(
-                                        self.make_linear(projection)?,
-                                        *groups,
-                                        *widths,
-                                    )?
-                                    .forward(s, sa_in)?;
+                                    let qkv = self
+                                        .make_grouped_projection(
+                                            projection,
+                                            *groups,
+                                            *widths,
+                                            output_biases,
+                                        )?
+                                        .forward(s, sa_in)?;
                                     (qkv.query, qkv.key, qkv.value)
                                 }
                                 QkvWeights::Separate { query, key, value } => (

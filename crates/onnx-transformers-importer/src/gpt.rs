@@ -308,6 +308,7 @@ fn prepare(bytes: &[u8], family: Family) -> Result<PreparedDecoder> {
                         projection,
                         groups: decoder.heads,
                         widths: [width; 3],
+                        output_biases: Default::default(),
                     }
                 };
                 Ok(Projections {
