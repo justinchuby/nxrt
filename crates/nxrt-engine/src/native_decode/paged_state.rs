@@ -6,6 +6,7 @@ use nxrt_ep_api::{
     state_region::{KvRowDispatch, KvRowReader, KvRowWriter},
 };
 use nxrt_ir::state::{BoundKvRows, KvRowInputs, KvRowRegion};
+use nxrt_kv::paged_cache::TokenAppend;
 use nxrt_kv::{
     KvCacheOps, KvDType, KvError, KvKind, LayerKv, LayerKvDType, LayerTensorConfig, PagedKvCache,
     SequenceId,
@@ -15,29 +16,39 @@ use std::cell::Cell;
 
 mod versions;
 pub use versions::{
-    BoundPagedBatch, PagedChunk, PagedChunkOutcome, PagedHistory, PagedKvSession, PagedKvStore,
-    PagedStepResult, PagedStoreBusy, PendingPagedChunk, PendingPagedStep,
+    BoundPagedBatch, PagedBundle, PagedChunk, PagedChunkOutcome, PagedHistory, PagedKvSession,
+    PagedKvStore, PagedLayerStep, PagedLayers, PagedStepResult, PagedStoreBusy, PendingPagedChunk,
+    PendingPagedLayers, PendingPagedStep,
 };
 
 pub struct PagedKvStep {
     program: StateProgram<KvRowRegion>,
 }
 
-fn geometry(cache: &PagedKvCache) -> Result<LayerTensorConfig> {
+fn geometries(cache: &PagedKvCache) -> Result<&[LayerTensorConfig]> {
     let table = &cache.page_table;
-    let [layer] = table.layer_configs.as_slice() else {
-        anyhow::bail!("paged KV step requires exactly one layer")
-    };
     ensure!(
-        layer.validate()
-            && table.page_size > 0
-            && table.quant_config.as_ref().and_then(|q| q.layer(0))
-                == Some(LayerKvDType {
-                    key: KvDType::F32,
-                    value: KvDType::F32
-                }),
-        "paged KV step requires positive dimensions and FP32 key and value storage"
+        !table.layer_configs.is_empty() && table.page_size > 0,
+        "paged KV needs storage, configure at least one layer and a positive page size"
     );
+    for (i, layer) in table.layer_configs.iter().enumerate() {
+        ensure!(
+            layer.validate()
+                && table.quant_config.as_ref().and_then(|q| q.layer(i))
+                    == Some(LayerKvDType {
+                        key: KvDType::F32,
+                        value: KvDType::F32
+                    }),
+            "paged KV layer {i} requires positive dimensions and FP32 key and value storage"
+        );
+    }
+    Ok(&table.layer_configs)
+}
+
+fn geometry(cache: &PagedKvCache) -> Result<LayerTensorConfig> {
+    let [layer] = geometries(cache)? else {
+        anyhow::bail!("paged KV step requires exactly one layer, use bind_layers for a stack")
+    };
     Ok(*layer)
 }
 
@@ -82,8 +93,22 @@ impl PagedKvStep {
         rows: &BoundKvRows<'_>,
         candidate: &mut Candidate<'_>,
     ) -> Result<Vec<Vec<f32>>> {
+        let seq = candidate.sequence();
+        let mut token = candidate.cache.begin_token(seq)?;
+        let contexts = self.dispatch_layer(rows, &mut token, &candidate.bytes_read)?;
+        token.finish()?;
+        Ok(contexts)
+    }
+
+    fn dispatch_layer(
+        &self,
+        rows: &BoundKvRows<'_>,
+        token: &mut TokenAppend<'_>,
+        bytes_read: &Cell<usize>,
+    ) -> Result<Vec<Vec<f32>>> {
+        let mut writer = LayerWriter { token, bytes_read };
         self.program
-            .dispatch(KvRowDispatch::new(rows, candidate))
+            .dispatch(KvRowDispatch::new(rows, &mut writer))
             .map_err(|e| match e {
                 // Keep the typed cache error available to pressure/retry policy.
                 SessionError::StateProvider {
@@ -124,11 +149,18 @@ impl<'a> Candidate<'a> {
     fn sequence(&self) -> SequenceId {
         self.child.expect("private live candidate")
     }
+}
 
+struct LayerWriter<'a, 'cache> {
+    token: &'a mut TokenAppend<'cache>,
+    bytes_read: &'a Cell<usize>,
+}
+
+impl LayerWriter<'_, '_> {
     fn read(&self, kind: KvKind, head: usize, position: usize) -> nxrt_ep_api::Result<&[f32]> {
         let row = self
-            .cache
-            .head_token_row(self.sequence(), 0, kind, head, position)
+            .token
+            .head_token_row(kind, head, position)
             .map_err(|e| EpError::Backend {
                 operation: "reading the staged KV row",
                 source: Box::new(e),
@@ -147,7 +179,7 @@ impl<'a> Candidate<'a> {
     }
 }
 
-impl KvRowReader for Candidate<'_> {
+impl KvRowReader for LayerWriter<'_, '_> {
     fn key(&self, head: usize, position: usize) -> nxrt_ep_api::Result<&[f32]> {
         self.read(KvKind::Key, head, position)
     }
@@ -156,10 +188,10 @@ impl KvRowReader for Candidate<'_> {
     }
 }
 
-impl KvRowWriter for Candidate<'_> {
+impl KvRowWriter for LayerWriter<'_, '_> {
     fn append(&mut self, [key, value]: [&[f32]; 2]) -> nxrt_ep_api::Result<&dyn KvRowReader> {
-        self.cache
-            .append_token_kv(self.sequence(), &[LayerKv { key, value }])
+        self.token
+            .append_layer(LayerKv { key, value })
             .map_err(|e| EpError::Backend {
                 operation: "appending a private KV row",
                 source: Box::new(e),
