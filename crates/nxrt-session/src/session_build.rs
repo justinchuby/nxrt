@@ -550,6 +550,23 @@ fn build_ordered_with_policy(
             },
         );
     }
+    if split_eligible && !hetero_enabled {
+        for (index, provider) in std::iter::once(&primary).chain(&additional).enumerate() {
+            let ep = EpId(index as u32);
+            if let Some(exec) = mixed::try_build_homogeneous_host_cover(
+                &graph,
+                &weights,
+                ProviderPlacement {
+                    ep,
+                    provider: Arc::clone(provider),
+                },
+                whole(Selection::Ordered(ep)),
+                &selected,
+            )? {
+                return Ok(exec);
+            }
+        }
+    }
     if split_eligible && hetero_enabled {
         let cpu = resolve_cpu_fallback(selected.fallback_ep.as_ref())?;
         let slots = std::iter::once(Arc::clone(&primary))
@@ -620,7 +637,9 @@ fn build_ordered_with_policy(
         )
         .map(SessionPlan::direct)
     } else if let Some(cpu) = selected.fallback_ep.take() {
-        mixed::build_with_placement(
+        // The configured terminal fallback runs whole. Do not reopen
+        // Host-cover discovery after the ordered candidates have declined.
+        mixed::build_whole_candidate(
             graph,
             weights,
             cpu,

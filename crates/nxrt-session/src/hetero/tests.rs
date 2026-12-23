@@ -7162,31 +7162,46 @@ fn session_keeps_a_complete_multi_region_host_cover_on_one_provider() {
                 &limits,
             )
         };
+        let owner: Arc<dyn ExecutionProvider> = provider.clone();
         if ordered {
-            let direct =
-                build(false).expect("disabled split should use the whole-session fallback");
-            assert!(direct.single().is_some());
-            assert!(Arc::ptr_eq(direct.allocation_provider(), &fallback));
-        } else {
-            drop(build(false));
+            let whole = cpu_slot(1).provider;
+            let plan = crate::session_build::build_ordered_with_mode(
+                graph.clone(),
+                weights.clone(),
+                crate::ExecutionProviderOrder::new(provider.clone()).then(whole.clone()),
+                false,
+                false,
+                None,
+                None,
+                &limits,
+            )
+            .unwrap();
+            assert!(plan.single().is_some());
+            assert!(Arc::ptr_eq(plan.allocation_provider(), &whole));
+            assert!(provider.compiled_host_claims.lock().unwrap().is_empty());
         }
-        assert!(provider.compiled_host_claims.lock().unwrap().is_empty());
-        let mut plan = build(true).unwrap_or_else(|error| panic!("ordered={ordered}: {error}"));
-        let routes = plan.routing().expect("retain the selected Host regions");
-        assert_eq!(routes.plan.partitions.len(), 2);
-        assert!(routes.plan.transfers.is_empty());
-        assert!(routes.plan.partitions.iter().all(|region| {
-            region.ep == EpId(u32::from(ordered))
-                && matches!(region.execution, PartitionExecution::CompiledHost(_))
-        }));
-        assert_eq!(plan.device_id(), provider.device_id());
-        assert_eq!(*provider.compiled_host_claims.lock().unwrap(), offers);
-        let owner: Arc<dyn ExecutionProvider> = provider;
-        assert!(Arc::ptr_eq(plan.allocation_provider(), &owner));
-        let output = plan.run(&[("x", &input)]).unwrap();
-        assert_eq!(output[0].to_vec_f32(), [1., 0., 3., 0.]);
-        assert_eq!(output[1].to_vec_f32(), input.to_vec_f32());
-        assert!(output[1].managed_allocation_identity().is_some());
+        for hetero_enabled in [false, true] {
+            let mut plan = build(hetero_enabled).unwrap_or_else(|error| {
+                panic!("ordered={ordered}, hetero={hetero_enabled}: {error}")
+            });
+            let routes = plan.routing().expect("retain the selected Host regions");
+            assert_eq!(routes.plan.partitions.len(), 2);
+            assert!(routes.plan.transfers.is_empty());
+            assert!(routes.plan.partitions.iter().all(|region| {
+                region.ep == EpId(u32::from(ordered))
+                    && matches!(region.execution, PartitionExecution::CompiledHost(_))
+            }));
+            assert_eq!(plan.device_id(), provider.device_id());
+            assert_eq!(
+                std::mem::take(&mut *provider.compiled_host_claims.lock().unwrap()),
+                offers
+            );
+            assert!(Arc::ptr_eq(plan.allocation_provider(), &owner));
+            let output = plan.run(&[("x", &input)]).unwrap();
+            assert_eq!(output[0].to_vec_f32(), [1., 0., 3., 0.]);
+            assert_eq!(output[1].to_vec_f32(), input.to_vec_f32());
+            assert!(output[1].managed_allocation_identity().is_some());
+        }
     }
 
     // The appended fallback's own offers must not win the ordered split
@@ -7195,26 +7210,40 @@ fn session_keeps_a_complete_multi_region_host_cover_on_one_provider() {
     fallback.device = DeviceId::cpu();
     fallback.host_model_paths = Some(ModelPathLog::default());
     fallback.host_offers = Some(offers);
+    fallback.automatic_host_fallback = Some(cpu_slot(3).provider);
     let fallback = Arc::new(fallback);
     let ordered = crate::ExecutionProviderOrder::new(Arc::new(AcceleratorEp::new(vec![])))
         .then(Arc::new(AcceleratorEp::new(vec![])));
-    let mut plan = crate::session_build::build_ordered_with_mode(
-        graph,
-        weights,
-        ordered,
-        false,
-        true,
-        Some(fallback.clone()),
-        None,
-        &limits,
-    )
-    .unwrap();
-    assert!(plan.single().is_some());
-    assert!(fallback.compiled_host_claims.lock().unwrap().is_empty());
-    assert_eq!(
-        plan.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
-        [1., 0., 3., 0.]
-    );
+    for hetero_enabled in [false, true] {
+        let mut plan = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            ordered.clone(),
+            false,
+            hetero_enabled,
+            Some(fallback.clone()),
+            None,
+            &limits,
+        )
+        .unwrap();
+        assert!(plan.single().is_some());
+        assert!(fallback.compiled_host_claims.lock().unwrap().is_empty());
+        assert_eq!(
+            fallback
+                .host_model_paths
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .len(),
+            usize::from(hetero_enabled),
+            "only cross-provider search may query the appended fallback"
+        );
+        assert_eq!(
+            plan.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [1., 0., 3., 0.]
+        );
+    }
 }
 
 #[test]
