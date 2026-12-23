@@ -62,3 +62,58 @@ fn native_cpu_reopens_checkpoint_with_only_packaged_external_weights() {
         );
     }
 }
+
+#[test]
+fn reopen_audio_conditioned_decoder_and_replay_cache() {
+    let root = PathBuf::from(std::env::var_os("MOBIUS_CONFORMANCE_ARTIFACTS").unwrap());
+    let mut session = InferenceSession::builder()
+        .model(root.join("audio-decoder/model.onnx"))
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap();
+    let names = session
+        .outputs()
+        .iter()
+        .map(|p| p.name.clone())
+        .collect::<Vec<_>>();
+    let mut run = |ids: &[i64], features: &[f32], offset: i64, key: &Tensor, value: &Tensor| {
+        let tokens = Tensor::from_i64(&[1, ids.len()], ids).unwrap();
+        let audio = Tensor::from_f32(&[1, ids.len(), 2], features).unwrap();
+        let pos = Tensor::from_i64(
+            &[1, ids.len()],
+            &(offset..offset + ids.len() as i64).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let output = session
+            .run(&[
+                ("tokens", &tokens),
+                ("audio_features", &audio),
+                ("positions", &pos),
+                ("past_key_values.0.key", key),
+                ("past_key_values.0.value", value),
+            ])
+            .unwrap();
+        names
+            .iter()
+            .cloned()
+            .zip(output)
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let empty = Tensor::from_f32(&[1, 1, 0, 2], &[]).unwrap();
+    let first = run(&[0], &[0., 0.5], 0, &empty, &empty);
+    let key = "present.0.key";
+    let value = "present.0.value";
+    let next = run(&[1], &[0.25, 0.], 1, &first[key], &first[value]);
+    let whole = run(&[0, 1], &[0., 0.5, 0.25, 0.], 0, &empty, &empty);
+    for name in [key, value] {
+        assert_eq!(next[name].shape, [1, 1, 2, 2]);
+        assert_eq!(next[name].to_vec_f32(), [1., 0.5, 0.25, 1.]);
+        assert_eq!(next[name].to_vec_f32(), whole[name].to_vec_f32());
+    }
+    let split = [first["logits"].to_vec_f32(), next["logits"].to_vec_f32()].concat();
+    assert_eq!(split.len(), 6);
+    assert_eq!(whole["logits"].shape, [1, 2, 3]);
+    for (a, b) in split.into_iter().zip(whole["logits"].to_vec_f32()) {
+        assert!((a - b).abs() < 1e-5, "split {a} versus full {b}");
+    }
+}

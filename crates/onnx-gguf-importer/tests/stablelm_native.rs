@@ -34,6 +34,7 @@ fn downstream_query_key_norm_match_remains_exhaustive() {
         match norm {
             QueryKeyNorm::None => false,
             QueryKeyNorm::PerHeadRms { query, key, .. }
+            | QueryKeyNorm::PerHeadOffsetRms { query, key, .. }
             | QueryKeyNorm::PerHeadLayer { query, key, .. }
             | QueryKeyNorm::FullRms { query, key, .. } => query == "q" && key == "k",
         }

@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
-use nxrt_loader::{AdmittedSafeTensors, WeightStore, bind_graph_keyed_weights};
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     component::LinearWeights,
@@ -74,19 +74,20 @@ pub fn import_encoder_decoder_checkpoint(
         options.graph_limits,
         decoder_options,
     )?;
-    let files = source.keyed_files();
-    let (graph, encoder_weights) = bind_graph_keyed_weights(
-        encoder.graph,
-        &files,
-        Some(admission.clone()),
-        &Default::default(),
-    )
-    .context("bind T5 encoder initializers to the original SafeTensors mappings")?;
-    encoder.graph = graph;
-    let (graph, decoder_weights) =
-        bind_graph_keyed_weights(decoder.graph, &files, Some(admission), &Default::default())
-            .context("bind T5 decoder initializers to the original SafeTensors mappings")?;
-    decoder.graph = graph;
+    let (graph, encoder_weights) = crate::bind_component(
+        "encoder",
+        crate::ComponentArtifact::from_graph(encoder.graph),
+        &source,
+        admission.clone(),
+    )?;
+    encoder.graph = graph.into_parts().0;
+    let (graph, decoder_weights) = crate::bind_component(
+        "decoder",
+        crate::ComponentArtifact::from_parts(decoder.graph, decoder.state_groups),
+        &source,
+        admission,
+    )?;
+    (decoder.graph, decoder.state_groups) = graph.into_parts();
     Ok(ImportedEncoderDecoderCheckpoint {
         encoder,
         decoder,
