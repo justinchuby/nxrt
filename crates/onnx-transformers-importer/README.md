@@ -300,10 +300,17 @@ the original identity head returns the pooled features as `logits`. The learned
 probe is not part of this graph.
 
 Image classification also supports the documented Float32 profiles for BEiT,
-Data2Vec Vision, EfficientNet, MobileViT, RegNet, SegFormer, SigLIP, and Swin. These retain each
+Data2Vec Vision, EfficientNet, MobileViT, PVT v2, RegNet, SegFormer, SigLIP, and Swin. These retain each
 model's original attention, convolution, and pooling behavior. Supply the
 checkpoint's expected RGB geometry: profiles that need a fixed grid reject
 unsupported resolutions rather than resizing or changing attention.
+
+`PvtV2ForImageClassification` supports original Float32 strided-reduction
+checkpoints with an affine classification head, optional QKV bias, and the
+configured LayerNorm epsilon.
+Use Float32 `[1, channels, height, width]` `pixel_values`; each stage's patch
+grid must fit its spatial-reduction kernel. Adaptive-pooling
+`linear_attention=true` checkpoints and backbone features are not included.
 
 `Data2VecVisionForImageClassification` uses its original `data2vec_vision`
 SafeTensors namespace and Float32 `pixel_values` `[1, 3, size, size]`. It preserves

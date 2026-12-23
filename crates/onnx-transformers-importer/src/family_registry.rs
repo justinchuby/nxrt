@@ -11,8 +11,8 @@ use crate::{
     t5::{self, PreparedEncoderDecoder},
     vision::{
         PreparedVision, VisionKind, clip_vision, convnext, dinov2, dinov3_vit, efficientnet, levit,
-        mobilenet, mobilevit, poolformer, qwen2_vl_tower, regnet, relative_bias, resnet, segformer,
-        siglip_vision, siglip2_vision, swin, vit,
+        mobilenet, mobilevit, poolformer, qwen2_vl_tower, regnet, relative_bias, resnet,
+        siglip_vision, siglip2_vision, spatial_reduction, swin, vit,
     },
     waveform, whisper,
 };
@@ -167,6 +167,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("opt").with_causal(|bytes, _| opt::prepare(bytes)),
     absolute_seq2seq::PEGASUS,
     FamilyRegistration::new("poolformer").with_vision(poolformer::prepare),
+    spatial_reduction::PVT_V2,
     qwen2_vl_tower::REGISTRATION,
     qwen3_5::REGISTRATION,
     qwen3_5::TEXT_REGISTRATION,
@@ -177,7 +178,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("roberta-prelayernorm")
         .with_encoder(roberta::prepare_prelayernorm, true),
     FamilyRegistration::new("roformer").with_encoder(roformer::prepare, true),
-    segformer::REGISTRATION,
+    spatial_reduction::SEGFORMER,
     waveform::SEW,
     waveform::SEW_D,
     siglip::REGISTRATION,
