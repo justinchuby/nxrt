@@ -165,6 +165,16 @@ These diagnostics cannot establish perceptual quality. The runner uses the
 package sampling algorithms and random streams, so equal seeds across
 backends need not produce identical scores or durations.
 
+For a controlled comparison, add `--scores-from out/ten` and choose a new
+output directory. The benchmark checks the completed suite, seeds, song
+order and retokenized music prompts. It reuses only the plan and ABC text.
+Each request generates fresh codes and audio. Compare runs with the same
+`timing_scope` and duration policy. Replay reports `score_to_pcm` and skips
+planning and ABC generation. A complete run reports `caption_to_pcm`.
+The DSpark summary divides accepted proposals by all proposals and generated
+music codes after prefill by all verification rounds. Stop tokens contribute
+to the round count and produce no audio.
+
 To let the LM end a song, export with `--planning --only lm metadata`
 in an existing audio package. Pass `--until-stop --seed 42` to
 `run_ace_music_planned.py`. For DSpark,

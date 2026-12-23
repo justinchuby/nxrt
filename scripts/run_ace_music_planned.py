@@ -3,12 +3,13 @@
 import argparse
 from contextlib import contextmanager
 from functools import partial
-import sys
+import hashlib
 import json
 import math
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 import wave
 
@@ -87,6 +88,10 @@ def song_inputs(chat, plan, score, caption, lyrics, language=None):
         duration, lyrics=lyrics, language=language, timesignature=meta.get("timesignature") or "N/A",
     )
     return chat + plan + "\n<abc>\n" + score + "\n\n", prompt, lyric, math.floor(duration * FPS)
+
+
+def music_prompt_digest(ids):
+    return hashlib.sha256(np.asarray(ids, dtype="<i8").tobytes()).hexdigest()
 
 
 def verification_stats(directory, manifest, count, *, stopped=False):
@@ -187,7 +192,8 @@ def session(args):
         raise subprocess.CalledProcessError(worker.returncode, command)
 
 
-def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *, started=None, split_stages=False, until_stop=False):
+def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *,
+             started=None, split_stages=False, until_stop=False, frozen_score=None):
     if started is None:
         started = time.monotonic()
     root = root.resolve()
@@ -219,6 +225,10 @@ def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *
         workflow = pipeline["workflow"] if name == "planned" else programs[name]
         capacity = workflow["inputs"]["package.sequence_capacity"]["default"]
         ids = lm.encode(prefix, add_special_tokens=False).ids
+        if name == "planned":
+            if frozen_score is not None and ids != frozen_score["prompt_tokens"]:
+                raise ValueError("Music prompt differs from the saved score. Check the tokenizer, plan and ABC text")
+            timing["music_prompt_sha256"] = music_prompt_digest(ids)
         remaining = capacity - len(ids)
         if name == "planned" and until_stop:
             timing["condition_frames"] = count
@@ -283,9 +293,14 @@ def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *
         (root / f"{name}.txt").write_text(result)
         return result
 
-    plan = invoke("plan", chat, 1024)
-    parse_plan(plan)
-    score = invoke("abc", chat + plan + "\n<abc>\n", 8192)
+    if frozen_score is None:
+        plan = invoke("plan", chat, 1024)
+        parse_plan(plan)
+        score = invoke("abc", chat + plan + "\n<abc>\n", 8192)
+    else:
+        plan, score = frozen_score["plan"], frozen_score["abc"]
+        (root / "plan.txt").write_text(plan)
+        (root / "abc.txt").write_text(score)
     prefix, prompt, words, frames = song_inputs(chat, plan, score, caption, lyrics, language)
     frames = invoke("planned", prefix, frames, prompt_ids=prompt, lyric_ids=words)
     timing["wall_seconds"] = time.monotonic() - started
