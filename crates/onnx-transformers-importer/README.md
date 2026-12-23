@@ -263,6 +263,14 @@ The graph returns `logits_per_image` (`[images, batch]`), `logits_per_text`
 projected rows and scales their dot products with the exponential of the
 original learned `logit_scale` scalar. It does not compute training loss.
 
+`import_siglip_vision_checkpoint` extracts the vision tower from an original
+Float32 `SiglipVisionModel` or paired `SiglipModel`. Supply normalized Float32
+`pixel_values` with shape `[images, 3, size, size]` at the checkpoint size.
+The graph returns post-normalization patch rows as `last_hidden_state` and,
+when `vision_use_head` is enabled, `pooler_output` from learned probe
+attention and its residual MLP. It does not normalize the pooled embedding
+for retrieval or compute image-text scores.
+
 Image classification also supports the documented Float32 profiles for BEiT,
 EfficientNet, MobileViT, RegNet, SegFormer, SigLIP, and Swin. These retain each
 model's original attention, convolution, and pooling behavior. Supply the

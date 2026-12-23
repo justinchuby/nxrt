@@ -30,7 +30,7 @@ use nxrt_loader::{
 };
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
-    builder::Limits,
+    builder::{Limits, Parameter},
     component::{ComponentArtifact, LinearWeights, TensorBinding},
     models::{
         decoder::{BuiltModel, TaskOptions},
@@ -71,6 +71,7 @@ pub use resolver::{ArchitectureResolvers, CheckpointTensors};
 pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint};
 pub use vision::clip_vision::{ImportedClipVision, import_clip_vision_checkpoint};
 pub use vision::qwen2_vl_tower::{ImportedQwen2VlTower, import_qwen2_vl_tower_checkpoint};
+pub use vision::siglip_vision::{ImportedSiglipVision, import_siglip_vision_checkpoint};
 pub use vision::{
     ImageFeatureLayout, ImportedImageClassifier, ImportedImageFeatures,
     import_image_classification_checkpoint, import_image_feature_checkpoint,
@@ -350,6 +351,14 @@ impl<'a> Roles<'a> {
 }
 
 impl Roles<'_> {
+    fn take_parameter(&mut self, key: &str, shape: &[usize]) -> Result<Parameter> {
+        let name = self.take(key, shape)?;
+        let binding = self.bindings.remove(&name).with_context(|| {
+            format!("parameter {name:?} lost its source binding; check the original role layout")
+        })?;
+        Ok(Parameter::new(binding))
+    }
+
     fn omit_position_ids(
         &mut self,
         source: &AdmittedSafeTensors,

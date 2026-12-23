@@ -3,7 +3,7 @@
 //! The transformer consumes only complete raster patches. Its fixed grid may
 //! cover fewer pixels than the public image extent, leaving the trailing edge
 //! unobserved by the valid patch convolution.
-use super::clip::{self, ClipDefinition, ClipModel, VisionProjector};
+use super::clip::{ClipDefinition, VisionProjector, resolve_complete_patches};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Limits, Module},
@@ -26,14 +26,8 @@ impl FixedGridClassifier {
         max_layers: usize,
         max_tensors: usize,
     ) -> Result<(Graph, usize)> {
-        let mut transformer = self.transformer;
+        let transformer = self.transformer;
         let extent = transformer.image_size;
-        let patch = transformer.patch_size;
-        if patch == 0 || extent < patch || i64::try_from(extent).is_err() {
-            return Err(MobiusError::InvalidArgument(format!(
-                "fixed patch classifier requires a square pixel extent fitting ONNX Int64 and at least one complete patch; got extent {extent}, patch {patch}"
-            )));
-        }
         let VisionProjector::Classifier { projection, .. } = &transformer.projector else {
             return Err(MobiusError::InvalidArgument(
                 "fixed patch classifier requires an affine classifier projector".into(),
@@ -49,8 +43,7 @@ impl FixedGridClassifier {
                     projection.weight
                 ))
             })?;
-        transformer.image_size = extent - extent % patch;
-        let model = ClipModel::new(clip::resolve(transformer, max_layers, max_tensors)?)?;
+        let model = resolve_complete_patches(transformer, max_layers, max_tensors)?;
         let mut graph = GraphBuilder::new(limits);
         let pixels = graph.input(
             "pixel_values",
