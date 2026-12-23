@@ -4,6 +4,10 @@
 //! Use immutable bundles that own their backing and allocation credits.
 //! Providers must retain each in-flight use until completion, even on abort.
 mod feedback;
+pub use feedback::resident::{
+    PendingResidentStep, PublishedResidentStep, ReadyResidentStep, ResidentFeedbackSession,
+    ResidentState,
+};
 pub use feedback::{
     FeedbackSession, GraphStateBinding, PublishedStep, StagedFeedback, StateDecision, StateExtent,
     TensorSlot, TensorState, TensorStateSpec,

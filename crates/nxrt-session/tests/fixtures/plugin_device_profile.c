@@ -23,6 +23,7 @@ size_t fixture_device_stream_creations(void) { return stream_creations; }
 struct ResidentStream {
     OrtSyncStreamImpl api;
     float *pending;
+    float increment;
 };
 
 static void *stream_handle(OrtSyncStreamImpl *stream) { return stream; }
@@ -31,10 +32,10 @@ static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
     float *pending = ((struct ResidentStream *)stream)->pending;
     if (!pending)
         return api->CreateStatus(ORT_FAIL, "fixture did not submit resident output");
-    *pending += 1;
+    *pending += mode == 18 ? ((struct ResidentStream *)stream)->increment : 1;
     return NULL;
 }
-static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11; }
+static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 18; }
 static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *device,
                                 const OrtKeyValuePairs *options, OrtSyncStreamImpl **out) {
     if (mode == 11 && retained_allocations)
@@ -110,6 +111,31 @@ static OrtStatus *create_state(OrtNodeComputeInfo *info, OrtNodeComputeContext *
 }
 
 static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContext *context) {
+    if (mode == 18) {
+        // Two Add nodes. Finish the second output only at the stream fence.
+        if (copies != 2)
+            return api->CreateStatus(ORT_FAIL, "expected only the two initial uploads");
+        const OrtValue *input;
+        const void *x, *v;
+        void *stream, *first, *second;
+        OrtValue *output;
+        const int64_t shape[] = {1};
+        CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
+        if (!stream) return api->CreateStatus(ORT_FAIL, "expected a feedback stream");
+        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->GetTensorData(input, &x));
+        CHECK(api->KernelContext_GetInput(context, 1, &input));
+        CHECK(api->GetTensorData(input, &v));
+        CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
+        CHECK(api->GetTensorMutableData(output, &first));
+        CHECK(api->KernelContext_GetOutput(context, 1, shape, 1, &output));
+        CHECK(api->GetTensorMutableData(output, &second));
+        *(float *)first = *(const float *)v + *(const float *)x;
+        *(float *)second = *(float *)first;
+        ((struct ResidentStream *)stream)->pending = second;
+        ((struct ResidentStream *)stream)->increment = *(const float *)x;
+        return NULL;
+    }
     if (mode == 17) {
         const OrtValue *input;
         const void *a, *b;
@@ -692,7 +718,8 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
            name && !strcmp(name, "batch-failure") ? 14 :
            name && !strcmp(name, "batch-success") ? 15 :
            name && !strcmp(name, "missing-release") ? 16 :
-           name && !strcmp(name, "host-add") ? 17 : 0;
+           name && !strcmp(name, "host-add") ? 17 :
+           name && !strcmp(name, "feedback-pair") ? 18 : 0;
     if (mode == 14 || mode == 15) {
         batch_compiles = batch_releases = live_batch_infos = invalid_batch_release = 0;
         staged_infos[0] = staged_infos[1] = NULL;

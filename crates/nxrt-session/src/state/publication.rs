@@ -94,6 +94,16 @@ impl<T> VersionPin<T> {
         &self.value
     }
 
+    /// Reclaim a retired bundle only after every other owner (including
+    /// committed heads, forks and in-flight tickets) has released it.
+    /// Storage-specific read leases may still prevent allocation reuse.
+    pub fn try_into_value(self) -> Result<T, Self> {
+        Arc::try_unwrap(self.value).map_err(|value| Self {
+            version: self.version,
+            value,
+        })
+    }
+
     /// Start an independent lineage at epoch zero without copying the payload.
     pub fn fork(&self) -> StateHandle<T> {
         StateHandle::from_shared(self.value.clone())

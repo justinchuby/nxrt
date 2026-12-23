@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Bind invariant tensor feedback on strict Device partitions. Keep reservations separate from submitted stream loans. Fence before exposing candidates and preserve the plugin runtime's quarantine on ambiguous completion.
 - Select complete typed state regions in provider order. Check invocation provenance and synchronous completion before exposing a candidate.
 - Coordinate opt-in in-process publication of versioned state bundles across executors. Bind explicit tensor feedback to compatible sibling sessions and preserve admission guards. Keep store-specific payloads, device events and application policy with their owners.
 - Admit experimental state through the explicit guarded API. Check concrete bindings before dispatch and offer tensor decomposition to ordinary providers.

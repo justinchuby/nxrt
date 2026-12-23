@@ -125,6 +125,97 @@ storage and materialize the entire present cache. It gives no guarantee of
 bounded device scratch or page reuse. See the [Native CPU examples](../../crates/nxrt-session/src/state/feedback/tests.rs)
 for cancellation, flush, branch isolation and cross-session attention.
 
+### Keep fixed feedback on a Device stream
+
+For example, an iterative solver must keep its position and velocity at the
+same iteration. A successful enqueue only means the provider received the
+work. It may still be reading the old position or writing the next velocity.
+Use [resident feedback](../../crates/nxrt-session/src/state/feedback/resident.rs)
+when a trusted strict Device plugin can run the whole fixed graph on a
+stream. This path reuses the existing plugin ABI and the same spec, weight
+scope, complete inventory and port checks as Host feedback. Ordinary tensor
+sessions and the synchronous KV row interface are unchanged.
+
+```text
+Host seed ── explicit upload ──► committed device bundle
+                                          │ reserve
+                                          ▼
+ordinary resident inputs ──► enqueue(ticket, outputs, scratch)
+                                          │
+                       PendingResidentStep owns all submitted loans
+                                          │ finish → Compute result + Flush
+                   ┌──────────────────────┼────────────────────┐
+             missing fence         failed or cancelled      success
+             quarantine               retire loans            │
+                                                               ▼
+                                                  ReadyResidentStep
+                                          inspect ordinary outputs
+                                              │              │
+                                    drop and abort     publish once
+                                                             │
+                                                   new pin + outputs
+```
+
+One plan binds one compiled runtime with invariant, nonempty state tensors
+and static I/O. Bind all state pairs, even when input, output and schema
+orders differ. Unknown implicit state, a foreign owner or a split partition
+fails admission. Use ordinary tensor placement when these conditions are
+unavailable. A submitted failure is terminal for that attempt.
+
+```rust
+let plan = provider.prepare_resident_feedback(&session, &spec, &ports)?;
+let head = StateHandle::new(plan.upload(&host_state)?);
+let first = plan.warmup(
+    head.reserve(&head.version()?)?, &inputs, &mut first_outputs, scratch_limit,
+)?;
+let first = first.publish()?;
+let mut scratch = first.scratch;
+let ticket = head.reserve(first.state.version())?;
+let cancel = ticket.cancellation();
+let pending = plan.enqueue(ticket, &next_inputs, &mut next_outputs, &mut scratch)?;
+if stop_requested {
+    cancel.cancel();
+}
+let ready = pending.finish()?;
+let committed = ready.publish()?;
+```
+
+- Open the plan and use its resident values on one thread. Supply ordinary
+  resident inputs in graph order, omitting bound ports. Use `upload_input`
+  with a compiled input index for explicit transfers. Provide a distinct
+  exclusive allocation for every output in graph order via `plan.stream()`.
+  A bounded warmup executes a real step. Its scratch is evidence for this
+  invocation only. A larger request can fail.
+- Cancellation releases the logical writer immediately. The runtime can
+  still be busy. Always finish to observe errors. Dropping a pending step
+  cancels and may block to drain the stream. Compute failure with a successful
+  fence permits retry. Failed fencing quarantines the physical loans and
+  runtime, including on cancellation. Recover from a separately retained
+  checkpoint when that device can no longer be read.
+- Inspect ordinary outputs through `ready.outputs()` before deciding.
+  Publication checks the exact attempt again. Only then use committed outputs
+  externally. A fork pins the complete old bundle. Recycle a retired pin with
+  `try_into_value`, then `into_values` in schema order. Each tensor must still
+  pass `try_into_allocation` before reuse. Neither a shared pin nor a pending
+  reader permits overwriting its storage.
+- An old pin retains readback even after the Session and plan drop. To move
+  to another plan, explicitly `download(&host_allocator)` the entire snapshot
+  and upload it under the same spec. This creates an independent device
+  bundle. It does not update another lineage automatically.
+
+[Tests](../../crates/nxrt-session/src/state/feedback/resident/tests.rs)
+use a compiled C plugin whose second result becomes valid only during Flush.
+The paired test swaps output order, discards a warmup and commits eight steps
+with two initial uploads, recycled output banks and no intermediate Host
+transfers. Other tests inject Compute and fence errors, cancel before and
+after the fence, reserve a replacement writer and revoke a pending lineage.
+Run `cargo test --locked -p nxrt-session --lib state::feedback::resident`
+on Linux or macOS. For hardware qualification on Linux set
+`NXRT_CUDA_PLUGIN_PATH` to the matching trusted CUDA plugin and run
+`cargo test --locked -p nxrt-session --lib cuda_paired_history_reuses_fenced_outputs -- --ignored`.
+The local C callbacks test ordering and ownership. Actual CUDA overlap,
+device memory peaks and capture remain unverified.
+
 ## Which state belongs in the model?
 
 Each transition consumes an explicit input and produces a candidate. A

@@ -104,6 +104,14 @@ compile time. Grouped Attention accepts explicit zero softcap and internal
 FP16 or BF16 projections with matching operand types. Positive softcap and
 runtime position IDs remain unsupported.
 
+LinearAttention (opset 27+) accepts packed FP32 inputs with equal head
+counts, optional incoming state and up to 4096 tokens. All four update
+rules use FP16 compute in blocks of up to 32 tokens. Only the current
+state crosses a block boundary. Delta updates use a triangular solve
+that avoids large intermediate powers for correlated keys. Per-token
+state trajectories are unsupported. A full reverse Gather with constant
+INT64 indices lowers to a device reverse.
+
 Single-output inference Dropout supports the legacy ratio attribute at opsets 7–11
 and an optional immutable scalar ratio input at opset 12 and later.
 Training and non-spatial normalization are excluded.
