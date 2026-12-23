@@ -58,10 +58,8 @@ impl<'a> SessionExecutionLane<'a> {
         let mut requested = HashMap::new();
         let ports = execution.boundary_ports();
         for pairs in writers {
-            let [key, value] = pairs.map(|(i, o)| ports.route(Some(i), o));
-            let ((region, Some(pk), k), (other, Some(pv), v)) = (key?, value?) else {
-                return Err(rejected(format!("missing state inputs for {pairs:?}")));
-            };
+            let [key, value] = pairs.map(|(i, o)| ports.paired_values(i, o));
+            let ((region, pk, k), (other, pv, v)) = (key?, value?);
             if region != other || pk == pv || k == v {
                 return Err(rejected(format!(
                     "expected two distinct state pairs on one writer, got {pairs:?} on regions {region} and {other}"
