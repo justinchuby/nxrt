@@ -154,7 +154,13 @@ pub(super) fn emit(
     } else {
         ""
     };
-    let tile = rows.min(4);
+    let (tile, guaranteed) = projection_tile(rows);
+    // Preserve the cached shader source for single-row decode.
+    let live = if rows == 1 {
+        format!("first + r < {rows}u")
+    } else {
+        format!("r < {guaranteed}u || first + r < {rows}u")
+    };
     let bits = p.bits;
     let per_word = 32 / bits;
     let words = k / per_word;
@@ -186,7 +192,7 @@ MAIN_FUNCTION($0) {{
     // consumes 4, 8 or 16 contiguous activations per live row.
     {elem}4 block[{tile}][{per_word} / 4];
     for (uint r = 0; r < {tile}u; ++r) {{
-      if (first + r < {rows}u) {{
+      if ({live}) {{
         uint start = ((first+r)*{k}u + j*{per_word}u) / 4u;
         for (uint v = 0; v < {per_word}u / 4u; ++v)
           block[r][v] = as_type<{elem}4>(ushort4(x[start+v]));
@@ -197,7 +203,7 @@ MAIN_FUNCTION($0) {{
       {multiply}
       float weight = float({elem}(float(scaled) + offset));
       for (uint r = 0; r < {tile}u; ++r) {{
-        if (first + r < {rows}u)
+        if ({live})
           acc[r] = fma(float(block[r][d/4u][d%4u]), weight, acc[r]);
       }}
     }}
@@ -226,6 +232,15 @@ MAIN_FUNCTION($0) {{
         )
     }?;
     Ok(result[0].clone())
+}
+
+// Keep the four-row kernel's dispatch count but minimize per-lane storage
+// (e.g. 3+2 instead of 4+1). The last group is the shortest, so its live
+// prefix can load and accumulate unconditionally in every group.
+fn projection_tile(rows: usize) -> (usize, usize) {
+    let groups = rows.div_ceil(4);
+    let tile = rows.div_ceil(groups);
+    (tile, rows - (groups - 1) * tile)
 }
 
 fn matrix_eligible(rows: usize, cols: usize, depth: usize, group: usize) -> bool {
@@ -607,6 +622,19 @@ mod tests {
     }
 
     #[test]
+    fn projection_tiles_preserve_dispatch_count_and_live_prefix() {
+        assert_eq!(projection_tile(5), (3, 2));
+        assert_eq!(projection_tile(6), (3, 3));
+        for rows in 1usize..=128 {
+            let (tile, guaranteed) = projection_tile(rows);
+            assert!((1..=4).contains(&tile));
+            assert!((1..=tile).contains(&guaranteed));
+            assert_eq!(rows.div_ceil(tile), rows.div_ceil(4));
+            assert_eq!((rows.div_ceil(tile) - 1) * tile + guaranteed, rows);
+        }
+    }
+
+    #[test]
     fn matrix_tiles_require_complete_depth_and_aligned_scale_groups() {
         assert!(!matrix_eligible(1, 128, 192, 64));
         assert!(!matrix_eligible(7, 128, 192, 64));
@@ -754,6 +782,8 @@ mod tests {
                 for (m, n, denominator) in [
                     (1, 5, 64.),
                     (3, 7, 61.),
+                    (5, 7, 61.),
+                    (6, 5, 61.),
                     (7, 5, 61.),
                     (33, 37, 64.),
                     (9, 17, 61.),
