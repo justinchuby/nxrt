@@ -858,9 +858,7 @@ pub(super) mod simd_row {
                 // SAFETY: guarded by runtime `avx512f` detection above.
                 return unsafe { row_centered_sum_sq_avx512(values, mean) };
             }
-            if std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-            {
+            if crate::isa::avx2_fma() {
                 // SAFETY: guarded by runtime `avx2` + `fma` detection above.
                 return unsafe { row_centered_sum_sq_avx2(values, mean) };
             }

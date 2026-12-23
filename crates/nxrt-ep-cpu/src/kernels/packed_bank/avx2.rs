@@ -272,10 +272,7 @@ pub(super) unsafe fn project(bank: &Bank<'_>, first: usize, input: &[f32], outpu
         && let Some(max_safe_exp) = mxfp4_safe_max_exp(input)
     {
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("fma")
-        {
+        if crate::isa::avx512bw() {
             // SAFETY: runtime detected avx512f + avx512bw + avx2 + fma and validated MXFP4 geometry.
             unsafe { project_mxfp4_avx512(bank, first, max_safe_exp, input, output) };
             return;

@@ -2,21 +2,6 @@ use super::*;
 use std::arch::x86_64::*;
 
 #[inline]
-pub(super) fn has_avx512_vnni_f16c() -> bool {
-    super::super::rows8_common::has_avx512_vnni_f16c()
-}
-
-#[inline]
-pub(super) fn has_avx_vnni_f16c() -> bool {
-    super::super::rows8_common::has_avx_vnni_f16c()
-}
-
-#[inline]
-pub(super) fn has_avx2_f16c() -> bool {
-    super::super::rows8_common::has_avx2_f16c()
-}
-
-#[inline]
 #[target_feature(enable = "avx2,f16c")]
 unsafe fn f16_scalar(block: &[u8]) -> f32 {
     let bits = u16::from_le_bytes([block[0], block[1]]);

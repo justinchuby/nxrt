@@ -764,8 +764,10 @@ unsafe fn dot_4rows_f16_neon(a: *const f32, w_base: *const u16, k: usize, out: *
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 #[inline]
 fn use_neon_half_aarch64(format: HalfFormat) -> bool {
-    std::arch::is_aarch64_feature_detected!("neon")
-        && (format == HalfFormat::Bf16 || std::arch::is_aarch64_feature_detected!("fp16"))
+    match format {
+        HalfFormat::F16 => crate::isa::neon_fp16(),
+        HalfFormat::Bf16 => std::arch::is_aarch64_feature_detected!("neon"),
+    }
 }
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
