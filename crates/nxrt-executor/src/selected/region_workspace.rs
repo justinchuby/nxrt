@@ -24,7 +24,7 @@ impl Executor {
         self.supports_synchronous_host_storage()
             && !self.ep.defers_device_validation()
             && self.parent_workspace_policy.is_none()
-            && self.temporary_host_arena.is_none()
+            && (self.temporary_host_arena.is_none() || self.in_private_host_arena())
             && !self.pin_workspace_lane
             && matches!(self.workspace_replacement(), WorkspaceReplacement::Allowed)
             && self.workspace_completion != WorkspaceCompletion::AwaitingValidation
@@ -75,6 +75,7 @@ impl RegionWorkspaces {
         let owner = self.assignments[i].owner;
         if owner != i
             && (!matches(owner)
+                || !regions[i].same_host_arena(&regions[owner])
                 || !regions[i].shareable_workspace()
                 || !regions[owner].shareable_workspace())
         {

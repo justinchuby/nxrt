@@ -16,8 +16,13 @@ struct ProbeEp {
 }
 impl ProbeEp {
     fn new() -> Arc<Self> {
+        Self::with_cpu(
+            CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
+        )
+    }
+    fn with_cpu(cpu: CpuExecutionProvider) -> Arc<Self> {
         Arc::new(Self {
-            cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
+            cpu,
             observed: Default::default(),
             uploads: Default::default(),
             panic_next: Default::default(),
@@ -547,16 +552,8 @@ fn managed_dynamic_input_replacement_records_original_arena_owner_transition() {
         let resources = nxrt_ep_cpu::CpuMemoryResources::default()
             .with_buffer_memory(domain.clone())
             .unwrap();
-        let ep = Arc::new(ProbeEp {
-            cpu: CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
-            observed: Default::default(),
-            uploads: Default::default(),
-            panic_next: Default::default(),
-            fail_next: Default::default(),
-            cleanup_fault: Default::default(),
-            faulted_owner: Default::default(),
-            faulted_buffer: Default::default(),
-        });
+        let ep =
+            ProbeEp::with_cpu(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
         let (mut session, input) = dynamic_session(ep.clone(), false);
         let large = Tensor::from_f32(&[3], &[-1., 2., 3.]).unwrap();
         let outputs = session
@@ -657,16 +654,7 @@ fn temporary_host_arena_restores_original_managed_slots_after_second_run_error_a
             .unwrap()
             .funding(DeviceKey::HOST)
             .unwrap();
-        let ep = Arc::new(ProbeEp {
-            cpu,
-            observed: Default::default(),
-            uploads: Default::default(),
-            panic_next: Default::default(),
-            fail_next: Default::default(),
-            cleanup_fault: Default::default(),
-            faulted_owner: Default::default(),
-            faulted_buffer: Default::default(),
-        });
+        let ep = ProbeEp::with_cpu(cpu);
         let (mut session, input) = dynamic_session(ep.clone(), false);
         let original = Tensor::from_f32(&[3], &[-1., 2., 3.]).unwrap();
         let output = session
@@ -684,7 +672,7 @@ fn temporary_host_arena_restores_original_managed_slots_after_second_run_error_a
         assert_eq!(baseline, 12);
         assert_eq!(manager.process_used(Tier::Host), baseline);
         assert_eq!(domain.retained_bytes(), 0);
-        let ticket = session.begin_temporary_host_arena(&funding, 2).unwrap();
+        let ticket = begin_arena(&mut session, &funding, 2).unwrap();
         let small = Tensor::from_f32(&[1], &[7.]).unwrap();
         let inputs = [(
             "input",
@@ -694,9 +682,7 @@ fn temporary_host_arena_restores_original_managed_slots_after_second_run_error_a
             session.run_host_inputs(&inputs).is_err(),
             "ordinary execution must not consume the private arena"
         );
-        let first = session
-            .run_in_temporary_host_arena(&ticket, &inputs)
-            .unwrap();
+        let first = run_arena(&mut session, &ticket, &inputs).unwrap();
         assert_eq!(first[0].to_vec_f32(), [7.]);
         drop(first);
         match failure {
@@ -704,13 +690,13 @@ fn temporary_host_arena_restores_original_managed_slots_after_second_run_error_a
             2 => ep.panic_next.store(true, Ordering::Relaxed),
             _ => {}
         }
-        let second = session.run_in_temporary_host_arena(&ticket, &inputs);
+        let second = run_arena(&mut session, &ticket, &inputs);
         if failure == 0 {
             assert_eq!(second.unwrap()[0].to_vec_f32(), [7.]);
         } else {
             assert!(second.is_err());
         }
-        session.finish_temporary_host_arena(ticket).unwrap();
+        finish_arena(&mut session, ticket).unwrap();
         let restored = &session.buffers[&input];
         assert_eq!(restored.managed_owner().unwrap().identity(), identity);
         assert_eq!(restored.as_ptr() as usize, pointer);
@@ -774,16 +760,7 @@ impl ManagedArenaFixture {
             .unwrap()
             .funding(DeviceKey::HOST)
             .unwrap();
-        let ep = Arc::new(ProbeEp {
-            cpu,
-            observed: Default::default(),
-            uploads: Default::default(),
-            panic_next: Default::default(),
-            fail_next: Default::default(),
-            cleanup_fault: Default::default(),
-            faulted_owner: Default::default(),
-            faulted_buffer: Default::default(),
-        });
+        let ep = ProbeEp::with_cpu(cpu);
         let (mut session, input) = if owned_intermediate {
             let mut graph = Graph::new();
             graph.set_opset_import(String::new(), 24);
@@ -852,15 +829,38 @@ fn arena_owner_ids(
         .map(|row| row.identity)
         .collect()
 }
+fn begin_arena(
+    executor: &mut Executor,
+    funding: &nxrt_ep_api::resources::ResourceFunding,
+    runs: usize,
+) -> Result<HostArenaTicket> {
+    HostArenaTicket::begin(
+        executor.instance_id(),
+        std::slice::from_mut(executor),
+        funding,
+        runs,
+    )
+}
+fn run_arena(
+    executor: &mut Executor,
+    ticket: &HostArenaTicket,
+    inputs: &[(&str, HostTensorRef<'_>)],
+) -> Result<Vec<Tensor>> {
+    ticket.execute(executor.instance_id(), || {
+        executor.run_scoped_host_inputs(inputs)
+    })
+}
+fn finish_arena(executor: &mut Executor, ticket: HostArenaTicket) -> Result<()> {
+    ticket.finish(executor.instance_id(), std::slice::from_mut(executor))
+}
+
 fn run_small_private(session: &mut Executor, ticket: &crate::HostArenaTicket) {
     let source = Tensor::from_f32(&[1], &[7.]).unwrap();
     let inputs = [(
         "input",
         HostTensorRef::new(DataType::Float32, &[1], source.as_bytes()).unwrap(),
     )];
-    let output = session
-        .run_in_temporary_host_arena(ticket, &inputs)
-        .unwrap();
+    let output = run_arena(session, ticket, &inputs).unwrap();
     assert_eq!(output[0].to_vec_f32(), [7.]);
     drop(output);
 }
@@ -881,7 +881,7 @@ fn temporary_host_arena_credit_outlives_actual_state_box_and_success_restores_ex
     let original_ids = arena_owner_ids(&manager);
     let identity = session.buffers[&input].managed_owner().unwrap().identity();
     let pointer = session.buffers[&input].as_ptr();
-    let ticket = session.begin_temporary_host_arena(&funding, 1).unwrap();
+    let ticket = begin_arena(&mut session, &funding, 1).unwrap();
     let credit = books.used(Tier::Host) - baseline;
     assert!(credit >= std::mem::size_of::<super::host_arena::HostArenaOwner>() as u64);
     let events = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -898,7 +898,7 @@ fn temporary_host_arena_credit_outlives_actual_state_box_and_success_restores_ex
         }
     }));
     run_small_private(&mut session, &ticket);
-    session.finish_temporary_host_arena(ticket).unwrap();
+    finish_arena(&mut session, ticket).unwrap();
     assert_eq!(
         *events.lock().unwrap(),
         [
@@ -937,7 +937,7 @@ fn temporary_host_arena_foreign_funding_and_consumed_ticket_preserve_both_real_f
     let before = (a.books.used(Tier::Host), b.books.used(Tier::Host));
     let a_ids = arena_owner_ids(&a.manager);
     let b_ids = arena_owner_ids(&b.manager);
-    let error = match a.session.begin_temporary_host_arena(&b.funding, 1) {
+    let error = match begin_arena(&mut a.session, &b.funding, 1) {
         Ok(_) => panic!("foreign Host funding accepted"),
         Err(error) => error,
     };
@@ -950,12 +950,12 @@ fn temporary_host_arena_foreign_funding_and_consumed_ticket_preserve_both_real_f
     assert_eq!(b.manager.process_used(Tier::Host), before.1);
     assert_eq!(arena_owner_ids(&a.manager), a_ids);
     assert_eq!(arena_owner_ids(&b.manager), b_ids);
-    let ta = a.session.begin_temporary_host_arena(&a.funding, 1).unwrap();
-    let tb = b.session.begin_temporary_host_arena(&b.funding, 1).unwrap();
-    let error = b.session.finish_temporary_host_arena(ta).unwrap_err();
+    let ta = begin_arena(&mut a.session, &a.funding, 1).unwrap();
+    let tb = begin_arena(&mut b.session, &b.funding, 1).unwrap();
+    let error = finish_arena(&mut b.session, ta).unwrap_err();
     assert!(error.to_string().contains("foreign"), "{error}");
     run_small_private(&mut b.session, &tb);
-    b.session.finish_temporary_host_arena(tb).unwrap();
+    finish_arena(&mut b.session, tb).unwrap();
     let source = Tensor::from_f32(&[1], &[7.]).unwrap();
     let inputs = [(
         "input",
@@ -997,6 +997,46 @@ fn temporary_host_arena_foreign_funding_and_consumed_ticket_preserve_both_real_f
     );
 }
 #[test]
+fn region_arena_unwind_closes_the_whole_permit_and_retires_past_a_failed_provider() {
+    let fixture = ManagedArenaFixture::new();
+    let peer = ProbeEp::with_cpu(
+        CpuExecutionProvider::initialized_with_resources(
+            nxrt_ep_cpu::CpuMemoryResources::default()
+                .with_buffer_memory(fixture.memory.clone())
+                .unwrap(),
+        )
+        .unwrap(),
+    );
+    let (second, _) = dynamic_session(peer.clone(), false);
+    let mut regions = [fixture.session, second];
+    let issuer = crate::issue_executor_instance_id().unwrap();
+    let ticket = HostArenaTicket::begin(issuer, &mut regions, &fixture.funding, 2).unwrap();
+    let x = Tensor::from_f32(&[1], &[7.]).unwrap();
+    let inputs = [(
+        "input",
+        HostTensorRef::new(DataType::Float32, &[1], x.as_bytes()).unwrap(),
+    )];
+    peer.panic_next.store(true, Ordering::Relaxed);
+    let result: Result<()> = ticket.execute(issuer, || {
+        for region in &mut regions {
+            let _ = region.run_scoped_host_inputs(&inputs)?;
+        }
+        Ok(())
+    });
+    assert!(result.unwrap_err().to_string().contains("panicked"));
+    assert!(regions.iter().all(|r| !r.in_private_host_arena()));
+    let retry: Result<()> = ticket.execute(issuer, || panic!("failed ticket reopened"));
+    assert!(retry.is_err());
+    fixture.ep.cleanup_fault.store(1, Ordering::Relaxed);
+    let error = ticket.finish(issuer, &mut regions).unwrap_err();
+    assert!(error.to_string().contains("sync failure"), "{error}");
+    assert!(regions[0].ensure_original_host_arena().is_err());
+    regions[1].ensure_original_host_arena().unwrap();
+    let output = regions[1].run_scoped_host_inputs(&inputs).unwrap();
+    assert_eq!(output[0].to_vec_f32(), [7.]);
+}
+
+#[test]
 fn temporary_host_arena_dropped_ticket_keeps_actual_frame_until_session_drop() {
     use nxrt_memory_api::Tier;
     use nxrt_memory_governor::MemoryGovernor;
@@ -1010,7 +1050,7 @@ fn temporary_host_arena_dropped_ticket_keeps_actual_frame_until_session_drop() {
         ..
     } = ManagedArenaFixture::new();
     let original_ids = arena_owner_ids(&manager);
-    let ticket = session.begin_temporary_host_arena(&funding, 1).unwrap();
+    let ticket = begin_arena(&mut session, &funding, 1).unwrap();
     let admitted = books.used(Tier::Host);
     drop(ticket);
     assert_eq!(books.used(Tier::Host), admitted);
@@ -1055,23 +1095,21 @@ fn private_arena_cleanup_failure(mode: usize, expected: &str) {
     ep.cpu
         .copy_to_host(&session.buffers[&input], &mut saved_original_bytes)
         .unwrap();
-    let ticket = session.begin_temporary_host_arena(&funding, 1).unwrap();
+    let ticket = begin_arena(&mut session, &funding, 1).unwrap();
     let credit = books.used(Tier::Host) - baseline;
     let source = Tensor::from_f32(&[1], &[7.]).unwrap();
     let inputs = [(
         "input",
         HostTensorRef::new(DataType::Float32, &[1], source.as_bytes()).unwrap(),
     )];
-    let result = session
-        .run_in_temporary_host_arena(&ticket, &inputs)
-        .unwrap();
+    let result = run_arena(&mut session, &ticket, &inputs).unwrap();
     assert_eq!(result[0].to_vec_f32(), [49.]);
     drop(result);
     let before_finish = books.used(Tier::Host);
     let active_ids = arena_owner_ids(&manager);
     assert!(active_ids.len() > old_ids.len());
     ep.cleanup_fault.store(mode, Ordering::Relaxed);
-    let error = session.finish_temporary_host_arena(ticket).unwrap_err();
+    let error = finish_arena(&mut session, ticket).unwrap_err();
     assert!(error.to_string().contains(expected), "{error}");
     assert_eq!(
         session.buffers[&input].managed_owner().unwrap().identity(),
@@ -1146,7 +1184,7 @@ fn private_arena_cleanup_failure(mode: usize, expected: &str) {
     )];
     assert!(session.run_host_inputs(&inputs).is_err());
     assert!(
-        session.begin_temporary_host_arena(&funding, 1).is_err(),
+        begin_arena(&mut session, &funding, 1).is_err(),
         "failed retirement permanently poisons this generation"
     );
     ep.cleanup_fault.store(0, Ordering::Relaxed);
@@ -1203,7 +1241,7 @@ fn temporary_host_arena_readiness_is_allocation_free_under_real_quota_and_refuse
         (denied_baseline, denied_baseline)
     );
     assert_eq!(arena_owner_ids(&manager), old_ids);
-    let error = match session.begin_temporary_host_arena(&funding, 1) {
+    let error = match begin_arena(&mut session, &funding, 1) {
         Ok(_) => panic!("private arena ignored its actual metadata quota"),
         Err(error) => error,
     };
@@ -1231,9 +1269,9 @@ fn temporary_host_arena_readiness_is_allocation_free_under_real_quota_and_refuse
         (denied_baseline, denied_baseline)
     );
     drop(blocker);
-    let ticket = session.begin_temporary_host_arena(&funding, 1).unwrap();
+    let ticket = begin_arena(&mut session, &funding, 1).unwrap();
     run_small_private(&mut session, &ticket);
-    session.finish_temporary_host_arena(ticket).unwrap();
+    finish_arena(&mut session, ticket).unwrap();
     assert_eq!(
         (books.used(Tier::Host), manager.process_used(Tier::Host)),
         (baseline, baseline)
@@ -1302,7 +1340,7 @@ fn temporary_host_arena_readiness_rejects_actual_overridable_initializer_before_
         error.to_string().contains("overridable or writable"),
         "{error}"
     );
-    let error = match session.begin_temporary_host_arena(&fixture.funding, 1) {
+    let error = match begin_arena(&mut session, &fixture.funding, 1) {
         Ok(_) => panic!("overridable initializer admitted to readonly private arena"),
         Err(error) => error,
     };
@@ -1364,7 +1402,7 @@ fn temporary_host_arena_rejects_runtime_string_owners_without_changing_ordinary_
             && message.contains("ordinary Session"),
         "{message}"
     );
-    let error = match session.begin_temporary_host_arena(&fixture.funding, 1) {
+    let error = match begin_arena(&mut session, &fixture.funding, 1) {
         Ok(_) => {
             panic!("variable-width runtime payload admitted without a complete owner contract")
         }
@@ -1412,16 +1450,7 @@ fn temporary_host_arena_cold_scan_readiness_and_begin_reject_without_new_records
         .unwrap()
         .funding(DeviceKey::HOST)
         .unwrap();
-    let ep = Arc::new(ProbeEp {
-        cpu,
-        observed: Default::default(),
-        uploads: Default::default(),
-        panic_next: Default::default(),
-        fail_next: Default::default(),
-        cleanup_fault: Default::default(),
-        faulted_owner: Default::default(),
-        faulted_buffer: Default::default(),
-    });
+    let ep = ProbeEp::with_cpu(cpu);
     // A real recurrent, single-trip Scan: state_out = state + scan_input.
     // Both parent inputs are authored ports; no initializer or model seed runs.
     let mut body = Graph::new();
@@ -1514,7 +1543,7 @@ fn temporary_host_arena_cold_scan_readiness_and_begin_reject_without_new_records
             .contains("nested/container/shared-element"),
         "{error}"
     );
-    let error = match session.begin_temporary_host_arena(&funding, 1) {
+    let error = match begin_arena(&mut session, &funding, 1) {
         Ok(_) => panic!("cold Scan graph admitted without complete nested-owner isolation"),
         Err(error) => error,
     };
@@ -1649,23 +1678,15 @@ fn temporary_host_arena_accounts_reissued_idle_without_retiring_live_original_ow
         assert_eq!(memory.retained_bytes(), idle_charge);
         let baseline = books.used(Tier::Host);
         assert_eq!(manager.process_used(Tier::Host), baseline);
-        let ticket = session
-            .begin_temporary_host_arena(&funding, if kernel_error { 2 } else { 1 })
-            .unwrap();
-        let output = session
-            .run_in_temporary_host_arena(&ticket, &inputs)
-            .unwrap();
+        let ticket = begin_arena(&mut session, &funding, if kernel_error { 2 } else { 1 }).unwrap();
+        let output = run_arena(&mut session, &ticket, &inputs).unwrap();
         assert_eq!(output[0].to_vec_f32(), [49.]);
         drop(output);
         if kernel_error {
             ep.fail_next.store(true, Ordering::Relaxed);
-            assert!(
-                session
-                    .run_in_temporary_host_arena(&ticket, &inputs)
-                    .is_err()
-            );
+            assert!(run_arena(&mut session, &ticket, &inputs).is_err());
         }
-        session.finish_temporary_host_arena(ticket).unwrap();
+        finish_arena(&mut session, ticket).unwrap();
         for (value, identity, pointer, data) in &live {
             let buffer = &session.buffers[value];
             assert_eq!(buffer.managed_owner().unwrap().identity(), *identity);
@@ -1833,16 +1854,7 @@ fn temporary_host_arena_reads_original_inline_and_mapped_initializers_and_retain
                 .unwrap()
                 .funding(DeviceKey::HOST)
                 .unwrap();
-            let ep = Arc::new(ProbeEp {
-                cpu,
-                observed: Default::default(),
-                uploads: Default::default(),
-                panic_next: Default::default(),
-                fail_next: Default::default(),
-                cleanup_fault: Default::default(),
-                faulted_owner: Default::default(),
-                faulted_buffer: Default::default(),
-            });
+            let ep = ProbeEp::with_cpu(cpu);
             let files = ArenaSourceFiles::new();
             let policy: Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission> =
                 Arc::new(
@@ -1945,19 +1957,19 @@ fn temporary_host_arena_reads_original_inline_and_mapped_initializers_and_retain
             }
             let source_before = arena_external_receipts(&manager);
             let owner_before = arena_owner_ids(&manager);
-            let ticket = session.begin_temporary_host_arena(&funding, 1).unwrap();
+            let ticket = begin_arena(&mut session, &funding, 1).unwrap();
             assert!(session.buffers[&w].is_borrowed());
             assert_eq!(session.buffers[&w].as_ptr() as usize, source_pointer);
             let source = Tensor::from_f32(&[3], &[10., 20., 30.]).unwrap();
-            let output = session
-                .run_in_temporary_host_arena(
-                    &ticket,
-                    &[(
-                        "input",
-                        HostTensorRef::new(DataType::Float32, &[3], source.as_bytes()).unwrap(),
-                    )],
-                )
-                .unwrap();
+            let output = run_arena(
+                &mut session,
+                &ticket,
+                &[(
+                    "input",
+                    HostTensorRef::new(DataType::Float32, &[3], source.as_bytes()).unwrap(),
+                )],
+            )
+            .unwrap();
             assert_eq!(output[0].to_vec_f32(), [12., 17., 34.]);
             assert_eq!(
                 ep.observed.load(Ordering::Relaxed),
@@ -1971,7 +1983,7 @@ fn temporary_host_arena_reads_original_inline_and_mapped_initializers_and_retain
             if sync_failure {
                 ep.cleanup_fault.store(1, Ordering::Relaxed);
             }
-            let result = session.finish_temporary_host_arena(ticket);
+            let result = finish_arena(&mut session, ticket);
             if sync_failure {
                 assert!(result.unwrap_err().to_string().contains("sync failure"));
             } else {
@@ -2057,18 +2069,18 @@ fn temporary_host_arena_returned_tensor_keeps_original_provider_and_payload_cred
     ep.cpu
         .copy_to_host(&session.buffers[&input], &mut original_bytes)
         .unwrap();
-    let ticket = session.begin_temporary_host_arena(&funding, 1).unwrap();
+    let ticket = begin_arena(&mut session, &funding, 1).unwrap();
     let source = Tensor::from_f32(&[1], &[7.]).unwrap();
-    let outputs = session
-        .run_in_temporary_host_arena(
-            &ticket,
-            &[(
-                "input",
-                HostTensorRef::new(DataType::Float32, &[1], source.as_bytes()).unwrap(),
-            )],
-        )
-        .unwrap();
-    session.finish_temporary_host_arena(ticket).unwrap();
+    let outputs = run_arena(
+        &mut session,
+        &ticket,
+        &[(
+            "input",
+            HostTensorRef::new(DataType::Float32, &[1], source.as_bytes()).unwrap(),
+        )],
+    )
+    .unwrap();
+    finish_arena(&mut session, ticket).unwrap();
     assert_eq!(outputs[0].to_vec_f32(), [7.]);
     assert_eq!(session.buffers[&input].as_ptr(), pointer);
     assert_eq!(session.buffer_shapes[&input], [3]);
@@ -2165,7 +2177,7 @@ fn temporary_host_arena_cold_symbolic_begin_has_no_execution_and_first_run_resto
         (books.used(Tier::Host), manager.process_used(Tier::Host)),
         baseline
     );
-    let ticket = session.begin_temporary_host_arena(&funding, 1).unwrap();
+    let ticket = begin_arena(&mut session, &funding, 1).unwrap();
     assert!(session.provider_artifacts.is_initial_unfinalized());
     assert_eq!(
         ep.observed.load(Ordering::Relaxed),
@@ -2175,7 +2187,7 @@ fn temporary_host_arena_cold_symbolic_begin_has_no_execution_and_first_run_resto
     run_small_private(&mut session, &ticket);
     assert_ne!(ep.observed.load(Ordering::Relaxed), 0);
     assert!(!session.provider_artifacts.is_initial_unfinalized());
-    session.finish_temporary_host_arena(ticket).unwrap();
+    finish_arena(&mut session, ticket).unwrap();
     assert_eq!(arena_owner_ids(&manager), old_ids);
     assert_eq!(
         (books.used(Tier::Host), manager.process_used(Tier::Host)),

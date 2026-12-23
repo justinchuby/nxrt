@@ -6,7 +6,7 @@ Successful readiness does not execute a model, allocate an arena, or reserve
 capacity. It is not a guarantee that later admission fits the remaining quota.
 
 `begin_temporary_host_arena(funding, maximum_runs)` reserves a checked metadata
-capacity and returns a non-cloneable, executor-bound `HostArenaTicket`. The
+capacity and returns a non-cloneable, plan-bound `HostArenaTicket`. The
 positive run bound covers temporary kernel variants and their descriptors.
 Original buffers, shapes, views, kernel bindings, cache and workspace containers
 are preserved by ownership moves. Immutable initializer aliases retain their
@@ -22,16 +22,31 @@ execution validation receipt is issued, so the same cold session remains
 retryable and its original input error is preserved. Caller-owned binding
 submissions retain their existing validation protocol.
 
-Only an explicitly synchronous Host provider and known fixed-width tensor
-storage are supported. Packed fixed-width types use their bit width. Variable-
-width runtime tensors, nested/container/shared-element owners, captured or
-parent-borrowed workspaces, writable/default-overridable initializers and
-heterogeneous execution are rejected before arena admission. Ordinary Session
-string execution is unchanged. Immutable `string_initializers` remain attached
-to the original session; this restriction does not mean they are lost.
+Direct and routed execution use the same storage transaction. Each region
+must support synchronous Host execution, fixed-width tensors and the caller's
+actual Host funding authority. Packed types use their bit width. Routed plans
+also require synchronous in-place access to every internal edge. A planned
+transfer, opaque Device call or deferred validation requires ordinary execution.
+Variable-width runtime tensors, nested/container/shared-element owners, captured
+or parent-borrowed workspaces and writable/default-overridable initializers
+remain ineligible. Ordinary string execution is unchanged.
+
+Preparation stages all region owners before exchanging any containers. If the
+last reservation fails, the uninstalled frames drop with their grants. A
+validation fence settles pending work without returning an active reservation
+to the provider pool. Each region parks that reservation with its original
+cache. During replay, the scheduler allocates fresh private intermediate
+buffers even for warmed shared boundaries. Only regions under the same open
+permit can borrow each other's private workspace. Explicitly supplied output
+bindings still belong to the caller and can receive writes. Copies for
+forwarded and repeated outputs use the configured Host allocator or the
+first region's allocator under the same funding authority.
 
 Use `run_in_temporary_host_arena` with the original ticket for each private
-invocation. Returned fresh tensors carry physical-retirement intent through
+invocation. A whole forward consumes one turn, including when using
+`run_in_temporary_host_arena_with_device_bindings`. A validation error,
+kernel failure or panic closes the remaining turns across all regions.
+Returned fresh tensors carry physical-retirement intent through
 their actual original provider owner. This does not mark an old published owner.
 The allocator may reissue a previously idle block with no active borrow. Private
 retirement may physically release such a block and accurately reduce both
@@ -43,10 +58,12 @@ ticket does not steal that data. Failed-transaction baseline assertions must
 first drop all private returned values. This distinction does not change ordinary
 allocation policy or trim the global pool.
 
-Ordinary execution is unavailable while a ticket owns the temporary arena.
+Ordinary execution, warmup and workspace preparation are unavailable
+while a ticket owns the temporary arena.
 `finish_temporary_host_arena` consumes the ticket and restores the original
 containers, then synchronizes, releases temporary backing and waits for original
-provider settlement. All contents and the actual state Box are destroyed before
+provider settlement. Retirement continues through all regions after an error.
+A failed retirement blocks the entire plan before the next writer. All contents and the actual state Box are destroyed before
 the Box-external metadata credit is released. Semantic node, KV and RNG state
 are a separate complete decoder undo responsibility; restore that boundary only
 after finishing the arena, not by reconstructing it from cached shapes.

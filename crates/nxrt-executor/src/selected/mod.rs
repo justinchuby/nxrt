@@ -1056,7 +1056,6 @@ mod routed_program_tests;
 mod host_arena;
 mod scoped_bindings;
 pub use host_arena::HostArenaTicket;
-pub use host_arena::synchronous_host_arena_error;
 pub use scoped_bindings::{
     caller_sized_kv_tail_shapes, scoped_device_binding_error, scoped_host_graph_error,
 };
