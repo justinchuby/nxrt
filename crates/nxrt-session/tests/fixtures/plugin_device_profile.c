@@ -13,6 +13,8 @@ static size_t growth_bytes;
 static size_t growth_fail_fence_at;
 size_t fixture_growth_bytes(void) { return growth_bytes; }
 static size_t staged_compute_calls;
+static size_t deferred_compiles;
+static bool fail_deferred_compile;
 
 size_t fixture_staged_compute_calls(void) { return staged_compute_calls; }
 static size_t resident_calls;
@@ -24,7 +26,7 @@ void fixture_append_stats(size_t *counts) {
     counts[0] = append_allocations;
     counts[1] = append_upload_bytes;
     counts[2] = append_download_bytes;
-    counts[3] = staged_compute_calls;
+    counts[3] = mode == 20 ? deferred_compiles : staged_compute_calls;
 }
 
 size_t fixture_device_stream_creations(void) { return stream_creations; }
@@ -589,6 +591,11 @@ uint8_t nxrt_query_retained_device_v3(const OrtNodeComputeInfo *actual,
 
 static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fused,
                           size_t count, OrtNodeComputeInfo **infos, OrtNode **contexts) {
+    if (mode == 20) {
+        ++deferred_compiles;
+        if (fail_deferred_compile)
+            return api->CreateStatus(ORT_FAIL, "injected Deferred Compile failure");
+    }
     if (mode == 12)
         return api->CreateStatus(ORT_FAIL, "claim-only fixture must not run Compile during discovery");
     if (mode == 16)

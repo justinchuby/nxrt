@@ -3,6 +3,7 @@
 #include "../../../nxrt-ep-api/include/nxrt_ep_extensions.h"
 
 static bool allow_record;
+static uint8_t independent(void) { return 1; }
 
 static uint8_t ordered(const OrtNodeComputeInfo *actual, uintptr_t stream) {
     return mode == 20 && !dynamic_scratch && actual == &info && stream;
@@ -50,17 +51,21 @@ static OrtStatus *governed(const void *memory, const char *name,
                            const OrtApiBase *base, OrtEpFactory **out) {
     dynamic_scratch = name && !strcmp(name, "dynamic");
     allow_record = name && !strcmp(name, "record");
+    fail_deferred_compile = name && !strcmp(name, "fail-compile");
     return nxrt_ep_create_governed_factory_v1(
-        memory, dynamic_scratch || allow_record ? "ordered" : name, base, out);
+        memory, dynamic_scratch || allow_record || fail_deferred_compile ? "ordered" : name, base, out);
 }
 
 int32_t nxrt_ep_query_extensions_v1(NxrtEpExtensionsV1 *out, char *error, size_t capacity) {
     if (out->struct_size != sizeof(*out) || out->version != NXRT_EP_EXTENSIONS_VERSION)
         return -1;
-    out->capabilities = NXRT_EP_EXT_CAP_ORDERED_DEVICE_COMPUTE_V1 |
+    // This image uses immutable ComputeInfos across independent compiles.
+    out->capabilities = NXRT_EP_EXT_CAP_INDEPENDENT_COMPUTE_INFOS_V1 |
+                        NXRT_EP_EXT_CAP_ORDERED_DEVICE_COMPUTE_V1 |
                         NXRT_EP_EXT_CAP_GOVERNED_FACTORY_V1 |
                         NXRT_EP_EXT_CAP_BOUND_DEVICE_GRAPH_V1;
     out->query_bound_device_graph_api = deferred_api;
+    out->independent_compute_infos = independent;
     out->ordered_device_compute = ordered;
     out->create_governed_factory = governed;
     return 0;

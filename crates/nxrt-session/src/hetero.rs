@@ -1025,6 +1025,7 @@ impl crate::InferenceSession {
                 None,
                 crate::PreparationOptions::DISABLED,
                 false,
+                DeviceCoverPolicy::SuppliedHostCompiler,
             )?
         };
         execution
@@ -1038,6 +1039,13 @@ impl crate::InferenceSession {
     ) -> Result<Self> {
         crate::session_plan::SessionPlan::mixed(execution, host).map(Self::from_region_plan)
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DeviceCoverPolicy {
+    WholeDevice,
+    SuppliedHostCompiler,
+    AllowHostCompilerFork,
 }
 
 impl HeterogeneousExecutor {
@@ -1055,6 +1063,7 @@ impl HeterogeneousExecutor {
         model_path: Option<&Path>,
         preparation: crate::PreparationOptions,
         log_growing_symbols: bool,
+        policy: DeviceCoverPolicy,
     ) -> Result<Option<Self>> {
         let plugin = device
             .as_any()
@@ -1062,7 +1071,8 @@ impl HeterogeneousExecutor {
             .ok_or_else(|| SessionError::Internal(format!(
                 "provider '{}' is not a Native Device plugin; select a compatible governed plugin", device.name(),
             )))?;
-        let (providers, device_id) = Self::device_cover_providers(host, device.clone(), plugin)?;
+        let (mut providers, device_id) =
+            Self::device_cover_providers(host, device.clone(), plugin)?;
         match validate_region_source(graph, &providers, limits)
             .and_then(|()| validate_execution_subset(graph))
         {
@@ -1074,62 +1084,39 @@ impl HeterogeneousExecutor {
             Err(error) => return Err(error),
         }
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
-        let offers = plugin.automatic_device_offers(graph, &resolver, model_path)?;
-        let occupied: HashSet<_> = offers
-            .iter()
-            .flat_map(|offer| offer.claim().node_ids.iter().copied())
-            .collect();
-        if occupied.is_empty() {
-            return Ok(None);
-        }
-        let partitions = if occupied.len() == graph.num_nodes() {
-            // The admitted Device regions already cover the whole graph.
-            // Preserve them without querying or compiling any Host region.
-            Vec::new()
-        } else {
-            require_host_region_compiler(&providers[0])?;
-            let retained: Vec<_> = offers
-                .iter()
-                .map(|offer| offer.claim().node_ids.as_slice())
-                .collect();
-            let host_offers = SourceRegionClaim::query_with_retained_regions(
-                providers[0].provider.as_ref(),
-                graph,
-                &resolver,
-                model_path,
-                &retained,
-            )?;
-            let cache = source_view_cache(graph)?;
-            let view = nxrt_ir::GraphView::new(graph, &cache);
-            let ports = OrtGraphView::new(&view);
-            let host_offers: Vec<_> = host_offers
-                .into_iter()
-                .filter(|offer| ports.exact_source_ports(offer))
-                .collect();
-            let retained: Vec<_> = offers
-                .iter()
-                .map(|offer| partition_from_offer(&providers[1], offer.claim().clone()))
-                .collect();
-            let selected = select_host_offers(
-                &ports,
-                &retained,
-                &occupied,
-                &host_offers,
-                Some((graph, &providers[0])),
-            )?;
-            if occupied.len()
-                + selected
-                    .iter()
-                    .map(|claim| claim.node_ids.len())
-                    .sum::<usize>()
-                != graph.num_nodes()
-            {
-                return Ok(None);
+        use crate::plugin_provider::DeviceOffers;
+        let (offers, partitions) = match plugin
+            .automatic_device_offers(graph, &resolver, model_path, policy)?
+        {
+            DeviceOffers::Whole(offer) => (vec![offer], Vec::new()),
+            DeviceOffers::Cuts {
+                offers,
+                whole_decline,
+            } => {
+                let Some(partitions) = Self::complete_device_cuts(
+                    graph,
+                    weights,
+                    &mut providers,
+                    &offers,
+                    limits,
+                    model_path,
+                    policy,
+                )?
+                else {
+                    if matches!(policy, DeviceCoverPolicy::SuppliedHostCompiler) {
+                        return Ok(None);
+                    }
+                    return Err(SessionError::Optimize(
+                        nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
+                            provider: plugin.name().to_owned(),
+                            reason: format!(
+                                "{whole_decline}. No permitted region cover was found. Select a provider that covers the graph or configure a compatible Host compiler"
+                            ),
+                        },
+                    ));
+                };
+                (offers, partitions)
             }
-            selected
-                .into_iter()
-                .map(|claim| compiled_host_partition(&providers[0], claim.clone(), None))
-                .collect()
         };
         // SAFETY: the caller certifies repeated Compile on this exact provider.
         unsafe {
@@ -1148,6 +1135,90 @@ impl HeterogeneousExecutor {
             )
         }
         .map(Some)
+    }
+
+    /// Complete disjoint Device cuts with Host claims only where needed.
+    /// An empty Host list is a valid cover. None means the source is uncovered.
+    fn complete_device_cuts(
+        graph: &Graph,
+        weights: &Arc<WeightStore>,
+        providers: &mut [ProviderPlacement; 2],
+        offers: &[crate::plugin_interop::StrictDeviceRegionOffer<'_>],
+        limits: &OnnxLoadLimits,
+        model_path: Option<&Path>,
+        policy: DeviceCoverPolicy,
+    ) -> Result<Option<Vec<Partition>>> {
+        let occupied: HashSet<_> = offers
+            .iter()
+            .flat_map(|offer| offer.claim().node_ids.iter().copied())
+            .collect();
+        if occupied.is_empty() {
+            return Ok(None);
+        }
+        if occupied.len() == graph.num_nodes() {
+            return Ok(Some(Vec::new()));
+        }
+        match policy {
+            DeviceCoverPolicy::WholeDevice => return Ok(None),
+            DeviceCoverPolicy::SuppliedHostCompiler => {}
+            DeviceCoverPolicy::AllowHostCompilerFork => {
+                let Some(compiler) = crate::session_build::compiled_host_fallback(
+                    &providers[0].provider,
+                    weights,
+                    limits,
+                )?
+                else {
+                    return Ok(None);
+                };
+                providers[0].provider = compiler;
+            }
+        }
+        let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+        require_host_region_compiler(&providers[0])?;
+        let retained: Vec<_> = offers
+            .iter()
+            .map(|offer| offer.claim().node_ids.as_slice())
+            .collect();
+        let host_offers = SourceRegionClaim::query_with_retained_regions(
+            providers[0].provider.as_ref(),
+            graph,
+            &resolver,
+            model_path,
+            &retained,
+        )?;
+        let cache = source_view_cache(graph)?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let ports = OrtGraphView::new(&view);
+        let host_offers: Vec<_> = host_offers
+            .into_iter()
+            .filter(|offer| ports.exact_source_ports(offer))
+            .collect();
+        let retained: Vec<_> = offers
+            .iter()
+            .map(|offer| partition_from_offer(&providers[1], offer.claim().clone()))
+            .collect();
+        let selected = select_host_offers(
+            &ports,
+            &retained,
+            &occupied,
+            &host_offers,
+            Some((graph, &providers[0])),
+        )?;
+        if occupied.len()
+            + selected
+                .iter()
+                .map(|claim| claim.node_ids.len())
+                .sum::<usize>()
+            != graph.num_nodes()
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            selected
+                .into_iter()
+                .map(|claim| compiled_host_partition(&providers[0], claim.clone(), None))
+                .collect(),
+        ))
     }
 
     #[allow(
