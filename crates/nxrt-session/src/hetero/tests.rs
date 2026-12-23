@@ -1553,6 +1553,122 @@ fn exclusive_host_placement_checks_pins_before_trying_an_incomplete_cover() {
 }
 
 #[test]
+fn fully_pinned_mixed_host_placement_uses_closed_offers_and_prices_the_real_copy() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let nodes = graph.topological_order().unwrap();
+    let offered = |id, bytes| {
+        let node = graph.node(id);
+        SourceRegionClaim {
+            node_ids: vec![id],
+            input_values: node.input_values().collect(),
+            output_values: node.output_values().collect(),
+            lowered_work: Some(Arc::from([KernelStructure::from_bytes(bytes)
+                .with_flops(0)
+                .with_launch_count(0)])),
+        }
+    };
+    let neg = offered(nodes[0], 123);
+    let relu = offered(nodes[1], 57);
+    let whole = SourceRegionClaim {
+        node_ids: nodes.clone(),
+        input_values: graph.inputs().to_vec(),
+        output_values: graph.outputs().to_vec(),
+        lowered_work: None,
+    };
+    let mut profile = DeviceProfile::new("calibrated Host memory");
+    profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+    let mut model = PlacementCostModel::new();
+    model.set_device_profile(DeviceKey::cpu(), profile);
+    model.set_transfer_profile(
+        DeviceKey::cpu(),
+        DeviceKey::cpu(),
+        TransferProfile {
+            latency_base: Some(Duration::from_micros(3)),
+            pageable_bandwidth: Some(1.0e6),
+            ..Default::default()
+        },
+    );
+    let enabled = crate::session_build::hetero_placement_env_enabled(true);
+    for complete in [true, false] {
+        let compiled = complete && enabled;
+        let provider = |op, offers| {
+            let mut provider = AcceleratorEp::new(if compiled { vec![] } else { vec![op] });
+            provider.device = DeviceId::cpu();
+            provider.host_model_paths = Some(ModelPathLog::default());
+            provider.host_offers = Some(offers);
+            provider.return_host_artifact = true;
+            Arc::new(provider)
+        };
+        let unused = provider("Relu", vec![whole.clone()]);
+        let first = provider("Neg", vec![whole.clone(), neg.clone()]);
+        let second = provider("Relu", if complete { vec![relu.clone()] } else { vec![] });
+        let control = PlacementControl::new()
+            .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(1))
+            .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(2));
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(unused.clone())
+                    .then(first.clone())
+                    .then(second.clone()),
+            )
+            .option("optimization", "none")
+            .placement_cost_model(model.clone())
+            .placement_control(control)
+            .build()
+            .unwrap();
+        let saved = session.placement_plan().unwrap();
+        assert_eq!(saved.heterogeneous.is_compiled_host_cover(), compiled);
+        assert_eq!(saved.heterogeneous.node_placement[&nodes[0]], EpId(1));
+        assert_eq!(saved.heterogeneous.node_placement[&nodes[1]], EpId(2));
+        assert_eq!(saved.heterogeneous.transfers.len(), 1);
+        assert!(
+            unused
+                .host_model_paths
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        if compiled {
+            assert_eq!(
+                first.compiled_host_claims.lock().unwrap().as_slice(),
+                std::slice::from_ref(&neg)
+            );
+            assert_eq!(
+                second.compiled_host_claims.lock().unwrap().as_slice(),
+                std::slice::from_ref(&relu)
+            );
+            assert_eq!(
+                saved.partitions[1].estimated_transfer_in_cost,
+                Some(PlacementCost::estimate(Duration::from_micros(19), 16))
+            );
+            assert_eq!(saved.total_estimated_time, Some(Duration::from_micros(199)));
+            assert!(saved.has_lower_bound_estimates);
+        } else {
+            assert!(first.compiled_host_claims.lock().unwrap().is_empty());
+            assert!(second.compiled_host_claims.lock().unwrap().is_empty());
+            assert_eq!(
+                first
+                    .host_model_paths
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .len(),
+                usize::from(enabled),
+            );
+        }
+        let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [1., 0., 3., 0.]
+        );
+    }
+}
+
+#[test]
 fn exclusive_host_placement_preserves_export_and_reports_selected_compile_failure() {
     let graph = build_chain(&["Relu"]);
     for handles_ep_context in [true, false] {

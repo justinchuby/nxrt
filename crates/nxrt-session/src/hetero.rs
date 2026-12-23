@@ -1756,6 +1756,10 @@ impl SelectedHostCover {
         &self.cost
     }
 
+    pub(crate) fn into_costed_plan(self) -> (HeterogeneousPlan, LoweredCoverCost) {
+        (self.plan, self.cost)
+    }
+
     /// Compile the selected offers once into a reusable Native session.
     /// The caller has already admitted the cover's resources. The compiled
     /// regions keep their original source ports and discovery's rewrite policy.
@@ -1858,10 +1862,36 @@ impl HostRegionOffers {
         graph: &Graph,
         weights: Arc<WeightStore>,
         model_path: Option<&Path>,
+        candidates: Vec<EpCandidate>,
+        limits: &OnnxLoadLimits,
+        control: PlacementControl,
+        preparation: crate::PreparationOptions,
+    ) -> Result<Self> {
+        Self::query_for_providers(
+            Arc::new(graph.clone()),
+            weights,
+            model_path,
+            candidates,
+            limits,
+            control,
+            preparation,
+            |_| true,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Discovery binds source, candidates, and preparation; a fixed assignment can omit providers that own no nodes"
+    )]
+    pub(crate) fn query_for_providers(
+        source: Arc<Graph>,
+        weights: Arc<WeightStore>,
+        model_path: Option<&Path>,
         mut candidates: Vec<EpCandidate>,
         limits: &OnnxLoadLimits,
         control: PlacementControl,
         preparation: crate::PreparationOptions,
+        query_provider: impl Fn(EpId) -> bool,
     ) -> Result<Self> {
         validate_host_offer_path(model_path)?;
         let providers: Vec<_> = candidates
@@ -1871,8 +1901,7 @@ impl HostRegionOffers {
                 provider: candidate.provider.clone(),
             })
             .collect();
-        validate_source_for_host_regions(graph, &providers, limits)?;
-        let source = Arc::new(graph.clone());
+        validate_source_for_host_regions(&source, &providers, limits)?;
         let planner = PlacementPlanner::new(candidates.clone()).with_control(control);
         let constraints = planner.host_cover_constraints(&source)?;
         let cache = source_view_cache(&source)?;
@@ -1888,7 +1917,9 @@ impl HostRegionOffers {
         let mut preferred = Vec::<Partition>::new();
         let mut occupied = HashSet::new();
         for (mut provider, candidate) in providers.into_iter().zip(&mut candidates) {
-            if constraints.region_violation(provider.ep, &[]).is_some() {
+            if !query_provider(provider.ep)
+                || constraints.region_violation(provider.ep, &[]).is_some()
+            {
                 continue;
             }
             if provider.provider.device_id().is_host_accessible()
@@ -2080,12 +2111,22 @@ impl HostRegionOffers {
         model: PlacementCostModel,
         control: PlacementControl,
         allow_split: bool,
-        mut admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
+        admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
     ) -> Result<SelectedHostCover> {
         let planner = PlacementPlanner::new(self.candidates.clone())
             .with_cost_model(model)
             .with_control(control);
         let constraints = planner.host_cover_constraints(&self.source)?;
+        self.search_with_constraints(&planner, &constraints, allow_split, admit_resources)
+    }
+
+    pub(crate) fn search_with_constraints(
+        &self,
+        planner: &PlacementPlanner,
+        constraints: &crate::placement::HostCoverConstraints<'_>,
+        allow_split: bool,
+        mut admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
+    ) -> Result<SelectedHostCover> {
         let cache = source_view_cache(&self.source)?;
         let view = nxrt_ir::GraphView::new(&self.source, &cache);
         let ports = OrtGraphView::new(&view);
@@ -2173,7 +2214,7 @@ impl HostRegionOffers {
                     Err(error) => return Err(error),
                 };
                 if admit_resources(&candidate)? {
-                    self.consider_cover(&planner, &mut best, candidate)?;
+                    self.consider_cover(planner, &mut best, candidate)?;
                 }
                 // An unpriced or lower-bound winner can never be displaced.
                 Ok(best

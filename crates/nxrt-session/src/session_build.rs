@@ -501,8 +501,10 @@ fn build_ordered_with_policy(
                 },
             );
         }
-        let effective_graph = plan.legalized_graph.as_deref().unwrap_or(&graph);
-        crate::hetero::validate_execution_subset(effective_graph)?;
+        if !plan.is_compiled_host_cover() {
+            let effective_graph = plan.legalized_graph.as_deref().unwrap_or(&graph);
+            crate::hetero::validate_execution_subset(effective_graph)?;
+        }
         let cpu = match slots
             .iter()
             .find(|s| s.provider.device_type() == DeviceType::Cpu)
