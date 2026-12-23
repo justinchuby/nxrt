@@ -95,6 +95,9 @@ pub(super) fn build_with_placement(
         validate_cpu_fallback(fallback.as_ref())?;
     }
     prepare_execution(&mut graph)?;
+    if ep.requires_exclusive_graph_claim() {
+        return build_exclusive(graph, weights, ep, environment);
+    }
     if let Some(exec) = try_build(&graph, &weights, &ep, &mut environment)? {
         if let Some(scope) = &environment.selected.node_state_scope {
             scope.mark_mixed_placement()?;
@@ -107,6 +110,149 @@ pub(super) fn build_with_placement(
     } = environment;
     build_selected_for_session(graph, weights, ep, placement_mode, selected)
         .map(SessionPlan::Selected)
+}
+
+fn certified_device_settings(
+    graph: &Graph,
+    ep: &dyn ExecutionProvider,
+    environment: &SessionBuildEnvironment,
+) -> Result<Option<(Arc<dyn ExecutionProvider>, usize)>> {
+    let mode = environment.placement_mode;
+    let selected = &environment.selected;
+    if mode.require_cuda
+        || !mode.hetero_enabled
+        || mode.ordered_probe
+        || mode.preserve_single_opset
+        || selected.node_state_scope.is_some()
+        || selected.execution_resources.is_some()
+        || selected.shared_weights.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(plugin) = ep
+        .as_any()
+        .and_then(|provider| provider.downcast_ref::<crate::PluginExecutionProvider>())
+    else {
+        return Ok(None);
+    };
+    let Some(scratch_bytes) = plugin.certified_mixed_device_scratch_bytes()? else {
+        return Ok(None);
+    };
+    if graph
+        .nodes()
+        .values()
+        .any(|node| node.has_runtime_artifact())
+        || nxrt_executor::contains_model_function_calls(graph)
+    {
+        return Ok(None);
+    }
+    match crate::hetero::validate_execution_subset(graph) {
+        Ok(()) => {}
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
+            tracing::trace!(%placement_summary, "keeping strict Device placement for this source graph");
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    }
+    let cpu = plugin.host_context();
+    if !cpu.device_id().is_host_accessible()
+        || selected
+            .fallback_ep
+            .as_ref()
+            .is_some_and(|configured| !Arc::ptr_eq(configured, cpu))
+        || (cpu.host_region_compiler().is_none()
+            && cpu
+                .as_any()
+                .and_then(|provider| provider.downcast_ref::<nxrt_ep_cpu::CpuExecutionProvider>())
+                .is_none())
+    {
+        tracing::trace!(
+            provider = ep.name(),
+            "declining mixed Device placement without the configured Host compilation context"
+        );
+        return Ok(None);
+    }
+    Ok(Some((Arc::clone(cpu), scratch_bytes)))
+}
+
+fn build_exclusive(
+    graph: Graph,
+    weights: Arc<WeightStore>,
+    ep: Arc<dyn ExecutionProvider>,
+    environment: SessionBuildEnvironment,
+) -> Result<SessionPlan> {
+    let Some((cpu, scratch_bytes)) = certified_device_settings(&graph, ep.as_ref(), &environment)?
+    else {
+        return build_selected_for_session(
+            graph,
+            weights,
+            ep,
+            environment.placement_mode,
+            environment.selected,
+        )
+        .map(SessionPlan::Selected);
+    };
+    let mode = environment.placement_mode;
+    let selected = environment.selected;
+    let limits = selected.load_limits;
+    let model_path = selected.model_path.clone();
+    // Let the ordinary path prepare and try the full program first. Only a
+    // typed coverage decline authorizes retrying the original source regions.
+    let decline = match build_selected_for_session(
+        graph.clone(),
+        weights.clone(),
+        ep.clone(),
+        mode,
+        selected,
+    ) {
+        Ok(exec) => return Ok(SessionPlan::Selected(exec)),
+        Err(
+            decline @ SessionError::Optimize(
+                nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. },
+            ),
+        ) => decline,
+        Err(error) => return Err(error),
+    };
+    let compiler = if cpu.host_region_compiler().is_some() {
+        Arc::clone(&cpu)
+    } else {
+        let native = cpu
+            .as_any()
+            .and_then(|provider| provider.downcast_ref::<nxrt_ep_cpu::CpuExecutionProvider>())
+            .ok_or_else(|| SessionError::Internal(format!(
+                "provider '{}' lost its native CPU compilation context; keep the exact provider while building the mixed cover", cpu.name(),
+            )))?;
+        native.fork_with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+            weights.clone(),
+            limits,
+        )))?
+    };
+    // SAFETY: admission queried the pinned image of this exact governed
+    // registration for independent Compile batches.
+    let cover = unsafe {
+        SelectedDeviceCover::build_automatic_for_session(
+            &graph,
+            &weights,
+            compiler,
+            ep,
+            scratch_bytes,
+            &limits,
+            model_path.as_deref(),
+            mode.preparation,
+            mode.log_growing_symbols,
+        )?
+    };
+    let Some(cover) = cover else {
+        return Err(decline);
+    };
+    with_scaffold(
+        cover.into_executor(),
+        &weights,
+        &cpu,
+        None,
+        mode.log_growing_symbols,
+        &limits,
+    )
 }
 
 fn automatic_host_fallback(
@@ -161,9 +307,6 @@ fn try_build(
     if require_cuda {
         return Ok(None);
     }
-    if ep.requires_exclusive_graph_claim() {
-        return try_build_certified_device(graph, weights, ep, environment);
-    }
     let host_fallback = automatic_host_fallback(graph, ep.as_ref(), environment);
     let discover_host = host_fallback.is_some();
     if ep.device_type() == DeviceType::Cpu && !discover_host {
@@ -182,103 +325,6 @@ fn try_build(
             }
             Err(error) => return Err(error),
         }
-    }
-
-    fn try_build_certified_device(
-        graph: &Graph,
-        weights: &Arc<WeightStore>,
-        ep: &Arc<dyn ExecutionProvider>,
-        environment: &SessionBuildEnvironment,
-    ) -> Result<Option<SessionPlan>> {
-        let mode = environment.placement_mode;
-        let selected = &environment.selected;
-        if !mode.hetero_enabled
-            || mode.ordered_probe
-            || mode.preserve_single_opset
-            || selected.node_state_scope.is_some()
-            || selected.execution_resources.is_some()
-            || selected.shared_weights.is_some()
-            || graph
-                .nodes()
-                .values()
-                .any(|node| node.has_runtime_artifact())
-            || nxrt_executor::contains_model_function_calls(graph)
-            || nxrt_loader::ep_context_nodes(graph).next().is_some()
-        {
-            return Ok(None);
-        }
-        let Some(plugin) = ep
-            .as_any()
-            .and_then(|provider| provider.downcast_ref::<crate::PluginExecutionProvider>())
-        else {
-            return Ok(None);
-        };
-        let Some(scratch_bytes) = plugin.mixed_device_scratch_bytes() else {
-            return Ok(None);
-        };
-        let cpu = plugin.host_context();
-        if !cpu.device_id().is_host_accessible() {
-            tracing::trace!(
-                provider = cpu.name(),
-                "declining mixed Device placement without a Host-accessible CPU context"
-            );
-            return Ok(None);
-        }
-        if selected
-            .fallback_ep
-            .as_ref()
-            .is_some_and(|configured| !Arc::ptr_eq(configured, cpu))
-        {
-            tracing::trace!(
-                provider = ep.name(),
-                "declining mixed Device placement with a different configured CPU context"
-            );
-            return Ok(None);
-        }
-        let limits = &selected.load_limits;
-        let compiler = if cpu.host_region_compiler().is_some() {
-            Arc::clone(cpu)
-        } else if let Some(native) = cpu
-            .as_any()
-            .and_then(|provider| provider.downcast_ref::<nxrt_ep_cpu::CpuExecutionProvider>())
-        {
-            native.fork_with_host_region_compiler(Arc::new(
-                nxrt_executor::NativeGraphCompiler::new(weights.clone(), *limits),
-            ))?
-        } else {
-            tracing::trace!(
-                provider = cpu.name(),
-                "declining mixed Device placement without a Host region compiler"
-            );
-            return Ok(None);
-        };
-        // SAFETY: the private scratch-budget field is set only after querying
-        // the exact provider's pinned image for independent Compile batches.
-        let cover = unsafe {
-            SelectedDeviceCover::build_automatic_for_session(
-                graph,
-                weights,
-                compiler,
-                ep.clone(),
-                scratch_bytes,
-                limits,
-                selected.model_path.as_deref(),
-                mode.preparation,
-                mode.log_growing_symbols,
-            )?
-        };
-        cover
-            .map(|cover| {
-                with_scaffold(
-                    cover.into_executor(),
-                    weights,
-                    cpu,
-                    None,
-                    mode.log_growing_symbols,
-                    limits,
-                )
-            })
-            .transpose()
     }
 
     let cpu = match host_fallback {

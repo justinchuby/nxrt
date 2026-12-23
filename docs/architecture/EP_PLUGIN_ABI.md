@@ -262,6 +262,11 @@ allowance, not permission to fall back to an all-CPU graph. Without a
 complete mixed cover, ordinary strict selection still
 applies. The Host regions share the plugin's configured CPU context; a separate
 caller fallback or advanced resource configuration keeps the original path.
+The built-in governed CUDA selector requests this placement by default and
+uses the existing Device memory envelope as the maximum scratch allowance for
+one region. A plugin that does not advertise the guarantee remains strict. The
+session tries the ordinary whole-provider build first and searches the original
+source for a mixed cover only on a coverage decline, never after failed Compile.
 Heterogeneous placement must be enabled. Ordinary `run` opens its thread-local
 Device stream before any region executes; explicit execution lanes may retain a
 stream across calls. Neither path authorizes mixed device-graph capture.
