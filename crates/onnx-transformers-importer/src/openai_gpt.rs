@@ -1,6 +1,6 @@
 use crate::{
+    affine_decoder::{AffineDecoder, GPT_ROLES, NormPlacement, Position},
     config::declared_dtype,
-    gpt_decoder::{GptDecoder, NormPlacement, Position},
     resolver::PreparedDecoder,
 };
 use anyhow::{Context, Result, ensure};
@@ -125,7 +125,7 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedDecoder> {
         ),
     };
     let dtype = declared_dtype(c.dtype.as_deref(), c.torch_dtype.as_deref())?;
-    GptDecoder {
+    AffineDecoder {
         family: "OpenAI GPT",
         hidden: c.n_embd,
         heads: c.n_head,
@@ -137,7 +137,8 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedDecoder> {
         epsilon,
         activation,
         tied: c.tie_word_embeddings.unwrap_or(true),
-        head_bias: false,
+        head_bias: None,
+        roles: GPT_ROLES,
         token_embedding: "tokens_embed.weight",
         position: Position::Learned {
             weight: "positions_embed.weight",

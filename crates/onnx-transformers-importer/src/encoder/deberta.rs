@@ -1,6 +1,6 @@
 use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
-    absolute::{hidden_states_head, omit_position_ids, qualified},
+    absolute::{hidden_states_head, qualified},
     checkpoint_head,
     classification::{ClassifierRoles, span_prediction, task_labels, token_classifier},
     masked_lm::{BERT_HEAD, MaskedLmGeometry, MaskedLmRoles},
@@ -371,8 +371,7 @@ fn prepare(bytes: &[u8], task: EncoderTask, family: Family) -> Result<PreparedEn
                 )
             })
             .transpose()?;
-        omit_position_ids(
-            &mut roles,
+        roles.omit_position_ids(
             source,
             &key("embeddings.position_ids"),
             c.max_position_embeddings,
