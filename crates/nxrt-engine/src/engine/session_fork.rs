@@ -186,7 +186,7 @@ enum PreparedSessionFork {
 impl PreparedSessionFork {
     fn origin(&self) -> SessionForkOrigin {
         match self {
-            Self::Native(prepared) => prepared.origin,
+            Self::Native(prepared) => prepared.version.origin,
             Self::Workflow(prepared) => prepared.origin,
         }
     }

@@ -4,9 +4,7 @@ use super::*;
 use crate::engine::model::{NativeRetainedExecution, NativeSessionCommitVersion};
 
 pub(super) struct PreparedNativeFork {
-    pub(super) origin: SessionForkOrigin,
-    source_generation: u64,
-    source_version: NativeSessionCommitVersion,
+    pub(super) version: NativeSessionVersion,
     tokens: TokenIds,
     boundary: NativeRetainedExecution,
 }
@@ -59,8 +57,7 @@ impl Engine {
         })?;
         let tokens = logical.tokens.clone();
         let ngram = logical.ngram_checkpoint.clone();
-        let source_generation = logical.generation;
-        let source_version = logical.commit_version;
+        let version = NativeSessionVersion::capture(self.session_fork_origin, source, logical);
         let native = self.native_session.as_mut().ok_or_else(|| {
             snapshot_error(source, "Native decoder is absent; reload this engine")
         })?;
@@ -75,7 +72,7 @@ impl Engine {
             native
                 .ensure_logical_state_owner(crate::native_decode::NativeLogicalStateIdentity {
                     session_id: source,
-                    generation: source_generation,
+                    generation: version.epoch,
                 })
                 .map_err(|error| {
                     snapshot_error(
@@ -126,7 +123,9 @@ impl Engine {
                     )
                 })?;
             retained.clone()
-        } else if tokens.is_empty() && source_version == NativeSessionCommitVersion::initial() {
+        } else if tokens.is_empty()
+            && logical.commit_version == NativeSessionCommitVersion::initial()
+        {
             // This generation has never committed a physical turn. Its declared
             // initial codec states are the actual initial boundary, not a replay.
             let state = native.empty_past_snapshot().map_err(|error| {
@@ -163,10 +162,7 @@ impl Engine {
                 snapshot_error(source, format!("validate complete Host cut: {error:#}"))
             })?;
         Ok(crate::engine::NativeSessionCheckpoint {
-            origin: self.session_fork_origin,
-            source,
-            epoch: source_generation,
-            revision: source_version,
+            version,
             tokens,
             boundary: super::super::native_session_snapshot::NativeCheckpointBoundary::Host(
                 boundary,
@@ -188,9 +184,7 @@ impl Engine {
         let has_fixed_state = native.has_recurrent_state();
         let has_kv = native.kv_layer_count() > 0;
         let crate::engine::NativeSessionCheckpoint {
-            origin,
-            epoch: source_generation,
-            revision: source_version,
+            version,
             tokens,
             boundary,
             ..
@@ -291,9 +285,7 @@ impl Engine {
             position,
             participants,
             prepared: PreparedSessionFork::Native(PreparedNativeFork {
-                origin,
-                source_generation,
-                source_version,
+                version,
                 tokens,
                 boundary,
             }),
@@ -311,8 +303,8 @@ impl Engine {
             .get(&source)
             .ok_or(SessionForkError::SessionNotFound { session: source })?;
         if state.poison.is_some()
-            || state.generation != prepared.source_generation
-            || state.commit_version != prepared.source_version
+            || NativeSessionVersion::capture(self.session_fork_origin, source, state)
+                != prepared.version
             || state.tokens.as_slice() != prepared.tokens.as_slice()
         {
             return Err(SessionForkError::StalePlan { session: source, position: position.get(), reason: "the source semantic commit/reset generation changed or became poisoned; token equality cannot stand in for its executable state version".into() });

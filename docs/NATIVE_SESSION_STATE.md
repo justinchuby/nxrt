@@ -27,6 +27,41 @@ requests and internal cached prompts already carry complete histories. The serve
 selects Full at its rendered-generation boundary. Authored workflow input/state
 semantics remain defined by their metadata.
 
+### Returning to a session after other work
+
+When a caller releases the engine to wait for a result, another writer may
+replace the conversation at exactly the same length. Record a version while
+still holding the engine that committed the last output. The lightweight
+stamp contains the engine origin, session ID, reset generation and semantic
+commit revision. It holds no KV, token history, scratch or execution slot.
+
+```rust,ignore
+let base = engine.native_session_version(session)?;
+// Release the engine while the caller obtains the next complete token span.
+let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(new_tokens));
+request.options.session_prompt_mode = SessionPromptMode::Append;
+let result = engine.generate_native_delta(base, request)?;
+let next = engine.native_session_version(session)?;
+```
+
+The stamp selects the named Native decoder session. The exclusive engine
+borrow covers comparison through publication. A closed, evicted, foreign
+or superseded base returns a downcastable `NativeDeltaConflict` before
+admission. Reconcile against the current history before retrying. Simply
+substituting a fresh stamp could attach a late result to the wrong turn.
+Reset, a real rewind and restoring even identical contents invalidate the
+base. Aborting a turn with successful rollback or committing a different
+session leaves it valid. A checkpoint exposes the version at capture via
+`version()` and separately retains data for restoration.
+
+Use this buffered API only for an exact extension. Rendering, tokenizer
+boundaries, special tokens and conditioning must preserve the committed
+prefix. Use a full request after edits or when a boundary is ambiguous.
+Tool reconciliation and durable result delivery stay with the caller.
+See the [100-turn trace](validation/state-kv/delta.md) for measured work.
+
+### Replacing or restoring a history
+
 Full replacement belongs to the generation transaction: failure or cancellation
 restores the previous committed session. Reuse requires the backend's actual
 materialized state and rewind capability. Non-addressable recurrent state can

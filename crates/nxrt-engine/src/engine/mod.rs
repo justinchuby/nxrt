@@ -81,6 +81,8 @@ mod native_portable;
 pub(crate) mod native_proposer;
 mod native_proposer_state;
 mod native_session_snapshot;
+mod native_version;
+pub use native_version::{NativeDeltaConflict, NativeSessionVersion};
 mod token_history;
 pub(crate) use crate::TokenIds;
 mod native_slot;
