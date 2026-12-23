@@ -140,6 +140,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     layoutlm::REGISTRATION,
     levit::REGISTRATION,
     longformer::REGISTRATION,
+    bart::MBART_REGISTRATION,
     FamilyRegistration::new("megatron-bert").with_encoder(bert::prepare_megatron, true),
     FamilyRegistration::new("mobilenet_v2").with_vision(mobilenet::prepare),
     mobilevit::REGISTRATION,

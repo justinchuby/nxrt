@@ -482,8 +482,11 @@ validation before dispatch.
 
 ## Encoder-decoder generation
 
-`import_bart_checkpoint` imports tied `BartForConditionalGeneration` Float32
-checkpoints as an encoder and cached decoder. Pass the original encoder
+`import_bart_checkpoint` imports tied `BartForConditionalGeneration` and
+`MBartForConditionalGeneration` Float32 checkpoints as an encoder and cached
+decoder. mBART retains pre-residual and final stack normalization; if its
+config does not specify a decoder start token, the caller supplies the
+appropriate start sequence. Pass the original encoder
 attention mask alongside its hidden states. The target mask spans the cached
 prefix and new tokens; the decoder exposes typed self-attention K/V feedback
 and emits logits only for the new tokens. Cross-attention reads the encoder

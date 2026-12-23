@@ -1,4 +1,4 @@
-//! Post-normalized encoder and cached decoder with learned absolute positions.
+//! Encoder and cached decoder with learned absolute positions.
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -28,17 +28,23 @@ pub struct TokenInput {
     pub positions: String,
     pub norm: AffineNorm,
     pub heads: usize,
+    pub stack_norm: StackNormalization,
 }
 
-pub struct PostNormLayer {
+pub enum StackNormalization {
+    PostResidual,
+    PreResidual { output: AffineNorm },
+}
+
+pub struct Seq2SeqLayer {
     pub self_attention: AttentionWeights,
     pub expand: LinearWeights,
     pub contract: LinearWeights,
-    pub final_norm: AffineNorm,
+    pub ffn_norm: AffineNorm,
 }
 
 pub struct CrossDecoderLayer {
-    pub core: PostNormLayer,
+    pub core: Seq2SeqLayer,
     pub cross_attention: AttentionWeights,
 }
 
@@ -50,7 +56,7 @@ pub struct AbsoluteSeq2Seq {
     pub norm_epsilon: f32,
     pub activation: Activation,
     pub encoder_input: TokenInput,
-    pub encoder_layers: Vec<PostNormLayer>,
+    pub encoder_layers: Vec<Seq2SeqLayer>,
     pub decoder_input: TokenInput,
     pub decoder_layers: Vec<CrossDecoderLayer>,
     pub output: LinearWeights,
@@ -115,12 +121,18 @@ impl AbsoluteSeq2Seq {
         let keep = key_visibility(&mut op, &mask)?;
         let bias = additive_mask(&mut op, &keep)?;
         let mut x = self.embed(&mut op, &ids, &positions, &self.encoder_input)?;
+        let stack = &self.encoder_input.stack_norm;
         for (i, layer) in self.encoder_layers.iter().enumerate() {
             x = op.with_scope(format!("encoder/layers/{i}"), |op| {
-                let context = geometry.attend(self, op, &x, &x, &bias, &layer.self_attention)?;
-                self.feed_forward(op, context, layer)
+                let weights = &layer.self_attention;
+                let input = self.branch_input(op, &x, &weights.norm, stack)?;
+                let bank = geometry.project_kv(self, op, &input, weights)?;
+                let branch = geometry.attend_bank(self, op, input, &bank, &bias, weights)?;
+                let x = self.residual(op, &x, &branch, &weights.norm, stack)?;
+                self.feed_forward(op, x, layer, stack)
             })?;
         }
+        let x = self.finish_stack(&mut op, x, stack)?;
         graph.output("encoder_hidden_states", &x)?;
         graph.finish()
     }
@@ -199,20 +211,28 @@ impl AbsoluteSeq2Seq {
         let keep = key_visibility(&mut op, &cross_mask)?;
         let cross_bias = additive_mask(&mut op, &keep)?;
         let mut x = self.embed(&mut op, &ids, &positions, &self.decoder_input)?;
+        let stack = &self.decoder_input.stack_norm;
         let mut successors = Vec::with_capacity(caches.len());
         for (i, (layer, cache)) in self.decoder_layers.iter().zip(&caches).enumerate() {
             let (next, state) = op.with_scope(format!("decoder/layers/{i}"), |op| {
                 let weights = &layer.core.self_attention;
-                let [key, value] = geometry.project_kv(self, op, &x, weights)?;
+                let input = self.branch_input(op, &x, &weights.norm, stack)?;
+                let [key, value] = geometry.project_kv(self, op, &input, weights)?;
                 let state = op.kv_append(cache, &key, &value)?;
-                let x =
-                    geometry.attend_bank(self, op, &x, state.operands(), &self_bias, weights)?;
-                let x = geometry.attend(self, op, &x, &enc, &cross_bias, &layer.cross_attention)?;
-                Ok((self.feed_forward(op, x, &layer.core)?, state))
+                let branch =
+                    geometry.attend_bank(self, op, input, state.operands(), &self_bias, weights)?;
+                let x = self.residual(op, &x, &branch, &weights.norm, stack)?;
+                let cross = &layer.cross_attention;
+                let query = self.branch_input(op, &x, &cross.norm, stack)?;
+                let bank = geometry.project_kv(self, op, &enc, cross)?;
+                let branch = geometry.attend_bank(self, op, query, &bank, &cross_bias, cross)?;
+                let x = self.residual(op, &x, &branch, &cross.norm, stack)?;
+                Ok((self.feed_forward(op, x, &layer.core, stack)?, state))
             })?;
             x = next;
             successors.push(state);
         }
+        let x = self.finish_stack(&mut op, x, stack)?;
         let logits = self.linear(&self.output)?.forward(&mut op, x)?;
         let logits = match &self.logits_bias {
             Some(key) => {
@@ -300,13 +320,54 @@ impl AbsoluteSeq2Seq {
         &self,
         op: &mut OpBuilder<'_>,
         residual: Value,
-        layer: &PostNormLayer,
+        layer: &Seq2SeqLayer,
+        stack: &StackNormalization,
     ) -> Result<Value> {
-        let x = self.linear(&layer.expand)?.forward(op, residual.clone())?;
+        let x = self.branch_input(op, &residual, &layer.ffn_norm, stack)?;
+        let x = self.linear(&layer.expand)?.forward(op, x)?;
         let x = self.activation.forward(op, x)?;
         let x = self.linear(&layer.contract)?.forward(op, x)?;
-        let x = op.add(&residual, &x)?;
-        self.norm(op, x, &layer.final_norm)
+        self.residual(op, &residual, &x, &layer.ffn_norm, stack)
+    }
+
+    fn branch_input(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: &Value,
+        norm: &AffineNorm,
+        stack: &StackNormalization,
+    ) -> Result<Value> {
+        match stack {
+            StackNormalization::PostResidual => Ok(x.clone()),
+            StackNormalization::PreResidual { .. } => self.norm(op, x.clone(), norm),
+        }
+    }
+
+    fn residual(
+        &self,
+        op: &mut OpBuilder<'_>,
+        residual: &Value,
+        branch: &Value,
+        norm: &AffineNorm,
+        stack: &StackNormalization,
+    ) -> Result<Value> {
+        let x = op.add(residual, branch)?;
+        match stack {
+            StackNormalization::PostResidual => self.norm(op, x, norm),
+            StackNormalization::PreResidual { .. } => Ok(x),
+        }
+    }
+
+    fn finish_stack(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: Value,
+        stack: &StackNormalization,
+    ) -> Result<Value> {
+        match stack {
+            StackNormalization::PostResidual => Ok(x),
+            StackNormalization::PreResidual { output } => self.norm(op, x, output),
+        }
     }
 
     fn geometry(&self, heads: usize) -> Result<HeadGeometry> {
@@ -341,19 +402,6 @@ impl HeadGeometry {
         op.transpose(&x, &[0, 2, 1, 3])
     }
 
-    fn attend(
-        &self,
-        model: &AbsoluteSeq2Seq,
-        op: &mut OpBuilder<'_>,
-        residual: &Value,
-        source: &Value,
-        additive_bias: &Value,
-        weights: &AttentionWeights,
-    ) -> Result<Value> {
-        let bank = self.project_kv(model, op, source, weights)?;
-        self.attend_bank(model, op, residual, &bank, additive_bias, weights)
-    }
-
     fn project_kv(
         &self,
         model: &AbsoluteSeq2Seq,
@@ -372,14 +420,12 @@ impl HeadGeometry {
         &self,
         model: &AbsoluteSeq2Seq,
         op: &mut OpBuilder<'_>,
-        residual: &Value,
+        query: Value,
         [k, v]: &[Value; 2],
         additive_bias: &Value,
         weights: &AttentionWeights,
     ) -> Result<Value> {
-        let q = model
-            .linear(&weights.query)?
-            .forward(op, residual.clone())?;
+        let q = model.linear(&weights.query)?.forward(op, query)?;
         let q = self.split(op, &q)?;
         let k = op.transpose(k, &[0, 1, 3, 2])?;
         let scores = op.matmul(&q, &k)?;
@@ -400,8 +446,6 @@ impl HeadGeometry {
         let x = op.matmul(&probabilities, v)?;
         let x = op.transpose(&x, &[0, 2, 1, 3])?;
         let x = op.reshape_to(&x, &[0, 0, self.heads * self.width])?;
-        let x = model.linear(&weights.output)?.forward(op, x)?;
-        let x = op.add(residual, &x)?;
-        model.norm(op, x, &weights.norm)
+        model.linear(&weights.output)?.forward(op, x)
     }
 }

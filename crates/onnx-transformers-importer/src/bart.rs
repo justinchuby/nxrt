@@ -9,7 +9,8 @@ use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     component::LinearWeights,
     models::absolute_seq2seq::{
-        AbsoluteSeq2Seq, AffineNorm, AttentionWeights, CrossDecoderLayer, PostNormLayer, TokenInput,
+        AbsoluteSeq2Seq, AffineNorm, AttentionWeights, CrossDecoderLayer, Seq2SeqLayer,
+        StackNormalization, TokenInput,
     },
     nn::Activation,
 };
@@ -36,8 +37,12 @@ pub struct ImportedBartCheckpoint {
 pub(crate) const REGISTRATION: crate::family_registry::FamilyRegistration =
     crate::family_registry::FamilyRegistration::new("bart")
         .with_explicit_component("import_bart_checkpoint");
+pub(crate) const MBART_REGISTRATION: crate::family_registry::FamilyRegistration =
+    crate::family_registry::FamilyRegistration::new("mbart")
+        .with_explicit_component("import_bart_checkpoint");
 
-/// Import the standard-ONNX BART encoder and a decoder with typed self-attention feedback.
+/// Import a standard-ONNX BART or mBART encoder and decoder with typed
+/// self-attention feedback.
 ///
 /// The encoder consumes `input_ids` and `attention_mask`; pass its
 /// `encoder_hidden_states` and the same mask as `encoder_attention_mask` to the
@@ -104,8 +109,49 @@ fn default_activation() -> String {
     "gelu".into()
 }
 
-fn default_start_token() -> Option<u32> {
-    Some(2)
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(untagged)]
+enum DecoderStart {
+    Explicit(Option<u32>),
+    #[default]
+    #[serde(skip)]
+    FamilyDefault,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Bart,
+    MBart,
+}
+
+impl Family {
+    fn for_type(model_type: &str) -> Result<Self> {
+        match model_type {
+            "bart" => Ok(Self::Bart),
+            "mbart" => Ok(Self::MBart),
+            _ => anyhow::bail!(
+                "model_type={model_type:?} is not a BART or mBART conditional generation checkpoint"
+            ),
+        }
+    }
+
+    fn architecture(self) -> &'static str {
+        match self {
+            Self::Bart => "BartForConditionalGeneration",
+            Self::MBart => "MBartForConditionalGeneration",
+        }
+    }
+
+    fn pre_norm(self) -> bool {
+        self == Self::MBart
+    }
+
+    fn decoder_start(self, token: DecoderStart) -> Option<u32> {
+        match token {
+            DecoderStart::Explicit(id) => id,
+            DecoderStart::FamilyDefault => (self == Self::Bart).then_some(2),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -132,8 +178,8 @@ struct BartConfig {
     is_encoder_decoder: bool,
     #[serde(default)]
     is_decoder: bool,
-    #[serde(default = "default_start_token")]
-    decoder_start_token_id: Option<u32>,
+    #[serde(default)]
+    decoder_start_token_id: DecoderStart,
     dtype: Option<String>,
     torch_dtype: Option<String>,
     #[serde(rename = "_attn_implementation")]
@@ -176,6 +222,8 @@ struct BartConfig {
     _forced_eos_token_id: Option<IgnoredAny>,
     #[serde(rename = "use_cache")]
     _use_cache: Option<IgnoredAny>,
+    #[serde(rename = "output_past")]
+    _output_past: Option<IgnoredAny>,
     #[serde(rename = "gradient_checkpointing")]
     _gradient_checkpointing: Option<IgnoredAny>,
     #[serde(rename = "id2label")]
@@ -184,6 +232,10 @@ struct BartConfig {
     _label2id: Option<IgnoredAny>,
     #[serde(rename = "num_labels")]
     _num_labels: Option<IgnoredAny>,
+    #[serde(rename = "_num_labels")]
+    _legacy_num_labels: Option<IgnoredAny>,
+    #[serde(rename = "tokenizer_class")]
+    _tokenizer_class: Option<IgnoredAny>,
     #[serde(rename = "max_length")]
     _max_length: Option<IgnoredAny>,
     #[serde(rename = "min_length")]
@@ -205,17 +257,19 @@ struct BartConfig {
 }
 
 pub(crate) fn prepare(bytes: &[u8], context_limit: Option<NonZeroUsize>) -> Result<PreparedBart> {
-    let config: BartConfig = serde_json::from_slice(bytes)
-        .context("read BART config.json; supply the original data-only BART config")?;
+    let config: BartConfig = serde_json::from_slice(bytes).context(
+        "read BART family config.json; supply the original data-only BART or mBART config",
+    )?;
+    let family = Family::for_type(&config.model_type)?;
+    let architecture = family.architecture();
     ensure!(
-        config.model_type == "bart"
-            && config
-                .architectures
-                .as_ref()
-                .is_none_or(|classes| classes.as_slice() == ["BartForConditionalGeneration"])
+        config
+            .architectures
+            .as_ref()
+            .is_none_or(|classes| classes.as_slice() == [architecture])
             && config.is_encoder_decoder
             && !config.is_decoder,
-        "BART components require model_type=\"bart\", BartForConditionalGeneration, and encoder-decoder mode; got model_type={:?}, architectures={:?}, is_encoder_decoder={}, is_decoder={}",
+        "BART family components require {architecture} and encoder-decoder mode; got model_type={:?}, architectures={:?}, is_encoder_decoder={}, is_decoder={}",
         config.model_type,
         config.architectures,
         config.is_encoder_decoder,
@@ -223,7 +277,7 @@ pub(crate) fn prepare(bytes: &[u8], context_limit: Option<NonZeroUsize>) -> Resu
     );
     ensure!(
         config.tie_word_embeddings,
-        "BART prefix components require tie_word_embeddings=true and original model.shared.weight; untied heads are not admitted"
+        "BART family components require tie_word_embeddings=true and original model.shared.weight; untied heads are not admitted"
     );
     ensure!(
         config
@@ -246,9 +300,17 @@ pub(crate) fn prepare(bytes: &[u8], context_limit: Option<NonZeroUsize>) -> Resu
         );
     }
     for (field, actual, supported) in [
-        ("normalize_before", config.normalize_before, false),
+        (
+            "normalize_before",
+            config.normalize_before,
+            family.pre_norm(),
+        ),
         ("normalize_embedding", config.normalize_embedding, true),
-        ("add_final_layer_norm", config.add_final_layer_norm, false),
+        (
+            "add_final_layer_norm",
+            config.add_final_layer_norm,
+            family.pre_norm(),
+        ),
         ("add_bias_logits", config.add_bias_logits, false),
         (
             "static_position_embeddings",
@@ -311,12 +373,10 @@ pub(crate) fn prepare(bytes: &[u8], context_limit: Option<NonZeroUsize>) -> Resu
         .checked_add(POSITION_OFFSET)
         .filter(|&n| i64::try_from(n).is_ok())
         .context("BART max_position_embeddings plus the two reserved rows must fit ONNX Int64")?;
+    let decoder_start_token_id = family.decoder_start(config.decoder_start_token_id);
     ensure!(
-        config
-            .decoder_start_token_id
-            .is_none_or(|id| (id as usize) < config.vocab_size),
-        "BART decoder_start_token_id={:?} is outside vocab_size={}",
-        config.decoder_start_token_id,
+        decoder_start_token_id.is_none_or(|id| (id as usize) < config.vocab_size),
+        "BART decoder_start_token_id={decoder_start_token_id:?} is outside vocab_size={}",
         config.vocab_size
     );
     let activation = match config.activation_function.as_str() {
@@ -338,10 +398,10 @@ pub(crate) fn prepare(bytes: &[u8], context_limit: Option<NonZeroUsize>) -> Resu
     });
     Ok(Box::new(move |source| {
         Ok(PreparedBartComponents {
-            model: definition(&config, source, position_rows, activation)?,
+            model: definition(&config, source, position_rows, activation, family)?,
             max_sequence_length,
             vocab_size: config.vocab_size,
-            decoder_start_token_id: config.decoder_start_token_id,
+            decoder_start_token_id,
         })
     }))
 }
@@ -369,12 +429,12 @@ fn attention(
     })
 }
 
-fn layer(roles: &mut Roles<'_>, stem: &str, hidden: usize, ffn: usize) -> Result<PostNormLayer> {
-    Ok(PostNormLayer {
+fn layer(roles: &mut Roles<'_>, stem: &str, hidden: usize, ffn: usize) -> Result<Seq2SeqLayer> {
+    Ok(Seq2SeqLayer {
         self_attention: attention(roles, stem, "self_attn", hidden)?,
         expand: roles.linear(&format!("{stem}.fc1"), ffn, hidden, true)?,
         contract: roles.linear(&format!("{stem}.fc2"), hidden, ffn, true)?,
-        final_norm: norm(roles, &format!("{stem}.final_layer_norm"), hidden)?,
+        ffn_norm: norm(roles, &format!("{stem}.final_layer_norm"), hidden)?,
     })
 }
 
@@ -384,6 +444,7 @@ fn input(
     hidden: usize,
     position_rows: usize,
     heads: usize,
+    family: Family,
 ) -> Result<TokenInput> {
     Ok(TokenInput {
         positions: roles.take(
@@ -392,6 +453,13 @@ fn input(
         )?,
         norm: norm(roles, &format!("{stem}.layernorm_embedding"), hidden)?,
         heads,
+        stack_norm: if family.pre_norm() {
+            StackNormalization::PreResidual {
+                output: norm(roles, &format!("{stem}.layer_norm"), hidden)?,
+            }
+        } else {
+            StackNormalization::PostResidual
+        },
     })
 }
 
@@ -400,6 +468,7 @@ fn definition(
     set: &AdmittedSafeTensors,
     position_rows: usize,
     activation: Activation,
+    family: Family,
 ) -> Result<AbsoluteSeq2Seq> {
     ensure!(
         set.tensors().count() <= 16_384,
@@ -429,6 +498,7 @@ fn definition(
         hidden,
         position_rows,
         config.encoder_attention_heads,
+        family,
     )?;
     let decoder_input = input(
         &mut roles,
@@ -436,6 +506,7 @@ fn definition(
         hidden,
         position_rows,
         config.decoder_attention_heads,
+        family,
     )?;
     let encoder_layers = (0..config.encoder_layers)
         .map(|i| {
