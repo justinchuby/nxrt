@@ -4,6 +4,7 @@ use super::*;
 // A region replaces only the requested result. Shared intermediate values
 // stay live when another consumer (or a graph output) needs them.
 pub(super) enum Region {
+    OverlapAdd(ValueId),
     WidthUpsample(ValueId),
     TiledConvTranspose {
         source: ValueId,
@@ -66,7 +67,8 @@ impl Region {
             Self::QueryTiles { inputs, .. } => return inputs,
             Self::Stack(values) => return values,
             Self::Framed { signal, .. } | Self::Spectrum { signal, .. } => signal,
-            Self::WidthUpsample(source)
+            Self::OverlapAdd(source)
+            | Self::WidthUpsample(source)
             | Self::TiledConvTranspose { source, .. }
             | Self::SpatialMax { source, .. }
             | Self::TransposeChannels(source)
@@ -84,6 +86,18 @@ impl Region {
         let id = input(n, 0)?;
         let prev = |v, op| producer(g, v, op);
         match n.op_type.as_str() {
+            "Slice"
+                if let Ok(conv) = prev(id, "ConvTranspose")
+                    && lower::static_convolution(g, conv)
+                    && conv.inputs().len() == 2
+                    && dims(g, input(conv, 1)?)?.len() == 3
+                    && conv
+                        .attr("strides")
+                        .and_then(|a| a.as_ints())
+                        .is_some_and(|s| matches!(s,[k] if *k>2)) =>
+            {
+                Ok(Some(Self::OverlapAdd(input(conv, 0)?)))
+            }
             "ConvTranspose"
                 if lower::static_convolution(g, n)
                     && n.attr("strides")
@@ -607,6 +621,7 @@ impl Compiler<'_> {
         let g = self.g;
         let shape = dims(g, out)?;
         match r {
+            Region::OverlapAdd(_) => vision::overlap_add(g, b, producer(g, out, "Slice")?, &x),
             Region::WidthUpsample(_) => {
                 vision::width_upsample(g, b, producer(g, out, "ConvTranspose")?, &x)
             }

@@ -1,5 +1,5 @@
 //! In-process specialization for batch-one FP32 graphs with explicit FP16 compute.
-//! Logical shapes stay in IR. Long vectors are tiled only at the IOSurface boundary.
+//! Logical shapes stay in IR. Long signals can retain dense frame tiles through layout-preserving operations.
 use super::{error, lower};
 use ane::{DataType::Float32, Graph as Builder, Tensor};
 use half::f16;
@@ -145,6 +145,45 @@ fn logistic(b: &Builder, x: &Tensor) -> Result<Tensor> {
     // The direct ANE sigmoid loses accuracy through repeated gated blocks.
     // Use sigmoid(x) = 0.5 + 0.5*tanh(0.5*x) in reduced precision.
     Ok(b.addition(&b.scaled_tanh(x, 0.5, 0.5)?, &scalar(b, 0.5)?)?)
+}
+// Keep the flattened time dimension internal. Arbitrary operators must not
+// observe a different rank, reduction axis, or broadcasting convention.
+fn time_layout(
+    g: &Graph,
+    n: &Node,
+    region: Option<&Region>,
+    tiled: &HashMap<ValueId, [usize; 2]>,
+) -> Result<bool> {
+    if let Some(r) = region {
+        if r.sources().iter().any(|v| tiled.contains_key(v)) {
+            return Err("region cannot consume a tiled time axis".into());
+        }
+        return Ok(matches!(r, Region::OverlapAdd(_)));
+    }
+    let Some(tile) = n.input_values().find_map(|v| tiled.get(&v)) else {
+        return Ok(false);
+    };
+    let pointwise = matches!(
+        n.op_type.as_str(),
+        "Add" | "Sub" | "Div" | "Mul" | "Identity"
+    );
+    let concat =
+        n.op_type == "Concat" && matches!(n.attr("axis").and_then(|a| a.as_int()), Some(0 | 1));
+    if !concat && !pointwise {
+        return Err("expected pointwise arithmetic or batch/channel concatenation".into());
+    }
+    for v in n.input_values() {
+        match tiled.get(&v) {
+            Some(t) if t == tile => {}
+            None if pointwise && dims(g, v)?.is_empty() => {}
+            _ => return Err("expected matching time tiles or scalar arithmetic operands".into()),
+        }
+    }
+    Ok(true)
+}
+
+fn tiled_time(logical: &[usize], physical: &[usize]) -> bool {
+    matches!((logical,physical),([b,c,n],[a,d,h,w]) if b==a && c==d && h.checked_mul(*w)==Some(*n))
 }
 struct Compiler<'a> {
     g: &'a Graph,
@@ -555,12 +594,19 @@ fn build(g: &Graph) -> Result<lower::Plan> {
         inputs.insert(t, (slot, None));
         c.values.insert(id, t);
     }
+    // Only an overlap-add result can introduce an NCW time tile. Never
+    // infer this layout from a rank mismatch in an unrelated graph.
+    let mut tiled = HashMap::new();
     for id in order {
         let n = g.node(id);
         if n.op_type == "Split" {
             if n.outputs().iter().flatten().any(|v| live.contains(v)) {
-                c.split(n)
+                let tile = tiled.get(&input(n, 0)?).copied();
+                c.split(n, tile.is_some())
                     .map_err(|e| format!("lowering Split {id:?}: {e}"))?;
+                if let Some(tile) = tile {
+                    tiled.extend(n.outputs().iter().flatten().map(|&v| (v, tile)));
+                }
             }
             continue;
         }
@@ -568,6 +614,8 @@ fn build(g: &Graph) -> Result<lower::Plan> {
         if !live.contains(&out) {
             continue;
         }
+        let packed = time_layout(g, n, regions.get(&out), &tiled)
+            .map_err(|e| format!("checking {id:?} {} time layout: {e}", n.op_type))?;
         let t = if let Some(r) = regions.remove(&out) {
             c.region(r, out)
         } else {
@@ -575,7 +623,17 @@ fn build(g: &Graph) -> Result<lower::Plan> {
         }
         .map_err(|e| format!("lowering {id:?} {}: {e}", n.op_type))?;
         let shape = dims(g, out)?;
-        if t.shape() != shape
+        if packed {
+            if !tiled_time(&shape, t.shape()) {
+                return Err(format!(
+                    "{id:?} {} invalid time tiles {:?} for {shape:?}",
+                    n.op_type,
+                    t.shape()
+                )
+                .into());
+            }
+            tiled.insert(out, [t.shape()[2], t.shape()[3]]);
+        } else if t.shape() != shape
             && !(matches!(shape.as_slice(),[1,n] if *n>16384)
                 && t.shape() == [1, 1, shape[1] / 128, 128])
         {
@@ -602,7 +660,9 @@ fn build(g: &Graph) -> Result<lower::Plan> {
         .iter()
         .map(|&id| {
             let &t = c.values.get(&id).ok_or("expected computed output")?;
-            if g.value(id).producer().is_none() || t.shape() != dims(g, id)? {
+            if g.value(id).producer().is_none()
+                || (t.shape() != dims(g, id)? && !tiled.contains_key(&id))
+            {
                 return Err("cannot expose a tiled output".into());
             }
             Ok(t)
