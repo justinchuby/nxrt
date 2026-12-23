@@ -1,7 +1,7 @@
 //! Paged KV cache implementation.
 
 use crate::{
-    CacheCheckpoint, Device, EvictionPolicy, KvCacheOps, KvError, SequenceId,
+    CacheCheckpoint, Device, EvictionPolicy, KvCacheOps, KvError, KvKind, SequenceId,
     page_table::{
         KvQuantConfig, KvQuantPolicy, LayerTensorConfig, PageId, PageTable, PageTensorConfig,
     },
@@ -9,8 +9,7 @@ use crate::{
 
 /// Borrowed per-layer K/V tensors for one token.
 ///
-/// `key` and `value` must each contain `num_kv_heads * head_dim` f32 values,
-/// laid out as `[num_kv_heads, head_dim]`.
+/// Each buffer has shape `[num_kv_heads, component_width]`.
 pub struct LayerKv<'a> {
     pub key: &'a [f32],
     pub value: &'a [f32],
@@ -18,18 +17,12 @@ pub struct LayerKv<'a> {
 
 /// Materialized K/V tensors for one layer over a sequence.
 ///
-/// `key` and `value` are contiguous f32 buffers with shape
-/// `[num_kv_heads, sequence_len, head_dim]` using this layer's own geometry.
-/// Different layers may declare different `num_kv_heads`/`head_dim` (e.g.
-/// Gemma-4 E2B sliding vs full layers), so the geometry is carried per layer.
+/// Each contiguous buffer has shape `[num_kv_heads, sequence_len, component_width]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MaterializedLayerKv {
     pub key: Vec<f32>,
     pub value: Vec<f32>,
-    /// This layer's KV head count.
-    pub num_kv_heads: usize,
-    /// This layer's head dimension.
-    pub head_dim: usize,
+    pub geometry: LayerTensorConfig,
 }
 
 /// Materialized K/V tensors for all layers over a sequence.
@@ -46,9 +39,7 @@ pub struct MaterializedKv {
     /// Number of leading attention-sink tokens in the buffer (0 if contiguous).
     pub sink_len: usize,
     pub sequence_len: usize,
-    /// Per-layer materialized K/V. Each layer carries its own
-    /// `num_kv_heads`/`head_dim`, so heterogeneous geometry (e.g. Gemma-4 E2B
-    /// sliding vs full head_dim) round-trips without a uniform assumption.
+    /// Each layer retains its head count and both component widths.
     pub layers: Vec<MaterializedLayerKv>,
 }
 
@@ -97,9 +88,8 @@ impl PagedKvCache {
 
     /// Create a tensor cache with **heterogeneous** per-layer KV geometry.
     ///
-    /// Each entry in `layer_configs` declares that layer's `num_kv_heads`/
-    /// `head_dim`; layers may differ (e.g. Gemma-4 E2B sliding vs full
-    /// layers). `page_size` is tokens-per-page and `dtype` the KV precision.
+    /// Each layer declares its head count and K/V widths. All layers
+    /// share the token count per page and the storage precision.
     pub fn new_with_layer_tensor_configs(
         page_size: usize,
         dtype: crate::KvDType,
@@ -151,7 +141,6 @@ impl PagedKvCache {
     /// Heterogeneous per-layer geometry with an explicit KV precision policy.
     pub fn new_with_layer_quant_config(
         page_size: usize,
-        dtype: crate::KvDType,
         layer_configs: Vec<LayerTensorConfig>,
         quant_config: KvQuantConfig,
         num_gpu_pages: usize,
@@ -160,7 +149,6 @@ impl PagedKvCache {
             page_table: PageTable::new_with_layer_quant_config(
                 page_size,
                 num_gpu_pages,
-                dtype,
                 layer_configs,
                 quant_config,
             )?,
@@ -237,13 +225,11 @@ impl PagedKvCache {
         position: usize,
         layers: &[LayerKv<'_>],
     ) -> Result<(), KvError> {
-        if self.page_table.tensor_config.is_none() {
+        if self.page_table.layer_configs.is_empty() {
             return Err(KvError::TensorStorageNotConfigured);
         }
-        // Per-layer geometry: each layer may declare its own num_kv_heads/head_dim.
-        let layer_configs = self.page_table.layer_configs.clone();
         let page_size = self.page_table.page_size;
-        self.validate_layers(&layer_configs, layers)?;
+        self.validate_layers(layers)?;
 
         let len = self.len(seq)?;
         let start = self.retained_start(seq)?;
@@ -274,27 +260,14 @@ impl PagedKvCache {
                 .get_mut(&page_id)
                 .ok_or(KvError::PageNotFound(page_id))?;
             for (layer_idx, layer) in layers.iter().enumerate() {
-                let geom = layer_configs[layer_idx];
-                for head in 0..geom.num_kv_heads {
-                    let src = head * geom.head_dim;
-                    let key = &layer.key[src..src + geom.head_dim];
-                    let value = &layer.value[src..src + geom.head_dim];
-                    page.write_head_token(
-                        page_size,
-                        geom.head_dim,
-                        layer_idx * 2,
-                        head,
-                        token_offset,
-                        key,
-                    )?;
-                    page.write_head_token(
-                        page_size,
-                        geom.head_dim,
-                        layer_idx * 2 + 1,
-                        head,
-                        token_offset,
-                        value,
-                    )?;
+                let geom = self.page_table.layer_configs[layer_idx];
+                for (component, data, width) in [
+                    (layer_idx * 2, layer.key, geom.key_width),
+                    (layer_idx * 2 + 1, layer.value, geom.value_width),
+                ] {
+                    for (head, row) in data.chunks_exact(width).enumerate() {
+                        page.write_head_token(page_size, component, head, token_offset, row)?;
+                    }
                 }
             }
             page.filled = page.filled.max(token_offset + 1);
@@ -332,7 +305,7 @@ impl PagedKvCache {
         seq: SequenceId,
         end: usize,
     ) -> Result<MaterializedKv, KvError> {
-        if self.page_table.tensor_config.is_none() {
+        if self.page_table.layer_configs.is_empty() {
             return Err(KvError::TensorStorageNotConfigured);
         }
         let layer_configs = &self.page_table.layer_configs;
@@ -373,14 +346,10 @@ impl PagedKvCache {
             .ok_or(KvError::SequenceNotFound(seq))?;
         let mut layers = layer_configs
             .iter()
-            .map(|geom| {
-                let per_layer_len = geom.num_kv_heads * len * geom.head_dim;
-                MaterializedLayerKv {
-                    key: vec![0.0; per_layer_len],
-                    value: vec![0.0; per_layer_len],
-                    num_kv_heads: geom.num_kv_heads,
-                    head_dim: geom.head_dim,
-                }
+            .map(|&geometry| MaterializedLayerKv {
+                key: vec![0.0; len * geometry.f32_len_per_token(KvKind::Key)],
+                value: vec![0.0; len * geometry.f32_len_per_token(KvKind::Value)],
+                geometry,
             })
             .collect::<Vec<_>>();
 
@@ -394,26 +363,17 @@ impl PagedKvCache {
                 .get(&page_id)
                 .ok_or(KvError::PageNotFound(page_id))?;
             for (layer_idx, layer_out) in layers.iter_mut().enumerate() {
-                let head_dim = layer_out.head_dim;
-                for head in 0..layer_out.num_kv_heads {
-                    for dim in 0..head_dim {
-                        let dst = (head * len + token_pos) * head_dim + dim;
-                        layer_out.key[dst] = page.value_at_slot(
-                            page_size,
-                            head_dim,
-                            layer_idx * 2,
-                            head,
-                            token_offset,
-                            dim,
-                        )?;
-                        layer_out.value[dst] = page.value_at_slot(
-                            page_size,
-                            head_dim,
-                            layer_idx * 2 + 1,
-                            head,
-                            token_offset,
-                            dim,
-                        )?;
+                let geom = layer_out.geometry;
+                for (component, data, width) in [
+                    (layer_idx * 2, &mut layer_out.key, geom.key_width),
+                    (layer_idx * 2 + 1, &mut layer_out.value, geom.value_width),
+                ] {
+                    for head in 0..geom.num_kv_heads {
+                        let start = (head * len + token_pos) * width;
+                        for (dim, dst) in data[start..start + width].iter_mut().enumerate() {
+                            *dst =
+                                page.value_at_slot(page_size, component, head, token_offset, dim)?;
+                        }
                     }
                 }
             }
@@ -692,19 +652,18 @@ impl PagedKvCache {
     pub fn sequence_hot_pages(&self, seq: SequenceId) -> usize {
         self.page_table.sequence_hot_pages(seq)
     }
-    fn validate_layers(
-        &self,
-        layer_configs: &[LayerTensorConfig],
-        layers: &[LayerKv<'_>],
-    ) -> Result<(), KvError> {
+
+    fn validate_layers(&self, layers: &[LayerKv<'_>]) -> Result<(), KvError> {
+        let layer_configs = &self.page_table.layer_configs;
         if layers.len() != layer_configs.len() {
             return Err(KvError::InvalidTensorShape("wrong number of layers"));
         }
         for (layer, geom) in layers.iter().zip(layer_configs) {
-            let expected = geom.f32_len_per_token();
-            if layer.key.len() != expected || layer.value.len() != expected {
+            if layer.key.len() != geom.f32_len_per_token(KvKind::Key)
+                || layer.value.len() != geom.f32_len_per_token(KvKind::Value)
+            {
                 return Err(KvError::InvalidTensorShape(
-                    "layer key/value length must be num_kv_heads * head_dim",
+                    "layer key/value length must be num_kv_heads times the corresponding component width",
                 ));
             }
         }
@@ -918,7 +877,7 @@ impl PagedKvCache {
         position: usize,
         scratch: Option<&mut [f32]>,
     ) -> Result<Option<&[f32]>, KvError> {
-        if self.page_table.tensor_config.is_none() {
+        if self.page_table.layer_configs.is_empty() {
             return Err(KvError::TensorStorageNotConfigured);
         }
         let len = self.len(seq)?;
@@ -959,24 +918,21 @@ impl PagedKvCache {
             .get(&page_id)
             .ok_or(KvError::PageNotFound(page_id))?;
         let component = layer_idx * 2 + if kind == crate::KvKind::Key { 0 } else { 1 };
-        if head >= geom.num_kv_heads || scratch.as_ref().is_some_and(|v| v.len() != geom.head_dim) {
+        if head >= geom.num_kv_heads
+            || scratch
+                .as_ref()
+                .is_some_and(|v| v.len() != geom.width(kind))
+        {
             return Err(KvError::InvalidTensorShape(
                 "KV head or scratch width mismatch",
             ));
         }
-        let row = page.head_token_f32(page_size, geom.head_dim, component, head, token_offset);
+        let row = page.head_token_f32(page_size, component, head, token_offset);
         if row.is_none()
             && let Some(dst) = scratch
         {
             for (dim, value) in dst.iter_mut().enumerate() {
-                *value = page.value_at_slot(
-                    page_size,
-                    geom.head_dim,
-                    component,
-                    head,
-                    token_offset,
-                    dim,
-                )?;
+                *value = page.value_at_slot(page_size, component, head, token_offset, dim)?;
             }
         }
         Ok(row)
@@ -1521,11 +1477,13 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(layer, geom)| {
-                let per_layer = geom.f32_len_per_token();
+                let per_layer = geom.f32_len_per_token(KvKind::Key);
                 let key = (0..per_layer)
                     .map(|i| (token * 1000 + layer * 100 + i) as f32)
                     .collect::<Vec<f32>>();
-                let value = key.iter().map(|k| k + 500.0).collect();
+                let value = (0..geom.f32_len_per_token(KvKind::Value))
+                    .map(|i| (token * 1000 + layer * 100 + i) as f32 + 500.)
+                    .collect();
                 (key, value)
             })
             .collect()
@@ -1540,19 +1498,139 @@ mod tests {
         want_value: bool,
     ) -> Vec<f32> {
         let geom = configs[layer];
+        let width = geom.width(if want_value {
+            KvKind::Value
+        } else {
+            KvKind::Key
+        });
         let num_tokens = tokens.len();
-        let mut out = vec![0.0; geom.num_kv_heads * num_tokens * geom.head_dim];
+        let mut out = vec![0.0; geom.num_kv_heads * num_tokens * width];
         for (t, token) in tokens.iter().enumerate() {
             let (key, value) = &token[layer];
             let src = if want_value { value } else { key };
             for head in 0..geom.num_kv_heads {
-                for dim in 0..geom.head_dim {
-                    let dst = (head * num_tokens + t) * geom.head_dim + dim;
-                    out[dst] = src[head * geom.head_dim + dim];
+                for dim in 0..width {
+                    let dst = (head * num_tokens + t) * width + dim;
+                    out[dst] = src[head * width + dim];
                 }
             }
         }
         out
+    }
+
+    fn asymmetric_layers() -> Vec<LayerTensorConfig> {
+        vec![
+            LayerTensorConfig::with_widths(2, 3, 5),
+            LayerTensorConfig::with_widths(3, 4, 2),
+        ]
+    }
+
+    #[test]
+    fn asymmetric_pages_isolate_tail_append_overwrite_and_rewind() {
+        let configs = asymmetric_layers();
+        let mut cache =
+            PagedKvCache::new_with_layer_tensor_configs(2, KvDType::F32, configs.clone(), 6);
+        assert_eq!(
+            cache.page_table.pool_bytes(),
+            2 * 6 * 4 * (2 * (3 + 5) + 3 * (4 + 2))
+        );
+        let seq = cache.create_sequence();
+        let tokens = (0..5)
+            .map(|t| hetero_token(&configs, t))
+            .collect::<Vec<_>>();
+        for token in &tokens[..3] {
+            cache.append_token_kv(seq, &borrowed_layers(token)).unwrap();
+        }
+        let child = cache.fork(seq, 3).unwrap();
+        let live = cache.page_table.live_page_counts();
+        let mut swapped = borrowed_layers(&tokens[3]);
+        swapped[1] = LayerKv {
+            key: &tokens[3][1].1,
+            value: &tokens[3][1].0,
+        };
+        assert!(matches!(
+            cache.write_token_kv(child, 0, &swapped),
+            Err(KvError::InvalidTensorShape(_))
+        ));
+        assert_eq!(cache.page_table.live_page_counts(), live);
+        cache
+            .append_token_kv(child, &borrowed_layers(&tokens[3]))
+            .unwrap();
+        cache
+            .write_token_kv(child, 0, &borrowed_layers(&tokens[3]))
+            .unwrap();
+        cache.rewind_to(child, 3).unwrap();
+        cache
+            .append_token_kv(child, &borrowed_layers(&tokens[4]))
+            .unwrap();
+        for (id, indices) in [(seq, vec![0, 1, 2]), (child, vec![3, 1, 2, 4])] {
+            let expected = indices
+                .into_iter()
+                .map(|i: usize| tokens[i].clone())
+                .collect::<Vec<_>>();
+            let dense = cache.materialize_sequence(id).unwrap();
+            for (i, geom) in configs.iter().enumerate() {
+                assert_eq!(&dense.layers[i].geometry, geom);
+                assert_eq!(
+                    dense.layers[i].key,
+                    expected_head_major(&configs, &expected, i, false)
+                );
+                assert_eq!(
+                    dense.layers[i].value,
+                    expected_head_major(&configs, &expected, i, true)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn asymmetric_mixed_precision_rows_use_their_own_strides_and_scales() {
+        let configs = asymmetric_layers();
+        let quant = crate::KvQuantConfig::paired(KvDType::F16, KvDType::Int8, configs.len());
+        // Each head has FP16 keys, int8 values and one FP32 value scale per token.
+        let bytes = 2 * 4 * (2 * (3 * 2 + 5 + 4) + 3 * (4 * 2 + 2 + 4));
+        assert_eq!(
+            crate::PageTable::planned_pool_bytes(2, 4, &configs, Some(&quant)),
+            bytes
+        );
+        let mut cache =
+            PagedKvCache::new_with_layer_quant_config(2, configs.clone(), quant, 4).unwrap();
+        assert_eq!(cache.page_table.pool_bytes(), bytes);
+        let seq = cache.create_sequence();
+        for t in [0, 1, 0] {
+            cache
+                .append_token_kv(seq, &borrowed_layers(&hetero_token(&configs, t)))
+                .unwrap();
+        }
+        assert!(matches!(
+            cache.read_head_row(seq, 0, KvKind::Value, 0, 0, &mut [0.; 3]),
+            Err(KvError::InvalidTensorShape(_))
+        ));
+        let dense = cache.materialize_sequence(seq).unwrap();
+        for (pos, t) in [0, 1, 0].into_iter().enumerate() {
+            let token = hetero_token(&configs, t);
+            for (i, geom) in configs.iter().enumerate() {
+                let layer = &dense.layers[i];
+                for (kind, input, output, tolerance) in [
+                    (KvKind::Key, &token[i].0, &layer.key, 0.),
+                    (KvKind::Value, &token[i].1, &layer.value, 7.),
+                ] {
+                    let width = geom.width(kind);
+                    let mut row = vec![0.; width];
+                    for (head, expected) in input.chunks_exact(width).enumerate() {
+                        assert!(
+                            cache
+                                .read_head_row(seq, i, kind, head, pos, &mut row)
+                                .unwrap()
+                                .is_none()
+                        );
+                        assert_close(&row, expected, tolerance);
+                        let offset = (head * 3 + pos) * width;
+                        assert_eq!(row, output[offset..offset + width]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1571,10 +1649,14 @@ mod tests {
         assert_eq!(materialized.layers.len(), 2);
 
         // Per-layer geometry is carried on each layer, not uniformly.
-        assert_eq!(materialized.layers[0].num_kv_heads, 2);
-        assert_eq!(materialized.layers[0].head_dim, 8);
-        assert_eq!(materialized.layers[1].num_kv_heads, 3);
-        assert_eq!(materialized.layers[1].head_dim, 16);
+        assert_eq!(
+            materialized.layers[0].geometry,
+            LayerTensorConfig::new(2, 8)
+        );
+        assert_eq!(
+            materialized.layers[1].geometry,
+            LayerTensorConfig::new(3, 16)
+        );
 
         // Per-layer byte correctness: buffer lengths follow each layer's own
         // geometry (num_kv_heads * seq_len * head_dim), not a uniform value.
@@ -1605,11 +1687,10 @@ mod tests {
         assert_eq!(materialized.sequence_len, 3);
         for layer in 0..configs.len() {
             let geom = configs[layer];
-            assert_eq!(materialized.layers[layer].num_kv_heads, geom.num_kv_heads);
-            assert_eq!(materialized.layers[layer].head_dim, geom.head_dim);
+            assert_eq!(materialized.layers[layer].geometry, geom);
             assert_eq!(
                 materialized.layers[layer].key.len(),
-                geom.num_kv_heads * 3 * geom.head_dim
+                geom.num_kv_heads * 3 * geom.key_width
             );
             assert_eq!(
                 materialized.layers[layer].key,
@@ -1627,7 +1708,6 @@ mod tests {
         let configs = heterogeneous_layer_configs();
         let mut cache = PagedKvCache::new_with_layer_quant_config(
             2,
-            KvDType::Fp8E4M3Fn,
             configs.clone(),
             crate::KvQuantConfig::homogeneous(KvDType::Fp8E4M3Fn, configs.len()),
             8,
@@ -3221,16 +3301,17 @@ mod tests {
         assert_eq!(materialized.layers.len(), 2);
         for (layer_idx, geom) in materialized.layers.iter().enumerate() {
             for (kind, dense) in [(KvKind::Key, &geom.key), (KvKind::Value, &geom.value)] {
-                for head in 0..geom.num_kv_heads {
+                let width = geom.geometry.width(kind);
+                for head in 0..geom.geometry.num_kv_heads {
                     for position in 0..5 {
                         let row = cache
                             .head_token_row(seq, layer_idx, kind, head, position)
                             .unwrap()
                             .expect("f32 cache yields a contiguous row");
-                        let base = (head * 5 + position) * geom.head_dim;
+                        let base = (head * 5 + position) * width;
                         assert_eq!(
                             row,
-                            &dense[base..base + geom.head_dim],
+                            &dense[base..base + width],
                             "layer {layer_idx} {kind:?} head {head} pos {position}"
                         );
                     }
@@ -3255,11 +3336,7 @@ mod tests {
         // A quantized (fp8) component has no contiguous f32 row to borrow.
         let mut quant = PagedKvCache::new_with_layer_quant_config(
             2,
-            KvDType::F32,
-            vec![LayerTensorConfig {
-                num_kv_heads: 1,
-                head_dim: 4,
-            }],
+            vec![LayerTensorConfig::new(1, 4)],
             crate::page_table::KvQuantConfig::homogeneous(KvDType::Fp8E4M3Fn, 1),
             8,
         )
@@ -3291,10 +3368,7 @@ mod accounting_contract_tests {
 
     fn configs(layers: usize) -> Vec<crate::LayerTensorConfig> {
         (0..layers)
-            .map(|_| crate::LayerTensorConfig {
-                num_kv_heads: 2,
-                head_dim: 32,
-            })
+            .map(|_| crate::LayerTensorConfig::new(2, 32))
             .collect()
     }
 
@@ -3395,10 +3469,7 @@ mod materialize_to_tests {
     use crate::KvCacheOps;
 
     fn configs() -> Vec<crate::LayerTensorConfig> {
-        vec![crate::LayerTensorConfig {
-            num_kv_heads: 2,
-            head_dim: 4,
-        }]
+        vec![crate::LayerTensorConfig::new(2, 4)]
     }
 
     fn filled_cache(tokens: usize) -> (PagedKvCache, SequenceId) {

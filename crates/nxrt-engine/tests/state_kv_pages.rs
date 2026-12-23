@@ -1,5 +1,5 @@
 //! The existing causal paged GQA is equivalent to a full read only for the
-//! single new row, no window, equal key/value widths and default scale.
+//! single new row, no window and default scale. K and V may differ in width.
 use nxrt_engine::native_decode::{PagedKvStep, gqa_present_allocations};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{DataType, state::KvRowRegion};
@@ -13,12 +13,13 @@ use nxrt_session::{InferenceSession, Tensor};
 use std::{num::NonZeroUsize, sync::Arc};
 
 fn fixture(encoding: StateEncoding) -> anyhow::Result<nxrt_ir::Graph> {
-    fixture_with_capacity(encoding, 16)
+    fixture_with_geometry(encoding, 16, 2)
 }
 
-fn fixture_with_capacity(
+fn fixture_with_geometry(
     encoding: StateEncoding,
     capacity: usize,
+    value_width: usize,
 ) -> anyhow::Result<nxrt_ir::Graph> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 8,
@@ -33,22 +34,22 @@ fn fixture_with_capacity(
             batch: 1.into(),
             heads: NonZeroUsize::MIN,
             key_width: two,
-            value_width: two,
+            value_width: value_width.try_into()?,
             capacity: NonZeroUsize::new(capacity).unwrap(),
         },
         p,
     )?;
-    let mut input = |name, h: usize| {
+    let mut input = |name, h: usize, width: usize| {
         g.input(
             name,
             DataType::Float32,
-            vec![1.into(), h.into(), 1.into(), 2.into()],
+            vec![1.into(), h.into(), 1.into(), width.into()],
         )
     };
-    let q = input("q", 2)?;
-    let other = input("q2", 2)?;
-    let k = input("k", 1)?;
-    let v = input("v", 1)?;
+    let q = input("q", 2, 2)?;
+    let other = input("q2", 2, 2)?;
+    let k = input("k", 1, 2)?;
+    let v = input("v", 1, value_width)?;
     let next = g.ops().kv_append(&past, &k, &v)?;
     let y = g.ops().kv_attention(&q, &next, None)?;
     let z = g.ops().kv_attention(&other, &next, None)?;

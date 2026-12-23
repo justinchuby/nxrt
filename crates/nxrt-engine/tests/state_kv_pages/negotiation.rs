@@ -15,6 +15,7 @@ enum Fault {
     Compile,
     AfterAppend,
     MissingReader,
+    QueryWidth,
     MissingAppend,
     Duplicate,
 }
@@ -115,6 +116,9 @@ impl StateKernel<KvRowRegion> for Fault {
             return Ok(outputs);
         }
         let reader = call.append()?;
+        if matches!(self, Self::QueryWidth) {
+            return Ok(outputs);
+        }
         assert_eq!(reader.key(0, 1)?, [1., 2.]);
         match self {
             Self::AfterAppend => Err(EpError::KernelFailed("injected dispatch failure".into())),
@@ -206,6 +210,42 @@ fn only_a_decline_allows_fallback_and_every_failed_stage_retains_its_parent() ->
         cache.materialize_sequence(child)?.layers[0].value,
         [6., 7., 3., 4.]
     );
+    Ok(())
+}
+
+#[test]
+fn query_sized_context_is_rejected_after_private_append() -> anyhow::Result<()> {
+    let g = fixture_with_geometry(StateEncoding::ExperimentalV1, 16, 3)?;
+    let ep = Mock {
+        inner: CpuExecutionProvider::new()?,
+        fault: Fault::QueryWidth,
+        pause: None,
+    };
+    let proof = KvRowRegion::probe(&g, None)
+        .map_err(anyhow::Error::msg)?
+        .unwrap();
+    let step = PagedKvStep::new(StateProgram::select(proof, &[&ep])?.program.unwrap());
+    let mut cache = PagedKvCache::new_with_layer_tensor_configs(
+        4,
+        KvDType::F32,
+        vec![nxrt_kv::LayerTensorConfig::with_widths(1, 2, 3)],
+        3,
+    );
+    let root = cache.create_sequence();
+    let live = cache.page_table.live_page_counts();
+    let q = &[1., 0., 0., 1.][..];
+    let feeds = [("q", q), ("q2", q), ("k", &[1., 2.]), ("v", &[3., 4., 5.])];
+    let error = step
+        .stage(&mut cache, root, &feeds)
+        .err()
+        .expect("published a truncated context");
+    assert!(
+        error.to_string().contains("complete context rows of 6"),
+        "{error}"
+    );
+    assert_eq!(cache.page_table.live_page_counts(), live);
+    assert_eq!(cache.page_table.sequences.len(), 1);
+    assert_eq!(cache.materialize_sequence(root)?.sequence_len, 0);
     Ok(())
 }
 
