@@ -643,7 +643,8 @@ pub fn plan_with_host_region_discovery(
 
 pub(crate) enum AutomaticHostCover {
     Split(HeterogeneousPlan),
-    Whole,
+    // Keep an offered primary region in reserve for a clean whole-provider decline.
+    Whole(Option<HeterogeneousPlan>),
     NoRetainedRegion,
 }
 
@@ -651,7 +652,7 @@ impl AutomaticHostCover {
     pub(crate) fn into_split(self) -> Option<HeterogeneousPlan> {
         match self {
             Self::Split(plan) => Some(plan),
-            Self::Whole | Self::NoRetainedRegion => None,
+            Self::Whole(_) | Self::NoRetainedRegion => None,
         }
     }
 }
@@ -678,15 +679,21 @@ pub(crate) fn plan_automatic_host_split(
         return Ok(AutomaticHostCover::NoRetainedRegion);
     };
     let primary = providers[0].ep;
-    if regions.len() < 2
-        || !regions.iter().any(|region| {
-            region.ep == primary && matches!(region.execution, PartitionExecution::CompiledHost(_))
-        })
-    {
-        return Ok(AutomaticHostCover::Whole);
+    if !regions.iter().any(|region| {
+        region.ep == primary && matches!(region.execution, PartitionExecution::CompiledHost(_))
+    }) {
+        return Ok(AutomaticHostCover::Whole(None));
     }
-    bind_discovered_host_cover(graph, regions, providers, weights, model_path, preparation)
-        .map(AutomaticHostCover::Split)
+    let whole = regions.len() == 1;
+    bind_discovered_host_cover(graph, regions, providers, weights, model_path, preparation).map(
+        |plan| {
+            if whole {
+                AutomaticHostCover::Whole(Some(plan))
+            } else {
+                AutomaticHostCover::Split(plan)
+            }
+        },
+    )
 }
 
 pub(crate) type PrepareHostFallback<'a> =

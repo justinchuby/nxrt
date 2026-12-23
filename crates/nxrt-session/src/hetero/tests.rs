@@ -317,7 +317,9 @@ impl ExecutionProvider for AcceleratorEp {
         _: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
         _: nxrt_ep_api::GraphPreparationScope,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
-        if let Some(reason) = self.legacy_optimizer_decline {
+        if let Some(reason) = self.legacy_optimizer_decline
+            && !graph.nodes().values().any(Node::has_runtime_artifact)
+        {
             return Err(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
                 provider: self.name().into(),
                 reason: reason.into(),
@@ -10304,6 +10306,112 @@ fn ordered_session_accepts_a_whole_host_offer_after_legacy_probes_decline() {
         plan.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
         [1., -2., 3., -4.]
     );
+}
+
+#[test]
+fn automatic_whole_host_offer_is_kept_for_a_clean_whole_provider_decline() {
+    let graph = build_chain(&["Neg"]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let (node_id, node) = graph.nodes().iter().next().unwrap();
+    let offer = SourceRegionClaim {
+        node_ids: vec![node_id],
+        input_values: node.input_values().collect(),
+        output_values: node.output_values().collect(),
+        lowered_work: None,
+    };
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    for hetero_enabled in [true, false] {
+        for (legacy_support, preparation_decline, kernel_failure, offer_compile_failure) in [
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, false, false),
+            (true, false, true, false),
+            (false, false, false, true),
+        ] {
+            let forks = Arc::new(AtomicUsize::new(0));
+            let mut fallback = AcceleratorEp::new(vec!["Neg"]);
+            fallback.device = DeviceId::cpu();
+            fallback.host_compiler_forks = Some(forks.clone());
+
+            let mut provider =
+                AcceleratorEp::new(if legacy_support { vec!["Neg"] } else { vec![] });
+            provider.host_model_paths = Some(ModelPathLog::default());
+            provider.host_source_addresses = Some(Mutex::default());
+            provider.host_offers = Some(vec![offer.clone()]);
+            provider.return_host_artifact = !offer_compile_failure;
+            provider.unavailable_kernel = kernel_failure;
+            provider.legacy_optimizer_decline =
+                preparation_decline.then_some("provider cannot prepare the whole source");
+            provider.automatic_host_fallback = Some(Arc::new(fallback));
+            let provider = Arc::new(provider);
+            let result = crate::session_build::build_ordered_with_mode(
+                graph.clone(),
+                weights.clone(),
+                crate::ExecutionProviderOrder::new(provider.clone()),
+                false,
+                hetero_enabled,
+                None,
+                None,
+                &limits,
+            );
+            assert_eq!(forks.load(Ordering::Relaxed), 0);
+            let use_offer = !legacy_support || preparation_decline;
+            assert_eq!(
+                provider
+                    .host_model_paths
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .len(),
+                1 + usize::from(use_offer),
+            );
+            assert_eq!(
+                provider.compiled_host_claims.lock().unwrap().len(),
+                usize::from(use_offer),
+            );
+            if kernel_failure || offer_compile_failure {
+                let error = result
+                    .err()
+                    .expect("a failed accepted compilation is terminal");
+                let reason = if kernel_failure {
+                    "not initialized"
+                } else {
+                    "recorded model source path"
+                };
+                assert!(error.to_string().contains(reason), "{error}");
+                continue;
+            }
+            let mut plan = result.unwrap();
+            if !use_offer {
+                assert!(
+                    plan.single().is_some(),
+                    "keep the ordinary whole-provider executor"
+                );
+            } else {
+                let routes = plan.routing().expect("reuse the complete Host offer");
+                let source = routes.program.plan.legalized_graph.as_ref().unwrap();
+                let address = std::ptr::from_ref(source.as_ref()).addr();
+                assert_eq!(
+                    *provider
+                        .host_source_addresses
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .unwrap(),
+                    [address, address],
+                );
+                assert_eq!(routes.program.plan.partitions.len(), 1);
+                assert_eq!(routes.program.plan.partitions[0].ep, EpId(0));
+                assert!(routes.program.plan.transfers.is_empty());
+            }
+            assert_eq!(
+                plan.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+                [1., -2., 3., -4.]
+            );
+        }
+    }
 }
 
 #[test]
