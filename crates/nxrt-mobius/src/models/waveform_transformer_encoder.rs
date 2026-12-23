@@ -1,4 +1,4 @@
-//! Valid-strided waveform stem, frame projection, and a post-norm Transformer.
+//! Valid-strided waveform stem, frame projection, and a bidirectional Transformer.
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -52,22 +52,37 @@ pub struct TransformerLayer {
 pub struct WaveformTransformerEncoder {
     pub stem: Vec<StemConv>,
     pub stem_activation: Activation,
-    pub feature_norm: AffineNorm,
+    pub feature_norm: Option<AffineNorm>,
     pub feature_projection: LinearWeights,
     pub position: PositionConv,
-    pub input_norm: AffineNorm,
+    pub normalization: EncoderNormalization,
     pub heads: usize,
     pub layers: Vec<TransformerLayer>,
     pub ffn_activation: Activation,
     pub tensors: BTreeMap<String, TensorBinding>,
 }
 
+pub enum EncoderNormalization {
+    PostResidual { input: AffineNorm },
+    PreResidual { output: AffineNorm },
+}
+
 pub struct Ports<'a> {
     pub waveform: &'a str,
     /// Optional Int64 mask on the waveform axis, with binary right padding.
     pub attention_mask: Option<&'a str>,
-    pub hidden: &'a str,
-    pub features: &'a str,
+    pub output: FrameOutput<'a>,
+}
+
+pub enum FrameOutput<'a> {
+    Features {
+        hidden: &'a str,
+        extracted: Option<&'a str>,
+    },
+    Projection {
+        name: &'a str,
+        weights: &'a LinearWeights,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,9 +336,16 @@ impl WaveformTransformerEncoder {
             }
             linear.forward(op, input)
         };
-        let query = project(op, &layer.query, residual.clone())?;
-        let key = project(op, &layer.key, residual.clone())?;
-        let value = project(op, &layer.value, residual.clone())?;
+        let pre = matches!(self.normalization, EncoderNormalization::PreResidual { .. });
+        let attention_input = if pre {
+            self.norm(&layer.attention_norm, width)?
+                .forward(op, residual.clone())?
+        } else {
+            residual.clone()
+        };
+        let query = project(op, &layer.query, attention_input.clone())?;
+        let key = project(op, &layer.key, attention_input.clone())?;
+        let value = project(op, &layer.value, attention_input)?;
         let heads = self.heads as i64;
         let attended = sdpa(
             op,
@@ -342,7 +364,11 @@ impl WaveformTransformerEncoder {
         )?;
         let attended = project(op, &layer.output, attended)?;
         let x = op.add(&residual, &attended)?;
-        let x = self.norm(&layer.attention_norm, width)?.forward(op, x)?;
+        let x = if pre {
+            x
+        } else {
+            self.norm(&layer.attention_norm, width)?.forward(op, x)?
+        };
         let expand = self.linear(&layer.expand)?;
         let contract = self.linear(&layer.contract)?;
         if expand.input_width() != width || contract.output_width() != width {
@@ -350,9 +376,19 @@ impl WaveformTransformerEncoder {
                 "feed-forward projections must start and end at hidden width",
             ));
         }
-        let y = Mlp::new(expand, contract, self.ffn_activation)?.forward(op, x.clone())?;
+        let input = if pre {
+            self.norm(&layer.output_norm, width)?
+                .forward(op, x.clone())?
+        } else {
+            x.clone()
+        };
+        let y = Mlp::new(expand, contract, self.ffn_activation)?.forward(op, input)?;
         let y = op.add(&x, &y)?;
-        self.norm(&layer.output_norm, width)?.forward(op, y)
+        if pre {
+            Ok(y)
+        } else {
+            self.norm(&layer.output_norm, width)?.forward(op, y)
+        }
     }
 
     /// The masking boundary is after feature projection, not before waveform
@@ -378,7 +414,7 @@ impl WaveformTransformerEncoder {
             stride: 1,
             single_batch_min: 1,
         };
-        let (hidden, features) = graph.ops().with_scope("waveform_encoder", |op| {
+        let (hidden, features, width) = graph.ops().with_scope("waveform_encoder", |op| {
             let mut x = op.onnx("Unsqueeze", &[(&wave).into(), Input::Ints(&[1])], &[])?;
             let mut channels = 1;
             for (i, layer) in self.stem.iter().enumerate() {
@@ -387,7 +423,11 @@ impl WaveformTransformerEncoder {
                 })?;
             }
             let features = op.transpose(&x, &[0, 2, 1])?;
-            let features = self.norm(&self.feature_norm, channels)?.forward(op, features)?;
+            let features = if let Some(norm) = &self.feature_norm {
+                self.norm(norm, channels)?.forward(op, features)?
+            } else {
+                features
+            };
             let projection = self.linear(&self.feature_projection)?;
             let width = projection.output_width();
             if projection.input_width() != channels
@@ -411,17 +451,44 @@ impl WaveformTransformerEncoder {
                 (x, None)
             };
             let position = self.position(op, &x, width)?;
-            let x = op.add(&x, &position)?;
-            let mut x = self.norm(&self.input_norm, width)?.forward(op, x)?;
+            let mut x = op.add(&x, &position)?;
+            if let EncoderNormalization::PostResidual { input } = &self.normalization {
+                x = self.norm(input, width)?.forward(op, x)?;
+            }
             for (i, layer) in self.layers.iter().enumerate() {
                 x = op.with_scope(format!("transformer/{i}"), |op| {
                     self.layer(op, layer, x, mask.as_ref(), width)
                 })?;
             }
-            Ok((x, features))
+            if let EncoderNormalization::PreResidual { output } = &self.normalization {
+                x = self.norm(output, width)?.forward(op, x)?;
+            }
+            Ok((x, features, width))
         })?;
-        graph.output(ports.hidden, &hidden)?;
-        graph.output(ports.features, &features)?;
+        match ports.output {
+            FrameOutput::Features {
+                hidden: name,
+                extracted,
+            } => {
+                graph.output(name, &hidden)?;
+                if let Some(name) = extracted {
+                    graph.output(name, &features)?;
+                }
+            }
+            FrameOutput::Projection { name, weights } => {
+                let linear = self.linear(weights)?;
+                if linear.input_width() != width || linear.output_width() == 0 {
+                    return Err(invalid(format!(
+                        "frame projection {:?} must consume {width} hidden channels and produce at least one logit",
+                        weights.weight
+                    )));
+                }
+                let logits = graph
+                    .ops()
+                    .with_scope("frame_projection", |op| linear.forward(op, hidden))?;
+                graph.output(name, &logits)?;
+            }
+        }
         Ok((graph.finish()?, geometry))
     }
 }

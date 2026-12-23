@@ -77,8 +77,8 @@ mod swin;
 mod t5;
 #[path = "support/vit_native.rs"]
 mod vit;
-#[path = "support/wav2vec2_native.rs"]
-mod wav2vec2;
+#[path = "support/waveform_native.rs"]
+mod waveform;
 #[path = "support/whisper_native.rs"]
 mod whisper;
 #[path = "support/xlm_native.rs"]

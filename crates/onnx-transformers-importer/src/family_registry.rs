@@ -13,7 +13,7 @@ use crate::{
         efficientnet, levit, mobilenet, mobilevit, poolformer, qwen2_vl_tower, regnet, resnet,
         segformer, siglip_classifier, swin, vit,
     },
-    wav2vec2, whisper,
+    waveform, whisper,
 };
 use anyhow::Result;
 use nxrt_mobius::models::encoder::EmbeddingSumOrder;
@@ -138,6 +138,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("gpt_neo").with_causal(|bytes, _| gpt_neo::prepare(bytes)),
     FamilyRegistration::new("gpt_neox").with_causal(|bytes, _| gpt_neox::prepare(bytes)),
     FamilyRegistration::new("gptj").with_causal(|bytes, _| gpt::prepare_gptj(bytes)),
+    waveform::HUBERT,
     FamilyRegistration::new("ijepa").with_vision(vit::prepare_ijepa),
     layoutlm::REGISTRATION,
     levit::REGISTRATION,
@@ -173,7 +174,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("t5").with_encoder_decoder(t5::prepare),
     FamilyRegistration::new("vit").with_vision(vit::prepare),
     FamilyRegistration::new("vit_msn").with_vision(vit::prepare_msn),
-    wav2vec2::REGISTRATION,
+    waveform::WAV2VEC2,
     whisper::REGISTRATION,
     xlm::REGISTRATION,
     FamilyRegistration::new("xlm-roberta").with_encoder(roberta::prepare_xlm, true),
