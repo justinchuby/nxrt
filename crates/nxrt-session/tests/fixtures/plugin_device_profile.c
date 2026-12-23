@@ -14,6 +14,12 @@ static size_t growth_fail_fence_at;
 size_t fixture_growth_bytes(void) { return growth_bytes; }
 static size_t staged_compute_calls;
 static size_t deferred_compiles;
+static size_t factory_calls, capability_calls, compile_calls;
+void fixture_build_stats(size_t *counts) {
+    counts[0] = factory_calls;
+    counts[1] = capability_calls;
+    counts[2] = compile_calls;
+}
 static bool fail_deferred_compile;
 
 size_t fixture_staged_compute_calls(void) { return staged_compute_calls; }
@@ -113,6 +119,7 @@ static OrtStatus *check_model_path(const OrtGraph *graph, int allow_first_claim)
 }
 
 static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupportInfo *support) {
+    ++capability_calls;
     if (mode == 16)
         return api->CreateStatus(ORT_FAIL, "fixture without a release callback must not reach GetCapability");
     const OrtNode *nodes[4];
@@ -591,6 +598,7 @@ uint8_t nxrt_query_retained_device_v3(const OrtNodeComputeInfo *actual,
 
 static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fused,
                           size_t count, OrtNodeComputeInfo **infos, OrtNode **contexts) {
+    ++compile_calls;
     if (mode == 20) {
         ++deferred_compiles;
         if (fail_deferred_compile)
@@ -903,6 +911,7 @@ static const OrtCustomOp custom_op = {.version = ORT_API_VERSION};
 OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
                              const OrtLogger *logger, OrtEpFactory **out,
                              size_t capacity, size_t *count) {
+    ++factory_calls;
     static OrtEpFactory factory = {
         .ort_version_supported = ORT_API_VERSION,
         .GetSupportedDevices = discover,

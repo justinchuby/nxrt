@@ -54,7 +54,8 @@ impl crate::InferenceSession {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum MixedDeviceMemory {
+pub(crate) enum DevicePlacement {
+    Whole,
     Governed(usize),
     #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
     Probe {
@@ -70,7 +71,7 @@ pub struct PluginExecutionProvider {
     function_matcher: std::sync::OnceLock<Option<PluginFunctionMatcher>>,
     fusion_min_net_score: i64,
     ep_context_override: Option<EpContextOverride>,
-    mixed_device_memory: Option<MixedDeviceMemory>,
+    device_placement: Option<DevicePlacement>,
 }
 
 /// A strict Device offer bound to its provider, source projection, and
@@ -89,7 +90,7 @@ pub struct StrictDeviceRegionOffer<'a> {
 }
 
 pub(crate) enum DeviceOffers<'a> {
-    Whole(StrictDeviceRegionOffer<'a>),
+    Whole(SourceRegionClaim, PluginCompiledKernel),
     Cuts {
         whole_decline: EpError,
         offers: Vec<StrictDeviceRegionOffer<'a>>,
@@ -492,7 +493,6 @@ impl PluginExecutionProvider {
             .get_or_init(|| self.identity.function_matcher());
         let projection = verified_plugin_projection(Cow::Borrowed(graph), matcher.as_ref());
         let domain = self.cpu.resource_domain();
-        let mut probe = StrictDeviceProbe::open(&library, spec.registration(), geometry)?;
         let offer = |region: &Graph, claim, runtime_inputs, whole_source| StrictDeviceRegionOffer {
             provider: self,
             source: graph,
@@ -505,37 +505,62 @@ impl PluginExecutionProvider {
             geometry,
         };
 
-        let whole_decline = match probe.confirm(
-            &projection,
-            Some(initializers),
-            model_path.as_deref(),
-            domain,
-        )? {
-            StrictDeviceRegionDiscovery::Complete(claim) => {
-                let runtime_inputs = claim.input_values.clone();
-                let members: Vec<_> = view.nodes().collect();
-                let source = SourceRegionClaim::from_membership(&view, &members, |_| true);
-                let mut claim = SourceRegionClaim::from(claim);
-                claim.input_values.extend(
-                    source
-                        .input_values
-                        .into_iter()
-                        .filter(|&id| graph.is_initializer(id)),
-                );
-                return Ok(DeviceOffers::Whole(offer(
-                    &projection,
-                    claim,
-                    runtime_inputs,
-                    true,
-                )));
+        // Explicit cover discovery permits cutting around a source whose
+        // whole boundary is not representable. Ordinary sessions must surface
+        // malformed claims and never retry a failed Compile.
+        let declined = if matches!(policy, DeviceCoverPolicy::SuppliedHostCompiler) {
+            let mut probe = StrictDeviceProbe::open(&library, spec.registration(), geometry)?;
+            match probe.confirm(
+                &projection,
+                Some(initializers),
+                model_path.as_deref(),
+                domain,
+            )? {
+                StrictDeviceRegionDiscovery::Complete(_) => None,
+                StrictDeviceRegionDiscovery::Declined(error) => Some(error),
             }
-            // Ordinary execution must never recover from a malformed
-            // complete boundary by trying a different cut.
-            StrictDeviceRegionDiscovery::Declined(error) => match (&policy, &error) {
-                (DeviceCoverPolicy::SuppliedHostCompiler, _) => error,
-                (_, EpError::DeviceClaimDeclined(_)) => error,
-                _ => return Err(error),
-            },
+        } else {
+            None
+        };
+        let whole_decline = if let Some(error) = declined {
+            error
+        } else {
+            match PluginExecutionPlan::compile_with_device_label_and_model_path(
+                &projection,
+                Some(initializers),
+                &library,
+                spec.registration(),
+                spec.device_label(),
+                self.cpu.clone(),
+                nxrt_ep_api::abi::PluginClaimRequirement::AtLeastOneNode,
+                model_path.as_deref(),
+            ) {
+                Ok(compilation) => {
+                    let [claim] = compilation.claims() else {
+                        return Err(EpError::KernelFailed(format!(
+                            "provider '{}' must compile exactly one complete Device claim. Check the strict plugin registration",
+                            self.name(),
+                        )));
+                    };
+                    let kernel = compilation.plan().kernel(0).ok_or_else(|| EpError::KernelFailed(format!(
+                        "provider '{}' omitted the complete Device kernel. Check the plugin Compile callback", self.name(),
+                    )))?;
+                    // The strict compiler has canonicalized the runtime ports.
+                    // Only the source plan also needs Compile-owned weights.
+                    let members: Vec<_> = view.nodes().collect();
+                    let source = SourceRegionClaim::from_membership(&view, &members, |_| true);
+                    let mut claim = SourceRegionClaim::from(claim.clone());
+                    claim.input_values.extend(
+                        source
+                            .input_values
+                            .into_iter()
+                            .filter(|&id| graph.is_initializer(id)),
+                    );
+                    return Ok(DeviceOffers::Whole(claim, kernel));
+                }
+                Err(error @ EpError::DeviceClaimDeclined(_)) => error,
+                Err(error) => return Err(error),
+            }
         };
         if matches!(policy, DeviceCoverPolicy::WholeDevice) {
             return Ok(DeviceOffers::Cuts {
@@ -544,6 +569,7 @@ impl PluginExecutionProvider {
             });
         }
 
+        let mut probe = StrictDeviceProbe::open(&library, spec.registration(), geometry)?;
         let candidates = StrictDeviceProbe::source_candidates(
             &projection,
             Some(initializers),
@@ -778,7 +804,7 @@ impl PluginExecutionProvider {
         if !session.inputs().iter().any(|meta| meta.name == input) {
             return Err(crate::SessionError::InputNotFound { name: input.into() });
         }
-        let kernel = self.resident_kernel(session)?;
+        let (kernel, _) = self.resident_program(session)?;
         kernel.require_external_device_invocation()?;
         Ok(ExternalDeviceInvocation {
             kernel: kernel.clone(),
@@ -796,14 +822,23 @@ impl PluginExecutionProvider {
         session: &crate::InferenceSession,
         dispositions: &[PluginOutputDisposition],
     ) -> nxrt_ep_api::Result<PreparedDeviceInvocation> {
-        self.resident_kernel(session)?
-            .prepare_device_invocation(dispositions)
+        let (kernel, _) = self.resident_program(session)?;
+        kernel.prepare_device_invocation(dispositions)
     }
 
-    fn resident_kernel<'a>(
+    /// Inspect the source of this provider's complete Device program in
+    /// session port order, before any private lowering by the plugin.
+    pub fn resident_program_source<'a>(
         &self,
         session: &'a crate::InferenceSession,
-    ) -> nxrt_ep_api::Result<&'a PluginCompiledKernel> {
+    ) -> nxrt_ep_api::Result<&'a Graph> {
+        self.resident_program(session).map(|(_, source)| source)
+    }
+
+    fn resident_program<'a>(
+        &self,
+        session: &'a crate::InferenceSession,
+    ) -> nxrt_ep_api::Result<(&'a PluginCompiledKernel, &'a Graph)> {
         use crate::session_plan::SessionPlan;
         let (kernel, compiled) = match &session.exec {
             SessionPlan::Selected(_) => {
@@ -835,7 +870,7 @@ impl PluginExecutionProvider {
                 "resident invocation requires Session ports in compiled partition order; rebuild the Session without remapping the compiled boundary".into(),
             ));
         }
-        Ok(kernel)
+        Ok((kernel, compiled))
     }
 
     pub(crate) fn resident_partition_artifact<'a>(
@@ -893,7 +928,7 @@ impl PluginExecutionProvider {
             function_matcher: std::sync::OnceLock::new(),
             fusion_min_net_score: 0,
             ep_context_override: None,
-            mixed_device_memory: None,
+            device_placement: None,
         })
     }
 
@@ -933,7 +968,7 @@ impl PluginExecutionProvider {
             function_matcher: OnceLock::new(),
             fusion_min_net_score: self.fusion_min_net_score,
             ep_context_override: self.ep_context_override.clone(),
-            mixed_device_memory: Some(MixedDeviceMemory::Governed(scratch_bytes_per_region)),
+            device_placement: Some(DevicePlacement::Governed(scratch_bytes_per_region)),
         })
     }
 
@@ -942,35 +977,39 @@ impl PluginExecutionProvider {
         all(test, any(target_os = "linux", target_os = "macos"))
     ))]
     pub(crate) fn prefer_mixed_device_placement(mut self, scratch_bytes_per_region: usize) -> Self {
-        self.mixed_device_memory = Some(MixedDeviceMemory::Governed(scratch_bytes_per_region));
+        self.device_placement = Some(DevicePlacement::Governed(scratch_bytes_per_region));
         self
     }
 
     #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
     pub(crate) fn prefer_probed_mixed_device_placement(mut self, ordinal: u32) -> Self {
-        self.mixed_device_memory = Some(MixedDeviceMemory::Probe { ordinal });
+        self.device_placement = Some(DevicePlacement::Probe { ordinal });
         self
     }
 
-    pub(crate) fn static_region_ordinal(
+    /// A standard plugin may enumerate its own ordinal during Compile.
+    /// Every split cover needs its assignment before any region compiles.
+    pub(crate) fn static_region_device(
         &self,
         policy: crate::hetero::DeviceCoverPolicy,
-    ) -> Option<u32> {
+    ) -> crate::Result<Option<DeviceId>> {
+        use crate::hetero::DeviceCoverPolicy;
         use nxrt_ep_api::abi::PluginDeviceFactory;
-        let (factory, PluginDeviceGeometry::Static) = self.spec().contract().resident_binding()?
-        else {
-            return None;
-        };
-        match (factory, policy) {
-            (PluginDeviceFactory::Governed(memory), _) => Some(memory.ordinal()),
-            #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
-            (PluginDeviceFactory::Standard(_), crate::hetero::DeviceCoverPolicy::WholeDevice) => {
-                let MixedDeviceMemory::Probe { ordinal } = self.mixed_device_memory? else {
-                    return None;
-                };
-                Some(ordinal)
+        let assigned = |index| DeviceId::new(self.spec().device_type(), index);
+        let binding = self.spec().contract().resident_binding();
+        match (binding, policy) {
+            (Some((PluginDeviceFactory::Governed(memory), PluginDeviceGeometry::Static)), _) =>
+                Ok(Some(assigned(memory.ordinal()))),
+            (Some((PluginDeviceFactory::Standard(_), PluginDeviceGeometry::Static)), DeviceCoverPolicy::WholeDevice) => {
+                #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+                if let Some(DevicePlacement::Probe { ordinal }) = self.device_placement {
+                    return Ok(Some(assigned(ordinal)));
+                }
+                Ok(None)
             }
-            _ => None,
+            _ => Err(crate::SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: "the selected mixed Device path requires a governed strict Device registration with static geometry".into(),
+            }),
         }
     }
 
@@ -984,13 +1023,11 @@ impl PluginExecutionProvider {
         )
     }
 
-    pub(crate) fn certified_mixed_device_memory(
-        &self,
-    ) -> nxrt_ep_api::Result<Option<MixedDeviceMemory>> {
-        let Some(memory) = self.mixed_device_memory else {
-            return Ok(None);
-        };
-        if self.ep_context_override.is_some()
+    pub(crate) fn device_placement(&self) -> nxrt_ep_api::Result<Option<DevicePlacement>> {
+        if !matches!(
+            self.spec().contract().resident_binding(),
+            Some((_, PluginDeviceGeometry::Static))
+        ) || self.ep_context_override.is_some()
             || self
                 .spec()
                 .options()
@@ -999,18 +1036,22 @@ impl PluginExecutionProvider {
         {
             return Ok(None);
         }
+        let Some(memory) = self.device_placement else {
+            return Ok(Some(DevicePlacement::Whole));
+        };
         let library = self.library()?;
         if !library.supports_independent_compute_infos() {
             tracing::trace!(
                 provider = self.name(),
                 "keeping strict Device placement without independent Compile batches"
             );
-            return Ok(None);
+            return Ok(Some(DevicePlacement::Whole));
         }
         let eligible = match memory {
-            MixedDeviceMemory::Governed(_) => self.is_governed_static_device(),
+            DevicePlacement::Whole => false,
+            DevicePlacement::Governed(_) => self.is_governed_static_device(),
             #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
-            MixedDeviceMemory::Probe { .. } => {
+            DevicePlacement::Probe { .. } => {
                 use nxrt_ep_api::abi::{PluginDeviceFactory, extensions};
                 let required = extensions::CAP_PROBE_DEVICE_MEMORY_V1
                     | extensions::CAP_CREATE_CONFIGURED_FACTORY_V1;
@@ -1023,7 +1064,11 @@ impl PluginExecutionProvider {
                 ) && library.extension_capabilities() & required == required
             }
         };
-        Ok(eligible.then_some(memory))
+        Ok(Some(if eligible {
+            memory
+        } else {
+            DevicePlacement::Whole
+        }))
     }
 
     #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
@@ -1081,7 +1126,7 @@ impl PluginExecutionProvider {
                 function_matcher: OnceLock::new(),
                 fusion_min_net_score: self.fusion_min_net_score,
                 ep_context_override: None,
-                mixed_device_memory: None,
+                device_placement: None,
             },
             usize::try_from(info.free_bytes).unwrap_or(usize::MAX),
         ))
@@ -1117,7 +1162,7 @@ impl PluginExecutionProvider {
             function_matcher: std::sync::OnceLock::new(),
             fusion_min_net_score: self.fusion_min_net_score,
             ep_context_override: Some(EpContextOverride::DumpTo(ctx_path.to_path_buf())),
-            mixed_device_memory: self.mixed_device_memory,
+            device_placement: self.device_placement,
         })
     }
 
@@ -1132,7 +1177,7 @@ impl PluginExecutionProvider {
             function_matcher: std::sync::OnceLock::new(),
             fusion_min_net_score: self.fusion_min_net_score,
             ep_context_override: Some(EpContextOverride::SuppressDump),
-            mixed_device_memory: self.mixed_device_memory,
+            device_placement: self.device_placement,
         })
     }
 
@@ -2835,13 +2880,13 @@ pub(crate) mod domain_tests {
                 .to_string()
                 .contains("does not certify independent Compile batches")
         );
-        assert!(
+        assert!(matches!(
             uncertified
                 .prefer_mixed_device_placement(1 << 20)
-                .certified_mixed_device_memory()
-                .unwrap()
-                .is_none()
-        );
+                .device_placement()
+                .unwrap(),
+            Some(super::DevicePlacement::Whole)
+        ));
         let error = cold_load(&device);
         assert!(
             error.contains("fixture reached Device CreateEp with its exact hardware"),
@@ -3482,7 +3527,45 @@ pub(crate) mod domain_tests {
         );
         drop(mixed_session);
 
+        // SAFETY: this fixture exports a synchronous writer of three counters.
+        // The borrowed symbol cannot outlive the loaded library.
+        let builds =
+            unsafe { fixture.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }
+                .unwrap();
+        let stats = || {
+            let mut counts = [0; 3];
+            unsafe { builds(counts.as_mut_ptr()) };
+            counts
+        };
+        let before = stats();
         let (mut session, provider) = build_session(weighted, "initializer").unwrap();
+        let region = &session.heterogeneous_plan().unwrap().partitions[0];
+        assert_eq!(region.nodes.len(), 2);
+        assert_eq!(region.device, DeviceId::new(DeviceType::Custom(42), 7));
+        assert_eq!(
+            provider
+                .resident_program_source(&session)
+                .unwrap()
+                .num_nodes(),
+            2
+        );
+        assert_eq!(stats(), before.map(|value| value + 1));
+        let invocation = session
+            .prepare_resident_invocation(&[PluginOutputDisposition::Resident])
+            .unwrap();
+        assert!(invocation.try_open_device_stream().unwrap().is_none());
+        assert!(invocation.open_device_stream().is_err());
+        assert!(
+            invocation
+                .run(
+                    vec![
+                        nxrt_ep_api::abi::PluginDeviceInput::Host(&5.0f32.to_ne_bytes()),
+                        nxrt_ep_api::abi::PluginDeviceInput::Host(&2.0f32.to_ne_bytes()),
+                    ],
+                    None
+                )
+                .is_err()
+        );
         assert_eq!(session.device_id(), DeviceId::cpu());
         assert!(
             provider
@@ -3494,6 +3577,11 @@ pub(crate) mod domain_tests {
         let outputs = session.run(&[("x", &x), ("y", &y)]).unwrap();
         assert_eq!(outputs[0].device(), DeviceId::cpu());
         assert_eq!(outputs[0].to_vec_f32(), vec![9.]);
+        let changed = crate::Tensor::from_f32(&[1], &[6.]).unwrap();
+        let outputs = session.run(&[("x", &changed), ("y", &y)]).unwrap();
+        assert_eq!(outputs[0].to_vec_f32(), vec![10.]);
+        assert_eq!(stats(), before.map(|value| value + 1));
+        drop(invocation);
         drop(session);
 
         let (session, provider) = build_session(valid.clone(), "whole").unwrap();
