@@ -7,6 +7,8 @@ static const OrtApi *api;
 static OrtHardwareDevice *advertised;
 static int mode;
 static bool dynamic_scratch;
+static bool packed_projection;
+static int8_t packed_codes[32];
 static float compiled_weight;
 static size_t copies;
 static size_t growth_bytes;
@@ -80,6 +82,10 @@ static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
         *pending = *current->scratch;
         current->scratch = NULL;
     }
+    if (mode == 20 && packed_projection) {
+        current->pending = NULL;
+        return NULL;
+    }
     *pending += (mode == 18 || mode == 21) ? current->increment : 1;
     if (mode == 18 || mode == 21) current->pending = NULL;
     return NULL;
@@ -138,6 +144,11 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
         for (size_t i = 0; i < count; ++i) {
             const char *op = NULL;
             CHECK(api->Node_GetOperatorType(nodes[i], &op));
+            if (mode == 20 && !strcmp(op, "MulMat")) {
+                OrtNodeFusionOptions owns_weights = {ORT_API_VERSION, true};
+                return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(
+                    support, &nodes[i], 1, &owns_weights);
+            }
             if (!strcmp(op, mode == 19 ? "TestAppend" : mode == 20 ? "Deferred" : "Add"))
                 return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, &nodes[i], 1, NULL);
         }
@@ -215,10 +226,23 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
         CHECK(api->KernelContext_GetInput(context, 0, &input));
         CHECK(api->GetTensorSizeInBytes(input, &bytes));
+        CHECK(api->GetTensorData(input, &x));
+        if (packed_projection) {
+            const int64_t output_shape[] = {1, 1};
+            if (bytes != 32 * sizeof(float) || !stream)
+                return api->CreateStatus(ORT_FAIL, "expected one Q8_0 activation row and a stream");
+            CHECK(api->KernelContext_GetOutput(context, 0, output_shape, 2, &output));
+            CHECK(api->GetTensorMutableData(output, &y));
+            float sum = 0;
+            for (size_t i = 0; i < 32; ++i)
+                sum += ((const float *)x)[i] * packed_codes[i];
+            *(float *)y = sum;
+            ((struct ResidentStream *)stream)->pending = y;
+            return NULL;
+        }
         if (!bytes || bytes % sizeof(float))
             return api->CreateStatus(ORT_FAIL, "expected a nonempty float vector");
         const int64_t shape[] = {(int64_t)(bytes / sizeof(float))};
-        CHECK(api->GetTensorData(input, &x));
         CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
         CHECK(api->GetTensorMutableData(output, &y));
         if (!stream) return api->CreateStatus(ORT_FAIL, "missing ordered stream");
@@ -663,7 +687,14 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
         if (mode == 3 && strcmp(first, "out"))
             return api->CreateStatus(ORT_FAIL, "explicit output changed");
     }
-    if (mode == 3 || mode == 6 || mode == 7) {
+    if (mode == 20) {
+        const OrtNode *node;
+        const char *op;
+        CHECK(api->Graph_GetNodes(graphs[0], &node, 1));
+        CHECK(api->Node_GetOperatorType(node, &op));
+        packed_projection = !strcmp(op, "MulMat");
+    }
+    if (mode == 3 || mode == 6 || mode == 7 || packed_projection) {
         size_t n;
         const OrtValueInfo *initializer;
         const OrtValue *value;
@@ -674,7 +705,15 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
         CHECK(api->Graph_GetInitializers(graphs[0], &initializer, 1));
         CHECK(api->ValueInfo_GetInitializerValue(initializer, &value));
         CHECK(api->GetTensorData(value, &data));
-        memcpy(&compiled_weight, data, sizeof(compiled_weight));
+        if (packed_projection) {
+            size_t bytes;
+            CHECK(api->GetTensorSizeInBytes(value, &bytes));
+            if (bytes != 34 || memcmp(data, "\x00\x3c", 2))
+                return api->CreateStatus(ORT_FAIL, "expected one unit-scale Q8_0 block");
+            memcpy(packed_codes, (const uint8_t *)data + 2, sizeof(packed_codes));
+        } else {
+            memcpy(&compiled_weight, data, sizeof(compiled_weight));
+        }
     }
     if (mode == 3 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 10) {
         copies = 0;

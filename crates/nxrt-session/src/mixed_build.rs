@@ -281,6 +281,9 @@ fn certified_device_settings<'a>(
         || mode.require_cuda
         || !mode.hetero_enabled
         || selected.shared_weights.is_some()
+        // Preserve the exclusive program's verified function catalog. A
+        // partial claim cannot authorize expansion or a different compiler.
+        || nxrt_executor::contains_model_function_calls(graph)
     {
         DeviceCoverPolicy::WholeDevice
     } else {
@@ -290,7 +293,6 @@ fn certified_device_settings<'a>(
         .nodes()
         .values()
         .any(|node| node.has_runtime_artifact())
-        || nxrt_executor::contains_model_function_calls(graph)
     {
         return Ok(None);
     }

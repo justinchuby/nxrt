@@ -390,8 +390,13 @@ A session with a shared weight group accepts only the complete
 Device claim. It retains the original group guard. Preparing that invocation
 proves the plugin's semantic inventory is stateless, so explicit feedback can
 use the normal publication protocol. Plans with other participants retain
-their state inventory restrictions. Model-local functions,
-export, a different caller fallback or advanced execution resources keep
+their state inventory restrictions. A graph retaining model-local calls
+requires one complete claim. Native checks the pinned plugin's candidacy
+tag against both the declaration and the encoded executable body. The
+strict Device contract independently checks the canonical operation before
+Compile. The source plan retains the original node IDs and immutable weights.
+A missing matcher or a mismatched body cannot authorize a packed operation.
+Export, a different caller fallback or advanced execution resources keep
 the original exclusive path.
 
 The built-in governed CUDA selector permits split discovery by default and

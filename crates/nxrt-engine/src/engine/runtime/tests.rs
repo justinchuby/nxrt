@@ -1660,7 +1660,6 @@ fn symbolic_cuda_declared_hidden_requires_query_aligned_fp32() -> anyhow::Result
 fn explicit_cuda_bare_gguf_runs_original_indexed_decoder() -> anyhow::Result<()> {
     use crate::NativeDecodeDevice::{Cpu, Cuda};
     use crate::native_decode::resident::take_prefill_rows;
-    use nxrt_ep_api::abi::PluginPartitionArtifact;
 
     let path = PathBuf::from(
         std::env::var_os("QWEN25_CUDA_GGUF_TEST_FILE")
@@ -1735,21 +1734,20 @@ fn explicit_cuda_bare_gguf_runs_original_indexed_decoder() -> anyhow::Result<()>
         .context("the public CUDA Engine omitted its decoder")?;
     let session = decoder.inference_session();
     assert!(session.execution_provider_fallback_report().is_none());
-    assert_eq!(session.graph().num_nodes(), 1);
-    let artifact = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .and_then(|node| node.runtime_artifact::<PluginPartitionArtifact>())
-        .context(
-            "the public bare-GGUF Engine did not compile as a strict configured plugin partition",
-        )?;
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-    assert_eq!(artifact.shape_graph().num_nodes(), 635);
-    assert_eq!(artifact.shape_graph().inputs().len(), 52);
-    assert_eq!(artifact.shape_graph().outputs().len(), 50);
-    let mut structural = artifact.shape_graph().clone();
+    let plan = session
+        .heterogeneous_plan()
+        .context("the public bare-GGUF Engine omitted its CUDA region plan")?;
+    assert_eq!(plan.partitions.len(), 1);
+    assert_eq!(
+        plan.partitions[0].device,
+        nxrt_ir::DeviceId::new(nxrt_ir::DeviceType::Cuda, 0)
+    );
+    assert_eq!(plan.partitions[0].nodes.len(), 635);
+    assert!(plan.transfers.is_empty());
+    assert_eq!(session.graph().num_nodes(), 635);
+    assert_eq!(session.graph().inputs().len(), 52);
+    assert_eq!(session.graph().outputs().len(), 50);
+    let mut structural = session.graph().clone();
     let external = structural
         .initializers()
         .iter()
