@@ -481,29 +481,6 @@ impl HipApi {
         )))
     }
 
-    pub(crate) fn probe_device_memory(
-        path: &Path,
-        ordinal: u32,
-    ) -> Result<nxrt_ep_api::abi::extensions::DeviceMemoryInfo> {
-        let api = HipApi::load(path)?;
-        let ordinal = api.visible_ordinal(ordinal)?;
-        // SAFETY: hipMemGetInfo takes two writable size_t outputs. Keep the
-        // runtime loaded and select the owning device on this thread.
-        let query: unsafe extern "C" fn(*mut usize, *mut usize) -> c_int =
-            unsafe { symbol(&api.library, c"hipMemGetInfo")? };
-        let _guard = api.select(ordinal)?;
-        let (mut free, mut total) = (0, 0);
-        api.check(
-            unsafe { query(&mut free, &mut total) },
-            "hipMemGetInfo",
-            ordinal,
-        )?;
-        Ok(nxrt_ep_api::abi::extensions::DeviceMemoryInfo {
-            free_bytes: free as u64,
-            total_bytes: total as u64,
-        })
-    }
-
     fn select(&self, ordinal: c_int) -> Result<DeviceGuard<'_>> {
         let mut previous = 0;
         // SAFETY: The output is writable, and both calls operate on this thread.
@@ -519,6 +496,29 @@ impl HipApi {
             _thread: PhantomData,
         })
     }
+}
+
+pub(crate) fn probe_device_memory(
+    path: &Path,
+    ordinal: u32,
+) -> Result<nxrt_ep_api::abi::extensions::DeviceMemoryInfo> {
+    let api = HipApi::load(path)?;
+    let ordinal = api.visible_ordinal(ordinal)?;
+    // SAFETY: hipMemGetInfo takes two writable size_t outputs. Keep the
+    // runtime loaded and select the owning device on this thread.
+    let query: unsafe extern "C" fn(*mut usize, *mut usize) -> c_int =
+        unsafe { symbol(&api.library, c"hipMemGetInfo")? };
+    let _guard = api.select(ordinal)?;
+    let (mut free, mut total) = (0, 0);
+    api.check(
+        unsafe { query(&mut free, &mut total) },
+        "hipMemGetInfo",
+        ordinal,
+    )?;
+    Ok(nxrt_ep_api::abi::extensions::DeviceMemoryInfo {
+        free_bytes: free as u64,
+        total_bytes: total as u64,
+    })
 }
 
 pub(crate) struct DeviceGuard<'a> {
