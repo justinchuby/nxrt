@@ -937,7 +937,7 @@ fn projected_key_layout_matches_scalar_oracle_without_exposing_intermediates() {
     for (rows, heads, width) in [(128, 4, 16), (4096, 8, 40)] {
         let c = heads * width;
         let g = projected_keys(rows, heads, width);
-        let kernel = crate::AneExecutionProvider
+        let kernel = crate::AneExecutionProvider::default()
             .compile_fp32_with_fp16_compute(&g)
             .unwrap();
         let data = (0..rows * c)
@@ -1106,7 +1106,7 @@ fn check_attention_tiles(heads: usize, rows: usize) {
     let p = op(&mut g, "Softmax", &[scores], &[1, heads, rows, 4096], &[]);
     let y = op(&mut g, "MatMul", &[p, v], &shapes[0], &[]);
     g.add_output(y);
-    let kernel = crate::AneExecutionProvider
+    let kernel = crate::AneExecutionProvider::default()
         .compile_fp32_with_fp16_compute(&g)
         .unwrap();
     // Two equal groups have scores x and -x. Concentrate each group's
@@ -1323,7 +1323,7 @@ fn channels_last_filter_matches_ane_output() {
     let y = op(&mut g, "Conv", &[x, w], &dst, &[]);
     g.set_inputs(vec![x]);
     g.set_outputs(vec![y]);
-    let kernel = crate::AneExecutionProvider
+    let kernel = crate::AneExecutionProvider::default()
         .compile_fp32_with_fp16_compute(&g)
         .unwrap();
     let mut out = vec![0f32; 448];
@@ -1499,7 +1499,7 @@ fn native_constant_upsampling_matches_scatter() {
     use nxrt_ir::{DeviceId, compute_contiguous_strides};
     for case in [Temporal, Spatial, Width] {
         let g = upsample_graph(case);
-        let kernel = crate::AneExecutionProvider
+        let kernel = crate::AneExecutionProvider::default()
             .compile_fp32_with_fp16_compute(&g)
             .unwrap();
         let data: Vec<_> = (0..64).map(|i| ((i % 11) as f32 - 5.) / 8.).collect();
@@ -1719,7 +1719,7 @@ fn native_overlap_add_preserves_logical_output() {
     use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
     use nxrt_ir::DeviceId;
     let g = cropped_wave();
-    let k = crate::AneExecutionProvider
+    let k = crate::AneExecutionProvider::default()
         .compile_fp32_with_fp16_compute(&g)
         .unwrap();
     let data: Vec<_> = (0..32).map(|i| ((i % 9) as f32 - 4.) / 8.).collect();
@@ -1888,7 +1888,7 @@ fn run_native(g: Graph, data: &[&[f32]]) -> Vec<Vec<f32>> {
     use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
     use nxrt_ir::{DeviceId, compute_contiguous_strides};
     assert_eq!(data.len(), g.inputs().len());
-    let k = crate::AneExecutionProvider
+    let k = crate::AneExecutionProvider::default()
         .compile_fp32_with_fp16_compute(&g)
         .unwrap();
     let layout = |&id| {
@@ -2309,4 +2309,33 @@ fn native_reverse_softplus() {
     for (x, y) in [13f32, 2., 0., -12.].into_iter().zip(&out[0]) {
         assert!((x.exp().ln_1p() - y).abs() < 0.003);
     }
+}
+
+#[test]
+fn plugin_precision_requires_opt_in_and_preserves_boundary_slots() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let replaced = weight(&mut g, DataType::Int64, &[2], &[1i64, 16]);
+    let input = g.create_value(DataType::Float32, static_shape([1, 16]));
+    g.set_inputs(vec![replaced, input]);
+    let y = op(&mut g, "Sigmoid", &[input], &[1, 16], &[]);
+    g.set_outputs(vec![y]);
+    let provider = crate::AneExecutionProvider {
+        allow_fp16_compute: true,
+    };
+    for materialize in [false, true] {
+        assert!(
+            crate::AneExecutionProvider::default()
+                .partition_plan(&g, materialize)
+                .is_err()
+        );
+        let (plan, dtype) = provider.partition_plan(&g, materialize).unwrap();
+        assert_eq!(dtype, DataType::Float32);
+        assert_eq!(plan.inputs.len(), 1);
+        assert_eq!(plan.inputs.values().next().unwrap().0, 1);
+    }
+    // An overridable shape that still feeds a node cannot be frozen.
+    let z = op(&mut g, "Reshape", &[y, replaced], &[1, 16], &[]);
+    g.set_outputs(vec![z]);
+    assert!(provider.partition_plan(&g, false).is_err());
 }
