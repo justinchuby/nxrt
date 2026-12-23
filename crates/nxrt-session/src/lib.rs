@@ -898,7 +898,7 @@ impl SessionRuntimePolicy {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct PreparationOptions {
     level: OptimizationLevel,
     conversion: OpsetConversionPolicy,
@@ -1262,7 +1262,8 @@ impl SessionBuilder {
     /// Select a complete Host cover from the explicitly configured providers'
     /// compiled offers, instead of assigning individual nodes. Uses any hard
     /// `placement_control` and `placement_cost_model` supplied to this builder.
-    /// Requires `optimization=none` so ranking reflects the compiled work.
+    /// Region work is priced only for `optimization=none`. With optional
+    /// rewrites, the compiled work is unknown and placement keeps priority.
     /// `admit_resources` checks memory and residency for complete alternatives
     /// before pricing. It must not compile, mutate providers, or reserve
     /// resources for a trial cover.
@@ -1545,10 +1546,6 @@ impl SessionBuilder {
         if self.compiled_host_placement.is_some() {
             let unsupported = [
                 (
-                    level != OptimizationLevel::None,
-                    "set optimization=none so the modeled work matches compilation",
-                ),
-                (
                     !matches!(self.execution_policy, ExecutionPolicy::Explicit(_)),
                     "configure an explicit order of Host compilers",
                 ),
@@ -1663,6 +1660,24 @@ impl SessionBuilder {
             }
         }
 
+        if let Some(admit_resources) = self.compiled_host_placement.take() {
+            let mut session = self.build_compiled_host_cover(
+                graph,
+                weights,
+                model_path.as_deref(),
+                providers,
+                admit_resources,
+                PreparationOptions {
+                    level,
+                    conversion: opset_conversion,
+                },
+            )?;
+            session.model_metadata = model_metadata;
+            session.ep_context_config = ep_context_config;
+            warmup_configured_session(&mut session, &self.warmup_shapes)?;
+            return Ok((session, parameter_inputs));
+        }
+
         // Provider probes and explicit placement must agree on source IDs.
         // Only caller-mandated conversion and ingress legalization precede them.
         prepare_ingress(
@@ -1671,27 +1686,13 @@ impl SessionBuilder {
             level,
             !ep_context_config.enable,
             opset_conversion,
-            ConversionProviders {
+            StrictAdmission::Legacy(ConversionProviders {
                 order: &providers,
                 cpu_fallback: self.cpu_fallback_provider.as_deref(),
                 require_cuda: self.runtime_policy.require_cuda,
                 model_path: model_path.as_deref(),
-            },
+            }),
         )?;
-
-        if let Some(admit_resources) = self.compiled_host_placement.take() {
-            let mut session = self.build_compiled_host_cover(
-                graph,
-                weights,
-                model_path.as_deref(),
-                providers,
-                admit_resources,
-            )?;
-            session.model_metadata = model_metadata;
-            session.ep_context_config = ep_context_config;
-            warmup_configured_session(&mut session, &self.warmup_shapes)?;
-            return Ok((session, parameter_inputs));
-        }
 
         let mut providers = providers;
         let shared_weight_guard: Option<std::sync::Arc<SharedWeightSessionGuard>> =
@@ -1963,7 +1964,16 @@ impl SessionBuilder {
         model_path: Option<&Path>,
         providers: ExecutionProviderOrder,
         admit_resources: HostCoverAdmission,
+        preparation: PreparationOptions,
     ) -> Result<InferenceSession> {
+        prepare_ingress(
+            &mut graph,
+            &weights,
+            preparation.level,
+            true,
+            preparation.conversion,
+            StrictAdmission::CompiledHostCover,
+        )?;
         executor::prepare_execution(&mut graph)?;
         graph.normalize_domains();
         nxrt_loader::validate_model_for_native_execution(&graph)?;
@@ -2001,13 +2011,14 @@ impl SessionBuilder {
                 error => error,
             }
         };
-        let offers = hetero::HostRegionOffers::query_with_control(
+        let offers = hetero::HostRegionOffers::query_for_preparation(
             &graph,
             weights,
             model_path,
             candidates,
             &self.load_limits,
             control.clone(),
+            preparation,
         )
         .map_err(&with_resource_context)?;
         let allow_split = session_build::hetero_placement_env_enabled(true);
@@ -2283,6 +2294,13 @@ struct ConversionProviders<'a> {
     model_path: Option<&'a Path>,
 }
 
+enum StrictAdmission<'a> {
+    Legacy(ConversionProviders<'a>),
+    // The converted graph must receive a complete compiled Host cover.
+    // No earlier leaf probe may authorize it or veto that cover.
+    CompiledHostCover,
+}
+
 fn lower_ingress(
     graph: &mut nxrt_ir::Graph,
     weights: &std::sync::Arc<nxrt_loader::WeightStore>,
@@ -2316,10 +2334,10 @@ fn prepare_ingress(
     level: OptimizationLevel,
     allow_opset_bump: bool,
     conversion: OpsetConversionPolicy,
-    providers: ConversionProviders<'_>,
+    admission: StrictAdmission<'_>,
 ) -> Result<()> {
     if conversion == OpsetConversionPolicy::Strict {
-        convert_strict(graph, weights, level, providers)?;
+        convert_strict(graph, weights, level, admission)?;
     }
     if level == OptimizationLevel::All {
         lower_ingress(
@@ -2376,12 +2394,12 @@ fn prepare_cpu_graph(
         level,
         allow_opset_bump,
         conversion,
-        ConversionProviders {
+        StrictAdmission::Legacy(ConversionProviders {
             order: &order,
             cpu_fallback: None,
             require_cuda: false,
             model_path: None,
-        },
+        }),
     )?;
     let ctx = (PreparationOptions { level, conversion }).pass_context(weights, !allow_opset_bump);
     // Measure the session's constraints on the shared optional helper rather
@@ -2394,7 +2412,7 @@ fn convert_strict(
     graph: &mut nxrt_ir::Graph,
     weights: &std::sync::Arc<nxrt_loader::WeightStore>,
     level: OptimizationLevel,
-    providers: ConversionProviders<'_>,
+    admission: StrictAdmission<'_>,
 ) -> Result<()> {
     if level != OptimizationLevel::All {
         return Err(SessionError::OpsetConversion {
@@ -2417,8 +2435,9 @@ fn convert_strict(
             });
         }
         if let Some(candidate) = candidate {
-            if let Some(diagnostics) =
-                changed_provider_decline(&candidate, graph, weights, &report, &providers)
+            if let StrictAdmission::Legacy(providers) = &admission
+                && let Some(diagnostics) =
+                    changed_provider_decline(&candidate, graph, weights, &report, providers)
             {
                 return Err(SessionError::OpsetConversion { diagnostics });
             }

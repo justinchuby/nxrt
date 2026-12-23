@@ -134,9 +134,15 @@ compiles; the first selected provider in candidate order owns session-level
 Host allocations, including byte-backed forwarded and repeated outputs.
 This explicit search does not change ordinary session placement.
 
-`SessionBuilder::compiled_host_placement(admit_resources)` opts into this search for a
-normally loaded model. Configure an explicit Host provider order and set
-`optimization=none` so ranking reflects the required rewrites that compile.
+`SessionBuilder::compiled_host_placement(admit_resources)` opts into this
+search for a normally loaded model. Configure an explicit Host provider
+order. Compilers honor the caller's rewrite policy. `optimization=none`
+can price required-only region work; with optional rewrites that work is
+unknown, so priority decides among admitted covers and copy costs remain
+visible.
+Explicit strict opset conversion still upgrades the source before discovery.
+Admission of the converted graph is proved by the complete Host cover, not
+by an earlier per-node capability check.
 An eligible linked CPU provider can supply its compiling fork on the original
 allocation context; callers do not need to install a graph compiler on it.
 The builder uses `placement_control` and `placement_cost_model`, retains the

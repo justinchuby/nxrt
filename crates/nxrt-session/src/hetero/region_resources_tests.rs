@@ -510,7 +510,6 @@ fn host_resources_survive_compiled_cpu_split_and_reject_rebinding() {
                 .execution_providers(order.clone())
                 .execution_resources(resources.clone())
                 .compiled_host_placement(|_| Ok(true))
-                .option("optimization", "none")
         };
         let controls =
             PlacementControl::new().pin_region(crate::RegionSelector::Nodes([add].into()), EpId(0));
@@ -532,6 +531,14 @@ fn host_resources_survive_compiled_cpu_split_and_reject_rebinding() {
         unsafe { counts(calls.as_mut_ptr()) };
         assert_eq!(calls[2], 2);
         let mut session = builder().placement_control(controls).build().unwrap();
+        assert!(
+            session
+                .lowered_cover_cost()
+                .unwrap()
+                .regions
+                .iter()
+                .all(Option::is_none)
+        );
         let plan = session.heterogeneous_plan().unwrap();
         assert_eq!(plan.partitions.len(), 2);
         assert_eq!(plan.partitions[1].ep, EpId(2));
