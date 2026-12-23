@@ -530,6 +530,51 @@ fn pair_fixture(label: &str, name: &str) -> (impl Drop, StrictDevicePluginSpec) 
 }
 
 #[test]
+fn captured_dispatch_pins_outputs_through_independent_work() {
+    let (_dir, plugin) = pair_fixture("pending-capture", "feedback-feed");
+    let (session, head) = paired_plan(plugin, true);
+    let stream = session.stream();
+    let pin = head.pin().unwrap();
+    let feed = session.upload_input(1, &2f32.to_ne_bytes()).unwrap();
+    let dispatch = session
+        .plan
+        .prepare_bound_dispatch(
+            stream,
+            &[pin.get().get("x").unwrap(), &feed],
+            &mut vec![stream.allocate(4).unwrap(), stream.allocate(4).unwrap()],
+            &mut vec![],
+            None,
+        )
+        .unwrap();
+    let mut sequence = stream.prepare_fixed_sequence(&mut [dispatch]).unwrap();
+    drop(feed);
+    sequence.run_with_capture_attempt().unwrap();
+    assert!(sequence.is_captured());
+    sequence.refill_input(0, 1, &5f32.to_ne_bytes()).unwrap();
+    let mut observed = false;
+    sequence
+        .run_during(|| {
+            let error = stream.allocate(4).err().unwrap();
+            assert!(error.to_string().contains("PendingDispatch"), "{error}");
+            observed = true;
+        })
+        .unwrap();
+    assert!(observed);
+    // The second Add only completes at Flush.
+    assert_eq!(sequence.readback(0, 1).unwrap(), 7f32.to_ne_bytes());
+    sequence.refill_input(0, 1, &(-1f32).to_ne_bytes()).unwrap();
+    let error = sequence
+        .run_during(|| panic!("failed launch cannot run Host work"))
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("fixture replay error"),
+        "{error}"
+    );
+    assert!(sequence.readback(0, 1).is_err());
+    assert!(stream.allocate(4).is_ok());
+}
+
+#[test]
 fn paired_history_uses_one_ticket_across_reversed_ports() {
     let (_dir, plugin) = pair_fixture("pair", "feedback-pair");
     paired_feedback(plugin);

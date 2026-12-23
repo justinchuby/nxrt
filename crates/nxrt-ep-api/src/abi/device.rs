@@ -3725,7 +3725,23 @@ mod tests {
                 let mut sequence = [prepare(&seed, vec![]), linked(0), linked(1), linked(0)];
                 let allocations = DEVICE_ALLOCS.load(Relaxed);
                 let copies = SYNCHRONOUS_COPIES.load(Relaxed);
-                let completed = stream.run_certified_dispatches(&mut sequence).unwrap();
+                let mut ran = false;
+                let completed = stream
+                    .run_certified_dispatches_during(&mut sequence, || {
+                        assert_eq!(COMPUTES.load(Relaxed), computes + 4);
+                        assert_eq!(FLUSHES.load(Relaxed), flushes);
+                        assert!(
+                            stream
+                                .allocate(4)
+                                .err()
+                                .unwrap()
+                                .to_string()
+                                .contains("PendingDispatch")
+                        );
+                        ran = true;
+                    })
+                    .unwrap();
+                assert!(ran);
                 assert_eq!(COMPUTES.load(Relaxed), computes + 4);
                 assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
                 assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
@@ -3738,6 +3754,14 @@ mod tests {
                     );
                 }
 
+                let flushes = FLUSHES.load(Relaxed);
+                let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut calls = [prepare(&seed, vec![])];
+                    let _ = stream
+                        .run_certified_dispatches_during(&mut calls, || panic!("Host unwind"));
+                }));
+                assert!(unwind.is_err());
+                assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
                 let mut single = [prepare(&seed, vec![])];
                 let result = stream.run_certified_dispatches(&mut single).unwrap();
                 assert_eq!(
@@ -3769,8 +3793,15 @@ mod tests {
             assert_eq!(COMPUTES.load(Relaxed), computes + 3);
             assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
-            for _ in 0..2 {
-                fixed.run().unwrap();
+            for turn in 0..2 {
+                let mut ran = false;
+                fixed
+                    .run_during(|| {
+                        assert_eq!(FLUSHES.load(Relaxed), flushes + 1 + turn);
+                        ran = true;
+                    })
+                    .unwrap();
+                assert!(ran);
                 assert_eq!(fixed.readback(0, 0).unwrap(), 8_u32.to_ne_bytes());
                 let word = fixed
                     .with_readback(1, 0, |bytes| u32::from_ne_bytes(bytes.try_into().unwrap()))
