@@ -326,7 +326,7 @@ fn region_arena_isolates_serial_scratch_storage_and_bound_outputs() {
     );
     assert!(other.run_in_temporary_host_arena(&ticket, &inputs).is_err());
     assert!(session.run_scoped_host_inputs(&inputs).is_err());
-    assert!(session.exec.warmup().is_err());
+    assert!(session.warmup(&[]).is_err());
     assert!(
         session
             .prepare_with_device_bindings(&[("x", &x)], &mut bindings)
