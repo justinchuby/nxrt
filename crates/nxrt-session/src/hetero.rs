@@ -1245,7 +1245,7 @@ impl HeterogeneousExecutor {
             &ports,
             &retained,
             &occupied,
-            &host_offers,
+            host_offers.iter(),
             Some((graph, &providers[0])),
         )?;
         if occupied.len()
@@ -1484,9 +1484,10 @@ impl SelectedHostCover {
 }
 
 impl HostRegionOffers {
-    /// Discover every candidate's offers once, without compiling. An optional
-    /// model path must be absolute so discovery and compilation resolve the
-    /// same artifacts even if the working directory changes.
+    /// Discover candidates' offers without compiling. Keep unseeded offers
+    /// and ask for residual offers when a candidate's region crosses the
+    /// preferred higher-priority cut. An optional model path must be absolute
+    /// so discovery and compilation resolve the same artifacts.
     pub fn query(
         graph: &Graph,
         weights: Arc<WeightStore>,
@@ -1504,16 +1505,70 @@ impl HostRegionOffers {
             .collect();
         validate_source_for_host_regions(graph, &providers, limits)?;
         let source = Arc::new(graph.clone());
+        let cache = source_view_cache(&source)?;
+        let view = nxrt_ir::GraphView::new(&source, &cache);
+        let ports = OrtGraphView::new(&view);
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+        let symbols: Vec<_> = source
+            .nodes()
+            .keys()
+            .flat_map(|node| output_symbols(&source, node).map(move |symbol| (node, symbol)))
+            .collect();
         let mut offers = Vec::new();
+        let mut preferred = Vec::<Partition>::new();
+        let mut occupied = HashSet::new();
         for provider in providers {
             let compiler = require_host_region_compiler(&provider)?;
-            let claims = SourceRegionClaim::query(
+            let mut claims = SourceRegionClaim::query(
                 provider.provider.as_ref(),
                 &source,
                 &resolver,
                 model_path,
             )?;
+            if !provider.provider.requires_exclusive_graph_claim()
+                && occupied.len() < source.num_nodes()
+            {
+                if claims.iter().any(|claim| {
+                    claim.node_ids.iter().any(|id| occupied.contains(id))
+                        && claim.node_ids.iter().any(|id| !occupied.contains(id))
+                }) {
+                    let retained: Vec<_> =
+                        preferred.iter().map(|part| part.nodes.as_slice()).collect();
+                    let mut residual = SourceRegionClaim::query_with_retained_regions(
+                        provider.provider.as_ref(),
+                        &source,
+                        &resolver,
+                        model_path,
+                        &retained,
+                    )?;
+                    let key = |claim: &SourceRegionClaim| {
+                        let mut members = claim.node_ids.clone();
+                        members.sort_unstable_by_key(|id| id.0);
+                        (
+                            members,
+                            claim.input_values.clone(),
+                            claim.output_values.clone(),
+                        )
+                    };
+                    let mut issued: HashSet<_> = claims.iter().map(key).collect();
+                    residual.retain(|claim| {
+                        claim.node_ids.iter().all(|id| !occupied.contains(id))
+                            && issued.insert(key(claim))
+                    });
+                    claims.extend(residual);
+                }
+                let hints = claims.iter().filter(|claim| {
+                    if let Err(error) = validate_host_hint_shapes(&source, &symbols, claim) {
+                        tracing::trace!(provider = provider.provider.name(), %error, "not retaining a Host discovery hint");
+                        return false;
+                    }
+                    true
+                });
+                for claim in select_host_offers(&ports, &preferred, &occupied, hints, None)? {
+                    occupied.extend(claim.node_ids.iter().copied());
+                    preferred.push(compiled_host_partition(&provider, claim.clone(), None));
+                }
+            }
             for mut claim in claims {
                 if claim.lowered_work.is_none() {
                     claim.lowered_work = compiler.required_host_work(&source, &claim)?;
@@ -1940,11 +1995,11 @@ fn select_host_offers<'a>(
     view: &OrtGraphView<'_, '_>,
     retained: &[Partition],
     covered: &HashSet<NodeId>,
-    offers: &'a [SourceRegionClaim],
+    offers: impl Iterator<Item = &'a SourceRegionClaim> + Clone,
     completion: Option<(&Graph, &ProviderPlacement)>,
 ) -> Result<Vec<&'a SourceRegionClaim>> {
     let eligible = || {
-        offers.iter().filter(|offer| {
+        offers.clone().filter(|offer| {
             offer.node_ids.iter().all(|id| !covered.contains(id)) && view.closed_source_ports(offer)
         })
     };
@@ -2110,7 +2165,7 @@ fn select_priority_regions<'a>(
                 &offer_view,
                 &regions,
                 &covered,
-                &offers,
+                offers.iter(),
                 (index + 1 == providers.len()).then_some((graph, slot)),
             )?;
             for offer in selected {
@@ -2495,25 +2550,67 @@ fn validate_host_cover_shapes<'a>(
             .flat_map(|region| region.inputs.iter().chain(&region.outputs))
             .copied(),
     )?;
-    // A region can resolve its own symbols, but separate executions cannot
-    // check source shape relations between their private intermediates.
+    let ownership = partitions.enumerate().flat_map(|(index, region)| {
+        region
+            .nodes
+            .iter()
+            .flat_map(move |&node| output_symbols(graph, node).map(move |symbol| (symbol, index)))
+    });
+    validate_host_shape_relations(graph, ownership)
+}
+
+fn output_symbols(graph: &Graph, node: NodeId) -> impl Iterator<Item = nxrt_ir::SymbolId> + '_ {
+    graph
+        .node(node)
+        .output_values()
+        .flat_map(move |value| graph.value(value).tensor_shape().into_iter().flatten())
+        .filter_map(|dim| match *dim {
+            nxrt_ir::Dim::Symbolic(symbol) => Some(symbol),
+            nxrt_ir::Dim::Static(_) => None,
+        })
+}
+
+fn validate_host_hint_shapes(
+    graph: &Graph,
+    symbols: &[(NodeId, nxrt_ir::SymbolId)],
+    claim: &SourceRegionClaim,
+) -> Result<()> {
+    validate_static_values(
+        graph,
+        claim
+            .input_values
+            .iter()
+            .chain(&claim.output_values)
+            .copied(),
+    )?;
+    if symbols.is_empty() {
+        return Ok(());
+    }
+    // Test the cut against the entire remainder; no later cover can repair a
+    // relation already split by keeping this offer intact.
+    let members: HashSet<_> = claim.node_ids.iter().copied().collect();
+    validate_host_shape_relations(
+        graph,
+        symbols
+            .iter()
+            .map(|(node, symbol)| (*symbol, usize::from(!members.contains(node)))),
+    )
+}
+
+fn validate_host_shape_relations(
+    graph: &Graph,
+    ownership: impl Iterator<Item = (nxrt_ir::SymbolId, usize)>,
+) -> Result<()> {
     let mut owners = HashMap::new();
-    for (index, region) in partitions.enumerate() {
-        for &node in &region.nodes {
-            for value in graph.node(node).output_values() {
-                for dim in graph.value(value).tensor_shape().into_iter().flatten() {
-                    if let nxrt_ir::Dim::Symbolic(symbol) = *dim
-                        && let Some(previous) = owners.insert(symbol, index)
-                        && previous != index
-                    {
-                        return Err(SessionError::HeterogeneousExecutionUnsupported {
-                            placement_summary: format!(
-                                "source shape symbol {symbol:?} spans Host regions #{previous} and #{index}; specialize the symbol or keep its values in one compiled region",
-                            ),
-                        });
-                    }
-                }
-            }
+    for (symbol, index) in ownership {
+        if let Some(previous) = owners.insert(symbol, index)
+            && previous != index
+        {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: format!(
+                    "source shape symbol {symbol:?} spans Host regions #{previous} and #{index}; specialize the symbol or keep its values in one compiled region",
+                ),
+            });
         }
     }
     for &(a, b) in graph
