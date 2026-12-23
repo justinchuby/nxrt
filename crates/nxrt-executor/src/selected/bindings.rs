@@ -1830,9 +1830,18 @@ impl Executor {
         self.run_device_bindings(inputs, bindings, RunBindingLifetime::Scoped)
     }
 
-    fn run_device_bindings(
+    /// Bind the current region's external ports for this invocation only.
+    pub fn run_region(
         &mut self,
-        inputs: &[(&str, &Tensor)],
+        inputs: &[(&str, RegionFeed<'_>)],
+        bindings: &mut [DeviceIoBinding],
+    ) -> Result<crate::DeviceBindingOutputs> {
+        self.run_device_bindings(inputs, bindings, RunBindingLifetime::Scoped)
+    }
+
+    fn run_device_bindings<I: RunInput>(
+        &mut self,
+        inputs: &[(&str, I)],
         bindings: &mut [DeviceIoBinding],
         lifetime: RunBindingLifetime,
     ) -> Result<crate::DeviceBindingOutputs> {

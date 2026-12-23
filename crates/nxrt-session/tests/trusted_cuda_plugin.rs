@@ -1918,9 +1918,17 @@ fn built_in_cuda_batches_only_liveness_safe_device_sequences()
         }
         let (trace, events) = nxrt_tracer::TraceContext::in_memory();
         trace.set_enabled(true);
-        for _ in 0..2 {
+        for borrowed in [false, true] {
             let _span = trace.span("test.mixed_cuda", "test");
-            let outputs = session.run(&inputs)?;
+            let outputs = if borrowed {
+                let mut views = Vec::new();
+                for &(name, tensor) in inputs.iter().rev() {
+                    views.push((name, tensor.borrow_host()?));
+                }
+                session.run_host_inputs(&views)?
+            } else {
+                session.run(&inputs)?
+            };
             let expected = [-1_f32, 1.].map(|x| 1. / (1. + (-x).exp()));
             for (actual, expected) in outputs[0].to_vec_f32().into_iter().zip(expected) {
                 assert!((actual - expected).abs() <= 2e-6, "{actual} != {expected}");

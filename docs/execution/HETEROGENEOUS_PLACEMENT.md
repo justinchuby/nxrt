@@ -201,6 +201,13 @@ tensor boundary before opening an automatic Device stream or running a region.
 Only argument positions survive in reusable scratch. Each call resolves the
 current tensors again, including any input returned directly as an output.
 
+`run` and `run_host_inputs` bind against the same graph inputs before
+the first region executes. Mixed regions borrow the current call's fixed-width
+Host views and retain only argument indices between invocations. Padding stays
+outside the logical span. A forwarded view becomes an owned graph output.
+Ordinary executor staging and planned Device uploads still apply. The separate
+`run_scoped_host_inputs` API and graph capture keep their existing restrictions.
+
 Once the regions are ordered, preparation resolves each input to the
 caller's current input, a resident value, or a planned transfer. Only the
 first consumer on a destination requests a copy. A shared Host edge keeps
