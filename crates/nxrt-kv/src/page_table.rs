@@ -739,17 +739,6 @@ impl Page {
         self.store.device_span()
     }
 
-    pub(crate) fn clone_physical_store(&self) -> Box<dyn KvPageStore> {
-        self.store.clone()
-    }
-
-    pub(crate) fn copy_physical_store_from(
-        &mut self,
-        source: &dyn KvPageStore,
-    ) -> Result<u64, KvError> {
-        source.copy_to(self.store.as_mut())
-    }
-
     /// Copy the complete physical payload to a candidate destination store.
     fn prepare_migration(
         &self,
@@ -1253,6 +1242,27 @@ impl PageTable {
             .transpose()
     }
 
+    /// Resolve both pages after allocation, which may evict the source or
+    /// rehash the table. Keep the source borrowed until synchronous copy
+    /// completion. The allocation checkpoint protects the destination.
+    pub(crate) fn copy_page_for_write(
+        &mut self,
+        source: PageId,
+        target: PageId,
+    ) -> Result<(), KvError> {
+        if source == target {
+            return Err(KvError::MigrationLeaseInvariant(
+                "copy-on-write target aliases its source, rebuild the page pool",
+            ));
+        }
+        let [from, to] = self.pages.get_disjoint_mut([&source, &target]);
+        let from = from.ok_or(KvError::PageNotFound(source))?;
+        let to = to.ok_or(KvError::PageNotFound(target))?;
+        from.store.copy_to(to.store.as_mut())?;
+        to.filled = from.filled;
+        Ok(())
+    }
+
     pub(crate) fn allocation_checkpoint(
         &mut self,
         source_page: PageId,
@@ -1277,26 +1287,25 @@ impl PageTable {
         } else {
             None
         };
-        let source_snapshot_bytes = self
+        let source = self
             .pages
             .get(&source_page)
-            .ok_or(KvError::PageNotFound(source_page))?
-            .allocated_bytes();
+            .ok_or(KvError::PageNotFound(source_page))?;
         let reused_snapshot_bytes = reused_page_ref.map_or(0, Page::allocated_bytes);
         let victim_snapshot_bytes = evicted_page.map_or(0, |(_, page)| page.allocated_bytes());
         let replacement_bytes = if reused_page_ref.is_none() {
-            source_snapshot_bytes
+            // allocate_page constructs a new Host store from the pool layout.
+            // A migrated source may have a different physical allocation size.
+            source.store_layout.host_allocated_bytes()
         } else {
             0
         };
         let persistent_growth = self.reserve_transient(replacement_bytes)?;
-        let transient_bytes = source_snapshot_bytes
-            .saturating_add(reused_snapshot_bytes)
-            .saturating_add(victim_snapshot_bytes);
+        // Only state displaced by allocation needs rollback storage.
+        let transient_bytes = reused_snapshot_bytes.saturating_add(victim_snapshot_bytes);
         let transient_lease = self.reserve_transient(transient_bytes)?;
         let reused_page = reused_page_ref.cloned();
-        let evicted_hot =
-            evicted_page.map(|(page_id, page)| (page_id, page.clone_physical_store()));
+        let evicted_hot = evicted_page.map(|(page_id, page)| (page_id, page.store.clone()));
         Ok(PageAllocationCheckpoint {
             device,
             reused_page,
