@@ -679,7 +679,14 @@ pub(super) fn borrowed_plan(
     g: &Graph,
     weights: &PartitionWeights<'_>,
 ) -> nxrt_ep_api::Result<lower::Plan> {
-    if weights.is_empty() {
+    let shape_program = g
+        .outputs()
+        .iter()
+        .any(|&v| !nxrt_ir::is_fully_static(g.value(v).shape()))
+        || g.nodes()
+            .values()
+            .any(|n| n.domain().is_empty() && matches!(n.op_type.as_str(), "Shape" | "Size"));
+    if weights.is_empty() && !shape_program {
         return plan(g);
     }
     let mut private = g.clone();
@@ -690,6 +697,9 @@ pub(super) fn borrowed_plan(
         }
     }
     private.set_inputs(slots.iter().map(|&i| g.inputs()[i]).collect());
+    if shape_program {
+        nxrt_ep_ops::optimize::fold_static_partition(&mut private, "ane").map_err(error)?;
+    }
     let mut plan = build_source(&Source {
         graph: &private,
         weights: Some(weights),
@@ -899,6 +909,11 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         .collect::<Result<Vec<_>>>()?;
     Ok(lower::Plan {
         graph: c.b,
+        output_shapes: g
+            .outputs()
+            .iter()
+            .map(|&id| dims(g, id))
+            .collect::<nxrt_ep_api::Result<_>>()?,
         inputs,
         outputs,
     })

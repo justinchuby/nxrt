@@ -87,13 +87,14 @@ impl ExecutionProvider for AneExecutionProvider {
         )))
     }
     fn borrow_partition_initializers(&self, g: &Graph) -> bool {
-        // Decline symbolic boundaries before requesting host payloads.
+        // Decline symbolic inputs before requesting host payloads.
         self.allow_fp16_compute
             && !g.outputs().is_empty()
-            && g.inputs()
-                .iter()
-                .chain(g.outputs())
-                .all(|&v| nxrt_ir::as_static_shape(g.value(v).shape()).is_some())
+            && g.inputs().iter().all(|&v| {
+                g.value(v)
+                    .tensor_shape()
+                    .is_some_and(|s| nxrt_ir::is_fully_static(s))
+            })
             && g.outputs()
                 .iter()
                 .all(|&v| g.value(v).dtype() == DataType::Float32)
@@ -251,14 +252,7 @@ fn bind_partition(
                     .is_some_and(|node| lower::needs_nan_restore(g.node(node)))
             })
             .collect(),
-        output_shapes: if dtype == DataType::Float32 {
-            g.outputs()
-                .iter()
-                .map(|&id| specialize::dims(g, id))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            outputs.iter().map(|v| v.shape().to_vec()).collect()
-        },
+        output_shapes: plan.output_shapes.clone(),
         outputs,
         arity: g.inputs().len(),
     })
@@ -278,6 +272,16 @@ struct Feed {
 }
 
 impl Feed {
+    fn validate(&self, present: bool, dtype: DataType, shape: &[usize]) -> Result<()> {
+        if !present || dtype != self.dtype || shape != self.shape {
+            return Err(error(format!(
+                "expected {:?} input {} {:?}, got {:?} {:?} (present={present}); bind the compiled dimensions",
+                self.dtype, self.index, self.shape, dtype, shape
+            )));
+        }
+        Ok(())
+    }
+
     fn surface(&self) -> Result<&ane::TensorData> {
         if let Some(surface) = self.buffer.get() {
             return Ok(surface);
@@ -303,6 +307,28 @@ struct Partition {
     arity: usize,
 }
 impl Kernel for Partition {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        true
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if inputs.len() != self.arity {
+            return Err(error(format!(
+                "expected {} ANE input slots, received {}",
+                self.arity,
+                inputs.len()
+            )));
+        }
+        for feed in &self.feeds {
+            let v = &inputs[feed.index];
+            feed.validate(v.present, v.dtype, v.shape)?;
+        }
+        Ok(Some(self.output_shapes.clone()))
+    }
+
     fn set_constant_inputs(&mut self, flags: &[bool]) {
         for feed in &mut self.feeds {
             feed.resident = flags
@@ -367,12 +393,7 @@ impl Partition {
         for (slot, feed) in self.feeds.iter().enumerate() {
             let i = feed.index;
             let v = &inputs[i];
-            if v.is_absent() || v.dtype != feed.dtype || v.shape != feed.shape {
-                return Err(error(format!(
-                    "expected {:?} input {i} {:?}, got {:?} {:?}",
-                    feed.dtype, feed.shape, v.dtype, v.shape
-                )));
-            }
+            feed.validate(!v.is_absent(), v.dtype, v.shape)?;
             // Share the first lane's staged surface only within this wave.
             // The next invocation can reuse the host address for different data.
             if let Some((views, first)) = shared

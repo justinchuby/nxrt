@@ -263,6 +263,82 @@ pub fn fold_and_fuse(graph: &mut Graph, ctx: &PassContext) -> Result<()> {
     fold_and_fuse_valid(graph, ctx)
 }
 
+/// Fold shape expressions on a private partition with fixed inputs. Unlike
+/// ordinary graph rewrites, this may refine symbolic outputs. Only use it
+/// for kernels that can report their concrete output geometry to the host.
+pub fn fold_static_partition(graph: &mut Graph, provider: &str) -> Result<()> {
+    use nxrt_ir::Dim;
+    let decline = |reason| OptimizerError::ProviderDeclined {
+        provider: provider.to_owned(),
+        reason,
+    };
+    let ports = |ids: &[nxrt_ir::ValueId]| {
+        ids.iter()
+            .map(|&id| {
+                let value = graph.value(id);
+                (id, value.dtype(), value.shape().to_vec())
+            })
+            .collect::<Vec<_>>()
+    };
+    let inputs = ports(graph.inputs());
+    let outputs = ports(graph.outputs());
+    let ctx = PassContext::new();
+    fold_and_fuse(graph, &ctx)?;
+    // The normal refresh preserves exact symbolic boundary declarations.
+    // Refine them privately, then revisit newly constant Shape consumers.
+    let inferred = GraphPipeline::new(graph).infer_shapes().map_err(|e| {
+        decline(format!(
+            "shape inference on the folded partition failed: {e}; check the input dimensions"
+        ))
+    })?;
+    *graph = inferred.graph().clone();
+    fold_and_fuse(graph, &ctx)?;
+    if !graph
+        .inputs()
+        .iter()
+        .copied()
+        .eq(inputs.iter().map(|p| p.0))
+        || !graph
+            .outputs()
+            .iter()
+            .copied()
+            .eq(outputs.iter().map(|p| p.0))
+    {
+        return Err(decline(
+            "folding changed partition ports; preserve the original input and output order".into(),
+        ));
+    }
+    let mut symbols = std::collections::HashMap::new();
+    for (id, dtype, shape) in inputs.into_iter().chain(outputs) {
+        let value = graph.value(id);
+        let valid = value.dtype() == dtype
+            && shape.len() == value.shape().len()
+            && shape.iter().zip(value.shape()).all(|(declared, actual)| {
+                let Dim::Static(n) = *actual else {
+                    return false;
+                };
+                match *declared {
+                    Dim::Static(k) => k == n,
+                    Dim::Symbolic(symbol) => {
+                        graph
+                            .symbol_constraints
+                            .get(&symbol)
+                            .is_none_or(|c| c.accepts(n))
+                            && *symbols.entry(symbol).or_insert(n) == n
+                    }
+                }
+            });
+        if !valid {
+            return Err(decline(format!(
+                "port {id:?} declared {dtype:?} {shape:?}, inferred {:?} {:?}; provide fixed inputs consistent with the partition dimensions",
+                value.dtype(),
+                value.shape()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn fold_and_fuse_valid(graph: &mut Graph, ctx: &PassContext) -> Result<()> {
     // Leave invalid candidates intact so the host can report the original
     // typed error or try another provider before folding hides a bad operand.
@@ -402,6 +478,23 @@ fn upgrade_with(
 mod tests {
     use super::*;
     use nxrt_ir::{DataType, Node, static_shape};
+
+    #[test]
+    fn private_shape_folding_respects_shared_output_symbols() {
+        use nxrt_ir::Dim;
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([2, 3]));
+        let dim = Dim::Symbolic(g.intern_symbol("extent"));
+        let y = g.create_named_value("y", DataType::Float32, vec![dim, dim]);
+        g.add_input(x);
+        g.add_output(y);
+        g.insert_node(Node::new(NodeId(0), "Sigmoid", vec![Some(x)], vec![y]));
+        assert!(fold_static_partition(&mut g.clone(), "test").is_err());
+        g.value_mut(y).set_dim(1, Dim::Static(3));
+        fold_static_partition(&mut g, "test").unwrap();
+        assert_eq!(g.value(y).shape(), &static_shape([2, 3]));
+    }
 
     #[test]
     fn closed_region_preserves_dynamic_ports_but_rejects_static_conflicts() {

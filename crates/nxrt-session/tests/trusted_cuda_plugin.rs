@@ -2106,7 +2106,7 @@ fn check_mixed_capture_host_consumer(
     }
     graph.set_outputs(outputs);
 
-    let mut cover = build_mixed_capture_fixture(&graph, &device_regions, consumer, None)?;
+    let (mut cover, _) = build_mixed_capture_fixture(&graph, &device_regions, consumer, None)?;
     let plan = cover.heterogeneous_plan().expect("mixed Device placement");
     let transfers = &plan.transfers;
     assert_eq!(transfers.len(), 1 + usize::from(later_device_consumer));
@@ -2209,15 +2209,14 @@ fn build_mixed_capture_fixture(
     device_regions: &[[NodeId; 1]],
     consumer: NodeId,
     exact_device_regions: Option<&[&[NodeId]]>,
-) -> Result<InferenceSession, Box<dyn std::error::Error>> {
+) -> Result<(InferenceSession, Arc<nxrt_memory_governor::LeaseLedger>), Box<dyn std::error::Error>>
+{
     use nxrt_ep_api::abi::PluginDeviceGeometry;
     use nxrt_memory_api::DeviceKey;
     use nxrt_memory_governor::LeaseLedger;
 
-    let provider = governed_legacy_provider(
-        LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0),
-        PluginDeviceGeometry::Static,
-    )?;
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let provider = governed_legacy_provider(Arc::clone(&ledger), PluginDeviceGeometry::Static)?;
     let limits = nxrt_loader::OnnxLoadLimits::default();
     let weights = Arc::new(nxrt_loader::WeightStore::new());
     let host = Arc::new(
@@ -2240,7 +2239,7 @@ fn build_mixed_capture_fixture(
     assert_eq!(host_offers[0].node_ids, [consumer]);
     // SAFETY: this test runs the first-party CUDA plugin with independent
     // ComputeInfo ownership for each Compile on the governed runtime.
-    Ok(unsafe {
+    let session = unsafe {
         InferenceSession::from_selected_device_regions(
             graph,
             &weights,
@@ -2251,7 +2250,8 @@ fn build_mixed_capture_fixture(
             64 << 10,
             &limits,
         )
-    }?)
+    }?;
+    Ok((session, ledger))
 }
 
 #[test]
@@ -2289,7 +2289,7 @@ fn selected_mixed_cuda_cuts_keep_connected_device_regions_separate()
         assert!(error.to_string().contains(reason), "{error}");
     }
 
-    let default = build_mixed_capture_fixture(&graph, &device_regions, consumer, None)?;
+    let (default, _) = build_mixed_capture_fixture(&graph, &device_regions, consumer, None)?;
     assert!(
         default
             .heterogeneous_plan()
@@ -2299,7 +2299,8 @@ fn selected_mixed_cuda_cuts_keep_connected_device_regions_separate()
             .any(|part| part.nodes == [device_regions[0][0], device_regions[1][0]])
     );
     drop(default);
-    let mut session = build_mixed_capture_fixture(&graph, &device_regions, consumer, Some(&cuts))?;
+    let (mut session, _) =
+        build_mixed_capture_fixture(&graph, &device_regions, consumer, Some(&cuts))?;
     let plan = session.heterogeneous_plan().unwrap();
     assert_eq!(
         plan.partitions
@@ -2396,23 +2397,32 @@ fn selected_mixed_cuda_cuts_keep_connected_device_regions_separate()
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
-fn selected_mixed_cuda_lane_retains_early_released_private_ingress()
+fn selected_mixed_cuda_lane_retains_early_released_private_bindings()
 -> Result<(), Box<dyn std::error::Error>> {
-    for (public_intermediate, late_reader, captured) in [
-        (true, false, true),
-        (false, false, false),
-        (true, true, false),
+    use nxrt_memory_api::Tier;
+
+    for (public_intermediate, public_tail, late_reader, recorded_calls) in [
+        (true, true, None, 3),
+        (false, true, None, 3),
+        (false, false, None, 0), // The tail needs an eager Host readback and reads Tanh.
+        (true, true, Some("x"), 0),
+        (false, true, Some("sigmoid"), 0),
     ] {
+        let captured = recorded_calls != 0;
         let mut graph = Graph::new();
         graph.set_opset_import("", 29);
-        let [x, sigmoid, tanh, shifted] = ["x", "sigmoid", "tanh", "shifted"]
+        let [x, sigmoid, tanh, tail, shifted] = ["x", "sigmoid", "tanh", "tail", "shifted"]
             .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
         graph.set_inputs(vec![x]);
         let mut outputs = Vec::new();
         if public_intermediate {
             outputs.push(sigmoid);
         }
-        outputs.extend([tanh, shifted]);
+        outputs.push(tanh);
+        if public_tail {
+            outputs.push(tail);
+        }
+        outputs.push(shifted);
         let mut regions = vec![
             [graph.insert_node(Node::new(
                 NodeId(0),
@@ -2426,32 +2436,44 @@ fn selected_mixed_cuda_lane_retains_early_released_private_ingress()
                 vec![Some(sigmoid)],
                 vec![tanh],
             ))],
+            [graph.insert_node(Node::new(
+                NodeId(0),
+                "Sigmoid",
+                vec![Some(tanh)],
+                vec![tail],
+            ))],
         ];
         let consumer = graph.insert_node(Node::new(
             NodeId(0),
             "Softplus",
-            vec![Some(tanh)],
+            vec![Some(tail)],
             vec![shifted],
         ));
-        if late_reader {
-            let relu = graph.create_named_value("relu", DataType::Float32, static_shape([2]));
+        if let Some(reader) = late_reader {
+            let sum = graph.create_named_value("sum", DataType::Float32, static_shape([2]));
+            let input = match reader {
+                "x" => x,
+                "sigmoid" => sigmoid,
+                _ => unreachable!("fixture reader"),
+            };
             regions.push([graph.insert_node(Node::new(
                 NodeId(0),
-                "Relu",
-                vec![Some(x)],
-                vec![relu],
+                "Add",
+                vec![Some(input), Some(shifted)],
+                vec![sum],
             ))]);
-            outputs.push(relu);
+            outputs.push(sum);
         }
         graph.set_outputs(outputs);
         let cuts: Vec<_> = regions.iter().map(|one| one.as_slice()).collect();
-        let mut session = build_mixed_capture_fixture(&graph, &regions, consumer, Some(&cuts))?;
+        let (mut session, ledger) =
+            build_mixed_capture_fixture(&graph, &regions, consumer, Some(&cuts))?;
         let (trace, events) = nxrt_tracer::TraceContext::in_memory();
         trace.set_enabled(true);
-        let _span = trace.span("test.early_ingress_release", "test");
+        let _span = trace.span("test.early_binding_release", "test");
         let x = Tensor::from_f32(&[2], &[-1., 2.])?;
         session.run(&[("x", &x)])?;
-        if !late_reader {
+        if late_reader.is_none() {
             assert_eq!(
                 events
                     .events()
@@ -2459,24 +2481,34 @@ fn selected_mixed_cuda_lane_retains_early_released_private_ingress()
                     .filter(|event| event.name == "session.device_sequence")
                     .map(|event| event.args.as_ref().unwrap()["calls"].as_u64().unwrap())
                     .collect::<Vec<_>>(),
-                [1, 1],
-                "ordinary execution must still release x after Sigmoid"
+                if public_intermediate {
+                    vec![1, 2]
+                } else {
+                    vec![1, 1, 1]
+                },
+                "ordinary execution releases x after Sigmoid and a private Sigmoid result after Tanh"
             );
         }
+        let baseline = ledger.used(Tier::Device);
         let mut lane = session.execution_lane();
         lane.enable_fixed_sequence_capture()?;
-        for values in [[3_f32, -2.], [-4., 5.]] {
-            let x = Tensor::from_f32(&[2], &values)?;
-            let actual = lane.run(&[("x", &x)])?;
+        let check_outputs = |actual: Vec<Tensor>, values: [f32; 2]| {
             let sig = values.map(|x| 1. / (1. + (-x).exp()));
             let t = sig.map(f32::tanh);
+            let tail = t.map(|x| 1. / (1. + (-x).exp()));
+            let shifted = tail.map(|x| x.exp().ln_1p());
             let mut expected = Vec::new();
             if public_intermediate {
                 expected.push(sig);
             }
-            expected.extend([t, t.map(|x| x.exp().ln_1p())]);
-            if late_reader {
-                expected.push(values.map(|x| x.max(0.)));
+            expected.push(t);
+            if public_tail {
+                expected.push(tail);
+            }
+            expected.push(shifted);
+            if let Some(reader) = late_reader {
+                let source = if reader == "x" { values } else { sig };
+                expected.push([source[0] + shifted[0], source[1] + shifted[1]]);
             }
             assert_eq!(actual.len(), expected.len());
             for (tensor, expected) in actual.iter().zip(expected) {
@@ -2484,7 +2516,15 @@ fn selected_mixed_cuda_lane_retains_early_released_private_ingress()
                     assert!((actual - expected).abs() <= 2e-6);
                 }
             }
-            assert_eq!(lane.captured_device_sequence_count(), usize::from(captured));
+        };
+        for values in [[3_f32, -2.], [-4., 5.]] {
+            let x = Tensor::from_f32(&[2], &values)?;
+            check_outputs(lane.run(&[("x", &x)])?, values);
+            assert_eq!(
+                lane.captured_device_sequence_count(),
+                usize::from(captured),
+                "public_intermediate={public_intermediate}, public_tail={public_tail}, late_reader={late_reader:?}"
+            );
         }
         for name in [
             "session.fixed_device_sequence_prepare",
@@ -2497,9 +2537,40 @@ fn selected_mixed_cuda_lane_retains_early_released_private_ingress()
                     .filter(|event| event.name == name)
                     .map(|event| event.args.as_ref().unwrap()["calls"].as_u64().unwrap())
                     .collect::<Vec<_>>(),
-                if captured { vec![2] } else { vec![] },
-                "{name}, public_intermediate={public_intermediate}, late_reader={late_reader}"
+                if captured {
+                    vec![recorded_calls]
+                } else {
+                    vec![]
+                },
+                "{name}, public_intermediate={public_intermediate}, public_tail={public_tail}, late_reader={late_reader:?}"
             );
+        }
+        assert_eq!(
+            events
+                .events()
+                .iter()
+                .filter(|event| event.name == "session.captured_device_readback")
+                .count(),
+            if captured {
+                2 * (1 + usize::from(public_intermediate) + usize::from(public_tail))
+            } else {
+                0
+            },
+            "only captured public Device outputs are read back, reusing the planned Host mirror"
+        );
+        if !public_intermediate && recorded_calls == 3 {
+            assert!(ledger.used(Tier::Device) > baseline);
+            assert!(lane.retire_fixed_sequence_capture(0)?);
+            let values = [0.5_f32, -0.5];
+            let x = Tensor::from_f32(&[2], &values)?;
+            check_outputs(lane.run(&[("x", &x)])?, values);
+            assert_eq!(lane.captured_device_sequence_count(), 0);
+            assert!(events.events().iter().any(|event| {
+                event.name == "session.fixed_device_sequence_run"
+                    && event.args.as_ref().unwrap()["calls"].as_u64() == Some(3)
+            }));
+            drop(lane);
+            assert_eq!(ledger.used(Tier::Device), baseline);
         }
     }
     Ok(())
@@ -2531,7 +2602,7 @@ fn selected_mixed_cuda_lane_retires_and_recaptures_one_sequence()
         vec![Some(relu_x)],
         vec![shifted],
     ));
-    let mut session = build_mixed_capture_fixture(&graph, &device_regions, consumer, None)?;
+    let (mut session, _) = build_mixed_capture_fixture(&graph, &device_regions, consumer, None)?;
     let plan = session
         .heterogeneous_plan()
         .expect("mixed Device placement");

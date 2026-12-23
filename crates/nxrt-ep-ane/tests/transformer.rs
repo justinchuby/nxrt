@@ -486,6 +486,10 @@ fn fp32_ports_require_session_opt_in() -> Result<(), Box<dyn std::error::Error>>
     graph.set_opset_import("", 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 16, 1, 1]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 16, 1, 1]));
+    // The provider must infer this output from the fixed input without
+    // changing the public graph's symbolic declaration.
+    let batch = nxrt_ir::Dim::Symbolic(graph.intern_symbol("result_batch"));
+    graph.value_mut(y).set_dim(0, batch);
     graph.add_input(x);
     graph.add_output(y);
     let w = graph.create_named_value("filter", DataType::Float32, static_shape([16, 16, 1, 1]));
@@ -538,7 +542,10 @@ fn fp32_ports_require_session_opt_in() -> Result<(), Box<dyn std::error::Error>>
     assert!(session.graph().nodes().values().all(is_plugin_fused_node));
     let data = std::array::from_fn::<_, 16, _>(|i| i as f32 / 2. - 4.);
     let input = Tensor::from_f32(&[1, 16, 1, 1], &data)?;
+    let wrong = Tensor::from_f32(&[2, 16, 1, 1], &[0.; 32])?;
+    assert!(session.run(&[("x", &wrong)]).is_err());
     let result = session.run(&[("x", &input)])?;
+    assert_eq!(result[0].shape, [1, 16, 1, 1]);
     assert_eq!(result[0].dtype, DataType::Float32);
     for (actual, x) in result[0].to_vec_f32().into_iter().zip(data) {
         assert!((actual - 1. / (1. + x.exp())).abs() < 0.002);
