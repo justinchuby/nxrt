@@ -1,0 +1,131 @@
+use std::sync::Arc;
+
+use nxrt_ep_api::SourceRegionClaim;
+use nxrt_ep_cpu::CpuExecutionProvider;
+use nxrt_ir::{
+    Attribute, DataType, DeviceType, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
+};
+use nxrt_memory_api::Tier;
+use nxrt_memory_governor::LeaseLedger;
+use nxrt_session::{PluginExecutionProvider, Tensor, hetero::SelectedDeviceCover};
+
+/// # Safety
+/// The test runner must supply the matching first-party Device plugin, whose
+/// separate Compile calls retain independent compute infos on the same EP.
+pub unsafe fn check(
+    provider: Arc<PluginExecutionProvider>,
+    ledger: Arc<LeaseLedger>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let device_type = provider.spec().device_type();
+    let mut source = Graph::new();
+    source.set_opset_import("", 11);
+    let x = source.create_named_value("x", DataType::Float32, static_shape([2]));
+    let [expanded, a, root, difference, y, scale] =
+        ["expanded", "a", "root", "difference", "y", "scale"]
+            .map(|name| source.create_named_value(name, DataType::Float32, static_shape([1, 2])));
+    source.set_initializer(
+        scale,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![1, 2],
+            [3_f32, 2.].into_iter().flat_map(f32::to_le_bytes).collect(),
+        ))),
+    );
+    source.set_inputs(vec![x]);
+    // Keep the Host-produced value public as well as an input to Device.
+    source.set_outputs(vec![y, root]);
+    let mut unsqueeze = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
+    unsqueeze
+        .attributes
+        .insert("axes".into(), Attribute::Ints(vec![0]));
+    let first = [
+        source.insert_node(unsqueeze),
+        source.insert_node(Node::new(NodeId(0), "Abs", vec![Some(expanded)], vec![a])),
+    ];
+    let retained = source.insert_node(Node::new(NodeId(0), "Sqrt", vec![Some(a)], vec![root]));
+    let second = [
+        source.insert_node(Node::new(
+            NodeId(0),
+            "Sub",
+            vec![Some(a), Some(root)],
+            vec![difference],
+        )),
+        source.insert_node(Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(difference), Some(scale)],
+            vec![y],
+        )),
+    ];
+
+    let limits = nxrt_loader::OnnxLoadLimits::default();
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                limits,
+            ))),
+    );
+    let host_offers = SourceRegionClaim::query_with_retained_regions(
+        host.as_ref(),
+        &source,
+        &resolver,
+        None,
+        &[&first, &second],
+    )?;
+    assert_eq!(host_offers.len(), 1);
+    assert_eq!(host_offers[0].node_ids, [retained]);
+
+    // SAFETY: the hardware runner supplied the first-party plugin certified by the caller.
+    let mut cover = unsafe {
+        SelectedDeviceCover::build(
+            &source,
+            &weights,
+            host,
+            host_offers,
+            provider,
+            64 << 10,
+            &limits,
+        )
+    }?;
+    assert_eq!(cover.plan().partitions.len(), 3);
+    assert_eq!(cover.plan().transfers.len(), 2);
+    assert!(
+        ledger.used(Tier::Device) > 0,
+        "the governor owns the compiled Device weights"
+    );
+    assert!(cover.plan().transfers.iter().any(|edge| edge.value == a
+        && edge.from.device_type == device_type
+        && edge.to.device_type == DeviceType::Cpu));
+    assert!(cover.plan().transfers.iter().any(|edge| edge.value == root
+        && edge.from.device_type == DeviceType::Cpu
+        && edge.to.device_type == device_type));
+    {
+        let mut lane = cover.execution_lane()?;
+        for (input, expected, host_root) in [
+            ([-1., 4.], [0., 4.], [1., 2.]),
+            ([9., -1.], [18., 0.], [3., 1.]),
+        ] {
+            let input = Tensor::from_f32(&[2], &input)?;
+            let outputs = lane.run(&[("x", &input)])?;
+            assert_eq!(outputs.len(), 2);
+            assert_eq!(outputs[0].shape, [1, 2]);
+            assert_eq!(outputs[1].shape, [1, 2]);
+            assert_eq!(outputs[0].to_vec_f32(), expected);
+            assert_eq!(outputs[1].to_vec_f32(), host_root);
+        }
+    }
+    drop(cover);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while ledger.used(Tier::Device) != 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        ledger.used(Tier::Device),
+        0,
+        "Device cover owners must retire"
+    );
+    Ok(())
+}
