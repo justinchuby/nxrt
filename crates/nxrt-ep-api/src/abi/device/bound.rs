@@ -10,12 +10,36 @@ pub struct PluginDeviceStream {
 
 /// Exclusive, uninitialized Device backing. Preparing a dispatch consumes
 /// the allocation; it cannot alias a published read-only resident tensor.
-pub struct PluginDeviceAllocation(DeviceBuffer);
+pub struct PluginDeviceAllocation(pub(super) DeviceBuffer);
 
 impl PluginDeviceAllocation {
     /// Byte capacity available to a compiled Device port or scratch request.
     pub fn byte_len(&self) -> usize {
         self.0.len
+    }
+}
+
+impl PluginDeviceTensor {
+    /// Recover exclusive writable backing from a completed tensor. If a
+    /// prepared or submitted reader still retains the tensor, return it
+    /// unchanged so the caller can finish or release that reader first.
+    #[allow(
+        clippy::result_large_err,
+        reason = "Return the existing tensor directly on a loan conflict, without allocating an error box"
+    )]
+    pub fn try_into_allocation(self) -> std::result::Result<PluginDeviceAllocation, Self> {
+        let HostOrtValue { tensor, storage } = self.0;
+        let HostOrtValueStorage::Resident(buffer) = storage else {
+            unreachable!("completed tensor has a resident owner");
+        };
+        Rc::try_unwrap(buffer)
+            .map(PluginDeviceAllocation)
+            .map_err(|buffer| {
+                Self(HostOrtValue {
+                    tensor,
+                    storage: HostOrtValueStorage::Resident(buffer),
+                })
+            })
     }
 }
 

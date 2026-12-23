@@ -634,7 +634,7 @@ impl DeviceScratch {
 }
 
 impl DeviceBuffer {
-    fn bind(self, runtime: &Arc<PluginRuntime>, spec: &TensorSpec) -> Result<HostOrtValue> {
+    fn validate_binding(&self, runtime: &Arc<PluginRuntime>, spec: &TensorSpec) -> Result<()> {
         if !Arc::ptr_eq(&self.allocator.runtime, runtime)
             || !runtime
                 .device
@@ -647,6 +647,11 @@ impl DeviceBuffer {
                 spec.dtype, spec.shape, spec.len, self.len
             )));
         }
+        Ok(())
+    }
+
+    fn bind(self, runtime: &Arc<PluginRuntime>, spec: &TensorSpec) -> Result<HostOrtValue> {
+        self.validate_binding(runtime, spec)?;
         spec.value(HostOrtValueStorage::Device(self))
     }
 }
@@ -1893,11 +1898,17 @@ fn resident_output(value: HostOrtValue) -> PluginDeviceTensor {
     })
 }
 
+pub(super) enum ResidentUploadStorage<'a> {
+    Allocate,
+    Caller(&'a mut Option<PluginDeviceAllocation>),
+}
+
 pub(super) fn upload_resident_input(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
     slot: usize,
     bytes: &[u8],
+    storage: ResidentUploadStorage<'_>,
 ) -> Result<PluginDeviceTensor> {
     let spec = contract.inputs.get(slot).ok_or_else(|| {
         kernel_error(format!(
@@ -1937,13 +1948,19 @@ pub(super) fn upload_resident_input(
             ));
         }
     }
+    if let ResidentUploadStorage::Caller(loan) = &storage {
+        loan.as_ref()
+            .ok_or_else(|| {
+                kernel_error(format!(
+                    "input {slot} has no caller-owned Device allocation; reserve or reclaim its exclusive backing before uploading"
+                ))
+            })?
+            .0
+            .validate_binding(runtime, spec)?;
+    }
     let SubmissionInput::Staged(Some(source)) = stage_input(spec, bytes)? else {
         unreachable!("nonempty input is staged")
     };
-    let allocator = DeviceAllocator::create(runtime, boundary.info)?;
-    let mut device = allocator
-        .allocate(spec, boundary.info, &mut HashSet::new())?
-        .bind(runtime, spec)?;
     let transfer = Transfer::create(runtime)?;
     let action = "resident Host upload";
     transfer.check_pair(
@@ -1951,6 +1968,17 @@ pub(super) fn upload_resident_input(
         memory_info::host_cpu_memory_info().cast(),
         boundary.info.cast(),
     )?;
+    let tensor =
+        HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
+    let backing = match storage {
+        ResidentUploadStorage::Allocate => DeviceAllocator::create(runtime, boundary.info)?
+            .allocate(spec, boundary.info, &mut HashSet::new())?,
+        ResidentUploadStorage::Caller(loan) => loan.take().expect("validated upload loan").0,
+    };
+    let mut device = HostOrtValue {
+        tensor,
+        storage: HostOrtValueStorage::Device(backing),
+    };
     // The Device profile guarantees a copy without an invocation stream is
     // synchronous. On failure retain both endpoints just as submit does.
     if let Err(error) = transfer.copy(shared.index, action, &source, &mut device) {
@@ -3296,6 +3324,70 @@ mod tests {
                 .run(vec![PluginDeviceInput::Resident(&prepared)], None)
                 .is_err()
         );
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let token_of = |value: &PluginDeviceTensor| match &value.0.storage {
+                HostOrtValueStorage::Resident(buffer) => buffer.token,
+                _ => panic!("expected resident Device backing"),
+            };
+            let input_token = token_of(&prepared);
+            let stream = invocation.open_device_stream().unwrap();
+            let output = stream.allocate(4).unwrap();
+            let output_token = output.0.token;
+            let mut reader = invocation
+                .prepare_bound_dispatch(
+                    &stream,
+                    &[&prepared],
+                    &mut vec![output],
+                    &mut vec![stream.allocate(4).unwrap()],
+                    None,
+                )
+                .unwrap();
+            let allocations = DEVICE_ALLOCS.load(Relaxed);
+            let prepared = prepared.try_into_allocation().err().unwrap();
+            let pending = reader.enqueue().unwrap();
+            let prepared = prepared.try_into_allocation().err().unwrap();
+            assert_eq!(token_of(&prepared), input_token);
+            let mut completed = pending.finish_with_scratch().unwrap();
+            let mut input_loan = prepared.try_into_allocation().ok();
+            let error = other
+                .prepare_device_invocation(&resident_only[..1])
+                .unwrap()
+                .upload_input_into(0, &seed, &mut input_loan, None)
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("registered device allocator"));
+            assert_eq!(input_loan.as_ref().unwrap().0.token, input_token);
+            let input = invocation
+                .upload_input_into(0, &11_u32.to_ne_bytes(), &mut input_loan, None)
+                .unwrap();
+            assert!(input_loan.is_none());
+            assert_eq!(token_of(&input), input_token);
+            let output = completed
+                .outputs
+                .pop()
+                .unwrap()
+                .try_into_allocation()
+                .ok()
+                .unwrap();
+            let mut result = invocation
+                .prepare_bound_dispatch(
+                    &stream,
+                    &[&input],
+                    &mut vec![output],
+                    &mut completed.scratch,
+                    None,
+                )
+                .unwrap()
+                .enqueue()
+                .unwrap()
+                .finish()
+                .unwrap();
+            let result = result.pop().unwrap();
+            assert_eq!(token_of(&result), output_token);
+            assert_eq!(stream.readback(&result).unwrap(), 12_u32.to_ne_bytes());
+            assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
+        }
         let failed_runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
         let failed = super::super::PluginCompiledKernel {
             shared: shared(failed_runtime.clone(), 1),
@@ -3326,6 +3418,32 @@ mod tests {
                 .calls
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
+        );
+        let failed_upload = other
+            .prepare_device_invocation(&resident_only[..1])
+            .unwrap();
+        let failed_stream = failed_upload.open_device_stream().unwrap();
+        let mut loan = Some(failed_stream.allocate(4).unwrap());
+        let frees = DEVICE_FREES.load(std::sync::atomic::Ordering::Relaxed);
+        FAIL_READBACK.store(true, std::sync::atomic::Ordering::Relaxed);
+        let error = failed_upload
+            .upload_input_into(0, &seed, &mut loan, None)
+            .err()
+            .unwrap();
+        FAIL_READBACK.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(error.to_string().contains("fake readback failure"));
+        assert!(loan.is_none(), "failed transfer must retain the backing");
+        assert_eq!(
+            DEVICE_FREES.load(std::sync::atomic::Ordering::Relaxed),
+            frees
+        );
+        assert!(
+            failed_stream
+                .allocate(4)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Quarantined")
         );
         for (mode, expected, transaction) in [
             (
