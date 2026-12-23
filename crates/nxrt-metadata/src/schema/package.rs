@@ -386,6 +386,9 @@ pub struct ChatSpec {
     pub template: String,
     /// Workflow input id, independent of its application-facing alias.
     pub token_input: String,
+    /// Allow committed incremental text delivery in addition to whole replies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub streaming: bool,
 }
 
 /// Model-authored query/document image positions. Each name references an

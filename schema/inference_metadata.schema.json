@@ -1205,6 +1205,10 @@
       "additionalProperties": false,
       "description": "Chat v1 advances the same state for every prompt and generated token.\nThe template contains any special-token spellings and is a package asset.",
       "properties": {
+        "streaming": {
+          "description": "Allow committed incremental text delivery in addition to whole replies.",
+          "type": "boolean"
+        },
         "template": {
           "type": "string"
         },

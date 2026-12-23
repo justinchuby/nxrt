@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Run the chat v1 profile above managed workflows. Keep prompt, stopping and response handling outside the graph runtime.
+- Run the chat v1 profile above managed workflows. Keep prompt, stopping and response handling outside the graph runtime. Use the shared incremental decoder and streaming commit gates for opt-in delivery.
 - Open a selected package program with caller-provided Native resources. Share immutable package assets across managed workers and validate tensor and opaque ports before dispatch.
 - Execute mixed tensor and opaque workflows in the existing interpreter. Commit the private slot frame with tensor carries under exclusive access.
 - Expose bounded candidate selection and lineage-checked restoration of complete managed bundles. Only committed results may reach consumers.
