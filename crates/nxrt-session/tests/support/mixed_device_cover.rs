@@ -7,7 +7,10 @@ use nxrt_ir::{
 };
 use nxrt_memory_api::Tier;
 use nxrt_memory_governor::LeaseLedger;
-use nxrt_session::{PluginExecutionProvider, Tensor, hetero::SelectedDeviceCover};
+use nxrt_session::{
+    ExecutionProviderOrder, InferenceSession, PluginExecutionProvider, Tensor,
+    hetero::SelectedDeviceCover,
+};
 
 /// # Safety
 /// The test runner must supply the matching first-party Device plugin, whose
@@ -114,7 +117,7 @@ pub unsafe fn check(
                 &source,
                 &weights,
                 host,
-                provider,
+                provider.clone(),
                 64 << 10,
                 &limits,
             )
@@ -137,7 +140,7 @@ pub unsafe fn check(
                 &weights,
                 host,
                 host_offers,
-                provider,
+                provider.clone(),
                 64 << 10,
                 &limits,
             )
@@ -190,6 +193,52 @@ pub unsafe fn check(
         }
     }
     drop(cover);
+    if automatic {
+        let session = |provider: Arc<dyn nxrt_ep_api::ExecutionProvider>| {
+            InferenceSession::builder()
+                .model_graph(source.clone(), weights.clone())
+                .execution_providers(ExecutionProviderOrder::new(provider))
+                .build()
+        };
+        assert!(
+            session(provider.clone()).is_err(),
+            "a strict registration alone must not permit Host fallback"
+        );
+        // SAFETY: the hardware runner supplied the first-party plugin certified by the caller.
+        let certified = Arc::new(unsafe { provider.with_mixed_device_placement(64 << 10) }?);
+        let ordinary = session(certified);
+        if std::env::var("NXRT_HETERO").as_deref() == Ok("0") {
+            assert!(ordinary.is_err(), "opt-out must keep strict placement");
+        } else {
+            let mut mixed = ordinary?;
+            let report = mixed
+                .heterogeneous_placement_report()
+                .expect("the ordinary session should adopt the complete compiled mixed cover");
+            assert!(report.contains("2 cross-provider transfer(s)"), "{report}");
+            assert_eq!(mixed.graph().opset_import(""), Some(11));
+            // Device streams are opened on the run thread, not stored in the session.
+            std::thread::spawn(move || {
+                for (input, expected, root) in [
+                    ([-1., 4.], [6., 16.], [-1., -4.]),
+                    ([9., -1.], [54., 4.], [-9., -1.]),
+                ] {
+                    let input = Tensor::from_f32(&[2], &input).unwrap();
+                    let outputs = mixed.run(&[("x", &input)]).unwrap();
+                    let [y, host, passthrough] = outputs.as_slice() else {
+                        panic!("expected Device, Host, and passthrough outputs in source order");
+                    };
+                    assert_eq!(y.shape, [1, 2]);
+                    assert_eq!(y.to_vec_f32(), expected);
+                    assert_eq!(host.shape, [1, 2]);
+                    assert_eq!(host.to_vec_f32(), root);
+                    assert_eq!(passthrough.shape, [2]);
+                    assert_eq!(passthrough.to_vec_f32(), input.to_vec_f32());
+                }
+            })
+            .join()
+            .unwrap();
+        }
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while ledger.used(Tier::Device) != 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
