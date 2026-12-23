@@ -15,9 +15,42 @@ pub(super) enum Family {
     DistilBert,
     Roberta,
     XlmRoberta,
+    Camembert,
 }
 
 impl Family {
+    pub(super) fn fixture(self) -> Weights {
+        let mut weights = weights();
+        if matches!(self, Self::Camembert) {
+            let segments = weights
+                .get_mut("embeddings.token_type_embeddings.weight")
+                .unwrap();
+            segments.shape[0] = 1;
+            segments.values.truncate(HIDDEN);
+        }
+        weights
+    }
+
+    pub(super) fn segment_ids(self) -> [i64; 3] {
+        if matches!(self, Self::Camembert) {
+            [0; 3]
+        } else {
+            [0, 1, 1]
+        }
+    }
+
+    pub(super) fn padding_offset(self) -> bool {
+        matches!(self, Self::Roberta | Self::XlmRoberta | Self::Camembert)
+    }
+
+    pub(super) fn encoder_activation(self) -> fn(f32) -> f32 {
+        if matches!(self, Self::DistilBert | Self::Camembert) {
+            gelu_exact
+        } else {
+            tanh_gelu
+        }
+    }
+
     pub(super) fn config(self, tied: bool) -> Value {
         let mut cfg = config(true);
         match self {
@@ -30,14 +63,21 @@ impl Family {
                     "max_position_embeddings":POSITIONS, "activation":"gelu", "torch_dtype":"float32"
                 });
             }
-            Self::Roberta | Self::XlmRoberta => {
+            Self::Roberta | Self::XlmRoberta | Self::Camembert => {
                 let (model, class) = match self {
                     Self::Roberta => ("roberta", "RobertaForMaskedLM"),
-                    _ => ("xlm-roberta", "XLMRobertaForMaskedLM"),
+                    Self::XlmRoberta => ("xlm-roberta", "XLMRobertaForMaskedLM"),
+                    Self::Camembert => ("camembert", "CamembertForMaskedLM"),
+                    _ => unreachable!(),
                 };
                 cfg["model_type"] = json!(model);
                 cfg["architectures"] = json!([class]);
                 cfg["pad_token_id"] = json!(1);
+                if matches!(self, Self::Camembert) {
+                    cfg["type_vocab_size"] = json!(1);
+                    cfg["output_past"] = json!(true);
+                    cfg["hidden_act"] = json!("gelu");
+                }
             }
         }
         cfg["tie_word_embeddings"] = json!(tied);
@@ -48,7 +88,7 @@ impl Family {
         match self {
             Self::Bert => Some(format!("bert.{key}")),
             Self::DistilBert => distilbert_weight_key(key).map(|name| format!("distilbert.{name}")),
-            Self::Roberta | Self::XlmRoberta => Some(format!("roberta.{key}")),
+            Self::Roberta | Self::XlmRoberta | Self::Camembert => Some(format!("roberta.{key}")),
         }
     }
 
@@ -73,7 +113,7 @@ impl Family {
                 "vocab_projector.weight",
                 &["vocab_projector.bias"],
             ),
-            Self::Roberta | Self::XlmRoberta => (
+            Self::Roberta | Self::XlmRoberta | Self::Camembert => (
                 "lm_head.dense",
                 "lm_head.layer_norm",
                 "lm_head.decoder.weight",
@@ -183,18 +223,19 @@ impl HeadWeights {
 
 #[test]
 fn masked_lm_exports_logits_with_original_tied_or_independent_decoders() {
-    let weights = weights();
     let head = HeadWeights::new();
     let ids = [2, 1, 3];
     let mask = [1, 0, 1];
-    let types = [0, 1, 1];
     let pad_positions = [2, 1, 3];
     for (family, tied, explicit_tied) in [
         (Family::Bert, true, true),
         (Family::DistilBert, true, false),
         (Family::Roberta, false, false),
         (Family::XlmRoberta, true, false),
+        (Family::Camembert, true, false),
     ] {
+        let weights = family.fixture();
+        let types = family.segment_ids();
         let root = tempfile::tempdir().unwrap();
         head.write(root.path(), &weights, family, tied, explicit_tied, false);
         let imported =
@@ -217,7 +258,7 @@ fn masked_lm_exports_logits_with_original_tied_or_independent_decoders() {
             assert!(imported.weights.named_initializer(name).is_none());
         }
         let distil = matches!(family, Family::DistilBert);
-        let padded_positions = matches!(family, Family::Roberta | Family::XlmRoberta);
+        let padded_positions = family.padding_offset();
         let eps = if distil { 1e-12 } else { EPSILON };
         let hidden = reference_encoder(
             &weights,
@@ -226,7 +267,7 @@ fn masked_lm_exports_logits_with_original_tied_or_independent_decoders() {
             padded_positions.then_some(&pad_positions[..]),
             &mask,
             eps,
-            if distil { gelu_exact } else { tanh_gelu },
+            family.encoder_activation(),
         );
         let reference: Vec<_> = hidden
             .chunks_exact(HIDDEN)

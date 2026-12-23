@@ -1,6 +1,5 @@
 use super::{
-    Admission, EPSILON, HIDDEN, gelu_exact, masked_lm::Family, reference_encoder, tanh_gelu,
-    weights, write_mapped_checkpoint,
+    Admission, EPSILON, HIDDEN, masked_lm::Family, reference_encoder, write_mapped_checkpoint,
 };
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
@@ -23,10 +22,8 @@ fn project<const N: usize>(matrix: &[f32], bias: &[f32; N], x: &[f32]) -> Vec<f3
 
 #[test]
 fn classifiers_use_first_token_original_projection_and_source_activation() {
-    let weights = weights();
     let ids = [2, 1, 3];
     let mask = [1, 0, 1];
-    let types = [0, 1, 1];
     let pad_positions = [2, 1, 3];
     let transform: [f32; HIDDEN * HIDDEN] =
         std::array::from_fn(|i| if i / HIDDEN == i % HIDDEN { 0.75 } else { 0. });
@@ -60,7 +57,15 @@ fn classifiers_use_first_token_original_projection_and_source_activation() {
             "classifier.dense",
             "classifier.out_proj",
         ),
+        (
+            Family::Camembert,
+            "CamembertForSequenceClassification",
+            "classifier.dense",
+            "classifier.out_proj",
+        ),
     ] {
+        let weights = family.fixture();
+        let types = family.segment_ids();
         let root = tempfile::tempdir().unwrap();
         let mut config = family.config(true);
         config["architectures"] = json!([class]);
@@ -104,7 +109,7 @@ fn classifiers_use_first_token_original_projection_and_source_activation() {
         }
 
         let distil = matches!(family, Family::DistilBert);
-        let padded_positions = matches!(family, Family::Roberta | Family::XlmRoberta);
+        let padded_positions = family.padding_offset();
         let hidden = reference_encoder(
             &weights,
             &ids,
@@ -112,7 +117,7 @@ fn classifiers_use_first_token_original_projection_and_source_activation() {
             padded_positions.then_some(&pad_positions[..]),
             &mask,
             if distil { 1e-12 } else { EPSILON },
-            if distil { gelu_exact } else { tanh_gelu },
+            family.encoder_activation(),
         );
         let predict = |token, relu| {
             let mut projected = project(
@@ -197,10 +202,8 @@ fn classifiers_use_first_token_original_projection_and_source_activation() {
 
 #[test]
 fn token_classifiers_project_all_rows_without_pooling_or_activation() {
-    let weights = weights();
     let ids = [2, 1, 3];
     let mask = [1, 0, 1];
-    let types = [0, 1, 1];
     let pad_positions = [2, 1, 3];
     let classifier = std::array::from_fn::<_, { LABELS * HIDDEN }, _>(|i| {
         ((i * 11 + 3) % 19) as f32 * 0.05 - 0.29
@@ -212,7 +215,10 @@ fn token_classifiers_project_all_rows_without_pooling_or_activation() {
         (Family::DistilBert, "DistilBertForTokenClassification"),
         (Family::Roberta, "RobertaForTokenClassification"),
         (Family::XlmRoberta, "XLMRobertaForTokenClassification"),
+        (Family::Camembert, "CamembertForTokenClassification"),
     ] {
+        let weights = family.fixture();
+        let types = family.segment_ids();
         let root = tempfile::tempdir().unwrap();
         let mut config = family.config(true);
         config["architectures"] = json!([class]);
@@ -274,7 +280,7 @@ fn token_classifiers_project_all_rows_without_pooling_or_activation() {
         );
 
         let distil = matches!(family, Family::DistilBert);
-        let pad_offset = matches!(family, Family::Roberta | Family::XlmRoberta);
+        let pad_offset = family.padding_offset();
         let hidden = reference_encoder(
             &weights,
             &ids,
@@ -282,7 +288,7 @@ fn token_classifiers_project_all_rows_without_pooling_or_activation() {
             pad_offset.then_some(&pad_positions[..]),
             &mask,
             if distil { 1e-12 } else { EPSILON },
-            if distil { gelu_exact } else { tanh_gelu },
+            family.encoder_activation(),
         );
         let expected = hidden
             .chunks_exact(HIDDEN)

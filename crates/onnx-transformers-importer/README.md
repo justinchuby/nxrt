@@ -220,12 +220,12 @@ registry reserves all built-in keys from custom registration.
 `import_encoder_checkpoint` exports the encoder trunk from local `AlbertModel`,
 `AlbertForMaskedLM`, `BertModel`,
 `BertForMaskedLM`, `DistilBertModel`, `DistilBertForMaskedLM`, `RobertaModel`,
-`RobertaForMaskedLM`, `XLMRobertaModel`, `XLMRobertaForMaskedLM`,
+`RobertaForMaskedLM`, `XLMRobertaModel`, `XLMRobertaForMaskedLM`, `CamembertModel`, `CamembertForMaskedLM`,
 `ModernBertModel`, `ModernBertForMaskedLM`, `MPNetModel`, and `MPNetForMaskedLM` checkpoints,
 without their pooler or language model head. Their opset-29 graphs take
 batch-one Int64 `input_ids` and `attention_mask` (nonzero marks a visible key).
 ALBERT, BERT, and RoBERTa-family graphs additionally take `token_type_ids`;
-DistilBERT, ModernBERT, and MPNet have no segment input. RoBERTa, XLM-R, and MPNet
+DistilBERT, ModernBERT, and MPNet have no segment input. RoBERTa, XLM-R, CamemBERT, and MPNet
 count non-padding tokens from `pad_token_id + 1` independently of the mask.
 All profiles return Float32 `hidden_states`. As with the decoder importer, an
 original Float32 checkpoint requires an explicit `dtype` or `torch_dtype`
@@ -259,7 +259,8 @@ projection, and validates the checkpoint's label count and index mappings.
 ALBERT uses its original pooler followed by tanh.
 
 `import_token_classification_checkpoint` selects `ForTokenClassification`
-checkpoints for ALBERT, BERT, DistilBERT, RoBERTa, and XLM-R. It applies the original classifier
+checkpoints for ALBERT, BERT, DistilBERT, RoBERTa, XLM-R, and CamemBERT.
+It applies the original classifier
 directly to each encoder row and returns raw Float32 `[1, sequence, num_labels]`
 `logits` in checkpoint label order. The attention mask controls key visibility;
 it does not zero the logits at masked token positions. Feature extraction

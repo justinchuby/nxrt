@@ -83,6 +83,10 @@ pub(crate) fn prepare_xlm(bytes: &[u8], task: EncoderTask) -> Result<PreparedEnc
     prepare_profile(bytes, task, "xlm-roberta", "XLMRoberta")
 }
 
+pub(crate) fn prepare_camembert(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
+    prepare_profile(bytes, task, "camembert", "Camembert")
+}
+
 fn prepare_profile(
     bytes: &[u8],
     task: EncoderTask,
