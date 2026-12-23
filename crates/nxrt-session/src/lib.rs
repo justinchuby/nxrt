@@ -1107,8 +1107,8 @@ impl SessionBuilder {
     }
 
     /// Auto-select a built-in provider for `pref`, replacing any previously
-    /// configured explicit execution provider list. Governed CUDA prefers the
-    /// whole graph, then certified mixed placement when eligible.
+    /// configured explicit execution provider list. Built-in CUDA and ROCm
+    /// prefer the whole graph, then certified mixed placement when eligible.
     pub fn device(mut self, pref: DevicePreference) -> Self {
         self.execution_policy = ExecutionPolicy::Auto(pref);
         self
@@ -1914,7 +1914,8 @@ fn amdgpu_plugin_provider(
             PluginDeviceGeometry::Static,
         )
     }?;
-    let provider = PluginExecutionProvider::new(spec, session_build::auto_detect_cpu_ep()?)?;
+    let provider = PluginExecutionProvider::new(spec, session_build::auto_detect_cpu_ep()?)?
+        .prefer_probed_mixed_device_placement(index);
     Ok(std::sync::Arc::new(provider))
 }
 

@@ -58,6 +58,9 @@ pub const CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1: u64 = 1 << 13;
 /// The plugin's governed Device factory preserves independent ComputeInfo
 /// batches on one EP across later GetCapability, Compile and release calls.
 pub const CAP_INDEPENDENT_COMPUTE_INFOS_V1: u64 = 1 << 14;
+/// Plugin can report the selected ordinal's physical Device memory capacity
+/// without creating an EP or reserving Device allocations.
+pub const CAP_PROBE_DEVICE_MEMORY_V1: u64 = 1 << 15;
 
 /// Mask of the initial 7 V1 capabilities present in the base prefix of
 /// [`NxrtEpExtensionsV1`] (up to `query_unload_readiness`).
@@ -85,7 +88,8 @@ pub const CAP_KNOWN_MASK: u64 = CAP_V1_BASE_MASK
     | CAP_CREATE_CONFIGURED_FACTORY_V1
     | CAP_DEVICE_RUNTIME_V1
     | CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1
-    | CAP_INDEPENDENT_COMPUTE_INFOS_V1;
+    | CAP_INDEPENDENT_COMPUTE_INFOS_V1
+    | CAP_PROBE_DEVICE_MEMORY_V1;
 
 /// Return the largest complete V1 prefix byte size (`<= struct_size`) that ends
 /// cleanly on a whole callback-slot boundary (never splitting a function pointer).
@@ -106,6 +110,7 @@ pub const fn negotiated_v1_size(struct_size: u32) -> u32 {
         std::mem::offset_of!(NxrtEpExtensionsV1, retain_configured_model_function) as u32
             + ptr_size,
         std::mem::offset_of!(NxrtEpExtensionsV1, independent_compute_infos) as u32 + ptr_size,
+        std::mem::offset_of!(NxrtEpExtensionsV1, probe_device_memory) as u32 + ptr_size,
     ];
     let mut best = EP_EXTENSIONS_V1_BASE_SIZE;
     let mut i = 0;
@@ -164,6 +169,11 @@ pub const fn allowed_v1_capabilities_for_size(struct_size: u32) -> u64 {
     {
         mask |= CAP_INDEPENDENT_COMPUTE_INFOS_V1;
     }
+    if struct_size
+        >= std::mem::offset_of!(NxrtEpExtensionsV1, probe_device_memory) as u32 + ptr_size
+    {
+        mask |= CAP_PROBE_DEVICE_MEMORY_V1;
+    }
     mask
 }
 
@@ -211,6 +221,22 @@ pub type QueryUnloadReadinessV1 = unsafe extern "C" fn(live_objects_out: *mut u6
 
 /// Lightweight device availability probe (`1` = available, `0` = unavailable, `< 0` = error).
 pub type ProbeDeviceAvailableV1 = unsafe extern "C" fn(ordinal: u32) -> i32;
+
+/// Snapshot of free and total physical memory on a plugin-local ordinal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct DeviceMemoryInfo {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Return zero after writing the memory snapshot, or nonzero with a diagnostic.
+pub type ProbeDeviceMemoryV1 = unsafe extern "C" fn(
+    ordinal: u32,
+    out: *mut DeviceMemoryInfo,
+    error: *mut c_char,
+    error_capacity: usize,
+) -> i32;
 
 /// Versioned weight-offload telemetry callback table populated by a plugin.
 #[repr(C)]
@@ -551,6 +577,9 @@ pub struct NxrtEpExtensionsV1 {
     /// Return 1 only when all governed Device registrations in this image
     /// honor independent ComputeInfo batches, including rollback on failure.
     pub independent_compute_infos: Option<extern "C" fn() -> u8>,
+    /// Keep the callback outside the previous table's possible trailing padding.
+    pub reserved_probe_device_memory: MaybeUninit<u32>,
+    pub probe_device_memory: Option<ProbeDeviceMemoryV1>,
 }
 
 const _: () = {
@@ -559,6 +588,12 @@ const _: () = {
     let alignment = std::mem::align_of::<NxrtEpExtensionsV1>();
     let previous_size = previous_end.next_multiple_of(alignment);
     assert!(std::mem::offset_of!(NxrtEpExtensionsV1, independent_compute_infos) >= previous_size);
+    let previous_end = std::mem::offset_of!(NxrtEpExtensionsV1, independent_compute_infos)
+        + std::mem::size_of::<Option<extern "C" fn() -> u8>>();
+    assert!(
+        std::mem::offset_of!(NxrtEpExtensionsV1, probe_device_memory)
+            >= previous_end.next_multiple_of(alignment)
+    );
 };
 
 impl Default for NxrtEpExtensionsV1 {
@@ -584,6 +619,8 @@ impl Default for NxrtEpExtensionsV1 {
             retain_configured_model_function: None,
             reserved_independent_compute_infos: MaybeUninit::new(0),
             independent_compute_infos: None,
+            reserved_probe_device_memory: MaybeUninit::new(0),
+            probe_device_memory: None,
         }
     }
 }
@@ -607,6 +644,7 @@ pub struct ResolvedPluginExtensions {
     pub query_device_runtime_api: Option<QueryDeviceRuntimeApiV1>,
     pub retain_configured_model_function: Option<RetainConfiguredModelFunctionV1>,
     pub independent_compute_infos: Option<extern "C" fn() -> u8>,
+    pub probe_device_memory: Option<ProbeDeviceMemoryV1>,
 }
 
 /// Write a NUL-terminated UTF-8 diagnostic into a caller-supplied C buffer.
@@ -869,10 +907,54 @@ pub fn validate_extensions_table(
             "independent_compute_infos",
             table.independent_compute_infos,
         )?,
+        probe_device_memory: require_slot(
+            path,
+            caps,
+            CAP_PROBE_DEVICE_MEMORY_V1,
+            "probe_device_memory",
+            table.probe_device_memory,
+        )?,
     })
 }
 
 impl ResolvedPluginExtensions {
+    pub(super) fn device_memory(
+        &self,
+        path: &Path,
+        ordinal: u32,
+    ) -> Result<Option<DeviceMemoryInfo>> {
+        let Some(probe) = self.probe_device_memory else {
+            return Ok(None);
+        };
+        let mut info = DeviceMemoryInfo::default();
+        let mut diagnostic = [0; 512];
+        // SAFETY: the caller retains this plugin image; both outputs are
+        // owned and writable for this synchronous query.
+        let status = unsafe {
+            probe(
+                ordinal,
+                &mut info,
+                diagnostic.as_mut_ptr(),
+                diagnostic.len(),
+            )
+        };
+        if status != 0 || info.total_bytes == 0 || info.free_bytes > info.total_bytes {
+            let detail = read_c_error(&diagnostic);
+            return Err(EpError::KernelFailed(format!(
+                "plugin '{}' Device memory probe for ordinal {ordinal} returned status {status}, free={} bytes, total={} bytes{}; check device visibility and the driver",
+                path.display(),
+                info.free_bytes,
+                info.total_bytes,
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                },
+            )));
+        }
+        Ok(Some(info))
+    }
+
     /// Resolve extensions from a loaded plugin library.
     ///
     /// Probes [`EP_EXTENSIONS_SYMBOL`] first; if present, its table is the sole
@@ -1078,6 +1160,24 @@ mod tests {
     extern "C" fn certified_independent() -> u8 {
         1
     }
+    unsafe extern "C" fn probe_memory(
+        ordinal: u32,
+        out: *mut DeviceMemoryInfo,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32 {
+        if ordinal == 2 {
+            unsafe { write_c_error(error, capacity, "driver refused the device") };
+            return -1;
+        }
+        unsafe {
+            out.write(DeviceMemoryInfo {
+                free_bytes: if ordinal == 0 { 4 } else { 9 },
+                total_bytes: 8,
+            });
+        }
+        0
+    }
 
     #[test]
     fn empty_table_is_valid_for_pure_ort_plugin() {
@@ -1107,6 +1207,7 @@ mod tests {
             query_device_runtime_api: Some(dummy_device_runtime),
             retain_configured_model_function: Some(dummy_configured_retain),
             independent_compute_infos: Some(certified_independent),
+            probe_device_memory: Some(probe_memory),
             ..NxrtEpExtensionsV1::default()
         };
         let resolved = validate_extensions_table(Path::new("full.so"), &table).unwrap();
@@ -1258,6 +1359,58 @@ mod tests {
         table.independent_compute_infos = None;
         let error = validate_extensions_table(path, &table).err().unwrap();
         assert!(error.to_string().contains("independent_compute_infos"));
+    }
+
+    #[test]
+    fn device_memory_snapshot_requires_a_complete_tail_and_valid_capacity() {
+        let path = Path::new("memory.so");
+        let mut table = NxrtEpExtensionsV1 {
+            capabilities: CAP_PROBE_DEVICE_MEMORY_V1,
+            probe_device_memory: Some(probe_memory),
+            ..NxrtEpExtensionsV1::default()
+        };
+        let resolved = validate_extensions_table(path, &table).unwrap();
+        assert_eq!(
+            resolved.device_memory(path, 0).unwrap(),
+            Some(DeviceMemoryInfo {
+                free_bytes: 4,
+                total_bytes: 8
+            }),
+        );
+        assert!(
+            resolved
+                .device_memory(path, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("free=9")
+        );
+        assert!(
+            resolved
+                .device_memory(path, 2)
+                .unwrap_err()
+                .to_string()
+                .contains("driver refused the device")
+        );
+
+        let previous_end = std::mem::offset_of!(NxrtEpExtensionsV1, independent_compute_infos)
+            + std::mem::size_of::<Option<extern "C" fn() -> u8>>();
+        let mut previous_host = NxrtEpExtensionsV1 {
+            struct_size: previous_end.next_multiple_of(std::mem::align_of::<NxrtEpExtensionsV1>())
+                as u32,
+            ..NxrtEpExtensionsV1::default()
+        };
+        // SAFETY: the previous prefix is within this initialized writable buffer.
+        let status =
+            unsafe { respond_extensions_v1(&mut previous_host, std::ptr::null_mut(), 0, table) };
+        assert_eq!(status, 0);
+        assert_eq!(previous_host.capabilities, 0);
+        assert!(previous_host.probe_device_memory.is_none());
+
+        table.struct_size = previous_host.struct_size;
+        assert!(validate_extensions_table(path, &table).is_err());
+        table.capabilities = 0;
+        let previous = validate_extensions_table(path, &table).unwrap();
+        assert!(previous.device_memory(path, 0).unwrap().is_none());
     }
 
     #[test]

@@ -608,6 +608,16 @@ impl PluginLibrary {
         Some(unsafe { probe(ordinal) == 1 })
     }
 
+    /// Query the free and total memory visible to this exact plugin image on
+    /// `ordinal`. `None` means the image did not advertise a memory probe.
+    /// This is a snapshot, not an allocation or reservation.
+    pub fn probe_device_memory(
+        &self,
+        ordinal: u32,
+    ) -> Result<Option<extensions::DeviceMemoryInfo>> {
+        self.image.extensions().device_memory(&self.path, ordinal)
+    }
+
     /// Query the plugin's live retained object count when it advertises
     /// [`extensions::CAP_QUERY_UNLOAD_READINESS_V1`].
     pub fn query_unload_readiness(&self) -> Result<Option<u64>> {
