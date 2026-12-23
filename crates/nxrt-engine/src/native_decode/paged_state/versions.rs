@@ -9,7 +9,9 @@ pub use layers::{
     PagedBundle, PagedLayerStep, PagedLayers, PendingPagedLayers, RecoveredPrefix,
     SparsePagedLayers,
 };
-pub use replica::{PagedReplica, ReplicaInput, ReplicaLayout, ReplicaView, ReplicaWrites};
+pub use replica::{
+    PagedReplica, ReplicaInput, ReplicaLayout, ReplicaRowSession, ReplicaView, ReplicaWrites,
+};
 
 use super::PagedKvStep;
 use anyhow::{Result, ensure};
@@ -238,5 +240,7 @@ impl PendingPagedStep {
 pub struct PagedStepResult {
     pub state: VersionPin<PagedHistory>,
     pub contexts: Vec<Vec<f32>>,
+    /// Bytes borrowed by KvRowReader callbacks. Replica paths report their
+    /// batch writes separately and do not measure device memory traffic.
     pub bytes_read: usize,
 }

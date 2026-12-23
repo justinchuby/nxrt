@@ -1,5 +1,8 @@
 //! Read-only token-major projection of immutable histories. The source pool
 //! keeps page authority. A replica owns its allocations and local slot map.
+mod dispatch;
+pub use dispatch::ReplicaRowSession;
+
 use super::{PagedHistory, PagedKvStore};
 use crate::{ProcessorAllocationRole, ProcessorAllocationScope};
 use anyhow::{Context, Result, ensure};
@@ -198,7 +201,7 @@ impl PagedReplica {
         self.payload_bytes
     }
 
-    /// Bind only committed, compatible histories. Never materialize a full
+    /// Bind compatible immutable histories, including frozen private candidates. Never materialize a full
     /// present tensor. Reordering alone does not move resident KV pages.
     pub fn bind(&mut self, inputs: &[ReplicaInput<'_>]) -> Result<ReplicaView<'_>> {
         let layout = self.layout;
