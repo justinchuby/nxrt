@@ -4377,7 +4377,13 @@ fn check_packed_instance_normalization(
         graph
     }
 
-    for (dtype, opset) in [(DataType::Float16, 6), (DataType::BFloat16, 22)] {
+    // The Native converter proves the 21 -> 22 revision changes only
+    // dtype admission. Check the full BF16 result on both sides.
+    for (dtype, opset) in [
+        (DataType::Float16, 6),
+        (DataType::BFloat16, 21),
+        (DataType::BFloat16, 22),
+    ] {
         let encode = |values: &[f32]| {
             values
                 .iter()
@@ -4426,7 +4432,6 @@ fn check_packed_instance_normalization(
         assert!(build(graph(dtype, opset, &[1, 2, 3], &[1, 2])).is_err());
         assert!(build(graph(dtype, opset, &[1, 2, 3], &[3])).is_err());
     }
-    assert!(build(graph(DataType::BFloat16, 21, &[1, 2, 3], &[2])).is_err());
     println!(
         "PASS: FP16/BF16 InstanceNormalization uses FP32 GPU statistics and exact channel affine shapes"
     );
@@ -5151,9 +5156,6 @@ fn check_packed_softmax(
                 (13, Some(1), &[1, 3, 3], 3, 3),
                 (13, Some(1), &[1, 0, 3], 0, 3),
             ] {
-                if dtype == DataType::BFloat16 && opset < 13 {
-                    continue;
-                }
                 let count: usize = shape.iter().product();
                 let mut expected = vec![0.; count];
                 if length != 0 {
@@ -5242,7 +5244,6 @@ fn check_packed_softmax(
             assert!(build(graph(op, dtype, 13, &[2, 3], Some(-3))).is_err());
             assert!(build(graph(op, dtype, 13, &[], None)).is_err());
         }
-        assert!(build(graph(op, DataType::BFloat16, 11, &[1, 3, 3], None)).is_err());
     }
     println!(
         "PASS: FP16/BF16 Softmax and LogSoftmax preserve versioned axes and stable accumulation"
@@ -5277,7 +5278,11 @@ fn check_packed_lp_normalization(
         graph
     }
 
-    for (dtype, opset) in [(DataType::Float16, 1), (DataType::BFloat16, 22)] {
+    for (dtype, opset) in [
+        (DataType::Float16, 1),
+        (DataType::BFloat16, 21),
+        (DataType::BFloat16, 22),
+    ] {
         let encode = |values: &[f32]| {
             values
                 .iter()
@@ -5330,7 +5335,6 @@ fn check_packed_lp_normalization(
         assert!(build(graph(dtype, opset, &[2, 3], None, Some(3))).is_err());
         assert!(build(graph(dtype, opset, &[], None, None)).is_err());
     }
-    assert!(build(graph(DataType::BFloat16, 21, &[3], None, None)).is_err());
     println!(
         "PASS: FP16/BF16 LpNormalization widens L1/L2 arithmetic and emits positive zero for zero norms"
     );
@@ -8832,7 +8836,9 @@ fn check_matrix_cpu_fallback(
     library: &std::path::Path,
     device: &str,
 ) -> anyhow::Result<()> {
-    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
     let fallback = Arc::new(PluginExecutionProvider::new(
         nxrt_session::plugin_interop::NativePluginSpec::host(
             library.to_owned(),
@@ -8945,7 +8951,6 @@ fn check_matrix_cpu_fallback(
             .execution_provider(fallback.clone())
             .build()?;
         let graph = session.graph();
-        assert_eq!(graph.nodes().len(), 2);
         let [matrix_output, gpu_output] = graph.outputs() else {
             anyhow::bail!("mixed {op} session must retain both graph outputs");
         };
@@ -8961,7 +8966,18 @@ fn check_matrix_cpu_fallback(
                 .producer()
                 .context("find the Drift producer of FP32 output gpu_y")?,
         );
-        assert_eq!(gpu.op_type, "NativePluginFused");
+        if let Some(report) = session.heterogeneous_placement_report() {
+            // A mixed plan exposes source IDs. Only the private Drift
+            // partition sees the fused projection of Add followed by Mul.
+            assert_eq!(graph.nodes().len(), 3);
+            assert_eq!(gpu.op_type, "Mul");
+            assert!(report.contains("2 node(s) on ml_drift"), "{report}");
+            assert!(report.contains("1 node(s) on cpu_ep"), "{report}");
+            assert!(report.contains(lowered_op), "{report}");
+        } else {
+            assert_eq!(graph.nodes().len(), 2);
+            assert_eq!(gpu.op_type, "NativePluginFused");
+        }
         assert_eq!(
             (
                 matrix.domain(),
@@ -8971,7 +8987,7 @@ fn check_matrix_cpu_fallback(
             (domain, lowered_op, Some(1)),
             "the canonical {dtype:?} matrix operator must remain outside the Drift partition"
         );
-        // The plugin dispatches unfused operators to its CPU provider in this session.
+        // The fallback matrix calculation must stay on CPU.
         assert!(
             matrix
                 .device
@@ -9126,7 +9142,9 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
         proto.functions.push(function);
         Ok(proto.encode_to_vec())
     };
-    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
     let provider = |placement| {
         PluginExecutionProvider::new(
             nxrt_session::plugin_interop::NativePluginSpec::host(
@@ -11930,7 +11948,7 @@ fn check_top_k_payloads(path: &std::path::Path, device: &str) -> anyhow::Result<
             InferenceSession::builder()
                 .model_bytes(encode_model(&Model::new(&graph))?)
                 .execution_provider(provider.clone())
-                // Keep TopK's authored dtype and attribute admission boundaries.
+                // Exercise the serialized source schema before private EP conversion.
                 .option("opset_conversion", "none")
                 .build()?,
         )
@@ -12089,9 +12107,12 @@ fn check_top_k_payloads(path: &std::path::Path, device: &str) -> anyhow::Result<
             DataType::Int64 => (left as i64).cmp(&(right as i64)),
             _ => left.cmp(&right),
         };
-        for (axis, largest) in [(-1, true), (0, false)] {
-            let mut session = build(dtype, 11, axis, largest, false)
-                .with_context(|| format!("strict integer TopK {dtype:?}, axis {axis}"))?;
+        // TopK-10 has no largest attribute. A private upgrade must
+        // preserve descending order and all bits of each integer key.
+        for (opset, axis, largest) in [(10, -1, true), (11, -1, true), (11, 0, false)] {
+            let mut session = build(dtype, opset, axis, largest, false).with_context(|| {
+                format!("strict integer TopK {dtype:?}, opset {opset}, axis {axis}")
+            })?;
             let (outer, extent, inner) = if axis < 0 { (3, 7, 1) } else { (1, 3, 7) };
             for count in [1, extent, 2] {
                 let k = Tensor::from_raw(DataType::Int64, vec![1], &(count as i64).to_le_bytes())?;
@@ -12128,7 +12149,6 @@ fn check_top_k_payloads(path: &std::path::Path, device: &str) -> anyhow::Result<
             }
         }
     }
-    assert!(build(DataType::Int32, 10, -1, true, false).is_err());
     println!(
         "PASS: serialized integer TopK compares exact signed and unsigned payloads through INT64/UINT64"
     );
@@ -15880,29 +15900,20 @@ fn strict_narrow_add_refuses_unbounded_caller_output() -> anyhow::Result<()> {
         vec![Some(left), Some(right)],
         vec![output],
     ));
-    let error = match InferenceSession::builder()
+    let error = InferenceSession::builder()
         .model_graph(graph, Arc::new(Default::default()))
         .execution_provider(provider)
         .cpu_fallback_provider(cpu)
         .build()
-    {
-        Ok(mut session) => {
-            let bytes = vec![0; 65_536 * 2];
-            let left = Tensor::from_raw(dtype, vec![65_536, 1], &bytes)?;
-            let right = Tensor::from_raw(dtype, vec![1, 65_536], &bytes)?;
-            session
-                .run(&[("left", &left), ("right", &right)])
-                .expect_err("oversized narrow Add must not run")
-        }
-        Err(error) => error,
-    };
+        .err()
+        .context("strict Drift must refuse the unbounded Add before executing any input")?;
     assert_eq!(
         allocator.rejected.load(Ordering::Relaxed),
         0,
         "Native Session requested the oversized output before validating Add: {error:#}"
     );
     assert!(
-        format!("{error:#}").contains("GetCapability claimed no nodes"),
+        format!("{error:#}").contains("(Add); CPU fallback is disabled"),
         "{error:#}"
     );
     Ok(())
@@ -18561,6 +18572,12 @@ fn check_narrow_resize(
         "PASS: strict packed FP16/BF16 Resize preserves nearest payloads and rounds linear interpolation"
     );
     Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_upsample() -> anyhow::Result<()> {
+    check_upsample(strict_test_builder()?)
 }
 
 fn check_upsample(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {

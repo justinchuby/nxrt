@@ -242,6 +242,57 @@ fn slice_topk_and_pad_convert_legacy_attributes() {
 }
 
 #[test]
+fn mod_upgrade_preserves_the_source_mode_and_dtype_contract() {
+    for (dtype, fmod, allowed) in [
+        (DataType::Float32, None, false),
+        (DataType::Float32, Some(0), false),
+        (DataType::Float32, Some(1), true),
+        (DataType::Int32, None, true),
+    ] {
+        let mut g = graph(18);
+        let a = input(&mut g, "a", dtype, &[3]);
+        let b = input(&mut g, "b", dtype, &[3]);
+        let y = output(&mut g, "y", dtype, &[3]);
+        let id = node(&mut g, "mod", "Mod", &[Some(a), Some(b)], &[y]);
+        if let Some(mode) = fmod {
+            attr(&mut g, id, "fmod", Attribute::Int(mode));
+        }
+        let report = VersionConverter::for_runtime()
+            .convert_graph(&mut g, 29)
+            .unwrap();
+        assert_eq!(report.is_success(), allowed, "{}", report.diagnostics());
+        assert_eq!(g.opset_import(""), Some(if allowed { 29 } else { 18 }));
+        assert_eq!(g.node(id).attr("fmod").and_then(Attribute::as_int), fmod);
+    }
+}
+
+#[test]
+fn topk_does_not_activate_future_order_attributes() {
+    for name in ["largest", "sorted"] {
+        let mut source = graph(9);
+        let x = input(&mut source, "x", DataType::Float32, &[2, 3]);
+        let y = output(&mut source, "y", DataType::Float32, &[2, 1]);
+        let indices = output(&mut source, "indices", DataType::Int64, &[2, 1]);
+        let id = node(&mut source, "top", "TopK", &[Some(x)], &[y, indices]);
+        attr(&mut source, id, "k", Attribute::Int(1));
+        attr(&mut source, id, name, Attribute::Int(0));
+        for converter in [VersionConverter::new(), VersionConverter::for_runtime()] {
+            let mut invalid = source.clone();
+            let report = converter.convert_graph(&mut invalid, 29).unwrap();
+            assert!(!report.is_success());
+            assert!(
+                report.diagnostics().contains(name),
+                "{}",
+                report.diagnostics()
+            );
+            assert_eq!(invalid.opset_import(""), Some(9));
+            assert_eq!(invalid.node(id).inputs(), &[Some(x)]);
+            assert_eq!(invalid.node(id).attr("k").unwrap().as_int(), Some(1));
+        }
+    }
+}
+
+#[test]
 fn reshape4_materializes_initializer_and_legacy_ir_input() {
     let mut graph = graph(4);
     graph.ir_version = Some(3);
@@ -335,6 +386,18 @@ fn group_norm_expands_group_parameters_and_preserves_stash_dtype() {
         &[y],
     );
     attr(&mut graph, id, "num_groups", Attribute::Int(2));
+    for converter in [VersionConverter::new(), VersionConverter::for_runtime()] {
+        let mut invalid = graph.clone();
+        attr(&mut invalid, id, "stash_type", Attribute::Int(1));
+        let report = converter.convert_graph(&mut invalid, 29).unwrap();
+        assert!(!report.is_success());
+        assert_eq!(invalid.opset_import(""), Some(20));
+        assert_eq!(invalid.num_nodes(), 1);
+        assert_eq!(
+            invalid.node(id).attr("stash_type").unwrap().as_int(),
+            Some(1)
+        );
+    }
     let mut symbolic = graph.clone();
     let channels = Dim::Symbolic(symbolic.intern_symbol("channels"));
     let symbolic_shape = vec![Dim::Static(2), channels, Dim::Static(3)];
