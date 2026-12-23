@@ -166,39 +166,6 @@ impl<'a> ExternalTensorBinding<'a> {
     }
 }
 
-/// Resolve a direct, exclusive state edge on the executable graph. The
-/// position port can have other readers but must reach the writer directly.
-pub(crate) fn host_writer<'a>(
-    graph: &'a nxrt_ir::Graph,
-    input: &str,
-    output: &str,
-    slot: &str,
-) -> Option<&'a nxrt_ir::Node> {
-    let external =
-        |name: &str| {
-            graph.inputs().iter().copied().find(|&id| {
-                graph.value(id).name.as_deref() == Some(name) && !graph.is_initializer(id)
-            })
-        };
-    let past = external(input)?;
-    let index = external(slot)?;
-    let out = graph
-        .outputs()
-        .iter()
-        .copied()
-        .find(|&id| graph.value(id).name.as_deref() == Some(output))?;
-    let node = graph.node(graph.value(out).producer()?);
-    (matches!(graph.uses(past).as_slice(), [(id, _)] if *id == node.id())
-        && node.inputs().contains(&Some(index))
-        && !graph.outputs().contains(&past)
-        && !graph
-            .captured_inputs_by_node()
-            .values()
-            .any(|ids| ids.contains(&past))
-        && crate::plugin_interop::is_plugin_fused_node(node))
-    .then_some(node)
-}
-
 impl InferenceSession {
     /// Find the compiled Host writer for a cold range query. Pass the original
     /// session names to the plugin. Routing alone does not authorize mutation.
@@ -208,19 +175,13 @@ impl InferenceSession {
         output: &str,
         slot: &str,
     ) -> Option<&nxrt_ir::Node> {
-        if let Some(routes) = self.exec.routing() {
-            return routes.host_alias_writer(
-                self.exec.native_regions().as_slice(),
-                input,
-                output,
-                slot,
-            );
-        }
-        let exec = self.exec.single()?;
-        if !exec.device_id().is_host_accessible() {
-            return None;
-        }
-        host_writer(exec.graph(), input, output, slot)
+        let writer = match self.exec.routing() {
+            Some(routes) => {
+                routes.host_alias_writer(self.exec.native_regions().as_slice(), input, output, slot)
+            }
+            None => self.exec.single()?.host_writer(input, output, slot),
+        }?;
+        Some(writer.node())
     }
 
     /// Execute one eager forward and return transfer statistics in binding order.

@@ -6,6 +6,7 @@ pub struct RegionBinding<'a> {
     pub(super) binding: &'a mut DeviceIoBinding,
     input: String,
     output: Option<String>,
+    compact_history: Option<&'a KvTail>,
 }
 
 impl<'a> RegionBinding<'a> {
@@ -26,7 +27,24 @@ impl<'a> RegionBinding<'a> {
             binding,
             input: input.unwrap_or_default(),
             output,
+            compact_history: None,
         })
+    }
+
+    /// Retain only an invocation-scoped projection. The source value ID
+    /// must never be used to index the region's private graph.
+    pub fn project_tail(&mut self, executor: &Executor, tail: &'a KvTail) -> Result<()> {
+        let name = self.output.as_deref().unwrap_or_default();
+        if executor.instance_id() != tail.owner
+            || executor.output_index.get(name) != Some(&tail.output)
+            || !tail.matches_destination(self.binding)
+        {
+            return Err(RuntimeError::Internal(format!(
+                "compact KV binding '{name}' does not belong to this compiled writer. Rebuild the region bindings"
+            )));
+        }
+        self.compact_history = Some(tail);
+        Ok(())
     }
 }
 
@@ -1907,13 +1925,14 @@ impl Executor {
         regional: &mut [RegionBinding<'_>],
     ) -> Result<crate::DeviceBindingOutputs> {
         if !loans.is_empty() {
-            return self.run_scoped_bound_outputs(
-                loans,
-                inputs,
-                bindings,
-                regional,
-                HashMap::new(),
-            );
+            let mut tails = HashMap::new();
+            for tail in regional.iter().filter_map(|port| port.compact_history) {
+                if tail.owner != self.instance_id() {
+                    return Err(RuntimeError::Internal("compact KV loan belongs to a different region. Bind it on its original executor".into()));
+                }
+                tails.insert(tail.output, *tail);
+            }
+            return self.run_scoped_bound_outputs(loans, inputs, bindings, regional, tails);
         }
         self.run_device_bindings(inputs, bindings, regional, RunBindingLifetime::Scoped)
     }

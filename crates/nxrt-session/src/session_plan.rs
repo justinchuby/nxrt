@@ -1,6 +1,6 @@
 use crate::RegionInputs;
 use crate::executor::RegionOutputs;
-use crate::executor::{Executor, caller_sized_kv_tail_shapes, scoped_device_binding_error};
+use crate::executor::{Executor, caller_sized_kv_tail_shapes};
 use crate::hetero::{DeviceLane, RegionRouting};
 use crate::{
     CacheStats, ControlFlowStats, DeviceBindingOutputs, DeviceGraphCaptureResult, DeviceIoBinding,
@@ -406,27 +406,25 @@ impl SessionPlan {
         positions: &str,
         require_retained: bool,
     ) -> Result<DeviceBindingOutputs> {
-        match &mut self.routes {
-            None => Ok(self.native[0].run_with_caller_sized_kv_tails(
+        let Some(routes) = &mut self.routes else {
+            return Ok(self.native[0].run_with_caller_sized_kv_tails(
                 inputs,
                 bindings,
                 pairs,
                 positions,
                 require_retained,
-            )?),
-            Some(execution) => {
-                caller_sized_kv_tail_shapes(
-                    execution.graph(),
-                    None,
-                    inputs,
-                    bindings,
-                    pairs,
-                    positions,
-                    require_retained,
-                )?;
-                Err(scoped_device_binding_error().into())
-            }
-        }
+            )?);
+        };
+        let tails = caller_sized_kv_tail_shapes(
+            routes.graph(),
+            |past, present, slot| routes.host_alias_writer(&self.native, past, present, slot),
+            inputs,
+            bindings,
+            pairs,
+            positions,
+            require_retained,
+        )?;
+        routes.run_with_kv_tails(&mut self.native, inputs, bindings, &tails)
     }
 
     pub(crate) fn try_capture_with_device_bindings(

@@ -1985,7 +1985,7 @@ pub(super) struct ExternalBindings<'input> {
     pub(super) disjoint_host_outputs: bool,
     pub(super) inputs: FastMap<ValueId, ExternalValue>,
     pub(super) outputs: FastMap<ValueId, ExternalValue>,
-    pub(super) compact_tail_full_shapes: HashMap<ValueId, [usize; 4]>,
+    pub(super) compact_tail_full_shapes: HashMap<ValueId, KvTail>,
 }
 
 /// One persistent (device-bound) I/O binding's identity for capture: its value,

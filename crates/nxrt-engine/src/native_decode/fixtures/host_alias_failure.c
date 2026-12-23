@@ -257,6 +257,17 @@ static OrtStatus *ORT_API_CALL claim(OrtEp *ep, const OrtGraph *graph,
   if (count != 3) return api->CreateStatus(ORT_FAIL, "fixture expected three scatter nodes");
 #endif
   TRY(api->Graph_GetNodes(graph, nodes, count));
+#ifdef NXRT_RETAINED_VERIFY_TAIL_FIXTURE
+  /* Leave the optional logits consumer to the CPU region. */
+  size_t claimed = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const char *op;
+    TRY(api->Node_GetOperatorType(nodes[i], &op));
+    if (strcmp(op, "Neg")) nodes[claimed++] = nodes[i];
+  }
+  if (!claimed) return NULL;
+  count = claimed;
+#endif
   return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, nodes, count, NULL);
 }
 

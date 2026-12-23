@@ -396,6 +396,17 @@ answer for the exact axis and row count. A static two-row approval grants
 nothing for a one-row step. Keep independent buffers if the position input
 comes through another region or the compiled writer cannot be identified.
 
+For speculative verification, `allocate_retained_kv_tail` reserves just the
+draft rows on a certified Host writer. `run_host_inputs_with_retained_kv_tails`
+checks all pairs before dispatch. Each history must have a live aligned
+original owner and one compiled reader. The separate terminal output must
+match the draft width, heads, channels and storage dtype. The plugin sees
+the original port names. Its executor receives the local output ID and full
+history geometry for this invocation only. The graph retains its full shape,
+so ordinary execution refuses a short routed destination. A downstream CPU
+region may consume logits while the caller decides which rows to publish.
+Discard all candidates after failure and retry from the committed history.
+
 Only the port map survives the invocation. The caller owns the address and
 must establish alias legality on the actual compiled path. A failed execution
 can leave writes in the supplied storage. For atomic replacement, bind a

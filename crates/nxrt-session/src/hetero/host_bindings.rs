@@ -2,6 +2,7 @@
 //! identities. Addresses and owners live in one synchronous invocation.
 use super::*;
 use crate::{DeviceBindingOutputs, DeviceBindingTransferStats, ExternalTensorBinding};
+use nxrt_executor::selected::{HostWriter, KvTail};
 
 #[derive(Default)]
 pub(super) struct BoundaryPorts {
@@ -95,6 +96,54 @@ pub(super) struct HostBindings<'a> {
 }
 
 impl crate::InferenceSession {
+    /// Allocate only the requested draft rows on the compiled Host writer.
+    /// Allocation grants no permission to compute into this shorter output.
+    /// Use `run_host_inputs_with_retained_kv_tails` to validate the complete
+    /// set of loans and the current history on every invocation.
+    pub fn allocate_retained_kv_tail(
+        &self,
+        past: &str,
+        present: &str,
+        positions: &str,
+        dtype: DataType,
+        history: [usize; 4],
+        rows: usize,
+    ) -> Result<DeviceIoBinding> {
+        let [batch, heads, capacity, width] = history;
+        if batch != 1
+            || heads == 0
+            || width == 0
+            || rows == 0
+            || rows >= capacity
+            || self
+                .host_alias_writer(past, present, positions)
+                .and_then(|node| {
+                    crate::plugin_interop::plugin_host_retained_kv_tail_rows(
+                        node, past, present, positions,
+                    )
+                })
+                .is_none_or(|limit| rows > limit as usize)
+        {
+            return Err(SessionError::UnsupportedModel {
+                reason: format!(
+                    "no retained Host writer admits {rows} draft rows for '{past}' {history:?} to '{present}' at '{positions}'. Use the ordinary full output"
+                ),
+            });
+        }
+        let child = self
+            .exec
+            .binding_executor(None, Some(present), dtype, &history, &history)?;
+        let shape = vec![batch, heads, rows, width];
+        Ok(
+            child.allocate_device_output_binding(
+                present.to_owned(),
+                dtype,
+                shape.clone(),
+                shape,
+            )?,
+        )
+    }
+
     /// Verify an in-place Host update against the actual compiled writer.
     /// Supply the original graph names and the exact update geometry.
     /// A routed plan requires this proof before allocating or executing a
@@ -232,7 +281,7 @@ impl RegionRouting {
         input: &str,
         output: &str,
         slot: &str,
-    ) -> Option<&'a nxrt_ir::Node> {
+    ) -> Option<HostWriter<'a>> {
         let (region, Some(past), out) = self.boundary_ports().route(Some(input), output).ok()?
         else {
             return None;
@@ -250,12 +299,7 @@ impl RegionRouting {
                 && !self.graph.is_initializer(feed.value)
                 && self.graph.value(feed.value).name.as_deref() == Some(slot)
         })?;
-        crate::external_tensor_binding::host_writer(
-            child.graph(),
-            &data.name,
-            &subgraph_value_name(out),
-            &index.name,
-        )
+        child.host_writer(&data.name, &subgraph_value_name(out), &index.name)
     }
 
     fn persistent_route<'a>(
@@ -365,26 +409,42 @@ impl RegionRouting {
         bindings: &mut [DeviceIoBinding],
         lane: Option<&mut DeviceLane>,
     ) -> Result<DeviceBindingOutputs> {
-        let mut plan = self.persistent_bindings(native, bindings)?;
+        let mut plan = self.persistent_bindings(native, bindings, None)?;
         self.dispatch_host_bindings(native, inputs, &mut plan, lane)
+    }
+
+    pub(crate) fn run_with_kv_tails(
+        &mut self,
+        native: &mut [Executor],
+        inputs: &[(&str, crate::HostTensorRef<'_>)],
+        bindings: &mut [DeviceIoBinding],
+        tails: &HashMap<ValueId, KvTail>,
+    ) -> Result<DeviceBindingOutputs> {
+        let mut plan = self.persistent_bindings(native, bindings, Some(tails))?;
+        self.dispatch_host_bindings(native, RegionInputs::ScopedHost(inputs), &mut plan, None)
     }
 
     fn persistent_bindings<'a>(
         &self,
         native: &[Executor],
         bindings: &'a mut [DeviceIoBinding],
+        tails: Option<&'a HashMap<ValueId, KvTail>>,
     ) -> Result<HostBindings<'a>> {
         let mut plan = HostBindings::default();
         for binding in bindings {
             binding.require_usable()?;
             let input = binding.binds_input().then(|| binding.input_name());
             let output = binding.output_name();
+            let tail = tails.and_then(|tails| {
+                let &(id, _) = self.boundary_ports().outputs.get(output?)?;
+                tails.get(&id)
+            });
             let (route, child) = self.persistent_route(
                 native,
                 input,
                 output,
                 binding.dtype,
-                binding.physical_shape(),
+                tail.map_or(binding.physical_shape(), |tail| tail.history().as_slice()),
             )?;
             let name = output.or(input).unwrap_or_default();
             if !Arc::ptr_eq(binding.allocator(), child.provider())
@@ -421,11 +481,14 @@ impl RegionRouting {
                 )));
             }
             let group = plan.register(&route, &self.graph)?;
-            let port = nxrt_executor::selected::RegionBinding::new(
+            let mut port = nxrt_executor::selected::RegionBinding::new(
                 binding,
                 route.input.map(subgraph_value_name),
                 route.output.map(subgraph_value_name),
             )?;
+            if let Some(tail) = tail {
+                port.project_tail(child, tail)?;
+            }
             group.persistent.push(port);
         }
         Ok(plan)
@@ -439,7 +502,7 @@ impl RegionRouting {
         lane: Option<&mut DeviceLane>,
     ) -> Result<crate::WorkspacePreparationReport> {
         use crate::WorkspacePreparationReport;
-        let plan = self.persistent_bindings(native, bindings)?;
+        let plan = self.persistent_bindings(native, bindings, None)?;
         self.inputs
             .bind_extents(RegionInputs::Tensors(inputs), |id| plan.bound.contains(&id))?;
         self.transfers.settle()?;
