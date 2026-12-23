@@ -175,6 +175,8 @@ mod error {
     #[non_exhaustive]
     #[derive(Debug, thiserror::Error)]
     pub enum SessionError {
+        #[error(transparent)]
+        StateConflict(#[from] crate::state::StateConflict),
         #[error("Host cover alternative #{index}: {source}")]
         HostCoverAlternative {
             index: usize,
