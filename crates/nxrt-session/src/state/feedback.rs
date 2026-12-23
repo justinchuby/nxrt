@@ -1,0 +1,424 @@
+//! Explicit, synchronous Host feedback for ordinary and guarded tensor graphs.
+//! The spec is an in-process capability. Port names are local to a program.
+use super::{
+    InferenceSession, Result, StateHandle, StateSession, Tensor, VersionPin, WriteTicket, rejected,
+};
+use crate::{IoMeta, SharedWeightGroup};
+use nxrt_ir::DataType;
+use std::{collections::HashSet, sync::Arc};
+
+#[derive(Clone, Copy, Debug)]
+pub enum StateExtent {
+    Fixed(usize),
+    /// Includes zero, for example an initially empty history.
+    AtMost(usize),
+}
+
+impl StateExtent {
+    fn accepts(self, n: usize) -> bool {
+        match self {
+            Self::Fixed(k) => k == n,
+            Self::AtMost(limit) => n <= limit,
+        }
+    }
+}
+
+/// One member of an atomic bundle. Names identify logical roles across graphs.
+pub struct TensorSlot {
+    pub name: String,
+    pub dtype: DataType,
+    pub shape: Vec<StateExtent>,
+}
+
+impl TensorSlot {
+    fn check(&self, tensor: &Tensor) -> Result<()> {
+        if tensor.dtype != self.dtype
+            || tensor.shape.len() != self.shape.len()
+            || !self
+                .shape
+                .iter()
+                .zip(&tensor.shape)
+                .all(|(dim, &n)| dim.accepts(n))
+        {
+            return Err(rejected(format!(
+                "state slot {:?} expects {:?} {:?}, got {:?} {:?}, supply a compatible bundle",
+                self.name, self.dtype, self.shape, tensor.dtype, tensor.shape
+            )));
+        }
+        if tensor.retained_host_owner().is_some() {
+            return Err(rejected(format!(
+                "state slot {:?} has a mutable retained cache, supply an independent tensor",
+                self.name
+            )));
+        }
+        tensor.try_as_host_bytes().map_err(|error| {
+            rejected(format!(
+                "state slot {:?} requires completed contiguous Host storage, {error}",
+                self.name
+            ))
+        })?;
+        Ok(())
+    }
+
+    fn check_profile(&self, port: &IoMeta, tensor: &Tensor) -> Result<()> {
+        if !port
+            .shape
+            .iter()
+            .zip(&tensor.shape)
+            .all(|(dim, &n)| dim.as_static().is_none_or(|k| k == n))
+        {
+            return Err(rejected(format!(
+                "state slot {:?} has shape {:?}, select a profile matching port {:?} {:?}",
+                self.name, tensor.shape, port.name, port.shape
+            )));
+        }
+        Ok(())
+    }
+
+    fn port(&self, name: &str, ports: &[IoMeta], side: &str) -> Result<usize> {
+        let mut matches = ports.iter().enumerate().filter(|(_, p)| p.name == name);
+        if let Some((index, port)) = matches.next()
+            && matches.next().is_none()
+            && !name.is_empty()
+            && port.dtype == self.dtype
+            && port.shape.len() == self.shape.len()
+            && self
+                .shape
+                .iter()
+                .zip(&port.shape)
+                .all(|(&dim, n)| n.as_static().is_none_or(|n| dim.accepts(n)))
+        {
+            return Ok(index);
+        }
+        Err(rejected(format!(
+            "state slot {:?} needs a unique {side} {name:?} compatible with {:?} {:?}, check the prepared graph signature",
+            self.name, self.dtype, self.shape
+        )))
+    }
+}
+
+struct Schema {
+    weights: SharedWeightGroup,
+    slots: Vec<TensorSlot>,
+}
+
+/// Issue one spec per compatible semantic and isolation scope. Clone that
+/// spec for authorized siblings. Equal geometry never grants compatibility.
+#[derive(Clone)]
+pub struct TensorStateSpec(Arc<Schema>);
+
+/// Immutable committed Host feedback. Neither the spec nor group membership
+/// gives access to a request without its handle or pin.
+pub struct TensorState {
+    spec: TensorStateSpec,
+    values: Vec<Tensor>,
+}
+
+impl TensorState {
+    pub fn get(&self, slot: &str) -> Option<&Tensor> {
+        self.spec
+            .0
+            .slots
+            .iter()
+            .position(|s| s.name == slot)
+            .map(|i| &self.values[i])
+    }
+}
+
+impl TensorStateSpec {
+    pub fn new(weights: &SharedWeightGroup, slots: Vec<TensorSlot>) -> Result<Self> {
+        if slots.is_empty() {
+            return Err(rejected(
+                "feedback needs at least one slot, use ordinary run for a stateless program".into(),
+            ));
+        }
+        let mut names = HashSet::new();
+        for s in &slots {
+            if s.name.trim().is_empty()
+                || !names.insert(&s.name)
+                || matches!(s.dtype, DataType::Undefined | DataType::String)
+            {
+                return Err(rejected(format!(
+                    "invalid state slot {:?} ({:?}), use unique names and fixed-width tensor types",
+                    s.name, s.dtype
+                )));
+            }
+        }
+        Ok(Self(Arc::new(Schema {
+            weights: weights.clone(),
+            slots,
+        })))
+    }
+
+    /// Move owned initial tensors into a new independent lineage.
+    pub fn start(&self, initial: Vec<(&str, Tensor)>) -> Result<StateHandle<TensorState>> {
+        let mut values: Vec<_> = self.0.slots.iter().map(|_| None).collect();
+        for (name, tensor) in initial {
+            let i = self.index(name)?;
+            self.0.slots[i].check(&tensor)?;
+            if values[i]
+                .replace(tensor.into_owned_host_contiguous()?)
+                .is_some()
+            {
+                return Err(rejected(format!(
+                    "duplicate initial state {name:?}, supply each slot once"
+                )));
+            }
+        }
+        Ok(StateHandle::new(self.assemble(values)?))
+    }
+
+    fn index(&self, name: &str) -> Result<usize> {
+        self.0
+            .slots
+            .iter()
+            .position(|s| s.name == name)
+            .ok_or_else(|| {
+                rejected(format!(
+                    "unknown feedback slot {name:?}, use a declared logical name"
+                ))
+            })
+    }
+
+    fn assemble(&self, values: Vec<Option<Tensor>>) -> Result<TensorState> {
+        let values = values
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| {
+                value.ok_or_else(|| {
+                    rejected(format!(
+                        "missing state slot {:?}, supply the complete bundle",
+                        self.0.slots[i].name
+                    ))
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(TensorState {
+            spec: self.clone(),
+            values,
+        })
+    }
+}
+
+/// A caller-authorized full replacement. Input and output names may differ
+/// between executors sharing the same slot.
+#[derive(Clone, Copy)]
+pub struct GraphStateBinding<'a> {
+    pub slot: &'a str,
+    pub input: &'a str,
+    pub output: &'a str,
+}
+
+enum Program {
+    Plain(InferenceSession),
+    Guarded(StateSession),
+}
+
+impl Program {
+    fn session(&self) -> &InferenceSession {
+        match self {
+            Self::Plain(s) => s,
+            Self::Guarded(s) => &s.session,
+        }
+    }
+}
+
+impl InferenceSession {
+    pub fn bind_state(
+        self,
+        spec: &TensorStateSpec,
+        ports: &[GraphStateBinding<'_>],
+    ) -> Result<FeedbackSession> {
+        FeedbackSession::bind(Program::Plain(self), spec, ports)
+    }
+}
+
+impl StateSession {
+    /// Retain all KV guards, including visibility checks on each call.
+    pub fn bind_state(
+        self,
+        spec: &TensorStateSpec,
+        ports: &[GraphStateBinding<'_>],
+    ) -> Result<FeedbackSession> {
+        FeedbackSession::bind(Program::Guarded(self), spec, ports)
+    }
+}
+
+/// A checked graph-specific mapping. Does not retain a request's current head.
+pub struct FeedbackSession {
+    program: Program,
+    spec: TensorStateSpec,
+    inputs: Vec<(IoMeta, usize)>,
+    outputs: Vec<Option<usize>>,
+}
+
+pub struct PublishedStep {
+    /// Non-feedback outputs in graph order.
+    pub outputs: Vec<Tensor>,
+    /// Precise committed feedback, even if another call is already running.
+    pub state: VersionPin<TensorState>,
+}
+
+pub enum StateDecision {
+    Publish,
+    Abort,
+}
+
+impl FeedbackSession {
+    fn bind(
+        program: Program,
+        spec: &TensorStateSpec,
+        ports: &[GraphStateBinding<'_>],
+    ) -> Result<Self> {
+        let session = program.session();
+        if !session
+            .weight_sharing_group()
+            .is_some_and(|g| g.ptr_eq(&spec.0.weights))
+        {
+            return Err(rejected(
+                "foreign or absent weight group, build siblings with the spec's weight_sharing_group"
+                    .into(),
+            ));
+        }
+        // A hidden advancing generator would escape cancellation. Require
+        // complete node-state inventory and explicit tensor feedback.
+        session.visit_initial_node_execution_states(|path, _| {
+            Err(format!(
+                "implicit node state at {path:?} cannot be rolled back, supply explicit state ports"
+            )
+            .into())
+        })?;
+        let mut slots = HashSet::new();
+        let mut sources = HashSet::new();
+        let mut inputs = Vec::new();
+        let mut outputs = vec![None; session.outputs().len()];
+        for port in ports {
+            let i = spec.index(port.slot)?;
+            let slot = &spec.0.slots[i];
+            let input = slot.port(port.input, session.inputs(), "input")?;
+            let output = slot.port(port.output, session.outputs(), "output")?;
+            if !slots.insert(i) || !sources.insert(input) || outputs[output].replace(i).is_some() {
+                return Err(rejected(format!(
+                    "overlapping feedback for {:?} through {:?} and {:?}, bind each port once",
+                    port.slot, port.input, port.output
+                )));
+            }
+            let graph = session.graph();
+            for (ids, index, name) in [
+                (graph.inputs(), input, port.input),
+                (graph.outputs(), output, port.output),
+            ] {
+                if !ids.get(index).is_some_and(|&id| {
+                    let value = graph.value(id);
+                    value.name.as_deref() == Some(name) && value.tensor_shape().is_some()
+                }) {
+                    return Err(rejected(format!(
+                        "state slot {:?} requires a matching prepared tensor port with known rank",
+                        slot.name
+                    )));
+                }
+            }
+            inputs.push((session.inputs()[input].clone(), i));
+        }
+        if inputs.len() != spec.0.slots.len() {
+            return Err(rejected(format!(
+                "incomplete feedback, expected {} slots, got {}",
+                spec.0.slots.len(),
+                inputs.len()
+            )));
+        }
+        if let Program::Guarded(s) = &program {
+            let links = ports
+                .iter()
+                .map(|p| (p.input, p.output))
+                .collect::<Vec<_>>();
+            s.plan.validate_feedback(&links).map_err(rejected)?;
+        }
+        Ok(Self {
+            program,
+            spec: spec.clone(),
+            inputs,
+            outputs,
+        })
+    }
+
+    pub fn run(
+        &mut self,
+        ticket: WriteTicket<TensorState>,
+        inputs: &[(&str, &Tensor)],
+    ) -> Result<PublishedStep> {
+        self.run_with_decision(ticket, inputs, |_| Ok(StateDecision::Publish))?
+            .ok_or_else(|| rejected("missing publication for an accepted step".into()))
+    }
+
+    /// Decide once on complete graph outputs in original order, outside the
+    /// coordinator lock. Do not perform external effects in this callback.
+    /// Errors, unwind and Abort leave the whole previous bundle visible.
+    pub fn run_with_decision(
+        &mut self,
+        ticket: WriteTicket<TensorState>,
+        inputs: &[(&str, &Tensor)],
+        decide: impl FnOnce(&[Tensor]) -> Result<StateDecision>,
+    ) -> Result<Option<PublishedStep>> {
+        ticket.ensure_active()?;
+        let base = ticket.base().get();
+        if !Arc::ptr_eq(&self.spec.0, &base.spec.0) {
+            return Err(rejected(
+                "foreign state spec, use the same authorized spec across sibling sessions".into(),
+            ));
+        }
+        let mut feeds = Vec::with_capacity(self.inputs.len() + inputs.len());
+        for &(name, value) in inputs {
+            if self.inputs.iter().any(|(p, _)| p.name == name) {
+                return Err(rejected(format!(
+                    "input {name:?} is bound to a state slot, remove the override"
+                )));
+            }
+            feeds.push((name, value));
+        }
+        for (port, slot) in &self.inputs {
+            let value = &base.values[*slot];
+            self.spec.0.slots[*slot].check_profile(port, value)?;
+            feeds.push((port.name.as_str(), value));
+        }
+        let result = match &mut self.program {
+            Program::Plain(s) => s.run(&feeds)?,
+            Program::Guarded(s) => s.run(&feeds)?,
+        };
+        if result.len() != self.outputs.len() {
+            return Err(rejected(format!(
+                "feedback expected {} graph outputs, got {}",
+                self.outputs.len(),
+                result.len()
+            )));
+        }
+        for ((value, slot), port) in result
+            .iter()
+            .zip(&self.outputs)
+            .zip(self.program.session().outputs())
+        {
+            if let Some(i) = *slot {
+                self.spec.0.slots[i].check(value)?;
+                self.spec.0.slots[i].check_profile(port, value)?;
+            }
+        }
+        ticket.ensure_active()?;
+        if matches!(decide(&result)?, StateDecision::Abort) {
+            return Ok(None);
+        }
+        let mut outputs = Vec::with_capacity(result.len() - self.inputs.len());
+        let mut next: Vec<_> = self.inputs.iter().map(|_| None).collect();
+        for (value, slot) in result.into_iter().zip(&self.outputs) {
+            if let Some(i) = *slot {
+                next[i] = Some(value.into_owned_host_contiguous()?);
+            } else {
+                outputs.push(value);
+            }
+        }
+        let state = ticket.publish_pinned(self.spec.assemble(next)?)?;
+        Ok(Some(PublishedStep { outputs, state }))
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -3,6 +3,11 @@
 //! [StateHandle] optionally coordinates publication across executors.
 //! Use immutable bundles that own their backing and allocation credits.
 //! Providers must retain each in-flight use until completion, even on abort.
+mod feedback;
+pub use feedback::{
+    FeedbackSession, GraphStateBinding, PublishedStep, StateDecision, StateExtent, TensorSlot,
+    TensorState, TensorStateSpec,
+};
 mod publication;
 pub use publication::{
     StateConflict, StateHandle, StateVersion, VersionPin, WriteCancellation, WriteOutcome,

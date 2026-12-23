@@ -555,22 +555,7 @@ impl PluginDeviceStream {
                 "readback needs a completed tensor from this exact Device runtime; use the tensor's issuing stream",
             ));
         }
-        let dtype = DataType::from_onnx(value.tensor.dtype as _).ok_or_else(|| {
-            kernel_error("resident readback received an unknown tensor dtype; bind an output from a compiled numeric Device port")
-        })?;
-        let shape = value
-            .tensor
-            .dims
-            .as_ref()
-            .expect("resident tensor has concrete dimensions")
-            .iter()
-            .map(|&dim| dim as usize)
-            .collect();
-        let spec = TensorSpec {
-            dtype,
-            shape,
-            len: buffer.len,
-        };
+        let spec = bound_tensor_spec(value, buffer.len)?;
         let mut host = spec.value(HostOrtValueStorage::Staging(HostStaging::new(&spec)?))?;
         let transfer = Transfer::create(runtime)?;
         let action = "explicit Device readback";
@@ -592,7 +577,94 @@ impl PluginDeviceStream {
     }
 }
 
+fn bound_tensor_spec(value: &HostOrtValue, len: usize) -> Result<TensorSpec> {
+    let dtype = DataType::from_onnx(value.tensor.dtype as _).ok_or_else(|| {
+        kernel_error("bound tensor has an unknown dtype; use a compiled numeric Device port")
+    })?;
+    let shape = value
+        .tensor
+        .dims
+        .as_ref()
+        .expect("bound Device tensor has concrete dimensions")
+        .iter()
+        .map(|&dim| dim as usize)
+        .collect();
+    Ok(TensorSpec { dtype, shape, len })
+}
+
 impl FixedDeviceSequence {
+    /// Synchronously refill a resident input without changing its address or
+    /// geometry. Drop every other owner of the input first. If multiple calls
+    /// in this sequence read that same allocation, they all see the new data.
+    /// Forwarded inputs cannot be refilled. A successful refill invalidates the
+    /// previous outputs; an unproven transfer quarantines the sequence.
+    pub fn refill_input(&mut self, call: usize, input: usize, bytes: &[u8]) -> Result<()> {
+        let calls = self.calls.as_ref().ok_or_else(|| {
+            kernel_error("fixed Device sequence no longer owns its prepared calls; prepare a new sequence before refilling")
+        })?;
+        let bound = calls.get(call).ok_or_else(|| {
+            kernel_error(format!("fixed Device sequence has no call {call}; select a prepared call and its resident input"))
+        })?;
+        if bound.forwarded.iter().any(|link| link.input == input) {
+            return Err(kernel_error(format!(
+                "fixed Device sequence call {call} input {input} is forwarded; refill the producer's resident inputs instead",
+            )));
+        }
+        let value = bound
+            .context
+            .device_inputs()
+            .get(input)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| {
+                kernel_error(format!(
+                    "fixed Device sequence call {call} has no input {input}; select one of its prepared resident inputs"
+                ))
+            })?;
+        let HostOrtValueStorage::Resident(buffer) = &value.storage else {
+            unreachable!("fixed sequence input owns resident backing")
+        };
+        let local_readers = calls
+            .iter()
+            .flat_map(|call| call.context.device_inputs())
+            .flatten()
+            .filter(|value| {
+                matches!(&value.storage, HostOrtValueStorage::Resident(other) if Rc::ptr_eq(other, buffer))
+            })
+            .count();
+        if Rc::strong_count(buffer) != local_readers {
+            return Err(kernel_error(format!(
+                "fixed Device sequence call {call} input {input} is still owned outside the sequence; drop the original resident tensor and finish or drop other prepared readers before refilling",
+            )));
+        }
+        let spec = bound_tensor_spec(value, buffer.len)?;
+        if bytes.is_empty() || bytes.len() != spec.len {
+            return Err(kernel_error(format!(
+                "fixed Device sequence call {call} input {input} ({:?} {:?}) requires {} nonempty native-endian bytes, got {}; supply the complete input",
+                spec.dtype,
+                spec.shape,
+                spec.len,
+                bytes.len(),
+            )));
+        }
+        let runtime = &self.stream.stream.runtime;
+        let boundary = runtime.device.as_ref().expect("Device stream");
+        let reservation =
+            DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
+        let action = "fixed Device input refill";
+        let (source, transfer) = stage_resident_upload(runtime, &spec, bytes, action)?;
+        // Every reader belongs to the idle sequence. Only this temporary
+        // destination grants write access while the reservation blocks dispatch.
+        let mut destination = spec.value(HostOrtValueStorage::BoundDeviceOutput(buffer.clone()))?;
+        let index = bound.state.shared.index;
+        self.completed = false;
+        if let Err(error) = transfer.copy(index, action, &source, &mut destination) {
+            return Err(
+                reservation.quarantine((self.calls.take(), source, destination, transfer), error)
+            );
+        }
+        Ok(())
+    }
+
     /// Run in order on the retained stream and fence once. A submitted
     /// failure invalidates the sequence, including any previous outputs.
     pub fn run(&mut self) -> Result<()> {
