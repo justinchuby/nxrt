@@ -92,15 +92,18 @@ fn session_metadata_cannot_bypass_custom_wire_item_limit() {
 fn prepared_model_rebuilds_profiles_with_original_weight_owner_and_metadata() {
     let source = InferenceSession::builder()
         .model_bytes(relu_model(None))
+        .device(DevicePreference::Cpu)
         .prepare_model()
         .unwrap();
     let weights = std::sync::Arc::clone(&source.weights);
     for values in [&[-2., 3.][..], &[-4., 5., -6.][..]] {
         let mut session = InferenceSession::builder()
             .prepared_model(source.clone())
+            .device(DevicePreference::Cpu)
             .dimension_override("x", 0, values.len())
             .build()
             .unwrap();
+        assert!(session.exec.adopted_native_host_program());
         assert!(std::sync::Arc::ptr_eq(
             session.initializer_store(),
             &weights
@@ -114,5 +117,17 @@ fn prepared_model_rebuilds_profiles_with_original_weight_owner_and_metadata() {
         assert_eq!(y[0].shape, [values.len()]);
         let expected: Vec<_> = values.iter().map(|x| x.max(0.0)).collect();
         assert_eq!(y[0].to_vec_f32(), expected);
+        let wrong_extent = values.len() + 1;
+        let wrong = Tensor::from_f32(&[wrong_extent], &vec![0.; wrong_extent]).unwrap();
+        assert!(matches!(
+            session.run(&[("x", &wrong)]),
+            Err(SessionError::ShapeMismatch { name, expected, got })
+                if name == "x" && expected == [values.len()] && got == [wrong_extent]
+        ));
     }
+    let graph = &source.graph;
+    assert!(matches!(
+        graph.value(graph.inputs()[0]).shape(),
+        [Dim::Symbolic(_)]
+    ));
 }
