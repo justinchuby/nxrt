@@ -102,6 +102,80 @@ fn kernel_sized_info() -> ExportedComputeInfo {
 }
 
 #[test]
+fn ordered_compute_requires_live_direct_bindings_and_the_kernel_stream() {
+    use nxrt_ep_api::kernel::OrderedDeviceKernel;
+    use std::num::NonZeroUsize;
+
+    struct Direct {
+        workspace: bool,
+    }
+
+    impl Kernel for Direct {
+        fn uses_workspace(&self) -> bool {
+            self.workspace
+        }
+        fn ordered_device_dispatch(&self) -> Option<&dyn OrderedDeviceKernel> {
+            Some(self)
+        }
+        fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> nxrt_ep_api::Result<()> {
+            panic!("admission must not execute")
+        }
+    }
+
+    impl OrderedDeviceKernel for Direct {
+        fn orders_on(&self, stream: NonZeroUsize) -> bool {
+            stream.get() == 17
+        }
+        unsafe fn enqueue(&self, _: &[TensorView], _: &mut [TensorMut]) -> nxrt_ep_api::Result<()> {
+            panic!("admission must not enqueue")
+        }
+    }
+
+    let mut info = ExportedComputeInfo::new(
+        vec![CompiledKernelEntry {
+            kernel: Box::new(Direct { workspace: false }),
+            num_inputs: 1,
+            num_outputs: 1,
+            output_dtypes: vec![DataType::Float32],
+            absent_output_slots: Default::default(),
+            shape_inference: ShapeInference::StaticOutputs(vec![vec![1]]),
+            input_slots: vec![Some(0)],
+        }],
+        None,
+    );
+    // SAFETY: The live adapter owns its vtable. A null pointer is declined.
+    let query = |info: &ExportedComputeInfo, stream| unsafe {
+        ordered_device_compute(&info.vtable, stream)
+    };
+    assert_eq!(unsafe { ordered_device_compute(std::ptr::null(), 17) }, 0);
+    assert_eq!(query(&info, 17), 0);
+    info.inventory_node_run_state();
+    assert_eq!(query(&info, 0), 0);
+    assert_eq!(query(&info, 18), 0);
+    assert_eq!(query(&info, 17), 1);
+    assert!(info.ordered_device_kernel(|| None).is_none());
+    assert!(!info.supports_fixed_device_graph_on(NonZeroUsize::new(17).unwrap()));
+    {
+        let _busy = info.execution.lock().unwrap();
+        assert_eq!(query(&info, 17), 0);
+    }
+    info.set_host_accessible(true);
+    assert!(
+        info.ordered_device_kernel(|| panic!("host must skip discovery"))
+            .is_none()
+    );
+    info.set_host_accessible(false);
+    info.entries[0].input_slots[0] = None;
+    assert_eq!(query(&info, 17), 0);
+    info.entries[0].input_slots[0] = Some(0);
+    info.entries[0].absent_output_slots.insert(0);
+    assert_eq!(query(&info, 17), 0);
+    info.entries[0].absent_output_slots.clear();
+    info.entries[0].kernel = Box::new(Direct { workspace: true });
+    assert_eq!(query(&info, 17), 0);
+}
+
+#[test]
 fn aggregate_recording_refuses_mixed_or_ordinary_compute_entries() {
     use nxrt_ep_api::device_recording::{DeviceRecording, DeviceRecordingKernel};
 

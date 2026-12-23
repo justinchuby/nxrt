@@ -1359,6 +1359,8 @@ pub struct SourceRegionClaim {
     pub output_values: Vec<ValueId>,
     /// Ordered work for this offer's private lowering, not the source nodes.
     /// `None` means unknown. An empty slice certifies no kernel work.
+    /// Host estimates describe required-only compilation, not a program
+    /// compiled with optional rewrites.
     /// Costing metadata never changes admission or the ordered ports.
     pub lowered_work: Option<Arc<[crate::KernelStructure]>>,
 }

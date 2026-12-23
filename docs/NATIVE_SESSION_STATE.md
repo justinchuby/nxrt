@@ -40,13 +40,13 @@ let base = engine.native_session_version(session)?;
 // Release the engine while the caller obtains the next complete token span.
 let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(new_tokens));
 request.options.session_prompt_mode = SessionPromptMode::Append;
-let result = engine.generate_native_delta(base, request)?;
+let result = engine.generate_native_at_version(base, request, None)?;
 let next = engine.native_session_version(session)?;
 ```
 
 The stamp selects the named Native decoder session. The exclusive engine
 borrow covers comparison through publication. A closed, evicted, foreign
-or superseded base returns a downcastable `NativeDeltaConflict` before
+or superseded base returns a downcastable `NativeSessionConflict` before
 admission. Reconcile against the current history before retrying. Simply
 substituting a fresh stamp could attach a late result to the wrong turn.
 Reset, a real rewind and restoring even identical contents invalidate the
@@ -54,11 +54,24 @@ base. Aborting a turn with successful rollback or committing a different
 session leaves it valid. A checkpoint exposes the version at capture via
 `version()` and separately retains data for restoration.
 
-Use this buffered API only for an exact extension. Rendering, tokenizer
+For an exact extension, send token IDs in Append mode. Rendering, tokenizer
 boundaries, special tokens and conditioning must preserve the committed
-prefix. Use a full request after edits or when a boundary is ambiguous.
-Tool reconciliation and durable result delivery stay with the caller.
-See the [100-turn trace](validation/state-kv/delta.md) for measured work.
+prefix. After an edit or an ambiguous token boundary, submit the entire
+rendered text or token sequence in Full mode with the version used to
+construct it. The same version check protects both paths. A successful
+replacement invalidates late appends and late replacements alike.
+
+```rust,ignore
+let mut revised = GenerateRequest::new(complete_text);
+revised.options.session_prompt_mode = SessionPromptMode::Full;
+let result = engine.generate_native_at_version(base, revised, Some(control))?;
+```
+
+The optional `GenerationControl` can cancel the buffered turn before commit.
+A conflict requires reconciling the input with the current conversation
+even if the old and new histories have identical lengths. Tool execution
+and durable result delivery stay with the caller.
+See the [100-turn and middle-edit traces](validation/state-kv/delta.md).
 
 ### Replacing or restoring a history
 

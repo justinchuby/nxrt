@@ -887,6 +887,9 @@ impl PlacementPlanner {
         cover: &HeterogeneousPlan,
     ) -> Result<LoweredCoverCost> {
         let graph = cover.legalized_graph.as_deref().unwrap_or(graph);
+        let work_is_priced = cover
+            .host_preparation
+            .is_none_or(|preparation| preparation.level == crate::OptimizationLevel::None);
         let mut regions = Vec::with_capacity(cover.partitions.len());
         for partition in &cover.partitions {
             let candidate = self.candidates.iter().find(|candidate| candidate.ep == partition.ep && candidate.provider.device_id() == partition.device).ok_or_else(|| {
@@ -897,6 +900,7 @@ impl PlacementPlanner {
             })?;
             let kernels = partition
                 .selected_source_offer(graph, &candidate.provider)?
+                .filter(|_| work_is_priced)
                 .and_then(|offer| offer.lowered_work.as_deref());
             let price = kernels.and_then(|kernels| {
                 PlacementCostModel::lowered_region_cost_with_profile(

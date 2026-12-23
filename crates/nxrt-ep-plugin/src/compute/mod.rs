@@ -587,6 +587,33 @@ fn attach_mapped_inputs<'a>(
     Ok(())
 }
 
+/// Native extension callback for plugins using this adapter.
+///
+/// # Safety
+/// A non-null `info` must satisfy [`ExportedComputeInfo::from_callback`].
+#[doc(hidden)]
+pub unsafe extern "C" fn ordered_device_compute(
+    info: *const ort::OrtNodeComputeInfo,
+    native_stream: usize,
+) -> u8 {
+    std::panic::catch_unwind(|| {
+        let Some(stream) = std::num::NonZeroUsize::new(native_stream) else {
+            return 0;
+        };
+        // SAFETY: the extension caller supplies a live ComputeInfo from this image.
+        let Some(info) = (unsafe { ExportedComputeInfo::from_callback(info) }) else {
+            return 0;
+        };
+        // Kernels are Send, not Sync. Decline concurrent inspection and
+        // reentrant admission while Compute owns this compiled instance.
+        let Ok(_execution) = info.execution.try_lock() else {
+            return 0;
+        };
+        u8::from(info.orders_device_dispatch_on(stream))
+    })
+    .unwrap_or(0)
+}
+
 impl ExportedComputeInfo {
     /// Reject an unrelated callback before downcasting the base C record.
     /// Callback equality is a cross-check, not proof of allocation provenance.
@@ -609,15 +636,24 @@ impl ExportedComputeInfo {
         Some(unsafe { &*info.cast::<Self>() })
     }
 
-    /// Certify the direct tensor path when every argument is already resident
-    /// on the Device, so Compute does not stage inputs. Routed intermediates
-    /// and workspace-bearing kernels are outside this certificate.
-    #[doc(hidden)]
-    pub fn orders_device_dispatch_on(&self, native_stream: std::num::NonZeroUsize) -> bool {
-        self.direct_device_entry_is_scratch_free()
-            && self.entries[0]
-                .kernel
-                .orders_device_dispatch_on(native_stream)
+    fn ordered_device_kernel(
+        &self,
+        resolve: impl FnOnce() -> Option<std::num::NonZeroUsize>,
+    ) -> Option<&dyn nxrt_ep_api::kernel::OrderedDeviceKernel> {
+        if self.host_accessible {
+            return None;
+        }
+        let kernel = self.entries.first()?.kernel.ordered_device_dispatch()?;
+        if !self.direct_device_entry_is_scratch_free()
+            || !self.entries[0].kernel.mapped_input_slots().is_empty()
+        {
+            return None;
+        }
+        kernel.orders_on(resolve()?).then_some(kernel)
+    }
+
+    fn orders_device_dispatch_on(&self, native_stream: std::num::NonZeroUsize) -> bool {
+        self.ordered_device_kernel(|| Some(native_stream)).is_some()
     }
 
     fn direct_device_entry_is_scratch_free(&self) -> bool {
@@ -4607,7 +4643,26 @@ unsafe extern "C" fn compute_execute(
                 // Stage host-resident boundary inputs onto the device before the
                 // kernel launches (#982). No-op for a host EP (device_staging is
                 // None) or when every operand already lives where it should.
-                if let Some(staging) = exported.device_staging.as_ref() {
+                let ordered = exported.ordered_device_kernel(|| {
+                    if kernel_inputs
+                        .iter()
+                        .any(|x| x.is_absent() || x.device.is_host_accessible())
+                    {
+                        return None;
+                    }
+                    // SAFETY: Query this live Compute context only. Ordinary ORT
+                    // and hosts without a fenced submission keep synchronous execution.
+                    unsafe {
+                        nxrt_ep_api::abi::device_submission::certified_stream(
+                            api_ref,
+                            kernel_context,
+                        )
+                    }
+                    .ok()
+                });
+                if ordered.is_none()
+                    && let Some(staging) = exported.device_staging.as_ref()
+                {
                     let output_mem_infos: Vec<*const ort::OrtMemoryInfo> =
                         owned_outputs.iter().map(|o| o.mem_info).collect();
                     if let Err(e) = unsafe {
@@ -4756,14 +4811,24 @@ unsafe extern "C" fn compute_execute(
                     return fail_status(&format!("Compute: {error}"));
                 }
                 let kernel_probe = crate::dispatch_probe::Phase::KernelInvoke.enter();
-                let exec_result = entry.kernel.execute_in_context(
-                    kernel_inputs,
-                    output_views,
-                    nxrt_ep_api::resources::KernelExecutionContext::new(
-                        workspace.as_ref().and_then(|w| w.view()),
-                        None,
-                    ),
-                );
+                let exec_result = if let Some(kernel) =
+                    ordered.filter(|_| output_views.iter().all(|y| !y.device.is_host_accessible()))
+                {
+                    // SAFETY: The live Native submission owns this direct kernel and
+                    // all resident bindings through its fence or quarantine. There
+                    // are no mappings, staged inputs, scratch or routed intermediates.
+                    // Do not retry a failed enqueue, which may have submitted work.
+                    unsafe { kernel.enqueue(kernel_inputs, output_views) }
+                } else {
+                    entry.kernel.execute_in_context(
+                        kernel_inputs,
+                        output_views,
+                        nxrt_ep_api::resources::KernelExecutionContext::new(
+                            workspace.as_ref().and_then(|w| w.view()),
+                            None,
+                        ),
+                    )
+                };
                 if let Some(reused) = wide_output_views {
                     *reused = reuse_empty_vec(heap_outputs);
                 }

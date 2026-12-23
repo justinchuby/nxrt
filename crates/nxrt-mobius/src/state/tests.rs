@@ -220,13 +220,13 @@ fn state_binding_rejects_foreign_stale_and_conflicting_edges() {
     let foreign_left = foreign.rng_input("left", "left", "next_left").unwrap();
     assert!(
         g.ops()
-            .rng_draw_block(&foreign_left)
+            .rng_draw(&foreign_left, &[4], RngDistribution::Raw)
             .unwrap_err()
             .to_string()
             .contains("different graph")
     );
-    let (samples, next) = g.ops().rng_draw_block(&left).unwrap();
-    let (_, alternate) = g.ops().rng_draw_block(&left).unwrap();
+    let (samples, next) = g.ops().rng_draw(&left, &[4], RngDistribution::Raw).unwrap();
+    let (_, alternate) = g.ops().rng_draw(&left, &[4], RngDistribution::Raw).unwrap();
     assert!(
         g.rng_output(&right, &next)
             .unwrap_err()
@@ -427,7 +427,10 @@ fn ordinary_component_has_no_state_domain_and_rng_refuses_experimental_kv_export
     );
     let mut stateful = builder();
     let state = stateful.rng_input("noise", "seed_state", "next").unwrap();
-    let (samples, next) = stateful.ops().rng_draw_block(&state).unwrap();
+    let (samples, next) = stateful
+        .ops()
+        .rng_draw(&state, &[4], RngDistribution::Raw)
+        .unwrap();
     stateful.output("draw", &samples).unwrap();
     stateful.rng_output(&state, &next).unwrap();
     assert!(matches!(
@@ -440,7 +443,10 @@ fn ordinary_component_has_no_state_domain_and_rng_refuses_experimental_kv_export
 fn explicit_philox_feedback_matches_raw_vectors_and_split_is_order_independent() {
     let mut g = builder();
     let state = g.rng_input("noise", "state", "next").unwrap();
-    let (samples, next) = g.ops().rng_draw_block(&state).unwrap();
+    let (samples, next) = g
+        .ops()
+        .rng_draw(&state, &[4], RngDistribution::Raw)
+        .unwrap();
     g.output("samples", &samples).unwrap();
     g.rng_output(&state, &next).unwrap();
     let component = g.finish_component().unwrap();

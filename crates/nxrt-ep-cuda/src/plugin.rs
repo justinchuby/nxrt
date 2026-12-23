@@ -3227,7 +3227,7 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
         query_device_runtime_api: Some(cuda_ext_hooks::query_device_runtime_api),
         retain_model_function: Some(retain_packed_function),
         independent_compute_infos: Some(independent_compute_infos),
-        ordered_device_compute: Some(ordered_device_compute),
+        ordered_device_compute: Some(nxrt_ep_plugin::compute::ordered_device_compute),
         query_bound_device_graph_api: Some(cuda_ext_hooks::query_bound_device_graph_api),
         ..NxrtEpExtensionsV1::default()
     };
@@ -3251,22 +3251,6 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
 extern "C" fn independent_compute_infos() -> u8 {
     // The Native adapter allocates and releases each Compile batch separately.
     1
-}
-
-#[cfg(feature = "cuda")]
-unsafe extern "C" fn ordered_device_compute(
-    info: *const nxrt_ep_plugin::nxrt_api::OrtNodeComputeInfo,
-    native_stream: usize,
-) -> u8 {
-    std::panic::catch_unwind(|| {
-        let Some(stream) = std::num::NonZeroUsize::new(native_stream) else {
-            return 0;
-        };
-        // SAFETY: the extension caller supplies a live ComputeInfo from this image.
-        unsafe { nxrt_ep_plugin::compute::ExportedComputeInfo::from_callback(info) }
-            .map_or(0, |info| u8::from(info.orders_device_dispatch_on(stream)))
-    })
-    .unwrap_or(0)
 }
 
 const _: nxrt_ep_api::abi::extensions::QueryEpExtensionsV1 = nxrt_ep_query_extensions_v1;
