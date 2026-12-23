@@ -1,7 +1,10 @@
 //! Exclusive, synchronous publication of compiled Device append regions.
 use super::*;
 use nxrt_ep_api::{
-    abi::{PluginOutputDisposition, PreparedDeviceReplay, PreparedDeviceReplayTurn},
+    abi::{
+        PluginOutputDisposition, PreparedDeviceReplay, PreparedDeviceReplayTurn,
+        SharedReplayPositions,
+    },
     device_recording::FixedReplayStorage,
 };
 use nxrt_ir::{Dim, SymbolId};
@@ -19,6 +22,7 @@ pub struct FixedAppendLane<'a> {
 
 struct Route {
     region: usize,
+    positions_from: Option<usize>,
     past: [ValueId; 2],
     output: ValueId,
     slot: usize,
@@ -78,7 +82,10 @@ impl<'a> SessionExecutionLane<'a> {
         let mut bindings = HostBindings::default();
         let mut private = HashSet::new();
         let mut routes = Vec::with_capacity(requested.len());
-        let mut replays = Vec::with_capacity(requested.len());
+        let mut replays: Vec<PreparedDeviceReplay> = Vec::with_capacity(requested.len());
+        // Remember only the original upload on the selected destination.
+        // The ABI checks both actual position ports before sharing a buffer.
+        let mut uploads = HashMap::new();
         for (region, part) in execution.partitions.iter().enumerate() {
             let PartitionRunner::Device(call) = &part.runner else {
                 continue;
@@ -86,19 +93,34 @@ impl<'a> SessionExecutionLane<'a> {
             let (past, present) = requested.remove(&region).ok_or_else(|| {
                 rejected(format!("missing state pairs for Device region {region}"))
             })?;
-            if let Some(feed) = part
-                .input_feeds
-                .iter()
-                .find(|f| !f.can_refill_from_host() || graph.is_initializer(f.value))
-            {
-                return Err(rejected(format!(
-                    "region {region} input '{}' requires a fresh Host feed for private replay",
-                    graph
-                        .value(feed.value)
-                        .name
-                        .as_deref()
-                        .unwrap_or(&feed.name)
-                )));
+            let mut shared = None;
+            for (slot, feed) in part.input_feeds.iter().enumerate() {
+                let key = (feed.value, feed.owner);
+                if feed.can_refill_from_host() && !graph.is_initializer(feed.value) {
+                    continue;
+                }
+                if matches!(feed.source, InputSource::Resident)
+                    && shared.is_none()
+                    && let Some(&(source, source_input)) = uploads.get(&key)
+                {
+                    shared = Some((
+                        source,
+                        SharedReplayPositions {
+                            source: &replays[source],
+                            source_input,
+                            destination_input: slot,
+                        },
+                    ));
+                } else {
+                    return Err(rejected(format!(
+                        "region {region} input '{}' requires a fresh Host feed or one earlier position upload",
+                        graph
+                            .value(feed.value)
+                            .name
+                            .as_deref()
+                            .unwrap_or(&feed.name)
+                    )));
+                }
             }
             if past
                 .iter()
@@ -135,6 +157,7 @@ impl<'a> SessionExecutionLane<'a> {
                 .ok_or_else(|| rejected(format!("region {region} has no public result")))?;
             let route = Route {
                 region,
+                positions_from: shared.as_ref().map(|(index, _)| *index),
                 past,
                 output: outputs[slot],
                 slot,
@@ -155,7 +178,14 @@ impl<'a> SessionExecutionLane<'a> {
                 &capacity,
                 &pairs,
                 FixedReplayStorage::Append,
+                shared.map(|(_, link)| link),
             )?;
+            if !requested.is_empty()
+                && let Some(slot) = replay.uploaded_position_input()
+            {
+                let feed = &part.input_feeds[slot];
+                uploads.insert((feed.value, feed.owner), (replays.len(), slot));
+            }
             bindings.bound.extend(present);
             private.extend(past);
             routes.push(route);
@@ -176,10 +206,9 @@ impl<'a> SessionExecutionLane<'a> {
 }
 
 pub(super) struct Submission<'a, 'p> {
-    writers: std::iter::Zip<
-        std::slice::Iter<'a, Route>,
-        std::slice::IterMut<'a, PreparedDeviceReplayTurn<'p>>,
-    >,
+    routes: &'a [Route],
+    turns: &'a mut [PreparedDeviceReplayTurn<'p>],
+    next: usize,
 }
 
 impl Submission<'_, '_> {
@@ -191,22 +220,25 @@ impl Submission<'_, '_> {
         owner: &Arc<dyn ExecutionProvider>,
         mut read: impl FnMut(&RegionInput) -> Result<&'a [u8]>,
     ) -> Result<(ValueId, nxrt_ep_api::HostOutputBytes)> {
-        let (route, turn) = self
-            .writers
-            .next()
-            .filter(|(route, _)| route.region == region)
+        let route = self
+            .routes
+            .get(self.next)
+            .filter(|route| route.region == region)
             .ok_or_else(|| {
                 SessionError::Internal(format!(
                     "missing prepared append turn for region {region}. Rebind the session lane"
                 ))
             })?;
+        let (completed, remaining) = self.turns.split_at_mut(self.next);
+        let source = route.positions_from.map(|writer| &completed[writer]);
+        self.next += 1;
         let mut payloads = [None; 6];
         for (feed, payload) in feeds.iter().zip(&mut payloads) {
-            if !route.past.contains(&feed.value) {
+            if !route.past.contains(&feed.value) && !matches!(feed.source, InputSource::Resident) {
                 *payload = Some(read(feed)?);
             }
         }
-        let mut outputs = turn.run_in(&payloads, extents, owner)?;
+        let mut outputs = remaining[0].run_in(&payloads, extents, owner, source)?;
         Ok((
             route.output,
             outputs[route.slot].take().ok_or_else(|| {
@@ -247,7 +279,9 @@ impl FixedAppendLane<'_> {
             .map(PreparedDeviceReplay::begin_turn)
             .collect::<std::result::Result<_, _>>()?;
         let binding = Submission {
-            writers: self.routes.iter().zip(&mut turns),
+            routes: &self.routes,
+            turns: &mut turns,
+            next: 0,
         };
         let outputs = RegionOutputs::bound(self.execution.outputs.len(), |outputs| {
             self.execution.execute_bound_plan(
@@ -282,6 +316,7 @@ mod tests {
 
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    const SECOND: [(&str, &str); 2] = [("pk2", "k2"), ("pv2", "v2")];
     const PAIRS: [(&str, &str); 2] = [("pk", "k"), ("pv", "v")];
 
     #[derive(Clone, Copy)]
@@ -471,45 +506,50 @@ mod tests {
 
     #[test]
     fn fixed_append_commits_across_host_bridge() {
-        const SECOND: [(&str, &str); 2] = [("pk2", "k2"), ("pv2", "v2")];
         let (_dir, path) = crate::plugin_provider::domain_tests::device_fixture("append-bridge");
         let ledger = LeaseLedger::new_for_device(DeviceKey::device(7), 64 << 20, 0, 0);
-        {
-            let mut shared = build(&path, Cover::SharedInput, ledger.clone());
-            let error = shared
-                .execution_lane()
-                .bind_fixed_append(&[PAIRS, SECOND], 1)
-                .err()
-                .expect("shared upload must be refused");
-            assert!(error.to_string().contains("input 'pos'"), "{error}");
-        }
         let counts = append_counts(&path);
-        let mut session = build(&path, Cover::TwoWriters, ledger.clone());
-        assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 4);
-        for invalid in [
-            &[][..],
-            &[PAIRS],
-            &[PAIRS, PAIRS],
-            &[[PAIRS[0], SECOND[1]], [SECOND[0], PAIRS[1]]],
-        ] {
-            assert!(
-                session
-                    .execution_lane()
-                    .bind_fixed_append(invalid, 1)
-                    .is_err()
-            );
-        }
-        let before = counts();
-        let mut lane = session
-            .execution_lane()
-            .bind_fixed_append(&[SECOND, PAIRS], 1)
-            .unwrap();
-        let prepared = counts();
-        assert_eq!(prepared[0] - before[0], 14);
-        let charged = ledger.used(Tier::Device);
-        assert!(charged > 0);
-        let step =
-            |lane: &mut FixedAppendLane<'_>, pos: i64, pos2: i64, a: u16, b: u16, index: i64| {
+        // SAFETY: this locally compiled fixture returns the most recent
+        // Compute input addresses as integers without dereferencing them.
+        let fixture = unsafe { libloading::Library::new(&path) }.unwrap();
+        let positions = || unsafe {
+            let read = fixture
+                .get::<unsafe extern "C" fn(usize) -> usize>(b"fixture_append_positions\0")
+                .unwrap();
+            [read(1), read(0)]
+        };
+        for cover in [Cover::TwoWriters, Cover::SharedInput] {
+            let shared = matches!(cover, Cover::SharedInput);
+            let mut session = build(&path, cover, ledger.clone());
+            assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 4);
+            for invalid in [
+                &[][..],
+                &[PAIRS],
+                &[PAIRS, PAIRS],
+                &[[PAIRS[0], SECOND[1]], [SECOND[0], PAIRS[1]]],
+            ] {
+                assert!(
+                    session
+                        .execution_lane()
+                        .bind_fixed_append(invalid, 1)
+                        .is_err()
+                );
+            }
+            let before = counts();
+            let mut lane = session
+                .execution_lane()
+                .bind_fixed_append(&[SECOND, PAIRS], 1)
+                .unwrap();
+            let prepared = counts();
+            assert_eq!(prepared[0] - before[0], if shared { 13 } else { 14 });
+            let charged = ledger.used(Tier::Device);
+            assert!(charged > 0);
+            let step = |lane: &mut FixedAppendLane<'_>,
+                        pos: i64,
+                        pos2: i64,
+                        a: u16,
+                        b: u16,
+                        index: i64| {
                 let update = |tag: u16| {
                     Tensor::from_raw(DataType::Float16, vec![1, 1, 1, 1], &tag.to_ne_bytes())
                         .unwrap()
@@ -520,16 +560,19 @@ mod tests {
                 let pos = Tensor::from_i64(&[1, 1], &[pos]).unwrap();
                 let pos2 = Tensor::from_i64(&[1, 1], &[pos2]).unwrap();
                 let idx = Tensor::from_i64(&[1], &[index]).unwrap();
-                let out = lane.run(RegionInputs::Tensors(&[
+                let mut args = vec![
                     ("q", &q),
                     ("pos", &pos),
-                    ("pos2", &pos2),
                     ("idx", &idx),
                     ("dk", &a),
                     ("dv", &a),
                     ("dk2", &b),
                     ("dv2", &b),
-                ]))?;
+                ];
+                if !shared {
+                    args.push(("pos2", &pos2));
+                }
+                let out = lane.run(RegionInputs::Tensors(&args))?;
                 assert_eq!(out.len(), 6);
                 assert!(out[1..5].iter().all(Option::is_none));
                 let y = out[5].as_ref().unwrap().to_vec_f32();
@@ -537,39 +580,180 @@ mod tests {
                 assert_eq!(lane.execution.last_transfer_count(), 3);
                 Ok::<_, SessionError>(y[0])
             };
-        // Flush adds one to each Y. Neg between the two writers cancels
-        // those increments, leaving twice the difference of the prefix sums.
-        assert_eq!(step(&mut lane, 0, 0, 1, 4, 0).unwrap(), 6.);
-        assert!(step(&mut lane, 1, 2, 21, 25, 0).is_err());
-        let error = step(&mut lane, 1, 1, 22, 99, 0).unwrap_err();
+            // Flush adds one to each Y. Neg between the two writers cancels
+            // those increments, leaving twice the difference of the prefix sums.
+            assert_eq!(step(&mut lane, 0, 0, 1, 4, 0).unwrap(), 6.);
+            let addresses = positions();
+            assert!(!addresses.contains(&0));
+            assert_eq!(addresses[0] == addresses[1], shared);
+            let first = counts();
+            assert_eq!(first[1] - prepared[1], if shared { 24 } else { 32 });
+            if shared {
+                assert!(step(&mut lane, 2, 2, 21, 25, 0).is_err());
+            } else {
+                assert!(step(&mut lane, 1, 2, 21, 25, 0).is_err());
+            }
+            let error = step(&mut lane, 1, 1, 22, 99, 0).unwrap_err();
+            assert!(
+                error.to_string().contains("failed after private append"),
+                "{error}"
+            );
+            let error = step(&mut lane, 1, 1, 23, 30, 1).unwrap_err();
+            assert!(error.to_string().contains("out of"), "{error}");
+            assert!(lane.truncate(2).is_err());
+            assert_eq!(step(&mut lane, 1, 1, 2, 7, 0).unwrap(), 16.);
+            lane.truncate(1).unwrap();
+            assert_eq!(step(&mut lane, 1, 1, 5, 6, 0).unwrap(), 8.);
+            lane.truncate(0).unwrap();
+            assert_eq!(step(&mut lane, 0, 0, 4, 6, 0).unwrap(), 4.);
+            assert_eq!(positions(), addresses);
+            // The invalid position stops at its uploader. The failed second
+            // writer still consumes its feeds but never downloads a result.
+            let first_calls = if shared { 6 } else { 7 };
+            let second_calls = 6;
+            let calls = first_calls + second_calls;
+            assert_eq!(
+                counts(),
+                [
+                    prepared[0],
+                    prepared[1] + first_calls * 16 + second_calls * if shared { 8 } else { 16 },
+                    prepared[2] + (calls - 1) * 4,
+                    prepared[3] + calls,
+                ]
+            );
+            assert_eq!(ledger.used(Tier::Device), charged);
+            drop(lane);
+            drop(session);
+            assert_eq!(ledger.used(Tier::Device), 0);
+        }
+    }
+
+    #[test]
+    fn fixed_append_checks_position_provenance_and_quarantine() {
+        let (_dir, path) =
+            crate::plugin_provider::domain_tests::device_fixture("position-provenance");
+        let ledger = LeaseLedger::new_for_device(DeviceKey::device(7), 64 << 20, 0, 0);
+        let counts = append_counts(&path);
+        let mut session = build(&path, Cover::SharedInput, ledger.clone());
+        let mut lane = session
+            .execution_lane()
+            .bind_fixed_append(&[PAIRS, SECOND], 1)
+            .unwrap();
+        let sibling_ledger = LeaseLedger::new_for_device(DeviceKey::device(7), 64 << 20, 0, 0);
+        let mut foreign = build(&path, Cover::HostTail, sibling_ledger.clone());
+        let mut other = foreign
+            .execution_lane()
+            .bind_fixed_append(&[PAIRS], 1)
+            .unwrap();
+        let owner = lane.execution.readback_owner();
+        let [first, second] = lane.replays.as_mut_slice() else {
+            unreachable!()
+        };
+        let mut source = first.begin_turn().unwrap();
+        let mut wrong = other.replays[0].begin_turn().unwrap();
+        let row = 1u16.to_ne_bytes();
+        let query = 0f32.to_ne_bytes();
+        let pos = 0i64.to_ne_bytes();
+        let mut args: [Option<&[u8]>; 6] =
+            [None, None, Some(&row), Some(&row), Some(&query), Some(&pos)];
+        let shape = HashMap::new();
+        let mut shared = args;
+        shared[5] = None;
+        wrong.run(&args, &shape).unwrap();
+        let before = counts();
+        for candidate in [None, Some(&source), Some(&wrong)] {
+            assert!(
+                second
+                    .begin_turn()
+                    .unwrap()
+                    .run_in(&shared, &shape, owner, candidate)
+                    .is_err()
+            );
+        }
+        assert_eq!(counts(), before);
+        source.run(&args, &shape).unwrap();
+        let uploaded = counts();
         assert!(
-            error.to_string().contains("failed after private append"),
+            second
+                .begin_turn()
+                .unwrap()
+                .run_in(&args, &shape, owner, Some(&source))
+                .is_err()
+        );
+        assert_eq!(counts(), uploaded);
+        // A later successful upload cannot stand in for the original range.
+        let next = 1i64.to_ne_bytes();
+        args[5] = Some(&next);
+        source.run(&args, &shape).unwrap();
+        let advanced = counts();
+        assert!(
+            second
+                .begin_turn()
+                .unwrap()
+                .run_in(&shared, &shape, owner, Some(&source))
+                .is_err()
+        );
+        assert_eq!(counts(), advanced);
+        source.rollback().unwrap();
+        args[5] = Some(&pos);
+        let mut source = first.begin_turn().unwrap();
+        source.run(&args, &shape).unwrap();
+        // A failed refill overwrites the sealed bytes even though it did
+        // not advance the cursor. The earlier success cannot authorize a read.
+        let failure = 99u16.to_ne_bytes();
+        let mut failed = args;
+        failed[2] = Some(&failure);
+        failed[5] = Some(&next);
+        assert!(source.run(&failed, &shape).is_err());
+        let after_failure = counts();
+        assert!(
+            second
+                .begin_turn()
+                .unwrap()
+                .run_in(&shared, &shape, owner, Some(&source))
+                .is_err()
+        );
+        assert_eq!(counts(), after_failure);
+        source.rollback().unwrap();
+        let mut source = first.begin_turn().unwrap();
+        source.run(&args, &shape).unwrap();
+        let fault = 98u16.to_ne_bytes();
+        shared[2] = Some(&fault);
+        let error = second
+            .begin_turn()
+            .unwrap()
+            .run_in(&shared, &shape, owner, Some(&source))
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().to_lowercase().contains("quarantin"),
             "{error}"
         );
-        let error = step(&mut lane, 1, 1, 23, 30, 1).unwrap_err();
-        assert!(error.to_string().contains("out of"), "{error}");
-        assert!(lane.truncate(2).is_err());
-        assert_eq!(step(&mut lane, 1, 1, 2, 7, 0).unwrap(), 16.);
-        lane.truncate(1).unwrap();
-        assert_eq!(step(&mut lane, 1, 1, 5, 6, 0).unwrap(), 8.);
-        lane.truncate(0).unwrap();
-        assert_eq!(step(&mut lane, 0, 0, 4, 6, 0).unwrap(), 4.);
-        // Seven first-layer submissions, six second-layer submissions.
-        // Only Q, updates and positions enter each writer. Only Y leaves
-        // successful writers, including both on the downstream Host failure.
+        source.rollback().unwrap();
+        let stopped = counts();
+        assert!(lane.truncate(0).is_err());
+        assert!(
+            lane.replays[0]
+                .begin_turn()
+                .unwrap()
+                .run(&args, &shape)
+                .is_err()
+        );
         assert_eq!(
             counts(),
-            [
-                prepared[0],
-                prepared[1] + 13 * 16,
-                prepared[2] + 12 * 4,
-                prepared[3] + 13
-            ]
+            stopped,
+            "unconfirmed reader must prevent another upload"
         );
-        assert_eq!(ledger.used(Tier::Device), charged);
         drop(lane);
         drop(session);
-        assert_eq!(ledger.used(Tier::Device), 0);
+        assert!(ledger.used(Tier::Device) > 0);
+        // Quarantine is local to the reader's runtime.
+        args[5] = Some(&next);
+        wrong.run(&args, &shape).unwrap();
+        wrong.commit().unwrap();
+        drop(other);
+        drop(foreign);
+        assert_eq!(sibling_ledger.used(Tier::Device), 0);
     }
 
     #[test]

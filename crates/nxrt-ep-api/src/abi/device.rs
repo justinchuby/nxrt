@@ -506,9 +506,9 @@ pub use bound::{
 pub(super) use bound::{DispatchWorkspace, prepare_dispatch};
 pub use replay::{
     AuthoredRecurrentReplace, DeviceReplayTurnOwner, OwnedPreparedDeviceReplayTurn,
-    PreparedDeviceReplay, PreparedDeviceReplayTurn, RecurrentReplaceRole,
+    PreparedDeviceReplay, PreparedDeviceReplayTurn, RecurrentReplaceRole, SharedReplayPositions,
 };
-pub(super) use replay::{ReplayMode, prepare_replay};
+pub(super) use replay::{ReplayMode, prepare_fixed_replay, prepare_replay};
 pub(super) use replay::{
     prepare_paired_recurrent, prepare_recurrent_ffn, prepare_recurrent_replace,
 };
@@ -5275,7 +5275,7 @@ mod tests {
         .unwrap();
         assert!(
             invocation
-                .prepare_fixed_pair_replay(&ceilings, &pairs, FixedReplayStorage::Separate)
+                .prepare_fixed_pair_replay(&ceilings, &pairs, FixedReplayStorage::Separate, None)
                 .err()
                 .unwrap()
                 .to_string()
@@ -5347,6 +5347,7 @@ mod tests {
             &pairs,
             route,
             FixedReplayStorage::Separate,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -5417,6 +5418,7 @@ mod tests {
                 &pairs,
                 route,
                 FixedReplayStorage::Append,
+                None,
             )
             .unwrap();
             FIXED_POISON.set(false);
@@ -5511,6 +5513,7 @@ mod tests {
                     &pairs,
                     route,
                     FixedReplayStorage::Append,
+                    None,
                 )
                 .unwrap()
             });
@@ -5530,14 +5533,35 @@ mod tests {
             step(&mut group[0], &[1, 2], &[2, 3], &[20, 30], 0.).unwrap();
             assert!(PreparedDeviceReplay::truncate_fixed_prefixes(&mut group, 2).is_err());
             group[0].truncate_fixed_prefix(3).unwrap();
-            drop(group);
-
             // A failed fence must pin even a partially written bank. Reset
             // cannot turn an unconfirmed stream into a fresh session.
             let mut isolated = shared(Arc::new(runtime(&mut factory, &mut ep, boundary())), 1);
             let inner = Arc::get_mut(&mut isolated).unwrap();
             inner.compute = compute_fixed_pair;
             inner.ports = compiled.ports.clone();
+            for (target, source_input, destination_input) in
+                [(&isolated, 5, 5), (&compiled, 2, 5), (&compiled, 5, 4)]
+            {
+                let before = DEVICE_ALLOCS.load(Relaxed);
+                assert!(
+                    replay::prepare_fixed_authorized(
+                        target,
+                        &[2],
+                        &ceilings,
+                        &pairs,
+                        route,
+                        FixedReplayStorage::Append,
+                        Some(SharedReplayPositions {
+                            source: &group[0],
+                            source_input,
+                            destination_input
+                        })
+                    )
+                    .is_err()
+                );
+                assert_eq!(DEVICE_ALLOCS.load(Relaxed), before);
+            }
+            drop(group);
             let mut attempt = replay::prepare_fixed_authorized(
                 &isolated,
                 &[2],
@@ -5545,6 +5569,7 @@ mod tests {
                 &pairs,
                 route,
                 FixedReplayStorage::Append,
+                None,
             )
             .unwrap();
             step(&mut attempt, &[0], &[1], &[10], 0.).unwrap();
@@ -5571,6 +5596,7 @@ mod tests {
             &pairs,
             route,
             FixedReplayStorage::Separate,
+            None,
         )
         .unwrap();
         FIXED_POISON.set(false);

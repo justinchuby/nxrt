@@ -917,19 +917,23 @@ impl PreparedDeviceInvocation {
     /// Append requires an additional write-range declaration. Neither mode
     /// falls back to compact replay. Only the certified attention result may
     /// leave the plan. The prefix begins empty and the inactive tail is opaque.
+    /// A shared position port borrows the original upload at a stable address
+    /// and requires its completed source turn on each invocation.
     #[doc(hidden)]
     pub fn prepare_fixed_pair_replay(
         &self,
         maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
         state_pairs: &[(usize, usize); 2],
         storage: crate::device_recording::FixedReplayStorage,
+        positions: Option<super::SharedReplayPositions<'_>>,
     ) -> Result<super::PreparedDeviceReplay> {
-        super::device::prepare_replay(
+        super::device::prepare_fixed_replay(
             &self.kernel.shared,
             &self.host_slots,
             maximum_extents,
             state_pairs,
-            super::device::ReplayMode::FixedStep(storage),
+            storage,
+            positions,
         )
     }
 
