@@ -51,6 +51,7 @@ struct AcceleratorEp {
     host_buffer_fallback: Option<Arc<dyn ExecutionProvider>>,
     host_lowered_work: Option<Arc<[KernelStructure]>>,
     compiled_host_claims: Mutex<Vec<SourceRegionClaim>>,
+    compiled_host_folding_only: Mutex<Vec<bool>>,
     claim_only: Vec<&'static str>,
     device_sized: Vec<&'static str>,
     unavailable_kernel: bool,
@@ -70,6 +71,7 @@ impl AcceleratorEp {
             host_buffer_fallback: None,
             host_lowered_work: None,
             compiled_host_claims: Mutex::default(),
+            compiled_host_folding_only: Mutex::default(),
             claim_only: Vec::new(),
             device_sized: Vec::new(),
             unavailable_kernel: false,
@@ -228,20 +230,23 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
         &self,
         _: &Graph,
         claim: &SourceRegionClaim,
-        _: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
-        model_path: Option<&Path>,
+        context: &nxrt_ir::graph_rewrite::PassContext,
         _: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
     ) -> EpResult<Node> {
         self.compiled_host_claims
             .lock()
             .unwrap()
             .push(claim.clone());
+        self.compiled_host_folding_only
+            .lock()
+            .unwrap()
+            .push(context.folding_only());
         self.host_model_paths
             .as_ref()
             .unwrap()
             .lock()
             .unwrap()
-            .push(model_path.map(Path::to_path_buf));
+            .push(context.model_path().map(Path::to_path_buf));
         Err(nxrt_ep_api::EpError::KernelFailed(
             "recorded model source path".into(),
         ))
@@ -732,7 +737,12 @@ fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
     let artifact = cpu
         .host_region_compiler()
         .unwrap()
-        .compile_selected_host_region(&graph, &claim, &resolver, None, None)
+        .compile_selected_host_region(
+            &graph,
+            &claim,
+            &crate::PreparationOptions::DISABLED.pass_context(&weights, false),
+            None,
+        )
         .unwrap();
     assert!(cpu.get_kernel(&artifact, &[], 1).is_err());
     let mut carrier = graph.clone();
@@ -2259,6 +2269,32 @@ fn selected_linked_cpu_publishes_constant_outputs_used_inside_region() {
             assert_eq!(actual[1].to_vec_i64(), data.map(|value| value + 2));
         }
     }
+
+    let limits = OnnxLoadLimits::default();
+    let providers = [ProviderPlacement {
+        ep: EpId(0),
+        provider: linked_compile_only_cpu(&weights, limits),
+    }];
+    let plan = plan_with_host_region_discovery(&graph, &providers, &weights, &limits).unwrap();
+    let mut wrapped = HeterogeneousExecutor::build_with_logging(
+        plan,
+        &graph,
+        &weights,
+        &providers,
+        None,
+        false,
+        crate::PreparationOptions {
+            level: crate::OptimizationLevel::Basic,
+            ..Default::default()
+        },
+        &limits,
+        None,
+    )
+    .unwrap();
+    let input = Tensor::from_i64(&[2], &[15, -20]).unwrap();
+    let actual = wrapped.run(&[("x", &input)]).unwrap();
+    assert_eq!(actual[0].to_vec_i64(), [2]);
+    assert_eq!(actual[1].to_vec_i64(), [17, -18]);
 }
 
 #[test]
@@ -2854,14 +2890,15 @@ fn compiled_host_partition_passes_the_original_offer_to_compile() {
 }
 
 #[test]
-fn compiled_host_split_passes_the_source_path_to_discovery_and_compile() {
+fn compiled_host_split_passes_the_source_path_and_optimization_limit() {
     let paths = ModelPathLog::default();
     let mut host = AcceleratorEp::new(vec!["Add"]);
     host.host_model_paths = Some(paths.clone());
+    let host = Arc::new(host);
     let providers = [
         ProviderPlacement {
             ep: EpId(0),
-            provider: Arc::new(host),
+            provider: host.clone(),
         },
         cpu_slot(1),
     ];
@@ -2873,7 +2910,20 @@ fn compiled_host_split_passes_the_source_path_to_discovery_and_compile() {
     let plan = plan_automatic_host_split(&graph, &providers, &weights, &limits, Some(&model_path))
         .unwrap()
         .expect("a compiled Add followed by a CPU Relu must split");
-    let Err(error) = execute(&plan, &graph, &weights, &providers, &[], &limits) else {
+    let Err(error) = HeterogeneousExecutor::build_with_logging(
+        plan,
+        &graph,
+        &weights,
+        &providers,
+        None,
+        false,
+        crate::PreparationOptions {
+            level: crate::OptimizationLevel::Basic,
+            ..Default::default()
+        },
+        &limits,
+        None,
+    ) else {
         panic!("the path probe must stop during compilation");
     };
     assert!(error.to_string().contains("recorded model source path"));
@@ -2881,6 +2931,7 @@ fn compiled_host_split_passes_the_source_path_to_discovery_and_compile() {
         *paths.lock().unwrap(),
         [Some(model_path.clone()), Some(model_path)],
     );
+    assert_eq!(*host.compiled_host_folding_only.lock().unwrap(), [true]);
 }
 
 #[test]

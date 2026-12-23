@@ -1804,8 +1804,7 @@ fn extract_compiled_host_region(
     partition: &Partition,
     claim: &SourceRegionClaim,
     provider: &dyn ExecutionProvider,
-    weights: &WeightStore,
-    model_path: Option<&Path>,
+    context: &nxrt_ir::graph_rewrite::PassContext,
     execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
 ) -> Result<SubgraphExtraction> {
     let compiler = provider.host_region_compiler().ok_or_else(|| {
@@ -1822,13 +1821,8 @@ fn extract_compiled_host_region(
                 provider.name()
             ))
         })?;
-    let node = compiler.compile_selected_host_region(
-        source,
-        claim,
-        &nxrt_executor::WeightStoreInitializerResolver(weights),
-        model_path,
-        execution_resources,
-    )?;
+    let node =
+        compiler.compile_selected_host_region(source, claim, context, execution_resources)?;
     if !node.has_runtime_artifact()
         || !node
             .inputs()
@@ -2236,6 +2230,7 @@ impl HeterogeneousExecutor {
         }
 
         let mut partition_executors = Vec::with_capacity(plan.partitions.len());
+        let mut host_preparation = None;
         for (partition, (provider, offer)) in plan.partitions.iter().zip(bound_partitions) {
             if partition.execution == PartitionExecution::CompiledDevice {
                 let (inputs, kernel) = device_kernels
@@ -2265,8 +2260,14 @@ impl HeterogeneousExecutor {
                     partition,
                     offer,
                     provider.as_ref(),
-                    weights,
-                    plan.host_model_path.as_deref(),
+                    host_preparation.get_or_insert_with(|| {
+                        let context = preparation.pass_context(weights, false);
+                        if let Some(path) = plan.host_model_path.as_deref() {
+                            context.with_model_path(path)
+                        } else {
+                            context
+                        }
+                    }),
                     execution_resources.as_ref(),
                 )?,
             };

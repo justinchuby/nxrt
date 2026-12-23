@@ -1155,19 +1155,30 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
         &self,
         graph: &Graph,
         claim: &nxrt_ep_api::SourceRegionClaim,
-        initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
-        model_path: Option<&std::path::Path>,
+        context: &PassContext,
         execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
     ) -> nxrt_ep_api::Result<Node> {
         use nxrt_ep_api::Kernel;
         use nxrt_ep_api::abi::PluginClaimRequirement;
 
+        if context.requires_serializable_graph() {
+            return Err(EpError::KernelFailed(format!(
+                "plugin '{}' cannot export a selected Host region's in-process artifact; use the whole-provider EPContext export path",
+                self.name(),
+            )));
+        }
         if execution_resources.is_some() {
             return Err(EpError::KernelFailed(format!(
                 "plugin '{}' cannot compile an explicit Host offer with prepared resource scopes; use unscoped Host placement or the plugin's whole-graph resource path",
                 self.name(),
             )));
         }
+        let initializers = context.initializer_resolver().ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "plugin '{}' requires an initializer resolver for a selected Host region; supply the original model weights",
+                self.name(),
+            ))
+        })?;
         let members: HashSet<_> = claim.node_ids.iter().copied().collect();
         let matcher = self.identity.function_matcher();
         let spec = self.spec();
@@ -1179,7 +1190,7 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
             spec.device_label(),
             self.cpu.clone(),
             PluginClaimRequirement::AllowNoNodes,
-            model_path,
+            context.model_path(),
             &mut |offers, selected| {
                 if let Some(index) = offers.iter().position(|reported| {
                     reported.node_ids.len() == members.len()
