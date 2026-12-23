@@ -5029,11 +5029,20 @@ fn ordered_dispatch_needs_resident_inputs_and_no_early_device_release() {
         source: InputSource::Resident,
     };
     let check = |input: &RegionInput, releases: &[(ValueId, EpId)]| {
-        can_share_fence(device, releases, std::slice::from_ref(input))
+        can_share_fence(device, releases, std::slice::from_ref(input), |_| false)
     };
     assert!(check(&input, &[]));
     assert!(check(&input, &[(ValueId(1), EpId(0))]));
     assert!(!check(&input, &[(ValueId(1), device)]));
+    let private = (ValueId(1), device);
+    let next = std::slice::from_ref(&input);
+    assert!(can_share_fence(device, &[private], next, |key| key == private));
+    assert!(!can_share_fence(
+        device,
+        &[private, (ValueId(2), device)],
+        next,
+        |key| key == private
+    ));
     input.source = InputSource::External;
     assert!(!check(&input, &[]));
     input.source = InputSource::Resident;

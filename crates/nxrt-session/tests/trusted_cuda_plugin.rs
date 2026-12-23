@@ -2369,6 +2369,117 @@ fn selected_mixed_cuda_cuts_keep_connected_device_regions_separate()
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn selected_mixed_cuda_lane_retains_early_released_private_ingress()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (public_intermediate, late_reader, captured) in [
+        (true, false, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let [x, sigmoid, tanh, shifted] = ["x", "sigmoid", "tanh", "shifted"]
+            .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+        graph.set_inputs(vec![x]);
+        let mut outputs = Vec::new();
+        if public_intermediate {
+            outputs.push(sigmoid);
+        }
+        outputs.extend([tanh, shifted]);
+        let mut regions = vec![
+            [graph.insert_node(Node::new(
+                NodeId(0),
+                "Sigmoid",
+                vec![Some(x)],
+                vec![sigmoid],
+            ))],
+            [graph.insert_node(Node::new(
+                NodeId(0),
+                "Tanh",
+                vec![Some(sigmoid)],
+                vec![tanh],
+            ))],
+        ];
+        let consumer = graph.insert_node(Node::new(
+            NodeId(0),
+            "Softplus",
+            vec![Some(tanh)],
+            vec![shifted],
+        ));
+        if late_reader {
+            let relu = graph.create_named_value("relu", DataType::Float32, static_shape([2]));
+            regions.push([graph.insert_node(Node::new(
+                NodeId(0),
+                "Relu",
+                vec![Some(x)],
+                vec![relu],
+            ))]);
+            outputs.push(relu);
+        }
+        graph.set_outputs(outputs);
+        let cuts: Vec<_> = regions.iter().map(|one| one.as_slice()).collect();
+        let mut session = build_mixed_capture_fixture(&graph, &regions, consumer, Some(&cuts))?;
+        let (trace, events) = nxrt_tracer::TraceContext::in_memory();
+        trace.set_enabled(true);
+        let _span = trace.span("test.early_ingress_release", "test");
+        let x = Tensor::from_f32(&[2], &[-1., 2.])?;
+        session.run(&[("x", &x)])?;
+        if !late_reader {
+            assert_eq!(
+                events
+                    .events()
+                    .iter()
+                    .filter(|event| event.name == "session.device_sequence")
+                    .map(|event| event.args.as_ref().unwrap()["calls"].as_u64().unwrap())
+                    .collect::<Vec<_>>(),
+                [1, 1],
+                "ordinary execution must still release x after Sigmoid"
+            );
+        }
+        let mut lane = session.execution_lane();
+        lane.enable_fixed_sequence_capture()?;
+        for values in [[3_f32, -2.], [-4., 5.]] {
+            let x = Tensor::from_f32(&[2], &values)?;
+            let actual = lane.run(&[("x", &x)])?;
+            let sig = values.map(|x| 1. / (1. + (-x).exp()));
+            let t = sig.map(f32::tanh);
+            let mut expected = Vec::new();
+            if public_intermediate {
+                expected.push(sig);
+            }
+            expected.extend([t, t.map(|x| x.exp().ln_1p())]);
+            if late_reader {
+                expected.push(values.map(|x| x.max(0.)));
+            }
+            assert_eq!(actual.len(), expected.len());
+            for (tensor, expected) in actual.iter().zip(expected) {
+                for (actual, expected) in tensor.to_vec_f32().into_iter().zip(expected) {
+                    assert!((actual - expected).abs() <= 2e-6);
+                }
+            }
+            assert_eq!(lane.captured_device_sequence_count(), usize::from(captured));
+        }
+        for name in [
+            "session.fixed_device_sequence_prepare",
+            "session.device_sequence_replay",
+        ] {
+            assert_eq!(
+                events
+                    .events()
+                    .iter()
+                    .filter(|event| event.name == name)
+                    .map(|event| event.args.as_ref().unwrap()["calls"].as_u64().unwrap())
+                    .collect::<Vec<_>>(),
+                if captured { vec![2] } else { vec![] },
+                "{name}, public_intermediate={public_intermediate}, late_reader={late_reader}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn selected_mixed_cuda_lane_retires_and_recaptures_one_sequence()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = Graph::new();
