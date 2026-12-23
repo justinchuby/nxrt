@@ -669,7 +669,11 @@ via three controls:
   compilation batch immediately. Subsequent compilations checkpoint the
   archive when at least 32 new pipelines have accumulated. Normal process
   teardown saves the remainder. After an abrupt exit, the next run may
-  recompile pipelines added since the last checkpoint.
+  recompile pipelines added since the last checkpoint. Loaded archives
+  are read-only. Each process with misses checkpoints a separate archive
+  to avoid reserializing a file-backed Metal object. The per-device cache
+  can look up 32 snapshots per OS and language version. When all slots
+  are occupied, new pipelines still run but are not persisted.
 
 ## Validation scope
 

@@ -581,7 +581,7 @@
    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
      if (version == MTLLanguageVersion3_2) {
        return MetalLanguageVersion::kMetal3_2;
-@@ -268,9 +301,677 @@
+@@ -268,9 +301,656 @@
      }
    }
  #endif
@@ -932,9 +932,18 @@
 +static_assert(ShouldCheckpoint(2, 1, true));
 +static_assert(!ShouldCheckpoint(32, 0, true));
 +
++// A file-backed Metal archive can fault inside serializeToURL after new
++// pipelines are added. Keep disk snapshots strictly lookup-only. Every
++// process serializes only its own initially empty in-memory archive.
++constexpr size_t kArchiveSlots = 32;
++std::string ArchiveSlot(const std::string& base, size_t slot) {
++  return slot == 0 ? base : base + "." + std::to_string(slot) + ".metallib";
++}
++
 +struct BinaryArchiveEntry {
 +  void Flush(bool closing);
-+  id<MTLDevice> device = nil;
++  NSArray* lookup = nil;
++  std::string base;
 +  std::mutex mutex;
 +  id archive = nil;  // id<MTLBinaryArchive> on macOS 11+ / iOS 14+ (guarded by mutex)
 +  int dir_fd = -1;
@@ -949,14 +958,30 @@
 +  size_t added_count = 0;
 +  size_t hits = 0;
 +  size_t misses = 0;
-+  // Transient descriptors compiled since the last durable flush, bounded by
-+  // kMaxArchivePipelines so concurrent-writer merges never drop admitted
-+  // pipelines. Cleared immediately after a durable flush or terminal freeze.
-+  std::vector<id> pending_descs;
++  size_t pending = 0;
++
++  // Under both locks, replace only our own previous checkpoint. A peer
++  // that committed first keeps its file and we use another vacant slot.
++  bool SelectSlot() {
++    struct stat st {};
++    if (disk_ino && ValidateExistingArchiveAt(dir_fd, filename.c_str(), &st) &&
++        st.st_dev == disk_dev && st.st_ino == disk_ino && st.st_size == disk_size)
++      return true;
++    for (size_t i = 0; i < kArchiveSlots; ++i) {
++      auto name = ArchiveSlot(base, i);
++      if (fstatat(dir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 &&
++          errno == ENOENT) {
++        filename = name;
++        path = dir + "/" + name;
++        return true;
++      }
++    }
++    return false;
++  }
 +
 +  ~BinaryArchiveEntry() {
 +    // The registry can be tearing down. Use the retained entry directly.
-+    if (!pending_descs.empty()) {
++    if (pending != 0) {
 +      @autoreleasepool { Flush(true); }
 +    }
 +    if (dir_fd >= 0) close(dir_fd);
@@ -992,42 +1017,34 @@
 +                    os_tag.c_str(), lang_ver);
 +      const std::string archive_path = canonical_dir + "/" + filename;
 +
-+      id<MTLBinaryArchive> archive = nil;
-+      bool loaded = false;
-+      bool saw_existing_file = false;
-+      struct stat disk_st {};
-+      NSError* err = nil;
-+      {
-+        ScopedFileLock file_lock(dir_fd);
-+        if (ValidateExistingArchiveAt(dir_fd, filename, &disk_st)) {
-+          saw_existing_file = true;
-+          MTLBinaryArchiveDescriptor* desc = [[MTLBinaryArchiveDescriptor alloc] init];
-+          desc.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:archive_path.c_str()]];
-+          archive = [device newBinaryArchiveWithDescriptor:desc error:&err];
-+          if (archive != nil) loaded = true;
-+        }
-+      }
-+      if (!archive) {
-+        MTLBinaryArchiveDescriptor* desc = [[MTLBinaryArchiveDescriptor alloc] init];
-+        archive = [device newBinaryArchiveWithDescriptor:desc error:&err];
-+      }
-+      if (archive) {
++      MTLBinaryArchiveDescriptor* empty = [[MTLBinaryArchiveDescriptor alloc] init];
++      id<MTLBinaryArchive> writer = [device newBinaryArchiveWithDescriptor:empty error:nullptr];
++      if (writer) {
 +        entry = std::make_shared<BinaryArchiveEntry>();
-+        entry->device = device;
-+        entry->archive = archive;
++        entry->archive = writer;
 +        entry->dir_fd = dir_fd;
 +        entry->dir = canonical_dir;
-+        entry->filename = filename;
++        entry->base = filename;
 +        entry->path = archive_path;
-+        entry->loaded_from_disk = loaded;
-+        // Record the stat of either a loaded archive or a confirmed corrupt
-+        // startup snapshot so flush replaces an unchanged corrupt file while
-+        // still merging if a peer publishes a newer archive.
-+        if (saw_existing_file) {
-+          entry->disk_dev = disk_st.st_dev;
-+          entry->disk_ino = disk_st.st_ino;
-+          entry->disk_size = disk_st.st_size;
++        NSMutableArray* lookup = [NSMutableArray arrayWithObject:writer];
++        ScopedFileLock file_lock(dir_fd);
++        off_t remaining = kMaxArchiveBytes;
++        for (size_t i = 0; file_lock.Locked() && i < kArchiveSlots; ++i) {
++          auto name = ArchiveSlot(filename, i);
++          struct stat st {};
++          if (!ValidateExistingArchiveAt(dir_fd, name.c_str(), &st) ||
++              st.st_size > remaining) continue;
++          auto path = canonical_dir + "/" + name;
++          MTLBinaryArchiveDescriptor* desc = [[MTLBinaryArchiveDescriptor alloc] init];
++          desc.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
++          id<MTLBinaryArchive> snapshot = [device newBinaryArchiveWithDescriptor:desc error:nullptr];
++          if (snapshot) {
++            [lookup addObject:snapshot];
++            remaining -= st.st_size;
++          }
 +        }
++        entry->lookup = [lookup copy];
++        entry->loaded_from_disk = lookup.count > 1;
 +      } else {
 +        close(dir_fd);
 +      }
@@ -1050,8 +1067,7 @@
 +        std::lock_guard<std::mutex> lock(entry->mutex);
 +        if (entry->archive) {
 +          has_archive = true;
-+          id<MTLBinaryArchive> archive = static_cast<id<MTLBinaryArchive>>(entry->archive);
-+          pipeline_desc.binaryArchives = @[ archive ];
++          pipeline_desc.binaryArchives = entry->lookup;
 +          NSError* miss_err = nil;
 +          *program = [device newComputePipelineStateWithDescriptor:pipeline_desc
 +                                                           options:MTLPipelineOptionFailOnBinaryArchiveMiss
@@ -1085,7 +1101,7 @@
 +            NSError* add_err = nil;
 +            if ([archive addComputePipelineFunctionsWithDescriptor:pipeline_desc error:&add_err]) {
 +              ++entry->added_count;
-+              entry->pending_descs.push_back([pipeline_desc copy]);
++              ++entry->pending;
 +            }
 +          }
 +        }
@@ -1122,7 +1138,7 @@
 +    const bool timing = std::getenv("NXRT_DRIFT_METAL_TIMING") != nullptr;
 +    std::lock_guard<std::mutex> lock(entry->mutex);
 +    if (!entry->archive) return;
-+    if (!ShouldCheckpoint(added_count, pending_descs.size(), closing)) {
++    if (!ShouldCheckpoint(added_count, pending, closing)) {
 +      if (timing && (entry->hits > 0 || entry->misses > 0)) {
 +        std::fprintf(stderr,
 +                     "drift-metal-binary-cache path=%s loaded=%d hits=%zu misses=%zu flushed=0\n",
@@ -1133,7 +1149,6 @@
 +    }
 +    const auto t0 = std::chrono::steady_clock::now();
 +    bool flushed = false;
-+    bool merged = false;
 +    size_t written_bytes = 0;
 +
 +    // Re-verify our retained directory fd still maps to the same trusted
@@ -1152,41 +1167,9 @@
 +    if (dir_valid) {
 +      ScopedFileLock file_lock(entry->dir_fd);
 +      if (file_lock.Locked()) {
-+        // If a peer process updated the on-disk archive since our last load or
-+        // flush, reload its snapshot and replay every pending descriptor. Abort
-+        // the flush if reload or replay fails so we never
-+        // overwrite a peer's archive with a partial snapshot.
-+        bool merge_ok = true;
-+        struct stat disk_st {};
-+        if (ValidateExistingArchiveAt(entry->dir_fd, entry->filename.c_str(), &disk_st) &&
-+            (disk_st.st_dev != entry->disk_dev || disk_st.st_ino != entry->disk_ino ||
-+             disk_st.st_size != entry->disk_size)) {
-+          MTLBinaryArchiveDescriptor* desc = [[MTLBinaryArchiveDescriptor alloc] init];
-+          desc.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:entry->path.c_str()]];
-+          NSError* reload_err = nil;
-+          id<MTLBinaryArchive> fresh =
-+              [device newBinaryArchiveWithDescriptor:desc error:&reload_err];
-+          if (!fresh) {
-+            merge_ok = false;
-+          } else {
-+            for (id pending_obj : entry->pending_descs) {
-+              MTLComputePipelineDescriptor* pending_desc =
-+                  static_cast<MTLComputePipelineDescriptor*>(pending_obj);
-+              NSError* replay_err = nil;
-+              if (![fresh addComputePipelineFunctionsWithDescriptor:pending_desc
-+                                                              error:&replay_err]) {
-+                merge_ok = false;
-+                break;
-+              }
-+            }
-+            if (merge_ok) {
-+              entry->archive = fresh;
-+              merged = true;
-+            }
-+          }
-+        }
-+
-+        if (merge_ok) {
++        if (!SelectSlot()) {
++          frozen = true;
++        } else {
 +          std::string tmp_path = entry->dir + "/.archive.XXXXXX";
 +          const int fd = mkstemp(tmp_path.data());
 +          if (fd >= 0) {
@@ -1237,20 +1220,16 @@
 +      }
 +    }
 +
-+    // Release pending descriptors only after a durable flush
-+    // or terminal size-cap freeze; transient I/O errors retain them so a
-+    // subsequent compilation can retry persistence.
-+    if (flushed || entry->frozen) {
-+      entry->pending_descs.clear();
-+    }
++    // Transient serialization failures retain the checkpoint for retry.
++    if (flushed || frozen) pending = 0;
 +    if (timing) {
 +      const double flush_ms = std::chrono::duration<double, std::milli>(
 +                                  std::chrono::steady_clock::now() - t0)
 +                                  .count();
 +      std::fprintf(stderr,
-+                   "drift-metal-binary-cache path=%s loaded=%d hits=%zu misses=%zu flushed=%d merged=%d bytes=%zu flush_ms=%.2f\n",
++                   "drift-metal-binary-cache path=%s loaded=%d hits=%zu misses=%zu flushed=%d snapshots=%zu bytes=%zu flush_ms=%.2f\n",
 +                   entry->path.c_str(), entry->loaded_from_disk ? 1 : 0,
-+                   entry->hits, entry->misses, flushed ? 1 : 0, merged ? 1 : 0,
++                   entry->hits, entry->misses, flushed ? 1 : 0, static_cast<size_t>(lookup.count - 1),
 +                   written_bytes, flush_ms);
 +    }
 +  }
@@ -1259,7 +1238,7 @@
  absl::Status CreateComputeProgram(id<MTLDevice> device, const std::string& code,
                                    const std::string& function_name,
                                    const std::map<std::string, std::string>& macros,
-@@ -278,15 +979,9 @@
+@@ -278,15 +958,9 @@
    id<MTLFunction> function;
    ABSL_RETURN_IF_ERROR(CreateFunction(device, code, function_name, macros, &function));
  
@@ -1278,7 +1257,7 @@
  }
  
  absl::Status CreateComputeProgramWithArgumentBuffer(
-@@ -302,18 +997,7 @@
+@@ -302,18 +976,7 @@
      }
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
@@ -1298,7 +1277,7 @@
    } else {
      return absl::InternalError("Metal argument buffers available since ios 11, tvos 11 or macos "
                                 "10.13.");
-@@ -335,18 +1019,7 @@
+@@ -335,18 +998,7 @@
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
      pipeline_desc.supportIndirectCommandBuffers = TRUE;
