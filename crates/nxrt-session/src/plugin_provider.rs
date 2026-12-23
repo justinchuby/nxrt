@@ -362,6 +362,26 @@ impl PluginExecutionProvider {
         model_path: Option<&Path>,
         retained: &[&[NodeId]],
     ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
+        self.discover_strict_device_regions(graph, initializers, model_path, retained, false)
+    }
+
+    pub(crate) fn strict_device_cover_offers<'a>(
+        &'a self,
+        graph: &'a Graph,
+        initializers: &'a dyn InitializerResolver,
+        retained: &[&[NodeId]],
+    ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
+        self.discover_strict_device_regions(graph, initializers, None, retained, true)
+    }
+
+    fn discover_strict_device_regions<'a>(
+        &'a self,
+        graph: &'a Graph,
+        initializers: &'a dyn InitializerResolver,
+        model_path: Option<&Path>,
+        retained: &[&[NodeId]],
+        require_complete_cover: bool,
+    ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
         let NativePluginProfile::StrictDevice { geometry, .. } = self.spec().profile() else {
             return Err(EpError::KernelFailed(format!(
                 "provider '{}' is not configured for strict Device execution; use the strict Device profile to discover closed Device offers",
@@ -398,6 +418,14 @@ impl PluginExecutionProvider {
             )? {
                 StrictDeviceRegionDiscovery::Complete(claim) => Ok(Some(claim)),
                 StrictDeviceRegionDiscovery::Declined(reason) => {
+                    if require_complete_cover {
+                        return Err(EpError::KernelFailed(format!(
+                            "provider '{}' declined a required Device region of {} nodes starting at {:?}: {reason}; select a Host region for the unsupported nodes or use a CPU session",
+                            self.name(),
+                            candidate.num_nodes(),
+                            candidate.nodes().keys().next(),
+                        )));
+                    }
                     tracing::trace!(provider = self.name(), %reason, "declining strict Device offer");
                     Ok(None)
                 }

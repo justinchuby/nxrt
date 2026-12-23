@@ -77,6 +77,7 @@ enum ProducerlessSource<'input, 'weight> {
 enum PartitionExecution {
     Extracted,
     CompiledHost(SelectedHostOffer),
+    CompiledDevice,
 }
 
 #[derive(Clone, Debug)]
@@ -573,6 +574,164 @@ pub fn plan_with_selected_host_regions(
     let regions = select_priority_regions(graph, &cache, &leaf_providers, regions, None)?
         .into_cover(graph, &cache);
     plan_selected_regions(graph.clone(), true, regions)
+}
+
+/// An explicit static mixed cover. Host assignments are supplied by the
+/// caller; the configured Device plugin offers and compiles the remaining
+/// closed regions. This does not change automatic provider selection.
+pub struct SelectedDeviceCover {
+    executor: HeterogeneousExecutor,
+}
+
+/// Thread-local execution lane for an explicit cover. Keep it across runs
+/// to reuse the same Device stream.
+pub struct SelectedDeviceRun<'a> {
+    executor: &'a mut HeterogeneousExecutor,
+    device: DeviceCoverLane,
+}
+
+impl SelectedDeviceRun<'_> {
+    pub fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
+        self.executor.run_with_device_lane(inputs, &mut self.device)
+    }
+}
+
+impl SelectedDeviceCover {
+    /// Compile one complete cover on a Host compiler and a governed strict
+    /// Device plugin. `scratch_bytes_per_region` is the allowance for each
+    /// region's explicitly fenced workspace warmup.
+    ///
+    /// # Safety
+    /// The configured Device plugin must preserve earlier ComputeInfos across
+    /// subsequent GetCapability and Compile callbacks, including failure.
+    pub unsafe fn build(
+        graph: &Graph,
+        weights: &Arc<WeightStore>,
+        host: Arc<dyn ExecutionProvider>,
+        host_offers: Vec<SourceRegionClaim>,
+        device: Arc<crate::PluginExecutionProvider>,
+        scratch_bytes_per_region: usize,
+        limits: &OnnxLoadLimits,
+    ) -> Result<Self> {
+        use nxrt_ep_api::abi::{NativePluginProfile, PluginDeviceFactory, PluginDeviceGeometry};
+        let NativePluginProfile::StrictDevice {
+            factory: PluginDeviceFactory::Governed(memory),
+            geometry: PluginDeviceGeometry::Static,
+        } = device.spec().profile()
+        else {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: "the selected mixed Device path requires a governed strict Device registration with static geometry".into(),
+            });
+        };
+        if host.device_type() != DeviceType::Cpu || host_offers.is_empty() {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: "select at least one complete region from a caller-buffer CPU compiler for the Host part of the mixed cover".into(),
+            });
+        }
+        let device_id = DeviceId::new(device.spec().device_type(), memory.ordinal());
+        if device_id.is_host_accessible() {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary:
+                    "the selected strict Device provider must declare a non-Host device".into(),
+            });
+        }
+        let providers = [
+            ProviderPlacement {
+                ep: EpId(0),
+                provider: host,
+            },
+            ProviderPlacement {
+                ep: EpId(1),
+                provider: device.clone(),
+            },
+        ];
+        validate_source_for_host_regions(graph, &providers, limits)?;
+        let cache = source_view_cache(graph)?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let host_boundary = OrtGraphView::new(&view);
+        if let Some(invalid) = host_offers
+            .iter()
+            .find(|offer| !host_boundary.exact_source_ports(offer))
+        {
+            return Err(SessionError::Internal(format!(
+                "selected Host region {:?} does not have the exact source boundary; query a new offer on this graph before compiling",
+                invalid.node_ids,
+            )));
+        }
+        let mut partitions = selected_host_partitions(
+            &providers,
+            host_offers
+                .into_iter()
+                .map(|offer| (EpId(0), offer))
+                .collect(),
+        )?;
+        let retained: Vec<_> = partitions
+            .iter()
+            .map(|part| part.nodes.as_slice())
+            .collect();
+        let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+        let offers = device.strict_device_cover_offers(graph, &resolver, &retained)?;
+        if offers.is_empty() {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: "the strict Device plugin offered none of the remaining regions; choose a different complete cover".into(),
+            });
+        }
+        let mut bindings = Vec::with_capacity(offers.len());
+        for offer in &offers {
+            let mut partition = partition_from_offer(&providers[1], offer.claim().clone());
+            partition.execution = PartitionExecution::CompiledDevice;
+            partition.device = device_id;
+            bindings.push((partition.nodes[0], offer.runtime_inputs().to_vec()));
+            partitions.push(partition);
+        }
+        let plan = plan_selected_regions(graph.clone(), true, partitions)?;
+        // SAFETY: the caller certifies repeated Compile on this exact provider.
+        let kernels =
+            unsafe { crate::plugin_interop::StrictDeviceRegionOffer::compile_together(offers) }?;
+        let mut compiled = HashMap::new();
+        for ((key, inputs), kernel) in bindings.into_iter().zip(kernels) {
+            if kernel.registered_device_ordinal() != Some(device_id.index) {
+                return Err(SessionError::Internal(format!(
+                    "compiled region at node #{} uses a different Device ordinal than the selected cover; select the registered device before compiling",
+                    key.0
+                )));
+            }
+            compiled.insert(key, (inputs, kernel));
+        }
+        Ok(Self {
+            executor: HeterogeneousExecutor::build_with_device_regions(
+                plan,
+                graph,
+                weights,
+                &providers,
+                None,
+                false,
+                crate::PreparationOptions::DISABLED,
+                limits,
+                None,
+                compiled,
+                scratch_bytes_per_region,
+            )?,
+        })
+    }
+
+    pub fn plan(&self) -> &HeterogeneousPlan {
+        &self.executor.plan
+    }
+
+    pub fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
+        self.execution_lane()?.run(inputs)
+    }
+
+    pub fn execution_lane(&mut self) -> Result<SelectedDeviceRun<'_>> {
+        let stream = self.executor.open_cover_stream()?;
+        Ok(SelectedDeviceRun {
+            executor: &mut self.executor,
+            device: DeviceCoverLane {
+                stream: Some(stream),
+            },
+        })
+    }
 }
 
 /// An offer as returned by the Host provider queried in a [`HostRegionOffers`] snapshot.
@@ -1591,7 +1750,30 @@ struct PartitionExecutor {
     partition: Partition,
     input_feeds: Vec<(ValueId, String, EpId)>,
     output_values: Vec<ValueId>,
-    executor: Executor,
+    runner: PartitionRunner,
+}
+
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the ordinary partition executor inline, as in the native-only path"
+)]
+enum PartitionRunner {
+    Native(Executor),
+    Device(nxrt_ep_api::abi::PreparedDeviceInvocation),
+}
+
+#[derive(Default)]
+struct DeviceCoverLane {
+    stream: Option<nxrt_ep_api::abi::PluginDeviceStream>,
+}
+
+type DeviceResidents = HashMap<ValueId, nxrt_ep_api::abi::PluginDeviceTensor>;
+
+#[derive(Default)]
+struct DeviceRunValues {
+    produced: DeviceResidents,
+    uploads: DeviceResidents,
+    upload_consumers: HashMap<ValueId, usize>,
 }
 
 /// Persistent executor for the static tensor-only heterogeneous slice.
@@ -1611,6 +1793,7 @@ pub(crate) struct HeterogeneousExecutor {
     placement_report: String,
     last_transfer_count: usize,
     last_release_counts: HashMap<(ValueId, EpId), usize>,
+    device_scratch_bytes: usize,
 }
 
 impl HeterogeneousExecutor {
@@ -1649,6 +1832,38 @@ impl HeterogeneousExecutor {
         preparation: crate::PreparationOptions,
         limits: &OnnxLoadLimits,
         shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
+    ) -> Result<Self> {
+        Self::build_with_device_regions(
+            plan,
+            graph,
+            weights,
+            providers,
+            execution_resources,
+            log_growing_symbols,
+            preparation,
+            limits,
+            shared_weights,
+            HashMap::new(),
+            0,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Cold construction preserves the existing partition policies and accepts a separately compiled Device cover"
+    )]
+    fn build_with_device_regions(
+        plan: HeterogeneousPlan,
+        graph: &Graph,
+        weights: &Arc<WeightStore>,
+        providers: &[ProviderPlacement],
+        execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
+        log_growing_symbols: bool,
+        preparation: crate::PreparationOptions,
+        limits: &OnnxLoadLimits,
+        shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
+        mut device_kernels: HashMap<NodeId, (Vec<ValueId>, nxrt_ep_api::abi::PluginCompiledKernel)>,
+        device_scratch_bytes: usize,
     ) -> Result<Self> {
         if plan
             .host_offer_weights
@@ -1699,6 +1914,13 @@ impl HeterogeneousExecutor {
                         part.ep.0,
                     ))
                 })?;
+                if part.execution == PartitionExecution::CompiledDevice
+                    && !device_kernels.contains_key(&part.nodes[0])
+                {
+                    return Err(SessionError::Internal(
+                        "selected Device regions need their compiled runtime; execute them through SelectedDeviceCover instead of rebuilding from plan metadata".into(),
+                    ));
+                }
                 Ok((provider, part.selected_source_offer(&graph, provider)?))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1706,10 +1928,11 @@ impl HeterogeneousExecutor {
         // Validate every extracted leaf before building or running a partition.
         // This is also the first-slice alias gate: a kernel that may return a
         // zero-copy view cannot target independently owned boundary storage.
-        let compiled_nodes: HashSet<_> = bound_partitions
+        let compiled_nodes: HashSet<_> = plan
+            .partitions
             .iter()
-            .filter_map(|(_, offer)| *offer)
-            .flat_map(|offer| offer.node_ids.iter().copied())
+            .filter(|part| part.execution != PartitionExecution::Extracted)
+            .flat_map(|part| part.nodes.iter().copied())
             .collect();
         for (&node_id, &ep) in &plan.node_placement {
             if compiled_nodes.contains(&node_id) {
@@ -1814,6 +2037,27 @@ impl HeterogeneousExecutor {
 
         let mut partition_executors = Vec::with_capacity(plan.partitions.len());
         for (partition, (provider, offer)) in plan.partitions.iter().zip(bound_partitions) {
+            if partition.execution == PartitionExecution::CompiledDevice {
+                let (inputs, kernel) = device_kernels
+                    .remove(&partition.nodes[0])
+                    .expect("validated Device region");
+                let dispositions = vec![
+                    nxrt_ep_api::abi::PluginOutputDisposition::Resident;
+                    partition.outputs.len()
+                ];
+                partition_executors.push(PartitionExecutor {
+                    partition: partition.clone(),
+                    input_feeds: inputs
+                        .into_iter()
+                        .map(|value| (value, subgraph_value_name(value), partition.ep))
+                        .collect(),
+                    output_values: partition.outputs.clone(),
+                    runner: PartitionRunner::Device(
+                        kernel.prepare_device_invocation(&dispositions)?,
+                    ),
+                });
+                continue;
+            }
             let extraction = match offer {
                 None => extract_subgraph(&graph, partition),
                 Some(offer) => extract_compiled_host_region(
@@ -1874,7 +2118,7 @@ impl HeterogeneousExecutor {
                     })
                     .collect(),
                 output_values: extraction.output_values,
-                executor,
+                runner: PartitionRunner::Native(executor),
             });
         }
 
@@ -1887,6 +2131,7 @@ impl HeterogeneousExecutor {
             partitions: partition_executors,
             last_transfer_count: 0,
             last_release_counts: HashMap::new(),
+            device_scratch_bytes,
         })
     }
 
@@ -1898,6 +2143,25 @@ impl HeterogeneousExecutor {
         &self.graph
     }
 
+    fn open_cover_stream(&self) -> Result<nxrt_ep_api::abi::PluginDeviceStream> {
+        let partition = self
+            .partitions
+            .iter()
+            .find(|part| matches!(part.runner, PartitionRunner::Device(_)))
+            .expect("selected Device cover has a Device partition");
+        let PartitionRunner::Device(invocation) = &partition.runner else {
+            unreachable!("selected Device partition");
+        };
+        invocation.open_device_stream().map_err(|error| {
+            let provider = self.providers[&partition.partition.ep].name();
+            SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: format!(
+                    "provider '{provider}' could not open the planned Device stream: {error}; select a stream-capable plugin or use a CPU session"
+                ),
+            }
+        })
+    }
+
     pub(crate) fn primary_device(&self) -> DeviceId {
         self.providers
             .get(&EpId(0))
@@ -1906,7 +2170,9 @@ impl HeterogeneousExecutor {
 
     pub(crate) fn set_trace_context(&mut self, trace: TraceContext) {
         for partition in &mut self.partitions {
-            partition.executor.set_trace_context(trace.clone());
+            if let PartitionRunner::Native(executor) = &mut partition.runner {
+                executor.set_trace_context(trace.clone());
+            }
         }
     }
 
@@ -1942,15 +2208,7 @@ impl HeterogeneousExecutor {
         Ok(())
     }
 
-    fn materialize_on(
-        &self,
-        value: ValueId,
-        to_ep: EpId,
-        residents: &mut HashMap<(ValueId, EpId), ResidentValue>,
-    ) -> Result<bool> {
-        if residents.contains_key(&(value, to_ep)) {
-            return Ok(false);
-        }
+    fn planned_transfer(&self, value: ValueId, to_ep: EpId) -> Result<&Transfer> {
         let producer = self.graph.value(value).producer().ok_or_else(|| {
             SessionError::Internal(format!(
                 "graph source value {} must be supplied as a graph input, not transferred",
@@ -1963,8 +2221,7 @@ impl HeterogeneousExecutor {
                 producer.0, value.0,
             ))
         })?;
-        let transfer = self
-            .plan
+        self.plan
             .transfers
             .iter()
             .find(|transfer| {
@@ -1975,11 +2232,23 @@ impl HeterogeneousExecutor {
                     "missing planned transfer for value {} from EpId({}) to EpId({})",
                     value.0, from_ep.0, to_ep.0
                 ))
-            })?;
-        let source = residents.get(&(value, from_ep)).ok_or_else(|| {
+            })
+    }
+
+    fn materialize_on(
+        &self,
+        value: ValueId,
+        to_ep: EpId,
+        residents: &mut HashMap<(ValueId, EpId), ResidentValue>,
+    ) -> Result<bool> {
+        if residents.contains_key(&(value, to_ep)) {
+            return Ok(false);
+        }
+        let transfer = self.planned_transfer(value, to_ep)?;
+        let source = residents.get(&(value, transfer.from_ep)).ok_or_else(|| {
             SessionError::Internal(format!(
                 "authoritative value {} on EpId({}) is not resident",
-                value.0, from_ep.0
+                value.0, transfer.from_ep.0
             ))
         })?;
         let owner = Arc::clone(self.providers.get(&to_ep).ok_or_else(|| {
@@ -2032,6 +2301,154 @@ impl HeterogeneousExecutor {
         }
         residents.insert((value, to_ep), destination);
         Ok(true)
+    }
+
+    fn materialize_device_on_host(
+        &self,
+        value: ValueId,
+        to_ep: EpId,
+        device: &nxrt_ep_api::abi::PluginDeviceTensor,
+        stream: &nxrt_ep_api::abi::PluginDeviceStream,
+        residents: &mut HashMap<(ValueId, EpId), ResidentValue>,
+    ) -> Result<bool> {
+        if residents.contains_key(&(value, to_ep)) {
+            return Ok(false);
+        }
+        let transfer = self.planned_transfer(value, to_ep)?;
+        let owner = self.providers[&to_ep].clone();
+        if !transfer.to.is_host_accessible() || !owner.device_id().is_host_accessible() {
+            return Err(SessionError::Internal(format!(
+                "selected Device value #{} requires a non-Host destination; this cover supports only Device-to-Host transfer edges",
+                value.0,
+            )));
+        }
+        let metadata = self.graph.value(value);
+        let shape = as_static_shape(metadata.shape()).expect("validated static shape");
+        let bytes = stream.readback(device)?;
+        let mut destination =
+            ResidentValue::allocate(to_ep, metadata.dtype(), shape, owner.clone())?;
+        owner.copy_from_host(&bytes, destination.buffer_mut())?;
+        residents.insert((value, to_ep), destination);
+        Ok(true)
+    }
+
+    fn run_device_partition(
+        &mut self,
+        index: usize,
+        input_by_value: &HashMap<ValueId, &Tensor>,
+        residents: &HashMap<(ValueId, EpId), ResidentValue>,
+        device: &mut DeviceRunValues,
+        lane: &mut DeviceCoverLane,
+    ) -> Result<()> {
+        let part = &self.partitions[index];
+        let PartitionRunner::Device(invocation) = &part.runner else {
+            unreachable!("selected Device partition runner");
+        };
+        let stream = lane.stream.as_ref().expect("prepared mixed Device stream");
+        for (slot, (value, name, _)) in part.input_feeds.iter().enumerate() {
+            if device.produced.contains_key(value) || device.uploads.contains_key(value) {
+                continue;
+            }
+            let metadata = self.graph.value(*value);
+            let shape = as_static_shape(metadata.shape()).expect("validated static shape");
+            let (bytes, transfer) = if metadata.producer().is_none() {
+                let ProducerlessSource::ExternalInput(tensor) =
+                    self.producerless_source(*value, input_by_value)?
+                else {
+                    return Err(SessionError::Internal(format!(
+                        "Device initializer '{name}' was projected as a runtime input; compile with owned immutable initializers"
+                    )));
+                };
+                if tensor.dtype != metadata.dtype() || tensor.shape != shape {
+                    return Err(SessionError::Internal(format!(
+                        "Device graph input '{name}' expects {:?} {shape:?}, got {:?} {:?}; supply a matching contiguous Host tensor",
+                        metadata.dtype(),
+                        tensor.dtype,
+                        tensor.shape,
+                    )));
+                }
+                (tensor.try_as_host_bytes()?, false)
+            } else {
+                let transfer = self.planned_transfer(*value, part.partition.ep)?;
+                let resident = residents.get(&(*value, transfer.from_ep)).ok_or_else(|| {
+                    SessionError::Internal(format!(
+                        "Device input '{name}' has no completed Host buffer on planned EpId({})",
+                        transfer.from_ep.0,
+                    ))
+                })?;
+                let bytes = nxrt_ir::checked_expected_bytes(metadata.dtype(), &shape)
+                    .expect("validated Device port");
+                let buffer = resident.buffer();
+                if !buffer.device().is_host_accessible() || bytes > buffer.len() {
+                    return Err(SessionError::Internal(format!(
+                        "Device input '{name}' requires a contiguous completed Host buffer of {bytes} bytes for the planned upload",
+                    )));
+                }
+                // SAFETY: the source partition completed this fixed-width
+                // Host tensor and `resident` keeps the exact span alive.
+                (
+                    unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast(), bytes) },
+                    true,
+                )
+            };
+            device
+                .uploads
+                .insert(*value, invocation.upload_input(slot, bytes, None)?);
+            self.last_transfer_count += usize::from(transfer);
+        }
+        let inputs = part
+            .input_feeds
+            .iter()
+            .map(|(value, _, _)| {
+                device
+                    .produced
+                    .get(value)
+                    .unwrap_or_else(|| &device.uploads[value])
+            })
+            .collect::<Vec<_>>();
+        let mut outputs = part
+            .output_values
+            .iter()
+            .map(|&value| {
+                let metadata = self.graph.value(value);
+                let shape = as_static_shape(metadata.shape()).expect("validated static shape");
+                let bytes = nxrt_ir::checked_expected_bytes(metadata.dtype(), &shape)
+                    .expect("validated Device port");
+                stream.allocate(bytes)
+            })
+            .collect::<nxrt_ep_api::Result<Vec<_>>>()?;
+        // A static boundary does not promise stable scratch requests.
+        // Budget each execution until the plugin can certify a reusable layout.
+        let completed = invocation
+            .prepare_bound_warmup(
+                stream,
+                &inputs,
+                &mut outputs,
+                self.device_scratch_bytes,
+                None,
+            )?
+            .run()?;
+        if completed.outputs.len() != part.output_values.len() {
+            return Err(SessionError::Internal(
+                "selected Device region did not produce its full output boundary".into(),
+            ));
+        }
+        device
+            .produced
+            .extend(part.output_values.iter().copied().zip(completed.outputs));
+        for &(value, _, _) in &part.input_feeds {
+            if let Some(remaining) = device.upload_consumers.get_mut(&value) {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    device.uploads.remove(&value);
+                    *self
+                        .last_release_counts
+                        .entry((value, part.partition.ep))
+                        .or_default() += 1;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn producerless_source<'input, 'weight>(
@@ -2107,6 +2524,14 @@ impl HeterogeneousExecutor {
     }
 
     pub(crate) fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
+        self.run_with_device_lane(inputs, &mut DeviceCoverLane::default())
+    }
+
+    fn run_with_device_lane(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        lane: &mut DeviceCoverLane,
+    ) -> Result<Vec<Tensor>> {
         let input_by_value: HashMap<ValueId, &Tensor> = self
             .graph
             .inputs()
@@ -2135,11 +2560,26 @@ impl HeterogeneousExecutor {
         }
 
         let graph_outputs: HashSet<ValueId> = self.graph.outputs().iter().copied().collect();
+        let mut device = DeviceRunValues::default();
         let mut remaining_consumers: HashMap<ValueId, usize> = HashMap::new();
         for partition in &self.plan.partitions {
             for &value in &partition.inputs {
                 if self.graph.value(value).producer().is_some() {
                     *remaining_consumers.entry(value).or_default() += 1;
+                }
+            }
+        }
+        for part in &self.partitions {
+            if part.partition.execution == PartitionExecution::CompiledDevice {
+                for &(value, _, _) in &part.input_feeds {
+                    if self
+                        .graph
+                        .value(value)
+                        .producer()
+                        .is_none_or(|id| self.plan.node_placement[&id] != part.partition.ep)
+                    {
+                        *device.upload_consumers.entry(value).or_default() += 1;
+                    }
                 }
             }
         }
@@ -2149,6 +2589,27 @@ impl HeterogeneousExecutor {
         self.last_transfer_count = 0;
         self.last_release_counts.clear();
         for partition_index in 0..self.partitions.len() {
+            if matches!(
+                self.partitions[partition_index].runner,
+                PartitionRunner::Device(_)
+            ) {
+                self.run_device_partition(
+                    partition_index,
+                    &input_by_value,
+                    &residents,
+                    &mut device,
+                    lane,
+                )?;
+                self.release_consumed(
+                    partition_index,
+                    &mut remaining_consumers,
+                    &graph_outputs,
+                    &mut residents,
+                    &mut device.produced,
+                    &mut host_strings,
+                )?;
+                continue;
+            }
             let ep = self.partitions[partition_index].partition.ep;
             let input_feeds = self.partitions[partition_index].input_feeds.clone();
             let output_values = self.partitions[partition_index].output_values.clone();
@@ -2156,9 +2617,20 @@ impl HeterogeneousExecutor {
             for &(value, _, resident_ep) in &input_feeds {
                 if self.graph.value(value).producer().is_some()
                     && self.graph.value(value).dtype() != DataType::String
-                    && self.materialize_on(value, resident_ep, &mut residents)?
                 {
-                    self.last_transfer_count += 1;
+                    let copied = match device.produced.get(&value) {
+                        Some(device) => self.materialize_device_on_host(
+                            value,
+                            resident_ep,
+                            device,
+                            lane.stream
+                                .as_ref()
+                                .expect("Device producer has a registered stream"),
+                            &mut residents,
+                        )?,
+                        None => self.materialize_on(value, resident_ep, &mut residents)?,
+                    };
+                    self.last_transfer_count += usize::from(copied);
                 }
             }
 
@@ -2204,7 +2676,10 @@ impl HeterogeneousExecutor {
                 ));
             }
 
-            let child = &mut self.partitions[partition_index].executor;
+            let PartitionRunner::Native(child) = &mut self.partitions[partition_index].runner
+            else {
+                unreachable!("Device regions are dispatched before native Host bindings");
+            };
             let mut bindings: Vec<DeviceIoBinding> =
                 Vec::with_capacity(input_feeds.len() + output_residents.len());
             for (value, name, resident_ep) in &input_feeds {
@@ -2272,19 +2747,14 @@ impl HeterogeneousExecutor {
                 residents.insert((value, ep), resident);
             }
 
-            let consumed_values = self.partitions[partition_index].partition.inputs.clone();
-            for value in consumed_values {
-                let Some(remaining) = remaining_consumers.get_mut(&value) else {
-                    continue;
-                };
-                *remaining -= 1;
-                if *remaining == 0
-                    && !graph_outputs.contains(&value)
-                    && host_strings.remove(&value).is_none()
-                {
-                    self.release_value(value, &mut residents)?;
-                }
-            }
+            self.release_consumed(
+                partition_index,
+                &mut remaining_consumers,
+                &graph_outputs,
+                &mut residents,
+                &mut device.produced,
+                &mut host_strings,
+            )?;
         }
 
         if self.last_transfer_count != self.plan.transfers.len() {
@@ -2296,7 +2766,12 @@ impl HeterogeneousExecutor {
         }
 
         let mut outputs = Vec::with_capacity(self.graph.outputs().len());
+        let mut published_device_outputs: HashMap<ValueId, Tensor> = HashMap::new();
         for &value in self.graph.outputs() {
+            if let Some(tensor) = published_device_outputs.get(&value) {
+                outputs.push(tensor.clone());
+                continue;
+            }
             if self.graph.value(value).producer().is_none() {
                 let output = match self.producerless_source(value, &input_by_value)? {
                     ProducerlessSource::ExternalInput(tensor) => {
@@ -2340,6 +2815,36 @@ impl HeterogeneousExecutor {
             }
             let producer = self.graph.value(value).producer().expect("checked above");
             let ep = self.plan.node_placement[&producer];
+            if let Some(device) = device.produced.remove(&value) {
+                let tensor = if let Some((_, host)) =
+                    residents.iter().find(|((id, _), resident)| {
+                        *id == value && resident.buffer().device().is_host_accessible()
+                    }) {
+                    // SAFETY: this is a completed Host realization of the
+                    // same source value, still retained in `residents`.
+                    unsafe {
+                        Tensor::copy_from_device_buffer(
+                            &host.owner,
+                            host.buffer(),
+                            host.dtype,
+                            host.shape.clone(),
+                        )?
+                    }
+                } else {
+                    let metadata = self.graph.value(value);
+                    let shape = as_static_shape(metadata.shape()).expect("validated static shape");
+                    let bytes = lane
+                        .stream
+                        .as_ref()
+                        .expect("Device producer has a registered stream")
+                        .readback(&device)?;
+                    Tensor::from_raw(metadata.dtype(), shape, &bytes)?
+                };
+                published_device_outputs.insert(value, tensor.clone());
+                outputs.push(tensor);
+                *self.last_release_counts.entry((value, ep)).or_default() += 1;
+                continue;
+            }
             let resident = residents.get(&(value, ep)).ok_or_else(|| {
                 SessionError::Internal(format!(
                     "graph output value {} was never produced on EpId({})",
@@ -2364,6 +2869,40 @@ impl HeterogeneousExecutor {
             self.release_value(value, &mut residents)?;
         }
         Ok(outputs)
+    }
+
+    fn release_consumed(
+        &mut self,
+        partition_index: usize,
+        remaining_consumers: &mut HashMap<ValueId, usize>,
+        graph_outputs: &HashSet<ValueId>,
+        residents: &mut HashMap<(ValueId, EpId), ResidentValue>,
+        device_residents: &mut DeviceResidents,
+        host_strings: &mut HashMap<ValueId, Tensor>,
+    ) -> Result<()> {
+        let consumed_values = self.partitions[partition_index].partition.inputs.clone();
+        for value in consumed_values {
+            let Some(remaining) = remaining_consumers.get_mut(&value) else {
+                continue;
+            };
+            *remaining -= 1;
+            if *remaining == 0
+                && !graph_outputs.contains(&value)
+                && host_strings.remove(&value).is_none()
+            {
+                self.release_value(value, residents)?;
+                if device_residents.remove(&value).is_some() {
+                    let producer = self
+                        .graph
+                        .value(value)
+                        .producer()
+                        .expect("tracked produced value");
+                    let ep = self.plan.node_placement[&producer];
+                    *self.last_release_counts.entry((value, ep)).or_default() += 1;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
