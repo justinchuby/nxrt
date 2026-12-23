@@ -1990,11 +1990,7 @@ impl HostRegionOffers {
         let view = nxrt_ir::GraphView::new(&source, &cache);
         let ports = OrtGraphView::new(&view);
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
-        let symbols: Vec<_> = source
-            .nodes()
-            .keys()
-            .flat_map(|node| output_symbols(&source, node).map(move |symbol| (node, symbol)))
-            .collect();
+        let shape_cuts = HostShapeCuts::new(&source);
         let mut offers = Vec::new();
         let mut preferred = Vec::<Partition>::new();
         let mut occupied = HashSet::new();
@@ -2062,7 +2058,7 @@ impl HostRegionOffers {
                     if constraints.region_violation(provider.ep, &claim.node_ids).is_some() {
                         return false;
                     }
-                    if let Err(error) = validate_host_hint_shapes(&source, &symbols, claim) {
+                    if let Err(error) = shape_cuts.validate(claim) {
                         tracing::trace!(provider = provider.provider.name(), %error, "not retaining a Host discovery hint");
                         return false;
                     }
@@ -2123,21 +2119,15 @@ impl HostRegionOffers {
     }
 
     pub(crate) fn independent_node_offers(&self) -> HashSet<(EpId, NodeId)> {
-        let symbols: Vec<_> = self
-            .source
-            .nodes()
-            .keys()
-            .flat_map(|node| output_symbols(&self.source, node).map(move |symbol| (node, symbol)))
-            .collect();
+        let shape_cuts = HostShapeCuts::new(&self.source);
         self.offers
             .iter()
             .filter_map(|offer| {
                 let [node] = offer.claim.node_ids.as_slice() else {
                     return None;
                 };
-                (offer.closed
-                    && validate_host_hint_shapes(&self.source, &symbols, &offer.claim).is_ok())
-                .then_some((offer.ep(), *node))
+                (offer.closed && shape_cuts.validate(&offer.claim).is_ok())
+                    .then_some((offer.ep(), *node))
             })
             .collect()
     }
@@ -2717,6 +2707,7 @@ fn select_priority_regions<'a>(
     let mut covered = HashSet::with_capacity(graph.num_nodes());
     covered.extend(regions.iter().flat_map(|part| part.nodes.iter().copied()));
     let mut declines: HashMap<NodeId, Vec<(&str, Cow<'static, str>)>> = HashMap::new();
+    let shape_cuts = std::cell::OnceCell::new();
     for (index, slot) in providers.iter().enumerate() {
         if covered.len() == graph.num_nodes() {
             break;
@@ -2754,35 +2745,36 @@ fn select_priority_regions<'a>(
                 discovery.model_path,
                 &retained,
             )?;
-            match discovery.mode {
-                HostOfferMode::All => {}
-                HostOfferMode::Automatic => {
-                    offers.retain(|offer| compiler.prefers_automatic_host_offer(graph, offer));
-                }
-                HostOfferMode::PreferWhole if covered.is_empty() => {
-                    for offer in offers
-                        .iter()
-                        .filter(|offer| offer.node_ids.len() == graph.num_nodes())
-                    {
-                        if !offer_view.closed_source_ports(offer) {
-                            continue;
-                        }
-                        let region = compiled_host_partition(slot, offer.clone(), None);
-                        match validate_host_cover_shapes(graph, std::iter::once(&region)) {
-                            Ok(()) => return Ok(PriorityRegionSelection::Cover(vec![region])),
-                            Err(SessionError::HeterogeneousExecutionUnsupported {
-                                placement_summary,
-                            }) => {
-                                tracing::trace!(%placement_summary, "declining whole Host offer");
-                            }
-                            Err(error) => return Err(error),
-                        }
+            if matches!(discovery.mode, HostOfferMode::Automatic) {
+                offers.retain(|offer| compiler.prefers_automatic_host_offer(graph, offer));
+            }
+            if !matches!(discovery.mode, HostOfferMode::All) {
+                offers.retain(|offer| {
+                    if offer.node_ids.iter().any(|id| covered.contains(id)) {
+                        return false;
                     }
-                    // Any whole offer still here failed the boundary or
-                    // shape checks and cannot displace otherwise valid cuts.
-                    offers.retain(|offer| offer.node_ids.len() != graph.num_nodes());
+                    if let Err(error) = shape_cuts
+                        .get_or_init(|| HostShapeCuts::new(graph))
+                        .validate(offer)
+                    {
+                        tracing::trace!(provider = slot.provider.name(), %error, "declining Host offer before retaining source nodes");
+                        return false;
+                    }
+                    true
+                });
+            }
+            if matches!(discovery.mode, HostOfferMode::PreferWhole) && covered.is_empty() {
+                for offer in offers
+                    .iter()
+                    .filter(|offer| offer.node_ids.len() == graph.num_nodes())
+                {
+                    if offer_view.closed_source_ports(offer) {
+                        let region = compiled_host_partition(slot, offer.clone(), None);
+                        return Ok(PriorityRegionSelection::Cover(vec![region]));
+                    }
                 }
-                HostOfferMode::PreferWhole => {}
+                // The remaining whole offers are not closed.
+                offers.retain(|offer| offer.node_ids.len() != graph.num_nodes());
             }
             let selected = select_host_offers(
                 &offer_view,
@@ -2801,7 +2793,7 @@ fn select_priority_regions<'a>(
             for id in graph.nodes().keys().filter(|id| !covered.contains(id)) {
                 declines.entry(id).or_default().push((
                     slot.provider.name(),
-                    "no nonoverlapping, schedulable Host offer with a complete source boundary (including initializers) covers this node".into(),
+                    "no nonoverlapping, schedulable Host offer with a complete source boundary (including initializers) and compatible geometry covers this node".into(),
                 ));
             }
             continue;
@@ -3194,31 +3186,111 @@ fn output_symbols(graph: &Graph, node: NodeId) -> impl Iterator<Item = nxrt_ir::
         })
 }
 
-fn validate_host_hint_shapes(
-    graph: &Graph,
-    symbols: &[(NodeId, nxrt_ir::SymbolId)],
-    claim: &SourceRegionClaim,
-) -> Result<()> {
-    validate_host_region_ports(
-        graph,
-        claim
-            .input_values
+struct HostShapeCuts<'a> {
+    graph: &'a Graph,
+    occurrences: HashMap<nxrt_ir::SymbolId, usize>,
+    related: HashMap<nxrt_ir::SymbolId, Vec<nxrt_ir::SymbolId>>,
+    unbound_relation: Option<(nxrt_ir::SymbolId, nxrt_ir::SymbolId)>,
+}
+
+impl<'a> HostShapeCuts<'a> {
+    fn new(graph: &'a Graph) -> Self {
+        let mut cuts = Self {
+            graph,
+            occurrences: HashMap::new(),
+            related: HashMap::new(),
+            unbound_relation: None,
+        };
+        for symbol in graph
+            .nodes()
+            .keys()
+            .flat_map(|id| output_symbols(graph, id))
+        {
+            *cuts.occurrences.entry(symbol).or_default() += 1;
+        }
+        for &(a, b) in graph
+            .symbol_unifications
             .iter()
-            .chain(&claim.output_values)
-            .copied(),
-    )?;
-    if symbols.is_empty() {
-        return Ok(());
+            .chain(&graph.symbol_derivations)
+        {
+            match (
+                cuts.occurrences.contains_key(&a),
+                cuts.occurrences.contains_key(&b),
+            ) {
+                (true, true) if a != b => {
+                    cuts.related.entry(a).or_default().push(b);
+                    cuts.related.entry(b).or_default().push(a);
+                }
+                (true, false) | (false, true) => {
+                    cuts.unbound_relation.get_or_insert((a, b));
+                }
+                _ => {}
+            }
+        }
+        cuts
     }
-    // Test the cut against the entire remainder; no later cover can repair a
-    // relation already split by keeping this offer intact.
-    let members: HashSet<_> = claim.node_ids.iter().copied().collect();
-    validate_host_shape_relations(
-        graph,
-        symbols
+
+    fn validate(&self, claim: &SourceRegionClaim) -> Result<()> {
+        validate_host_region_ports(
+            self.graph,
+            claim
+                .input_values
+                .iter()
+                .chain(&claim.output_values)
+                .copied(),
+        )?;
+        if self.occurrences.is_empty() {
+            return Ok(());
+        }
+        if let Some((a, b)) = self.unbound_relation {
+            return Err(host_shape_relation_crosses_cut(a, b));
+        }
+        // A cut is valid only if every symbol and relation touched by the
+        // offer is wholly inside it. The remainder need not be scanned again.
+        let mut inside = HashMap::<_, usize>::new();
+        for symbol in claim
+            .node_ids
             .iter()
-            .map(|(node, symbol)| (*symbol, usize::from(!members.contains(node)))),
-    )
+            .flat_map(|&id| output_symbols(self.graph, id))
+        {
+            *inside.entry(symbol).or_default() += 1;
+        }
+        for (&symbol, &count) in &inside {
+            if self.occurrences[&symbol] != count {
+                return Err(host_shape_symbol_crosses_cut(symbol, 0, 1));
+            }
+            if let Some(other) = self
+                .related
+                .get(&symbol)
+                .into_iter()
+                .flatten()
+                .find(|&other| !inside.contains_key(other))
+            {
+                return Err(host_shape_relation_crosses_cut(symbol, *other));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn host_shape_symbol_crosses_cut(
+    symbol: nxrt_ir::SymbolId,
+    previous: usize,
+    index: usize,
+) -> SessionError {
+    SessionError::HeterogeneousExecutionUnsupported {
+        placement_summary: format!(
+            "source shape symbol {symbol:?} spans Host regions #{previous} and #{index}; specialize the symbol or keep its values in one compiled region",
+        ),
+    }
+}
+
+fn host_shape_relation_crosses_cut(a: nxrt_ir::SymbolId, b: nxrt_ir::SymbolId) -> SessionError {
+    SessionError::HeterogeneousExecutionUnsupported {
+        placement_summary: format!(
+            "the source shape relation {a:?} to {b:?} is not private to one Host region; specialize the related shapes or keep them in one compiled region",
+        ),
+    }
 }
 
 fn validate_host_shape_relations(
@@ -3230,11 +3302,7 @@ fn validate_host_shape_relations(
         if let Some(previous) = owners.insert(symbol, index)
             && previous != index
         {
-            return Err(SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary: format!(
-                    "source shape symbol {symbol:?} spans Host regions #{previous} and #{index}; specialize the symbol or keep its values in one compiled region",
-                ),
-            });
+            return Err(host_shape_symbol_crosses_cut(symbol, previous, index));
         }
     }
     for &(a, b) in graph
@@ -3243,11 +3311,7 @@ fn validate_host_shape_relations(
         .chain(&graph.symbol_derivations)
     {
         if owners.get(&a) != owners.get(&b) {
-            return Err(SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary: format!(
-                    "the source shape relation {a:?} to {b:?} is not private to one Host region; specialize the related shapes or keep them in one compiled region",
-                ),
-            });
+            return Err(host_shape_relation_crosses_cut(a, b));
         }
     }
     Ok(())

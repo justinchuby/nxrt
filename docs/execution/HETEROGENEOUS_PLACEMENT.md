@@ -86,6 +86,8 @@ assignment to just one provider still runs the whole graph on that provider.
 For both automatic and ordered selection, legacy
 boundary checks run before accepted Host offers compile. A legacy boundary
 decline may retry ordinary placement; a compiled-region failure is terminal.
+Priority selection skips offers with non-static or unaddressable Host ports
+or a cut through source shape equalities before reserving their nodes.
 
 Standalone Rust callers can configure initialized native EPs with
 `SessionBuilder::execution_providers(ExecutionProviderOrder::new(primary).then(secondary))`
