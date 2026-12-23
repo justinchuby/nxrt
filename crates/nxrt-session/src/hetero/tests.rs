@@ -9298,6 +9298,128 @@ fn ordered_host_cover_prefers_a_valid_whole_offer_over_its_fragments() {
 }
 
 #[test]
+fn priority_host_covers_skip_unusable_overlapping_offers() {
+    #[derive(Debug)]
+    enum Cut {
+        SymbolicPort,
+        OverflowingPort,
+        RepeatedSymbol,
+        Unification,
+        Derivation,
+    }
+
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    for cut in [
+        Cut::SymbolicPort,
+        Cut::OverflowingPort,
+        Cut::RepeatedSymbol,
+        Cut::Unification,
+        Cut::Derivation,
+    ] {
+        let mut graph = build_chain(&["Neg", "Relu", "Tanh", "Abs", "Relu"]);
+        let nodes = graph.topological_order().unwrap();
+        let rows = graph.intern_symbol("private_rows");
+        let value = graph.node(nodes[0]).output_values().next().unwrap();
+        graph.value_mut(value).set_shape(match cut {
+            Cut::OverflowingPort => static_shape([usize::MAX / size_of::<f32>() + 1]),
+            _ => vec![rows.into()],
+        });
+        let splits_relation = !matches!(cut, Cut::SymbolicPort | Cut::OverflowingPort);
+        if splits_relation {
+            let other = if matches!(cut, Cut::RepeatedSymbol) {
+                rows
+            } else {
+                graph.intern_symbol("related_rows")
+            };
+            let value = graph.node(nodes[2]).output_values().next().unwrap();
+            graph.value_mut(value).set_shape(vec![other.into()]);
+            match cut {
+                Cut::Unification => graph.symbol_unifications.push((rows, other)),
+                Cut::Derivation => graph.symbol_derivations.push((rows, other)),
+                _ => {}
+            }
+        }
+        let cache = source_view_cache(&graph).unwrap();
+        let view = nxrt_ir::GraphView::new(&graph, &cache);
+        let offer = |members: &[NodeId]| {
+            let indices: Vec<_> = members
+                .iter()
+                .map(|&id| view.node_index(id).unwrap())
+                .collect();
+            SourceRegionClaim::from_membership(&view, &indices, |index| indices.contains(&index))
+        };
+        let head_len = if splits_relation { 4 } else { 2 };
+        let bad = offer(&nodes[..if splits_relation { 2 } else { 1 }]);
+        let head = offer(&nodes[..head_len]);
+        let tail = nodes[head_len..]
+            .iter()
+            .map(|id| offer(std::slice::from_ref(id)))
+            .collect();
+        let provider = |slot, offers| {
+            let mut provider = AcceleratorEp::new(vec![]);
+            provider.host_model_paths = Some(ModelPathLog::default());
+            provider.host_offers = Some(offers);
+            ProviderPlacement {
+                ep: EpId(slot),
+                provider: Arc::new(provider),
+            }
+        };
+        let providers = [provider(0, vec![bad.clone(), head]), provider(1, tail)];
+        let graph = Arc::new(graph);
+        for ordered in [true, false] {
+            let mut providers = providers.clone();
+            let plan = if ordered {
+                plan_ordered_host_cover(
+                    &graph,
+                    &mut providers,
+                    &weights,
+                    &limits,
+                    None,
+                    Default::default(),
+                    None,
+                )
+            } else {
+                plan_automatic_host_split(
+                    &graph,
+                    &mut providers,
+                    &weights,
+                    &limits,
+                    None,
+                    Default::default(),
+                    None,
+                )
+                .map(AutomaticHostCover::into_split)
+            }
+            .unwrap_or_else(|error| panic!("ordered={ordered}, cut={cut:?}: {error}"))
+            .expect("complete compiled Host cover");
+            assert!(plan.is_compiled_host_cover());
+            assert_eq!(plan.partitions[0].nodes, nodes[..head_len]);
+            assert!(
+                nodes[head_len..]
+                    .iter()
+                    .all(|id| plan.node_placement[id] == EpId(1))
+            );
+        }
+        let mut providers = [provider(0, vec![bad]), providers[1].clone()];
+        let prepare = || panic!("a rejected {cut:?} offer cannot request fallback preparation");
+        assert!(matches!(
+            plan_automatic_host_split(
+                &graph,
+                &mut providers,
+                &weights,
+                &limits,
+                None,
+                Default::default(),
+                Some(&prepare),
+            )
+            .unwrap(),
+            AutomaticHostCover::NoRetainedRegion
+        ));
+    }
+}
+
+#[test]
 fn later_whole_provider_wins_without_discovering_earlier_partial_offers() {
     let graph = build_chain(&["Neg", "Relu"]);
     let id = graph.nodes().keys().next().unwrap();
