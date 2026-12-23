@@ -4,7 +4,7 @@ use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, WaveformMask, import_data2vec_audio_checkpoint, import_hubert_checkpoint,
     import_wav2vec2_checkpoint, import_waveform_classification_checkpoint,
-    import_waveform_ctc_checkpoint,
+    import_waveform_ctc_checkpoint, import_wavlm_checkpoint,
 };
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
@@ -21,6 +21,9 @@ const EPS: f32 = 0.003;
 const POSITION: &str = "encoder.pos_conv_embed.conv";
 const STACK: &str = "encoder.pos_conv_embed.layers";
 const LAYER: &str = "encoder.layers.0";
+const RELATIVE_TABLE: &str = "encoder.layers.0.attention.rel_attn_embed.weight";
+const BUCKETS: usize = 12;
+const DISTANCE: usize = 7;
 
 fn config(layer_norm: bool, kernel: usize, bias: bool) -> Value {
     json!({
@@ -142,6 +145,59 @@ fn stacked_fixture(cfg: &mut Value, kernel: usize, bias: bool) -> Weights {
                 values: (0..HIDDEN).map(|d| (d + i) as f32 * 0.093 - 0.24).collect(),
             },
         );
+    }
+    w
+}
+
+fn relative_fixture(cfg: &mut Value, layers: usize) -> Weights {
+    let mut w = fixture(true, 4, true, false);
+    cfg["num_hidden_layers"] = json!(layers);
+    cfg["num_buckets"] = json!(BUCKETS);
+    cfg["max_bucket_distance"] = json!(DISTANCE);
+    let next: Vec<_> = w
+        .iter()
+        .filter_map(|(name, tensor)| {
+            let role = name.strip_prefix("encoder.layers.0.")?;
+            Some((role.to_owned(), tensor.shape.clone(), tensor.values.clone()))
+        })
+        .collect();
+    for i in 1..layers {
+        for (role, shape, values) in &next {
+            w.insert(
+                format!("encoder.layers.{i}.{role}"),
+                SourceTensor {
+                    shape: shape.clone(),
+                    values: values.iter().map(|x| x * 0.81 + i as f32 * 0.05).collect(),
+                },
+            );
+        }
+    }
+    w.insert(
+        RELATIVE_TABLE.into(),
+        SourceTensor {
+            shape: vec![BUCKETS, HEADS],
+            values: (0..BUCKETS * HEADS)
+                .map(|i| (((i * 13 + 19) % 31) as f32 - 15.) * 0.092)
+                .collect(),
+        },
+    );
+    for i in 0..layers {
+        let stem = format!("encoder.layers.{i}.attention.gru_rel_pos");
+        for (role, shape) in [
+            ("_linear.weight", vec![8, HIDDEN / HEADS]),
+            ("_linear.bias", vec![8]),
+            ("_const", vec![1, HEADS, 1, 1]),
+        ] {
+            w.insert(
+                format!("{stem}{role}"),
+                SourceTensor {
+                    values: (0..shape.iter().product())
+                        .map(|n| (((n * 17 + 3 + i * 19) % 31) as f32 - 15.) * 0.081)
+                        .collect(),
+                    shape,
+                },
+            );
+        }
     }
     w
 }
@@ -316,10 +372,59 @@ fn weight_normalized_position(
     position
 }
 
-fn scalar_attention_ffn(w: &Weights, x: Vec<Vec<f32>>, valid: usize, pre: bool) -> Vec<Vec<f32>> {
+fn scalar_attention_ffn(
+    w: &Weights,
+    mut x: Vec<Vec<f32>>,
+    valid: usize,
+    pre: bool,
+) -> Vec<Vec<f32>> {
+    let stem = |i| format!("encoder.layers.{i}");
+    let layers = (0..)
+        .take_while(|&i| w.contains_key(&format!("{}.layer_norm.weight", stem(i))))
+        .count();
+    let mix = w.get("layer_weights").map(|weights| {
+        let sum: f32 = weights.values.iter().map(|x| x.exp()).sum();
+        weights
+            .values
+            .iter()
+            .map(|x| x.exp() / sum)
+            .collect::<Vec<_>>()
+    });
+    let mut mixed = mix.as_ref().map(|mix| {
+        x.iter()
+            .map(|row| row.iter().map(|v| mix[0] * v).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    });
+    for i in 0..layers {
+        x = scalar_block(w, x, valid, pre, &stem(i));
+        if let (Some(mix), Some(y)) = (&mix, &mut mixed) {
+            for (a, b) in y.iter_mut().flatten().zip(x.iter().flatten()) {
+                *a += mix[i + 1] * b;
+            }
+        }
+    }
+    if let Some(y) = mixed {
+        y
+    } else if pre {
+        x.iter()
+            .map(|row| norm(w, "encoder.layer_norm", row, EPS))
+            .collect()
+    } else {
+        x
+    }
+}
+
+fn scalar_block(
+    w: &Weights,
+    x: Vec<Vec<f32>>,
+    valid: usize,
+    pre: bool,
+    stem: &str,
+) -> Vec<Vec<f32>> {
+    let relative = w.get(RELATIVE_TABLE);
     let attn_input = if pre {
         x.iter()
-            .map(|f| norm(w, &format!("{LAYER}.layer_norm"), f, EPS))
+            .map(|f| norm(w, &format!("{stem}.layer_norm"), f, EPS))
             .collect()
     } else {
         x.clone()
@@ -327,22 +432,44 @@ fn scalar_attention_ffn(w: &Weights, x: Vec<Vec<f32>>, valid: usize, pre: bool) 
     let project = |role: &str| -> Vec<Vec<f32>> {
         attn_input
             .iter()
-            .map(|f| linear(w, &format!("{LAYER}.attention.{role}_proj"), f))
+            .map(|f| linear(w, &format!("{stem}.attention.{role}_proj"), f))
             .collect()
     };
     let (q, k, v) = (project("q"), project("k"), project("v"));
     let head_width = HIDDEN / HEADS;
     x.iter()
         .zip(q)
-        .map(|(frame, query)| {
+        .enumerate()
+        .map(|(i, (frame, query))| {
             let mut attended = [0.; HIDDEN];
             for h in 0..HEADS {
                 let d = h * head_width;
+                let factor = relative.map(|_| {
+                    let parts = linear(
+                        w,
+                        &format!("{stem}.attention.gru_rel_pos_linear"),
+                        &attn_input[i][d..d + head_width],
+                    );
+                    let sigmoid = |x: f32| 1. / (1. + (-x).exp());
+                    let a = sigmoid(parts[..4].iter().sum());
+                    let b = sigmoid(parts[4..].iter().sum());
+                    let scale = w[&format!("{stem}.attention.gru_rel_pos_const")].values[h];
+                    2. + a * (b * scale - 1.)
+                });
                 let scores: Vec<_> = k[..valid]
                     .iter()
-                    .map(|key| {
-                        (d..d + head_width).map(|j| query[j] * key[j]).sum::<f32>()
-                            / (head_width as f32).sqrt()
+                    .enumerate()
+                    .map(|(j, key)| {
+                        if let (Some(relative), Some(factor)) = (relative, factor) {
+                            let scale = (head_width as f64).sqrt().recip() as f32;
+                            let dot: f32 = (d..d + head_width)
+                                .map(|k| (query[k] * scale) * key[k])
+                                .sum();
+                            dot + factor * relative.values[relative_bucket(i, j) * HEADS + h]
+                        } else {
+                            (d..d + head_width).map(|j| query[j] * key[j]).sum::<f32>()
+                                / (head_width as f32).sqrt()
+                        }
                     })
                     .collect();
                 let high = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -357,16 +484,16 @@ fn scalar_attention_ffn(w: &Weights, x: Vec<Vec<f32>>, valid: usize, pre: bool) 
                         / denominator;
                 }
             }
-            let attended = linear(w, &format!("{LAYER}.attention.out_proj"), &attended);
+            let attended = linear(w, &format!("{stem}.attention.out_proj"), &attended);
             let residual = super::add(frame, &attended);
             let input = if pre {
-                norm(w, &format!("{LAYER}.final_layer_norm"), &residual, EPS)
+                norm(w, &format!("{stem}.final_layer_norm"), &residual, EPS)
             } else {
-                norm(w, &format!("{LAYER}.layer_norm"), &residual, EPS)
+                norm(w, &format!("{stem}.layer_norm"), &residual, EPS)
             };
             let intermediate: Vec<_> = linear(
                 w,
-                &format!("{LAYER}.feed_forward.intermediate_dense"),
+                &format!("{stem}.feed_forward.intermediate_dense"),
                 &input,
             )
             .into_iter()
@@ -374,33 +501,36 @@ fn scalar_attention_ffn(w: &Weights, x: Vec<Vec<f32>>, valid: usize, pre: bool) 
             .collect();
             let output = linear(
                 w,
-                &format!("{LAYER}.feed_forward.output_dense"),
+                &format!("{stem}.feed_forward.output_dense"),
                 &intermediate,
             );
-            let block = if pre {
+            if pre {
                 super::add(&residual, &output)
             } else {
                 norm(
                     w,
-                    &format!("{LAYER}.final_layer_norm"),
+                    &format!("{stem}.final_layer_norm"),
                     &super::add(&input, &output),
                     EPS,
                 )
-            };
-            if let Some(weights) = w.get("layer_weights") {
-                let [a, b] = [weights.values[0].exp(), weights.values[1].exp()];
-                frame
-                    .iter()
-                    .zip(block)
-                    .map(|(initial, last)| initial * (a / (a + b)) + last * (b / (a + b)))
-                    .collect()
-            } else if pre {
-                norm(w, "encoder.layer_norm", &block, EPS)
-            } else {
-                block
             }
         })
         .collect()
+}
+
+fn relative_bucket(query: usize, key: usize) -> usize {
+    let half = BUCKETS / 2;
+    let exact = half / 2;
+    let distance = query.abs_diff(key);
+    let bucket = if distance < exact {
+        distance
+    } else {
+        let scaled = (distance as f32 / exact as f32).ln()
+            / (DISTANCE as f64 / exact as f64).ln() as f32
+            * (half - exact) as f32;
+        ((exact as f32 + scaled) as usize).min(half - 1)
+    };
+    usize::from(key > query) * half + bucket
 }
 
 fn write(root: &Path, weights: &Weights, cfg: &Value) {
@@ -568,6 +698,14 @@ fn waveform_classifiers_match_raw_tap_mixing_and_masked_mean() {
             false,
             false,
         ),
+        ("wavlm", "WavLMForSequenceClassification", true, true, true),
+        (
+            "wavlm",
+            "WavLMForAudioFrameClassification",
+            false,
+            false,
+            false,
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
         let mut cfg = config(true, 4, true);
@@ -581,6 +719,8 @@ fn waveform_classifiers_match_raw_tap_mixing_and_masked_mean() {
         cfg["problem_type"] = json!("single_label_classification");
         let mut w = if family == "data2vec-audio" {
             stacked_fixture(&mut cfg, 4, true)
+        } else if family == "wavlm" {
+            relative_fixture(&mut cfg, 1)
         } else {
             fixture(true, 4, true, false)
         };
@@ -783,6 +923,7 @@ fn waveform_ctc_logits_match_scalar_post_and_pre_norm_backbones() {
         ("wav2vec2", "Wav2Vec2ForCTC", false),
         ("hubert", "HubertForCTC", true),
         ("data2vec-audio", "Data2VecAudioForCTC", false),
+        ("wavlm", "WavLMForCTC", false),
     ] {
         let root = tempfile::tempdir().unwrap();
         let mut cfg = config(true, 4, true);
@@ -793,6 +934,8 @@ fn waveform_ctc_logits_match_scalar_post_and_pre_norm_backbones() {
         cfg["pad_token_id"] = json!(4);
         let mut w = if family == "data2vec-audio" {
             stacked_fixture(&mut cfg, 4, true)
+        } else if family == "wavlm" {
+            relative_fixture(&mut cfg, 1)
         } else {
             fixture(true, 4, true, false)
         };
@@ -908,6 +1051,131 @@ fn waveform_ctc_logits_match_scalar_post_and_pre_norm_backbones() {
             }
         }
     }
+}
+
+#[test]
+fn wavlm_features_preserve_signed_buckets_and_per_layer_gates_on_a_shared_table() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(true, 4, true);
+    cfg["model_type"] = json!("wavlm");
+    cfg["architectures"] = json!(["WavLMModel"]);
+    cfg["do_stable_layer_norm"] = json!(true);
+    let w = relative_fixture(&mut cfg, 2);
+    write(root.path(), &w, &cfg);
+    let imported = import_wavlm_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+        WaveformMask::RightPadded,
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let file = fs::read(root.path().join("model.safetensors")).unwrap();
+    let data = 8 + u64::from_le_bytes(file[..8].try_into().unwrap()) as usize;
+    let header: Value = serde_json::from_slice(&file[8..data]).unwrap();
+    for (name, tensor) in w
+        .iter()
+        .filter(|(name, _)| name.contains("gru_rel_pos") || *name == RELATIVE_TABLE)
+    {
+        let bound = imported.weights.named_initializer(name).unwrap();
+        let (_, offset, len) = imported
+            .weights
+            .external_mmap_provenance(bound.weight())
+            .unwrap();
+        assert_eq!(
+            (offset, len),
+            (
+                data + header[name]["data_offsets"][0].as_u64().unwrap() as usize,
+                tensor.values.len() * 4,
+            )
+        );
+    }
+    assert_eq!(imported.graph.opset_import(""), Some(29));
+    assert!(
+        imported
+            .graph
+            .nodes()
+            .values()
+            .all(|n| n.is_default_domain())
+    );
+    let samples = 49;
+    let valid_samples = [49, 37];
+    let wave: Vec<_> = (0..2 * samples)
+        .map(|i| (i as f32 * 0.21).cos() - (i as f32 * 0.071).sin() * 0.7)
+        .collect();
+    let expected: Vec<_> = wave
+        .chunks_exact(samples)
+        .zip(valid_samples)
+        .flat_map(|(row, valid)| {
+            let features = stem(&w, row, true);
+            encoder(
+                &w,
+                &features,
+                imported.geometry.frames(valid).unwrap(),
+                4,
+                false,
+                true,
+            )
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+        })
+        .collect();
+    let keep: Vec<i64> = valid_samples
+        .iter()
+        .flat_map(|&n| (0..samples).map(move |i| i64::from(i < n)))
+        .collect();
+    let input = Tensor::from_f32(&[2, samples], &wave).unwrap();
+    let mask = Tensor::from_i64(&[2, samples], &keep).unwrap();
+    let mut session = InferenceSession::builder()
+        .model_graph(imported.graph, imported.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let out = session
+        .run(&[("input_values", &input), ("attention_mask", &mask)])
+        .unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(
+        out[0].shape,
+        [2, imported.geometry.frames(samples).unwrap(), HIDDEN]
+    );
+    let actual = out[0].to_vec_f32();
+    assert_eq!(actual.len(), expected.len());
+    for (a, b) in actual.into_iter().zip(expected) {
+        assert!((a - b).abs() < 5e-4, "Native={a} scalar={b}");
+    }
+    let over_limit = 5 + 4 * (5793 - 1);
+    let input = Tensor::from_f32(&[1, over_limit], &vec![0.1; over_limit]).unwrap();
+    let mask = Tensor::from_i64(&[1, over_limit], &vec![1; over_limit]).unwrap();
+    let Err(err) = session.run(&[("input_values", &input), ("attention_mask", &mask)]) else {
+        panic!("one waveform with 5793 frames exceeds the two-head score budget");
+    };
+    assert!(
+        err.to_string()
+            .contains("check_relative_score_element_limit"),
+        "{err}"
+    );
+}
+
+#[test]
+fn wavlm_rejects_an_invalid_logarithmic_span() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(true, 4, true);
+    cfg["model_type"] = json!("wavlm");
+    cfg["architectures"] = json!(["WavLMModel"]);
+    let w = relative_fixture(&mut cfg, 1);
+    cfg["max_bucket_distance"] = json!(BUCKETS / 4);
+    write(root.path(), &w, &cfg);
+    let Err(err) = import_wavlm_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+        WaveformMask::Unmasked,
+    ) else {
+        panic!("must reject a zero logarithmic denominator");
+    };
+    assert!(format!("{err:#}").contains("max_bucket_distance"));
 }
 
 #[test]

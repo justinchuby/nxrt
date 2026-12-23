@@ -704,3 +704,6 @@ fn shared_grouped_page_reads() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[path = "replica/dispatch.rs"]
+mod dispatch;

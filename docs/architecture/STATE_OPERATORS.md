@@ -574,6 +574,67 @@ allocation requires a plugin certifying Host access and FP32 and INT32
 support. See the [Metal control](../validation/state-kv/README.md#paged-replica-on-metal)
 for the difference between binding writes and backend packing.
 
+### Run the reader before publication
+
+A caller that needs the device to compute the new context can give an
+unbound replica and a proven `KvRowRegion` to
+[`compile_rows`](../../crates/nxrt-engine/src/native_decode/paged_state/versions/replica/dispatch.rs).
+The engine appends each row to a private fork. It can then serve every
+reader from one frozen replica without computing CPU attention first.
+
+```text
+standard graph + feedback    experimental v1
+              └───────┬─────────┘
+                  KvRowRegion
+                      │   reserve expected versions
+                check every row and visibility
+                      │
+            private append per batch member
+                      │
+            bind one read-only replica
+                      │   release pool loan
+            run readers in graph output order
+                      ├── error → discard all candidates
+                      ▼
+            validated contexts + pending writes
+                      │
+            publish or drop each independent step
+```
+
+```rust
+let mut reader = replica.compile_rows(region, builder)?;
+let tickets = StateHandle::reserve_many(&[(&a, &va), (&b, &vb)])?;
+let inputs = tickets.into_iter().zip([feeds_a, feeds_b]).collect();
+let (steps, writes) = reader.stage(inputs)?;
+for step in steps {
+    if accept(step.contexts()) {
+        let committed = step.publish()?;
+        consume(committed);
+    }
+}
+```
+
+The builder selects placement for one private ONNX 29 graph. Its ordinary
+Gather, Reshape, Transpose and Attention operations can run on a tensor-only
+EP. Drift can fuse the reads. The pool geometry is local to this storage
+adapter. No physical port enters the source model or the state schema.
+Inspect `reader.graph()` for placement. This is an explicit tensor bridge,
+separate from the synchronous Rust EP row callback.
+
+The current contract covers one FP32 layer, one query position per
+lineage, a fixed batch size and independent output readers. Each reader
+receives its own Boolean visibility intersected with the live length.
+The runtime holds the tickets and private sequences until all synchronous
+reads return. A binding, capacity, append, dispatch or completion error
+releases the entire attempt. After staging returns, cancellation can still
+prevent publication for an individual lineage. Coupled model state must
+remain under one bundle. No async access may escape a call.
+
+`ReplicaWrites` measures the batch once. The result's `bytes_read` counts
+only Rust row callback reads and is zero on this path. Use provider
+diagnostics for input packing. Neither counter measures GPU bandwidth.
+See [validation](../validation/state-kv/README.md#tentative-row-dispatch).
+
 ### Independent paged chunks
 
 The scheduler may reorder requests and choose different proposal counts.

@@ -18,6 +18,7 @@ enum Fault {
     QueryWidth,
     MissingAppend,
     Duplicate,
+    SecondTensorRead,
 }
 
 struct Mock {
@@ -65,7 +66,11 @@ impl ExecutionProvider for Mock {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> EpResult<Box<dyn Kernel>> {
-        self.inner.get_kernel(op, shapes, opset)
+        let kernel = self.inner.get_kernel(op, shapes, opset)?;
+        if op.op_type == "Attention" && matches!(self.fault, Fault::SecondTensorRead) {
+            return Ok(Box::new(FailSecondRead(kernel, Default::default())));
+        }
+        Ok(kernel)
     }
     fn allocate(&self, size: usize, alignment: usize) -> EpResult<DeviceBuffer> {
         self.inner.allocate(size, alignment)
@@ -521,4 +526,29 @@ pub(super) fn fail_after_append(
         .map_err(anyhow::Error::msg)?
         .unwrap();
     Ok(StateProgram::select(proof, &[&ep])?.program.unwrap())
+}
+
+struct FailSecondRead(Box<dyn Kernel>, std::sync::atomic::AtomicUsize);
+
+impl Kernel for FailSecondRead {
+    fn execute(
+        &self,
+        inputs: &[nxrt_ep_api::TensorView<'_>],
+        outputs: &mut [nxrt_ep_api::TensorMut<'_>],
+    ) -> EpResult<()> {
+        if self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+            return Err(EpError::KernelFailed(
+                "injected second reader failure".into(),
+            ));
+        }
+        self.0.execute(inputs, outputs)
+    }
+}
+
+pub(super) fn fail_second_tensor_read() -> anyhow::Result<Arc<dyn ExecutionProvider>> {
+    Ok(Arc::new(Mock {
+        inner: CpuExecutionProvider::new()?,
+        fault: Fault::SecondTensorRead,
+        pause: None,
+    }))
 }

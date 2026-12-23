@@ -338,7 +338,7 @@ the number of columns and the page size. The mask hides unused rows.
 
 The pass requires whole partition compilation enabled, a static single
 query per head, FP32 pools, one shared INT32 table, immutable exact shapes
-and an optional FP32 mask. Any visible intermediate or unproven shape
+and an optional FP32 bias or Boolean visibility mask. Any visible intermediate or unproven shape
 preserves the source operators. Each call checks every index before
 dispatch. Negative indices use the ordinary Gather normalization rule.
 
@@ -431,3 +431,37 @@ for mode in 0 default 1; do
         --ignored --exact replica::shared_grouped_page_reads --nocapture || break
 done
 ```
+
+
+### Tentative row dispatch
+
+[The integration test](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch.rs)
+starts two histories from a shared 16-row CPU prefix. A new session
+appends to each private fork and executes two readers on the same
+tentative replica. One reader has a different visibility mask for each
+lineage. The other reads every live row. The caller cancels one ticket,
+publishes the other, then reverses the order for the next step. Compare
+all contexts with direct CPU row dispatch to absolute tolerance 0.00003
+for both standard ONNX with feedback and explicit v1. Check exported tail
+rows per head after all sessions and handles have gone away.
+
+On the M5 Ultra setup above there were eight reads per setting across
+both source encodings. Each default or strict Metal read ran one
+five-input graph with three shader nodes and 320 repacked bytes. The
+disabled-partition control ran three graphs with 2,912 repacked bytes
+per read. The two batch binds per encoding copied 720 and 120 live KV
+bytes respectively, independent of reader count. The boolean visibility
+port is widened to INT32 for the indexed shaders. This fixture uses
+synchronous Host staging and reports neither cold-start latency nor
+device memory bandwidth.
+
+The CPU failure test injects a kernel error on the second read. Both
+reserved versions and the live page count must match the pre-call state.
+Retry uses different values to catch stale replica slots. Other tests
+reject a foreign writer, missing feeds, pre-cancellation and insufficient
+replica capacity. The injected backend failure is a CPU mock.
+
+Use the same Metal setup and three partition settings as above, with
+`replica::dispatch::metal_runs_all_readers_before_publication` as the
+exact test name. The local debug plugin for this run was
+`9a48c5983b067874e2d78c6c937d1fd8c76d88ffbac8124f830a4bc3dbc86197`.
