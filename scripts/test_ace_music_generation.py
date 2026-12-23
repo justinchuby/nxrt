@@ -102,6 +102,40 @@ class CodePolicyTest(FloatWorkflowTest):
             with self.assertRaisesRegex(ValueError, "seeds"):
                 bench.load_cases(dict(suite, samples=[rows[0], dict(rows[1], seed=10)]), texts)
 
+    def test_component_routes_reach_resident_runner_and_benchmark_report(self):
+        import hashlib
+        import json
+        from unittest.mock import patch
+        import benchmark_ace_music as bench
+        import run_ace_music_planned as runner
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            routes = root / "trusted routes.json"
+            routes.write_text('{"components":{"decoder":{"provider":"test","library":"test.so"}}}')
+            argv = [str(root), str(routes), str(routes), str(root), "--component-plugins", str(routes)]
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                bench.parse_args(argv + ["--mapped-plugin", "test", "test.so"])
+            args = bench.parse_args(argv)
+            (root / "lm_tokenizer.json").touch()
+            inputs = {"package.solver_evaluations": {"default": 15},
+                      "package.sequence_capacity": {"default": 24576}}
+            pipeline = {"workflow": {"inputs": inputs, "components": {}},
+                        "additional_workflows": dict.fromkeys(
+                            ("plan", "abc", "sample_codes", "sample_until_stop", "render_audio"), {})}
+            (root / "planned.yaml").write_text(json.dumps({"pipeline": pipeline}))
+            with patch.object(bench, "load_cases", return_value=[]), \
+                 patch.object(runner, "Tokenizer"), patch.object(runner.subprocess, "Popen") as popen:
+                popen.return_value.__enter__.return_value.returncode = 0
+                bench.run(args)
+            self.assertEqual(popen.call_args.args[0], [
+                args.runner, "--variant", "planned", "--component-plugins", routes, root.resolve(), "-",
+            ])
+            report = json.loads((root / "results.json").read_text())
+            self.assertEqual(report["provider"], "component_plugins")
+            self.assertEqual(report["component_plugins"], str(routes.resolve()))
+            self.assertEqual(report["component_plugins_sha256"], hashlib.sha256(routes.read_bytes()).hexdigest())
+
     def test_benchmark_retains_completed_songs_on_failure(self):
         from contextlib import nullcontext
         import json

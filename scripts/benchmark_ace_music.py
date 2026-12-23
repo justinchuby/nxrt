@@ -14,7 +14,7 @@ import numpy as np
 import onnx
 import yaml
 
-from run_ace_music_planned import music_prompt_digest, session
+from run_ace_music_planned import add_plugin_arguments, music_prompt_digest, session
 
 
 # The published suite-v2 digest covers all ten input texts, seeds and their order.
@@ -162,6 +162,11 @@ def run(args):
         "samples": [], "status": "running",
     }
 
+    if args.component_plugins is not None:
+        routes = args.component_plugins
+        report.update(provider="component_plugins", component_plugins=str(routes.resolve()),
+                      component_plugins_sha256=hashlib.sha256(routes.read_bytes()).hexdigest())
+
     def save():
         report["summary"] = summarize(report["samples"])
         temporary = results.with_suffix(".tmp")
@@ -196,7 +201,7 @@ def parse_args(argv=None):
     parser.add_argument("suite", type=Path)
     parser.add_argument("examples", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--mapped-plugin", nargs=2, metavar=("PROVIDER", "LIBRARY"))
+    add_plugin_arguments(parser)
     duration = parser.add_mutually_exclusive_group()
     duration.add_argument("--until-stop", action="store_true", default=True,
                           help="Use the reference model-selected song length (default)")
