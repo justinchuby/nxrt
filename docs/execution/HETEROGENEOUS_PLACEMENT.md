@@ -306,6 +306,12 @@ selection leaves gaps, a bounded search tries its alternative whole offers
 for the remaining nodes without changing earlier assignments. A candidate
 that exposes a symbolic boundary or violates shape relations is skipped.
 This also applies when completing automatic Device offers with a Host fallback.
+When automatic or ordered Host discovery uses only Host compilers and
+greedy placement is incomplete, a bounded retry can keep a contribution from
+the earliest retained provider using its other offers. It asks later
+providers for unseeded offers rather than reusing claims issued around the
+discarded prefix. It does not prepare a fallback again or change a complete
+greedy cover.
 A fully compiled Host cover may keep a
 symbolic or data-dependent tensor inside a region. Its shape relations must
 stay private to that region. Graph I/O and region ports still need fixed

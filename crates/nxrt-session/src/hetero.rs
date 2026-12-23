@@ -2837,6 +2837,144 @@ struct HostOfferDiscovery<'a> {
     mode: HostOfferMode,
 }
 
+struct HostRecoveryBatch<'a> {
+    slot: &'a ProviderPlacement,
+    unseeded_offers: Option<Vec<SourceRegionClaim>>,
+}
+
+fn recover_priority_host_cover(
+    graph: &Graph,
+    view: &OrtGraphView<'_, '_>,
+    shape_cuts: &HostShapeCuts<'_>,
+    discovery: &HostOfferDiscovery<'_>,
+    batches: &mut [HostRecoveryBatch<'_>],
+    greedy: &[Partition],
+) -> Result<Option<Vec<Partition>>> {
+    let Some(earliest) = greedy.first().map(|region| region.ep) else {
+        return Ok(None);
+    };
+    let Some(first) = batches.iter().find(|batch| batch.slot.ep == earliest) else {
+        return Ok(None);
+    };
+    if batches.len() < 2 || first.slot.provider.requires_exclusive_graph_claim() {
+        return Ok(None);
+    }
+    let greedy_offers: HashSet<_> = greedy
+        .iter()
+        .filter_map(|region| match &region.execution {
+            PartitionExecution::CompiledHost(offer) if region.ep == earliest => Some((
+                offer.claim.node_ids.as_slice(),
+                offer.claim.input_values.as_slice(),
+                offer.claim.output_values.as_slice(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let has_alternate = first.unseeded_offers.iter().flatten().any(|claim| {
+        !greedy_offers.contains(&(
+            claim.node_ids.as_slice(),
+            claim.input_values.as_slice(),
+            claim.output_values.as_slice(),
+        )) && view.closed_source_ports(claim)
+            && shape_cuts.validate(claim).is_ok()
+    });
+    if !has_alternate {
+        return Ok(None);
+    }
+
+    // Drop the provisional cuts before asking for independent offers. A
+    // provider's residual offer is not authority for a different retained set.
+    for batch in batches.iter_mut() {
+        if batch.unseeded_offers.is_some() || batch.slot.provider.requires_exclusive_graph_claim() {
+            continue;
+        }
+        let compiler = require_host_region_compiler(batch.slot)?;
+        let mut claims = SourceRegionClaim::query(
+            batch.slot.provider.as_ref(),
+            graph,
+            discovery.initializers,
+            discovery.model_path,
+        )?;
+        if matches!(discovery.mode, HostOfferMode::Automatic) {
+            claims.retain(|offer| compiler.prefers_automatic_host_offer(graph, offer));
+        }
+        batch.unseeded_offers = Some(claims);
+    }
+    let offers: Vec<_> = batches
+        .iter()
+        .filter(|batch| !batch.slot.provider.requires_exclusive_graph_claim())
+        .flat_map(|batch| {
+            batch
+                .unseeded_offers
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter(|claim| {
+                    (batch.slot.ep == earliest || claim.node_ids.len() < graph.num_nodes())
+                        && view.closed_source_ports(claim)
+                        && shape_cuts.validate(claim).is_ok()
+                })
+                .map(|claim| (batch.slot, claim))
+        })
+        .collect();
+    let mut by_node = HashMap::<_, Vec<_>>::new();
+    for offer in &offers {
+        for &id in &offer.1.node_ids {
+            by_node.entry(id).or_default().push(offer);
+        }
+    }
+    if by_node.len() != graph.num_nodes() {
+        return Ok(None);
+    }
+
+    let mut nodes = graph.topological_order()?;
+    // Solve the constrained gaps before spending trials on flexible cuts.
+    // Equal choice counts keep source order; the final DAG sets execution order.
+    nodes.sort_by_key(|node| by_node[node].len());
+    let mut recovered = None;
+    let limit_reached = visit_disjoint_covers(
+        &nodes,
+        &by_node,
+        |offer| &offer.1.node_ids,
+        |_, _| true,
+        |selected| {
+            if !selected.iter().any(|offer| offer.0.ep == earliest)
+                || !view.source_regions_are_schedulable(
+                    selected.iter().map(|offer| offer.1.node_ids.as_slice()),
+                )
+            {
+                return Ok(true);
+            }
+            let regions: Vec<_> = selected
+                .iter()
+                .map(|(slot, claim)| compiled_host_partition(slot, (*claim).clone(), None))
+                .collect();
+            match validate_host_cover_shapes(graph, regions.iter()) {
+                Ok(()) => {}
+                Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
+                    tracing::trace!(%placement_summary, "declining a recovered Host cover");
+                    return Ok(true);
+                }
+                Err(error) => return Err(error),
+            }
+            tracing::debug!(
+                region_count = regions.len(),
+                ?earliest,
+                "recovered a priority Host cover"
+            );
+            recovered = Some(regions);
+            Ok(false)
+        },
+    )?;
+    if limit_reached {
+        tracing::debug!(
+            source_nodes = nodes.len(),
+            "Host priority recovery reached its trial limit"
+        );
+    }
+    Ok(recovered)
+}
+
 fn select_priority_regions<'a>(
     graph: &Graph,
     cache: &GraphViewCache,
@@ -2851,6 +2989,11 @@ fn select_priority_regions<'a>(
     covered.extend(regions.iter().flat_map(|part| part.nodes.iter().copied()));
     let mut declines: HashMap<NodeId, Vec<(&str, Cow<'static, str>)>> = HashMap::new();
     let shape_cuts = std::cell::OnceCell::new();
+    let mut recovery_batches = (regions.is_empty()
+        && host_discovery
+            .as_ref()
+            .is_some_and(|discovery| !matches!(discovery.mode, HostOfferMode::All)))
+    .then(Vec::new);
     for (index, slot) in providers.iter().enumerate() {
         if covered.len() == graph.num_nodes() {
             break;
@@ -2881,6 +3024,7 @@ fn select_priority_regions<'a>(
                 .iter()
                 .map(|region| region.nodes.as_slice())
                 .collect();
+            let unseeded = retained.is_empty();
             let mut offers = SourceRegionClaim::query_with_retained_regions(
                 slot.provider.as_ref(),
                 graph,
@@ -2933,6 +3077,14 @@ fn select_priority_regions<'a>(
                 }
                 regions.push(compiled_host_partition(slot, offer.clone(), None));
             }
+            if covered.len() < graph.num_nodes()
+                && let Some(batches) = &mut recovery_batches
+            {
+                batches.push(HostRecoveryBatch {
+                    slot,
+                    unseeded_offers: unseeded.then_some(offers),
+                });
+            }
             for id in graph.nodes().keys().filter(|id| !covered.contains(id)) {
                 declines.entry(id).or_default().push((
                     slot.provider.name(),
@@ -2941,6 +3093,7 @@ fn select_priority_regions<'a>(
             }
             continue;
         }
+        recovery_batches = None;
         let offers = offer_view.offer_native_leaf_regions(
             slot.provider.as_ref(),
             regions.iter().map(|region| region.nodes.as_slice()),
@@ -2967,6 +3120,18 @@ fn select_priority_regions<'a>(
     if covered.len() != graph.num_nodes()
         && let Some((id, node)) = graph.nodes().iter().find(|(id, _)| !covered.contains(id))
     {
+        if let (Some(mut batches), Some(discovery)) = (recovery_batches, host_discovery.as_ref())
+            && let Some(recovered) = recover_priority_host_cover(
+                graph,
+                &offer_view,
+                shape_cuts.get_or_init(|| HostShapeCuts::new(graph)),
+                discovery,
+                &mut batches,
+                &regions,
+            )?
+        {
+            return Ok(PriorityRegionSelection::Cover(recovered));
+        }
         let reasons = declines.remove(&id).ok_or_else(|| {
             SessionError::Internal(format!(
                 "source node #{} has neither a selected native region nor a leaf decline",
