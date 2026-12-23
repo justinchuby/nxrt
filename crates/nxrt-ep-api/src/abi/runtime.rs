@@ -36,25 +36,43 @@ pub(super) struct PluginRuntime {
 unsafe impl Send for PluginRuntime {}
 unsafe impl Sync for PluginRuntime {}
 
+#[derive(PartialEq, Eq)]
+enum PluginLoadPurpose {
+    Ordinary,
+    DeviceBatch,
+    DeviceProposals,
+}
+
 impl PluginRuntime {
     pub(super) fn load_from_library(
         library: &super::PluginLibrary,
         registration_name: Option<&CStr>,
     ) -> Result<Self> {
-        Self::load(library, registration_name, false)
+        Self::load(library, registration_name, PluginLoadPurpose::Ordinary)
     }
 
     pub(super) fn load_for_device_batch(
         library: &super::PluginLibrary,
         registration_name: Option<&CStr>,
     ) -> Result<Self> {
-        Self::load(library, registration_name, true)
+        Self::load(library, registration_name, PluginLoadPurpose::DeviceBatch)
+    }
+
+    pub(super) fn load_for_device_proposals(
+        library: &super::PluginLibrary,
+        registration_name: Option<&CStr>,
+    ) -> Result<Self> {
+        Self::load(
+            library,
+            registration_name,
+            PluginLoadPurpose::DeviceProposals,
+        )
     }
 
     fn load(
         library: &super::PluginLibrary,
         registration_name: Option<&CStr>,
-        require_compile_rollback: bool,
+        purpose: PluginLoadPurpose,
     ) -> Result<Self> {
         let library_path = &library.path;
         let mut runtime = Self::create_factory(library, registration_name)?;
@@ -114,6 +132,10 @@ impl PluginRuntime {
             .with_native_marker(
                 super::NATIVE_COMPILE_ONLY,
                 library.governed_device.is_some(),
+            )
+            .with_native_marker(
+                super::DEVICE_REGION_PROPOSALS_ONLY,
+                purpose == PluginLoadPurpose::DeviceProposals && library.governed_device.is_some(),
             );
         // SAFETY: the aligned arrays, immutable options and EP out-pointer
         // remain live for this synchronous CreateEp call.
@@ -153,7 +175,9 @@ impl PluginRuntime {
             });
         }
         runtime.ep = ep;
-        if require_compile_rollback && unsafe { (*ep).ReleaseNodeComputeInfos }.is_none() {
+        if purpose == PluginLoadPurpose::DeviceBatch
+            && unsafe { (*ep).ReleaseNodeComputeInfos }.is_none()
+        {
             return Err(runtime.load_error(
                 "selected Device regions require ReleaseNodeComputeInfos for rollback; use a plugin that releases compiled groups",
             ));

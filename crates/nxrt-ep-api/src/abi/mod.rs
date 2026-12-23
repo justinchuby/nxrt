@@ -48,7 +48,9 @@ pub use native_spec::{
     PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
 };
 pub use session_options::PluginSessionOptions;
-pub use session_options::{NATIVE_COMPILE_ONLY, STAGED_DEVICE_PARTITIONS};
+pub use session_options::{
+    DEVICE_REGION_PROPOSALS_ONLY, NATIVE_COMPILE_ONLY, STAGED_DEVICE_PARTITIONS,
+};
 
 /// Native-only factory export. On failure return a host status and leave the
 /// output null; on success return one factory with a `ReleaseEpFactory` export.
@@ -958,6 +960,116 @@ pub enum StrictDeviceRegionDiscovery {
     Declined(EpError),
 }
 
+/// Cold, capability-only probes on one strict Device registration. A raw
+/// proposal still needs complete-claim verification on its isolated source.
+pub struct StrictDeviceProbe {
+    runtime: PluginRuntime,
+    geometry: PluginDeviceGeometry,
+    _thread_local: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl StrictDeviceProbe {
+    pub fn open(
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
+        geometry: PluginDeviceGeometry,
+    ) -> Result<Self> {
+        Self::validate_profile(library)?;
+        Ok(Self {
+            runtime: PluginRuntime::load_from_library(library, registration_name)?,
+            geometry,
+            _thread_local: std::marker::PhantomData,
+        })
+    }
+
+    /// Ask for candidate regions without the normal whole-graph publication
+    /// gate. This query-only registration is never passed to Compile.
+    pub fn source_candidates(
+        graph: &Graph,
+        resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
+    ) -> Result<Vec<SubgraphClaim>> {
+        Self::validate_profile(library)?;
+        let mut probe = Self {
+            runtime: PluginRuntime::load_for_device_proposals(library, registration_name)?,
+            geometry: PluginDeviceGeometry::Static,
+            _thread_local: std::marker::PhantomData,
+        };
+        probe.candidates(graph, resolver, model_path, resource_domain)
+    }
+
+    fn validate_profile(library: &PluginLibrary) -> Result<()> {
+        if library.execution != PluginExecution::StrictDevice {
+            return Err(device::kernel_error(
+                "strict Device discovery requires a strict Device plugin registration; select that profile before requesting a closed Device offer",
+            ));
+        }
+        Ok(())
+    }
+
+    fn support(
+        &mut self,
+        graph: &Graph,
+        resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
+    ) -> Result<HostSupportInfo> {
+        let host =
+            HostGraph::new_with_model_path(graph, resource_domain.cloned(), resolver, model_path)
+                .map_err(|reason| EpError::EpLoadFailed {
+                path: self.runtime.path.clone(),
+                reason,
+            })?;
+        let mut support = query_plugin_support(&self.runtime, &host)?;
+        support.exclude_runtime_artifacts(graph)?;
+        Ok(support)
+    }
+
+    /// Ask for source proposals without treating them as executable regions.
+    fn candidates(
+        &mut self,
+        graph: &Graph,
+        resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
+    ) -> Result<Vec<SubgraphClaim>> {
+        Ok(self
+            .support(graph, resolver, model_path, resource_domain)?
+            .into_claims(graph, EpId(0)))
+    }
+
+    /// Prove this complete region can be offered at the configured geometry.
+    pub fn confirm(
+        &mut self,
+        graph: &Graph,
+        resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
+    ) -> Result<StrictDeviceRegionDiscovery> {
+        if let Err(reason) = device::DeviceContract::for_geometry(graph, self.geometry) {
+            return Ok(StrictDeviceRegionDiscovery::Declined(reason));
+        }
+        self.confirm_geometry_checked(graph, resolver, model_path, resource_domain)
+    }
+
+    fn confirm_geometry_checked(
+        &mut self,
+        graph: &Graph,
+        resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
+    ) -> Result<StrictDeviceRegionDiscovery> {
+        let support = self.support(graph, resolver, model_path, resource_domain)?;
+        Ok(match strict_device_claim(graph, support) {
+            Ok(claim) => StrictDeviceRegionDiscovery::Complete(claim),
+            Err(reason) => StrictDeviceRegionDiscovery::Declined(reason),
+        })
+    }
+}
+
 type HostClaimSelector<'a> = dyn FnMut(&[SubgraphClaim], &mut [bool]) + 'a;
 
 /// One unpublished Compile callback. `PluginRuntime` owns its compute infos
@@ -1097,31 +1209,16 @@ impl PluginExecutionPlan {
         model_path: Option<&Path>,
         resource_domain: Option<&crate::resources::ResourceDomain>,
     ) -> Result<StrictDeviceRegionDiscovery> {
-        if library.execution != PluginExecution::StrictDevice {
-            return Err(device::kernel_error(
-                "strict Device discovery requires a strict Device plugin registration; select that profile before requesting a closed Device offer",
-            ));
-        }
+        StrictDeviceProbe::validate_profile(library)?;
         if let Err(reason) = device::DeviceContract::for_geometry(graph, geometry) {
             return Ok(StrictDeviceRegionDiscovery::Declined(reason));
         }
-        let runtime = PluginRuntime::load_from_library(library, registration_name)?;
-        let host = HostGraph::new_with_model_path(
+        StrictDeviceProbe::open(library, registration_name, geometry)?.confirm_geometry_checked(
             graph,
-            resource_domain.cloned(),
             initializer_resolver,
             model_path,
+            resource_domain,
         )
-        .map_err(|reason| EpError::EpLoadFailed {
-            path: library.path.clone(),
-            reason,
-        })?;
-        let mut support = query_plugin_support(&runtime, &host)?;
-        support.exclude_runtime_artifacts(graph)?;
-        Ok(match strict_device_claim(graph, support) {
-            Ok(claim) => StrictDeviceRegionDiscovery::Complete(claim),
-            Err(reason) => StrictDeviceRegionDiscovery::Declined(reason),
-        })
     }
 
     /// Load `library_path`, run capability discovery, compile the selected fused

@@ -317,6 +317,7 @@ pub struct ExportedEp {
     pub(crate) device_initializer_ownership: crate::factory::DeviceInitializerOwnership,
     pub(crate) device_initializer_rewrites: bool,
     pub(crate) staged_device_partitions: bool,
+    pub(crate) device_region_proposals_only: bool,
 }
 
 /// Owns an `OrtKernelRegistry*` allocated via ORT's EP API.
@@ -489,6 +490,7 @@ impl ExportedEp {
             device_initializer_rewrites: false,
             inventories_node_run_state: false,
             staged_device_partitions: false,
+            device_region_proposals_only: false,
         }
     }
 }
@@ -588,7 +590,10 @@ fn ep_get_capability_inner(
     let owns_initializers = exported.device_initializer_ownership
         != crate::factory::DeviceInitializerOwnership::None
         && !reader.constant_initializer_names().is_empty();
-    let strict_initializers = if owns_initializers && !exported.staged_device_partitions {
+    let strict_initializers = if owns_initializers
+        && !exported.staged_device_partitions
+        && !exported.device_region_proposals_only
+    {
         let Some(initializers) = reader.ownable_partition_initializers() else {
             return ok_status();
         };
@@ -649,7 +654,7 @@ fn ep_get_capability_inner(
     let exclusions = exported.operator_exclusions;
     // A closed rewrite can own source operators that are not independently
     // executable. Keep the existing Device profile and boundary gates.
-    let lowered_device = if owns_initializers {
+    let lowered_device = if owns_initializers || exported.device_region_proposals_only {
         false
     } else {
         match exported.lower_device_region(ir_graph, &[]) {
@@ -657,7 +662,9 @@ fn ep_get_capability_inner(
             Err(reason) => return fail_status(&format!("GetCapability: Device region: {reason}")),
         }
     };
-    let rewritten = if lowered_device {
+    let rewritten = if exported.device_region_proposals_only {
+        None
+    } else if lowered_device {
         match crate::compile_optimizer::whole_graph_claim(ir_graph) {
             Ok(claim) => claim,
             Err(reason) => return fail_status(&format!("GetCapability: Device region: {reason}")),
@@ -908,6 +915,7 @@ fn ep_get_capability_inner(
                 // Only Native's compile-only path receives a verified function
                 // tag. Replay the same check in Compile before uploading weights.
                 if exported.inventories_node_run_state
+                    && !exported.device_region_proposals_only
                     && let Some(check) =
                         verified_owned_packed_call(node, ir_graph, &strict_initializers)
                 {
@@ -939,6 +947,7 @@ fn ep_get_capability_inner(
     };
     if owns_initializers
         && !exported.staged_device_partitions
+        && !exported.device_region_proposals_only
         && (claims.len() != 1 || claims[0].node_ids.len() != ir_graph.nodes().len())
     {
         return ok_status();
@@ -970,7 +979,11 @@ fn ep_get_capability_inner(
     // partition, not specifically by `com.microsoft` nodes — which is why the
     // gate is expressed as "whole-graph-or-nothing for GPU EPs" rather than
     // "don't advertise com.microsoft".
-    if is_gpu_ep && !exported.staged_device_partitions && !partial_gpu_claim_enabled() {
+    if is_gpu_ep
+        && !exported.staged_device_partitions
+        && !exported.device_region_proposals_only
+        && !partial_gpu_claim_enabled()
+    {
         let total_nodes = view.nodes().count();
         // Convex claims are disjoint, so summing lengths counts each claimed
         // node once.
@@ -1009,8 +1022,11 @@ fn ep_get_capability_inner(
 
     // Map our NodeId claims back to ORT node pointers.
     for claim in &claims {
-        let owns_claim_initializers = if exported.staged_device_partitions && owns_initializers {
-            match reader.staged_claim_initializer_ownership(claim) {
+        let owns_claim_initializers = if (exported.staged_device_partitions
+            || exported.device_region_proposals_only)
+            && owns_initializers
+        {
+            match reader.claim_initializer_ownership(claim) {
                 Some(owned) => owned,
                 None => continue,
             }
@@ -1496,6 +1512,11 @@ fn ep_compile_inner(
     }
 
     let exported = unsafe { &*(ep.cast::<ExportedEp>()) };
+    if exported.device_region_proposals_only {
+        return fail_status(
+            "Compile: this EP is for Device source proposals only; confirm and compile a selected region on an ordinary strict Device registration",
+        );
+    }
 
     // Capture the device staging context once (#982). `Some` only for a device
     // EP: it lets each subgraph's `Compute` upload host-resident boundary inputs

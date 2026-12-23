@@ -8,8 +8,8 @@ use nxrt_ep_api::abi::plugin_shape_graph;
 use nxrt_ep_api::abi::{
     NativePluginProfile, NativePluginSpec, PLUGIN_FUSED_DOMAIN, PLUGIN_FUSED_OP,
     PluginDeviceGeometry, PluginLibrary, PluginOutputDisposition, PluginPartitionArtifact,
-    PreparedDeviceInvocation, StrictDeviceRegionDiscovery, is_plugin_fused_node as is_plugin_fused,
-    shared_tensor::PluginSharedTensorAllocator,
+    PreparedDeviceInvocation, StrictDeviceProbe, StrictDeviceRegionDiscovery,
+    is_plugin_fused_node as is_plugin_fused, shared_tensor::PluginSharedTensorAllocator,
 };
 use nxrt_ep_api::{
     CaptureRegionShapeStatus, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence,
@@ -374,6 +374,157 @@ impl PluginExecutionProvider {
         self.discover_strict_device_regions(graph, initializers, None, retained, true)
     }
 
+    pub(crate) fn automatic_device_offers<'a>(
+        &'a self,
+        graph: &'a Graph,
+        initializers: &'a dyn InitializerResolver,
+    ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
+        use nxrt_ep_api::abi::{OrtGraphView, SubgraphClaim};
+        let NativePluginProfile::StrictDevice { geometry, .. } = self.spec().profile() else {
+            return Err(EpError::KernelFailed(format!(
+                "provider '{}' needs a strict Device registration to discover mixed offers",
+                self.name(),
+            )));
+        };
+        let cache = nxrt_ir::GraphViewCache::build(graph)?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let partition = OrtGraphView::new(&view);
+        let (spec, library) = self
+            .identity
+            .effective_configuration(self.ep_context_override.as_ref())?;
+        let matcher = self
+            .function_matcher
+            .get_or_init(|| self.identity.function_matcher());
+        let projection = verified_plugin_projection(Cow::Borrowed(graph), matcher.as_ref());
+        let domain = self.cpu.resource_domain();
+        let mut probe = StrictDeviceProbe::open(&library, spec.registration(), *geometry)?;
+        let offer = |region: &Graph, claim, runtime_inputs, whole_source| StrictDeviceRegionOffer {
+            provider: self,
+            source: graph,
+            whole_source,
+            claim,
+            runtime_inputs,
+            verification: changed_plugin_verification(graph, region),
+            initializers,
+            model_path: None,
+            geometry: *geometry,
+        };
+
+        if let StrictDeviceRegionDiscovery::Complete(claim) =
+            probe.confirm(&projection, Some(initializers), None, domain)?
+        {
+            let runtime_inputs = claim.input_values.clone();
+            let members: Vec<_> = view.nodes().collect();
+            let source = SourceRegionClaim::from_membership(&view, &members, |_| true);
+            let mut claim = SourceRegionClaim::from(claim);
+            claim.input_values.extend(
+                source
+                    .input_values
+                    .into_iter()
+                    .filter(|&id| graph.is_initializer(id)),
+            );
+            return Ok(vec![offer(&projection, claim, runtime_inputs, true)]);
+        }
+
+        let candidates = StrictDeviceProbe::source_candidates(
+            &projection,
+            Some(initializers),
+            &library,
+            spec.registration(),
+            None,
+            domain,
+        )?;
+        // Isolating a proposal currently clones source arenas; bound this
+        // optional search rather than probing every leaf of a large miss.
+        let mut remaining_probes = 64;
+        let mut confirm = |candidate: &SubgraphClaim| -> nxrt_ep_api::Result<_> {
+            if remaining_probes == 0 {
+                return Ok(None);
+            }
+            remaining_probes -= 1;
+            let claim = SourceRegionClaim::from(candidate.clone());
+            if !partition.exact_source_ports(&claim) {
+                return Err(EpError::KernelFailed(format!(
+                    "provider '{}' proposed an inexact source boundary for Device nodes {:?}; correct the capability callback before selecting this cover",
+                    self.name(),
+                    claim.node_ids,
+                )));
+            }
+            let region = isolate_strict_device_region(&projection, &claim)?;
+            match probe.confirm(&region, Some(initializers), None, domain)? {
+                StrictDeviceRegionDiscovery::Complete(accepted) => {
+                    Ok(Some(offer(&region, claim, accepted.input_values, false)))
+                }
+                StrictDeviceRegionDiscovery::Declined(reason) => {
+                    tracing::trace!(provider = self.name(), nodes = ?claim.node_ids, %reason, "declining Device placement candidate");
+                    Ok(None)
+                }
+            }
+        };
+        let mut claims = Vec::new();
+        let mut offers = Vec::new();
+        let mut members = std::collections::HashMap::new();
+        for candidate in candidates {
+            if candidate.node_ids.iter().any(|id| members.contains_key(id)) {
+                continue;
+            }
+            if let Some(offer) = confirm(&candidate)? {
+                members.extend(candidate.node_ids.iter().map(|&id| (id, offers.len())));
+                claims.push(candidate);
+                offers.push(Some(offer));
+            }
+        }
+        for index in view.nodes() {
+            let id = view.node_id(index);
+            if members.contains_key(&id) {
+                continue;
+            }
+            // A legacy singleton can lower to work the ordinary registry
+            // never claimed in source coordinates.
+            let singleton =
+                SourceRegionClaim::from_membership(&view, &[index], |node| node == index);
+            let candidate = SubgraphClaim {
+                ep_id: nxrt_ep_api::EpId(0),
+                node_ids: singleton.node_ids,
+                input_values: singleton.input_values,
+                output_values: singleton.output_values,
+                meta_def: None,
+            };
+            if let Some(offer) = confirm(&candidate)? {
+                members.insert(id, offers.len());
+                claims.push(candidate);
+                offers.push(Some(offer));
+            }
+        }
+        if claims.is_empty() {
+            return Ok(Vec::new());
+        }
+        let coalesced = partition.coalesce_claims(&claims).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "provider '{}' returned Device offers that do not form an acyclic cover; correct the capability callback",
+                self.name(),
+            ))
+        })?;
+        let mut result = Vec::with_capacity(coalesced.len());
+        for candidate in coalesced {
+            let mut components: Vec<_> = candidate.node_ids.iter().map(|id| members[id]).collect();
+            components.sort_unstable();
+            components.dedup();
+            if components.len() > 1
+                && let Some(offer) = confirm(&candidate)?
+            {
+                result.push(offer);
+            } else {
+                result.extend(components.into_iter().map(|index| {
+                    offers[index]
+                        .take()
+                        .expect("coalescing does not split source claims")
+                }));
+            }
+        }
+        Ok(result)
+    }
+
     fn discover_strict_device_regions<'a>(
         &'a self,
         graph: &'a Graph,
@@ -437,14 +588,7 @@ impl PluginExecutionProvider {
             whole_source,
             claim,
             runtime_inputs,
-            verification: region
-                .nodes()
-                .iter()
-                .filter_map(|(id, node)| {
-                    let tag = node.verified_function_specialization();
-                    (graph.node(id).verified_function_specialization() != tag).then_some((id, tag))
-                })
-                .collect(),
+            verification: changed_plugin_verification(graph, region),
             initializers,
             model_path: model_path.clone(),
             geometry: *geometry,
@@ -1492,6 +1636,20 @@ fn uncovered_exclusive_nodes<'a>(
 
 fn has_model_function_catalog(graph: &Graph) -> bool {
     !graph.model_functions.is_empty() || graph.subgraphs().values().any(has_model_function_catalog)
+}
+
+fn changed_plugin_verification(
+    source: &Graph,
+    region: &Graph,
+) -> Vec<(NodeId, Option<std::num::NonZeroU8>)> {
+    region
+        .nodes()
+        .iter()
+        .filter_map(|(id, node)| {
+            let tag = node.verified_function_specialization();
+            (source.node(id).verified_function_specialization() != tag).then_some((id, tag))
+        })
+        .collect()
 }
 
 fn verified_plugin_projection<'graph>(

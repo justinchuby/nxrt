@@ -102,6 +102,16 @@ fn discovered_rocm_plugin_executes_matmul_with_resident_reuse()
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_schedules_mixed_device_cover() -> Result<(), Box<dyn std::error::Error>> {
+    check_governed_rocm_mixed_cover(false)
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_discovers_mixed_device_cover() -> Result<(), Box<dyn std::error::Error>> {
+    check_governed_rocm_mixed_cover(true)
+}
+
+fn check_governed_rocm_mixed_cover(automatic: bool) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
 
     use nxrt_ep_api::abi::GovernedDeviceMemory;
@@ -131,7 +141,7 @@ fn governed_rocm_schedules_mixed_device_cover() -> Result<(), Box<dyn std::error
     )?);
     let provider = Arc::new(PluginExecutionProvider::new(spec, cpu)?);
     // SAFETY: the first-party AMD factory retains independent ComputeInfos on one HIP context.
-    unsafe { mixed_device_cover::check(provider, ledger) }
+    unsafe { mixed_device_cover::check(provider, ledger, automatic) }
 }
 
 #[test]
