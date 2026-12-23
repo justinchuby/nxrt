@@ -1975,6 +1975,7 @@ pub(super) enum RunBindingLifetime {
 #[derive(Default)]
 pub(super) struct ExternalBindings<'input> {
     pub(super) device_bindings: &'input [DeviceIoBinding],
+    pub(super) regional: &'input [RegionBinding<'input>],
     pub(super) host_inputs: &'input [(&'input str, crate::HostTensorRef<'input>)],
     pub(super) map_inputs: &'input [(ValueId, &'input nxrt_tensor::map_sequence::MapValue)],
     pub(super) parent_sources: Option<&'input ExternalBindings<'input>>,
@@ -2020,6 +2021,7 @@ impl<'input> ExternalBindings<'input> {
             outputs: self.outputs,
             compact_tail_full_shapes: Default::default(),
             device_bindings: &[],
+            regional: &[],
             host_inputs: &[],
             map_inputs: &[],
             parent_sources: None,
@@ -2041,9 +2043,15 @@ impl<'input> ExternalBindings<'input> {
             .get(&value)
             .or_else(|| self.outputs.get(&value))?;
         match value.backing_source? {
-            RunBackingSource::DeviceBinding(index) => {
-                self.device_bindings.get(index)?.borrowed_input_backing()
-            }
+            RunBackingSource::DeviceBinding(index) => self
+                .device_bindings
+                .get(index)
+                .or_else(|| {
+                    self.regional
+                        .get(index - self.device_bindings.len())
+                        .map(|port| &*port.binding)
+                })?
+                .borrowed_input_backing(),
             RunBackingSource::HostInput(index) => self.host_inputs.get(index)?.1.retained_backing(),
             RunBackingSource::ParentValue(value) => self.parent_sources?.input_backing(value),
         }

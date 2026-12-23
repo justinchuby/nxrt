@@ -994,6 +994,7 @@ use workspace_reuse::{
     WorkspaceCompletion, WorkspaceLane, WorkspacePair, WorkspaceReplacement, workspace_high_water,
 };
 mod bindings;
+pub use bindings::RegionBinding;
 #[cfg(test)]
 use bindings::{AxisBound, PlannedInputShape};
 mod build;

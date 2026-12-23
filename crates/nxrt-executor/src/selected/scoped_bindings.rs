@@ -526,7 +526,7 @@ impl Executor {
         inputs: &[(&str, crate::HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<crate::DeviceBindingOutputs> {
-        self.run_scoped_bound_outputs(inputs, &[], bindings, Default::default())
+        self.run_scoped_bound_outputs(inputs, &[], bindings, &mut [], Default::default())
     }
 
     pub fn run_with_caller_sized_kv_tails(
@@ -546,7 +546,7 @@ impl Executor {
             positions,
             require_retained,
         )?;
-        self.run_scoped_bound_outputs(inputs, &[], bindings, full_shapes)
+        self.run_scoped_bound_outputs(inputs, &[], bindings, &mut [], full_shapes)
     }
 
     pub(super) fn run_scoped_bound_outputs(
@@ -554,13 +554,15 @@ impl Executor {
         inputs: &[(&str, crate::HostTensorRef<'_>)],
         feeds: &[(&str, RegionFeed<'_>)],
         bindings: &mut [DeviceIoBinding],
+        regional: &mut [RegionBinding<'_>],
         compact_tail_full_shapes: HashMap<ValueId, [usize; 4]>,
     ) -> Result<crate::DeviceBindingOutputs> {
         if !self.ep.device_id().is_host_accessible() {
             return Err(scoped_device_binding_error());
         }
-        let submission = self.begin_device_validation_submission_for_bindings(bindings)?;
-        let external = self.prepare_external_bindings(bindings)?;
+        let submission =
+            self.begin_device_validation_submission_for_bindings(bindings, regional)?;
+        let external = self.prepare_region_bindings(bindings, regional)?;
         let external = ExternalBindings {
             compact_tail_full_shapes,
             ..external

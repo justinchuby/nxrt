@@ -14,7 +14,7 @@ use nxrt_ir::{Dim, SymbolId};
 pub struct FixedAppendLane<'a> {
     execution: &'a mut RegionRouting,
     native: &'a mut [Executor],
-    bindings: HostBindings,
+    bindings: HostBindings<'static>,
     routes: Vec<Route>,
     replays: Vec<PreparedDeviceReplay>,
     private: HashSet<ValueId>,

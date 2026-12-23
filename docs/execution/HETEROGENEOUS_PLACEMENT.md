@@ -19,8 +19,8 @@ provider for session-level grants. It reads the legalized graph and canonical
 weights from the mixed plan. No empty CPU graph is compiled. Native statistics
 and workspace diagnostics come from real regions. Their local value IDs are
 private, so the primary-buffer visitor does not report them as source values.
-Operations requiring one persistent binding or capture owner reject a mixed
-plan before dispatch.
+A persistent binding can target an individual Host region. Operations that
+require one capture owner for the whole graph reject mixed plans before dispatch.
 
 When a mixed plan needs a compiled Host fallback, the session either uses
 the configured provider's compiler or asks it for a compiling fork of the
@@ -315,6 +315,25 @@ for the duration of the call, including when the writer receives bound outputs.
 An unaligned view is staged. A forwarded output must own its storage when the
 loan ends. Bind each graph input exactly once, either as a feed or through an
 external binding. Only the argument positions can be reused between calls.
+
+For stable addresses, allocate through the session with the original graph
+names. The session selects the actual region allocator. Pass these bindings
+to `run_with_device_bindings` on the session or its execution lane. A bound
+input must belong to one synchronous Host region. A bound output must be
+terminal. For an in-place pair, that region must own both ports. Call
+`prepare_host_alias(input, output, slot, axis, rows)` before allocation.
+Only an exact declaration from the compiled writer authorizes that pair in
+this plan. Otherwise use a separate output. Use the
+full static shape and fully committed storage. Private Device ports still
+use planned transfers or a certified fixed sequence.
+
+Each invocation checks the allocator, device, extent and port roles before
+dispatch. The region borrows the original binding with local names, preserving
+its allocation, validation registration and retained input owner. Name
+translation leaves the caller's names and addresses intact. Other regions
+may submit Device work. The scheduler completes outstanding Device work
+before a dependent Host write. A completed write cannot be rolled back if
+a later region fails. Use separate storage for transactional replacement.
 
 Both the session and its execution lane accept `run_with_external_tensor_bindings`.
 In a mixed plan an exclusive, contiguous Host tensor can be lent to the

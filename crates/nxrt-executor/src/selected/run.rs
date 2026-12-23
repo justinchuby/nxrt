@@ -115,8 +115,9 @@ impl Executor {
     pub(super) fn begin_device_validation_submission_for_bindings(
         &mut self,
         bindings: &mut [DeviceIoBinding],
+        regional: &mut [RegionBinding<'_>],
     ) -> Result<DeviceValidationSubmission> {
-        for binding in bindings.iter() {
+        for binding in bindings.iter().chain(regional.iter().map(|p| &*p.binding)) {
             binding.require_usable()?;
         }
         self.resolve_awaiting_validation()?;
@@ -126,7 +127,10 @@ impl Executor {
             .as_ref()
             .expect("executor validation registration exists until Drop");
         let submission = DeviceValidationSubmission::begin(&self.ep, registration)?;
-        for binding in bindings {
+        for binding in bindings
+            .iter_mut()
+            .chain(regional.iter_mut().map(|p| &mut *p.binding))
+        {
             submission.add_recipient(binding)?;
         }
         submission.activate()?;

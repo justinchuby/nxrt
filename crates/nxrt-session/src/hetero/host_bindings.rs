@@ -5,6 +5,8 @@ use crate::{DeviceBindingOutputs, DeviceBindingTransferStats, ExternalTensorBind
 
 #[derive(Default)]
 pub(super) struct BoundaryPorts {
+    // Issued by the compiled writer and tied to this immutable routing table.
+    persistent_aliases: HashSet<(ValueId, ValueId)>,
     inputs: HashMap<String, (ValueId, usize)>,
     outputs: HashMap<String, (ValueId, usize)>,
 }
@@ -78,7 +80,8 @@ fn unsupported(reason: String) -> SessionError {
 }
 
 #[derive(Default)]
-pub(super) struct RegionBindings {
+pub(super) struct RegionBindings<'a> {
+    pub(super) persistent: Vec<nxrt_executor::selected::RegionBinding<'a>>,
     pub(super) inputs: HashSet<ValueId>,
     pub(super) outputs: HashSet<ValueId>,
     pub(super) loans: Vec<DeviceIoBinding>,
@@ -86,9 +89,116 @@ pub(super) struct RegionBindings {
 }
 
 #[derive(Default)]
-pub(super) struct HostBindings {
-    pub(super) regions: HashMap<usize, RegionBindings>,
+pub(super) struct HostBindings<'a> {
+    pub(super) regions: HashMap<usize, RegionBindings<'a>>,
     pub(super) bound: HashSet<ValueId>,
+}
+
+impl crate::InferenceSession {
+    /// Verify an in-place Host update against the actual compiled writer.
+    /// Supply the original graph names and the exact update geometry.
+    /// A routed plan requires this proof before allocating or executing a
+    /// persistent input/output pair. The proof belongs to this plan only.
+    /// A failed call may still modify the declared rows. Use separate buffers
+    /// when replacement must be atomic.
+    pub fn prepare_host_alias(
+        &mut self,
+        input: &str,
+        output: &str,
+        slot: &str,
+        axis: u32,
+        rows: u32,
+    ) -> Result<()> {
+        if rows == 0
+            || !self
+                .host_alias_writer(input, output, slot)
+                .is_some_and(|writer| {
+                    crate::plugin_interop::plugin_supports_host_alias(
+                        writer, input, output, slot, axis, rows,
+                    )
+                })
+        {
+            return Err(SessionError::UnsupportedModel {
+                reason: format!(
+                    "no compiled Host writer certifies '{input}' to '{output}' at '{slot}' on axis {axis} for {rows} rows. Bind a separate output"
+                ),
+            });
+        }
+        if let Some((routing, _)) = self.exec.routed_mut() {
+            let ports = routing
+                .boundary_ports
+                .get_mut()
+                .expect("host_alias_writer resolved the ports");
+            let (_, past, present) = ports.route(Some(input), output)?;
+            ports
+                .persistent_aliases
+                .insert((past.expect("paired input"), present));
+        }
+        Ok(())
+    }
+}
+
+impl SessionPlan {
+    pub(crate) fn binding_executor(
+        &self,
+        input: Option<&str>,
+        output: Option<&str>,
+        dtype: DataType,
+        physical: &[usize],
+        logical: &[usize],
+    ) -> Result<&Executor> {
+        if let Some(single) = self.single() {
+            return Ok(single);
+        }
+        if physical != logical {
+            return Err(unsupported(format!(
+                "binding {:?} requires identical static extents, got logical {logical:?} and physical {physical:?}",
+                output.or(input)
+            )));
+        }
+        let routes = self.routing().expect("routed session");
+        let (_, child) = routes.persistent_route(
+            self.native_regions().as_slice(),
+            input,
+            output,
+            dtype,
+            physical,
+        )?;
+        Ok(child)
+    }
+}
+
+struct HostRoute {
+    region: usize,
+    input: Option<ValueId>,
+    output: Option<ValueId>,
+}
+
+impl<'a> HostBindings<'a> {
+    fn register(&mut self, route: &HostRoute, graph: &Graph) -> Result<&mut RegionBindings<'a>> {
+        let group = self.regions.entry(route.region).or_default();
+        // Bound inputs are exclusive and never forwarded, so their IDs
+        // cannot collide with the terminal outputs checked at publication.
+        if let Some(id) = route.input {
+            if !self.bound.insert(id) {
+                return Err(unsupported(format!(
+                    "duplicate binding for input '{}'",
+                    graph.value(id).name.as_deref().unwrap_or("<unnamed>")
+                )));
+            }
+            group.inputs.insert(id);
+        }
+        if let Some(id) = route.output {
+            if !self.bound.insert(id) {
+                return Err(unsupported(format!(
+                    "duplicate binding for output '{}'",
+                    graph.value(id).name.as_deref().unwrap_or("<unnamed>")
+                )));
+            }
+            group.outputs.insert(id);
+        }
+        Ok(group)
+    }
 }
 
 impl RegionRouting {
@@ -148,6 +258,170 @@ impl RegionRouting {
         )
     }
 
+    fn persistent_route<'a>(
+        &self,
+        native: &'a [Executor],
+        input: Option<&str>,
+        output: Option<&str>,
+        dtype: DataType,
+        shape: &[usize],
+    ) -> Result<(HostRoute, &'a Executor)> {
+        let (route, child) = self.host_route(native, input, output, dtype, shape)?;
+        if let Some(pair) = route.input.zip(route.output)
+            && !self.boundary_ports().persistent_aliases.contains(&pair)
+        {
+            return Err(unsupported(format!(
+                "persistent alias '{}' to '{}' needs prepare_host_alias approval from its compiled writer",
+                input.unwrap_or_default(),
+                output.unwrap_or_default()
+            )));
+        }
+        Ok((route, child))
+    }
+
+    fn host_route<'a>(
+        &self,
+        native: &'a [Executor],
+        input: Option<&str>,
+        output: Option<&str>,
+        dtype: DataType,
+        shape: &[usize],
+    ) -> Result<(HostRoute, &'a Executor)> {
+        let ports = self.boundary_ports();
+        let route = if let Some(name) = output {
+            let (region, input, out) = ports.route(input, name)?;
+            HostRoute {
+                region,
+                input,
+                output: Some(out),
+            }
+        } else {
+            let name = input
+                .ok_or_else(|| unsupported("a binding needs an input or output name".into()))?;
+            let &(id, region) = ports.inputs.get(name).ok_or_else(|| unsupported(format!(
+                "input '{name}' must be an exclusive external input of one region and cannot also be returned"
+            )))?;
+            HostRoute {
+                region,
+                input: Some(id),
+                output: None,
+            }
+        };
+        for id in route.input.into_iter().chain(route.output) {
+            let port = self.graph.value(id);
+            if port.dtype().bit_size() == 0
+                || port.dtype() != dtype
+                || as_static_shape(port.shape()).as_deref() != Some(shape)
+            {
+                return Err(unsupported(format!(
+                    "port '{}' expects {:?} {:?}, got {dtype:?} {shape:?}",
+                    port.name.as_deref().unwrap_or("<unnamed>"),
+                    port.dtype(),
+                    port.shape()
+                )));
+            }
+        }
+        let child = self.host_writer(native, route.region).ok_or_else(|| {
+            let port = match output {
+                Some(name) => format!("output '{name}'"),
+                None => format!("input '{}'", input.unwrap_or_default()),
+            };
+            unsupported(format!("{port} belongs to region #{} without synchronous Host access; leave that port unbound for transfer", route.region))
+        })?;
+        Ok((route, child))
+    }
+
+    fn dispatch_host_bindings(
+        &mut self,
+        native: &mut [Executor],
+        inputs: RegionInputs<'_>,
+        plan: &mut HostBindings<'_>,
+        lane: Option<&mut DeviceLane>,
+    ) -> Result<DeviceBindingOutputs> {
+        if matches!(inputs, RegionInputs::ScopedHost(_)) {
+            self.require_host_schedule(native)?;
+        }
+        let extents = self
+            .inputs
+            .bind_extents(inputs, |id| plan.bound.contains(&id))?;
+        RegionOutputs::bound(self.outputs.len(), |outputs| {
+            self.dispatch(
+                native,
+                inputs,
+                &extents,
+                lane,
+                Publication {
+                    bindings: (!plan.bound.is_empty()).then_some(plan),
+                    outputs,
+                },
+            )
+        })
+    }
+
+    pub(crate) fn run_persistent(
+        &mut self,
+        native: &mut [Executor],
+        inputs: RegionInputs<'_>,
+        bindings: &mut [DeviceIoBinding],
+        lane: Option<&mut DeviceLane>,
+    ) -> Result<DeviceBindingOutputs> {
+        let mut plan = HostBindings::default();
+        for binding in bindings {
+            binding.require_usable()?;
+            let input = binding.binds_input().then(|| binding.input_name());
+            let output = binding.output_name();
+            let (route, child) = self.persistent_route(
+                native,
+                input,
+                output,
+                binding.dtype,
+                binding.physical_shape(),
+            )?;
+            let name = output.or(input).unwrap_or_default();
+            if !Arc::ptr_eq(binding.allocator(), child.provider())
+                || binding.device() != child.device_id()
+            {
+                return Err(unsupported(format!(
+                    "port '{name}' belongs to a different provider allocation domain; allocate the binding on this session"
+                )));
+            }
+            if binding.logical_shape() != binding.physical_shape() {
+                return Err(unsupported(format!(
+                    "port '{name}' needs a full static binding, got logical {:?} and physical {:?}",
+                    binding.logical_shape(),
+                    binding.physical_shape()
+                )));
+            }
+            let required = nxrt_tensor::tensor::required_binding_bytes(
+                binding.dtype,
+                binding.physical_shape(),
+                name,
+            )?;
+            nxrt_tensor::tensor::validate_binding_capacity(
+                name,
+                binding.dtype,
+                binding.physical_shape(),
+                required,
+                binding.allocation_bytes(),
+            )?;
+            if child.provider().commits_on_demand()
+                && binding.committed_bytes() < binding.allocation_bytes()
+            {
+                return Err(unsupported(format!(
+                    "port '{name}' requires fully committed storage for a static Host region"
+                )));
+            }
+            let group = plan.register(&route, &self.graph)?;
+            let port = nxrt_executor::selected::RegionBinding::new(
+                binding,
+                route.input.map(subgraph_value_name),
+                route.output.map(subgraph_value_name),
+            )?;
+            group.persistent.push(port);
+        }
+        self.dispatch_host_bindings(native, inputs, &mut plan, lane)
+    }
+
     /// # Safety
     /// Same exclusive lifetime, alias legality and completion requirements as
     /// InferenceSession::run_with_external_tensor_bindings.
@@ -158,12 +432,7 @@ impl RegionRouting {
         external: &mut [ExternalTensorBinding<'_>],
         lane: Option<&mut DeviceLane>,
     ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
-        if matches!(inputs, RegionInputs::ScopedHost(_)) {
-            self.require_host_schedule(native)?;
-        }
         let mut plan = HostBindings::default();
-        let mut past = HashSet::new();
-        let ports = self.boundary_ports();
         for (index, binding) in external.iter_mut().enumerate() {
             let (input, output) = binding.host_ports().ok_or_else(|| {
                 unsupported(format!(
@@ -171,57 +440,26 @@ impl RegionRouting {
                     binding.name()
                 ))
             })?;
-            let (region, input, out) = ports.route(input, output)?;
-            if !plan.bound.insert(out) || input.is_some_and(|id| !past.insert(id)) {
-                return Err(unsupported(format!(
-                    "duplicate binding for '{}' or '{output}'",
-                    binding.name()
-                )));
-            }
-            for id in input.into_iter().chain([out]) {
-                let port = self.graph.value(id);
-                if port.dtype().bit_size() == 0
-                    || port.dtype() != binding.dtype()
-                    || as_static_shape(port.shape()).as_deref() != Some(binding.shape())
-                {
-                    return Err(unsupported(format!(
-                        "port '{}' expects {:?} {:?}, got {:?} {:?}",
-                        port.name.as_deref().unwrap_or("<unnamed>"),
-                        port.dtype(),
-                        port.shape(),
-                        binding.dtype(),
-                        binding.shape()
-                    )));
-                }
-            }
-            let child = self.host_writer(native, region).ok_or_else(|| unsupported(format!(
-                "output '{output}' belongs to region #{region} without synchronous Host access; leave that output unbound for readback"
-            )))?;
-            let regional = (input.map(subgraph_value_name), subgraph_value_name(out));
+            let (route, child) = self.host_route(
+                native,
+                input,
+                Some(output),
+                binding.dtype(),
+                binding.shape(),
+            )?;
+            let group = plan.register(&route, &self.graph)?;
+            let regional = (
+                route.input.map(subgraph_value_name),
+                subgraph_value_name(route.output.expect("external output")),
+            );
             // SAFETY: the mapped ports are exclusive to this region, and the
             // caller keeps each allocation borrowed until all loans retire.
             let loan = unsafe { binding.loan(child, Some(regional)) }?;
             loan.require_usable()?;
-            let group = plan.regions.entry(region).or_default();
-            group.inputs.extend(input);
-            group.outputs.insert(out);
             group.loans.push(loan);
             group.order.push(index);
         }
-        let extents = self.inputs.bind_extents(inputs, |id| past.contains(&id))?;
-
-        let outputs = RegionOutputs::bound(self.outputs.len(), |outputs| {
-            self.dispatch(
-                native,
-                inputs,
-                &extents,
-                lane,
-                Publication {
-                    bindings: Some(&mut plan),
-                    outputs,
-                },
-            )
-        })?;
+        let outputs = self.dispatch_host_bindings(native, inputs, &mut plan, lane)?;
         let mut stats = vec![DeviceBindingTransferStats::default(); external.len()];
         for group in plan.regions.values() {
             for (&index, loan) in group.order.iter().zip(&group.loans) {

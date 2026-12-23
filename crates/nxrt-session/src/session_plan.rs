@@ -149,7 +149,7 @@ impl SessionPlan {
     fn persistent_error(operation: &str) -> SessionError {
         SessionError::HeterogeneousExecutionUnsupported {
             placement_summary: format!(
-                "{operation} requires persistent external state or device-graph capture, which this mixed plan does not support"
+                "{operation} requires one direct executor. Use per-region bindings for a routed plan"
             ),
         }
     }
@@ -299,9 +299,7 @@ impl SessionPlan {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
-        let exec =
-            self.require_persistent_mut("execution with persistent device bindings/state")?;
-        Ok(exec.run_with_device_bindings(inputs, bindings)?)
+        self.run_bound(RegionInputs::Tensors(inputs), bindings, None)
     }
 
     pub(crate) fn run_scoped_host_inputs_with_device_bindings(
@@ -309,8 +307,23 @@ impl SessionPlan {
         inputs: &[(&str, HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
-        let exec = self.require_selected_mut(|| scoped_device_binding_error().into())?;
-        Ok(exec.run_scoped_host_inputs_with_device_bindings(inputs, bindings)?)
+        self.run_bound(RegionInputs::ScopedHost(inputs), bindings, None)
+    }
+
+    pub(crate) fn run_bound(
+        &mut self,
+        inputs: RegionInputs<'_>,
+        bindings: &mut [DeviceIoBinding],
+        lane: Option<&mut DeviceLane>,
+    ) -> Result<DeviceBindingOutputs> {
+        if let Some(routes) = &mut self.routes {
+            return routes.run_persistent(&mut self.native, inputs, bindings, lane);
+        }
+        let child = &mut self.native[0];
+        Ok(match inputs {
+            RegionInputs::Tensors(feeds) => child.run_with_device_bindings(feeds, bindings)?,
+            _ => child.run_with_scoped_device_bindings(inputs, bindings)?,
+        })
     }
 
     pub(crate) fn run_with_caller_sized_kv_tails(
