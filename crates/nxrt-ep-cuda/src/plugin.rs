@@ -2224,7 +2224,6 @@ mod cuda_ext_hooks {
     struct FactoryGraphExecutable {
         executable: std::sync::Arc<dyn nxrt_ep_api::DeviceGraphExecutable>,
         ep: SharedEpHandle,
-        token: DeviceGraphToken,
         host_api: usize,
     }
 
@@ -2243,18 +2242,20 @@ mod cuda_ext_hooks {
             unsafe { executable_out.write(std::ptr::null_mut()) };
             let token = decode_token(owner, slot, generation)?;
             let reg = lookup_factory(factory)?;
-            let _guard = reg
+            let guard = reg
                 .ep
                 .lock()
                 .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
-            let executable = reg
-                .runtime
-                .retain_owned_graph_executable(token)
-                .map_err(|error| error.to_string())?;
+            let executable = guard
+                .retain_owned_device_graph_executable(token)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| {
+                    "CUDA provider did not retain the sealed executable; capture it again"
+                        .to_owned()
+                })?;
             let handle = Box::new(FactoryGraphExecutable {
                 executable,
                 ep: reg.ep.clone(),
-                token,
                 host_api: reg.api,
             });
             // SAFETY: this transfers the only Box owner to release_executable.
@@ -2287,20 +2288,13 @@ mod cuda_ext_hooks {
             );
         };
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let guard = handle
+            let _guard = handle
                 .ep
                 .lock()
                 .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
-            let provider = guard
-                .as_any()
-                .and_then(|ep| ep.downcast_ref::<crate::CudaExecutionProvider>())
-                .ok_or_else(|| "CUDA graph executable lost its originating provider".to_owned())?;
-            provider
-                .replay_graph_with_validation(
-                    handle.token,
-                    || Ok(handle.executable.is_live()),
-                    || handle.executable.replay_segment(index),
-                )
+            handle
+                .executable
+                .replay_segment(index)
                 .map_err(|error| error.to_string())
         })) {
             Ok(Ok(())) => std::ptr::null_mut(),

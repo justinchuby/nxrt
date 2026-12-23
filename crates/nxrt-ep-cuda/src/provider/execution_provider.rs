@@ -2080,10 +2080,15 @@ impl ExecutionProvider for CudaExecutionProvider {
         &self,
         token: DeviceGraphToken,
     ) -> Result<Option<Arc<dyn nxrt_ep_api::DeviceGraphExecutable>>> {
-        if self.owned_replay_validation.is_some() {
-            return Ok(None);
-        }
-        self.runtime.retain_owned_graph_executable(token).map(Some)
+        let executable = self.runtime.retain_owned_graph_executable(token)?;
+        Ok(Some(match &self.owned_replay_validation {
+            Some(validator) => Arc::new(ValidatedGraphExecutable {
+                executable,
+                validator: Arc::clone(validator),
+                token,
+            }),
+            None => executable,
+        }))
     }
 
     fn reset_owned_device_graph(&self, token: DeviceGraphToken) -> Result<bool> {
@@ -2446,13 +2451,7 @@ impl Drop for CudaExecutionProvider {
         let _ = self.runtime.reset_graph();
         let _ = self.runtime.reset_graph_in(DeviceGraphSlot::Verify);
         self.drain_all_route_residency();
-        if let Some(validation) = self.owned_replay_validation.as_mut()
-            && let Ok(state) = validation.get_mut()
-        {
-            let _ = self
-                .runtime
-                .unregister_device_validation_owner(&mut state.registration);
-        }
+        drop(self.owned_replay_validation.take());
         // Residency is retired first so its pages can still enqueue, then the
         // queue is closed: nothing else can reach this provider afterwards.
         self.retire_residency();
