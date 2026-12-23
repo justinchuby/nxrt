@@ -1185,8 +1185,8 @@ pub(crate) fn prepare_replay(
     pairs: &[(usize, usize)],
     mode: ReplayMode,
 ) -> Result<PreparedDeviceReplay> {
-    require_replay_partition(shared)?;
     let ReplayMode::FixedStep(storage) = mode else {
+        require_replay_partition(shared)?;
         let route = authorize_compact_route(shared, pairs)?;
         return prepare_authorized(
             shared,
@@ -1426,12 +1426,14 @@ pub(super) fn prepare_fixed_authorized(
     inputs: FixedPairRoute,
     storage: FixedReplayStorage,
 ) -> Result<PreparedDeviceReplay> {
-    let layout = ReplayLayout::new_fixed(
-        replay_capacity(shared, maximum_extents)?,
-        pairs,
-        host_slots,
-        inputs,
-    )?;
+    let capacity = match (&shared.device_contract, &shared.runtime.device) {
+        (Some(DeviceContract::Static(partition)), Some(_)) if maximum_extents.is_empty() => {
+            partition.require_resident()?;
+            partition.clone()
+        }
+        _ => replay_capacity(shared, maximum_extents)?,
+    };
+    let layout = ReplayLayout::new_fixed(capacity, pairs, host_slots, inputs)?;
     prepare_layout(
         shared,
         host_slots,
@@ -1750,7 +1752,9 @@ impl PreparedDeviceReplay {
         Ok(outputs)
     }
 
-    /// Begin a provisional multi-forward turn on a three-bank replay plan.
+    /// Begin a provisional turn on a three-bank or private append plan.
+    /// A private append can only write beyond the committed prefix. Dropping
+    /// the turn leaves the old cursor in force, even after several forwards.
     /// The guard borrows the plan exclusively; a second turn cannot begin
     /// until this turn commits, rolls back, or is dropped.
     ///
@@ -1772,7 +1776,9 @@ impl PreparedDeviceReplay {
     }
 
     fn start_turn(&self) -> Result<TurnProgress> {
-        if !self.mode.is_turn() {
+        if !self.mode.is_turn()
+            && !matches!(self.mode, ReplayMode::FixedStep(FixedReplayStorage::Append))
+        {
             return Err(kernel_error(
                 "two-bank Device replay cannot preserve a turn baseline; prepare the opt-in three-bank turn plan",
             ));
@@ -1809,7 +1815,11 @@ impl PreparedDeviceReplay {
             };
             template.resolve_boundary(extents, true, replace.empty_output)?
         } else {
-            contract.invocation_partition(Some(extents))?.into_owned()
+            let static_binding =
+                matches!(contract, DeviceContract::Static(_)) && extents.is_empty();
+            contract
+                .invocation_partition((!static_binding).then_some(extents))?
+                .into_owned()
         };
         let owner = self.owner.as_mut().ok_or_else(quarantined_replay)?;
         let (last, pinned) = match cursor {

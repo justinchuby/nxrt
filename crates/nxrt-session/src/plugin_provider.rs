@@ -720,7 +720,7 @@ impl PluginExecutionProvider {
         if !session.inputs().iter().any(|meta| meta.name == input) {
             return Err(crate::SessionError::InputNotFound { name: input.into() });
         }
-        let artifact = self.resident_partition_artifact(session)?;
+        let artifact = self.resident_partition_artifact(session.graph())?;
         artifact.kernel().require_external_device_invocation()?;
         Ok(ExternalDeviceInvocation {
             kernel: artifact.kernel().clone(),
@@ -738,7 +738,7 @@ impl PluginExecutionProvider {
         session: &crate::InferenceSession,
         dispositions: &[PluginOutputDisposition],
     ) -> nxrt_ep_api::Result<PreparedDeviceInvocation> {
-        let artifact = self.resident_partition_artifact(session)?;
+        let artifact = self.resident_partition_artifact(session.graph())?;
         let compiled = artifact.shape_graph();
         let names_match = |values: &[nxrt_ir::ValueId], ports: &[crate::IoMeta]| {
             values
@@ -756,9 +756,9 @@ impl PluginExecutionProvider {
         artifact.kernel().prepare_device_invocation(dispositions)
     }
 
-    fn resident_partition_artifact<'a>(
+    pub(crate) fn resident_partition_artifact<'a>(
         &self,
-        session: &'a crate::InferenceSession,
+        graph: &'a Graph,
     ) -> nxrt_ep_api::Result<&'a PluginPartitionArtifact> {
         let error = |message: &str| EpError::KernelFailed(message.into());
         if self.identity.spec.contract().host_accessible() {
@@ -766,7 +766,6 @@ impl PluginExecutionProvider {
                 "resident partition execution requires an explicitly trusted Device plugin",
             ));
         }
-        let graph = session.graph();
         let mut nodes = graph.nodes().values();
         let node = nodes.next().filter(|node| is_plugin_fused(node)).ok_or_else(|| {
             error("resident partition execution requires a session lowered to one complete plugin partition")

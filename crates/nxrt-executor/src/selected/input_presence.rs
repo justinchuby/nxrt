@@ -156,8 +156,8 @@ pub(super) fn bind_dimensions(
 /// Input ports of a tensor-only region plan. A bind retains only positions,
 /// never a tensor or pointer. The caller passes the same argument slice to
 /// each region and binds again before dispatching a new invocation.
-pub struct TensorInputPlan {
-    graph: Arc<Graph>,
+pub struct TensorInputPlan<G = Arc<Graph>> {
+    graph: G,
     index: HashMap<String, ValueId>,
     required: Vec<ValueId>,
     supplied: SuppliedHostInputs,
@@ -165,10 +165,17 @@ pub struct TensorInputPlan {
 
 impl TensorInputPlan {
     pub fn new(graph: &Arc<Graph>) -> Self {
-        let (index, required) = index_inputs(graph);
+        Self::from_graph(Arc::clone(graph))
+    }
+}
+
+impl<G: std::ops::Deref<Target = Graph>> TensorInputPlan<G> {
+    /// Index either a borrowed final graph or a shared region graph.
+    pub fn from_graph(graph: G) -> Self {
+        let (index, required) = index_inputs(&graph);
         let supplied = SuppliedHostInputs::with_capacity(index.len());
         Self {
-            graph: Arc::clone(graph),
+            graph,
             index,
             required,
             supplied,
@@ -182,6 +189,16 @@ impl TensorInputPlan {
         inputs: RegionInputs<'_>,
         external: impl Fn(ValueId) -> bool,
     ) -> Result<()> {
+        self.bind_extents(inputs, external).map(|_| ())
+    }
+
+    /// Return the exact symbol bindings validated for this call. Replays
+    /// must resolve their geometry from these feeds, never the last call.
+    pub fn bind_extents(
+        &mut self,
+        inputs: RegionInputs<'_>,
+        external: impl Fn(ValueId) -> bool,
+    ) -> Result<HashMap<SymbolId, usize>> {
         self.supplied.clear();
         let result = match inputs {
             RegionInputs::Tensors(values) => self.bind_inputs(values, external),
@@ -206,7 +223,7 @@ impl TensorInputPlan {
         &mut self,
         inputs: &[(&str, I)],
         external: impl Fn(ValueId) -> bool,
-    ) -> Result<()> {
+    ) -> Result<HashMap<SymbolId, usize>> {
         let graph = &self.graph;
         let mut symbols = HashMap::new();
         for (argument, &(name, ref tensor)) in inputs.iter().enumerate() {
@@ -239,7 +256,7 @@ impl TensorInputPlan {
                 )));
             }
         }
-        Ok(())
+        Ok(symbols)
     }
 
     /// Resolve a supplied port against this invocation's original slice.
