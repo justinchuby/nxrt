@@ -1,0 +1,322 @@
+//! Optional in-process publication of one immutable bundle per lineage.
+//!
+//! Put coupled results in one T. T must own its backing and grants, and must
+//! not expose mutation of published data through shared references. The caller
+//! validates semantics and completes device work before publication. A queue
+//! must retain its pins, candidate and ticket through the last use, including
+//! after logical cancellation. This module never waits for a device.
+//!
+//! No payload, user callback or provider destructor runs under the head lock.
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum StateConflict {
+    #[error("the state belongs to another lineage or generation, bind a version from this handle")]
+    Foreign,
+    #[error(
+        "expected state epoch {expected}, found {actual}, reread the committed bundle before retrying"
+    )]
+    Stale { expected: u64, actual: u64 },
+    #[error("another writer reserved this state, wait for its outcome before retrying")]
+    Busy,
+    #[error("the write was cancelled, discard the candidate and acquire a fresh ticket")]
+    Cancelled,
+    #[error("the lineage was revoked, bind a new handle")]
+    Revoked,
+    #[error("state epoch exhausted, create a fresh lineage")]
+    Exhausted,
+    #[error("the source representation changed, restart the transfer from a fresh pin")]
+    Replaced,
+    #[error("replica differs from the pinned bundle, discard the transfer")]
+    Inexact,
+}
+
+/// A cheap expected-version token. Holds neither payload nor write rights.
+/// The allocation is unique for the lifetime of every token, even if an
+/// external slot is recycled. Numeric epochs alone never establish identity.
+#[derive(Clone, Debug)]
+pub struct StateVersion {
+    lineage: Arc<()>,
+    epoch: u64,
+}
+
+impl PartialEq for StateVersion {
+    fn eq(&self, other: &Self) -> bool {
+        self.epoch == other.epoch && Arc::ptr_eq(&self.lineage, &other.lineage)
+    }
+}
+impl Eq for StateVersion {}
+
+impl StateVersion {
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    fn check(&self, actual: &Self) -> Result<(), StateConflict> {
+        if !Arc::ptr_eq(&self.lineage, &actual.lineage) {
+            return Err(StateConflict::Foreign);
+        }
+        if self.epoch != actual.epoch {
+            return Err(StateConflict::Stale {
+                expected: self.epoch,
+                actual: actual.epoch,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// An explicit, repeatable read, including after reset or executor destruction.
+pub struct VersionPin<T> {
+    version: StateVersion,
+    value: Arc<T>,
+}
+
+impl<T> Clone for VersionPin<T> {
+    fn clone(&self) -> Self {
+        Self {
+            version: self.version.clone(),
+            value: self.value.clone(),
+        }
+    }
+}
+
+impl<T> VersionPin<T> {
+    pub fn version(&self) -> &StateVersion {
+        &self.version
+    }
+
+    pub fn get(&self) -> &T {
+        &self.value
+    }
+
+    /// Start an independent lineage at epoch zero without copying the payload.
+    pub fn fork(&self) -> StateHandle<T> {
+        StateHandle::from_shared(self.value.clone())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteOutcome {
+    Aborted,
+    Published(StateVersion),
+}
+
+// Each reservation gets a distinct identity. Cancellation observers retain
+// only the resolution and a weak reference to the coordinator.
+type Attempt = Arc<OnceLock<WriteOutcome>>;
+
+struct Head<T> {
+    current: Option<VersionPin<T>>,
+    writer: Option<Attempt>,
+}
+
+impl<T> Head<T> {
+    fn current(&self) -> Result<&VersionPin<T>, StateConflict> {
+        self.current.as_ref().ok_or(StateConflict::Revoked)
+    }
+
+    fn owns(&self, attempt: &Attempt) -> bool {
+        self.writer
+            .as_ref()
+            .is_some_and(|a| Arc::ptr_eq(a, attempt))
+    }
+
+    fn abort(&mut self) {
+        if let Some(attempt) = self.writer.take() {
+            attempt.get_or_init(|| WriteOutcome::Aborted);
+        }
+    }
+}
+
+fn lock<T>(head: &Mutex<Head<T>>) -> MutexGuard<'_, Head<T>> {
+    head.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Cloning a handle follows the same latest head. Use a pin for a snapshot.
+pub struct StateHandle<T>(Arc<Mutex<Head<T>>>);
+
+impl<T> Clone for StateHandle<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> StateHandle<T> {
+    pub fn new(initial: T) -> Self {
+        Self::from_shared(Arc::new(initial))
+    }
+
+    fn from_shared(value: Arc<T>) -> Self {
+        let version = StateVersion {
+            lineage: Arc::new(()),
+            epoch: 0,
+        };
+        Self(Arc::new(Mutex::new(Head {
+            current: Some(VersionPin { version, value }),
+            writer: None,
+        })))
+    }
+
+    /// Remember a version across a wait without pinning its storage.
+    pub fn version(&self) -> Result<StateVersion, StateConflict> {
+        Ok(lock(&self.0).current()?.version.clone())
+    }
+
+    pub fn pin(&self) -> Result<VersionPin<T>, StateConflict> {
+        Ok(lock(&self.0).current()?.clone())
+    }
+
+    /// Reserve before doing work. Dropping the returned ticket aborts it.
+    pub fn reserve(&self, expected: &StateVersion) -> Result<WriteTicket<T>, StateConflict> {
+        let mut head = lock(&self.0);
+        let current = head.current()?;
+        expected.check(current.version())?;
+        if head.writer.is_some() {
+            return Err(StateConflict::Busy);
+        }
+        let next_epoch = expected
+            .epoch
+            .checked_add(1)
+            .ok_or(StateConflict::Exhausted)?;
+        let base = current.clone();
+        let attempt = Arc::new(OnceLock::new());
+        head.writer = Some(attempt.clone());
+        Ok(WriteTicket {
+            handle: self.clone(),
+            attempt,
+            base,
+            next_epoch,
+        })
+    }
+
+    /// End admission for all clones. Existing immutable pins remain valid.
+    pub fn revoke(&self) {
+        let retired = {
+            let mut head = lock(&self.0);
+            head.abort();
+            head.current.take()
+        };
+        drop(retired);
+    }
+
+    /// Install a ready, lossless copy of the exact source allocation. T's
+    /// equality must compare all logical data. Existing readers keep their
+    /// backing. A representation change is not a semantic update.
+    pub fn install_replica(&self, source: &VersionPin<T>, replica: T) -> Result<(), StateConflict>
+    where
+        T: Eq,
+    {
+        if source.get() != &replica {
+            return Err(StateConflict::Inexact);
+        }
+        let replica = Arc::new(replica);
+        let retired = {
+            let mut head = lock(&self.0);
+            let current = head.current.as_mut().ok_or(StateConflict::Revoked)?;
+            source.version.check(&current.version)?;
+            if !Arc::ptr_eq(&current.value, &source.value) {
+                return Err(StateConflict::Replaced);
+            }
+            std::mem::replace(&mut current.value, replica)
+        };
+        drop(retired);
+        Ok(())
+    }
+}
+
+/// Authority to cancel only this attempt. Cancellation after publication
+/// reports the committed version, even after another writer advances it.
+pub struct WriteCancellation<T> {
+    head: Weak<Mutex<Head<T>>>,
+    attempt: Attempt,
+}
+
+impl<T> WriteCancellation<T> {
+    pub fn cancel(&self) -> WriteOutcome {
+        if let Some(head) = self.head.upgrade() {
+            let mut head = lock(&head);
+            if head.owns(&self.attempt) {
+                head.abort();
+            }
+        }
+        self.attempt.get().cloned().unwrap_or(WriteOutcome::Aborted)
+    }
+}
+
+/// Non-cloneable coordinator authority for one candidate. A provider receives
+/// scoped access to data, never this ticket.
+#[must_use = "dropping an unpublished write aborts the reservation"]
+pub struct WriteTicket<T> {
+    handle: StateHandle<T>,
+    attempt: Attempt,
+    base: VersionPin<T>,
+    next_epoch: u64,
+}
+
+impl<T> WriteTicket<T> {
+    pub fn base(&self) -> &VersionPin<T> {
+        &self.base
+    }
+
+    pub fn cancellation(&self) -> WriteCancellation<T> {
+        WriteCancellation {
+            head: Arc::downgrade(&self.handle.0),
+            attempt: self.attempt.clone(),
+        }
+    }
+
+    /// Publish a complete new bundle, including an explicit reset.
+    pub fn publish(self, candidate: T) -> Result<StateVersion, StateConflict> {
+        self.commit(Arc::new(candidate))
+    }
+
+    /// Restore exact data from this lineage at a fresh epoch.
+    pub fn restore(self, snapshot: &VersionPin<T>) -> Result<StateVersion, StateConflict> {
+        if !Arc::ptr_eq(&self.base.version.lineage, &snapshot.version.lineage) {
+            return Err(StateConflict::Foreign);
+        }
+        self.commit(snapshot.value.clone())
+    }
+
+    fn commit(self, value: Arc<T>) -> Result<StateVersion, StateConflict> {
+        let version = StateVersion {
+            lineage: self.base.version.lineage.clone(),
+            epoch: self.next_epoch,
+        };
+        let retired = {
+            let mut head = lock(&self.handle.0);
+            let current = head.current()?;
+            if !head.owns(&self.attempt) {
+                return Err(StateConflict::Cancelled);
+            }
+            self.base.version.check(&current.version)?;
+            let previous = head.current.replace(VersionPin {
+                version: version.clone(),
+                value,
+            });
+            self.attempt
+                .get_or_init(|| WriteOutcome::Published(version.clone()));
+            head.writer = None;
+            previous
+        };
+        drop(retired);
+        Ok(version)
+    }
+}
+
+impl<T> Drop for WriteTicket<T> {
+    fn drop(&mut self) {
+        if self.attempt.get().is_some() {
+            return;
+        }
+        let mut head = lock(&self.handle.0);
+        if head.owns(&self.attempt) {
+            head.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

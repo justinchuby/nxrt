@@ -1,0 +1,311 @@
+use super::*;
+use std::sync::{
+    Barrier,
+    atomic::{AtomicUsize, Ordering},
+};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Bundle {
+    history: Vec<u32>,
+    draws: u64,
+}
+
+impl Bundle {
+    fn step(&mut self, n: u32) {
+        self.history.push(n);
+        self.draws += 3;
+    }
+}
+
+// The oracle owns full independent copies, never implementation pins or IDs.
+#[test]
+fn mixed_histories_match_deep_copies() {
+    let mut seed = 1729u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed >> 8
+    };
+    let mut handles = vec![StateHandle::new(Bundle::default())];
+    let mut expected = vec![(0u64, Bundle::default())];
+    let mut aliases = vec![0];
+    let mut snapshots = Vec::new();
+    let mut hits = [0; 9];
+    for _ in 0..4096 {
+        let slot = next() as usize % handles.len();
+        let id = aliases[slot];
+        let h = &handles[slot];
+        let base = h.pin().unwrap();
+        let op = next() as usize % hits.len();
+        hits[op] += 1;
+        match op {
+            0 if handles.len() < 20 => {
+                handles.push(h.clone());
+                aliases.push(id);
+            }
+            1 if handles.len() < 20 => {
+                aliases.push(expected.len());
+                expected.push((0, expected[id].1.clone()));
+                handles.push(base.fork());
+            }
+            2 if handles.len() > 1 => {
+                handles.swap_remove(slot);
+                aliases.swap_remove(slot);
+            }
+            3 => {
+                snapshots.push((id, base, expected[id].clone()));
+                if snapshots.len() > 32 {
+                    snapshots.remove(0);
+                }
+            }
+            4 if !snapshots.is_empty() => {
+                let (owner, old, (_, copy)) = &snapshots[next() as usize % snapshots.len()];
+                let result = h.reserve(base.version()).unwrap().restore(old);
+                if id == *owner {
+                    result.unwrap();
+                    expected[id].0 += 1;
+                    expected[id].1 = copy.clone();
+                } else {
+                    assert_eq!(result, Err(StateConflict::Foreign));
+                }
+            }
+            5 => {
+                let write = h.reserve(base.version()).unwrap();
+                write.publish(Bundle::default()).unwrap();
+                expected[id].0 += 1;
+                expected[id].1 = Bundle::default();
+            }
+            6 => {
+                h.install_replica(&base, base.get().clone()).unwrap();
+                assert!(!std::ptr::eq(base.get(), h.pin().unwrap().get()));
+            }
+            7 => {
+                let write = h.reserve(base.version()).unwrap();
+                if next() % 2 == 0 {
+                    assert_eq!(write.cancellation().cancel(), WriteOutcome::Aborted);
+                    assert_eq!(
+                        write.publish(Bundle::default()),
+                        Err(StateConflict::Cancelled)
+                    );
+                }
+            }
+            _ => {
+                let row = next();
+                let write = h.reserve(base.version()).unwrap();
+                let mut bundle = write.base().get().clone();
+                bundle.step(row);
+                write.publish(bundle).unwrap();
+                expected[id].0 += 1;
+                expected[id].1.step(row);
+                assert!(matches!(
+                    h.reserve(base.version()),
+                    Err(StateConflict::Stale { .. })
+                ));
+            }
+        }
+        for (handle, &owner) in handles.iter().zip(&aliases) {
+            let actual = handle.pin().unwrap();
+            assert_eq!(actual.version().epoch(), expected[owner].0);
+            assert_eq!(actual.get(), &expected[owner].1);
+        }
+        for (_, pin, (epoch, snapshot)) in &snapshots {
+            assert_eq!(pin.version().epoch(), *epoch);
+            assert_eq!(pin.get(), snapshot);
+        }
+    }
+    assert!(hits.into_iter().all(|n| n > 300));
+}
+
+#[test]
+fn cancellation_and_publication_have_one_winner() {
+    for i in 0..64 {
+        let state = StateHandle::new((0, 0));
+        let original = state.pin().unwrap();
+        let write = state.reserve(original.version()).unwrap();
+        let cancel = write.cancellation();
+        assert!(matches!(
+            state.clone().reserve(original.version()),
+            Err(StateConflict::Busy)
+        ));
+        let start = Barrier::new(2);
+        let (result, outcome) = std::thread::scope(|s| {
+            let worker = s.spawn(|| {
+                start.wait();
+                cancel.cancel()
+            });
+            start.wait();
+            let result = write.publish((1, i));
+            (result, worker.join().unwrap())
+        });
+        let current = state.pin().unwrap();
+        match outcome {
+            WriteOutcome::Aborted => {
+                assert_eq!(result, Err(StateConflict::Cancelled));
+                assert_eq!(current.version(), original.version());
+                assert_eq!(current.get(), &(0, 0));
+            }
+            WriteOutcome::Published(ref version) => {
+                assert_eq!(result.as_ref().unwrap(), version);
+                assert_eq!(current.get(), &(1, i));
+            }
+        }
+        let retry = state.reserve(current.version()).unwrap();
+        assert_eq!(cancel.cancel(), outcome);
+        assert!(matches!(
+            state.reserve(current.version()),
+            Err(StateConflict::Busy)
+        ));
+        retry.publish((2, 2)).unwrap();
+        assert_eq!(cancel.cancel(), outcome);
+        assert_eq!(original.get(), &(0, 0));
+    }
+}
+
+struct Backing(Arc<AtomicUsize>);
+impl Drop for Backing {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+// The queue owns each pending submission until its fake fence signals.
+// Only a completion callback may release a submitted candidate and input.
+struct Pending {
+    ticket: WriteTicket<Backing>,
+    candidate: Backing,
+}
+impl Pending {
+    fn signal(self) -> Result<StateVersion, StateConflict> {
+        self.ticket.publish(self.candidate)
+    }
+}
+
+#[test]
+fn late_fences_cannot_release_recycled_slots_or_newer_tickets() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let alloc = || Backing(drops.clone());
+    let mut slot = StateHandle::new(alloc());
+    let expected = slot.pin().unwrap().version().clone();
+    let ticket = slot.reserve(&expected).unwrap();
+    let cancel = ticket.cancellation();
+    let delayed = Pending {
+        ticket,
+        candidate: alloc(),
+    };
+    assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+    let retry = slot.reserve(&expected).unwrap();
+    let late_retry = Pending {
+        ticket: retry,
+        candidate: alloc(),
+    };
+    // Independent read on a second stream.
+    let reader = slot.pin().unwrap();
+    slot.revoke();
+    slot = StateHandle::new(alloc());
+    assert!(matches!(
+        slot.reserve(&expected),
+        Err(StateConflict::Foreign)
+    ));
+    let live = slot.pin().unwrap().version().clone();
+    let first = slot.reserve(&live).unwrap();
+    let cancelled = first.cancellation();
+    let pending = Pending {
+        ticket: first,
+        candidate: alloc(),
+    };
+    cancelled.cancel();
+    let winner = slot.reserve(&live).unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(late_retry.signal(), Err(StateConflict::Revoked));
+    assert_eq!(pending.signal(), Err(StateConflict::Cancelled));
+    assert!(matches!(slot.reserve(&live), Err(StateConflict::Busy)));
+    assert_eq!(delayed.signal(), Err(StateConflict::Revoked));
+    assert_eq!(drops.load(Ordering::SeqCst), 3);
+    drop(reader);
+    assert_eq!(drops.load(Ordering::SeqCst), 4);
+    let receipt = winner.cancellation();
+    let version = winner.publish(alloc()).unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 5);
+    drop(slot);
+    assert_eq!(drops.load(Ordering::SeqCst), 6);
+    assert_eq!(receipt.cancel(), WriteOutcome::Published(version));
+}
+
+#[test]
+fn transfer_checks_both_source_version_and_representation() {
+    let state = StateHandle::new(vec![0u8]);
+    let old = state.pin().unwrap();
+    let child = old.fork();
+    assert_eq!(
+        child.install_replica(&old, vec![0]),
+        Err(StateConflict::Foreign)
+    );
+    assert_eq!(
+        state.install_replica(&old, vec![1]),
+        Err(StateConflict::Inexact)
+    );
+    let write = state.reserve(old.version()).unwrap();
+    state.install_replica(&old, vec![0]).unwrap();
+    assert_eq!(
+        state.install_replica(&old, vec![0]),
+        Err(StateConflict::Replaced)
+    );
+    let v1 = write.publish(vec![1]).unwrap();
+    let v2 = state.reserve(&v1).unwrap().restore(&old).unwrap();
+    assert_eq!(v2.epoch(), 2);
+    assert!(matches!(
+        state.install_replica(&old, vec![0]),
+        Err(StateConflict::Stale { .. })
+    ));
+    assert_eq!(state.pin().unwrap().get(), &[0]);
+    let write = state.reserve(&v2).unwrap();
+    state.revoke();
+    assert_eq!(write.publish(vec![4]), Err(StateConflict::Revoked));
+    assert!(matches!(state.pin(), Err(StateConflict::Revoked)));
+    assert!(matches!(state.reserve(&v2), Err(StateConflict::Revoked)));
+    assert_eq!(child.pin().unwrap().get(), &[0]);
+}
+
+#[test]
+fn abandoned_attempts_and_epoch_exhaustion_do_not_strand_a_writer() {
+    let state = StateHandle::new(3);
+    let v = state.version().unwrap();
+    let ticket = state.reserve(&v).unwrap();
+    let observer = ticket.cancellation();
+    drop(ticket);
+    let retry = state.reserve(&v).unwrap();
+    assert_eq!(observer.cancel(), WriteOutcome::Aborted);
+    retry.publish(4).unwrap();
+    assert!(matches!(
+        state.reserve(&v),
+        Err(StateConflict::Stale { .. })
+    ));
+    lock(&state.0).current.as_mut().unwrap().version.epoch = u64::MAX;
+    let last = state.version().unwrap();
+    assert!(matches!(
+        state.reserve(&last),
+        Err(StateConflict::Exhausted)
+    ));
+    assert_eq!(*state.pin().unwrap().get(), 4);
+    assert!(lock(&state.0).writer.is_none());
+}
+
+#[test]
+fn payloads_are_released_outside_the_publication_lock() {
+    struct Payload(Weak<Mutex<Head<Payload>>>);
+    impl Drop for Payload {
+        fn drop(&mut self) {
+            if let Some(head) = self.0.upgrade() {
+                assert!(head.try_lock().is_ok());
+            }
+        }
+    }
+    let state = StateHandle::new(Payload(Weak::new()));
+    let make = || Payload(Arc::downgrade(&state.0));
+    let write = || state.reserve(&state.version().unwrap()).unwrap();
+    write().publish(make()).unwrap();
+    write().publish(make()).unwrap();
+    let aborted = write();
+    aborted.cancellation().cancel();
+    assert_eq!(aborted.publish(make()), Err(StateConflict::Cancelled));
+    state.revoke();
+}
