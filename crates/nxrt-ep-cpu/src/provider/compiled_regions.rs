@@ -579,9 +579,6 @@ impl HostRegionCompiler for CpuExecutionProvider {
         graph: &Graph,
         claim: &SourceRegionClaim,
     ) -> Result<Option<Arc<[nxrt_ep_api::KernelStructure]>>> {
-        if claim.node_ids.len() != 1 {
-            return Ok(None);
-        }
         let compiler = self.region_compiler()?;
         let leaf = self.compiler_leaf()?;
         let Some(lowered) = compiler.prepare_required_host_work(
@@ -600,24 +597,39 @@ impl HostRegionCompiler for CpuExecutionProvider {
         else {
             return Ok(None);
         };
-        // The narrow known case is one registered kernel with no neighbours
-        // for even the required EP passes to combine into a different kernel.
-        if lowered.num_nodes() != 1 || !lowered.subgraphs().is_empty() {
+        // Do not price only the outer nodes of a program with nested work.
+        if lowered.num_nodes() == 0
+            || !lowered.subgraphs().is_empty()
+            || !lowered.model_functions.is_empty()
+        {
             return Ok(None);
         }
-        let work = (|| {
-            let node = lowered.nodes().values().next()?;
-            if node.has_runtime_artifact() {
-                return None;
-            }
-            let opset = lowered.effective_opset(node)?;
-            leaf.context
-                .registry
-                .lookup(&node.op_type, node.domain(), opset)?
-                .lowered_host_work(&lowered, node)
-                .map(|work| Arc::from([work]))
-        })();
-        Ok(work)
+        let order = lowered.topological_order().map_err(|error| {
+            EpError::KernelFailed(format!(
+                "cannot report work for the prepared CPU Host region: {error}; select an acyclic region before pricing it"
+            ))
+        })?;
+        Ok(order
+            .into_iter()
+            .map(|id| {
+                let node = lowered.node(id);
+                // CPU scoped passes still run under required-only compilation.
+                // A body containing only Add and Relu cannot trigger their
+                // fusions; other bodies need a report from after those passes.
+                if node.has_runtime_artifact()
+                    || !node.is_default_domain()
+                    || !matches!(node.op_type.as_str(), "Add" | "Relu")
+                {
+                    return None;
+                }
+                let opset = lowered.effective_opset(node)?;
+                leaf.context
+                    .registry
+                    .lookup(&node.op_type, node.domain(), opset)?
+                    .lowered_host_work(&lowered, node)
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(Arc::from))
     }
 
     fn compile_selected_host_region(

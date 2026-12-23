@@ -512,8 +512,8 @@ pub(super) struct DeviceBuffer {
 mod bound;
 mod replay;
 pub use bound::{
-    CompletedDeviceDispatch, PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceStream,
-    PreparedDeviceDispatch, PreparedDeviceWarmup,
+    CompletedDeviceDispatch, DeviceDispatchInput, PendingDeviceDispatch, PluginDeviceAllocation,
+    PluginDeviceStream, PreparedDeviceDispatch, PreparedDeviceWarmup,
 };
 pub(super) use bound::{DispatchWorkspace, prepare_dispatch};
 pub use replay::{
@@ -1871,15 +1871,7 @@ fn check_resident_input<'a>(
     let HostOrtValueStorage::Resident(buffer) = &value.storage else {
         unreachable!("resident tensor owns a Device allocation");
     };
-    let expected =
-        HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
-    if !Arc::ptr_eq(&buffer.allocator.runtime, runtime)
-        || buffer.info != info
-        || buffer.len != spec.len
-        || value.tensor.dtype != expected.dtype
-        || value.tensor.dims != expected.dims
-        || !live.insert(buffer.token)
-    {
+    if !matches_device_input(runtime, info, spec, value, buffer)? || !live.insert(buffer.token) {
         return Err(kernel_error(format!(
             "resident input must be a distinct completed {:?} {:?} tensor from this exact runtime",
             spec.dtype, spec.shape
@@ -1888,13 +1880,31 @@ fn check_resident_input<'a>(
     Ok(buffer)
 }
 
+fn matches_device_input(
+    runtime: &Arc<PluginRuntime>,
+    info: *const ort::OrtMemoryInfo,
+    spec: &TensorSpec,
+    value: &HostOrtValue,
+    buffer: &DeviceBuffer,
+) -> Result<bool> {
+    let expected =
+        HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
+    Ok(Arc::ptr_eq(&buffer.allocator.runtime, runtime)
+        && buffer.info == info
+        && buffer.len == spec.len
+        && value.tensor.dtype == expected.dtype
+        && value.tensor.dims == expected.dims)
+}
+
 fn resident_output(value: HostOrtValue) -> PluginDeviceTensor {
-    let HostOrtValueStorage::Device(buffer) = value.storage else {
-        unreachable!("completed resident output owns a Device allocation");
+    let buffer = match value.storage {
+        HostOrtValueStorage::Device(buffer) => Rc::new(buffer),
+        HostOrtValueStorage::BoundDeviceOutput(buffer) => buffer,
+        _ => unreachable!("completed resident output owns a Device allocation"),
     };
     PluginDeviceTensor(HostOrtValue {
         tensor: value.tensor,
-        storage: HostOrtValueStorage::Resident(Rc::new(buffer)),
+        storage: HostOrtValueStorage::Resident(buffer),
     })
 }
 
@@ -2283,11 +2293,25 @@ mod tests {
         #[repr(C)]
         struct Stream {
             api: ort::OrtSyncStreamImpl,
+            work: MockSubmission,
+            queued: Vec<MockSubmission>,
+            producer: *mut u32,
+        }
+        #[derive(Default)]
+        struct MockSubmission {
+            source: *const u32,
             pending: [*mut u32; 2],
             scratch: *mut u32,
-            producer: *mut u32,
             recording: *const u32,
             rejected_before_scratch: bool,
+        }
+        impl Stream {
+            fn start(&mut self, state: *mut c_void) {
+                if !self.work.pending[0].is_null() {
+                    self.queued.push(std::mem::take(&mut self.work));
+                }
+                self.work.recording = state.cast();
+            }
         }
         unsafe extern "C" fn handle(raw: *mut ort::OrtSyncStreamImpl) -> *mut c_void {
             raw.cast()
@@ -2298,31 +2322,45 @@ mod tests {
             if FAIL_FLUSH.load(std::sync::atomic::Ordering::Relaxed) {
                 return status_error("fake flush could not prove completion");
             }
-            let pending = unsafe { (*raw.cast::<Stream>()).pending };
-            let scratch = unsafe { (*raw.cast::<Stream>()).scratch };
-            let producer = unsafe { (*raw.cast::<Stream>()).producer };
+            // SAFETY: this mock callback owns exclusive access to its stream.
+            let stream = unsafe { &mut *raw.cast::<Stream>() };
+            let producer = stream.producer;
             if !producer.is_null() {
                 if unsafe { *producer } != 42 {
                     return status_error("external producer was not retained through flush");
                 }
-                if pending[0].is_null() {
+                if stream.work.pending[0].is_null() && stream.queued.is_empty() {
                     return ptr::null_mut();
                 }
             }
-            if !unsafe { (*raw.cast::<Stream>()).rejected_before_scratch }
-                && (scratch.is_null() || unsafe { *scratch } != SCRATCH_MARKER)
+            for work in stream
+                .queued
+                .drain(..)
+                .chain([std::mem::take(&mut stream.work)])
             {
-                return status_error("fake compute scratch was not retained through flush");
-            }
-            if pending[0].is_null() {
-                return status_error("fake compute did not submit to this stream");
-            }
-            let recording = unsafe { (*raw.cast::<Stream>()).recording };
-            if recording.is_null() || unsafe { *recording } != STATE_MARKER {
-                return status_error("fake submitted graph state was not retained through flush");
-            }
-            for value in pending.into_iter().filter(|value| !value.is_null()) {
-                unsafe { *value += 1 };
+                if !work.rejected_before_scratch
+                    && (work.scratch.is_null() || unsafe { *work.scratch } != SCRATCH_MARKER)
+                {
+                    return status_error("fake compute scratch was not retained through flush");
+                }
+                if work.pending[0].is_null() {
+                    return status_error("fake compute did not submit to this stream");
+                }
+                if work.recording.is_null() || unsafe { *work.recording } != STATE_MARKER {
+                    return status_error(
+                        "fake submitted graph state was not retained through flush",
+                    );
+                }
+                for (index, value) in work.pending.into_iter().enumerate() {
+                    if !value.is_null() {
+                        unsafe {
+                            if !work.source.is_null() {
+                                *value = *work.source + index as u32 * 10;
+                            }
+                            *value += 1;
+                        };
+                    }
+                }
             }
             ptr::null_mut()
         }
@@ -2344,11 +2382,9 @@ mod tests {
                         Release: Some(release_stream),
                         ..Default::default()
                     },
-                    pending: [ptr::null_mut(); 2],
-                    scratch: ptr::null_mut(),
+                    work: MockSubmission::default(),
+                    queued: Vec::new(),
                     producer: ptr::null_mut(),
-                    recording: ptr::null(),
-                    rejected_before_scratch: false,
                 }))
                 .cast();
             }
@@ -2368,6 +2404,7 @@ mod tests {
             std::sync::atomic::AtomicUsize::new(0);
         static DEVICE_ALLOCS: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
+        static COMPUTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         static FLUSHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         static FAIL_FLUSH: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
@@ -2483,6 +2520,7 @@ mod tests {
             state: *mut c_void,
             ctx: *mut ort::OrtKernelContext,
         ) -> ort::OrtStatusPtr {
+            COMPUTES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             run_reentry_hook();
             let api = unsafe { &*host::ort_api() };
             let (mut input, mut output, mut src, mut dst, mut stream) = (
@@ -2509,8 +2547,8 @@ mod tests {
                             "fake Device submission did not certify the exact stream",
                         );
                     }
-                    (*stream.cast::<Stream>()).recording = state.cast();
                 }
+                (*stream.cast::<Stream>()).start(state);
                 if matches!(
                     super::super::ffi_helpers::ort_value_from_ptr(input).storage,
                     HostOrtValueStorage::Resident(_) | HostOrtValueStorage::ExternalDevice { .. }
@@ -2522,15 +2560,14 @@ mod tests {
                     }
                     api.ReleaseStatus.unwrap()(status);
                 }
-                *dst.cast::<u32>() = *src.cast::<u32>();
-                (*stream.cast::<Stream>()).pending[0] = dst.cast();
+                (*stream.cast::<Stream>()).work.source = src.cast();
+                (*stream.cast::<Stream>()).work.pending[0] = dst.cast();
                 let mut descriptor = ptr::null();
                 let status = api.GetTensorMemoryInfo.unwrap()(output, &mut descriptor);
                 if !status.is_null() {
                     return status;
                 }
                 let mut scratch = ptr::null_mut();
-                (*stream.cast::<Stream>()).rejected_before_scratch = false;
                 let status = api.KernelContext_GetScratchBuffer.unwrap()(
                     ctx,
                     descriptor,
@@ -2538,14 +2575,14 @@ mod tests {
                     &mut scratch,
                 );
                 if !status.is_null() {
-                    (*stream.cast::<Stream>()).rejected_before_scratch = true;
+                    (*stream.cast::<Stream>()).work.rejected_before_scratch = true;
                     return status;
                 }
                 if scratch.is_null() || scratch == dst {
                     return status_error("fake scratch must have distinct storage");
                 }
                 *scratch.cast::<u32>() = SCRATCH_MARKER;
-                (*stream.cast::<Stream>()).scratch = scratch.cast();
+                (*stream.cast::<Stream>()).work.scratch = scratch.cast();
                 if info.addr() == 5 {
                     // This fixture intentionally ignores the failure after
                     // the first successful workspace allocation.
@@ -2590,8 +2627,7 @@ mod tests {
                     if second_data == dst {
                         return status_error("fake outputs alias");
                     }
-                    *second_data.cast::<u32>() = *src.cast::<u32>() + 10;
-                    (*stream.cast::<Stream>()).pending[1] = second_data.cast();
+                    (*stream.cast::<Stream>()).work.pending[1] = second_data.cast();
                 }
             }
             ptr::null_mut()
@@ -2657,9 +2693,9 @@ mod tests {
                 }
                 let token = *seed_data.cast::<u32>();
                 *host_data.cast::<u32>() = token;
-                (*stream).recording = state.cast();
-                (*stream).pending = [host_data.cast(), ptr::null_mut()];
-                (*stream).rejected_before_scratch = token == 92;
+                (*stream).start(state);
+                (*stream).work.pending = [host_data.cast(), ptr::null_mut()];
+                (*stream).work.rejected_before_scratch = token == 92;
                 let scratch =
                     match super::super::device_submission::ReplayScratchAllocator::discover(
                         api, ctx,
@@ -2698,7 +2734,7 @@ mod tests {
                     Err(error) => return status_error(&error),
                 };
                 *first.cast::<u32>() = SCRATCH_MARKER;
-                (*stream).scratch = first.cast();
+                (*stream).work.scratch = first.cast();
                 if token == 99 {
                     return status_error("fake retained Compute failed after partial recording");
                 }
@@ -2828,9 +2864,9 @@ mod tests {
                 };
                 *y = 0;
                 let stream = stream.cast::<Stream>();
-                (*stream).pending = [y, ptr::null_mut()];
-                (*stream).recording = state.cast();
-                (*stream).rejected_before_scratch = true; // No scratch required by this recorder.
+                (*stream).start(state);
+                (*stream).work.pending = [y, ptr::null_mut()];
+                (*stream).work.rejected_before_scratch = true; // No scratch required by this recorder.
                 for operand in [sources[0], sources[1], sources[5]] {
                     let mut write = ptr::null_mut();
                     let status = api.GetTensorMutableData.unwrap()(operand.cast_mut(), &mut write);
@@ -3387,6 +3423,173 @@ mod tests {
             assert_eq!(token_of(&result), output_token);
             assert_eq!(stream.readback(&result).unwrap(), 12_u32.to_ne_bytes());
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
+            let prepare = |stream: &PluginDeviceStream, input, scratch_bytes| {
+                invocation
+                    .prepare_bound_dispatch(
+                        stream,
+                        &[input],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        &mut vec![stream.allocate(scratch_bytes).unwrap()],
+                        None,
+                    )
+                    .unwrap()
+            };
+            let alternate_stream = invocation.open_device_stream().unwrap();
+            let mut calls = [
+                prepare(&stream, &first, 4),
+                prepare(&alternate_stream, &input, 4),
+            ];
+            let flushes = FLUSHES.load(Relaxed);
+            let computes = COMPUTES.load(Relaxed);
+            // SAFETY: the mock records all deferred work on the supplied stream.
+            let error = unsafe { stream.run_dispatches(&mut calls) }.err().unwrap();
+            assert!(error.to_string().contains("call 1 uses a different stream"));
+            assert_eq!(FLUSHES.load(Relaxed), flushes);
+            assert_eq!(COMPUTES.load(Relaxed), computes);
+            // Both preparations survive the preflight failure.
+            let [mut left, mut right] = calls;
+            left.enqueue().unwrap().finish().unwrap();
+            right.enqueue().unwrap().finish().unwrap();
+
+            let mut calls = [prepare(&stream, &first, 4), prepare(&stream, &input, 4)];
+            let allocations = DEVICE_ALLOCS.load(Relaxed);
+            let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            let flushes = FLUSHES.load(Relaxed);
+            let computes = COMPUTES.load(Relaxed);
+            let error = stream.run_certified_dispatches(&mut calls).err().unwrap();
+            assert!(error.to_string().contains("call 0 does not certify"));
+            assert_eq!(COMPUTES.load(Relaxed), computes);
+            assert_eq!(FLUSHES.load(Relaxed), flushes);
+            // SAFETY: the mock records all deferred work on the supplied stream.
+            let mut completed = unsafe { stream.run_dispatches(&mut calls) }
+                .unwrap()
+                .into_iter();
+            for expected in [44_u32, 12] {
+                let result = completed.next().unwrap();
+                let token = token_of(&result.outputs[0]);
+                // SAFETY: the mock token owns one initialized Host u32 after
+                // the stream fence. Production Device pointers are opaque.
+                assert_eq!(unsafe { *token.cast::<u32>() }, expected);
+                assert_eq!(result.scratch.len(), 1);
+            }
+            assert!(completed.next().is_none());
+            assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
+            assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies);
+
+            let prepare_consumer = |invocation: &super::super::PreparedDeviceInvocation| {
+                invocation
+                    .prepare_sequence_dispatch(
+                        &stream,
+                        &[DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        None,
+                    )
+                    .unwrap()
+            };
+            let mut consumer = prepare_consumer(&invocation);
+            let error = consumer.enqueue().err().unwrap();
+            assert!(error.to_string().contains("submit it with its producer"));
+            let mut linked = [consumer, prepare(&stream, &first, 4)];
+            let computes = COMPUTES.load(Relaxed);
+            let flushes = FLUSHES.load(Relaxed);
+            // SAFETY: the mock defers reading inputs and writing outputs until
+            // Flush, where it executes the queued work in submission order.
+            let error = unsafe { stream.run_dispatches(&mut linked) }.err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("select a strictly earlier producer")
+            );
+            assert_eq!(COMPUTES.load(Relaxed), computes);
+            assert_eq!(FLUSHES.load(Relaxed), flushes);
+
+            linked.swap(0, 1);
+            let allocations = DEVICE_ALLOCS.load(Relaxed);
+            let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            // SAFETY: the mock executes all queued reads and writes in order
+            // at Flush, including the consumer's read of the producer output.
+            let mut results = unsafe { stream.run_dispatches(&mut linked) }.unwrap();
+            assert_eq!(results.len(), 2);
+            for (result, expected) in results.iter().zip([44_u32, 45]) {
+                // SAFETY: the mock token owns one initialized Host u32 after Flush.
+                assert_eq!(
+                    unsafe { *token_of(&result.outputs[0]).cast::<u32>() },
+                    expected
+                );
+            }
+            assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
+            assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies);
+            let producer = results[0].outputs.pop().unwrap();
+            let token = token_of(&producer);
+            let reclaimed = producer
+                .try_into_allocation()
+                .unwrap_or_else(|_| panic!("the fence released the consumer's read-only loan"));
+            assert_eq!(reclaimed.0.token, token);
+
+            let mut different = shared(owner.clone(), 0);
+            let Some(DeviceContract::Static(partition)) =
+                &mut Arc::get_mut(&mut different).unwrap().device_contract
+            else {
+                panic!("expected a static mock partition");
+            };
+            partition.inputs[0].dtype = DataType::Int32;
+            let different = super::super::PluginCompiledKernel { shared: different }
+                .prepare_device_invocation(&resident_only[..1])
+                .unwrap();
+            let mut linked = [prepare(&stream, &first, 4), prepare_consumer(&different)];
+            let computes = COMPUTES.load(Relaxed);
+            let flushes = FLUSHES.load(Relaxed);
+            // SAFETY: the mock executes deferred work in stream submission order.
+            let error = unsafe { stream.run_dispatches(&mut linked) }.err().unwrap();
+            assert!(error.to_string().contains("call 1 input 0 expects Int32"));
+            assert_eq!(COMPUTES.load(Relaxed), computes);
+            assert_eq!(FLUSHES.load(Relaxed), flushes);
+
+            let incomplete = super::super::PluginCompiledKernel {
+                shared: shared(owner.clone(), 2),
+            }
+            .prepare_device_invocation(&resident_only)
+            .unwrap()
+            .prepare_bound_dispatch(
+                &stream,
+                &[&first],
+                &mut vec![stream.allocate(4).unwrap(), stream.allocate(4).unwrap()],
+                &mut vec![stream.allocate(4).unwrap()],
+                None,
+            )
+            .unwrap();
+            let mut linked = [incomplete, prepare_consumer(&invocation)];
+            let computes = COMPUTES.load(Relaxed);
+            let flushes = FLUSHES.load(Relaxed);
+            // SAFETY: the mock executes deferred work in stream submission order.
+            let error = unsafe { stream.run_dispatches(&mut linked) }.err().unwrap();
+            assert!(error.to_string().contains("did not acquire output 1"));
+            assert_eq!(COMPUTES.load(Relaxed), computes + 1);
+            assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
+
+            let mut calls = [
+                prepare(&stream, &first, 4),
+                prepare(&stream, &input, 3),
+                prepare(&stream, &first, 4),
+            ];
+            let computes = COMPUTES.load(Relaxed);
+            let flushes = FLUSHES.load(Relaxed);
+            let published = kernel.shared.calls.load(Relaxed);
+            // SAFETY: the mock records all deferred work on the supplied stream.
+            let error = unsafe { stream.run_dispatches(&mut calls) }.err().unwrap();
+            let error = error.to_string();
+            assert!(error.contains("sequence call 1 failed"));
+            assert!(error.contains("needs 4 bytes but has 3"));
+            assert_eq!(COMPUTES.load(Relaxed), computes + 2);
+            assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
+            assert_eq!(kernel.shared.calls.load(Relaxed), published);
+            assert_eq!(
+                *owner.device.as_ref().unwrap().transaction.lock().unwrap(),
+                DeviceTransaction::Idle
+            );
         }
         let failed_runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
         let failed = super::super::PluginCompiledKernel {
@@ -3445,6 +3648,43 @@ mod tests {
                 .to_string()
                 .contains("Quarantined")
         );
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
+            let kernel = super::super::PluginCompiledKernel {
+                shared: shared(runtime.clone(), 0),
+            };
+            let invocation = kernel
+                .prepare_device_invocation(&resident_only[..1])
+                .unwrap();
+            let stream = invocation.open_device_stream().unwrap();
+            let input = invocation.upload_input(0, &seed, None).unwrap();
+            let mut calls = [(); 2].map(|()| {
+                invocation
+                    .prepare_bound_dispatch(
+                        &stream,
+                        &[&input],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        None,
+                    )
+                    .unwrap()
+            });
+            let frees = DEVICE_FREES.load(Relaxed);
+            let releases = STATE_RELEASES.load(Relaxed);
+            FAIL_FLUSH.store(true, Relaxed);
+            // SAFETY: the mock records all deferred work on the supplied stream.
+            let error = unsafe { stream.run_dispatches(&mut calls) }.err().unwrap();
+            FAIL_FLUSH.store(false, Relaxed);
+            assert!(error.to_string().contains("withheld the output"));
+            assert_eq!(DEVICE_FREES.load(Relaxed), frees);
+            assert_eq!(STATE_RELEASES.load(Relaxed), releases);
+            assert_eq!(kernel.shared.calls.load(Relaxed), 0);
+            assert_eq!(
+                *runtime.device.as_ref().unwrap().transaction.lock().unwrap(),
+                DeviceTransaction::Quarantined
+            );
+        }
         for (mode, expected, transaction) in [
             (
                 2,

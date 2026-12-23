@@ -3013,7 +3013,8 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
     use nxrt_ep_api::abi::extensions::{
         CAP_CUDA_LEGACY_STREAM_FENCE_V1, CAP_DEVICE_ARGMAX_V1, CAP_DEVICE_GRAPH_V1,
         CAP_DEVICE_RUNTIME_V1, CAP_INDEPENDENT_COMPUTE_INFOS_V1, CAP_OFFLOAD_TELEMETRY_V1,
-        CAP_RETAIN_MODEL_FUNCTION_V1, CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
+        CAP_ORDERED_DEVICE_COMPUTE_V1, CAP_RETAIN_MODEL_FUNCTION_V1,
+        CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
     };
 
     #[cfg(feature = "cuda")]
@@ -3029,6 +3030,7 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
             | CAP_CREATE_CONFIGURED_FACTORY_V1
             | CAP_DEVICE_RUNTIME_V1
             | CAP_INDEPENDENT_COMPUTE_INFOS_V1
+            | CAP_ORDERED_DEVICE_COMPUTE_V1
             | CAP_RETAIN_MODEL_FUNCTION_V1,
         configure: Some(nxrt_ep_configure_v1),
         create_governed_factory: Some(nxrt_ep_create_governed_factory_v1),
@@ -3042,6 +3044,7 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
         query_device_runtime_api: Some(cuda_ext_hooks::query_device_runtime_api),
         retain_model_function: Some(retain_packed_function),
         independent_compute_infos: Some(independent_compute_infos),
+        ordered_device_compute: Some(ordered_device_compute),
         ..NxrtEpExtensionsV1::default()
     };
     #[cfg(not(feature = "cuda"))]
@@ -3064,6 +3067,22 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
 extern "C" fn independent_compute_infos() -> u8 {
     // The Native adapter allocates and releases each Compile batch separately.
     1
+}
+
+#[cfg(feature = "cuda")]
+unsafe extern "C" fn ordered_device_compute(
+    info: *const nxrt_ep_plugin::nxrt_api::OrtNodeComputeInfo,
+    native_stream: usize,
+) -> u8 {
+    std::panic::catch_unwind(|| {
+        let Some(stream) = std::num::NonZeroUsize::new(native_stream) else {
+            return 0;
+        };
+        // SAFETY: the extension caller supplies a live ComputeInfo from this image.
+        unsafe { nxrt_ep_plugin::compute::ExportedComputeInfo::from_callback(info) }
+            .map_or(0, |info| u8::from(info.orders_device_dispatch_on(stream)))
+    })
+    .unwrap_or(0)
 }
 
 const _: nxrt_ep_api::abi::extensions::QueryEpExtensionsV1 = nxrt_ep_query_extensions_v1;

@@ -569,6 +569,12 @@ impl PreparedDeviceInvocation {
         super::device::PluginDeviceStream::new(&self.kernel.shared)
     }
 
+    /// Whether this exact compiled invocation certifies prebound dispatch on
+    /// the supplied stream without an intervening host fence or host scratch.
+    pub fn supports_ordered_dispatch_on(&self, stream: &super::PluginDeviceStream) -> bool {
+        self.host_slots.is_empty() && stream.certifies_ordered_call(&self.kernel.shared)
+    }
+
     /// Bind one invocation with completed resident inputs and the caller's
     /// exclusive outputs and ordered whole-allocation scratch loans. Prepare
     /// outside graph capture. Validation or busy rejection leaves the loans
@@ -583,7 +589,29 @@ impl PreparedDeviceInvocation {
     ) -> Result<super::PreparedDeviceDispatch> {
         self.prepare_dispatch_with_workspace(
             stream,
-            inputs,
+            inputs
+                .iter()
+                .map(|&input| super::DeviceDispatchInput::Resident(input)),
+            outputs,
+            super::device::DispatchWorkspace::Loans(scratch),
+            extents,
+        )
+    }
+
+    /// Prepare a call that may read a prior output in `run_dispatches`.
+    /// Earlier outputs are resolved and checked only when the complete
+    /// ordered sequence is admitted, not published as resident tensors.
+    pub fn prepare_sequence_dispatch(
+        &self,
+        stream: &super::PluginDeviceStream,
+        inputs: &[super::DeviceDispatchInput<'_>],
+        outputs: &mut Vec<super::PluginDeviceAllocation>,
+        scratch: &mut Vec<super::PluginDeviceAllocation>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PreparedDeviceDispatch> {
+        self.prepare_dispatch_with_workspace(
+            stream,
+            inputs.iter().copied(),
             outputs,
             super::device::DispatchWorkspace::Loans(scratch),
             extents,
@@ -604,7 +632,9 @@ impl PreparedDeviceInvocation {
     ) -> Result<super::PreparedDeviceWarmup> {
         self.prepare_dispatch_with_workspace(
             stream,
-            inputs,
+            inputs
+                .iter()
+                .map(|&input| super::DeviceDispatchInput::Resident(input)),
             outputs,
             super::device::DispatchWorkspace::Warmup {
                 byte_limit: scratch_byte_limit,
@@ -614,10 +644,10 @@ impl PreparedDeviceInvocation {
         .map(super::PreparedDeviceWarmup::new)
     }
 
-    fn prepare_dispatch_with_workspace(
+    fn prepare_dispatch_with_workspace<'a>(
         &self,
         stream: &super::PluginDeviceStream,
-        inputs: &[&super::PluginDeviceTensor],
+        inputs: impl ExactSizeIterator<Item = super::DeviceDispatchInput<'a>>,
         outputs: &mut Vec<super::PluginDeviceAllocation>,
         workspace: super::device::DispatchWorkspace<'_>,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
