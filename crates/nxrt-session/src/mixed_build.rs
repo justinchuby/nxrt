@@ -52,7 +52,7 @@ pub(crate) fn compiled_host_fallback(
     clippy::too_many_arguments,
     reason = "Cold ordered construction reuses the caller's preparation, model path, and load limits"
 )]
-pub(super) fn try_build_ordered_host_split(
+pub(super) fn try_build_ordered_host_cover(
     graph: &Graph,
     weights: &Arc<WeightStore>,
     slots: &[ProviderPlacement],
@@ -79,7 +79,7 @@ pub(super) fn try_build_ordered_host_split(
     }
     let mut providers = slots.to_vec();
     let compile_fallback = || compiled_host_fallback(cpu, weights, limits);
-    let plan = match crate::hetero::plan_ordered_host_split(
+    let plan = match crate::hetero::plan_ordered_host_cover(
         graph,
         &mut providers,
         weights,
@@ -148,7 +148,7 @@ pub(super) fn try_build_homogeneous_host_cover(
     let path = selected.model_path.as_deref();
     let mut providers = [provider];
     let plan = if ordered {
-        crate::hetero::plan_ordered_host_split(graph, &mut providers, weights, limits, path, None)
+        crate::hetero::plan_ordered_host_cover(graph, &mut providers, weights, limits, path, None)
     } else {
         crate::hetero::plan_automatic_host_split(graph, &providers, weights, limits, path)
     };

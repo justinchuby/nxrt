@@ -580,7 +580,7 @@ fn build_ordered_with_policy(
             .collect::<Vec<_>>();
         if !preserve_single_opset
             && selected.shared_weights.is_none()
-            && let Some(exec) = mixed::try_build_ordered_host_split(
+            && let Some(exec) = mixed::try_build_ordered_host_cover(
                 &graph,
                 &weights,
                 &slots,

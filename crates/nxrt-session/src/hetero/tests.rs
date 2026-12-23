@@ -4408,7 +4408,7 @@ fn ordered_host_completion_backtracks_without_replacing_priority_regions() {
                 provider: tail.clone(),
             },
         ];
-        let plan = plan_ordered_host_split(&graph, &mut providers, &weights, &limits, None, None);
+        let plan = plan_ordered_host_cover(&graph, &mut providers, &weights, &limits, None, None);
         if !symbolic || compatible_alternative {
             let plan = plan.unwrap().expect("complete Host cover");
             let selected: Vec<_> = plan
@@ -7098,6 +7098,106 @@ fn ordered_executor_uses_explicit_fallback_for_an_unsplittable_sequence_graph() 
 #[test]
 fn ordered_session_uses_compiled_host_offers_after_whole_provider_declines() {
     check_ordered_host_offers(None, Default::default());
+}
+
+#[test]
+fn ordered_session_accepts_a_whole_host_offer_after_legacy_probes_decline() {
+    let graph = build_chain(&["Neg"]);
+    let (id, node) = graph.nodes().iter().next().unwrap();
+    let offer = SourceRegionClaim {
+        node_ids: vec![id],
+        input_values: node.input_values().collect(),
+        output_values: node.output_values().collect(),
+        lowered_work: None,
+    };
+    let limits = OnnxLoadLimits::default();
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    for (hetero_enabled, fail_compile) in [(false, false), (true, false), (true, true)] {
+        let mut provider = AcceleratorEp::new(vec![]);
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_offers = Some(vec![offer.clone()]);
+        provider.return_host_artifact = !fail_compile;
+        let provider = Arc::new(provider);
+        let order = crate::ExecutionProviderOrder::new(Arc::new(AcceleratorEp::new(vec![])))
+            .then(provider.clone());
+        let result = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights(),
+            order,
+            false,
+            hetero_enabled,
+            Some(cpu_slot(2).provider),
+            None,
+            &limits,
+        );
+        assert_eq!(
+            provider.compiled_host_claims.lock().unwrap().as_slice(),
+            std::slice::from_ref(&offer)
+        );
+        if fail_compile {
+            let error = result
+                .err()
+                .expect("an accepted compile failure is terminal");
+            assert!(error.to_string().contains("recorded model source path"));
+            continue;
+        }
+        let mut plan = result.unwrap();
+        let routes = plan
+            .routing()
+            .expect("retain the declared whole Host offer");
+        let [region] = routes.plan.partitions.as_slice() else {
+            panic!("expected exactly one compiled Host region");
+        };
+        assert_eq!(region.ep, EpId(1));
+        assert!(matches!(
+            region.execution,
+            PartitionExecution::CompiledHost(_)
+        ));
+        assert!(routes.plan.transfers.is_empty());
+        assert_eq!(
+            plan.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [1., -2., 3., -4.]
+        );
+    }
+
+    let mut fallback = AcceleratorEp::new(vec!["Neg"]);
+    fallback.device = DeviceId::cpu();
+    fallback.host_model_paths = Some(ModelPathLog::default());
+    fallback.host_offers = Some(vec![offer]);
+    let fallback = Arc::new(fallback);
+    let order = crate::ExecutionProviderOrder::new(Arc::new(AcceleratorEp::new(vec![])))
+        .then(Arc::new(AcceleratorEp::new(vec![])));
+    let mut plan = crate::session_build::build_ordered_with_mode(
+        graph,
+        weights(),
+        order,
+        false,
+        true,
+        Some(fallback.clone()),
+        None,
+        &limits,
+    )
+    .unwrap();
+    assert!(
+        plan.single().is_some(),
+        "an appended-only offer must not win"
+    );
+    assert_eq!(
+        fallback
+            .host_model_paths
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .len(),
+        1,
+        "the fallback's offer was queried"
+    );
+    assert!(fallback.compiled_host_claims.lock().unwrap().is_empty());
+    assert_eq!(
+        plan.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [1., -2., 3., -4.]
+    );
 }
 
 #[test]
