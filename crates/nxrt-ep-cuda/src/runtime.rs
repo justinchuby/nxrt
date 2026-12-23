@@ -1180,7 +1180,7 @@ impl GraphUseGate {
                     )
                 } else {
                     EpError::KernelFailed(
-                        "cuda_ep: graph replay or retirement is still in progress on this stream; finish these operations before beginning capture".into(),
+                        "cuda_ep: graph replay, retirement or a boundary copy is still in progress on this stream; finish these operations before beginning capture".into(),
                     )
                 }
             })
@@ -1201,11 +1201,15 @@ impl GraphUseGate {
     }
 
     fn admit_replay(&self) -> Result<GraphStreamAdmission<'_>> {
-        self.admit_stream_operation("replay")
+        self.admit_stream_operation("replay a CUDA graph")
     }
 
     fn admit_retirement(&self) -> Result<GraphStreamAdmission<'_>> {
-        self.admit_stream_operation("reset")
+        self.admit_stream_operation("reset a CUDA graph")
+    }
+
+    fn admit_copy(&self) -> Result<GraphStreamAdmission<'_>> {
+        self.admit_stream_operation("enqueue a boundary copy")
     }
 
     fn admit_stream_operation(&self, operation: &str) -> Result<GraphStreamAdmission<'_>> {
@@ -1217,7 +1221,7 @@ impl GraphUseGate {
             .map_err(|state| {
                 if state == Self::CAPTURING {
                     EpError::KernelFailed(format!(
-                        "cuda_ep: cannot {operation} a CUDA graph during a registered capture on this stream; finish or abort it on the recording thread and retry after capture has settled",
+                        "cuda_ep: cannot {operation} during a registered capture on this stream; finish or abort it on the recording thread and retry after capture has settled",
                     ))
                 } else {
                     EpError::KernelFailed(
@@ -1233,15 +1237,19 @@ fn graph_use_gate_keeps_registered_capture_and_replay_enqueues_disjoint() {
     let gate = GraphUseGate::default();
     let first = gate.admit_replay().unwrap();
     let second = gate.admit_replay().unwrap();
+    let copy = gate.admit_copy().unwrap();
     assert!(gate.admit_capture().is_err());
     drop(first);
     assert!(gate.admit_capture().is_err());
     drop(second);
+    assert!(gate.admit_capture().is_err());
+    drop(copy);
 
     gate.admit_capture().unwrap();
     assert!(gate.is_capturing());
     assert!(gate.admit_capture().is_err());
     assert!(gate.admit_replay().is_err());
+    assert!(gate.admit_copy().is_err());
     gate.release_capture();
     assert!(!gate.is_capturing());
     drop(gate.admit_replay().unwrap());
@@ -2860,6 +2868,21 @@ impl CudaRuntime {
         };
         let (_, had_graph) = graph.reset(token)?;
         Ok(had_graph)
+    }
+
+    /// Hold stream admission across both event edges and the DMA enqueue.
+    /// These operations use explicit non-default queues and do not synchronize
+    /// the device. Unrelated sessions can keep capturing on their own streams.
+    pub(crate) fn admit_boundary_copy(&self) -> Result<impl Drop + '_> {
+        let admission = self.graph_use.admit_copy()?;
+        self.bind()?;
+        // Check externally initiated capture as well as registered graph owners.
+        if self.is_capturing()? {
+            return Err(EpError::KernelFailed(
+                "cuda_ep: boundary copy on a capturing stream would capture borrowed storage; stage the input before capture".into()
+            ));
+        }
+        Ok(admission)
     }
 
     fn admit_graph_retirement(

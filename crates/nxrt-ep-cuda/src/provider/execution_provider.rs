@@ -1711,6 +1711,23 @@ impl ExecutionProvider for CudaExecutionProvider {
         unsafe { self.runtime.dtod(src_p, dst_p, size) }
     }
 
+    unsafe fn try_copy_on_stream(
+        &self,
+        stream: std::num::NonZeroUsize,
+        src: &DeviceBuffer,
+        dst: &mut DeviceBuffer,
+        size: usize,
+    ) -> Result<bool> {
+        if stream.get() != self.runtime.stream_ptr() as usize {
+            return Ok(false);
+        }
+        let _admission = self.runtime.admit_boundary_copy()?;
+        // SAFETY: the stream and capture scope are checked above. The caller
+        // retains both endpoints through completion, including on failure.
+        unsafe { nxrt_ep_api::provider::enqueue_fenced_copy(self, src, dst, size) }?;
+        Ok(true)
+    }
+
     fn copy_async(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> Result<Fence> {
         assert_eq!(
             dst.device(),
