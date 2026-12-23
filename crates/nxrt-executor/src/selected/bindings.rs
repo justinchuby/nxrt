@@ -4,16 +4,16 @@ use super::*;
 /// validation registration and retained input owner throughout the run.
 pub struct RegionBinding<'a> {
     pub(super) binding: &'a mut DeviceIoBinding,
-    input: String,
-    output: Option<String>,
+    input: Option<Arc<str>>,
+    output: Option<Arc<str>>,
     compact_history: Option<&'a KvTail>,
 }
 
 impl<'a> RegionBinding<'a> {
     pub fn new(
         binding: &'a mut DeviceIoBinding,
-        input: Option<String>,
-        output: Option<String>,
+        input: Option<Arc<str>>,
+        output: Option<Arc<str>>,
     ) -> Result<Self> {
         if input.is_some() != binding.binds_input()
             || output.is_some() != binding.output_name().is_some()
@@ -25,7 +25,7 @@ impl<'a> RegionBinding<'a> {
         }
         Ok(Self {
             binding,
-            input: input.unwrap_or_default(),
+            input,
             output,
             compact_history: None,
         })
@@ -58,11 +58,13 @@ fn ports<'a>(
     bindings
         .iter()
         .map(|b| (b, b.input_name(), b.output_name()))
-        .chain(
-            regional
-                .iter()
-                .map(|p| (&*p.binding, p.input.as_str(), p.output.as_deref())),
-        )
+        .chain(regional.iter().map(|p| {
+            (
+                &*p.binding,
+                p.input.as_deref().unwrap_or_default(),
+                p.output.as_deref(),
+            )
+        }))
 }
 
 /// Cold metadata identity includes the provider context and collection policy.
@@ -1686,28 +1688,12 @@ impl Executor {
     ) -> Result<HashMap<SymbolId, usize>> {
         self.supplied_host_inputs.clear();
         let result = (|| {
-            let mut bindings: HashMap<SymbolId, usize> = HashMap::new();
-            for (argument, (name, tensor)) in inputs.iter().enumerate() {
-                let vid =
-                    *self
-                        .input_index
-                        .get(*name)
-                        .ok_or_else(|| RuntimeError::InputNotFound {
-                            name: (*name).to_string(),
-                        })?;
-                if self.map_values.contains(&vid) {
-                    return Err(RuntimeError::SequenceOp {
-                        op: "<graph input>".into(),
-                        reason: format!(
-                            "input '{name}' is a map, not a tensor; bind it via run_outputs_with_maps"
-                        ),
-                    });
-                }
-                self.supplied_host_inputs.record(vid, argument);
-                super::input_presence::require_contiguous(name, tensor)?;
-                self.bind_input_shape(name, vid, tensor.dtype(), tensor.shape(), &mut bindings)?;
-            }
-            self.supplied_host_inputs.finish();
+            let mut bindings = self.input_ports.collect(
+                &self.graph,
+                &mut self.supplied_host_inputs,
+                inputs,
+                |id| (self.value_dtypes[&id], self.value_shapes[&id].as_ref()),
+            )?;
             for (&vid, value) in &external.inputs {
                 let name = self.graph.value(vid).name.as_deref().unwrap_or("<unnamed>");
                 self.bind_input_shape(name, vid, value.dtype, &value.shape, &mut bindings)?;
@@ -1722,6 +1708,8 @@ impl Executor {
                     .unwrap_or("<unnamed default>");
                 self.bind_input_shape(name, vid, weight.dtype(), weight.dims(), &mut bindings)?;
             }
+            self.supplied_host_inputs
+                .validate(inputs, |id| external.supplies(id))?;
             Ok(bindings)
         })();
         if result.is_err() {
@@ -1731,15 +1719,7 @@ impl Executor {
     }
 
     fn validate_binding_dtype(&self, name: &str, value: ValueId, dtype: DataType) -> Result<()> {
-        let expected = self.value_dtypes[&value];
-        if dtype != expected {
-            return Err(RuntimeError::DtypeMismatch {
-                name: name.to_string(),
-                expected: format!("{expected:?}"),
-                got: format!("{dtype:?}"),
-            });
-        }
-        Ok(())
+        super::input_presence::validate_dtype(name, self.value_dtypes[&value], dtype)
     }
 
     pub(super) fn bind_input_shape(
@@ -1849,7 +1829,8 @@ impl Executor {
         let mut bound_maps = Vec::with_capacity(maps.len());
         for &(name, map) in maps {
             let vid = *self
-                .input_index
+                .input_ports
+                .index
                 .get(name)
                 .ok_or_else(|| RuntimeError::InputNotFound { name: name.into() })?;
             let expected = super::ml_maps::map_types(self.graph.value(vid)).ok_or_else(|| {
@@ -2490,7 +2471,7 @@ impl Executor {
         if schedule.is_single_graph() {
             return false;
         }
-        let Some(input) = self.input_index.get(binding.input_name()) else {
+        let Some(input) = self.input_ports.index.get(binding.input_name()) else {
             return false;
         };
         !schedule.segments.iter().any(|segment| {
@@ -2605,7 +2586,7 @@ impl Executor {
         let mapped = regional.iter_mut().map(|p| {
             (
                 &mut *p.binding,
-                Some((p.input.as_str(), p.output.as_deref())),
+                Some((p.input.as_deref().unwrap_or_default(), p.output.as_deref())),
             )
         });
         for (binding_index, (binding, names)) in local.chain(mapped).enumerate() {
@@ -2629,7 +2610,7 @@ impl Executor {
             let required = crate::tensor::required_binding_bytes(dtype, physical_shape, name)?;
             crate::tensor::validate_binding_capacity(name, dtype, physical_shape, required, len)?;
             if bind_input {
-                let input_vid = *self.input_index.get(input_name).ok_or_else(|| {
+                let input_vid = *self.input_ports.index.get(input_name).ok_or_else(|| {
                     RuntimeError::InputNotFound {
                         name: input_name.to_string(),
                     }
@@ -2753,7 +2734,7 @@ impl Executor {
                 if !binding.binds_input() || !binding.exposes_logical_input_shape() {
                     continue;
                 }
-                if let Some(&vid) = self.input_index.get(input)
+                if let Some(&vid) = self.input_ports.index.get(input)
                     && let Some(Some(shape)) = self.value_shapes.get(&vid)
                 {
                     for dim in shape.iter().skip(1) {
@@ -2768,7 +2749,7 @@ impl Executor {
                     if !binding.binds_input() || binding.exposes_logical_input_shape() {
                         continue;
                     }
-                    if let Some(&vid) = self.input_index.get(input)
+                    if let Some(&vid) = self.input_ports.index.get(input)
                         && !self
                             .input_binding_shape_policies
                             .get(&vid)

@@ -28,7 +28,8 @@ impl Executor {
         }
         let graph = self.graph();
         let external = |name: &str| {
-            self.input_index
+            self.input_ports
+                .index
                 .get(name)
                 .copied()
                 .filter(|&id| !graph.is_initializer(id))
@@ -268,7 +269,8 @@ impl<'exec, 'input, Source> ScopedBindings<'exec, 'input, Source> {
         for (source_index, &(name, input)) in inputs.iter().enumerate() {
             let id = *self
                 .executor
-                .input_index
+                .input_ports
+                .index
                 .get(name)
                 .ok_or_else(|| RuntimeError::InputNotFound { name: name.into() })?;
             if !provided.insert(id) {
@@ -321,7 +323,8 @@ impl<'exec, 'input, Source> ScopedBindings<'exec, 'input, Source> {
     ) -> Result<ValueId> {
         let id = *self
             .executor
-            .input_index
+            .input_ports
+            .index
             .get(name)
             .ok_or_else(|| RuntimeError::InputNotFound { name: name.into() })?;
         let value = self

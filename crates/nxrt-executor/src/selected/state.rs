@@ -228,14 +228,12 @@ pub struct Executor {
     pub(super) value_dtypes: HashMap<ValueId, DataType>,
     /// Topologically ordered execution plan (structure only; shapes per run).
     pub(super) plan: Vec<NodePlan>,
-    /// Name → value id for caller-bindable required and defaulted graph inputs.
-    pub(super) input_index: HashMap<String, ValueId>,
+    /// Caller-bindable names and required graph inputs.
+    pub(super) input_ports: super::input_presence::InputPorts,
     /// Name → value id for graph outputs (first occurrence in `graph.outputs`).
     pub(super) output_index: HashMap<String, ValueId>,
     /// Canonical host input IDs for the current successful validation pass.
     pub(super) supplied_host_inputs: super::input_presence::SuppliedHostInputs,
-    /// Value ids the caller must supply at `run` (graph inputs minus initializers).
-    pub(super) required_inputs: Vec<ValueId>,
     /// Modern optional inputs whose immutable source supplies omitted values.
     pub(super) overridable_inputs: super::initializer_defaults::OverridableInputs,
     /// Whether any value in the graph carries a symbolic dim. A fully-static
@@ -2026,6 +2024,10 @@ impl<'input> ExternalBindings<'input> {
             map_inputs: &[],
             parent_sources: None,
         }
+    }
+
+    pub(super) fn supplies(&self, id: ValueId) -> bool {
+        self.inputs.contains_key(&id) || self.map_input(id).is_some()
     }
 
     pub(super) fn map_input(&self, vid: ValueId) -> Option<&nxrt_tensor::map_sequence::MapValue> {

@@ -4,12 +4,26 @@ use super::*;
 use crate::{DeviceBindingOutputs, DeviceBindingTransferStats, ExternalTensorBinding};
 use nxrt_executor::selected::{HostWriter, KvTail};
 
+struct BoundaryPort {
+    value: ValueId,
+    region: usize,
+    local: Arc<str>,
+}
+
+impl BoundaryPort {
+    fn new(value: ValueId, region: usize) -> Self {
+        Self {
+            value,
+            region,
+            local: subgraph_value_name(value).into(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct BoundaryPorts {
-    // Issued by the compiled writer and tied to this immutable routing table.
-    persistent_aliases: HashSet<(ValueId, ValueId)>,
-    inputs: HashMap<String, (ValueId, usize)>,
-    outputs: HashMap<String, (ValueId, usize)>,
+    inputs: HashMap<String, BoundaryPort>,
+    outputs: HashMap<String, BoundaryPort>,
 }
 
 impl BoundaryPorts {
@@ -27,7 +41,7 @@ impl BoundaryPorts {
                     && let Some(name) = &value.name
                     && ports
                         .inputs
-                        .insert(name.clone(), (feed.value, index))
+                        .insert(name.clone(), BoundaryPort::new(feed.value, index))
                         .is_some()
                 {
                     shared.insert(feed.value);
@@ -38,37 +52,44 @@ impl BoundaryPorts {
                 if value.is_graph_output()
                     && let Some(name) = &value.name
                 {
-                    ports.outputs.insert(name.clone(), (id, index));
+                    ports
+                        .outputs
+                        .insert(name.clone(), BoundaryPort::new(id, index));
                 }
             }
         }
-        ports.inputs.retain(|_, (id, _)| !shared.contains(id));
-        ports.outputs.retain(|_, (id, _)| !consumed.contains(id));
+        ports.inputs.retain(|_, port| !shared.contains(&port.value));
+        ports
+            .outputs
+            .retain(|_, port| !consumed.contains(&port.value));
         ports
     }
 
-    pub(super) fn route(
-        &self,
-        input: Option<&str>,
-        output: &str,
-    ) -> Result<(usize, Option<ValueId>, ValueId)> {
-        let &(out, writer) = self.outputs.get(output).ok_or_else(|| {
+    fn output(&self, name: &str) -> Result<&BoundaryPort> {
+        self.outputs.get(name).ok_or_else(|| {
             unsupported(format!(
-                "output '{output}' must be a produced graph output with no other consuming region"
+                "output '{name}' must be a produced graph output with no other consuming region"
             ))
-        })?;
-        let past = match input {
-            None => None,
-            Some(name) => match self.inputs.get(name) {
-                Some(&(id, reader)) if reader == writer => Some(id),
-                _ => {
-                    return Err(unsupported(format!(
-                        "input '{name}' must be read exclusively by the region writing '{output}' and cannot also be returned"
-                    )));
-                }
-            },
-        };
-        Ok((writer, past, out))
+        })
+    }
+
+    fn pair(&self, input: &str, output: &str) -> Result<(&BoundaryPort, &BoundaryPort)> {
+        let out = self.output(output)?;
+        let past = self.inputs.get(input)
+            .filter(|port| port.region == out.region)
+            .ok_or_else(|| unsupported(format!(
+                "input '{input}' must be read exclusively by the region writing '{output}' and cannot also be returned"
+            )))?;
+        Ok((past, out))
+    }
+
+    pub(super) fn paired_values(
+        &self,
+        input: &str,
+        output: &str,
+    ) -> Result<(usize, ValueId, ValueId)> {
+        let (past, out) = self.pair(input, output)?;
+        Ok((out.region, past.value, out.value))
     }
 }
 
@@ -174,14 +195,8 @@ impl crate::InferenceSession {
             });
         }
         if let Some((routing, _)) = self.exec.routed_mut() {
-            let ports = routing
-                .boundary_ports
-                .get_mut()
-                .expect("host_alias_writer resolved the ports");
-            let (_, past, present) = ports.route(Some(input), output)?;
-            ports
-                .persistent_aliases
-                .insert((past.expect("paired input"), present));
+            let (_, past, present) = routing.boundary_ports().paired_values(input, output)?;
+            routing.persistent_aliases.insert((past, present));
         }
         Ok(())
     }
@@ -217,18 +232,23 @@ impl SessionPlan {
     }
 }
 
-struct HostRoute {
+struct HostRoute<'a> {
     region: usize,
-    input: Option<ValueId>,
-    output: Option<ValueId>,
+    input: Option<&'a BoundaryPort>,
+    output: Option<&'a BoundaryPort>,
 }
 
 impl<'a> HostBindings<'a> {
-    fn register(&mut self, route: &HostRoute, graph: &Graph) -> Result<&mut RegionBindings<'a>> {
+    fn register(
+        &mut self,
+        route: &HostRoute<'_>,
+        graph: &Graph,
+    ) -> Result<&mut RegionBindings<'a>> {
         let group = self.regions.entry(route.region).or_default();
         // Bound inputs are exclusive and never forwarded, so their IDs
         // cannot collide with the terminal outputs checked at publication.
-        if let Some(id) = route.input {
+        if let Some(port) = route.input {
+            let id = port.value;
             if !self.bound.insert(id) {
                 return Err(unsupported(format!(
                     "duplicate binding for input '{}'",
@@ -237,7 +257,8 @@ impl<'a> HostBindings<'a> {
             }
             group.inputs.insert(id);
         }
-        if let Some(id) = route.output {
+        if let Some(port) = route.output {
+            let id = port.value;
             if !self.bound.insert(id) {
                 return Err(unsupported(format!(
                     "duplicate binding for output '{}'",
@@ -252,7 +273,8 @@ impl<'a> HostBindings<'a> {
 
 impl RegionRouting {
     pub(super) fn boundary_ports(&self) -> &BoundaryPorts {
-        self.boundary_ports
+        self.program
+            .boundary_ports
             .get_or_init(|| BoundaryPorts::index(&self.program.graph, &self.program.steps))
     }
 
@@ -271,10 +293,8 @@ impl RegionRouting {
         output: &str,
         slot: &str,
     ) -> Option<HostWriter<'a>> {
-        let (region, Some(past), out) = self.boundary_ports().route(Some(input), output).ok()?
-        else {
-            return None;
-        };
+        let (past, out) = self.boundary_ports().pair(input, output).ok()?;
+        let region = out.region;
         let part = &self.program.steps[region];
         // Only a source offer was compiled against the original port names.
         // Extracted subgraphs can have a different plugin namespace.
@@ -283,13 +303,16 @@ impl RegionRouting {
             return None;
         };
         let child = self.host_writer(native, region)?;
-        let data = part.input_feeds.iter().find(|feed| feed.value == past)?;
+        let data = part
+            .input_feeds
+            .iter()
+            .find(|feed| feed.value == past.value)?;
         let index = part.input_feeds.iter().find(|feed| {
             matches!(feed.source, InputSource::External)
                 && !self.program.graph.is_initializer(feed.value)
                 && self.program.graph.value(feed.value).name.as_deref() == Some(slot)
         })?;
-        child.host_writer(&data.name, &subgraph_value_name(out), &index.name)
+        child.host_writer(&data.name, &out.local, &index.name)
     }
 
     fn persistent_route<'a>(
@@ -299,10 +322,12 @@ impl RegionRouting {
         output: Option<&str>,
         dtype: DataType,
         shape: &[usize],
-    ) -> Result<(HostRoute, &'a Executor)> {
+    ) -> Result<(HostRoute<'_>, &'a Executor)> {
         let (route, child) = self.host_route(native, input, output, dtype, shape)?;
-        if let Some(pair) = route.input.zip(route.output)
-            && !self.boundary_ports().persistent_aliases.contains(&pair)
+        if let Some((past, present)) = route.input.zip(route.output)
+            && !self
+                .persistent_aliases
+                .contains(&(past.value, present.value))
         {
             return Err(unsupported(format!(
                 "persistent alias '{}' to '{}' needs prepare_host_alias approval from its compiled writer",
@@ -320,32 +345,42 @@ impl RegionRouting {
         output: Option<&str>,
         dtype: DataType,
         shape: &[usize],
-    ) -> Result<(HostRoute, &'a Executor)> {
+    ) -> Result<(HostRoute<'_>, &'a Executor)> {
         let ports = self.boundary_ports();
         let route = if let Some(name) = output {
-            let (region, input, out) = ports.route(input, name)?;
+            let (input, out) = match input {
+                Some(input) => {
+                    let (past, out) = ports.pair(input, name)?;
+                    (Some(past), out)
+                }
+                None => (None, ports.output(name)?),
+            };
             HostRoute {
-                region,
+                region: out.region,
                 input,
                 output: Some(out),
             }
         } else {
             let name = input
                 .ok_or_else(|| unsupported("a binding needs an input or output name".into()))?;
-            let &(id, region) = ports.inputs.get(name).ok_or_else(|| unsupported(format!(
+            let port = ports.inputs.get(name).ok_or_else(|| unsupported(format!(
                 "input '{name}' must be an exclusive external input of one region and cannot also be returned"
             )))?;
             HostRoute {
-                region,
-                input: Some(id),
+                region: port.region,
+                input: Some(port),
                 output: None,
             }
         };
-        for id in route.input.into_iter().chain(route.output) {
-            let port = self.program.graph.value(id);
+        for boundary in route.input.into_iter().chain(route.output) {
+            let port = self.program.graph.value(boundary.value);
             if port.dtype().bit_size() == 0
                 || port.dtype() != dtype
-                || as_static_shape(port.shape()).as_deref() != Some(shape)
+                || !port
+                    .shape()
+                    .iter()
+                    .copied()
+                    .eq(shape.iter().copied().map(nxrt_ir::Dim::Static))
             {
                 return Err(unsupported(format!(
                     "port '{}' expects {:?} {:?}, got {dtype:?} {shape:?}",
@@ -421,8 +456,8 @@ impl RegionRouting {
             let input = binding.binds_input().then(|| binding.input_name());
             let output = binding.output_name();
             let tail = tails.and_then(|tails| {
-                let &(id, _) = self.boundary_ports().outputs.get(output?)?;
-                tails.get(&id)
+                let port = self.boundary_ports().outputs.get(output?)?;
+                tails.get(&port.value)
             });
             let (route, child) = self.persistent_route(
                 native,
@@ -468,8 +503,8 @@ impl RegionRouting {
             let group = plan.register(&route, &self.program.graph)?;
             let mut port = nxrt_executor::selected::RegionBinding::new(
                 binding,
-                route.input.map(subgraph_value_name),
-                route.output.map(subgraph_value_name),
+                route.input.map(|port| port.local.clone()),
+                route.output.map(|port| port.local.clone()),
             )?;
             if let Some(tail) = tail {
                 port.project_tail(child, tail)?;
@@ -549,8 +584,8 @@ impl RegionRouting {
             )?;
             let group = plan.register(&route, &self.program.graph)?;
             let regional = (
-                route.input.map(subgraph_value_name),
-                subgraph_value_name(route.output.expect("external output")),
+                route.input.map(|port| port.local.to_string()),
+                route.output.expect("external output").local.to_string(),
             );
             // SAFETY: the mapped ports are exclusive to this region, and the
             // caller keeps each allocation borrowed until all loans retire.

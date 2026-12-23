@@ -44,6 +44,12 @@ lane records on its own stream. Retiring a recording or dropping a lane
 releases only its resources. A failed fence still quarantines the shared
 runtime.
 
+The program indexes input names, required arguments and exclusive boundary
+ports once. Persistent bindings reuse the region-local port names. Each
+context retains its own argument positions. Each invocation
+binds current shapes and storage. A rejected bind clears its positions and
+leaves the other context unchanged.
+
 The session reserves the verification headers before building fresh Native
 executors under the original compiler and resource policy. Both contexts
 must prove that all mutable model state is explicit. The primary writer's
@@ -689,6 +695,10 @@ the copy path. Caller inputs and initializers retain their original owners.
   The execution scope returns the whole lane on success, error or unwind,
   including its pressure registration. Captures, pins and private arenas
   cannot borrow a shared lane.
+
+Direct workspace preparation accepts partial metadata. All plans reject
+duplicate names and competing Host and external owners before reserving
+workspace. Shape checks on the supplied tensors take precedence.
 
 Call `prepare_with_device_bindings` with a complete routed invocation before
 running it. Preparation validates the feeds and bound ports, reserves known

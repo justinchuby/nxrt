@@ -3399,6 +3399,8 @@ impl InferenceSession {
     /// Reserve known metadata workspace bounds without launching kernels. Inspect
     /// Complete versus Deferred; unresolved demand is admitted at actual eager
     /// dispatch, and neither report grants capture readiness.
+    /// Both execution and preparation reject duplicate or conflicting input
+    /// owners. Direct preparation can use partial feeds for metadata bounds.
     /// Routed plans validate the full source invocation. Serial regions on
     /// the same synchronous provider share each lifetime peak. Independent
     /// lanes contribute separate capacity. For Device scratch certification,

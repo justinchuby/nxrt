@@ -11505,6 +11505,10 @@ fn routed_verify_shares_device_program_and_isolates_execution_resources() {
     let verify = session.verify_exec.as_deref().unwrap();
     assert_ne!(verify.instance_id(), session.exec.instance_id());
     let instance = verify.instance_id();
+    assert!(std::ptr::eq(
+        session.exec.routing().unwrap().boundary_ports(),
+        verify.routing().unwrap().boundary_ports()
+    ));
     assert!(Arc::ptr_eq(
         &session.exec.routing().unwrap().program,
         &verify.routing().unwrap().program,

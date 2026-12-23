@@ -57,7 +57,10 @@ pub use nxrt_executor::ProviderPlacement;
 use nxrt_executor::{contains_model_function_calls, expand_model_function_nodes};
 use nxrt_executor::{
     legalize_for_placement,
-    selected::{OutputPositions, RegionFeed, RegionInputs, RegionOutputs, TensorInputPlan},
+    selected::{
+        OutputPositions, RegionFeed, RegionInputs, RegionOutputs, SuppliedHostInputs,
+        TensorInputPlan,
+    },
 };
 use nxrt_ir::{
     DataType, Graph, GraphViewCache, Node, NodeId, TensorLayout, ValueId, WeightRef,
@@ -4230,6 +4233,8 @@ fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) {
 /// context supplies its own stream, storage, validation and publication.
 struct RegionProgram {
     graph: Arc<Graph>,
+    inputs: TensorInputPlan,
+    boundary_ports: std::sync::OnceLock<BoundaryPorts>,
     weights: Arc<WeightStore>,
     plan: HeterogeneousPlan,
     primary: Option<EpId>,
@@ -4278,9 +4283,10 @@ pub(crate) struct RegionRouting {
     pub(crate) workspace_locations: std::sync::OnceLock<Box<[String]>>,
     workspaces: nxrt_executor::selected::RegionWorkspaces,
     transfers: TransferRecovery,
-    inputs: TensorInputPlan,
+    inputs: SuppliedHostInputs,
     private_feed: Option<(NativeRegionId, ValueId)>,
-    boundary_ports: std::sync::OnceLock<BoundaryPorts>,
+    // Authorizations belong to this exact compiled writer, never its sibling.
+    persistent_aliases: HashSet<(ValueId, ValueId)>,
     host_output_allocator: Option<crate::HostTensorAllocator>,
     leases: BoundaryLeases,
     // Stays set after failed retirement, even if a prefix was restored.
@@ -4754,6 +4760,8 @@ impl SessionPlan {
             plan_device_submissions(&plan, &mut steps, &native);
         }
         let program = Arc::new(RegionProgram {
+            inputs: TensorInputPlan::new(&graph),
+            boundary_ports: Default::default(),
             shared: SharedBoundaryPlan::plan(&graph, &plan, &provider_by_ep)?,
             build,
             outputs,
@@ -4794,7 +4802,7 @@ impl RegionRouting {
             leases: BoundaryLeases::default(),
             private_outputs: None,
             transfers: TransferRecovery::default(),
-            inputs: TensorInputPlan::new(&program.graph),
+            inputs: program.inputs.arguments(),
             private_feed: program.steps.iter().find_map(|part| {
                 let RegionTarget::Native(index) = part.runner else {
                     return None;
@@ -4807,7 +4815,7 @@ impl RegionRouting {
                     .find(|feed| matches!(feed.source, InputSource::External))
                     .map(|feed| (index, feed.value))
             }),
-            boundary_ports: Default::default(),
+            persistent_aliases: Default::default(),
             host_output_allocator,
             program,
             last_transfer_count: 0,
@@ -6017,7 +6025,7 @@ impl RegionRouting {
     fn producerless_source<'input, 'weight>(
         graph: &'weight Graph,
         value: ValueId,
-        ports: &TensorInputPlan,
+        ports: &SuppliedHostInputs,
         inputs: RegionInputs<'input>,
     ) -> Result<ProducerlessSource<'input, 'weight>> {
         if let Some(weight) = graph.initializers().get(&value) {
@@ -6118,7 +6126,10 @@ impl RegionRouting {
                 ),
             });
         }
-        Ok(self.inputs.bind_extents(inputs, external)?)
+        Ok(self
+            .program
+            .inputs
+            .bind_extents(&mut self.inputs, inputs, external)?)
     }
 
     pub(crate) fn execute_inputs(
