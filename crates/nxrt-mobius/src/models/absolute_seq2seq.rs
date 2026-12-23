@@ -70,18 +70,37 @@ pub struct CrossDecoderLayer {
     pub cross_attention: AttentionWeights,
 }
 
-pub struct AbsoluteSeq2Seq {
+pub struct AbsoluteSequence {
     pub hidden: usize,
     pub embedding_scale: f32,
     pub norm_epsilon: f32,
     pub activation: Activation,
-    pub encoder_input: TokenInput,
-    pub encoder_layers: Vec<Seq2SeqLayer>,
-    pub decoder_input: TokenInput,
-    pub decoder_layers: Vec<CrossDecoderLayer>,
+    pub tensors: BTreeMap<String, TensorBinding>,
+}
+
+pub struct EncoderStack {
+    pub input: TokenInput,
+    pub layers: Vec<Seq2SeqLayer>,
+}
+
+pub struct DecoderStack {
+    pub input: TokenInput,
+    pub layers: Vec<CrossDecoderLayer>,
     pub output: LinearWeights,
     pub logits_bias: LogitsBias,
-    pub tensors: BTreeMap<String, TensorBinding>,
+    pub source: EncoderMemory,
+    pub scale: AttentionScale,
+}
+
+pub enum EncoderMemory {
+    Masked,
+    Unmasked { positions: NonZeroUsize },
+}
+
+#[derive(Clone, Copy)]
+pub enum AttentionScale {
+    Scores,
+    Query,
 }
 
 pub enum LogitsBias {
@@ -130,11 +149,11 @@ fn additive_mask(op: &mut OpBuilder<'_>, keep: &Value) -> Result<Value> {
     )
 }
 
-impl AbsoluteSeq2Seq {
+impl AbsoluteSequence {
     /// `input_ids` and Int64 `attention_mask` have shape `[batch, source_sequence]`.
     /// `encoder_hidden_states` has shape `[batch, source_sequence, hidden]`.
-    pub fn build_encoder(&self, limits: Limits) -> Result<Graph> {
-        let geometry = self.geometry(self.encoder_input.heads)?;
+    pub fn build_encoder(&self, encoder: &EncoderStack, limits: Limits) -> Result<Graph> {
+        let geometry = self.geometry(encoder.input.heads, AttentionScale::Scores)?;
         let mut graph = GraphBuilder::new(limits);
         graph.set_name("absolute_seq2seq_encoder");
         let batch = graph.symbol("batch")?;
@@ -144,14 +163,14 @@ impl AbsoluteSeq2Seq {
         let mut op = graph.ops();
         let keep = key_visibility(&mut op, &mask)?;
         let bias = additive_mask(&mut op, &keep)?;
-        let mut x = self.embed(&mut op, &ids, None, None, &self.encoder_input)?;
-        let stack = &self.encoder_input.stack_norm;
-        for (i, layer) in self.encoder_layers.iter().enumerate() {
+        let mut x = self.embed(&mut op, &ids, None, None, &encoder.input)?;
+        let stack = &encoder.input.stack_norm;
+        for (i, layer) in encoder.layers.iter().enumerate() {
             x = op.with_scope(format!("encoder/layers/{i}"), |op| {
                 let weights = &layer.self_attention;
                 let input = self.branch_input(op, &x, &weights.norm, stack)?;
                 let bank = geometry.project_kv(self, op, &input, weights)?;
-                let branch = geometry.attend_bank(self, op, input, &bank, &bias, weights)?;
+                let branch = geometry.attend_bank(self, op, input, &bank, Some(&bias), weights)?;
                 let x = self.residual(op, &x, &branch, &weights.norm, stack)?;
                 self.feed_forward(op, x, layer, stack)
             })?;
@@ -165,17 +184,21 @@ impl AbsoluteSeq2Seq {
     /// covers cached and current tokens; cross-attention reads encoder outputs.
     pub fn build_decoder(
         &self,
+        decoder: &DecoderStack,
         capacity: NonZeroUsize,
         limits: Limits,
     ) -> Result<ComponentArtifact> {
-        let geometry = self.geometry(self.decoder_input.heads)?;
+        let geometry = self.geometry(decoder.input.heads, decoder.scale)?;
         let mut graph = GraphBuilder::new(limits);
         graph.set_name("absolute_seq2seq_cached_decoder");
         let batch = graph.symbol("batch")?;
         let target = graph.symbol("target_sequence")?;
         let past = graph.symbol("past_sequence")?;
         let total = graph.symbol("total_target_sequence")?;
-        let source = graph.symbol("source_sequence")?;
+        let source = match decoder.source {
+            EncoderMemory::Masked => graph.symbol("source_sequence")?,
+            EncoderMemory::Unmasked { positions } => positions.get().into(),
+        };
         let ids = graph.input("decoder_input_ids", DataType::Int64, vec![batch, target])?;
         let self_mask = graph.input(
             "decoder_attention_mask",
@@ -187,12 +210,16 @@ impl AbsoluteSeq2Seq {
             FLOAT,
             vec![batch, source, self.hidden.into()],
         )?;
-        let cross_mask = graph.input(
-            "encoder_attention_mask",
-            DataType::Int64,
-            vec![batch, source],
-        )?;
-        let heads = NonZeroUsize::new(self.decoder_input.heads)
+        let cross_mask = matches!(decoder.source, EncoderMemory::Masked)
+            .then(|| {
+                graph.input(
+                    "encoder_attention_mask",
+                    DataType::Int64,
+                    vec![batch, source],
+                )
+            })
+            .transpose()?;
+        let heads = NonZeroUsize::new(decoder.input.heads)
             .ok_or_else(|| invalid("declare a positive decoder head count"))?;
         let width = NonZeroUsize::new(self.hidden / heads.get())
             .ok_or_else(|| invalid("declare a positive decoder head width"))?;
@@ -203,7 +230,7 @@ impl AbsoluteSeq2Seq {
             value_width: width,
             capacity,
         };
-        let caches = (0..self.decoder_layers.len())
+        let caches = (0..decoder.layers.len())
             .map(|index| {
                 graph.decoder_kv_input(&format!("decoder_kv.{index}"), index, spec, past, true)
             })
@@ -232,30 +259,42 @@ impl AbsoluteSeq2Seq {
         let keep = key_visibility(&mut op, &self_mask)?;
         let keep = op.onnx("And", &[(&causal).into(), (&keep).into()], &[])?;
         let self_bias = additive_mask(&mut op, &keep)?;
-        let keep = key_visibility(&mut op, &cross_mask)?;
-        let cross_bias = additive_mask(&mut op, &keep)?;
+        let cross_bias = cross_mask
+            .as_ref()
+            .map(|mask| {
+                let keep = key_visibility(&mut op, mask)?;
+                additive_mask(&mut op, &keep)
+            })
+            .transpose()?;
         let mut x = self.embed(
             &mut op,
             &ids,
             Some(&positions),
             Some(&cached),
-            &self.decoder_input,
+            &decoder.input,
         )?;
-        let stack = &self.decoder_input.stack_norm;
+        let stack = &decoder.input.stack_norm;
         let mut successors = Vec::with_capacity(caches.len());
-        for (i, (layer, cache)) in self.decoder_layers.iter().zip(&caches).enumerate() {
+        for (i, (layer, cache)) in decoder.layers.iter().zip(&caches).enumerate() {
             let (next, state) = op.with_scope(format!("decoder/layers/{i}"), |op| {
                 let weights = &layer.core.self_attention;
                 let input = self.branch_input(op, &x, &weights.norm, stack)?;
                 let [key, value] = geometry.project_kv(self, op, &input, weights)?;
                 let state = op.kv_append(cache, &key, &value)?;
-                let branch =
-                    geometry.attend_bank(self, op, input, state.operands(), &self_bias, weights)?;
+                let branch = geometry.attend_bank(
+                    self,
+                    op,
+                    input,
+                    state.operands(),
+                    Some(&self_bias),
+                    weights,
+                )?;
                 let x = self.residual(op, &x, &branch, &weights.norm, stack)?;
                 let cross = &layer.cross_attention;
                 let query = self.branch_input(op, &x, &cross.norm, stack)?;
                 let bank = geometry.project_kv(self, op, &enc, cross)?;
-                let branch = geometry.attend_bank(self, op, query, &bank, &cross_bias, cross)?;
+                let branch =
+                    geometry.attend_bank(self, op, query, &bank, cross_bias.as_ref(), cross)?;
                 let x = self.residual(op, &x, &branch, &cross.norm, stack)?;
                 Ok((self.feed_forward(op, x, &layer.core, stack)?, state))
             })?;
@@ -263,8 +302,8 @@ impl AbsoluteSeq2Seq {
             successors.push(state);
         }
         let x = self.finish_stack(&mut op, x, stack)?;
-        let logits = self.linear(&self.output)?.forward(&mut op, x)?;
-        let logits = match &self.logits_bias {
+        let logits = self.linear(&decoder.output)?.forward(&mut op, x)?;
+        let logits = match &decoder.logits_bias {
             LogitsBias::Parameter(key) => {
                 let bias = read_parameter(&mut op, &self.parameter(key)?, FLOAT)?;
                 op.add(&logits, &bias)?
@@ -538,7 +577,7 @@ impl AbsoluteSeq2Seq {
         }
     }
 
-    fn geometry(&self, heads: usize) -> Result<HeadGeometry> {
+    fn geometry(&self, heads: usize, placement: AttentionScale) -> Result<HeadGeometry> {
         if heads == 0
             || self.hidden == 0
             || !self.hidden.is_multiple_of(heads)
@@ -551,9 +590,12 @@ impl AbsoluteSeq2Seq {
                 self.hidden, self.embedding_scale,
             )));
         }
+        let width = self.hidden / heads;
         Ok(HeadGeometry {
             heads: heads as i64,
-            width: self.hidden as i64 / heads as i64,
+            width: width as i64,
+            scale: (width as f64).sqrt().recip() as f32,
+            placement,
         })
     }
 }
@@ -561,6 +603,8 @@ impl AbsoluteSeq2Seq {
 struct HeadGeometry {
     heads: i64,
     width: i64,
+    scale: f32,
+    placement: AttentionScale,
 }
 
 impl HeadGeometry {
@@ -571,7 +615,7 @@ impl HeadGeometry {
 
     fn project_kv(
         &self,
-        model: &AbsoluteSeq2Seq,
+        model: &AbsoluteSequence,
         op: &mut OpBuilder<'_>,
         source: &Value,
         weights: &AttentionWeights,
@@ -585,26 +629,28 @@ impl HeadGeometry {
 
     fn attend_bank(
         &self,
-        model: &AbsoluteSeq2Seq,
+        model: &AbsoluteSequence,
         op: &mut OpBuilder<'_>,
         query: Value,
         [k, v]: &[Value; 2],
-        additive_bias: &Value,
+        additive_bias: Option<&Value>,
         weights: &AttentionWeights,
     ) -> Result<Value> {
         let q = model.linear(&weights.query)?.forward(op, query)?;
+        let q = if matches!(self.placement, AttentionScale::Query) {
+            op.onnx("Mul", &[(&q).into(), Input::F32(self.scale)], &[])?
+        } else {
+            q
+        };
         let q = self.split(op, &q)?;
         let k = op.transpose(k, &[0, 1, 3, 2])?;
-        let scores = op.matmul(&q, &k)?;
-        let scores = op.onnx(
-            "Mul",
-            &[
-                (&scores).into(),
-                Input::F32((self.width as f64).sqrt().recip() as f32),
-            ],
-            &[],
-        )?;
-        let scores = op.add(&scores, additive_bias)?;
+        let mut scores = op.matmul(&q, &k)?;
+        if matches!(self.placement, AttentionScale::Scores) {
+            scores = op.onnx("Mul", &[(&scores).into(), Input::F32(self.scale)], &[])?;
+        }
+        if let Some(bias) = additive_bias {
+            scores = op.add(&scores, bias)?;
+        }
         let probabilities = op.onnx(
             "Softmax",
             &[(&scores).into()],

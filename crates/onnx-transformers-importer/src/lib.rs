@@ -71,7 +71,10 @@ pub use vision::{
     import_image_classification_checkpoint, import_image_feature_checkpoint,
 };
 pub use wav2vec2::{ImportedWav2Vec2, WaveformGeometry, WaveformMask, import_wav2vec2_checkpoint};
-pub use whisper::{ImportedWhisperEncoder, import_whisper_encoder_checkpoint};
+pub use whisper::{
+    ImportedWhisperCheckpoint, ImportedWhisperEncoder, import_whisper_checkpoint,
+    import_whisper_encoder_checkpoint,
+};
 
 const CONFIG: &str = "config.json";
 const SINGLE: &str = "model.safetensors";

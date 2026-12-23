@@ -482,6 +482,15 @@ validation before dispatch.
 
 ## Encoder-decoder generation
 
+`import_whisper_checkpoint` imports a Float32 `WhisperForConditionalGeneration`
+checkpoint as a log-mel encoder and a cached text decoder. Pass
+`last_hidden_state` from the encoder to `encoder_hidden_states`; the decoder
+reads all encoded audio rows and returns logits for the new target tokens.
+Supply a decoder mask for the full cached prefix and new tokens, and feed
+back the declared self-attention K/V tensors. The caller handles audio
+preprocessing, language/task prompts, timestamp policy, and token selection.
+Explicit position overrides for long-form decoding are not supported.
+
 `import_absolute_seq2seq_checkpoint` imports tied Float32 conditional-generation
 checkpoints for BART, mBART, BlenderBot, BlenderBot Small, and Pegasus as an
 encoder and cached decoder. It retains each family's embedding normalization
