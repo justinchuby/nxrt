@@ -598,14 +598,16 @@ not part of the graph.
 
 ## Audio codecs
 
-`import_encodec_decoder_checkpoint` imports the weight-normalized causal
-EnCodec decoder from Float32 SafeTensors. Select a nonzero prefix of the
+`import_encodec_decoder_checkpoint` imports the EnCodec decoder from Float32
+SafeTensors, including causal weight-normalized and centered
+time-group-normalized checkpoints. Select a nonzero prefix of the
 checkpoint's codebooks and pass `audio_codes` as Int64 `[batch, codebooks,
 frames]`. The graph returns per-chunk Float32 `audio_values` with shape
 `[batch, channels, frames * hop_length]`, starting each invocation with
 fresh recurrent state. The caller handles encoding, chunk overlap-add and
-final trimming. Noncausal, time-group-normalized and scaled decoder
-profiles are outside this route.
+final trimming. For `normalize=true`, supply the encoder's corresponding
+Float32 `audio_scale` as `[batch, 1]`. Time-group normalization includes the
+uncropped transpose-convolution samples, matching the source stereo profile.
 
 ## Vocoding
 

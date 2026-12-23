@@ -1,4 +1,4 @@
-//! Per-chunk residual codebook decode and causal SEANet synthesis.
+//! Per-chunk residual codebook decode and SEANet synthesis.
 
 use crate::{
     MobiusError, Result,
@@ -12,15 +12,38 @@ use nxrt_ir::{Attribute, DataType, Graph};
 const FLOAT: DataType = DataType::Float32;
 
 pub struct CodecConvolution {
-    pub magnitude: Parameter,
-    pub direction: Parameter,
+    pub weights: CodecWeights,
     pub bias: Parameter,
+}
+
+pub enum CodecWeights {
+    WeightNormalized {
+        magnitude: Parameter,
+        direction: Parameter,
+    },
+    TimeGroupNormalized {
+        weight: Parameter,
+        scale: Parameter,
+        shift: Parameter,
+    },
 }
 
 #[derive(Clone, Copy)]
 pub enum CodecPadding {
     Constant,
     Reflect,
+}
+
+#[derive(Clone, Copy)]
+pub enum CodecAlignment {
+    Causal,
+    Centered,
+}
+
+#[derive(Clone, Copy)]
+pub struct CodecConvolutionPolicy {
+    pub padding: CodecPadding,
+    pub alignment: CodecAlignment,
 }
 
 pub struct CodecLstm {
@@ -50,12 +73,13 @@ pub struct EncodecDecoder {
     pub recurrent: Vec<CodecLstm>,
     pub upsample: Vec<CodecUpsample>,
     pub output: CodecConvolution,
-    pub padding: CodecPadding,
+    pub convolution_policy: CodecConvolutionPolicy,
+    pub audio_scale: bool,
 }
 
 fn invalid(detail: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!(
-        "causal codec decoder: {detail}; supply the original dense codec weights and matching geometry"
+        "codec chunk decoder: {detail}; supply the original codec weights and matching geometry"
     ))
 }
 
@@ -101,6 +125,10 @@ impl EncodecDecoder {
             DataType::Int64,
             vec![batch, self.codebooks.len().into(), frames],
         )?;
+        let audio_scale = self
+            .audio_scale
+            .then(|| graph.input("audio_scale", FLOAT, vec![batch, 1.into()]))
+            .transpose()?;
         let mut op = graph.ops();
         let mut embeddings = None;
         for (i, codebook) in self.codebooks.iter().enumerate() {
@@ -130,7 +158,9 @@ impl EncodecDecoder {
         }
         let embeddings = embeddings.ok_or_else(|| invalid("missing codebook output"))?;
         let x = op.transpose(&embeddings, &[0, 2, 1])?;
-        let (x, mut channels) = self.input.causal(&mut op, &x, width, 1, self.padding)?;
+        let (x, mut channels) =
+            self.input
+                .forward(&mut op, &x, width, 1, self.convolution_policy)?;
         let initial = op.transpose(&x, &[2, 0, 1])?;
         let mut x = initial.clone();
         for (i, layer) in self.recurrent.iter().enumerate() {
@@ -140,11 +170,19 @@ impl EncodecDecoder {
         let mut x = op.transpose(&x, &[1, 2, 0])?;
         for (i, stage) in self.upsample.iter().enumerate() {
             (x, channels) = op.with_scope(format!("upsample/{i}"), |op| {
-                stage.forward(op, &x, channels, self.padding)
+                stage.forward(op, &x, channels, self.convolution_policy)
             })?;
         }
         let x = op.unary("Elu", &x)?;
-        let (audio, _) = self.output.causal(&mut op, &x, channels, 1, self.padding)?;
+        let (audio, _) = self
+            .output
+            .forward(&mut op, &x, channels, 1, self.convolution_policy)?;
+        let audio = if let Some(scale) = audio_scale {
+            let scale = unsqueeze(&mut op, &scale, &[2])?;
+            op.mul(&audio, &scale)?
+        } else {
+            audio
+        };
         graph.output("audio_values", &audio)?;
         graph.finish()
     }
@@ -157,10 +195,12 @@ impl CodecConvolution {
         transposed: bool,
         input: usize,
     ) -> Result<(Value, Value, usize, usize)> {
-        let [outer, inner, kernel] = *self.direction.binding().logical_shape.as_slice() else {
-            return Err(invalid(
-                "weight-normalized convolution requires rank-three direction weights",
-            ));
+        let parameter = match &self.weights {
+            CodecWeights::WeightNormalized { direction, .. } => direction,
+            CodecWeights::TimeGroupNormalized { weight, .. } => weight,
+        };
+        let [outer, inner, kernel] = *parameter.binding().logical_shape.as_slice() else {
+            return Err(invalid("codec convolution requires rank-three weights"));
         };
         let (from, out) = if transposed {
             (outer, inner)
@@ -170,35 +210,53 @@ impl CodecConvolution {
         if input != from {
             return Err(invalid(format!(
                 "convolution {:?} takes {from} channels instead of {input}",
-                self.direction.binding().name
+                parameter.binding().name
             )));
         }
-        check(&self.direction, &[outer, inner, kernel])?;
-        check(&self.magnitude, &[outer, 1, 1])?;
+        check(parameter, &[outer, inner, kernel])?;
         check(&self.bias, &[out])?;
-        let direction = read_parameter(op, &self.direction, FLOAT)?;
-        let magnitude = read_parameter(op, &self.magnitude, FLOAT)?;
-        let l2 = op.onnx(
-            "ReduceL2",
-            &[(&direction).into(), Input::Ints(&[1, 2])],
-            &[],
-        )?;
-        let scale = op.div(&magnitude, &l2)?;
-        let weight = op.mul(&direction, &scale)?;
+        let weight = read_parameter(op, parameter, FLOAT)?;
+        let weight = if let CodecWeights::WeightNormalized { magnitude, .. } = &self.weights {
+            check(magnitude, &[outer, 1, 1])?;
+            let magnitude = read_parameter(op, magnitude, FLOAT)?;
+            let l2 = op.onnx("ReduceL2", &[(&weight).into(), Input::Ints(&[1, 2])], &[])?;
+            let scale = op.div(&magnitude, &l2)?;
+            op.mul(&weight, &scale)?
+        } else {
+            weight
+        };
         let bias = read_parameter(op, &self.bias, FLOAT)?;
         Ok((weight, bias, out, kernel))
     }
 
-    fn causal(
+    fn normalize(&self, op: &mut OpBuilder<'_>, output: Value, width: usize) -> Result<Value> {
+        let CodecWeights::TimeGroupNormalized { scale, shift, .. } = &self.weights else {
+            return Ok(output);
+        };
+        check(scale, &[width])?;
+        check(shift, &[width])?;
+        let scale = read_parameter(op, scale, FLOAT)?;
+        let shift = read_parameter(op, shift, FLOAT)?;
+        op.onnx(
+            "GroupNormalization",
+            &[(&output).into(), (&scale).into(), (&shift).into()],
+            &[
+                ("num_groups", Attribute::Int(1)),
+                ("epsilon", Attribute::Float(1e-5)),
+            ],
+        )
+    }
+
+    fn forward(
         &self,
         op: &mut OpBuilder<'_>,
         x: &Value,
         channels: usize,
         dilation: usize,
-        padding: CodecPadding,
+        policy: CodecConvolutionPolicy,
     ) -> Result<(Value, usize)> {
         let (weight, bias, out, kernel) = self.weights(op, false, channels)?;
-        let left = (kernel - 1)
+        let total = (kernel - 1)
             .checked_mul(dilation)
             .filter(|&n| {
                 dilation > 0
@@ -206,11 +264,16 @@ impl CodecConvolution {
                     && n.checked_add(1).is_some_and(|v| i64::try_from(v).is_ok())
             })
             .ok_or_else(|| {
-                invalid("causal convolution effective kernel exceeds Int64 or has zero dilation")
+                invalid("convolution effective kernel exceeds Int64 or has zero dilation")
             })? as i64;
-        let (x, pads) = match padding {
-            CodecPadding::Reflect if left > 0 => (reflect_left(op, x, left)?, [0, 0]),
-            _ => (x.clone(), [left, 0]),
+        let right = match policy.alignment {
+            CodecAlignment::Causal => 0,
+            CodecAlignment::Centered => total / 2,
+        };
+        let left = total - right;
+        let (x, pads) = match policy.padding {
+            CodecPadding::Reflect if total > 0 => (reflect_pad(op, x, left, right)?, [0, 0]),
+            _ => (x.clone(), [left, right]),
         };
         let y = conv(
             op,
@@ -225,15 +288,19 @@ impl CodecConvolution {
                 groups: 1,
             },
         )?;
-        Ok((y, out))
+        Ok((self.normalize(op, y, out)?, out))
     }
 }
 
-fn reflect_left(op: &mut OpBuilder<'_>, x: &Value, left: i64) -> Result<Value> {
+fn reflect_pad(op: &mut OpBuilder<'_>, x: &Value, left: i64, right: i64) -> Result<Value> {
     let length = dimension(op, x, 2)?;
     // The source extends short chunks on the right so reflect is defined,
     // then removes the temporary extension before the convolution.
-    let needed = op.onnx("Sub", &[Input::I64(left + 1), (&length).into()], &[])?;
+    let needed = op.onnx(
+        "Sub",
+        &[Input::I64(left.max(right) + 1), (&length).into()],
+        &[],
+    )?;
     let extra = op.onnx("Max", &[(&needed).into(), Input::I64(0)], &[])?;
     let extra = unsqueeze(op, &extra, &[0])?;
     let extra_pads = op.onnx(
@@ -255,13 +322,13 @@ fn reflect_left(op: &mut OpBuilder<'_>, x: &Value, left: i64) -> Result<Value> {
         "Pad",
         &[
             (&padded).into(),
-            Input::Ints(&[left, 0]),
+            Input::Ints(&[left, right]),
             Input::Missing,
             Input::Ints(&[2]),
         ],
         &[("mode", Attribute::String(b"reflect".to_vec()))],
     )?;
-    let end = op.onnx("Add", &[(&length).into(), Input::I64(left)], &[])?;
+    let end = op.onnx("Add", &[(&length).into(), Input::I64(left + right)], &[])?;
     let end = unsqueeze(op, &end, &[0])?;
     op.onnx(
         "Slice",
@@ -334,43 +401,68 @@ impl CodecUpsample {
         op: &mut OpBuilder<'_>,
         x: &Value,
         channels: usize,
-        padding: CodecPadding,
+        policy: CodecConvolutionPolicy,
     ) -> Result<(Value, usize)> {
         let x = op.unary("Elu", x)?;
         let (weight, bias, out, kernel) = self.convolution.weights(op, true, channels)?;
         let trim = kernel.checked_sub(self.stride).filter(|&n| self.stride > 0 && self.trim_right <= n)
             .ok_or_else(|| invalid("transpose convolution requires positive stride and trim within kernel minus stride"))?;
+        let left = (trim - self.trim_right) as i64;
+        let right = self.trim_right as i64;
+        let normalize_first = matches!(
+            self.convolution.weights,
+            CodecWeights::TimeGroupNormalized { .. }
+        );
+        let pads = if normalize_first {
+            vec![0, 0]
+        } else {
+            vec![left, right]
+        };
         let mut x = op.onnx(
             "ConvTranspose",
             &[(&x).into(), (&weight).into(), (&bias).into()],
             &[
                 ("strides", Attribute::Ints(vec![self.stride as i64])),
-                (
-                    "pads",
-                    Attribute::Ints(vec![
-                        (trim - self.trim_right) as i64,
-                        self.trim_right as i64,
-                    ]),
-                ),
+                ("pads", Attribute::Ints(pads)),
             ],
         )?;
+        if normalize_first {
+            // Group statistics include the full transposed-convolution support,
+            // including the samples that are about to be trimmed.
+            x = self.convolution.normalize(op, x, out)?;
+            if trim != 0 {
+                let length = dimension(op, &x, 2)?;
+                let end = op.onnx("Sub", &[(&length).into(), Input::I64(right)], &[])?;
+                let end = unsqueeze(op, &end, &[0])?;
+                x = op.onnx(
+                    "Slice",
+                    &[
+                        (&x).into(),
+                        Input::Ints(&[left]),
+                        (&end).into(),
+                        Input::Ints(&[2]),
+                    ],
+                    &[],
+                )?;
+            }
+        }
         for block in &self.residuals {
             let hidden = op.unary("Elu", &x)?;
             let (hidden, bottleneck) =
                 block
                     .dilated
-                    .causal(op, &hidden, out, block.dilation, padding)?;
+                    .forward(op, &hidden, out, block.dilation, policy)?;
             let hidden = op.unary("Elu", &hidden)?;
             let (hidden, width) = block
                 .pointwise
-                .causal(op, &hidden, bottleneck, 1, padding)?;
+                .forward(op, &hidden, bottleneck, 1, policy)?;
             if width != out {
                 return Err(invalid(
                     "residual pointwise convolution must restore the stage width",
                 ));
             }
             if let Some(shortcut) = &block.shortcut {
-                let (residual, width) = shortcut.causal(op, &x, out, 1, padding)?;
+                let (residual, width) = shortcut.forward(op, &x, out, 1, policy)?;
                 if width != out {
                     return Err(invalid("learned shortcut must preserve stage width"));
                 }
