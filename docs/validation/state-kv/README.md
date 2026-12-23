@@ -308,11 +308,11 @@ checks that dropping the full replica returns its credits.
 
 |Bind operation|Live KV bytes written|Other writes checked|
 |---|---:|---|
-|First pair|288|480 bytes of unused rows cleared|
+|First pair|288|480 bytes of padding already zero from allocation, no additional clearing|
 |Same pair|0|0|
 |Reverse pair|0|16 index bytes|
-|Advance one branch|32|Rewrite one two-row page|
-|Restore old pair|16|Rewrite one one-row page|
+|Advance one branch|32|No additional clearing|
+|Restore old pair|16|Clear the 16 bytes of the retired row|
 
 The baseline at `9473d90fc` used Apple M5 Ultra, macOS 27.2.1, debug build with
 ORT unavailable and the Darwin host lock. It ran the same five calls
@@ -495,9 +495,42 @@ The retry must initialize the entire pool and table. A second test fails
 inside reader two, checks both heads and page counts, and retries with
 new values on a fresh bound session. The ordinary tensor session also
 supports retry on its original executor. These tests cover synchronous
-CPU transfers. The Metal controls above exercise shared tensors. Hardware
-capture, accelerator transfer savings and end-to-end latency for the
-persistent path remain unverified.
+CPU transfers.
+
+#### Persistent Host bindings versus shared tensors on Metal
+
+On the same M5 Ultra, both readers ran exclusively on Drift Metal.
+The persistent executor binds **Host** buffers. Its second batch uploaded
+120 live KV bytes to those buffers. Metal still repacked all 1,920 KV
+bytes on each indexed read. Shared tensors avoided that extra packing.
+Both paths matched the CPU reference for both encodings, including
+cancellation and reversed batch order.
+
+|Reader storage|Partition compilation|Graphs per read|Host input bytes per read|Repacked bytes per read|
+|---|---|---:|---:|---:|
+|Shared tensors|Enabled|1|320|320|
+|Persistent Host bindings|Enabled|1|2,256|2,240|
+|Shared tensors|Disabled|3|2,912|2,912|
+|Persistent Host bindings|Disabled|3|4,832|4,832|
+
+Each row covers eight reads. Sum `drift-metal` counters across graphs
+within one read. The remaining 320 indexed bytes cover Q and the widened
+mask. These counters exclude CPU replica writes and do not measure DRAM
+traffic, hardware capture or elapsed time. Prefer the shared path for
+this workload when minimizing packing.
+
+Use the Metal environment above with debug plugin SHA-256
+`b0fc1d543a895cb4cdbcab2e43c6f2427aee7be36fb709e81ad90734c2405557`
+and the backend in the first table. Run under the shared Darwin lock.
+
+```sh
+for mode in 1 0; do
+    NXRT_DRIFT_COMPILE_PARTITION="$mode" NXRT_DRIFT_METAL_TIMING=1 \
+    NXRT_DRIFT_METAL_TRANSFER_TIMING=1 \
+    cargo test --locked -p nxrt-engine --test state_kv_pages -- \
+        --ignored replica::dispatch::metal_ --test-threads=1 --nocapture || break
+done
+```
 
 ## Streaming convolution across sessions
 
