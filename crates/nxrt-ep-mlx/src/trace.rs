@@ -738,10 +738,15 @@ impl MlxTracer {
     }
 
     /// A terminal Host scatter with no old-cache import or evaluation.
-    pub(crate) fn record_row_write(&self, bytes: u64, dur: Duration) {
+    pub(crate) fn record_row_write(&self, bytes: u64, dur: Duration, compact: bool) {
         self.record_copyout(true, bytes, dur);
         if self.is_enabled() {
-            self.push_counter("mlx.write_only_scatter", "bytes", bytes as f64);
+            let event = if compact {
+                "mlx.retained_kv_tail"
+            } else {
+                "mlx.write_only_scatter"
+            };
+            self.push_counter(event, "bytes", bytes as f64);
         }
     }
 

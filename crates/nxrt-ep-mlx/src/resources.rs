@@ -276,10 +276,10 @@ impl OperationResources {
         }
         Ok(same != 0)
     }
-    pub(crate) fn retain_input_backing(
+    fn input_info(
         &self,
         index: usize,
-    ) -> Result<Option<std::sync::Arc<InputOwner>>, String> {
+    ) -> Result<Option<(&InputContext, ort::NxrtInputBackingInfo)>, String> {
         let Some(input) = &self.inputs else {
             return Ok(None);
         };
@@ -292,9 +292,44 @@ impl OperationResources {
                 "inspect original input backing",
             )?;
         }
-        if info.present == 0 {
-            return Ok(None);
+        Ok((info.present != 0).then_some((input, info)))
+    }
+
+    /// Synchronous Host access only. The context keeps the original owner
+    /// live until Compute returns. No device may retain this address.
+    pub(crate) fn require_original_input(
+        &self,
+        index: usize,
+        ptr: *const std::ffi::c_void,
+        len: usize,
+    ) -> Result<(), String> {
+        let (_, info) = self.input_info(index)?.ok_or_else(|| format!(
+            "MLX compact KV input {index} requires registered Host history. Bind the original retained tensor"
+        ))?;
+        let (base, _, offset, bytes) =
+            arena::Backing::Input(&info)
+                .checked_range()
+                .map_err(|(_, message)| {
+                    format!(
+                        "MLX compact KV input {index}: {}",
+                        message.to_string_lossy()
+                    )
+                })?;
+        if bytes != len as u64 || base.wrapping_byte_add(offset as usize) != ptr {
+            return Err(format!(
+                "MLX compact KV input {index} differs from its registered {bytes}-byte range. Supply the original dense Host history"
+            ));
         }
+        Ok(())
+    }
+
+    pub(crate) fn retain_input_backing(
+        &self,
+        index: usize,
+    ) -> Result<Option<std::sync::Arc<InputOwner>>, String> {
+        let Some((input, info)) = self.input_info(index)? else {
+            return Ok(None);
+        };
         let mut raw = std::ptr::null_mut();
         unsafe {
             check(
