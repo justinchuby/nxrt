@@ -236,6 +236,14 @@ validation to a later read on providers that support it.
 
 ### Caller-owned Host state
 
+Whole and mixed plans take the same `RegionInputs` alongside external state.
+`Tensors` accepts ordinary inputs including strings. `Host` accepts contiguous
+views with ordinary upload and borrowing rules. `ScopedHost` lends eligible read-only views to synchronous Host regions
+for the duration of the call, including when the writer receives bound outputs.
+An unaligned view is staged. A forwarded output must own its storage when the
+loan ends. Bind each graph input exactly once, either as a feed or through an
+external binding. Only the argument positions can be reused between calls.
+
 On an all-Host schedule, `run_with_external_tensor_bindings` can lend an
 exclusive, contiguous tensor to the region producing a terminal graph output.
 An `alias_host` pair requires that same region to be the only reader of the

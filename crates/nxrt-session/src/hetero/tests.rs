@@ -56,6 +56,7 @@ struct AcceleratorEp {
     inner: CpuExecutionProvider,
     audit: Option<Arc<RegionAudit>>,
     frees: AtomicUsize,
+    uploads: AtomicUsize,
     allowed: Vec<&'static str>,
     must_not_probe: Vec<&'static str>,
     probes: Option<ProbeLog>,
@@ -84,6 +85,7 @@ impl AcceleratorEp {
             inner,
             audit: None,
             frees: AtomicUsize::new(0),
+            uploads: AtomicUsize::new(0),
             allowed,
             must_not_probe: Vec::new(),
             probes: None,
@@ -320,6 +322,10 @@ impl ExecutionProvider for AcceleratorEp {
         }
         self.frees.fetch_add(1, Ordering::Relaxed);
         self.inner.deallocate(buffer)
+    }
+    fn copy_from_host(&self, src: &[u8], dst: &mut DeviceBuffer) -> EpResult<()> {
+        self.uploads.fetch_add(src.len(), Ordering::Relaxed);
+        self.inner.copy_from_host(src, dst)
     }
     fn copy(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> EpResult<()> {
         self.inner.copy(src, dst, size)
@@ -1451,8 +1457,10 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
     let alias = crate::ExternalTensorBinding::alias_host("x", "y", &mut state);
     // SAFETY: this exclusive Host tensor stays live through the synchronous
     // CPU call, which must read x before publishing y to the same storage.
-    let (outputs, _) =
-        unsafe { selected.run_with_external_tensor_bindings(&[], &mut [alias]) }.unwrap();
+    let (outputs, _) = unsafe {
+        selected.run_with_external_tensor_bindings(crate::RegionInputs::Tensors(&[]), &mut [alias])
+    }
+    .unwrap();
     assert!(outputs[0].is_none());
     assert_eq!(state.to_vec_f32(), [0., 2., 0., 4.]);
 
@@ -5137,6 +5145,95 @@ fn repeated_string_results_match_across_whole_and_mixed_plans() {
 }
 
 #[test]
+fn scoped_views_and_aliased_state_share_one_invocation() {
+    let mut graph = build_chain(&["Relu"]);
+    let activated = graph.outputs()[0];
+    let past = graph.create_named_value("past", DataType::Float32, static_shape([4]));
+    let present = graph.create_named_value("present", DataType::Float32, static_shape([4]));
+    graph.add_input(past);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(activated), Some(past)],
+        vec![present],
+    ));
+    graph.set_outputs(vec![present]);
+
+    let whole = crate::InferenceSession::from_graph(graph.clone()).unwrap();
+    let first = Arc::new(AcceleratorEp::new(vec!["Relu"]));
+    let mixed = crate::InferenceSession::from_region_plan(
+        crate::session_build::build_with_heterogeneous_enabled(
+            graph,
+            weights(),
+            first.clone(),
+            None,
+            &OnnxLoadLimits::default(),
+        )
+        .unwrap(),
+    );
+    assert!(mixed.heterogeneous_plan().is_some());
+    for mut session in [whole, mixed] {
+        let mut state = Tensor::from_f32(&[4], &[7.; 4]).unwrap();
+        let original = state.as_bytes().as_ptr();
+        let run = |session: &mut crate::InferenceSession,
+                   inputs: RegionInputs<'_>,
+                   state: &mut Tensor| {
+            let alias = crate::ExternalTensorBinding::alias_host("past", "present", state);
+            // SAFETY: state is exclusively borrowed. The synchronous Add reads
+            // each past element before publishing the result in that slot.
+            unsafe { session.run_with_external_tensor_bindings(inputs, &mut [alias]) }
+        };
+        let x = Tensor::from_f32(&[4], &[1., -2., 3., 4.]).unwrap();
+        let view = x.borrow_host().unwrap();
+        let error = run(
+            &mut session,
+            RegionInputs::ScopedHost(&[("x", view), ("past", view)]),
+            &mut state,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("past"), "{error}");
+        assert_eq!(state.to_vec_f32(), [7.; 4]);
+        let (outputs, stats) = run(
+            &mut session,
+            RegionInputs::ScopedHost(&[("x", view)]),
+            &mut state,
+        )
+        .unwrap();
+        assert!(matches!(outputs.as_slice(), [None]));
+        assert_eq!(stats, [crate::DeviceBindingTransferStats::default()]);
+        assert_eq!(state.to_vec_f32(), [8., 7., 10., 11.]);
+        assert_eq!(first.uploads.load(Ordering::Relaxed), 0);
+
+        // The next call reuses the same state and changes both the input
+        // address and alignment. An unaligned view requires an owned copy.
+        let mut bytes = [0u8; 20];
+        let offset = 1 + bytes.as_ptr().align_offset(4);
+        bytes[offset..offset + 16].copy_from_slice(x.as_bytes());
+        let unaligned =
+            crate::HostTensorRef::new(DataType::Float32, &[4], &bytes[offset..]).unwrap();
+        run(
+            &mut session,
+            RegionInputs::ScopedHost(&[("x", unaligned)]),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.to_vec_f32(), [9., 7., 13., 15.]);
+        if session.heterogeneous_plan().is_some() {
+            assert_eq!(first.uploads.load(Ordering::Relaxed), 16);
+        }
+        let replacement = Tensor::from_f32(&[4], &[0., 5., -1., 1.]).unwrap();
+        run(
+            &mut session,
+            RegionInputs::Host(&[("x", replacement.borrow_host().unwrap())]),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.to_vec_f32(), [9., 12., 13., 16.]);
+        assert_eq!(state.as_bytes().as_ptr(), original);
+    }
+}
+
+#[test]
 fn repeated_terminal_bindings_keep_original_positions_on_whole_and_mixed_plans() {
     let mut graph = build_chain(&["Relu", "Neg"]);
     let x = graph.inputs()[0];
@@ -5161,9 +5258,13 @@ fn repeated_terminal_bindings_keep_original_positions_on_whole_and_mixed_plans()
             let x = Tensor::from_f32(&[4], &[value; 4]).unwrap();
             let binding = crate::ExternalTensorBinding::output_host("t1", &mut output);
             // SAFETY: the synchronous Host writer owns this distinct terminal destination.
-            let (results, stats) =
-                unsafe { session.run_with_external_tensor_bindings(&[("x", &x)], &mut [binding]) }
-                    .unwrap();
+            let (results, stats) = unsafe {
+                session.run_with_external_tensor_bindings(
+                    crate::RegionInputs::Tensors(&[("x", &x)]),
+                    &mut [binding],
+                )
+            }
+            .unwrap();
             assert_eq!(output.to_vec_f32(), [-value; 4]);
             assert_eq!(stats.len(), 1);
             assert_eq!(results.len(), 24);
@@ -7819,7 +7920,9 @@ fn mixed_host_output_uses_terminal_owner_and_preserves_unbound_order() {
     let input = Tensor::from_f32(&[4], &[-2., 1., 0., 4.]).unwrap();
     let mut run = |feeds: &[(&str, &Tensor)], bindings: &mut [ExternalTensorBinding<'_>]| {
         // SAFETY: independent exclusive Host tensors and synchronous CPU kernels.
-        unsafe { session.run_with_external_tensor_bindings(feeds, bindings) }
+        unsafe {
+            session.run_with_external_tensor_bindings(crate::RegionInputs::Tensors(feeds), bindings)
+        }
     };
     for (mut rejected, reason) in [
         (
@@ -7900,7 +8003,8 @@ fn mixed_host_alias_rejects_cross_region_mutation_before_dispatch() {
     let binding = crate::ExternalTensorBinding::alias_host("x", "t1", &mut state);
     // SAFETY: exclusive synchronous Host state. The requested writer is
     // distinct from the reader and must be rejected during admission.
-    let error = unsafe { regions.run_external_host(&[], &mut [binding]) }.unwrap_err();
+    let error = unsafe { regions.run_external_host(RegionInputs::Tensors(&[]), &mut [binding]) }
+        .unwrap_err();
     assert!(error.to_string().contains("read exclusively"), "{error}");
     assert_eq!(state.to_vec_f32(), [3.; 4]);
     assert!(

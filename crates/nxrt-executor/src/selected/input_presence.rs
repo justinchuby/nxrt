@@ -1,6 +1,19 @@
 //! One run's canonical host inputs, reusing storage sized by supplied inputs.
 use super::*;
 
+/// Named arguments for one invocation, independent of any separately bound
+/// state or outputs. The input plan retains positions, never borrowed pointers.
+#[derive(Clone, Copy)]
+pub enum RegionInputs<'a> {
+    /// Ordinary tensor inputs, including managed strings.
+    Tensors(&'a [(&'a str, &'a Tensor)]),
+    /// Contiguous Host views with ordinary staging and upload semantics.
+    Host(&'a [(&'a str, crate::HostTensorRef<'a>)]),
+    /// Lend eligible views directly to synchronous Host regions. Unaligned
+    /// views and inputs that also escape as outputs use owned staging.
+    ScopedHost(&'a [(&'a str, crate::HostTensorRef<'a>)]),
+}
+
 /// A region may combine a borrowed caller input with a managed string tensor
 /// produced by an earlier region. Neither reference may outlive this run.
 #[derive(Clone, Copy)]
@@ -162,41 +175,27 @@ impl TensorInputPlan {
         }
     }
 
-    /// Validate the entire boundary before the first region may execute.
-    pub fn bind(&mut self, inputs: &[(&str, &Tensor)]) -> Result<()> {
-        self.bind_boundary(inputs, |_| false)
-    }
-
-    /// Apply the same graph-wide validation to invocation-scoped views.
-    pub fn bind_host(&mut self, inputs: &[(&str, crate::HostTensorRef<'_>)]) -> Result<()> {
-        for (name, view) in inputs {
-            if let Err(error) = view.try_as_bytes() {
-                self.supplied.clear();
-                return Err(RuntimeError::Internal(format!(
-                    "cannot borrow Host input '{name}' before region dispatch: {error}"
-                )));
-            }
-        }
-        self.bind_boundary(inputs, |_| false)
-    }
-
-    /// The schedule already validated geometry and ownership for these
-    /// external ports. Check all ordinary arguments against them before use.
-    pub fn bind_with_external(
+    /// Validate all arguments against the graph and the already admitted
+    /// external ports before the first region can touch a caller's outputs.
+    pub fn bind(
         &mut self,
-        inputs: &[(&str, &Tensor)],
-        external: impl Fn(ValueId) -> bool,
-    ) -> Result<()> {
-        self.bind_boundary(inputs, external)
-    }
-
-    fn bind_boundary<I: RunInput>(
-        &mut self,
-        inputs: &[(&str, I)],
+        inputs: RegionInputs<'_>,
         external: impl Fn(ValueId) -> bool,
     ) -> Result<()> {
         self.supplied.clear();
-        let result = self.bind_inputs(inputs, external);
+        let result = match inputs {
+            RegionInputs::Tensors(values) => self.bind_inputs(values, external),
+            RegionInputs::Host(values) | RegionInputs::ScopedHost(values) => {
+                for (name, view) in values {
+                    view.try_as_bytes().map_err(|error| {
+                        RuntimeError::Internal(format!(
+                            "cannot borrow Host input '{name}' before region dispatch: {error}"
+                        ))
+                    })?;
+                }
+                self.bind_inputs(values, external)
+            }
+        };
         if result.is_err() {
             self.supplied.clear();
         }
@@ -243,9 +242,15 @@ impl TensorInputPlan {
         Ok(())
     }
 
-    /// Argument position in the most recent successful bind, empty after failure.
-    pub fn argument(&self, value: ValueId) -> Option<usize> {
-        self.supplied.argument(value)
+    /// Resolve a supplied port against this invocation's original slice.
+    pub fn feed<'a>(&self, value: ValueId, inputs: RegionInputs<'a>) -> Option<RegionFeed<'a>> {
+        let index = self.supplied.argument(value)?;
+        Some(match inputs {
+            RegionInputs::Tensors(values) => RegionFeed::Tensor(values.get(index)?.1),
+            RegionInputs::Host(values) | RegionInputs::ScopedHost(values) => {
+                RegionFeed::Host(&values.get(index)?.1)
+            }
+        })
     }
 }
 
@@ -337,21 +342,23 @@ mod tests {
         let storage = plan.supplied.entries.as_ptr();
         let x = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
         let y = Tensor::from_f32(&[1], &[3.]).unwrap();
-        plan.bind(&[("b", &x), ("a", &x)]).unwrap();
-        assert_eq!(plan.argument(a), Some(1));
-        assert_eq!(plan.argument(b), Some(0));
+        plan.bind(RegionInputs::Tensors(&[("b", &x), ("a", &x)]), |_| false)
+            .unwrap();
+        assert_eq!(plan.supplied.argument(a), Some(1));
+        assert_eq!(plan.supplied.argument(b), Some(0));
         for feeds in [
             [("a", &x), ("b", &y)],
             [("b", &y), ("b", &y)],
             [("a", &x), ("typo", &x)],
         ] {
-            assert!(plan.bind(&feeds).is_err());
-            assert_eq!(plan.argument(a), None);
-            assert_eq!(plan.argument(b), None);
+            assert!(plan.bind(RegionInputs::Tensors(&feeds), |_| false).is_err());
+            assert_eq!(plan.supplied.argument(a), None);
+            assert_eq!(plan.supplied.argument(b), None);
         }
-        plan.bind(&[("a", &y), ("b", &y)]).unwrap();
-        assert_eq!(plan.argument(a), Some(0));
-        assert_eq!(plan.argument(b), Some(1));
+        plan.bind(RegionInputs::Tensors(&[("a", &y), ("b", &y)]), |_| false)
+            .unwrap();
+        assert_eq!(plan.supplied.argument(a), Some(0));
+        assert_eq!(plan.supplied.argument(b), Some(1));
         assert_eq!(plan.supplied.entries.as_ptr(), storage);
     }
 

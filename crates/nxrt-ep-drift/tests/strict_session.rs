@@ -59,7 +59,7 @@ fn check_metal_shared_tensor_handoff(
         // completes its writes before returning.
         let (output, stats) = unsafe {
             prefill.run_with_external_tensor_bindings(
-                &[("left", &left), ("right", &right)],
+                nxrt_session::RegionInputs::Tensors(&[("left", &left), ("right", &right)]),
                 &mut bindings,
             )
         }?;
@@ -79,7 +79,7 @@ fn check_metal_shared_tensor_handoff(
         // SAFETY: this still uses the selected synchronous Metal device.
         let error = unsafe {
             decode.run_with_external_tensor_bindings(
-                &[("left", &left), ("right", &right)],
+                nxrt_session::RegionInputs::Tensors(&[("left", &left), ("right", &right)]),
                 &mut invalid,
             )
         };
@@ -92,7 +92,10 @@ fn check_metal_shared_tensor_handoff(
         ];
         // SAFETY: both allocations belong to the selected synchronous Metal device.
         let (result, stats) = unsafe {
-            decode.run_with_external_tensor_bindings(&[("right", &right)], &mut bindings)
+            decode.run_with_external_tensor_bindings(
+                nxrt_session::RegionInputs::ScopedHost(&[("right", right.borrow_host()?)]),
+                &mut bindings,
+            )
         }?;
         anyhow::ensure!(matches!(result.as_slice(), [None]));
         anyhow::ensure!(stats == [Default::default(); 2]);

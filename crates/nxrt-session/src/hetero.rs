@@ -52,7 +52,7 @@ pub use nxrt_executor::ProviderPlacement;
 use nxrt_executor::{contains_model_function_calls, expand_model_function_nodes};
 use nxrt_executor::{
     legalize_for_placement,
-    selected::{OutputPositions, RegionFeed, TensorInputPlan},
+    selected::{OutputPositions, RegionFeed, RegionInputs, TensorInputPlan},
 };
 use nxrt_ir::{
     DataType, Graph, GraphViewCache, Node, NodeId, TensorLayout, ValueId, WeightRef,
@@ -70,23 +70,6 @@ mod transfers;
 use transfers::{TransferBatch, TransferRecovery};
 mod host_bindings;
 use host_bindings::{HostBindings, HostPorts, RegionBindings};
-
-/// Index the caller's slice in place. The plan retains only argument indices.
-#[derive(Clone, Copy)]
-pub(crate) enum RegionInputs<'a> {
-    Tensors(&'a [(&'a str, &'a Tensor)]),
-    Host(&'a [(&'a str, crate::HostTensorRef<'a>)]),
-    ScopedHost(&'a [(&'a str, crate::HostTensorRef<'a>)]),
-}
-
-impl<'a> RegionInputs<'a> {
-    fn get(self, index: usize) -> RegionFeed<'a> {
-        match self {
-            Self::Tensors(inputs) => RegionFeed::Tensor(inputs[index].1),
-            Self::Host(inputs) | Self::ScopedHost(inputs) => RegionFeed::Host(&inputs[index].1),
-        }
-    }
-}
 
 /// Exhaustive source classification for a value with no producing node.
 ///
@@ -3957,13 +3940,13 @@ impl HeterogeneousExecutor {
                 unreachable!("declined fixed pairs were skipped");
             };
             for (slot, input) in a.input_feeds.iter().enumerate() {
-                let tensor = self.inputs.argument(input.value).ok_or_else(|| {
+                let tensor = self.inputs.feed(input.value, inputs).ok_or_else(|| {
                     SessionError::Internal(format!(
                         "fixed Device input '{}' must be a graph input; rebuild the execution lane",
                         input.name
                     ))
                 })?;
-                sequence.refill_input(0, slot, inputs.get(tensor).host_bytes()?)?;
+                sequence.refill_input(0, slot, tensor.host_bytes()?)?;
             }
             let _span = nxrt_tracer::current_context()
                 .or_else(nxrt_tracer::global_context)
@@ -4019,8 +4002,8 @@ impl HeterogeneousExecutor {
         if let Some(weight) = graph.initializers().get(&value) {
             return Ok(ProducerlessSource::Initializer(weight));
         }
-        if let Some(argument) = ports.argument(value) {
-            return Ok(ProducerlessSource::ExternalInput(inputs.get(argument)));
+        if let Some(feed) = ports.feed(value, inputs) {
+            return Ok(ProducerlessSource::ExternalInput(feed));
         }
         Err(SessionError::Internal(format!(
             "producer-less heterogeneous value {} ('{}') is neither a graph input nor an \
@@ -4077,12 +4060,7 @@ impl HeterogeneousExecutor {
         if matches!(inputs, RegionInputs::ScopedHost(_)) {
             self.require_host_schedule()?;
         }
-        match inputs {
-            RegionInputs::Tensors(values) => self.inputs.bind(values)?,
-            RegionInputs::Host(values) | RegionInputs::ScopedHost(values) => {
-                self.inputs.bind_host(values)?
-            }
-        }
+        self.inputs.bind(inputs, |_| false)?;
         let mut outputs = Vec::with_capacity(self.outputs.len());
         let target = Publication::Tensors(&mut outputs);
         match lane {
@@ -4096,10 +4074,11 @@ impl HeterogeneousExecutor {
         &mut self,
         inputs: &[(&str, &Tensor)],
     ) -> Result<Vec<crate::SessionOutput>> {
-        self.inputs.bind(inputs)?;
+        let inputs = RegionInputs::Tensors(inputs);
+        self.inputs.bind(inputs, |_| false)?;
         let mut outputs = Vec::with_capacity(self.outputs.len());
         self.execute_bound_plan(
-            RegionInputs::Tensors(inputs),
+            inputs,
             &mut DeviceLane::default(),
             Publication::Values(&mut outputs),
         )?;
