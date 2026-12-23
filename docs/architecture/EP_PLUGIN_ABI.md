@@ -308,8 +308,10 @@ resident tensor without copying it between runtimes. This is an opt-in
 contract; strict Device registration alone does not certify repeated Compile.
 
 `InferenceSession::from_selected_device_regions` builds a session from
-an explicit static cover. The caller selects compiled Host
+an explicit static cover. The caller selects zero or more compiled Host
 regions and the governed Device plugin offers the remaining closed regions.
+An empty Host selection requires full Device coverage. The CPU context
+provides Host storage but needs no region compiler in this case.
 The host validates the complete cover before Compile, orders its partitions,
 and issues only the planned inter-provider transfers. Regions on the one
 Device runtime can reuse a resident value without a copy. An execution lane
@@ -342,8 +344,10 @@ unchanged. Proposals are checked as isolated regions on a strict execution
 registration. A bounded search tests uncovered source singletons for private
 opset rewrites and coalesces adjacent offers only if the resulting whole
 region is independently admitted.
-If there is no complete mixed cover, this entry point returns no plan so
-the caller can keep its existing whole-provider path.
+A complete Device offer becomes one region, with no Host discovery. A
+complete set of disjoint Device regions uses the same planner and preserves
+resident edges. Without a complete cover containing at least one Device
+region this entry point returns no plan.
 Referenced provider-owned initializers stay in the Compile projection, not in
 the invocation input list. Unused initializers are not projected or uploaded.
 The plugin still routes its internal kernel slots.
@@ -376,7 +380,8 @@ plans, ordinary `run` opens
 a stream after input validation and before the first region executes.
 `InferenceSession::execution_lane` retains that stream on the calling thread
 across invocations. Only `enable_fixed_sequence_capture` requests capture.
-The plugin must admit the ordered sequence and capture separately. Dropping
+The plugin must admit the ordered sequence and capture separately, including
+when one call covers the whole graph. Dropping
 the lane releases its captures and stream before another thread can run the session.
 
 Strict Device shape planning can specialize `Reshape` and input-based

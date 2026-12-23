@@ -158,7 +158,7 @@ impl SessionPlan {
     pub(crate) fn pin_fixed_capacity_kv_capture_symbols(&mut self) -> usize {
         match self {
             Self::Selected(exec) => exec.pin_fixed_capacity_kv_capture_symbols(),
-            // Mixed plans are static and deliberately do not capture.
+            // Static region boundaries need no symbol pins for lane capture.
             Self::Mixed { .. } => 0,
         }
     }
