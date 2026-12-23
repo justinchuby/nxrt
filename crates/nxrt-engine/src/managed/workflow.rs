@@ -288,11 +288,20 @@ impl ManagedWorkflow {
         state: &mut ManagedWorkflowState,
         inputs: pipeline::PipelineTensors,
     ) -> Result<PipelineOutputs> {
+        self.run_tensors_controlled(state, inputs, crate::GenerationControl::new())
+    }
+
+    pub(super) fn run_tensors_controlled(
+        &mut self,
+        state: &mut ManagedWorkflowState,
+        inputs: pipeline::PipelineTensors,
+        control: crate::GenerationControl,
+    ) -> Result<PipelineOutputs> {
         let mut request = PipelineGenerateRequest::new(crate::GenerateRequest::new(
             crate::GeneratePrompt::TokenIds(Vec::new()),
         ));
         request.inputs = inputs;
-        self.run(state, request)
+        self.run(state, request.with_generation_control(control))
     }
 
     /// Execute one complete workflow turn. The state object selects the

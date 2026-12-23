@@ -311,6 +311,11 @@ file. The loader checks initializer windows against the logical member length.
 GGUF and SafeTensors keyed containers still require directories. Selective
 materialization for path-only backends remains a proposal.
 
+The [managed chat v1 profile](../architecture/STATE_OPERATORS.md#running-a-packaged-chat-profile)
+binds a declared template, JSON tokenizer and token workflow from the same
+directory or ZIP. The caller supplies messages and execution limits.
+The session layer has no dependency on chat or templates.
+
 ### 3.2 Example directory
 
 ```text

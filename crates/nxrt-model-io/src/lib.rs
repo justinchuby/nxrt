@@ -44,8 +44,8 @@ mod package_members;
 pub mod pipeline_admission;
 mod pipeline_assets;
 pub use model_assets::{
-    DiscoveredModelDirectory, ModelDirectory, ModelPackageMetadata, PipelineModelDirectory,
-    PipelineTokenizerAssets, discover_model_directories, graph_io_from_ir,
+    ChatAssets, DiscoveredModelDirectory, ModelDirectory, ModelPackageMetadata,
+    PipelineModelDirectory, PipelineTokenizerAssets, discover_model_directories, graph_io_from_ir,
     graph_io_from_model_bytes, graph_io_from_model_path, graph_io_from_model_path_for_kv_pairs,
     graph_io_from_model_path_for_names, model_weight_bytes,
 };

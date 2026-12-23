@@ -448,3 +448,6 @@ fn zip_selection_pins_payload_identity_across_replacement() -> anyhow::Result<()
     assert_eq!(new.bytes().unwrap(), [0; 8]);
     Ok(())
 }
+
+#[path = "package/chat.rs"]
+mod chat;

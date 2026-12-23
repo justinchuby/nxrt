@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Resolve and validate declared chat templates and tokenizer assets from the same pinned source as the program.
 - Resolve only the selected graph entrypoint and declared tokenizer from a bounded native document in a directory or pinned ZIP archive. Verify selected ZIP members before mapping. Keep package path confinement independent of runtime policy.
 - Load PipelineAssets from an admitted directory with caller-provided limits. Share graph declarations and tokenizers without opening sessions or rereading workflow metadata.
 - Build session-free GraphIoMetadata from graph declarations using the typed port contract in nxrt-ir.
