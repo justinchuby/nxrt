@@ -1747,14 +1747,25 @@ pub(crate) fn plan_assigned(
     providers: &[ProviderPlacement],
     node_placement: HashMap<NodeId, EpId>,
 ) -> Result<HeterogeneousPlan> {
-    let graph = &planned_graph;
-    let cache = source_view_cache(graph)?;
+    let graph = Arc::new(planned_graph);
+    let cache = source_view_cache(&graph)?;
 
     let mut partitions = Vec::new();
     for slot in providers {
-        partitions.extend(provider_partitions(graph, &cache, slot, &node_placement));
+        partitions.extend(provider_partitions(&graph, &cache, slot, &node_placement));
     }
-    plan_selected_regions(planned_graph, legalized, partitions)
+    let plan = plan_selected_regions(Arc::clone(&graph), legalized, partitions)?;
+    // The session keeps a single-provider assignment on its full graph.
+    if plan.partitions.first().is_some_and(|first| {
+        plan.partitions
+            .iter()
+            .any(|partition| partition.ep != first.ep)
+    }) {
+        validate_extracted_graph_claims(&graph, &plan.partitions, |ep| {
+            host_provider(providers, ep)
+        })?;
+    }
+    Ok(plan)
 }
 
 /// Check the exact source edges used to schedule regions and plan transfers.
@@ -2142,7 +2153,7 @@ fn validate_extracted_graph_claims<'a>(
         {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
-                    "provider '{}' has a graph-backed claim for selected source node #{} ({}); use a closed compiled offer or keep the graph on one provider",
+                    "provider '{}' has a graph-backed claim for selected source node #{} ({}); assign the node elsewhere, use a closed compiled offer, or keep the graph on one provider",
                     provider.name(),
                     node.0,
                     graph.node(node).op_type,

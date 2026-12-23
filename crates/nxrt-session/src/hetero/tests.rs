@@ -6052,6 +6052,48 @@ fn ordered_graph_claims_only_restrict_the_selected_extracted_regions() {
 }
 
 #[test]
+fn costed_split_rejects_graph_claims_only_on_its_assigned_extracted_nodes() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let order = graph.topological_order().unwrap();
+    let [neg, relu] = order.as_slice() else {
+        panic!("expected two source nodes");
+    };
+    let limits = OnnxLoadLimits::default();
+    for (graph_claim, exclusive, admitted) in [
+        ("Relu", false, true),
+        ("Neg", false, false),
+        ("Neg", true, true),
+    ] {
+        let mut legacy = AcceleratorEp::new(vec!["Neg", "Relu"]);
+        legacy.graph_claims.push(graph_claim);
+        let controls = if exclusive {
+            PlacementControl::new().require_exclusive(EpId(0))
+        } else {
+            PlacementControl::new()
+                .pin_region(crate::RegionSelector::Nodes([*neg].into()), EpId(0))
+                .pin_region(crate::RegionSelector::Nodes([*relu].into()), EpId(1))
+        };
+        let planner = PlacementPlanner::new(vec![
+            EpCandidate::from_provider(EpId(0), Arc::new(legacy)),
+            EpCandidate::from_provider(EpId(1), cpu_slot(1).provider),
+        ])
+        .with_control(controls);
+        let plan = planner.plan(&graph, None, &limits);
+        if admitted {
+            let plan = plan.unwrap().heterogeneous;
+            assert_eq!(plan.node_placement[neg], EpId(0));
+            assert_eq!(plan.node_placement[relu], EpId(u32::from(!exclusive)));
+        } else {
+            assert!(matches!(
+                plan,
+                Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+                    if placement_summary.contains(&format!("graph-backed claim for selected source node #{} (Neg)", neg.0))
+            ));
+        }
+    }
+}
+
+#[test]
 fn host_cover_checks_graph_claims_on_its_selected_legacy_members() {
     let graph = build_chain(&["Neg", "Relu"]);
     let weights = weights();

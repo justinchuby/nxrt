@@ -26,10 +26,12 @@ the configured provider's compiler or asks it for a compiling fork of the
 same execution context. The fork must retain the device and resource domain;
 a configured fallback is never replaced with an independently funded CPU.
 Host covers can use compiled fallback regions alongside legacy extracted
-regions. Legacy regions still require static geometry. Host cover planning
-and ordered legacy placement reject an extracted region if its selected
-provider claims a member as a graph-backed kernel; claims for nodes
-assigned elsewhere do not block it.
+regions. Legacy regions still require static geometry. Host cover planning,
+ordered legacy placement, and cost-based split assignments reject an
+extracted region if its selected provider claims a member as a graph-backed
+kernel; claims for nodes assigned elsewhere do not block it. An incompatible
+cost-based split fails rather than silently reassigning the node. An
+assignment to just one provider still runs the whole graph on that provider.
 For both automatic and ordered selection, legacy
 boundary checks run before accepted Host offers compile. A legacy boundary
 decline may retry ordinary placement; a compiled-region failure is terminal.
