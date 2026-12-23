@@ -251,6 +251,14 @@ standard ONNX `SAME_UPPER` for symbolic image sizes. `MobileNetV2Model` and
 classifier backbones can also return the unpooled NCHW feature map. The
 initial profile supports `output_stride=32` with no dilated stage overrides.
 
+`DeiTModel`, `DeiTForImageClassification`, and
+`DeiTForImageClassificationWithTeacher` use the checkpoint's fixed square
+RGB patch grid. Feature extraction includes both positioned prefix tokens
+before the raster patches. The regular classifier reads CLS; the teacher
+variant averages raw logits from the original CLS and distillation heads.
+Float32 checkpoints without a precision field must explicitly declare
+`dtype: "float32"` (or `torch_dtype: "float32"`) in their local config.
+
 `PoolFormerModel` and `PoolFormerForImageClassification` support symbolic
 image height and width. Patch convolutions, single-group normalization, and
 optional LayerScale retain their original weights. Pooling excludes padding

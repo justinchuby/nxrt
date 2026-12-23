@@ -74,12 +74,21 @@ pub struct LayerWeights {
 pub enum ClassTokenPlacement {
     None,
     Prefix(String),
-    /// Learned unpositioned registers inserted between the class token and raster patches.
-    PrefixWithRegisters {
+    /// Learned rows between the class token and raster patches.
+    PrefixWithExtra {
         class: String,
-        registers: String,
+        extra: String,
+        positions: ExtraTokenPositions,
     },
     Suffix(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtraTokenPositions {
+    /// The fixed learned table contains rows for both the class and extra tokens.
+    Included,
+    /// Insert extra tokens after applying positions to the class token and patches.
+    Excluded,
 }
 
 #[derive(Clone, Debug)]
@@ -143,6 +152,11 @@ pub enum VisionProjector {
     Classifier {
         pooling: ClassifierPooling,
         projection: LinearWeights,
+    },
+    /// Average raw logits from distinct affine heads on the first two prefix tokens.
+    PrefixPairClassifier {
+        first: LinearWeights,
+        second: LinearWeights,
     },
     /// Two-layer MLP with optional spatial patch merging (pixel-unshuffle) and optional pre-norm.
     /// Covers CLIP/LLaVA, Phi4, Janus-Pro, InternVL, Qwen2VL, Qwen2.5VL, Qwen3VL, LFM2, LFM3VL,
@@ -384,14 +398,6 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
         .checked_mul(grid)
         .ok_or_else(|| bad("patches", "grid overflow"))?;
     let has_cls = !matches!(d.class_token, ClassTokenPlacement::None);
-    let positions = patches
-        .checked_add(usize::from(has_cls))
-        .ok_or_else(|| bad("positions", "CLS extent overflow"))?;
-    require(
-        "positions",
-        i64::try_from(positions).is_ok(),
-        "position extent exceeds graph dimension range",
-    )?;
 
     for (key, t) in &d.tensors {
         require(
@@ -456,7 +462,7 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
     let class_key = match &d.class_token {
         ClassTokenPlacement::None => None,
         ClassTokenPlacement::Prefix(key) | ClassTokenPlacement::Suffix(key) => Some(key),
-        ClassTokenPlacement::PrefixWithRegisters { class, .. } => Some(class),
+        ClassTokenPlacement::PrefixWithExtra { class, .. } => Some(class),
     };
     if let Some(key) = class_key {
         let cs = shape(&d, key)?;
@@ -467,29 +473,50 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
         )?;
         used.insert(key.clone());
     }
-    let encoder_tokens = if let ClassTokenPlacement::PrefixWithRegisters { registers, .. } =
-        &d.class_token
+    let (extra_rows, positioned_extra) = if let ClassTokenPlacement::PrefixWithExtra {
+        extra,
+        positions,
+        ..
+    } = &d.class_token
     {
-        let dims = shape(&d, registers)?;
+        let dims = shape(&d, extra)?;
         require(
-            registers,
+            extra,
             matches!(dims, [1, rows, hidden] if *rows > 0 && *hidden == d.hidden)
                 && matches!(d.rotary, VisionRotary::None),
-            "unpositioned registers require original [1, positive rows, hidden] storage and no rotary embedding",
+            "extra prefix tokens require original [1, positive rows, hidden] storage and no rotary embedding",
         )?;
-        used.insert(registers.clone());
-        positions
-            .checked_add(dims[1])
-            .filter(|&n| i64::try_from(n).is_ok())
-            .ok_or_else(|| {
-                bad(
-                    registers,
-                    "token count including registers exceeds ONNX Int64",
-                )
-            })?
+        let included = *positions == ExtraTokenPositions::Included;
+        require(
+            extra,
+            !included
+                || matches!(
+                    d.positions,
+                    PositionEmbeddingKind::Table1D {
+                        resize_2d: false,
+                        ..
+                    }
+                ),
+            "positioned extra tokens require a fixed position table that includes their rows",
+        )?;
+        used.insert(extra.clone());
+        (dims[1], if included { dims[1] } else { 0 })
     } else {
-        positions
+        (0, 0)
     };
+    let with_cls = patches
+        .checked_add(usize::from(has_cls))
+        .ok_or_else(|| bad("positions", "CLS extent overflow"))?;
+    let encoder_tokens = with_cls
+        .checked_add(extra_rows)
+        .filter(|&n| i64::try_from(n).is_ok())
+        .ok_or_else(|| {
+            bad(
+                "positions",
+                "token count including prefix exceeds ONNX Int64",
+            )
+        })?;
+    let positions = with_cls + positioned_extra;
     match &d.positions {
         PositionEmbeddingKind::None => {}
         PositionEmbeddingKind::Table1D { key, resize_2d } => {
@@ -508,7 +535,7 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
                 require(
                     key,
                     rows == positions,
-                    "position table must include every patch (and leading/trailing CLS if present)",
+                    "position table must include every patch and declared positioned special token",
                 )?;
             } else {
                 let side = rows.isqrt();
@@ -681,6 +708,24 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
                 "classifier",
                 input == pooled_width && labels > 0,
                 "classifier must map its pooled feature width to a positive label count",
+            )?;
+            (1, labels)
+        }
+        VisionProjector::PrefixPairClassifier { first, second } => {
+            require(
+                "classifier",
+                extra_rows > 0,
+                "a pair of prefix classifier heads requires at least two prefix tokens",
+            )?;
+            let (labels, input) = validate_linear(&d, first, &mut used)?;
+            let (second_labels, second_input) = validate_linear(&d, second, &mut used)?;
+            require(
+                "classifier",
+                labels > 0
+                    && labels == second_labels
+                    && input == trunk_out_width
+                    && second_input == trunk_out_width,
+                "both heads must map the token feature width to the same positive label count",
             )?;
             (1, labels)
         }
@@ -1153,6 +1198,31 @@ fn token_rows(op: &mut OpBuilder<'_>, input: &Value, start: i64, end: i64) -> Re
 
 fn batch_shape(op: &mut OpBuilder<'_>, input: &Value) -> Result<Value> {
     op.onnx("Shape", &[input.into()], &[("end", Attribute::Int(1))])
+}
+
+fn token_at(op: &mut OpBuilder<'_>, sequence: &Value, index: i64) -> Result<Value> {
+    op.onnx(
+        "Gather",
+        &[sequence.into(), Input::I64(index)],
+        &[("axis", Attribute::Int(1))],
+    )
+}
+
+fn expand_extra_tokens(
+    op: &mut OpBuilder<'_>,
+    parameter: &Parameter,
+    sequence: &Value,
+    rows: usize,
+    hidden: i64,
+) -> Result<Value> {
+    let tokens = nn::read_parameter(op, parameter, DataType::Float32)?;
+    let batch = batch_shape(op, sequence)?;
+    let target = op.onnx(
+        "Concat",
+        &[(&batch).into(), Input::Ints(&[rows as i64, hidden])],
+        &[("axis", Attribute::Int(0))],
+    )?;
+    op.onnx("Expand", &[(&tokens).into(), (&target).into()], &[])
 }
 
 fn make_shape(op: &mut OpBuilder<'_>, scalars: &[Input<'_>]) -> Result<Value> {
@@ -1752,7 +1822,7 @@ pub struct ClipEncoder {
     patch_bias: Option<Parameter>,
     input_scale_bias: Option<(f32, f32)>,
     class_token: ClsModule,
-    registers: Option<Parameter>,
+    extra_prefix: Option<(Parameter, ExtraTokenPositions)>,
     positions: PosModule,
     rotary: VisionRotary,
     pre_norm: Option<NormLayer>,
@@ -1852,6 +1922,10 @@ impl ClipEncoder {
         let patches = op.reshape_to(&patches, &[0, self.hidden, -1])?;
         let patches = op.transpose(&patches, &[0, 2, 1])?;
 
+        let extra_rows = self
+            .extra_prefix
+            .as_ref()
+            .map_or(0, |(p, _)| p.binding().logical_shape[1]);
         let combined = match &self.class_token {
             ClsModule::None => patches,
             ClsModule::Prefix(cls_param) | ClsModule::Suffix(cls_param) => {
@@ -1869,11 +1943,21 @@ impl ClipEncoder {
                     &[],
                 )?;
                 if matches!(self.class_token, ClsModule::Prefix(_)) {
-                    op.onnx(
-                        "Concat",
-                        &[Input::Value(&cls), Input::Value(&patches)],
-                        &[("axis", Attribute::Int(1))],
-                    )?
+                    if let Some((param, ExtraTokenPositions::Included)) = &self.extra_prefix {
+                        let extra =
+                            expand_extra_tokens(op, param, &patches, extra_rows, self.hidden)?;
+                        op.onnx(
+                            "Concat",
+                            &[(&cls).into(), (&extra).into(), (&patches).into()],
+                            &[("axis", Attribute::Int(1))],
+                        )?
+                    } else {
+                        op.onnx(
+                            "Concat",
+                            &[Input::Value(&cls), Input::Value(&patches)],
+                            &[("axis", Attribute::Int(1))],
+                        )?
+                    }
                 } else {
                     op.onnx(
                         "Concat",
@@ -1998,25 +2082,13 @@ impl ClipEncoder {
             }
         };
 
-        let register_rows = self
-            .registers
-            .as_ref()
-            .map_or(0, |p| p.binding().logical_shape[1]);
-        let positioned = if let Some(registers) = &self.registers {
+        let positioned = if let Some((param, ExtraTokenPositions::Excluded)) = &self.extra_prefix {
             let cls = token_rows(op, &positioned, 0, 1)?;
             let patch_rows = token_rows(op, &positioned, 1, i64::MAX)?;
-            let regs = nn::read_parameter(op, registers, DataType::Float32)?;
-            let batch = batch_shape(op, &positioned)?;
-            let tail = [register_rows as i64, self.hidden];
-            let target = op.onnx(
-                "Concat",
-                &[Input::Value(&batch), Input::Ints(&tail)],
-                &[("axis", Attribute::Int(0))],
-            )?;
-            let regs = op.onnx("Expand", &[(&regs).into(), (&target).into()], &[])?;
+            let extra = expand_extra_tokens(op, param, &positioned, extra_rows, self.hidden)?;
             op.onnx(
                 "Concat",
-                &[(&cls).into(), (&regs).into(), (&patch_rows).into()],
+                &[(&cls).into(), (&extra).into(), (&patch_rows).into()],
                 &[("axis", Attribute::Int(1))],
             )?
         } else {
@@ -2111,7 +2183,7 @@ impl ClipEncoder {
 
         let patch_features = match &self.class_token {
             ClsModule::None => hidden.clone(),
-            ClsModule::Prefix(_) => token_rows(op, &hidden, 1 + register_rows as i64, i64::MAX)?,
+            ClsModule::Prefix(_) => token_rows(op, &hidden, 1 + extra_rows as i64, i64::MAX)?,
             ClsModule::Suffix(_) => op.onnx(
                 "Slice",
                 &[
@@ -2242,6 +2314,10 @@ enum ProjectorModule {
         pooling: ClassifierPooling,
         projection: Linear,
     },
+    PrefixPairClassifier {
+        first: Linear,
+        second: Linear,
+    },
     Mlp {
         pre_norm: Option<NormLayer>,
         mlp: Mlp,
@@ -2328,6 +2404,14 @@ impl ProjectorModule {
         match self {
             Self::EncoderTokens => Ok(x),
             Self::Classifier { projection, .. } => projection.forward(op, x),
+            Self::PrefixPairClassifier { first, second } => {
+                let cls = token_at(op, &x, 0)?;
+                let extra = token_at(op, &x, 1)?;
+                let a = first.forward(op, cls)?;
+                let b = second.forward(op, extra)?;
+                let logits = op.add(&a, &b)?;
+                op.onnx("Mul", &[(&logits).into(), Input::F32(0.5)], &[])
+            }
             Self::Mlp {
                 pre_norm,
                 mlp,
@@ -2756,6 +2840,12 @@ impl ClipModel {
                 pooling: *pooling,
                 projection: affine_module(d, projection)?,
             },
+            VisionProjector::PrefixPairClassifier { first, second } => {
+                ProjectorModule::PrefixPairClassifier {
+                    first: affine_module(d, first)?,
+                    second: affine_module(d, second)?,
+                }
+            }
             VisionProjector::Mlp {
                 pre_norm,
                 first,
@@ -2940,15 +3030,15 @@ impl ClipModel {
         let class_token = match &d.class_token {
             ClassTokenPlacement::None => ClsModule::None,
             ClassTokenPlacement::Prefix(k) => ClsModule::Prefix(parameter(d, k)?),
-            ClassTokenPlacement::PrefixWithRegisters { class, .. } => {
+            ClassTokenPlacement::PrefixWithExtra { class, .. } => {
                 ClsModule::Prefix(parameter(d, class)?)
             }
             ClassTokenPlacement::Suffix(k) => ClsModule::Suffix(parameter(d, k)?),
         };
-        let registers = match &d.class_token {
-            ClassTokenPlacement::PrefixWithRegisters { registers, .. } => {
-                Some(parameter(d, registers)?)
-            }
+        let extra_prefix = match &d.class_token {
+            ClassTokenPlacement::PrefixWithExtra {
+                extra, positions, ..
+            } => Some((parameter(d, extra)?, *positions)),
             _ => None,
         };
         let positions = match &d.positions {
@@ -2976,7 +3066,7 @@ impl ClipModel {
                 patch_bias: d.patch_bias.as_ref().map(|n| parameter(d, n)).transpose()?,
                 input_scale_bias: d.input_scale_bias,
                 class_token,
-                registers,
+                extra_prefix,
                 positions,
                 rotary: d.rotary,
                 pre_norm: d
@@ -3260,13 +3350,11 @@ impl ClipModel {
             _ => None,
         };
         let projector_input = match &self.projector {
-            ProjectorModule::EncoderTokens => features.encoder_features.clone(),
+            ProjectorModule::EncoderTokens | ProjectorModule::PrefixPairClassifier { .. } => {
+                features.encoder_features.clone()
+            }
             ProjectorModule::Classifier { index, pooling, .. } => {
-                let cls = op.onnx(
-                    "Gather",
-                    &[Input::Value(&features.encoder_features), Input::I64(*index)],
-                    &[("axis", Attribute::Int(1))],
-                )?;
+                let cls = token_at(op, &features.encoder_features, *index)?;
                 if *pooling == ClassifierPooling::ClassAndMeanPatches {
                     let mean = op.onnx(
                         "ReduceMean",
@@ -3417,7 +3505,9 @@ impl VisionTask {
         let features = model.forward_with_grid(&mut op, input, grid.as_ref())?;
         let (output, projected) = match &model.projector {
             ProjectorModule::EncoderTokens => ("hidden_states", features.image_features),
-            ProjectorModule::Classifier { .. } => ("logits", features.image_features),
+            ProjectorModule::Classifier { .. } | ProjectorModule::PrefixPairClassifier { .. } => {
+                ("logits", features.image_features)
+            }
             _ => (
                 "image_features",
                 graph

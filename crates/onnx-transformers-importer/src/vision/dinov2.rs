@@ -7,8 +7,9 @@ use nxrt_ir::DataType;
 use nxrt_loader::AdmittedSafeTensors;
 use nxrt_mobius::{
     models::clip::{
-        AttentionWeights, ClassTokenPlacement, ClassifierPooling, ClipDefinition, FfnWeights,
-        LayerWeights, PositionEmbeddingKind, VisionProjector, VisionRotary,
+        AttentionWeights, ClassTokenPlacement, ClassifierPooling, ClipDefinition,
+        ExtraTokenPositions, FfnWeights, LayerWeights, PositionEmbeddingKind, VisionProjector,
+        VisionRotary,
     },
     nn::Activation,
 };
@@ -225,9 +226,10 @@ fn definition(
     )?;
     let cls = roles.take(&key("embeddings.cls_token"), &[1, 1, hidden])?;
     let class_token = if let Some(rows) = g.registers {
-        ClassTokenPlacement::PrefixWithRegisters {
+        ClassTokenPlacement::PrefixWithExtra {
             class: cls,
-            registers: roles.take(&key("embeddings.register_tokens"), &[1, rows, hidden])?,
+            extra: roles.take(&key("embeddings.register_tokens"), &[1, rows, hidden])?,
+            positions: ExtraTokenPositions::Excluded,
         }
     } else {
         ClassTokenPlacement::Prefix(cls)

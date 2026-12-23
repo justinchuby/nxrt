@@ -94,6 +94,19 @@ pub(super) fn reference_tokens(w: &Weights, pixels: &[f32]) -> Vec<Vec<f32>> {
         .map(|(a, b)| a + b)
         .collect();
     let mut rows = vec![cls];
+    let positioned_prefix = if let Some(distill) = w.get("distillation") {
+        rows.push(
+            distill
+                .values
+                .iter()
+                .zip(&positions[HIDDEN..2 * HIDDEN])
+                .map(|(a, b)| a + b)
+                .collect(),
+        );
+        2
+    } else {
+        1
+    };
     if let Some(registers) = w.get("registers") {
         rows.extend(
             registers
@@ -114,7 +127,7 @@ pub(super) fn reference_tokens(w: &Weights, pixels: &[f32]) -> Vec<Vec<f32>> {
                     }
                 }
             }
-            let start = (1 + y * (IMAGE / PATCH) + x) * HIDDEN;
+            let start = (positioned_prefix + y * (IMAGE / PATCH) + x) * HIDDEN;
             let row = linear(w, "patch", &patch)
                 .into_iter()
                 .zip(&positions[start..start + HIDDEN])
@@ -270,6 +283,168 @@ fn vit_preserves_patch_coordinates_and_classifies_the_final_cls_token() {
             .err()
             .expect("fixed square-image profile must reject a rectangular input declaration");
             assert!(format!("{error:#}").contains("is not square"));
+        }
+    }
+}
+
+#[test]
+fn deit_keeps_both_positioned_prefix_rows_and_averages_distinct_teacher_heads() {
+    let shape = [1, CHANNELS, IMAGE, IMAGE];
+    let pixels: Vec<_> = (0..shape.iter().product())
+        .map(|i| ((i * 17 + 3) % 31) as f32 * 0.075 - 0.91)
+        .collect();
+    let input = Tensor::from_f32(&shape, &pixels).unwrap();
+    for teacher in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut weights = fixture(true);
+        let extra_row: Vec<_> = (0..HIDDEN)
+            .map(|i| (i * 7 % 13) as f32 * 0.28 - 1.4)
+            .collect();
+        let positions = weights.get_mut("positions").unwrap();
+        positions.shape[1] += 1;
+        positions.values.splice(HIDDEN..HIDDEN, extra_row);
+        weights.insert(
+            "distillation".into(),
+            SourceTensor {
+                shape: vec![1, 1, HIDDEN],
+                values: (0..HIDDEN)
+                    .map(|i| (i * 11 % 19) as f32 * 0.17 - 1.6)
+                    .collect(),
+            },
+        );
+        if teacher {
+            weights.insert(
+                "distill_head.weight".into(),
+                SourceTensor {
+                    shape: vec![LABELS, HIDDEN],
+                    values: (0..LABELS * HIDDEN)
+                        .map(|i| (i * 13 % 29) as f32 * 0.11 - 1.3)
+                        .collect(),
+                },
+            );
+            weights.insert(
+                "distill_head.bias".into(),
+                SourceTensor {
+                    shape: vec![LABELS],
+                    values: (0..LABELS).map(|i| 0.31 + i as f32 * 0.28).collect(),
+                },
+            );
+        }
+        let architecture = if teacher {
+            "DeiTForImageClassificationWithTeacher"
+        } else {
+            "DeiTForImageClassification"
+        };
+        let cfg = json!({
+            "model_type":"deit", "architectures":[architecture], "image_size":IMAGE,
+            "patch_size":PATCH, "num_channels":CHANNELS, "hidden_size":HIDDEN, "num_hidden_layers":LAYERS,
+            "num_attention_heads":HEADS, "intermediate_size":INTERMEDIATE, "layer_norm_eps":EPSILON,
+            "num_labels":LABELS, "torch_dtype":"float32",
+        });
+        let key = |n: &str| {
+            if n == "distillation" {
+                "deit.embeddings.distillation_token".into()
+            } else if let Some(role) = n.strip_prefix("distill_head.") {
+                format!("distillation_classifier.{role}")
+            } else if teacher && n.starts_with("classifier.") {
+                format!("cls_{n}")
+            } else {
+                source_name(n, !teacher, true)
+                    .unwrap()
+                    .replacen("vit.", "deit.", 1)
+            }
+        };
+        write_mapped_checkpoint(root.path(), &weights, &cfg, |n| Some(key(n)), &[]);
+        let logits = import_image_classification_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        let features = import_image_feature_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(
+            features.layout,
+            ImageFeatureLayout::Tokens {
+                sequence_length: POSITIONS + 1,
+                hidden_size: HIDDEN
+            }
+        );
+        assert_eq!(logits.num_labels, LABELS);
+        for graph in [&logits.graph, &features.graph] {
+            assert_eq!(graph.opset_import(""), Some(29));
+            assert!(graph.nodes().values().all(|n| n.is_default_domain()));
+        }
+        for (role, source) in &weights {
+            let name = key(role);
+            let bound = logits.weights.named_initializer(&name).unwrap();
+            assert_eq!(bound.weight().dims(), source.shape);
+            assert_eq!(
+                logits.weights.bytes(bound.weight()).unwrap(),
+                source
+                    .values
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                logits
+                    .weights
+                    .external_mmap_provenance(bound.weight())
+                    .is_some()
+            );
+            if role.starts_with("classifier.") || role.starts_with("distill_head.") {
+                assert!(features.weights.named_initializer(&name).is_none());
+            }
+        }
+        let tokens = reference_tokens(&weights, &pixels);
+        let mut expected = linear(&weights, "classifier", &tokens[0]);
+        if teacher {
+            let secondary = linear(&weights, "distill_head", &tokens[1]);
+            for (a, b) in expected.iter_mut().zip(secondary) {
+                *a = (*a + b) / 2.;
+            }
+        }
+        let expected_features: Vec<_> = tokens.into_iter().flatten().collect();
+        for opt in ["none", "all"] {
+            for (graph, weights, output, shape, expected) in [
+                (
+                    logits.graph.clone(),
+                    logits.weights.clone(),
+                    "logits",
+                    vec![1, LABELS],
+                    &expected,
+                ),
+                (
+                    features.graph.clone(),
+                    features.weights.clone(),
+                    "hidden_states",
+                    vec![1, POSITIONS + 1, HIDDEN],
+                    &expected_features,
+                ),
+            ] {
+                let mut session = InferenceSession::builder()
+                    .model_graph(graph, weights)
+                    .device(DevicePreference::Cpu)
+                    .option("optimization", opt)
+                    .build()
+                    .unwrap();
+                assert_eq!(session.outputs()[0].name, output);
+                let out = session.run(&[("pixel_values", &input)]).unwrap();
+                assert_eq!(out[0].shape, shape);
+                let actual = out[0].to_vec_f32();
+                assert_eq!(actual.len(), expected.len());
+                for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+                    assert!(
+                        (a - b).abs() < 5e-4,
+                        "{opt}, teacher={teacher}, {output}[{i}]: Native={a} scalar={b}"
+                    );
+                }
+            }
         }
     }
 }

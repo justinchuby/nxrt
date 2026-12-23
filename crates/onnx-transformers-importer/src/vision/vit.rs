@@ -7,8 +7,9 @@ use nxrt_ir::DataType;
 use nxrt_loader::AdmittedSafeTensors;
 use nxrt_mobius::{
     models::clip::{
-        AttentionWeights, ClassTokenPlacement, ClassifierPooling, ClipDefinition, FfnWeights,
-        LayerWeights, PositionEmbeddingKind, VisionProjector, VisionRotary,
+        AttentionWeights, ClassTokenPlacement, ClassifierPooling, ClipDefinition,
+        ExtraTokenPositions, FfnWeights, LayerWeights, PositionEmbeddingKind, VisionProjector,
+        VisionRotary,
     },
     nn::Activation,
 };
@@ -17,24 +18,43 @@ use std::collections::BTreeMap;
 
 const PATCH: &str = "embeddings.patch_embeddings.projection";
 
+#[derive(Clone, Copy)]
 struct Profile {
     name: &'static str,
+    prefix: &'static str,
     base: &'static str,
     classifier: &'static str,
+    teacher: Option<&'static str>,
+    extra_token: Option<&'static str>,
     epsilon: f32,
 }
 
 const VIT: Profile = Profile {
     name: "ViT",
+    prefix: "vit",
     base: "ViTModel",
     classifier: "ViTForImageClassification",
+    teacher: None,
+    extra_token: None,
     epsilon: 1e-12,
 };
 const MSN: Profile = Profile {
     name: "ViT-MSN",
+    prefix: "vit",
     base: "ViTMSNModel",
     classifier: "ViTMSNForImageClassification",
+    teacher: None,
+    extra_token: None,
     epsilon: 1e-6,
+};
+const DEIT: Profile = Profile {
+    name: "DeiT",
+    prefix: "deit",
+    base: "DeiTModel",
+    classifier: "DeiTForImageClassification",
+    teacher: Some("DeiTForImageClassificationWithTeacher"),
+    extra_token: Some("embeddings.distillation_token"),
+    epsilon: 1e-12,
 };
 
 #[derive(Deserialize)]
@@ -81,9 +101,47 @@ struct Geometry {
     image: usize,
     patch: usize,
     positions: usize,
-    labels: Option<usize>,
+    head: Option<Head>,
     epsilon: f32,
     activation: Activation,
+}
+
+enum Head {
+    Class(usize),
+    PrefixPair(usize),
+}
+
+impl Head {
+    fn omit(&self, roles: &mut Roles<'_>, hidden: usize) -> Result<()> {
+        let (stems, labels): (&[_], _) = match *self {
+            Self::Class(labels) => (&["classifier"], labels),
+            Self::PrefixPair(labels) => (&["cls_classifier", "distillation_classifier"], labels),
+        };
+        for stem in stems {
+            roles.omit(&format!("{stem}.weight"), &[labels, hidden])?;
+            roles.omit(&format!("{stem}.bias"), &[labels])?;
+        }
+        Ok(())
+    }
+
+    fn bind(&self, roles: &mut Roles<'_>, hidden: usize) -> Result<(VisionProjector, usize)> {
+        Ok(match *self {
+            Self::Class(labels) => (
+                VisionProjector::Classifier {
+                    pooling: ClassifierPooling::ClassToken,
+                    projection: roles.linear("classifier", labels, hidden, true)?,
+                },
+                labels,
+            ),
+            Self::PrefixPair(labels) => (
+                VisionProjector::PrefixPairClassifier {
+                    first: roles.linear("cls_classifier", labels, hidden, true)?,
+                    second: roles.linear("distillation_classifier", labels, hidden, true)?,
+                },
+                labels,
+            ),
+        })
+    }
 }
 
 pub(crate) fn prepare(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> {
@@ -94,6 +152,10 @@ pub(crate) fn prepare_msn(bytes: &[u8], kind: VisionKind) -> Result<PreparedVisi
     prepare_profile(bytes, kind, MSN)
 }
 
+pub(crate) fn prepare_deit(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> {
+    prepare_profile(bytes, kind, DEIT)
+}
+
 fn prepare_profile(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<PreparedVision> {
     let c: Config = serde_json::from_slice(bytes).with_context(|| {
         format!(
@@ -101,20 +163,25 @@ fn prepare_profile(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<P
             profile.name
         )
     })?;
-    let classifier = match c.architectures.as_deref() {
-        None => kind == VisionKind::Classification,
-        Some([name]) if name == profile.base => false,
-        Some([name]) if name == profile.classifier => true,
+    let head: Option<fn(usize) -> Head> = match c.architectures.as_deref() {
+        None if kind == VisionKind::Features => None,
+        Some([name]) if name == profile.base => None,
+        None => Some(Head::Class),
+        Some([name]) if name == profile.classifier => Some(Head::Class),
+        Some([name]) if profile.teacher == Some(name.as_str()) => Some(Head::PrefixPair),
         _ => anyhow::bail!(
-            "{} import requires {} or {}; got {:?}",
+            "{} import requires {} or {}{}; got {:?}",
             profile.name,
             profile.base,
             profile.classifier,
+            profile
+                .teacher
+                .map_or(String::new(), |name| format!(" or {name}")),
             c.architectures
         ),
     };
     ensure!(
-        classifier || kind == VisionKind::Features,
+        head.is_some() || kind == VisionKind::Features,
         "{} classification requires {}; use the feature importer for {}",
         profile.name,
         profile.classifier,
@@ -122,6 +189,12 @@ fn prepare_profile(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<P
     );
     let (image, patch, positions) =
         square_patch_grid(profile.name, &c.image_size, &c.patch_size, c.num_channels)?;
+    let positions = positions
+        .checked_add(usize::from(profile.extra_token.is_some()))
+        .filter(|&n| i64::try_from(n).is_ok())
+        .context(
+            "vision position extent exceeds ONNX Int64; restore the original patch geometry",
+        )?;
     ensure!(
         (1..=512).contains(&c.num_hidden_layers)
             && c.hidden_size > 0
@@ -130,32 +203,36 @@ fn prepare_profile(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<P
             && c.intermediate_size > 0
             && i64::try_from(c.hidden_size).is_ok()
             && i64::try_from(c.intermediate_size).is_ok(),
-        "invalid ViT geometry: hidden {}, heads {}, MLP {}, layers {}; restore a positive head-divisible shape with at most 512 layers",
+        "invalid {} geometry: hidden {}, heads {}, MLP {}, layers {}; restore a positive head-divisible shape with at most 512 layers",
+        profile.name,
         c.hidden_size,
         c.num_attention_heads,
         c.intermediate_size,
         c.num_hidden_layers
     );
-    let labels = classifier
-        .then(|| {
+    let head = head
+        .map(|head| {
             label_rows(
                 profile.name,
                 c.num_labels,
                 c.id2label.as_ref(),
                 c.label2id.as_ref(),
             )
+            .map(head)
         })
         .transpose()?;
     let epsilon = c.layer_norm_eps.unwrap_or(profile.epsilon);
     ensure!(
         epsilon.is_finite() && epsilon > 0.,
-        "ViT layer_norm_eps must be finite and positive; restore the original epsilon"
+        "{} layer_norm_eps must be finite and positive; restore the original epsilon",
+        profile.name
     );
     let activation = match c.hidden_act.as_deref().unwrap_or("gelu") {
         "gelu" => Activation::GeluErf,
         "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
         value => anyhow::bail!(
-            "ViT hidden_act={value:?} is unsupported; supply the original GELU checkpoint"
+            "{} hidden_act={value:?} is unsupported; supply the original GELU checkpoint",
+            profile.name
         ),
     };
     let dtype = declared_dtype(c.dtype.as_deref(), c.torch_dtype.as_deref())?;
@@ -163,12 +240,12 @@ fn prepare_profile(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<P
         image,
         patch,
         positions,
-        labels,
+        head,
         epsilon,
         activation,
     };
     Ok(Box::new(move |source| {
-        definition(c, geometry, dtype, kind, source)
+        definition(c, geometry, dtype, kind, profile, source)
             .map(|d| VisionDefinition::Transformer(Box::new(d)))
     }))
 }
@@ -205,32 +282,44 @@ fn definition(
     g: Geometry,
     dtype: Option<DataType>,
     kind: VisionKind,
+    profile: Profile,
     source: &AdmittedSafeTensors,
 ) -> Result<ClipDefinition> {
     ensure!(
         source.tensors().count() <= 16_384,
-        "ViT checkpoint exceeds the 16384-tensor limit; select a supported model"
+        "{} checkpoint exceeds the 16384-tensor limit; select a supported model",
+        profile.name
     );
     let hidden = c.hidden_size;
     let patch_name = format!("{PATCH}.weight");
-    let prefixed = format!("vit.{patch_name}");
+    let prefixed = format!("{}.{patch_name}", profile.prefix);
     let bare = source.tensors().any(|(name, _)| name == patch_name);
     let has_prefix = source.tensors().any(|(name, _)| name == prefixed);
     ensure!(
         bare != has_prefix,
-        "ViT requires one original patch key ({patch_name} or {prefixed}); restore a single vision namespace"
+        "{} requires one original patch key ({patch_name} or {prefixed}); restore a single vision namespace",
+        profile.name
     );
     let key = |role: &str| {
         if bare {
             role.to_owned()
         } else {
-            format!("vit.{role}")
+            format!("{}.{role}", profile.prefix)
         }
     };
     let mut roles = Roles::new(source, &key(&patch_name), dtype)?;
     let patch_weight = roles.take(&key(&patch_name), &[hidden, 3, g.patch, g.patch])?;
     let patch_bias = roles.take(&key(&format!("{PATCH}.bias")), &[hidden])?;
     let class_token = roles.take(&key("embeddings.cls_token"), &[1, 1, hidden])?;
+    let class_token = if let Some(extra) = profile.extra_token {
+        ClassTokenPlacement::PrefixWithExtra {
+            class: class_token,
+            extra: roles.take(&key(extra), &[1, 1, hidden])?,
+            positions: ExtraTokenPositions::Included,
+        }
+    } else {
+        ClassTokenPlacement::Prefix(class_token)
+    };
     let positions = roles.take(
         &key("embeddings.position_embeddings"),
         &[1, g.positions, hidden],
@@ -242,22 +331,14 @@ fn definition(
             let width = c.pooler_output_size.unwrap_or(hidden);
             roles.omit(&key("pooler.dense.weight"), &[width, hidden])?;
             roles.omit(&key("pooler.dense.bias"), &[width])?;
-            if let Some(labels) = g.labels {
-                roles.omit("classifier.weight", &[labels, hidden])?;
-                roles.omit("classifier.bias", &[labels])?;
+            if let Some(head) = &g.head {
+                head.omit(&mut roles, hidden)?;
             }
             (VisionProjector::EncoderTokens, hidden)
         }
-        VisionKind::Classification => {
-            let labels = g.labels.context("ViT classification is missing its label geometry; supply the original classifier config")?;
-            (
-                VisionProjector::Classifier {
-                    pooling: ClassifierPooling::ClassToken,
-                    projection: roles.linear("classifier", labels, hidden, true)?,
-                },
-                labels,
-            )
-        }
+        VisionKind::Classification => g.head.as_ref()
+            .with_context(|| format!("{} classification is missing its label geometry; supply the original classifier config", profile.name))?
+            .bind(&mut roles, hidden)?,
     };
     let spec = if roles
         .source
@@ -296,7 +377,8 @@ fn definition(
     }
     if let Some(name) = roles.source.keys().next() {
         anyhow::bail!(
-            "unexpected ViT classifier tensor {name:?}; restore one original ViT classification namespace without pretraining-only tensors"
+            "unexpected {} tensor {name:?}; restore one original vision namespace without pretraining-only tensors",
+            profile.name
         );
     }
     Ok(ClipDefinition {
@@ -316,7 +398,7 @@ fn definition(
         patch_weight,
         patch_weight_temporal: None,
         patch_bias: Some(patch_bias),
-        class_token: ClassTokenPlacement::Prefix(class_token),
+        class_token,
         positions: PositionEmbeddingKind::Table1D {
             key: positions,
             resize_2d: false,
