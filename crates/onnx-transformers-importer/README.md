@@ -318,6 +318,14 @@ the graph applies the source's final LayerNorm to each token. Unused pooler,
 classifier, and mask parameters are not retained, and segmentation is not
 part of this route.
 
+`import_beit_masked_image_checkpoint` imports `BeitForMaskedImageModeling`
+with its learned mask token and original visual vocabulary head. Pass
+Float32 `[1, 3, size, size]` `pixel_values` and Bool `[1, patches]`
+`bool_masked_pos` in raster order (all false leaves patch embeddings
+unchanged). The graph returns Float32 `logits` `[1, patches, vocabulary_size]`
+for all patches, excluding CLS. It does not compute training loss or run
+an image tokenizer.
+
 The LeViT and DINOv3 ViT feature profiles return final token rows. DINOv3
 preserves register tokens and applies rotary positions to patch tokens only.
 

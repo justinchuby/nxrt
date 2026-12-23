@@ -91,8 +91,9 @@ pub use vision::siglip2_vision::{
     import_siglip2_image_classification_checkpoint, import_siglip2_vision_checkpoint,
 };
 pub use vision::{
-    ImageFeatureLayout, ImportedImageClassifier, ImportedImageFeatures,
-    import_image_classification_checkpoint, import_image_feature_checkpoint,
+    ImageFeatureLayout, ImportedBeitMaskedImage, ImportedImageClassifier, ImportedImageFeatures,
+    import_beit_masked_image_checkpoint, import_image_classification_checkpoint,
+    import_image_feature_checkpoint,
 };
 pub use waveform::{
     ImportedWaveformClassifier, ImportedWaveformCtc, ImportedWaveformFeatures,
