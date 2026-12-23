@@ -1682,8 +1682,8 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
 
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
     let provider = governed_legacy_provider(ledger.clone(), PluginDeviceGeometry::Static)?;
-    let weights = nxrt_loader::WeightStore::new();
-    let resolver = nxrt_executor::WeightStoreInitializerResolver(&weights);
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
     let offers = provider.strict_device_region_offers(&source, &resolver, None, &[&retained])?;
     assert_eq!(offers.len(), 2);
     assert!(offers[0].claim().node_ids.contains(&first));
@@ -1693,6 +1693,10 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
     assert_eq!(offers[1].runtime_inputs(), [a, root]);
     assert!(offers[1].claim().input_values.contains(&scale));
     assert_eq!(offers[1].claim().output_values, [y]);
+    let device_members: Vec<_> = offers
+        .iter()
+        .map(|offer| offer.claim().node_ids.clone())
+        .collect();
     assert_eq!(ledger.used(Tier::Device), 0);
     // SAFETY: this test loads the first-party CUDA cdylib built from this
     // checkout; each compile on one factory owns distinct ComputeInfo and weights.
@@ -1754,6 +1758,59 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
     let device_y = run(&second, &[&device_a, &device_root])?;
     let actual = Tensor::from_raw(DataType::Float32, vec![1, 2], &stream.readback(&device_y)?)?;
     assert_eq!(actual.to_vec_f32(), [0., 4.]);
+
+    // The Host output must retain its authoritative Host storage without
+    // retaining the upload made for the second Device region.
+    source.set_outputs(vec![y, root]);
+    let limits = nxrt_loader::OnnxLoadLimits::default();
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                limits,
+            ))),
+    );
+    let already_device: Vec<_> = device_members.iter().map(Vec::as_slice).collect();
+    let host_offers = nxrt_ep_api::SourceRegionClaim::query_with_retained_regions(
+        host.as_ref(),
+        &source,
+        &resolver,
+        None,
+        &already_device,
+    )?;
+    assert_eq!(host_offers.len(), 1);
+    assert_eq!(host_offers[0].node_ids, retained);
+    // SAFETY: this test uses the same first-party CUDA provider and library
+    // whose separate live ComputeInfos were exercised above.
+    let mut cover = unsafe {
+        nxrt_session::hetero::SelectedDeviceCover::build(
+            &source,
+            &weights,
+            host,
+            host_offers,
+            provider,
+            64 << 10,
+            &limits,
+        )
+    }?;
+    assert_eq!(cover.plan().partitions.len(), 3);
+    assert_eq!(cover.plan().transfers.len(), 2);
+    assert!(cover.plan().transfers.iter().any(|edge| edge.value == a
+        && edge.from.device_type == DeviceType::Cuda
+        && edge.to.device_type == DeviceType::Cpu));
+    assert!(cover.plan().transfers.iter().any(|edge| edge.value == root
+        && edge.from.device_type == DeviceType::Cpu
+        && edge.to.device_type == DeviceType::Cuda));
+    let mut lane = cover.execution_lane()?;
+    for (input, expected, host_root) in [
+        ([-4., 4.], [0., 4.], [0., 2.]),
+        ([9., -2.], [18., 0.], [3., 0.]),
+    ] {
+        let input = Tensor::from_f32(&[2], &input)?;
+        let outputs = lane.run(&[("x", &input)])?;
+        assert_eq!(outputs[0].to_vec_f32(), expected);
+        assert_eq!(outputs[1].to_vec_f32(), host_root);
+    }
     Ok(())
 }
 

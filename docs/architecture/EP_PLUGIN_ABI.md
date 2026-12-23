@@ -228,6 +228,16 @@ fails, and releases previously staged ComputeInfo batches separately.
 Published regions can share a caller-opened stream and forward a completed
 resident tensor without copying it between runtimes. This is an opt-in
 contract; strict Device registration alone does not certify repeated Compile.
+
+`SelectedDeviceCover` uses these primitives in the existing heterogeneous
+executor for an explicit static cover: the caller selects compiled Host
+regions and the governed Device plugin offers the remaining closed regions.
+The host validates the complete cover before Compile, orders its partitions,
+and issues only the planned inter-provider transfers. Regions on the one
+Device runtime can reuse a resident value without a copy. An execution lane
+keeps the Device stream across runs and budgets scratch for each dispatch
+because a static boundary does not by itself certify stable workspace requests.
+This path is not a change to automatic placement or capture policy.
 Referenced provider-owned initializers stay in the Compile projection, not in
 the invocation input list. Unused initializers are not projected or uploaded.
 The plugin still routes its internal kernel slots.
