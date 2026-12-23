@@ -72,6 +72,14 @@ whole-graph preparation and its existing fallback rules. Accepted compilation
 failures are not retried on another provider. Control-flow child executors do
 not split by default.
 
+With split placement enabled, a complete compiled Host cover can contain
+multiple regions from one provider. The session keeps their original
+boundaries rather than requiring a fused whole-graph artifact or probing
+standalone kernels again. Edges between these regions do not need a
+cross-provider transfer. The sole provider owns output storage, including
+forwarded outputs; ordered placement only prepares the fallback compiler
+if the requested providers leave work uncovered.
+
 Mixed placement is not a speed guarantee: numeric splitting needs
 transfer-cost and end-to-end measurements across representative graphs and devices.
 `PlacementPlanner::estimate_lowered_cover` prices a finalized cover from
