@@ -3024,6 +3024,21 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
                 )
                 .unwrap();
             assert_eq!(plan.plan().partitions[0].ep, EpId(1));
+            let bound = nxrt_cost_model::Cost::lower_bound(Duration::from_micros(81), 66);
+            assert_eq!(plan.estimated_cost(), Some(bound));
+            let mut visits = 0;
+            let searched = offers
+                .search(
+                    model.clone(),
+                    PlacementControl::new().exclude_ep(EpId(0)),
+                    |_| {
+                        visits += 1;
+                        Ok(true)
+                    },
+                )
+                .unwrap();
+            assert_eq!(searched.estimated_cost(), Some(bound));
+            assert_eq!(visits, 1, "a lower-bound winner keeps priority");
         }
     }
     let no_baseline_price = offers
@@ -3034,6 +3049,7 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
         )
         .unwrap();
     assert_eq!(no_baseline_price.plan().partitions[0].ep, EpId(3));
+    assert_eq!(no_baseline_price.estimated_cost(), None);
     let incomplete = offers
         .plan(
             [vec![offer(3)], vec![offer(1)]],
@@ -3116,6 +3132,13 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
         .unwrap();
     assert_eq!(automatic.plan().node_placement[&add_node], EpId(1));
     assert_eq!(
+        automatic.estimated_cost(),
+        Some(nxrt_cost_model::Cost::estimate(
+            Duration::from_micros(84),
+            66
+        ))
+    );
+    assert_eq!(
         visited,
         [vec![EpId(0)], vec![EpId(1), EpId(2)], vec![EpId(3)]]
     );
@@ -3131,6 +3154,7 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
         )
         .unwrap();
     assert_eq!(unknown_choice.plan().partitions[0].ep, EpId(0));
+    assert_eq!(unknown_choice.estimated_cost(), None);
     assert_eq!(visited, 1, "an unpriced winner cannot be displaced");
     let admitted_split = offers
         .search(
