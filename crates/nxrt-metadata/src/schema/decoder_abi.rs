@@ -247,7 +247,9 @@ pub struct DecoderAbi {
 pub struct DecoderStateGroup {
     pub name: String,
     pub kind: StateKind,
-    pub properties: Option<StateGroupProperties>,
+    pub retention: Option<WindowRetention>,
+    pub compression: Option<CompressedRecordContract>,
+    pub extension: Option<Box<StateGroupExtension>>,
     pub sequence_axis: Option<usize>,
     pub layout: String,
     pub aliasing: StateAliasing,

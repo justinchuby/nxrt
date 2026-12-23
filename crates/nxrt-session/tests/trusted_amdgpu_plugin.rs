@@ -12,6 +12,8 @@ use prost::Message;
 mod half_tree;
 #[path = "support/legacy_ml_classifier.rs"]
 mod legacy_ml_classifier;
+#[path = "support/mixed_device_cover.rs"]
+mod mixed_device_cover;
 #[path = "support/trusted_amdgpu_rotary.rs"]
 mod rotary;
 
@@ -95,6 +97,59 @@ fn discovered_rocm_plugin_executes_matmul_with_resident_reuse()
         [249_f32, 290., 565., 658.].map(f32::to_ne_bytes).concat()
     );
     Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_schedules_mixed_device_cover() -> Result<(), Box<dyn std::error::Error>> {
+    check_governed_rocm_mixed_cover(false)
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_discovers_mixed_device_cover() -> Result<(), Box<dyn std::error::Error>> {
+    check_governed_rocm_mixed_cover(true)
+}
+
+fn check_governed_rocm_mixed_cover(automatic: bool) -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+
+    use nxrt_ep_api::abi::GovernedDeviceMemory;
+    use nxrt_ep_cpu::CpuExecutionProvider;
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_session::PluginExecutionProvider;
+    use nxrt_session::plugin_interop::{
+        PluginDeviceGeometry, StrictDevicePluginSpec, amdgpu::discover_amdgpu_plugin_library,
+    };
+
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    // SAFETY: the runner supplies the matching first-party ROCm plugin.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new_configured(
+            discover_amdgpu_plugin_library()?,
+            None,
+            "amdgpu_ep",
+            DeviceType::Rocm,
+            Default::default(),
+            GovernedDeviceMemory::new(0, Arc::new(LedgerGovernor::new(ledger.clone())))?,
+            PluginDeviceGeometry::Static,
+        )
+    }?;
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let provider = Arc::new(PluginExecutionProvider::new(spec, cpu)?);
+    let library = provider.library()?;
+    let info = library
+        .probe_device_memory(0)?
+        .expect("AMD GPU plugin should report the selected ordinal's capacity");
+    assert!(info.free_bytes <= info.total_bytes);
+    assert!(info.total_bytes > 0);
+    let error = library.probe_device_memory(u32::MAX).unwrap_err();
+    assert!(error.to_string().contains("HIP ordinal range"), "{error}");
+    // SAFETY: the first-party AMD factory retains independent ComputeInfos on one HIP context.
+    unsafe { mixed_device_cover::check(provider, ledger, automatic) }
 }
 
 #[test]
@@ -319,10 +374,27 @@ fn rocm_plugin_rejects_bad_ordinal_and_unclaimed_matmul() {
         build(0, DataType::Int32, 29).is_err(),
         "strict ROCm must never fall back to CPU MatMul"
     );
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn built_in_rocm_keeps_legacy_matmul_on_the_whole_provider()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut session = build(0, DataType::Float32, 28)?;
+    assert!(session.heterogeneous_placement_report().is_none());
+    assert_eq!(session.graph().opset_import(""), Some(28));
+    let node = session.graph().nodes().values().next().unwrap();
     assert!(
-        build(0, DataType::Float32, 28).is_err(),
-        "strict ROCm must reject pre-29 graphs"
+        node.runtime_artifact::<PluginPartitionArtifact>().is_some(),
+        "ROCm must privately prepare the older source instead of using Host fallback"
     );
+    let a = Tensor::from_f32(&[2, 2], &[1., 2., 3., 4.])?;
+    let b = Tensor::from_f32(&[2, 2], &[5., 6., 7., 8.])?;
+    assert_eq!(
+        session.run(&[("a", &a), ("b", &b)])?[0].to_vec_f32(),
+        [19., 22., 43., 50.]
+    );
+    Ok(())
 }
 
 #[test]
@@ -1696,8 +1768,12 @@ fn strict_rocm_rejects_bad_k_quant_projection_and_unimplemented_embeddings()
     let path = discover_amdgpu_plugin_library()?;
     // SAFETY: Load the trusted bundled AMD plugin. This library handle is used
     // only for function candidacy and capability queries, never compilation.
-    let library = unsafe { PluginLibrary::open(&path)?.with_device_execution() }
-        .with_empty_device_enumeration();
+    let library = unsafe {
+        PluginLibrary::open(&path)?.with_device_execution(
+            nxrt_ep_api::abi::PluginDeviceEnumeration::Plugin,
+            nxrt_ep_api::abi::PluginPlacement::Exclusive,
+        )
+    };
     let limits = nxrt_loader::OnnxLoadLimits::default();
     let claim_count = |model: &[u8], expected_tag| -> Result<usize, Box<dyn std::error::Error>> {
         let (graph, store) = nxrt_loader::load_model_ir_bytes_with_weights(model, ".", &limits)?;

@@ -13,9 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
-use nxrt_ep_api::abi::{
-    NativePluginProfile, NativePluginSpec, PluginLibrary, PluginModelCompatibility,
-};
+use nxrt_ep_api::abi::{NativePluginSpec, PluginLibrary, PluginModelCompatibility};
 use nxrt_ep_api::{SharedWeightGroup, WeightId};
 use nxrt_ir::{Attribute, Dim, Graph, WeightRef};
 use nxrt_loader::WeightStore;
@@ -317,7 +315,6 @@ impl EpContextDiskCache {
         plugin: Option<&PluginLibrary>,
         registration: Option<&CStr>,
         device_type: nxrt_ir::DeviceType,
-        profile: &NativePluginProfile,
     ) -> EpContextCacheLookup {
         let entry = self.entry(key);
         if !entry.ctx_onnx_path.is_file() {
@@ -332,7 +329,6 @@ impl EpContextDiskCache {
                 match plugin.validate_compiled_model_compatibility(
                     registration,
                     device_type,
-                    profile,
                     compat_info,
                 ) {
                     Ok(
@@ -446,7 +442,6 @@ impl EpContextDiskCache {
         plugin: Option<&PluginLibrary>,
         registration: Option<&CStr>,
         device_type: nxrt_ir::DeviceType,
-        profile: &NativePluginProfile,
     ) -> Result<Option<EpContextCacheLookup>> {
         let Some(manifest) = self.load_group_manifest(group_id)? else {
             return Ok(None);
@@ -459,7 +454,6 @@ impl EpContextDiskCache {
             plugin,
             registration,
             device_type,
-            profile,
         )))
     }
 
@@ -828,7 +822,7 @@ fn compute_model_fingerprint_inner(
             .unwrap_or(""),
     );
     hash_str(&mut h, plugin.device_label());
-    hash_str(&mut h, &format!("{:?}", plugin.profile()));
+    hash_str(&mut h, &format!("{:?}", plugin.contract()));
     hash_file_identity(&mut h, plugin.library());
     for (k, v) in plugin.options().iter() {
         if k.starts_with("ep.context_") {
@@ -852,7 +846,7 @@ fn compute_model_fingerprint_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nxrt_ep_api::abi::{HostPluginPlacement, PluginSessionOptions};
+    use nxrt_ep_api::abi::{PluginPlacement, PluginSessionOptions};
     use nxrt_ir::{DataType, Node, NodeId, TensorData, static_shape};
     use std::sync::Arc;
 
@@ -890,7 +884,7 @@ mod tests {
             "npu",
             PluginSessionOptions::new(opts.iter().map(|(k, v)| ((*k).into(), (*v).into())))
                 .unwrap(),
-            HostPluginPlacement::Exclusive,
+            PluginPlacement::Exclusive,
         )
         .unwrap()
     }
@@ -943,15 +937,14 @@ mod tests {
         let key =
             compute_model_fingerprint(&make_graph(1, 1.0), &WeightStore::new(), &spec).unwrap();
 
-        let EpContextCacheLookup::Miss(entry) =
-            cache.lookup(&key, None, None, spec.device_type(), spec.profile())
+        let EpContextCacheLookup::Miss(entry) = cache.lookup(&key, None, None, spec.device_type())
         else {
             panic!("expected initial cache miss");
         };
         std::fs::create_dir_all(entry.ctx_onnx_path.parent().unwrap()).unwrap();
         std::fs::write(&entry.ctx_onnx_path, b"placeholder").unwrap();
         let EpContextCacheLookup::Hit(hit_path) =
-            cache.lookup(&key, None, None, spec.device_type(), spec.profile())
+            cache.lookup(&key, None, None, spec.device_type())
         else {
             panic!("expected cache hit after writing ctx file");
         };
@@ -1083,14 +1076,7 @@ mod tests {
         assert_eq!(reloaded, manifest);
 
         let hit = cache
-            .lookup_group_profile(
-                "llm-decoder",
-                "ar128",
-                None,
-                None,
-                spec.device_type(),
-                spec.profile(),
-            )
+            .lookup_group_profile("llm-decoder", "ar128", None, None, spec.device_type())
             .unwrap()
             .unwrap();
         assert_eq!(hit, EpContextCacheLookup::Hit(e128.ctx_onnx_path));

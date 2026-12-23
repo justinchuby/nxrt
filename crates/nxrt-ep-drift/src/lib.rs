@@ -9,7 +9,7 @@ use nxrt_ep_api::{
     GraphKernelScope, Kernel, KernelFactory, KernelMatch, Result, TensorMut, TensorView,
     WorkspacePlanning, resources::ExecutionResources,
 };
-use nxrt_ep_ops::current_node::{CurrentNode, current_node, route};
+use nxrt_ep_ops::current_node::route;
 use nxrt_ep_ops::tensor_metadata::TensorMetadataQuery;
 use nxrt_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape};
 use nxrt_memory_api::DeviceAllocator;
@@ -1037,6 +1037,15 @@ fn accepts_specialized_gguf(is_metal: bool, specialized: &Node, dtypes: &[DataTy
     false
 }
 
+// These two source forms are normalized by the existing sampling and
+// evaluation parsers. Converting their attributes to extra tensor inputs
+// would change the call signature. In particular, generic Resize permits
+// downsampling, which must still fail for an Upsample scales input.
+fn direct_port_conversion(node: &Node, opset: u64) -> bool {
+    (node.is_default_domain() && node.op_type == "Upsample" && (1..=9).contains(&opset))
+        || dropout::Dropout::legacy_identity(node, opset)
+}
+
 fn batch_specializable(node: &Node, opset: u64) -> bool {
     node.is_default_domain()
         && (matches!(
@@ -1211,20 +1220,28 @@ impl ExecutionProvider for DriftProvider {
     }
 
     fn claim_graph(&self, graph: &nxrt_ir::Graph) -> Result<Vec<nxrt_ir::NodeId>> {
-        // Graph ops exist only at the current opset; legacy nodes run through
-        // the per-node path, which converts them privately.
+        // One-node conversion keeps port identities. Graph-dependent
+        // rewrites still require a fully current private region.
         let mut claims: Vec<_> = graph
             .nodes()
             .values()
             .filter(|node| {
                 let opset = graph.effective_opset(node).unwrap_or(0);
-                matches!(
-                    current_node(node, opset, self.name()),
-                    CurrentNode::Unchanged
-                ) && registry::GraphOp::resolve(graph, node, opset, || {
-                    self.backend.supports_whole_graph()
+                route(
+                    node,
+                    opset,
+                    self.name(),
+                    |current, version| {
+                        registry::GraphOp::resolve_ports(graph, current, version).is_some()
+                    },
+                    |_| false,
+                )
+                .unwrap_or_else(|| {
+                    registry::GraphOp::resolve(graph, node, opset, || {
+                        self.backend.supports_whole_graph()
+                    })
+                    .is_some()
                 })
-                .is_some()
             })
             .map(|node| node.id())
             .collect();
@@ -1232,6 +1249,23 @@ impl ExecutionProvider for DriftProvider {
             claims.extend(compiler.claim_graph(graph, &self.control_flow_leaf())?);
         }
         Ok(claims)
+    }
+
+    // A legacy operator may lower to several current nodes. Let the
+    // shared runner check the entire expansion against the original ports
+    // when neither a whole Drift graph nor a single kernel can claim it.
+    fn lower_closed_region(
+        &self,
+        source: &nxrt_ir::Graph,
+    ) -> nxrt_ir::graph_rewrite::Result<Option<nxrt_ir::Graph>> {
+        if source
+            .nodes()
+            .values()
+            .any(|node| direct_port_conversion(node, source.effective_opset(node).unwrap_or(0)))
+        {
+            return Ok(None);
+        }
+        nxrt_ep_ops::optimize::lower_closed_region(source, self.name())
     }
 
     fn admits_whole_partition(&self, graph: &nxrt_ir::Graph) -> bool {
@@ -1293,7 +1327,18 @@ impl ExecutionProvider for DriftProvider {
             request.node,
             opset,
             self.name(),
-            |node, opset| self.get_kernel(node, shapes, opset),
+            |node, opset| {
+                if let Some(op) = registry::GraphOp::resolve_ports(request.graph, node, opset) {
+                    op.prepare(
+                        self,
+                        nxrt_ep_api::GraphKernelRequest { node, ..request },
+                        shapes,
+                        opset,
+                    )
+                } else {
+                    self.get_kernel(node, shapes, opset)
+                }
+            },
             |reason| Err(EpError::KernelFailed(reason)),
         ) {
             return kernel;
@@ -1315,13 +1360,26 @@ impl ExecutionProvider for DriftProvider {
         dtypes: &[DataType],
         _layouts: &[TensorLayout],
     ) -> KernelMatch {
-        if let Some(matched) = route(
-            node,
-            opset,
-            self.name(),
-            |node, opset| self.supports_op(node, opset, shapes, dtypes, _layouts),
-            KernelMatch::unsupported,
-        ) {
+        // Single-node conversion has no dtype facts. Validate the
+        // authored mode here before routing to the current kernel.
+        if node.is_default_domain()
+            && node.op_type == "Mod"
+            && opset < nxrt_ir::modulo::FLOAT_FLOOR_SINCE
+            && let Some(&dtype) = dtypes.first()
+            && let Err(reason) = nxrt_ir::modulo::ModMode::parse(node)
+                .and_then(|mode| mode.validate_dtype(opset, dtype))
+        {
+            return KernelMatch::unsupported(reason);
+        }
+        if !direct_port_conversion(node, opset)
+            && let Some(matched) = route(
+                node,
+                opset,
+                self.name(),
+                |node, opset| self.supports_op(node, opset, shapes, dtypes, _layouts),
+                KernelMatch::unsupported,
+            )
+        {
             return matched;
         }
         let host_bytes = constant_bytes(node, opset).or_else(|| {
@@ -2143,13 +2201,15 @@ impl ExecutionProvider for DriftProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
-        if let Some(kernel) = route(
-            node,
-            opset,
-            self.name(),
-            |node, opset| self.get_kernel(node, shapes, opset),
-            |reason| Err(EpError::KernelFailed(reason)),
-        ) {
+        if !direct_port_conversion(node, opset)
+            && let Some(kernel) = route(
+                node,
+                opset,
+                self.name(),
+                |node, opset| self.get_kernel(node, shapes, opset),
+                |reason| Err(EpError::KernelFailed(reason)),
+            )
+        {
             return kernel;
         }
         if let Some(arithmetic) = bitwise::word_arithmetic(node, opset) {

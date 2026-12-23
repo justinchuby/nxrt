@@ -54,14 +54,14 @@ fn packed(
     fallback: Arc<dyn ExecutionProvider>,
     path: &Path,
 ) -> anyhow::Result<nxrt_ep_ane::prefill::PackedTarget> {
-    use nxrt_session::plugin_interop::{HostPluginPlacement, NativePluginSpec};
+    use nxrt_session::plugin_interop::{NativePluginSpec, PluginPlacement};
     let spec = NativePluginSpec::host(
         path.to_owned(),
         Some("ml_drift:metal".into()),
         "ml_drift",
         "metal",
         Default::default(),
-        HostPluginPlacement::Exclusive,
+        PluginPlacement::Exclusive,
     )?;
     let provider = Arc::new(nxrt_session::PluginExecutionProvider::new(spec, fallback)?);
     Ok(nxrt_ep_ane::prefill::PackedTarget {

@@ -329,7 +329,7 @@ fn check_loaded_sources(q4: bool) {
                 "mlx_loaded_experts",
                 "mlx",
                 Default::default(),
-                crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+                crate::plugin_interop::PluginPlacement::AllowCpuFallback,
             )
             .unwrap(),
             host.clone(),

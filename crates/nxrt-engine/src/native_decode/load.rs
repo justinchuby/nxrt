@@ -493,7 +493,7 @@ impl NativeDecodeSession {
         );
         if retained_amd {
             anyhow::ensure!(
-                matches!(&device, NativeDecodeDevice::TrustedDevicePlugin(config) if config.spec().profile().uses_symbolic_geometry())
+                matches!(&device, NativeDecodeDevice::TrustedDevicePlugin(config) if config.spec().contract().uses_symbolic_geometry())
                     && placement.is_none()
                     && options.decode_batch.is_none_or(|n| n == 1)
                     && options.decode_precision == nxrt_session::DecodePrecision::Model,
@@ -701,7 +701,7 @@ impl NativeDecodeSession {
                     ),
             );
             builder = builder.execution_provider(provider.clone());
-            Some((provider, config.spec().profile().uses_symbolic_geometry()))
+            Some((provider, config.spec().contract().uses_symbolic_geometry()))
         } else {
             None
         };

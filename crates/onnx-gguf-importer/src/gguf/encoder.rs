@@ -14,9 +14,10 @@ use crate::Result;
 use crate::component::{LinearWeights, TensorBinding};
 use crate::models::dense::{NormalizationKind, QkvWeights, RotaryFactors, RotaryLayout};
 use crate::models::encoder::{
-    EncoderDefinition, EncoderFfn, EncoderHead, EncoderLayerDefinition, EncoderNormPlacement,
-    EncoderPooling, EncoderPosEncoding, EncoderQkNorm, NonCausalEncoder, NormSpec,
-    PerLayerEmbedInput, PerLayerEmbedLayer, T5CrossDecoderLayer, T5DecoderDefinition,
+    EmbeddingProjectionOrder, EncoderDefinition, EncoderEmbeddingProjection, EncoderFfn,
+    EncoderHead, EncoderLayerDefinition, EncoderNormPlacement, EncoderPooling, EncoderPosEncoding,
+    EncoderQkNorm, NonCausalEncoder, NormSpec, PerLayerEmbedInput, PerLayerEmbedLayer,
+    T5CrossDecoderLayer, T5DecoderDefinition,
 };
 use crate::nn::Activation;
 use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
@@ -232,7 +233,11 @@ pub(crate) fn resolve(
                 format!("expected rank-2 projection weight, got {shape:?}"),
             ));
         }
-        Some((shape[1], proj))
+        Some(EncoderEmbeddingProjection {
+            input_width: shape[1],
+            weights: proj,
+            order: EmbeddingProjectionOrder::NormalizeThenProject,
+        })
     } else {
         None
     };
@@ -679,25 +684,28 @@ pub(crate) fn resolve(
             None
         };
 
-        layers.push(EncoderLayerDefinition {
-            heads,
-            kv_heads,
-            head_width,
-            attention_scale,
-            qkv,
-            qk_norm,
-            attn_out,
-            positional,
-            symmetric_window: is_swa_layer.then_some(swa_window).flatten(),
-            attn_norm,
-            attn_post_norm,
-            attn_norm_2,
-            ffn_norm,
-            ffn_post_norm,
-            ffn_pre_dwconv,
-            ffn,
-            per_layer_embed,
-        });
+        layers.push(
+            EncoderLayerDefinition {
+                heads,
+                kv_heads,
+                head_width,
+                attention_scale,
+                qkv,
+                qk_norm,
+                attn_out,
+                positional,
+                symmetric_window: is_swa_layer.then_some(swa_window).flatten(),
+                attn_norm,
+                attn_post_norm,
+                attn_norm_2,
+                ffn_norm,
+                ffn_post_norm,
+                ffn_pre_dwconv,
+                ffn,
+                per_layer_embed,
+            }
+            .into(),
+        );
     }
 
     let final_norm = if is_post_norm_bert || is_cohere_asr {
@@ -953,6 +961,8 @@ pub(crate) fn resolve(
             token_types,
             position_embedding,
             embedding_norm,
+            mask_embeddings: false,
+            first_layer_convolution: None,
             norm_placement,
             per_layer_input,
             layers,

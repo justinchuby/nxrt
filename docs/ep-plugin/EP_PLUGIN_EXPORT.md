@@ -31,14 +31,22 @@ platform path list of absolute wheel roots (for example, Python site-packages
 directories). This must be configured before the first probe; it does not
 invalidate already loaded CUDA libraries or modify the process environment.
 
-Rust hosts configure a cold `NativePluginSpec` and bind it to CPU staging with
-`PluginExecutionProvider::new`. `NativePluginSpec::host` takes an explicit
-`HostPluginPlacement` policy. `StrictDevicePluginSpec::new` requires complete
-Device coverage with no CPU fallback; its unsafe contract includes the plugin's
-stream, completion and resource-lifetime guarantees. A standard Device factory
-explicitly selects platform discovery or plugin enumeration without host
-candidates. The configured Device type describes placement; the registered
-hardware supplies the actual ordinal.
+Rust hosts configure a `NativePluginSpec` and bind it with
+`PluginExecutionProvider::new`. The session and the loaded image use the same
+`PluginContract`. Placement controls whether unclaimed work may run on CPU.
+Port access describes how the caller supplies tensors. A Metal plugin can
+compute on GPU while borrowing Host storage.
+
+| Registration | CPU fallback | Boundary |
+| --- | --- | --- |
+| `NativePluginSpec::host` | Caller selects `PluginPlacement` | Host-addressable tensors |
+| `NativePluginSpec::staged_device` | Allowed | Static device ports with synchronous Host staging |
+| `StrictDevicePluginSpec::new` | Disabled | Resident binding available with static or explicitly resolved geometry |
+
+Both device constructors require a trusted plugin with the declared completion
+and resource lifetime guarantees. A standard factory uses an explicit hardware
+candidate or plugin enumeration. A governed factory uses its memory authority's
+ordinal. Independent compilation and mixed placement require their own proofs.
 
 For Native Engine workflows, set `EngineConfig::native_device` to
 `NativeDecodeDevice::TrustedDevicePlugin` with a `StrictDevicePluginSpec`.
@@ -328,28 +336,18 @@ crates/nxrt-ep-plugin/
 
 ### Opt-in Native device I/O
 
-Native plugin calls remain Host-only by default. `PluginLibrary::with_device_execution()`
-opts into the experimental device profile. It discovers the system Metal GPU on
-Apple Silicon, calls the selected factory's `GetSupportedDevices`, and requires
-that the EP's default memory identity match a registered allocator, including
-alignment. The plugin must support synchronous Host-to-device and device-to-Host
-copies without a stream. `CreateState` receives the compiled fused-node name via
-`NodeComputeContext_NodeName`. Transfer implementations should use
-`GetTensorMutableData` for destinations.
+Use `PluginLibrary::open_native` to bind a trusted spec to an image.
+For low-level standard factories, `PluginLibrary::with_device_execution` takes
+the hardware enumeration and placement policy. Device allocations are opaque.
+Verify the EP's registered memory identity before using the allocator.
 
-The profile requires one fully claimed node with concrete contiguous numeric
-I/O, one separate output, and an explicit stateless compute declaration. The
-runtime owns each opaque allocation token and never treats it as Host bytes.
-Upload, Compute, readback, and normal teardown happen on the calling thread.
-Only successful synchronous readback of the sole output into private Host
-staging permits publication. If completion is unproven, the caller's output is
-unchanged and the transaction's owners are quarantined until process exit;
-restart the process before retrying. This path does not support persistent
-device bindings, aliases, interval writes, or CPU fallback.
-The caller must opt in only for a plugin that keeps all work using these
-allocations and its Compute state within the sole output's readback dependency.
-This readback is not a device-wide fence. Governed execution resources and
-borrowed Host scratch are not supported in this profile.
+A caller-bound dispatch retains its inputs, outputs, scratch and Compute state
+through completion. A stream-aware plugin orders work before the supplied
+stream's flush. On a synchronous single-output path without a stream, the
+plugin must guarantee that readback completes every dependency. Multiple
+outputs require a stream completion proof. Withhold publication on error and
+quarantine owners if completion cannot be proved. See the Rust API safety
+contracts for the exact requirements of each entry point.
 
 ## 4. Dual-ABI Coexistence
 

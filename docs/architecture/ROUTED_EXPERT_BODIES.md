@@ -140,14 +140,15 @@ workspace pool; it does not replace the Host provider used by the plugin.
 use std::{path::PathBuf, sync::Arc};
 use nxrt_ep_api::{ExpertPlacementPolicy, Result};
 use nxrt_ep_cpu::CpuExecutionProvider;
-use nxrt_session::{HostPluginPlacement, NativePluginSpec, PluginExecutionProvider};
+use nxrt_session::PluginExecutionProvider;
+use nxrt_session::plugin_interop::{NativePluginSpec, PluginPlacement};
 
 fn place_expert_one(
     host: &Arc<CpuExecutionProvider>,
     mlx_library: PathBuf,
 ) -> Result<Arc<CpuExecutionProvider>> {
     let spec = NativePluginSpec::host(
-        mlx_library, None, "mlx", "mlx", Default::default(), HostPluginPlacement::Exclusive,
+        mlx_library, None, "mlx", "mlx", Default::default(), PluginPlacement::Exclusive,
     )?;
     let target = Arc::new(PluginExecutionProvider::new(spec, host.clone())?);
     host.fork_with_expert_body_provider(

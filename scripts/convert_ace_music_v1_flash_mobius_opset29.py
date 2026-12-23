@@ -48,13 +48,19 @@ from mobius.models.qwen35 import Qwen35DecoderLayer
 
 if __package__:
     from . import ace_music_dspark, ace_music_generation, export_precision, safetensor_export
-    from .onnx_projections import OPSET, remove_identity_casts, use_gated_activations, use_linear_gemm, use_optional_state_inputs
+    from .onnx_projections import (
+        OPSET, keep_native_state_precision, remove_identity_casts, use_gated_activations,
+        use_linear_gemm, use_optional_state_inputs,
+    )
     from .onnx_affine import AffineMatrix, lower_affine_matrices
     from .onnx_verify import prefix_commit
     from .safetensor_export import map_safetensors
 else:
     import ace_music_dspark, ace_music_generation, export_precision, safetensor_export
-    from onnx_projections import OPSET, remove_identity_casts, use_gated_activations, use_linear_gemm, use_optional_state_inputs
+    from onnx_projections import (
+        OPSET, keep_native_state_precision, remove_identity_casts, use_gated_activations,
+        use_linear_gemm, use_optional_state_inputs,
+    )
     from onnx_affine import AffineMatrix, lower_affine_matrices
     from onnx_verify import prefix_commit
     from safetensor_export import map_safetensors
@@ -214,16 +220,17 @@ def _match_weight_operands(graph: ir.Graph) -> None:
             graph.remove(restore, safe=True)
 
 
-def _save_model_external(model: ir.Model, path: Path, *, check: bool = True, verify_states=None) -> None:
+def _save_model_external(model: ir.Model, path: Path, *, check: bool = True, state_pairs=(), verify=False) -> None:
     """Keep checkpoint references and inline only the generated constants."""
     _normalize_to_standard_opset29(model)
     _match_weight_operands(model.graph)
     remove_identity_casts(model.graph)
     lower_affine_matrices(model.graph)
-    if verify_states is not None:
-        # Operand matching can replace state outputs with precision-boundary casts.
+    if state_pairs:
+        keep_native_state_precision(model.graph, state_pairs)
+    if verify:
         by_name = {value.name: value for value in model.graph.outputs}
-        commit = prefix_commit(model.graph, [(past, by_name[name]) for past, name in verify_states])
+        commit = prefix_commit(model.graph, [(past, by_name[name]) for past, name in state_pairs])
         commit_path = path.with_name("commit_" + path.name.removeprefix("verify_"))
         export_precision.save_model(commit, commit_path)
         onnx.checker.check_model(str(commit_path), full_check=True)
@@ -1155,11 +1162,9 @@ def _build_lm_stage(
             primary_outputs = [logits]
 
         model = _finish_model(gb, primary_outputs + present_outputs + tapped)
-    verify_states = None
-    if verify:
-        inputs = (value for pair in past_states for value in pair)
-        verify_states = [(past, present.name) for past, present in zip(inputs, present_outputs, strict=True)]
-    _save_model_external(model, out_path, verify_states=verify_states)
+    inputs = (value for pair in past_states for value in pair)
+    pairs = [(past, present.name) for past, present in zip(inputs, present_outputs, strict=True)]
+    _save_model_external(model, out_path, state_pairs=pairs, verify=verify)
     print(f"  saved {out_path}")
     return out_path
 

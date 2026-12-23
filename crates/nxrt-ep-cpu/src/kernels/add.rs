@@ -17,6 +17,14 @@ pub struct AddKernel;
 pub struct AddFactory;
 
 impl KernelFactory for AddFactory {
+    fn lowered_host_work(
+        &self,
+        graph: &nxrt_ir::Graph,
+        node: &Node,
+    ) -> Option<nxrt_ep_api::KernelStructure> {
+        super::flops::dense_f32_pointwise_work(graph, node, 2)
+    }
+
     fn create(&self, _node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(AddKernel))
     }

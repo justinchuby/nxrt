@@ -700,6 +700,27 @@ impl UnaryKernel {
 }
 
 impl Kernel for UnaryKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
+    fn orders_device_dispatch_on(&self, native_stream: std::num::NonZeroUsize) -> bool {
+        native_stream.get() == self.runtime.stream_ptr() as usize
+    }
+
+    fn supports_fixed_device_graph(&self) -> bool {
+        // The warmed NVRTC module belongs to the retained runtime, and the
+        // launch has no private address operands or workspace.
+        self.capture_support().is_supported()
+    }
+
+    fn enable_fixed_device_graph(&mut self) {
+        self.configure_shape_facts(nxrt_ep_api::KernelShapeFacts {
+            evolution: nxrt_ep_api::ShapeEvolution::Stable,
+            capture_eligible: true,
+        });
+    }
+
     fn supports_metadata_output_shapes(&self) -> bool {
         self.op == UnaryOp::DecomposedSilu
     }

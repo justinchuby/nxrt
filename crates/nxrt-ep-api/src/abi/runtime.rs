@@ -36,29 +36,47 @@ pub(super) struct PluginRuntime {
 unsafe impl Send for PluginRuntime {}
 unsafe impl Sync for PluginRuntime {}
 
+#[derive(PartialEq, Eq)]
+enum PluginLoadPurpose {
+    Ordinary,
+    DeviceBatch,
+    DeviceProposals,
+}
+
 impl PluginRuntime {
     pub(super) fn load_from_library(
         library: &super::PluginLibrary,
         registration_name: Option<&CStr>,
     ) -> Result<Self> {
-        Self::load(library, registration_name, false)
+        Self::load(library, registration_name, PluginLoadPurpose::Ordinary)
     }
 
     pub(super) fn load_for_device_batch(
         library: &super::PluginLibrary,
         registration_name: Option<&CStr>,
     ) -> Result<Self> {
-        Self::load(library, registration_name, true)
+        Self::load(library, registration_name, PluginLoadPurpose::DeviceBatch)
+    }
+
+    pub(super) fn load_for_device_proposals(
+        library: &super::PluginLibrary,
+        registration_name: Option<&CStr>,
+    ) -> Result<Self> {
+        Self::load(
+            library,
+            registration_name,
+            PluginLoadPurpose::DeviceProposals,
+        )
     }
 
     fn load(
         library: &super::PluginLibrary,
         registration_name: Option<&CStr>,
-        require_compile_rollback: bool,
+        purpose: PluginLoadPurpose,
     ) -> Result<Self> {
         let library_path = &library.path;
         let mut runtime = Self::create_factory(library, registration_name)?;
-        if library.execution != super::PluginExecution::Host {
+        if !library.contract.host_accessible() {
             if unsafe { (*runtime.factory).ort_version_supported } < 23 {
                 return Err(runtime.load_error(
                     "Native device execution requires ORT EP ABI 1.23 or newer for allocator and transfer callbacks; upgrade the plugin or select the Host profile",
@@ -71,15 +89,9 @@ impl PluginRuntime {
                     "Native device execution requires ReleaseEpFactory and ReleaseEp to own device lifetimes; use a complete device plugin",
                 ));
             }
-            let registration = super::device::RegisteredDevice::open(
-                &runtime,
-                if library.governed_device.is_some() {
-                    None
-                } else {
-                    library.device_candidate
-                },
-            )?;
-            if let Some(memory) = &library.governed_device
+            let registration =
+                super::device::RegisteredDevice::open(&runtime, library.contract.candidate())?;
+            if let Some(memory) = library.contract.governed_memory()
                 && registration.ordinal() != memory.ordinal()
             {
                 return Err(runtime.load_error(&format!(
@@ -109,11 +121,16 @@ impl PluginRuntime {
             .with_ep_prefix(factory_ep_name)
             .with_native_marker(
                 super::STAGED_DEVICE_PARTITIONS,
-                library.execution == super::PluginExecution::StagedDevice,
+                library.contract.stages_device_io(),
             )
             .with_native_marker(
                 super::NATIVE_COMPILE_ONLY,
-                library.governed_device.is_some(),
+                library.contract.governed_memory().is_some(),
+            )
+            .with_native_marker(
+                super::DEVICE_REGION_PROPOSALS_ONLY,
+                purpose == PluginLoadPurpose::DeviceProposals
+                    && library.contract.governed_memory().is_some(),
             );
         // SAFETY: the aligned arrays, immutable options and EP out-pointer
         // remain live for this synchronous CreateEp call.
@@ -153,7 +170,9 @@ impl PluginRuntime {
             });
         }
         runtime.ep = ep;
-        if require_compile_rollback && unsafe { (*ep).ReleaseNodeComputeInfos }.is_none() {
+        if purpose == PluginLoadPurpose::DeviceBatch
+            && unsafe { (*ep).ReleaseNodeComputeInfos }.is_none()
+        {
             return Err(runtime.load_error(
                 "selected Device regions require ReleaseNodeComputeInfos for rollback; use a plugin that releases compiled groups",
             ));
@@ -242,15 +261,8 @@ impl PluginRuntime {
                 path: library_path.to_path_buf(),
                 reason,
             };
-            if library.governed_device.is_some() {
-                if library.execution == super::PluginExecution::Host {
-                    return Err(error(
-                        "governed factory requires the trusted Native Device profile; select that profile".into(),
-                    ));
-                }
-                if release_factory.is_none() {
-                    return Err(error("Native governed factories require ReleaseEpFactory; use a plugin that can tear down its factory and leases".into()));
-                }
+            if library.contract.governed_memory().is_some() && release_factory.is_none() {
+                return Err(error("Native governed factories require ReleaseEpFactory; use a plugin that can tear down its factory and leases".into()));
             }
             let entries = &library.session_options.pre_factory;
             let (keys, values): (Vec<_>, Vec<_>) = entries
@@ -258,11 +270,11 @@ impl PluginRuntime {
                 .map(|(key, value)| (key.as_ptr(), value.as_ptr()))
                 .unzip();
             let governed_abi = library
-                .governed_device
-                .as_ref()
+                .contract
+                .governed_memory()
                 .map(super::GovernedDeviceMemory::abi);
             let governed_ptr = governed_abi.as_ref().map_or(ptr::null(), ptr::from_ref);
-            let _pin = if library.governed_device.is_some() {
+            let _pin = if library.contract.governed_memory().is_some() {
                 Some(lib.retain_for_callback()?)
             } else {
                 None
@@ -292,16 +304,11 @@ impl PluginRuntime {
             }
             num_factories = usize::from(!factories[0].is_null());
             "nxrt_ep_create_configured_factory_v1"
-        } else if let Some(memory) = &library.governed_device {
+        } else if let Some(memory) = library.contract.governed_memory() {
             let error = |reason| EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
                 reason,
             };
-            if library.execution == super::PluginExecution::Host {
-                return Err(error(
-                    "governed factory requires the trusted Native Device profile; select that profile".into(),
-                ));
-            }
             let create = lib
                 .extensions()
                 .create_governed_factory
@@ -545,6 +552,12 @@ impl PreparedDeviceInvocation {
         super::device::PluginDeviceStream::new(&self.kernel.shared)
     }
 
+    /// Whether this exact compiled invocation certifies prebound dispatch on
+    /// the supplied stream without an intervening host fence or host scratch.
+    pub fn supports_ordered_dispatch_on(&self, stream: &super::PluginDeviceStream) -> bool {
+        self.host_slots.is_empty() && stream.certifies_ordered_call(&self.kernel.shared)
+    }
+
     /// Bind one invocation with completed resident inputs and the caller's
     /// exclusive outputs and ordered whole-allocation scratch loans. Prepare
     /// outside graph capture. Validation or busy rejection leaves the loans
@@ -559,7 +572,29 @@ impl PreparedDeviceInvocation {
     ) -> Result<super::PreparedDeviceDispatch> {
         self.prepare_dispatch_with_workspace(
             stream,
-            inputs,
+            inputs
+                .iter()
+                .map(|&input| super::DeviceDispatchInput::Resident(input)),
+            outputs,
+            super::device::DispatchWorkspace::Loans(scratch),
+            extents,
+        )
+    }
+
+    /// Prepare a call that may read a prior output in `run_dispatches`.
+    /// Earlier outputs are resolved and checked only when the complete
+    /// ordered sequence is admitted, not published as resident tensors.
+    pub fn prepare_sequence_dispatch(
+        &self,
+        stream: &super::PluginDeviceStream,
+        inputs: &[super::DeviceDispatchInput<'_>],
+        outputs: &mut Vec<super::PluginDeviceAllocation>,
+        scratch: &mut Vec<super::PluginDeviceAllocation>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PreparedDeviceDispatch> {
+        self.prepare_dispatch_with_workspace(
+            stream,
+            inputs.iter().copied(),
             outputs,
             super::device::DispatchWorkspace::Loans(scratch),
             extents,
@@ -580,7 +615,9 @@ impl PreparedDeviceInvocation {
     ) -> Result<super::PreparedDeviceWarmup> {
         self.prepare_dispatch_with_workspace(
             stream,
-            inputs,
+            inputs
+                .iter()
+                .map(|&input| super::DeviceDispatchInput::Resident(input)),
             outputs,
             super::device::DispatchWorkspace::Warmup {
                 byte_limit: scratch_byte_limit,
@@ -590,10 +627,10 @@ impl PreparedDeviceInvocation {
         .map(super::PreparedDeviceWarmup::new)
     }
 
-    fn prepare_dispatch_with_workspace(
+    fn prepare_dispatch_with_workspace<'a>(
         &self,
         stream: &super::PluginDeviceStream,
-        inputs: &[&super::PluginDeviceTensor],
+        inputs: impl ExactSizeIterator<Item = super::DeviceDispatchInput<'a>>,
         outputs: &mut Vec<super::PluginDeviceAllocation>,
         workspace: super::device::DispatchWorkspace<'_>,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
@@ -755,13 +792,47 @@ impl PreparedDeviceInvocation {
         bytes: &[u8],
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
     ) -> Result<super::PluginDeviceTensor> {
+        self.upload_input_with_storage(
+            slot,
+            bytes,
+            super::device::ResidentUploadStorage::Allocate,
+            extents,
+        )
+    }
+
+    /// Synchronously upload a nonempty input into exact caller-owned Device
+    /// backing without allocating a new Device buffer. Validation or busy
+    /// rejection keeps the loan. Once a transfer starts, a failed completion
+    /// quarantines the backing instead of making it writable again.
+    pub fn upload_input_into(
+        &self,
+        slot: usize,
+        bytes: &[u8],
+        allocation: &mut Option<super::PluginDeviceAllocation>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PluginDeviceTensor> {
+        self.upload_input_with_storage(
+            slot,
+            bytes,
+            super::device::ResidentUploadStorage::Caller(allocation),
+            extents,
+        )
+    }
+
+    fn upload_input_with_storage(
+        &self,
+        slot: usize,
+        bytes: &[u8],
+        storage: super::device::ResidentUploadStorage<'_>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PluginDeviceTensor> {
         let shared = &self.kernel.shared;
         let contract = shared
             .device_contract
             .as_ref()
             .expect("prepared Device invocation")
             .invocation_partition(extents)?;
-        super::device::upload_resident_input(shared, &contract, slot, bytes)
+        super::device::upload_resident_input(shared, &contract, slot, bytes, storage)
     }
 
     /// Run with Host seeds or read-only residents in compiled input order.
@@ -1318,9 +1389,9 @@ mod factory_release_tests {
             let weak = Arc::downgrade(&governor);
             assert!(super::super::GovernedDeviceMemory::new(8, governor.clone()).is_err());
             let memory = super::super::GovernedDeviceMemory::new(7, governor).unwrap();
-            let requested = legacy.require_governed_factory(memory.clone());
-            assert!(error(&requested).contains("requires the trusted Native Device profile"));
-            drop(requested);
+            // A Host registration cannot carry a governed Device factory.
+            assert!(legacy.contract.governed_memory().is_none());
+            drop(legacy);
             let open = |roots: &str, memory| {
                 let options = super::super::PluginSessionOptions::new([(
                     "nxrt.pre_factory.fixture.roots".into(),

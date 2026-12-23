@@ -13,8 +13,8 @@ use common::native_cpu_session;
 use nxrt_ir::{Attribute, DataType, Graph, TensorData, WeightRef};
 use nxrt_loader::{OnnxLoadLimits, WeightStore, load_model_ir};
 use nxrt_metadata::{
-    LiteralValue, ScalarValue, ShapeRecurrence, StateAliasing, StateKind, StateManagement,
-    StateReleaseBoundary, WorkflowStateScope, parse_metadata,
+    BatchLayout, LiteralValue, ScalarValue, ShapeRecurrence, StateAliasing, StateKind,
+    StateManagement, StateReleaseBoundary, WorkflowStateScope, parse_metadata,
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_torch_importer::extensions::TorchLowerings;
@@ -2550,6 +2550,18 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
     let alias = &group.ports["model"]["state_acc"];
     assert_eq!(alias.input, "state_in_acc");
     assert_eq!(alias.output.as_deref(), Some("state_out_acc"));
+    // Caller tensors share the serving state's request row axis.
+    for (name, output) in &wf.outputs {
+        assert_eq!(
+            output.contract.batch_layout,
+            BatchLayout::RequestAligned { axis: 0 },
+            "{name}"
+        );
+    }
+    assert_eq!(
+        wf.inputs["in_x"].contract.batch_layout,
+        BatchLayout::RequestAligned { axis: 0 }
+    );
     // Nonzero state initializer default must be preserved losslessly (never overwritten with 0.0).
     let init_wf_input = wf.inputs.get("init_acc").expect("init_acc workflow input");
     assert_eq!(

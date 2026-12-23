@@ -4,9 +4,9 @@ use nxrt_ir::{Attribute, Graph, Node, NodeId, Shape, SymbolId, TensorData, stati
 #[cfg(feature = "native-cuda")]
 use nxrt_metadata::LoopStatePair;
 use nxrt_metadata::{
-    CompressedRecordFormat, CompressionRatio, CompressionRecurrence, DecoderAbi, DecoderStateGroup,
-    DecoderStatePort, KvOwnership, SequenceInputKind, StateAliasing, StateGroupCapabilities,
-    StateGroupProperties, StateKind, StatePortRole, StateUpdate,
+    CompressedRecordContract, CompressedRecordFormat, CompressionRatio, CompressionRecurrence,
+    DecoderAbi, DecoderStateGroup, DecoderStatePort, KvOwnership, SequenceInputKind, StateAliasing,
+    StateGroupCapabilities, StateKind, StatePortRole, StateUpdate,
 };
 use prost::Message;
 use std::collections::BTreeMap;
@@ -1895,7 +1895,9 @@ pub(super) fn fixed_test_decoder(capacity: usize) -> anyhow::Result<NativeDecode
         state_groups: vec![DecoderStateGroup {
             name: "attention".into(),
             kind: StateKind::FullAttention,
-            properties: None,
+            retention: None,
+            compression: None,
+            extension: None,
             sequence_axis: None,
             layout: "explicit".into(),
             aliasing: StateAliasing::Forbidden,
@@ -5686,7 +5688,7 @@ fn low_rank_carry_plan(carry_shape: &[usize], aliasing: StateAliasing) -> csa::C
         input: input.to_string(),
         output: output.to_string(),
     };
-    let properties = Some(StateGroupProperties::CompressedAttention {
+    let compression = Some(CompressedRecordContract {
         ratio: CompressionRatio::new(128).unwrap(),
         record_format: CompressedRecordFormat::F32,
         indexed: false,
@@ -5696,7 +5698,9 @@ fn low_rank_carry_plan(carry_shape: &[usize], aliasing: StateAliasing) -> csa::C
         DecoderStateGroup {
             name: "records".to_string(),
             kind: StateKind::CompressedAttention,
-            properties: properties.clone(),
+            retention: None,
+            extension: None,
+            compression,
             sequence_axis: Some(2),
             layout: "batch_feature_record".to_string(),
             aliasing,
@@ -5713,7 +5717,9 @@ fn low_rank_carry_plan(carry_shape: &[usize], aliasing: StateAliasing) -> csa::C
         DecoderStateGroup {
             name: "carries".to_string(),
             kind: StateKind::CompressedAttention,
-            properties,
+            retention: None,
+            extension: None,
+            compression,
             sequence_axis: None,
             layout: "batch_carry".to_string(),
             aliasing,

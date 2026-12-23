@@ -1,6 +1,9 @@
 use crate::{
     config::declared_dtype,
-    gpt_decoder::{GptDecoder, Position, Projections, omit_legacy_attention_buffers},
+    gpt_decoder::{
+        GPT_LEARNED_POSITION, GPT_TOKEN_EMBEDDING, GptDecoder, NormPlacement, Projections,
+        omit_legacy_attention_buffers,
+    },
     resolver::PreparedDecoder,
 };
 use anyhow::{Context, Result, ensure};
@@ -189,7 +192,9 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedDecoder> {
         activation,
         tied: config.tie_word_embeddings.unwrap_or(true),
         head_bias: false,
-        position: Position::Learned,
+        token_embedding: GPT_TOKEN_EMBEDDING,
+        position: GPT_LEARNED_POSITION,
+        norm_placement: NormPlacement::PreResidual,
         residual: ResidualKind::Sequential,
         attention_scale: Some(1.0),
     };

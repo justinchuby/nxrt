@@ -1,14 +1,14 @@
 use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
-    absolute::{AbsoluteEncoder, LayerRoles, hidden_states_head},
+    absolute::{AbsoluteEncoder, LayerLayout, LayerRoles, hidden_states_head},
     checkpoint_head,
-    classification::{ClassifierRoles, label_count, token_classifier},
+    classification::{ClassifierRoles, span_prediction, task_labels, token_classifier},
     masked_lm::MaskedLmRoles,
 };
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
 use nxrt_mobius::{
-    models::encoder::{ClassifierActivation, EncoderPositions},
+    models::encoder::{EncoderActivation, EncoderPositions},
     nn::Activation,
 };
 use serde::{Deserialize, de::IgnoredAny};
@@ -41,6 +41,8 @@ struct DistilBertConfig {
     _pad_token_id: Option<IgnoredAny>,
     #[serde(rename = "qa_dropout")]
     _qa_dropout: Option<IgnoredAny>,
+    #[serde(rename = "output_past")]
+    _output_past: Option<IgnoredAny>,
     #[serde(rename = "seq_classif_dropout")]
     _seq_classif_dropout: Option<IgnoredAny>,
     // This affects initialization, not the table used in forward.
@@ -67,7 +69,7 @@ const HEAD: MaskedLmRoles = MaskedLmRoles {
 const CLASSIFIER: ClassifierRoles = ClassifierRoles {
     transform: "pre_classifier",
     output: "classifier",
-    activation: ClassifierActivation::Relu,
+    activation: EncoderActivation::Elementwise(Activation::Relu),
 };
 
 pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
@@ -75,16 +77,12 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         .context("read DistilBERT config.json; supply the original data-only encoder config")?;
     let head = checkpoint_head(config.architectures.as_deref(), "DistilBert")?;
     task.validate_checkpoint(head, "DistilBERT")?;
-    let labels = head
-        .uses_label_mapping()
-        .then(|| {
-            label_count(
-                config.num_labels,
-                config.id2label.as_ref(),
-                config.label2id.as_ref(),
-            )
-        })
-        .transpose()?;
+    let labels = task_labels(
+        head,
+        config.num_labels,
+        config.id2label.as_ref(),
+        config.label2id.as_ref(),
+    )?;
     if task == EncoderTask::MaskedLanguage {
         ensure!(
             config
@@ -133,14 +131,14 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         let encoder = AbsoluteEncoder {
             embedding_projection: None,
             shared_groups: None,
-            relative_bias: None,
+            position_encoding: Default::default(),
             normalization: Default::default(),
+            norm_names: Default::default(),
             namespace: "distilbert",
             weight_prefix: "distilbert",
             hidden,
             intermediate: config.hidden_dim,
             layers: config.n_layers,
-            heads: config.n_heads,
             vocab,
             positions: config.max_position_embeddings,
             context: config.max_position_embeddings,
@@ -152,16 +150,19 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
             .definition(
                 source,
                 dtype,
-                &LayerRoles {
-                    root: "transformer.layer",
-                    query: "attention.q_lin",
-                    key: "attention.k_lin",
-                    value: "attention.v_lin",
-                    attention_output: "attention.out_lin",
-                    attention_norm: "sa_layer_norm",
-                    ffn_up: "ffn.lin1",
-                    ffn_down: "ffn.lin2",
-                    ffn_norm: "output_layer_norm",
+                LayerLayout::Attention {
+                    heads: config.n_heads,
+                    roles: &LayerRoles {
+                        root: "transformer.layer",
+                        query: "attention.q_lin",
+                        key: "attention.k_lin",
+                        value: "attention.v_lin",
+                        attention_output: "attention.out_lin",
+                        attention_norm: "sa_layer_norm",
+                        ffn_up: "ffn.lin1",
+                        ffn_down: "ffn.lin2",
+                        ffn_norm: "output_layer_norm",
+                    },
                 },
                 |roles, _, embedding| {
                     if task == EncoderTask::MaskedLanguage {
@@ -170,6 +171,9 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                             .or(config.tie_weights_legacy)
                             .unwrap_or(true);
                         return HEAD.bind(roles, source, &encoder, embedding, tied, activation);
+                    }
+                    if head == CheckpointHead::QuestionAnswering {
+                        return span_prediction(roles, hidden, task);
                     }
                     if let Some(labels) = labels {
                         if head == CheckpointHead::TokenClassification {

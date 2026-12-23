@@ -559,7 +559,9 @@ pub struct CudaPluginFactoryHandle {
     inner: Arc<CudaPluginFactoryInner>,
 }
 
-struct CudaPluginGraphExecutable {
+/// A sealed graph executable retaining the exact factory and its issuing stream
+/// until the handle is dropped, even if the installation is revoked earlier.
+pub struct CudaPluginGraphExecutable {
     owner: Arc<CudaPluginFactoryInner>,
     raw: std::ptr::NonNull<std::ffi::c_void>,
     count: unsafe extern "C" fn(*const std::ffi::c_void) -> usize,
@@ -1199,7 +1201,7 @@ impl CudaPluginFactoryHandle {
     pub fn retain_owned_device_graph_executable(
         &self,
         token: DeviceGraphToken,
-    ) -> Result<Option<Arc<dyn DeviceGraphExecutable>>> {
+    ) -> Result<Option<Arc<CudaPluginGraphExecutable>>> {
         let Some(api) = self.inner.graph_api else {
             return Ok(None);
         };
@@ -1244,6 +1246,46 @@ impl CudaPluginFactoryHandle {
             replay,
             release,
         })))
+    }
+
+    /// Replay independently owned segments in caller order on this factory's
+    /// stream. Separate factories are not interchangeable, even on the same GPU.
+    ///
+    /// Check every step before replay. The plugin still checks liveness at
+    /// launch, so concurrent retirement or a launch failure can stop a sequence
+    /// after a prefix has already executed. Other submissions on the same
+    /// factory can interleave between steps. Callers must serialize work that
+    /// touches the sequence's bindings when interleaving would be unsafe.
+    pub fn replay_graph_sequence(
+        &self,
+        steps: &[(&CudaPluginGraphExecutable, usize)],
+    ) -> Result<()> {
+        for (step, &(executable, index)) in steps.iter().enumerate() {
+            if !Arc::ptr_eq(&self.inner, &executable.owner) {
+                return Err(EpError::KernelFailed(format!(
+                    "CUDA graph replay step {step} belongs to another factory; replay it through its issuing factory and synchronize before dependent work crosses streams"
+                )));
+            }
+            let count = executable.segment_count();
+            if count == 0 {
+                return Err(EpError::KernelFailed(format!(
+                    "CUDA graph replay step {step} no longer has a live installation; recapture and retain the new executable before replay"
+                )));
+            }
+            if index >= count {
+                return Err(EpError::KernelFailed(format!(
+                    "CUDA graph replay step {step} selects segment {index}, but its executable has {count} segments; select a valid segment index"
+                )));
+            }
+        }
+        for (step, &(executable, index)) in steps.iter().enumerate() {
+            executable.replay_segment(index).map_err(|error| {
+                EpError::KernelFailed(format!(
+                    "CUDA graph replay stopped at step {step}, segment {index}: {error}; earlier steps are not rolled back"
+                ))
+            })?;
+        }
+        Ok(())
     }
 
     pub fn reset_owned_device_graph(&self, token: DeviceGraphToken) -> Result<bool> {

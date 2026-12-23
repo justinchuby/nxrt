@@ -835,7 +835,7 @@ fn session(c: &Config, files: &Files) -> Result<SessionCase> {
                 "mlx_expert_calibration",
                 "mlx",
                 Default::default(),
-                nxrt_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+                nxrt_session::plugin_interop::PluginPlacement::AllowCpuFallback,
             )?,
             host.clone(),
         )?);

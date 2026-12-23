@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex};
 use crate::AmdGpuExecutionProvider;
 use nxrt_ep_api::ExecutionProvider;
 use nxrt_ep_api::abi::extensions::{
-    CAP_CREATE_CONFIGURED_FACTORY_V1, CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1,
-    CAP_RETAIN_MODEL_FUNCTION_V1, NxrtEpExtensionsV1, respond_extensions_v1,
+    CAP_CREATE_CONFIGURED_FACTORY_V1, CAP_INDEPENDENT_COMPUTE_INFOS_V1, CAP_PROBE_DEVICE_MEMORY_V1,
+    CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1, CAP_RETAIN_MODEL_FUNCTION_V1, DeviceMemoryInfo,
+    NxrtEpExtensionsV1, respond_extensions_v1, write_c_error,
 };
 use nxrt_ep_api::abi::{ForeignDeviceGovernor, GovernedDeviceV1};
 use nxrt_ep_plugin::device::DeviceSupport;
@@ -18,6 +19,21 @@ static BOUND_HOST: Mutex<Option<usize>> = Mutex::new(None);
 const AMDGPU_PROVIDER_NAME: &str = "amdgpu_ep";
 const AMDGPU_ORDINAL_OPTION: &str = "amdgpu.device_ordinal";
 const MASKED_FLASH_GRAPH: &[u8] = b"amdgpu.masked_flash_graph";
+
+fn library_directory() -> nxrt_ep_api::Result<std::path::PathBuf> {
+    #[cfg(feature = "bundle-runtime")]
+    {
+        nxrt_ep_plugin::pin::plugin_directory()
+            .map(|dir| dir.join("rocm/lib"))
+            .ok_or_else(|| {
+                nxrt_ep_api::EpError::KernelFailed(
+                    "register the absolute AMD GPU plugin path with its rocm/lib runtime".into(),
+                )
+            })
+    }
+    #[cfg(not(feature = "bundle-runtime"))]
+    Ok("/opt/rocm/lib".into())
+}
 
 unsafe fn query_api(api_base: *const ort::OrtApiBase, version: u32) -> *const ort::OrtApi {
     if api_base.is_null() {
@@ -70,20 +86,10 @@ unsafe fn create_factory(
             )
         };
     }
-    #[cfg(feature = "bundle-runtime")]
-    let library_dir = match nxrt_ep_plugin::pin::plugin_directory() {
-        Some(dir) => dir.join("rocm/lib"),
-        None => {
-            return unsafe {
-                status(
-                    api_base,
-                    "Register the absolute AMD GPU plugin path with its rocm/lib runtime",
-                )
-            };
-        }
+    let library_dir = match library_directory() {
+        Ok(path) => path,
+        Err(error) => return unsafe { status(api_base, &error.to_string()) },
     };
-    #[cfg(not(feature = "bundle-runtime"))]
-    let library_dir = std::path::PathBuf::from("/opt/rocm/lib");
     let provider = match AmdGpuExecutionProvider::load(&library_dir, ordinal) {
         Ok(provider) => provider,
         Err(error) => return unsafe { status(api_base, &error.to_string()) },
@@ -345,13 +351,57 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
             capacity,
             NxrtEpExtensionsV1 {
                 capabilities: CAP_CREATE_CONFIGURED_FACTORY_V1
+                    | CAP_INDEPENDENT_COMPUTE_INFOS_V1
+                    | CAP_PROBE_DEVICE_MEMORY_V1
                     | CAP_RETAIN_MODEL_FUNCTION_V1
                     | CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1,
                 create_configured_factory: Some(create_configured),
                 retain_model_function: Some(retain_model_function),
                 retain_configured_model_function: Some(retain_configured_model_function),
+                independent_compute_infos: Some(independent_compute_infos),
+                probe_device_memory: Some(probe_device_memory),
                 ..NxrtEpExtensionsV1::default()
             },
         )
+    }
+}
+
+extern "C" fn independent_compute_infos() -> u8 {
+    // The Native adapter allocates and releases each Compile batch separately.
+    1
+}
+
+unsafe extern "C" fn probe_device_memory(
+    ordinal: u32,
+    out: *mut DeviceMemoryInfo,
+    error: *mut c_char,
+    capacity: usize,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        unsafe { write_c_error(error, capacity, "pass an aligned DeviceMemoryInfo output") };
+        return -1;
+    }
+    match std::panic::catch_unwind(|| {
+        crate::hip::probe_device_memory(&library_directory()?.join("libamdhip64.so"), ordinal)
+    }) {
+        Ok(Ok(info)) => {
+            // SAFETY: The host provides an aligned writable output for this call.
+            unsafe { out.write(info) };
+            0
+        }
+        Ok(Err(reason)) => {
+            unsafe { write_c_error(error, capacity, &reason.to_string()) };
+            -1
+        }
+        Err(_) => {
+            unsafe {
+                write_c_error(
+                    error,
+                    capacity,
+                    "AMD GPU memory probe panicked; check the ROCm runtime installation",
+                )
+            };
+            -1
+        }
     }
 }

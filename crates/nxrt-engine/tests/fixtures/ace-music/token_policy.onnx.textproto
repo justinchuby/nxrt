@@ -10,52 +10,67 @@ graph {
   node {
     input: "index"
     input: "const_1d_1"
-    output: "v_Sub_1"
-    name: "Sub_node_1"
-    op_type: "Sub"
+    output: "v_Add_1"
+    name: "Add_node_1"
+    op_type: "Add"
   }
   node {
+    input: "v_Add_1"
     input: "const_1d_2"
-    input: "v_Sub_1"
-    output: "v_Max_2"
-    name: "Max_node_2"
+    output: "v_Less_2"
+    name: "Less_node_2"
+    op_type: "Less"
+  }
+  node {
+    input: "v_Add_1"
+    input: "const_1d_2"
+    output: "v_Max_3"
+    name: "Max_node_3"
     op_type: "Max"
   }
   node {
     input: "codes"
-    input: "v_Max_2"
-    input: "index"
+    input: "v_Max_3"
+    output: "v_Gather_4"
+    name: "Gather_node_4"
+    op_type: "Gather"
+  }
+  node {
+    input: "v_Less_2"
     input: "const_1d_2"
-    output: "v_Slice_3"
-    name: "Slice_node_3"
-    op_type: "Slice"
+    input: "v_Gather_4"
+    output: "v_Where_5"
+    name: "Where_node_5"
+    op_type: "Where"
   }
   node {
-    input: "v_Slice_3"
-    output: "v_Shape_4"
-    name: "Shape_node_4"
-    op_type: "Shape"
+    input: "v_Add_1"
+    input: "const_1d_2"
+    output: "v_Less_6"
+    name: "Less_node_6"
+    op_type: "Less"
   }
   node {
+    input: "v_Less_6"
+    input: "const_1d_2"
     input: "const_1d_3"
-    input: "v_Shape_4"
-    output: "v_Expand_5"
-    name: "Expand_node_5"
-    op_type: "Expand"
+    output: "v_Where_7"
+    name: "Where_node_7"
+    op_type: "Where"
   }
   node {
     input: "const_1d_2"
     input: "const_1d_4"
-    output: "v_Expand_6"
-    name: "Expand_node_6"
+    output: "v_Expand_8"
+    name: "Expand_node_8"
     op_type: "Expand"
   }
   node {
-    input: "v_Expand_6"
-    input: "v_Slice_3"
-    input: "v_Expand_5"
-    output: "v_ScatterElements_7"
-    name: "ScatterElements_node_7"
+    input: "v_Expand_8"
+    input: "v_Where_5"
+    input: "v_Where_7"
+    output: "v_ScatterElements_9"
+    name: "ScatterElements_node_9"
     op_type: "ScatterElements"
     attribute {
       name: "reduction"
@@ -69,8 +84,8 @@ graph {
     }
   }
   node {
-    output: "v_Constant_8"
-    name: "Constant_node_8"
+    output: "v_Constant_10"
+    name: "Constant_node_10"
     op_type: "Constant"
     attribute {
       name: "value"
@@ -83,47 +98,47 @@ graph {
     }
   }
   node {
-    input: "v_Constant_8"
-    input: "v_ScatterElements_7"
-    output: "v_Gather_9"
-    name: "Gather_node_9"
+    input: "v_Constant_10"
+    input: "v_ScatterElements_9"
+    output: "v_Gather_11"
+    name: "Gather_node_11"
     op_type: "Gather"
   }
   node {
     input: "v_Reshape_0"
     input: "const_0.0_f32"
-    output: "v_Greater_10"
-    name: "Greater_node_10"
+    output: "v_Greater_12"
+    name: "Greater_node_12"
     op_type: "Greater"
   }
   node {
     input: "v_Reshape_0"
-    input: "v_Gather_9"
-    output: "v_Div_11"
-    name: "Div_node_11"
+    input: "v_Gather_11"
+    output: "v_Div_13"
+    name: "Div_node_13"
     op_type: "Div"
   }
   node {
     input: "v_Reshape_0"
-    input: "v_Gather_9"
-    output: "v_Mul_12"
-    name: "Mul_node_12"
+    input: "v_Gather_11"
+    output: "v_Mul_14"
+    name: "Mul_node_14"
     op_type: "Mul"
   }
   node {
-    input: "v_Greater_10"
-    input: "v_Div_11"
-    input: "v_Mul_12"
-    output: "v_Where_13"
-    name: "Where_node_13"
+    input: "v_Greater_12"
+    input: "v_Div_13"
+    input: "v_Mul_14"
+    output: "v_Where_15"
+    name: "Where_node_15"
     op_type: "Where"
   }
   node {
-    input: "v_Where_13"
+    input: "v_Where_15"
     input: "const_1d_6"
-    output: "v_TopK_14_0"
-    output: "v_TopK_14_1"
-    name: "TopK_node_14"
+    output: "v_TopK_16_0"
+    output: "v_TopK_16_1"
+    name: "TopK_node_16"
     op_type: "TopK"
     attribute {
       name: "sorted"
@@ -142,9 +157,9 @@ graph {
     }
   }
   node {
-    input: "v_TopK_14_0"
-    output: "v_Softmax_15"
-    name: "Softmax_node_15"
+    input: "v_TopK_16_0"
+    output: "v_Softmax_17"
+    name: "Softmax_node_17"
     op_type: "Softmax"
     attribute {
       name: "axis"
@@ -153,23 +168,23 @@ graph {
     }
   }
   node {
-    input: "v_Softmax_15"
+    input: "v_Softmax_17"
     input: "const_0_i64"
-    output: "v_CumSum_16"
-    name: "CumSum_node_16"
+    output: "v_CumSum_18"
+    name: "CumSum_node_18"
     op_type: "CumSum"
   }
   node {
-    input: "v_CumSum_16"
+    input: "v_CumSum_18"
     input: "const_0.95_f32"
-    output: "v_GreaterOrEqual_17"
-    name: "GreaterOrEqual_node_17"
+    output: "v_GreaterOrEqual_19"
+    name: "GreaterOrEqual_node_19"
     op_type: "GreaterOrEqual"
   }
   node {
-    input: "v_GreaterOrEqual_17"
-    output: "v_Cast_18"
-    name: "Cast_node_18"
+    input: "v_GreaterOrEqual_19"
+    output: "v_Cast_20"
+    name: "Cast_node_20"
     op_type: "Cast"
     attribute {
       name: "to"
@@ -178,9 +193,9 @@ graph {
     }
   }
   node {
-    input: "v_Cast_18"
-    output: "v_ArgMax_19"
-    name: "ArgMax_node_19"
+    input: "v_Cast_20"
+    output: "v_ArgMax_21"
+    name: "ArgMax_node_21"
     op_type: "ArgMax"
     attribute {
       name: "keepdims"
@@ -194,37 +209,37 @@ graph {
     }
   }
   node {
-    input: "v_CumSum_16"
-    input: "v_ArgMax_19"
-    output: "v_Gather_20"
-    name: "Gather_node_20"
+    input: "v_CumSum_18"
+    input: "v_ArgMax_21"
+    output: "v_Gather_22"
+    name: "Gather_node_22"
     op_type: "Gather"
   }
   node {
     input: "draws"
     input: "index"
-    output: "v_Gather_21"
-    name: "Gather_node_21"
+    output: "v_Gather_23"
+    name: "Gather_node_23"
     op_type: "Gather"
   }
   node {
-    input: "v_Gather_21"
-    input: "v_Gather_20"
-    output: "v_Mul_22"
-    name: "Mul_node_22"
+    input: "v_Gather_23"
+    input: "v_Gather_22"
+    output: "v_Mul_24"
+    name: "Mul_node_24"
     op_type: "Mul"
   }
   node {
-    input: "v_CumSum_16"
-    input: "v_Mul_22"
-    output: "v_GreaterOrEqual_23"
-    name: "GreaterOrEqual_node_23"
+    input: "v_CumSum_18"
+    input: "v_Mul_24"
+    output: "v_GreaterOrEqual_25"
+    name: "GreaterOrEqual_node_25"
     op_type: "GreaterOrEqual"
   }
   node {
-    input: "v_GreaterOrEqual_23"
-    output: "v_Cast_24"
-    name: "Cast_node_24"
+    input: "v_GreaterOrEqual_25"
+    output: "v_Cast_26"
+    name: "Cast_node_26"
     op_type: "Cast"
     attribute {
       name: "to"
@@ -233,9 +248,9 @@ graph {
     }
   }
   node {
-    input: "v_Cast_24"
-    output: "v_ArgMax_25"
-    name: "ArgMax_node_25"
+    input: "v_Cast_26"
+    output: "v_ArgMax_27"
+    name: "ArgMax_node_27"
     op_type: "ArgMax"
     attribute {
       name: "keepdims"
@@ -249,78 +264,78 @@ graph {
     }
   }
   node {
-    input: "v_TopK_14_1"
-    input: "v_ArgMax_25"
-    output: "v_Gather_26"
-    name: "Gather_node_26"
+    input: "v_TopK_16_1"
+    input: "v_ArgMax_27"
+    output: "v_Gather_28"
+    name: "Gather_node_28"
     op_type: "Gather"
   }
   node {
-    input: "v_Gather_26"
+    input: "v_Gather_28"
     input: "const_1d_9"
-    output: "v_Add_27"
-    name: "Add_node_27"
+    output: "v_Add_29"
+    name: "Add_node_29"
     op_type: "Add"
   }
   node {
-    input: "v_Add_27"
+    input: "v_Add_29"
     input: "const_1d_2"
     output: "token"
-    name: "Unsqueeze_node_28"
+    name: "Unsqueeze_node_30"
     op_type: "Unsqueeze"
   }
   node {
     input: "codes"
     input: "index"
-    input: "v_Gather_26"
+    input: "v_Gather_28"
     output: "updated"
-    name: "ScatterElements_node_29"
+    name: "ScatterElements_node_31"
     op_type: "ScatterElements"
   }
   node {
     input: "index"
     input: "const_1d_3"
-    output: "v_Add_30"
-    name: "Add_node_30"
+    output: "v_Add_32"
+    name: "Add_node_32"
     op_type: "Add"
   }
   node {
     input: "codes"
-    output: "v_Shape_31"
-    name: "Shape_node_31"
+    output: "v_Shape_33"
+    name: "Shape_node_33"
     op_type: "Shape"
   }
   node {
-    input: "v_Add_30"
-    input: "v_Shape_31"
+    input: "v_Add_32"
+    input: "v_Shape_33"
     output: "active"
-    name: "Less_node_32"
+    name: "Less_node_34"
     op_type: "Less"
   }
   node {
     input: "index"
     input: "const_1d_3"
-    output: "v_Add_33"
-    name: "Add_node_33"
+    output: "v_Add_35"
+    name: "Add_node_35"
     op_type: "Add"
   }
   node {
     input: "codes"
-    output: "v_Shape_34"
-    name: "Shape_node_34"
+    output: "v_Shape_36"
+    name: "Shape_node_36"
     op_type: "Shape"
   }
   node {
-    input: "v_Add_33"
-    input: "v_Shape_34"
+    input: "v_Add_35"
+    input: "v_Shape_36"
     output: "done"
-    name: "Equal_node_35"
+    name: "Equal_node_37"
     op_type: "Equal"
   }
   node {
     input: "const_1d_3"
     output: "accepted_len"
-    name: "Identity_node_36"
+    name: "Identity_node_38"
     op_type: "Identity"
   }
   name: "token_policy"
@@ -331,10 +346,10 @@ graph {
     raw_data: "\377\377\377\377\377\377\377\377"
   }
   initializer {
-    dims: 1
+    dims: 50
     data_type: 7
     name: "const_1d_1"
-    raw_data: "2\000\000\000\000\000\000\000"
+    raw_data: "\316\377\377\377\377\377\377\377\317\377\377\377\377\377\377\377\320\377\377\377\377\377\377\377\321\377\377\377\377\377\377\377\322\377\377\377\377\377\377\377\323\377\377\377\377\377\377\377\324\377\377\377\377\377\377\377\325\377\377\377\377\377\377\377\326\377\377\377\377\377\377\377\327\377\377\377\377\377\377\377\330\377\377\377\377\377\377\377\331\377\377\377\377\377\377\377\332\377\377\377\377\377\377\377\333\377\377\377\377\377\377\377\334\377\377\377\377\377\377\377\335\377\377\377\377\377\377\377\336\377\377\377\377\377\377\377\337\377\377\377\377\377\377\377\340\377\377\377\377\377\377\377\341\377\377\377\377\377\377\377\342\377\377\377\377\377\377\377\343\377\377\377\377\377\377\377\344\377\377\377\377\377\377\377\345\377\377\377\377\377\377\377\346\377\377\377\377\377\377\377\347\377\377\377\377\377\377\377\350\377\377\377\377\377\377\377\351\377\377\377\377\377\377\377\352\377\377\377\377\377\377\377\353\377\377\377\377\377\377\377\354\377\377\377\377\377\377\377\355\377\377\377\377\377\377\377\356\377\377\377\377\377\377\377\357\377\377\377\377\377\377\377\360\377\377\377\377\377\377\377\361\377\377\377\377\377\377\377\362\377\377\377\377\377\377\377\363\377\377\377\377\377\377\377\364\377\377\377\377\377\377\377\365\377\377\377\377\377\377\377\366\377\377\377\377\377\377\377\367\377\377\377\377\377\377\377\370\377\377\377\377\377\377\377\371\377\377\377\377\377\377\377\372\377\377\377\377\377\377\377\373\377\377\377\377\377\377\377\374\377\377\377\377\377\377\377\375\377\377\377\377\377\377\377\376\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377"
   }
   initializer {
     dims: 1
@@ -527,7 +542,7 @@ graph {
         elem_type: 7
         shape {
           dim {
-            dim_value: 1
+            dim_value: 50
           }
         }
       }
@@ -642,70 +657,98 @@ graph {
     }
   }
   value_info {
-    name: "v_Sub_1"
+    name: "v_Add_1"
     type {
       tensor_type {
         elem_type: 7
         shape {
           dim {
-            dim_value: 1
+            dim_value: 50
           }
         }
       }
     }
   }
   value_info {
-    name: "v_Max_2"
+    name: "v_Less_2"
     type {
       tensor_type {
-        elem_type: 7
+        elem_type: 9
         shape {
           dim {
-            dim_value: 1
+            dim_value: 50
           }
         }
       }
     }
   }
   value_info {
-    name: "v_Slice_3"
+    name: "v_Max_3"
     type {
       tensor_type {
         elem_type: 7
         shape {
           dim {
+            dim_value: 50
           }
         }
       }
     }
   }
   value_info {
-    name: "v_Shape_4"
+    name: "v_Gather_4"
     type {
       tensor_type {
         elem_type: 7
         shape {
           dim {
-            dim_value: 1
+            dim_value: 50
           }
         }
       }
     }
   }
   value_info {
-    name: "v_Expand_5"
+    name: "v_Where_5"
     type {
       tensor_type {
         elem_type: 7
         shape {
           dim {
+            dim_value: 50
           }
         }
       }
     }
   }
   value_info {
-    name: "v_Expand_6"
+    name: "v_Less_6"
+    type {
+      tensor_type {
+        elem_type: 9
+        shape {
+          dim {
+            dim_value: 50
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Where_7"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 50
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Expand_8"
     type {
       tensor_type {
         elem_type: 7
@@ -718,7 +761,7 @@ graph {
     }
   }
   value_info {
-    name: "v_ScatterElements_7"
+    name: "v_ScatterElements_9"
     type {
       tensor_type {
         elem_type: 7
@@ -731,7 +774,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Constant_8"
+    name: "v_Constant_10"
     type {
       tensor_type {
         elem_type: 1
@@ -744,7 +787,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Gather_9"
+    name: "v_Gather_11"
     type {
       tensor_type {
         elem_type: 1
@@ -757,7 +800,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Greater_10"
+    name: "v_Greater_12"
     type {
       tensor_type {
         elem_type: 9
@@ -770,7 +813,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Div_11"
+    name: "v_Div_13"
     type {
       tensor_type {
         elem_type: 1
@@ -783,7 +826,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Mul_12"
+    name: "v_Mul_14"
     type {
       tensor_type {
         elem_type: 1
@@ -796,7 +839,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Where_13"
+    name: "v_Where_15"
     type {
       tensor_type {
         elem_type: 1
@@ -809,7 +852,7 @@ graph {
     }
   }
   value_info {
-    name: "v_TopK_14_0"
+    name: "v_TopK_16_0"
     type {
       tensor_type {
         elem_type: 1
@@ -822,7 +865,7 @@ graph {
     }
   }
   value_info {
-    name: "v_TopK_14_1"
+    name: "v_TopK_16_1"
     type {
       tensor_type {
         elem_type: 7
@@ -835,7 +878,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Softmax_15"
+    name: "v_Softmax_17"
     type {
       tensor_type {
         elem_type: 1
@@ -848,7 +891,7 @@ graph {
     }
   }
   value_info {
-    name: "v_CumSum_16"
+    name: "v_CumSum_18"
     type {
       tensor_type {
         elem_type: 1
@@ -861,7 +904,7 @@ graph {
     }
   }
   value_info {
-    name: "v_GreaterOrEqual_17"
+    name: "v_GreaterOrEqual_19"
     type {
       tensor_type {
         elem_type: 9
@@ -874,7 +917,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Cast_18"
+    name: "v_Cast_20"
     type {
       tensor_type {
         elem_type: 1
@@ -887,7 +930,7 @@ graph {
     }
   }
   value_info {
-    name: "v_ArgMax_19"
+    name: "v_ArgMax_21"
     type {
       tensor_type {
         elem_type: 7
@@ -900,7 +943,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Gather_20"
+    name: "v_Gather_22"
     type {
       tensor_type {
         elem_type: 1
@@ -913,7 +956,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Gather_21"
+    name: "v_Gather_23"
     type {
       tensor_type {
         elem_type: 1
@@ -926,7 +969,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Mul_22"
+    name: "v_Mul_24"
     type {
       tensor_type {
         elem_type: 1
@@ -939,7 +982,7 @@ graph {
     }
   }
   value_info {
-    name: "v_GreaterOrEqual_23"
+    name: "v_GreaterOrEqual_25"
     type {
       tensor_type {
         elem_type: 9
@@ -952,7 +995,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Cast_24"
+    name: "v_Cast_26"
     type {
       tensor_type {
         elem_type: 1
@@ -965,7 +1008,7 @@ graph {
     }
   }
   value_info {
-    name: "v_ArgMax_25"
+    name: "v_ArgMax_27"
     type {
       tensor_type {
         elem_type: 7
@@ -978,7 +1021,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Gather_26"
+    name: "v_Gather_28"
     type {
       tensor_type {
         elem_type: 7
@@ -991,7 +1034,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Add_27"
+    name: "v_Add_29"
     type {
       tensor_type {
         elem_type: 7
@@ -1004,7 +1047,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Add_30"
+    name: "v_Add_32"
     type {
       tensor_type {
         elem_type: 7
@@ -1017,7 +1060,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Shape_31"
+    name: "v_Shape_33"
     type {
       tensor_type {
         elem_type: 7
@@ -1030,7 +1073,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Add_33"
+    name: "v_Add_35"
     type {
       tensor_type {
         elem_type: 7
@@ -1043,7 +1086,7 @@ graph {
     }
   }
   value_info {
-    name: "v_Shape_34"
+    name: "v_Shape_36"
     type {
       tensor_type {
         elem_type: 7

@@ -97,13 +97,13 @@ pub mod plugin_interop {
     pub mod cuda;
     pub use crate::plugin_provider::{ExternalDeviceInvocation, StrictDeviceRegionOffer};
     pub use nxrt_ep_api::abi::{
-        CompletedDeviceDispatch, HostPluginPlacement, NativePluginProfile, NativePluginSpec,
-        PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceEnumeration,
-        PluginDeviceFactory, PluginDeviceGeometry, PluginDeviceInput, PluginDeviceOutput,
-        PluginDeviceStream, PluginDeviceTensor, PluginHardwareDevice, PluginOutputDisposition,
-        PreparedDeviceDispatch, PreparedDeviceInvocation, PreparedDeviceWarmup,
-        StrictDevicePluginSpec, is_plugin_fused_node, plugin_host_kv_tail_rows,
-        plugin_host_retained_kv_tail_rows, plugin_shape_graph, plugin_supports_host_alias,
+        CompletedDeviceDispatch, NativePluginSpec, PendingDeviceDispatch, PluginContract,
+        PluginDeviceAllocation, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+        PluginDeviceInput, PluginDeviceOutput, PluginDeviceStream, PluginDeviceTensor,
+        PluginHardwareDevice, PluginOutputDisposition, PluginPlacement, PreparedDeviceDispatch,
+        PreparedDeviceInvocation, PreparedDeviceWarmup, StrictDevicePluginSpec,
+        is_plugin_fused_node, plugin_host_kv_tail_rows, plugin_host_retained_kv_tail_rows,
+        plugin_shape_graph, plugin_supports_host_alias,
     };
     #[cfg(feature = "staged-kv-tail-test-probe")]
     pub use nxrt_ep_api::abi::{
@@ -123,6 +123,7 @@ mod fp16_decode;
 pub mod hetero;
 pub mod placement;
 mod plugin_provider;
+pub mod state;
 pub use nxrt_ep_api::HostTensorRef;
 pub use nxrt_tensor::map_sequence;
 pub use nxrt_tensor::sequence;
@@ -174,6 +175,19 @@ mod error {
     #[non_exhaustive]
     #[derive(Debug, thiserror::Error)]
     pub enum SessionError {
+        #[error(transparent)]
+        StateConflict(#[from] crate::state::StateConflict),
+
+        #[error(
+            "state profile {profile} failed during {phase} on {provider}: {source}. Discard this attempt and check the provider and binding before retrying"
+        )]
+        StateProvider {
+            profile: &'static str,
+            phase: &'static str,
+            provider: String,
+            #[source]
+            source: nxrt_ep_api::EpError,
+        },
         #[error("Host cover alternative #{index}: {source}")]
         HostCoverAlternative {
             index: usize,
@@ -1107,7 +1121,8 @@ impl SessionBuilder {
     }
 
     /// Auto-select a built-in provider for `pref`, replacing any previously
-    /// configured explicit execution provider list.
+    /// configured explicit execution provider list. Built-in CUDA and ROCm
+    /// prefer the whole graph, then certified mixed placement when eligible.
     pub fn device(mut self, pref: DevicePreference) -> Self {
         self.execution_policy = ExecutionPolicy::Auto(pref);
         self
@@ -1507,6 +1522,9 @@ impl SessionBuilder {
             model_path,
             metadata: model_metadata,
         } = self.load_model_source(&providers.primary)?;
+        // A provider rewrite or dead-code elimination must never silently drop
+        // an experimental state requirement before its admission checks.
+        state::require_portable(&graph)?;
         executor::prepare_execution(&mut graph)?;
         apply_dimension_overrides(&mut graph, &self.dimension_overrides)?;
         shape_specialization::declare_varying_extents(&mut graph, &self.varying_boundary_extents)?;
@@ -1698,7 +1716,6 @@ impl SessionBuilder {
                 plugin.library().ok(),
                 plugin.spec().registration(),
                 plugin.spec().device_type(),
-                plugin.spec().profile(),
             );
             let make_manifest_profile =
                 |target_path: &Path| -> Result<Option<(PathBuf, String, EpContextProfileEntry)>> {
@@ -1859,8 +1876,7 @@ fn select_execution_provider(
     preference: &DevicePreference,
 ) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
     match preference {
-        // Keep the zero-config/default behavior CPU-only. CUDA is an explicit
-        // opt-in until heterogeneous placement and fallback exist.
+        // The zero-configuration default does not probe or select a GPU.
         DevicePreference::Auto | DevicePreference::Cpu => session_build::auto_detect_cpu_ep(),
         DevicePreference::Explicit {
             device_type: DeviceType::Cpu,
@@ -1914,7 +1930,8 @@ fn amdgpu_plugin_provider(
             PluginDeviceGeometry::Static,
         )
     }?;
-    let provider = PluginExecutionProvider::new(spec, session_build::auto_detect_cpu_ep()?)?;
+    let provider = PluginExecutionProvider::new(spec, session_build::auto_detect_cpu_ep()?)?
+        .prefer_probed_mixed_device_placement(index);
     Ok(std::sync::Arc::new(provider))
 }
 
@@ -2009,10 +2026,12 @@ fn cuda_execution_provider(
     // SAFETY: discovery selects the trusted first-party CUDA plugin image.
     let spec =
         unsafe { cuda::configured_device_spec(library, memory, PluginDeviceGeometry::Static) }?;
-    Ok(Arc::new(PluginExecutionProvider::new(
-        spec,
-        session_build::auto_detect_cpu_ep()?,
-    )?))
+    let provider = PluginExecutionProvider::new(spec, session_build::auto_detect_cpu_ep()?)?;
+    // The existing Device envelope is also the upper limit on one region's
+    // scratch. Every live allocation still goes through that same governor.
+    Ok(Arc::new(
+        provider.prefer_mixed_device_placement(info.free_bytes),
+    ))
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -2879,27 +2898,48 @@ impl InferenceSession {
                 )?
             };
             if let Some(span) = span.as_mut() {
-                span.set_args(
-                    Args::new().with("cache_entries", exec.core().cache_stats().entries as u64),
-                );
+                span.set_args(Args::new().with("cache_entries", exec.cache_stats().entries as u64));
             }
             exec
         };
         Ok(Self {
-            inputs,
-            outputs,
-            model_metadata,
             // A mixed result uses a Host scaffold, not a CUDA-only executor.
             runtime_policy: runtime_policy
                 .with_require_cuda(runtime_policy.require_cuda && !exec.is_mixed()),
-            exec,
-            decode_inline_exec: None,
             sibling_storage,
-            verify_exec: None,
             ep_context_config,
             shared_weights,
             placement_plan,
+            ..Self::with_plan(exec, inputs, outputs, model_metadata)
         })
+    }
+
+    pub(crate) fn from_selected_host_cover(exec: session_plan::SessionPlan) -> Self {
+        let graph = exec.graph();
+        let inputs = io_meta(graph, graph.inputs());
+        let outputs = io_meta(graph, graph.outputs());
+        Self::with_plan(exec, inputs, outputs, ModelMetadata::default())
+    }
+
+    fn with_plan(
+        exec: session_plan::SessionPlan,
+        inputs: Vec<IoMeta>,
+        outputs: Vec<IoMeta>,
+        model_metadata: ModelMetadata,
+    ) -> Self {
+        Self {
+            inputs,
+            outputs,
+            model_metadata,
+            exec,
+            runtime_policy: SessionRuntimePolicy::default(),
+            decode_inline_exec: None,
+            sibling_storage: None,
+            verify_exec: None,
+            ep_context_config: EpContextDumpConfig::default(),
+            shared_weights: None,
+            placement_plan: None,
+        }
     }
 
     /// Return the [`SharedWeightGroup`] this session participates in, if any.
@@ -3203,6 +3243,7 @@ impl InferenceSession {
     /// session itself reads no env and takes no user knob — the graph property
     /// (an inlineable single-trip recurrent `Scan`) is the only gate.
     pub fn enable_decode_inline(&mut self) -> Result<bool> {
+        self.exec.require_persistent("decode-inline sibling")?;
         if self.decode_inline_exec.is_none() {
             self.decode_inline_exec = session_build::build_decode_inline_sibling(
                 &self.exec,
@@ -3345,6 +3386,7 @@ impl InferenceSession {
     /// admits the attention nodes, mirroring the main executor. The main/prefill
     /// executor is left byte-identical.
     pub fn enable_verify_sibling(&mut self) -> Result<bool> {
+        self.exec.require_persistent("verify sibling")?;
         if self.verify_exec.is_none() {
             let mut sibling = session_build::build_verify_sibling(
                 &self.exec,
@@ -3464,6 +3506,8 @@ impl InferenceSession {
         physical_shape: Vec<usize>,
         logical_shape: Vec<usize>,
     ) -> Result<DeviceIoBinding> {
+        self.exec
+            .require_persistent("fixed-stride persistent device-binding allocation")?;
         Ok(self.exec.core().allocate_device_binding_fixed_strides(
             input_name.into(),
             output_name.into(),
@@ -3709,7 +3753,9 @@ impl InferenceSession {
     /// never capture -- a prompt-phase vision encoder is the motivating case,
     /// where holding all 2545 intermediates at once cost ~20x the live set.
     pub fn set_release_dead_values(&mut self, enabled: bool) {
-        self.exec.core_mut().set_release_dead_values(enabled);
+        for region in self.exec.native_regions_mut() {
+            region.set_release_dead_values(enabled);
+        }
     }
 
     pub fn set_weight_residency_budget(&self, budget_bytes: u64) -> Result<Option<u64>> {
@@ -3732,8 +3778,9 @@ impl InferenceSession {
         self.exec.device_id()
     }
 
-    /// Report why an explicitly requested accelerator session was assigned to
-    /// CPU instead. `None` means the requested EP serves the whole graph.
+    /// Report why an explicitly requested accelerator session was assigned
+    /// entirely to CPU. For mixed placement, use
+    /// [`Self::heterogeneous_placement_report`] instead.
     pub fn execution_provider_fallback_report(&self) -> Option<&ExecutionProviderFallbackReport> {
         self.exec.core().execution_provider_fallback_report()
     }
@@ -3768,13 +3815,13 @@ impl InferenceSession {
 
     /// Kernel-cache statistics; useful to observe warmup/run reuse.
     pub fn cache_stats(&self) -> CacheStats {
-        self.exec.core().cache_stats()
+        self.exec.cache_stats()
     }
 
     /// Control-flow subgraph build/run statistics. A Loop or Scan body with a
     /// stable input-shape signature should build once and run many times.
     pub fn control_flow_stats(&self) -> ControlFlowStats {
-        self.exec.core().control_flow_stats()
+        self.exec.control_flow_stats()
     }
 
     /// Pre-compile kernels for common shapes to avoid first-inference latency.
@@ -3789,7 +3836,7 @@ impl InferenceSession {
                 });
             }
         }
-        Ok(self.exec.core_mut().warmup()?)
+        self.exec.warmup()
     }
 
     /// The EPContext dump configuration parsed from the `ep.context_*` session

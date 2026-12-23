@@ -10,6 +10,7 @@ use nxrt_ep_api::abi::with_ort_graph;
 use nxrt_ir::{
     Attribute, DataType, Graph, TensorData, ValueId, WeightRef, graph_rewrite::PassContext,
 };
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -246,6 +247,57 @@ fn literal(data: &InitData) -> Option<TensorData> {
     Some(TensorData::from_raw(dtype, dims, bytes))
 }
 
+/// Pre-conversion inference can replace a data-dependent output axis with a
+/// fresh anonymous symbol. Restore its name only if it carries no equality
+/// or range obligation. Copying a shared symbol would falsely certify equal
+/// extents across independently compiled regions.
+fn projected_ports<'a>(source: &Graph, converted: &'a Graph) -> Cow<'a, Graph> {
+    let mut graph = Cow::Borrowed(converted);
+    if source
+        .outputs()
+        .iter()
+        .all(|&id| source.value(id).shape() == converted.value(id).shape())
+    {
+        return graph;
+    }
+    use nxrt_ir::{Dim, SymbolConstraints};
+    let mut seen = HashSet::new();
+    let mut shared = HashSet::new();
+    for value in source.values().values() {
+        for &dim in value.shape() {
+            if let Dim::Symbolic(id) = dim
+                && !seen.insert(id)
+            {
+                shared.insert(id);
+            }
+        }
+    }
+    for &id in source.outputs() {
+        for (axis, &dim) in source.value(id).shape().iter().enumerate() {
+            if let Dim::Symbolic(original) = dim
+                && let Some(&Dim::Symbolic(inferred)) = graph.value(id).shape().get(axis)
+                && !seen.contains(&inferred)
+                && !shared.contains(&original)
+                && matches!(
+                    source.symbol_constraints.get(&original),
+                    Some(SymbolConstraints {
+                        name: Some(_),
+                        min: None,
+                        max: None,
+                        divisible_by: None,
+                        ..
+                    })
+                )
+                && graph.symbol_constraints.get(&inferred)
+                    == Some(&SymbolConstraints::new(inferred, None))
+            {
+                graph.to_mut().value_mut(id).set_dim(axis, dim);
+            }
+        }
+    }
+    graph
+}
+
 /// Run `lower` on a private copy of `source`, including its control-flow
 /// bodies, at the current standard ONNX revision, which is the only one MLX
 /// lowers. The converted partition still takes the optional fusion path.
@@ -267,7 +319,8 @@ pub(super) fn current<T>(
     let inputs = graph.inputs().to_vec();
     let current =
         nxrt_ep_ops::optimize::current_opset(&graph, "mlx").map_err(|error| error.to_string())?;
-    with_ort_graph(current.graph(), |local, raw| {
+    let projection = projected_ports(&graph, current.graph());
+    with_ort_graph(&projection, |local, raw| {
         // SAFETY: with_ort_graph owns the live graph and matching API here.
         let rewritten = unsafe { OrtGraphSnapshot::from_ort(local, raw) }?;
         if !same_boundary(source, &inputs, &rewritten) {
@@ -456,6 +509,43 @@ mod tests {
         })
         .unwrap();
         assert!(graph.try_node(id).is_some());
+    }
+
+    #[test]
+    fn current_opset_preserves_named_dynamic_output_axes() {
+        let mut source = Graph::new();
+        source.set_opset_import("", 20);
+        let length = source.intern_symbol("length");
+        let h = source.intern_symbol("h");
+        let w = source.intern_symbol("w");
+        let input = source.create_named_value("encoded", DataType::Uint8, vec![length.into()]);
+        let output =
+            source.create_named_value("image", DataType::Uint8, vec![h.into(), w.into(), 3.into()]);
+        source.add_input(input);
+        source.add_output(output);
+        source.insert_node(Node::new(
+            NodeId(0),
+            "ImageDecoder",
+            vec![Some(input)],
+            vec![output],
+        ));
+        let current = nxrt_ep_ops::optimize::current_opset(&source, "mlx").unwrap();
+        let projection = projected_ports(&source, current.graph());
+        assert_eq!(projection.opset_import(""), Some(29));
+        assert_eq!(
+            projection.value(output).shape(),
+            source.value(output).shape()
+        );
+
+        // A repeated source symbol would assert height == width for arbitrary
+        // encoded images. Never convert that assertion into an inferred fact.
+        source.value_mut(output).set_dim(1, h.into());
+        let current = nxrt_ep_ops::optimize::current_opset(&source, "mlx").unwrap();
+        let projection = projected_ports(&source, current.graph());
+        assert_ne!(
+            projection.value(output).shape(),
+            source.value(output).shape()
+        );
     }
 
     #[test]

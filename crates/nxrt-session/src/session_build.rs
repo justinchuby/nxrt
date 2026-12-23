@@ -63,6 +63,28 @@ pub(crate) fn auto_detect_cpu_ep() -> Result<Arc<dyn ExecutionProvider>> {
     Ok(new_cpu_provider()?)
 }
 
+pub(crate) fn build_selected_host_cover(
+    plan: crate::hetero::HeterogeneousPlan,
+    graph: &Graph,
+    weights: &Arc<WeightStore>,
+    providers: &[crate::hetero::ProviderPlacement],
+    limits: &nxrt_loader::OnnxLoadLimits,
+) -> Result<SessionPlan> {
+    let cpu = new_cpu_provider()?;
+    mixed::build(
+        plan,
+        graph,
+        weights,
+        providers,
+        &cpu,
+        None,
+        false,
+        crate::PreparationOptions::DISABLED,
+        limits,
+        None,
+    )
+}
+
 pub(crate) fn try_compile_cpu_program(
     graph: &Graph,
     weights: &Arc<WeightStore>,
@@ -555,6 +577,22 @@ fn build_ordered_with_policy(
                 provider,
             })
             .collect::<Vec<_>>();
+        if !preserve_single_opset
+            && execution_resources.is_none()
+            && shared_weights.is_none()
+            && let Some(exec) = mixed::try_build_ordered_host_split(
+                &graph,
+                &weights,
+                &slots,
+                &cpu,
+                preparation,
+                log_growing_symbols,
+                model_path.as_deref(),
+                limits,
+            )?
+        {
+            return Ok(exec);
+        }
         let mixed = match crate::hetero::classify_ordered_mixed_placement(&graph, &slots, limits) {
             Ok(PlacementDecision::Heterogeneous(plan))
                 if plan.transfers.iter().all(|transfer| {

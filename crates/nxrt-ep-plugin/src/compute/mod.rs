@@ -609,6 +609,56 @@ impl ExportedComputeInfo {
         Some(unsafe { &*info.cast::<Self>() })
     }
 
+    /// Certify the direct tensor path when every argument is already resident
+    /// on the Device, so Compute does not stage inputs. Routed intermediates
+    /// and workspace-bearing kernels are outside this certificate.
+    #[doc(hidden)]
+    pub fn orders_device_dispatch_on(&self, native_stream: std::num::NonZeroUsize) -> bool {
+        self.direct_device_entry_is_scratch_free()
+            && self.entries[0]
+                .kernel
+                .orders_device_dispatch_on(native_stream)
+    }
+
+    fn direct_device_entry_is_scratch_free(&self) -> bool {
+        let [entry] = self.entries.as_slice() else {
+            return false;
+        };
+        !self.host_accessible
+            && !self.device_recording
+            && !self.uses_state_scratch
+            && self.semantic_state.is_ok()
+            && self.routing.is_none()
+            && entry.input_slots.len() == entry.num_inputs
+            && entry.input_slots.iter().all(Option::is_some)
+            && entry.absent_output_slots.is_empty()
+            && matches!(
+                entry.shape_inference,
+                ShapeInference::StaticOutputs(_) | ShapeInference::SameAsInput(_)
+            )
+            && !entry.kernel.uses_workspace()
+    }
+
+    pub(crate) fn configure_fixed_device_capture(&mut self, graph: &nxrt_ir::Graph) {
+        if self.direct_device_entry_is_scratch_free()
+            && graph.inputs().iter().chain(graph.outputs()).all(|&id| {
+                graph
+                    .value(id)
+                    .tensor_shape()
+                    .is_some_and(|shape| shape.iter().all(|dim| dim.is_static()))
+            })
+        {
+            self.entries[0].kernel.enable_fixed_device_graph();
+        }
+    }
+
+    /// Check the compiled Device path and exact warmed backend kernel.
+    #[doc(hidden)]
+    pub fn supports_fixed_device_graph_on(&self, native_stream: std::num::NonZeroUsize) -> bool {
+        self.orders_device_dispatch_on(native_stream)
+            && self.entries[0].kernel.supports_fixed_device_graph()
+    }
+
     /// Count the entire routed scratch boundary of the aggregate plan.
     #[doc(hidden)]
     pub fn replay_scratch_count(&self) -> Option<usize> {

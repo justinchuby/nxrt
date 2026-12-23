@@ -1039,7 +1039,9 @@ pub(crate) fn write_resident_fixture(
             } else {
                 StateKind::Recurrent
             },
-            properties: None,
+            retention: None,
+            compression: None,
+            extension: None,
             sequence_axis: growing.then_some(1),
             layout: "scalar".into(),
             aliasing: StateAliasing::Forbidden,

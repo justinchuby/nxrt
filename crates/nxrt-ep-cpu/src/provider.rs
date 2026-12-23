@@ -291,6 +291,32 @@ impl CpuExecutionProvider {
         self
     }
 
+    /// Create a compile-only Host facade over this initialized CPU context.
+    /// Its region compiler borrows the same allocator, registry and workspace
+    /// authorities; it does not initialize an independent CPU fallback.
+    /// Explicit routed-expert policies require the native executor and decline
+    /// this facade.
+    pub fn fork_with_host_region_compiler(
+        &self,
+        compiler: std::sync::Arc<dyn nxrt_ep_api::GraphKernelCompiler>,
+    ) -> Result<Option<std::sync::Arc<Self>>> {
+        if self.expert_target.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(std::sync::Arc::new(
+            self.compiler_context()?.with_host_region_compiler(compiler),
+        )))
+    }
+
+    /// Prove that two initialized CPU facades allocate through the exact
+    /// same context. A matching CPU device ID alone is not sufficient.
+    pub fn shares_host_allocation_context(&self, other: &Self) -> bool {
+        self.initialized
+            && other.initialized
+            && self.device == other.device
+            && std::sync::Arc::ptr_eq(&self.context, &other.context)
+    }
+
     /// Explicit expert eligibility and placement policy for factories that
     /// export complete programs. StaticEligible preserves fixed placement;
     /// EstimatedCosts selects once per complete routed group. All other
@@ -403,10 +429,14 @@ impl CpuExecutionProvider {
     }
 
     fn compiler_leaf(&self) -> Result<std::sync::Arc<Self>> {
+        Ok(std::sync::Arc::new(self.compiler_context()?))
+    }
+
+    fn compiler_context(&self) -> Result<Self> {
         if !self.initialized {
             return Err(EpError::KernelFailed("cannot fork an uninitialized CPU execution context; initialize the provider before compiling native graphs".into()));
         }
-        Ok(std::sync::Arc::new(Self {
+        Ok(Self {
             standalone: self.standalone,
             device: self.device,
             initialized: true,
@@ -414,7 +444,7 @@ impl CpuExecutionProvider {
             graph_compiler: None,
             compile_host_regions: false,
             expert_target: self.expert_target.clone(),
-        }))
+        })
     }
 
     /// Construct and initialize a CPU EP with explicit session memory resources.
@@ -720,6 +750,12 @@ fn specialized_gguf_node(op: &Node) -> Option<(Node, u64)> {
 }
 
 impl ExecutionProvider for CpuExecutionProvider {
+    fn kv_row_compiler(
+        &self,
+    ) -> Option<&dyn nxrt_ep_api::state_region::StateCompiler<nxrt_ir::state::KvRowRegion>> {
+        self.standalone.then_some(self)
+    }
+
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }

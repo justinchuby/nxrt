@@ -512,8 +512,8 @@ pub(super) struct DeviceBuffer {
 mod bound;
 mod replay;
 pub use bound::{
-    CompletedDeviceDispatch, PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceStream,
-    PreparedDeviceDispatch, PreparedDeviceWarmup,
+    CompletedDeviceDispatch, DeviceDispatchInput, FixedDeviceSequence, PendingDeviceDispatch,
+    PluginDeviceAllocation, PluginDeviceStream, PreparedDeviceDispatch, PreparedDeviceWarmup,
 };
 pub(super) use bound::{DispatchWorkspace, prepare_dispatch};
 pub use replay::{
@@ -634,7 +634,7 @@ impl DeviceScratch {
 }
 
 impl DeviceBuffer {
-    fn bind(self, runtime: &Arc<PluginRuntime>, spec: &TensorSpec) -> Result<HostOrtValue> {
+    fn validate_binding(&self, runtime: &Arc<PluginRuntime>, spec: &TensorSpec) -> Result<()> {
         if !Arc::ptr_eq(&self.allocator.runtime, runtime)
             || !runtime
                 .device
@@ -647,6 +647,11 @@ impl DeviceBuffer {
                 spec.dtype, spec.shape, spec.len, self.len
             )));
         }
+        Ok(())
+    }
+
+    fn bind(self, runtime: &Arc<PluginRuntime>, spec: &TensorSpec) -> Result<HostOrtValue> {
+        self.validate_binding(runtime, spec)?;
         spec.value(HostOrtValueStorage::Device(self))
     }
 }
@@ -678,6 +683,10 @@ pub(super) fn kernel_error(reason: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("Native plugin device execution: {reason}"))
 }
 
+pub(super) fn claim_declined(reason: &str) -> EpError {
+    EpError::DeviceClaimDeclined(format!("Native plugin device execution: {reason}"))
+}
+
 /// Strict Device contracts are flat; only node operands can reference an initializer.
 pub(super) fn referenced_initializers(graph: &Graph) -> HashSet<ValueId> {
     graph
@@ -695,7 +704,7 @@ pub(super) fn canonicalize_complete_claim(
     claims: &mut [SubgraphClaim],
 ) -> Result<()> {
     let node_error = || {
-        kernel_error(
+        claim_declined(
             "the plugin did not claim the complete graph; strict Device requires one complete claim covering every graph node exactly once without CPU fallback",
         )
     };
@@ -854,6 +863,12 @@ impl DeviceContract {
                 PartitionTemplate::new(graph).map(Self::Explicit)
             }
         }
+        .map_err(|error| match error {
+            // These are pre-callback checks of the requested Device boundary,
+            // which can be narrower than the source graph's legal boundary.
+            EpError::KernelFailed(reason) => EpError::DeviceClaimDeclined(reason),
+            error => error,
+        })
     }
 
     pub(super) fn static_partition(&self) -> Result<&Partition> {
@@ -1856,15 +1871,7 @@ fn check_resident_input<'a>(
     let HostOrtValueStorage::Resident(buffer) = &value.storage else {
         unreachable!("resident tensor owns a Device allocation");
     };
-    let expected =
-        HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
-    if !Arc::ptr_eq(&buffer.allocator.runtime, runtime)
-        || buffer.info != info
-        || buffer.len != spec.len
-        || value.tensor.dtype != expected.dtype
-        || value.tensor.dims != expected.dims
-        || !live.insert(buffer.token)
-    {
+    if !matches_device_input(runtime, info, spec, value, buffer)? || !live.insert(buffer.token) {
         return Err(kernel_error(format!(
             "resident input must be a distinct completed {:?} {:?} tensor from this exact runtime",
             spec.dtype, spec.shape
@@ -1873,14 +1880,56 @@ fn check_resident_input<'a>(
     Ok(buffer)
 }
 
+fn matches_device_input(
+    runtime: &Arc<PluginRuntime>,
+    info: *const ort::OrtMemoryInfo,
+    spec: &TensorSpec,
+    value: &HostOrtValue,
+    buffer: &DeviceBuffer,
+) -> Result<bool> {
+    let expected =
+        HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
+    Ok(Arc::ptr_eq(&buffer.allocator.runtime, runtime)
+        && buffer.info == info
+        && buffer.len == spec.len
+        && value.tensor.dtype == expected.dtype
+        && value.tensor.dims == expected.dims)
+}
+
 fn resident_output(value: HostOrtValue) -> PluginDeviceTensor {
-    let HostOrtValueStorage::Device(buffer) = value.storage else {
-        unreachable!("completed resident output owns a Device allocation");
+    let buffer = match value.storage {
+        HostOrtValueStorage::Device(buffer) => Rc::new(buffer),
+        HostOrtValueStorage::BoundDeviceOutput(buffer) => buffer,
+        _ => unreachable!("completed resident output owns a Device allocation"),
     };
     PluginDeviceTensor(HostOrtValue {
         tensor: value.tensor,
-        storage: HostOrtValueStorage::Resident(Rc::new(buffer)),
+        storage: HostOrtValueStorage::Resident(buffer),
     })
+}
+
+pub(super) enum ResidentUploadStorage<'a> {
+    Allocate,
+    Caller(&'a mut Option<PluginDeviceAllocation>),
+}
+
+fn stage_resident_upload(
+    runtime: &Arc<PluginRuntime>,
+    spec: &TensorSpec,
+    bytes: &[u8],
+    action: &str,
+) -> Result<(HostOrtValue, Transfer)> {
+    let SubmissionInput::Staged(Some(source)) = stage_input(spec, bytes)? else {
+        unreachable!("nonempty input is staged")
+    };
+    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
+    let transfer = Transfer::create(runtime)?;
+    transfer.check_pair(
+        action,
+        memory_info::host_cpu_memory_info().cast(),
+        boundary.info.cast(),
+    )?;
+    Ok((source, transfer))
 }
 
 pub(super) fn upload_resident_input(
@@ -1888,6 +1937,7 @@ pub(super) fn upload_resident_input(
     contract: &Partition,
     slot: usize,
     bytes: &[u8],
+    storage: ResidentUploadStorage<'_>,
 ) -> Result<PluginDeviceTensor> {
     let spec = contract.inputs.get(slot).ok_or_else(|| {
         kernel_error(format!(
@@ -1927,20 +1977,29 @@ pub(super) fn upload_resident_input(
             ));
         }
     }
-    let SubmissionInput::Staged(Some(source)) = stage_input(spec, bytes)? else {
-        unreachable!("nonempty input is staged")
-    };
-    let allocator = DeviceAllocator::create(runtime, boundary.info)?;
-    let mut device = allocator
-        .allocate(spec, boundary.info, &mut HashSet::new())?
-        .bind(runtime, spec)?;
-    let transfer = Transfer::create(runtime)?;
+    if let ResidentUploadStorage::Caller(loan) = &storage {
+        loan.as_ref()
+            .ok_or_else(|| {
+                kernel_error(format!(
+                    "input {slot} has no caller-owned Device allocation; reserve or reclaim its exclusive backing before uploading"
+                ))
+            })?
+            .0
+            .validate_binding(runtime, spec)?;
+    }
     let action = "resident Host upload";
-    transfer.check_pair(
-        action,
-        memory_info::host_cpu_memory_info().cast(),
-        boundary.info.cast(),
-    )?;
+    let (source, transfer) = stage_resident_upload(runtime, spec, bytes, action)?;
+    let tensor =
+        HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
+    let backing = match storage {
+        ResidentUploadStorage::Allocate => DeviceAllocator::create(runtime, boundary.info)?
+            .allocate(spec, boundary.info, &mut HashSet::new())?,
+        ResidentUploadStorage::Caller(loan) => loan.take().expect("validated upload loan").0,
+    };
+    let mut device = HostOrtValue {
+        tensor,
+        storage: HostOrtValueStorage::Device(backing),
+    };
     // The Device profile guarantees a copy without an invocation stream is
     // synchronous. On failure retain both endpoints just as submit does.
     if let Err(error) = transfer.copy(shared.index, action, &source, &mut device) {
@@ -2177,6 +2236,19 @@ mod tests {
             static FREE_HANDOFF: RefCell<Option<FreeHandoff>> = const { RefCell::new(None) };
             static LAST_ALLOCATION: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
             static DUPLICATE_NEXT: Cell<bool> = const { Cell::new(false) };
+            static LAST_STREAM: Cell<usize> = const { Cell::new(0) };
+            static CERTIFIED_STREAM: Cell<usize> = const { Cell::new(0) };
+            static LAST_SYNC_DESTINATION: Cell<usize> = const { Cell::new(0) };
+        }
+        unsafe extern "C" fn certify_mock_compute(
+            info: *const ort::OrtNodeComputeInfo,
+            stream: usize,
+        ) -> u8 {
+            u8::from(
+                info.addr() == 6
+                    && stream != 0
+                    && CERTIFIED_STREAM.with(|expected| expected.get() == stream),
+            )
         }
         fn run_reentry_hook() {
             if let Some(hook) = BOUND_REENTRY.with(|slot| slot.borrow_mut().take()) {
@@ -2245,11 +2317,25 @@ mod tests {
         #[repr(C)]
         struct Stream {
             api: ort::OrtSyncStreamImpl,
+            work: MockSubmission,
+            queued: Vec<MockSubmission>,
+            producer: *mut u32,
+        }
+        #[derive(Default)]
+        struct MockSubmission {
+            source: *const u32,
             pending: [*mut u32; 2],
             scratch: *mut u32,
-            producer: *mut u32,
             recording: *const u32,
             rejected_before_scratch: bool,
+        }
+        impl Stream {
+            fn start(&mut self, state: *mut c_void) {
+                if !self.work.pending[0].is_null() {
+                    self.queued.push(std::mem::take(&mut self.work));
+                }
+                self.work.recording = state.cast();
+            }
         }
         unsafe extern "C" fn handle(raw: *mut ort::OrtSyncStreamImpl) -> *mut c_void {
             raw.cast()
@@ -2260,31 +2346,45 @@ mod tests {
             if FAIL_FLUSH.load(std::sync::atomic::Ordering::Relaxed) {
                 return status_error("fake flush could not prove completion");
             }
-            let pending = unsafe { (*raw.cast::<Stream>()).pending };
-            let scratch = unsafe { (*raw.cast::<Stream>()).scratch };
-            let producer = unsafe { (*raw.cast::<Stream>()).producer };
+            // SAFETY: this mock callback owns exclusive access to its stream.
+            let stream = unsafe { &mut *raw.cast::<Stream>() };
+            let producer = stream.producer;
             if !producer.is_null() {
                 if unsafe { *producer } != 42 {
                     return status_error("external producer was not retained through flush");
                 }
-                if pending[0].is_null() {
+                if stream.work.pending[0].is_null() && stream.queued.is_empty() {
                     return ptr::null_mut();
                 }
             }
-            if !unsafe { (*raw.cast::<Stream>()).rejected_before_scratch }
-                && (scratch.is_null() || unsafe { *scratch } != SCRATCH_MARKER)
+            for work in stream
+                .queued
+                .drain(..)
+                .chain([std::mem::take(&mut stream.work)])
             {
-                return status_error("fake compute scratch was not retained through flush");
-            }
-            if pending[0].is_null() {
-                return status_error("fake compute did not submit to this stream");
-            }
-            let recording = unsafe { (*raw.cast::<Stream>()).recording };
-            if recording.is_null() || unsafe { *recording } != STATE_MARKER {
-                return status_error("fake submitted graph state was not retained through flush");
-            }
-            for value in pending.into_iter().filter(|value| !value.is_null()) {
-                unsafe { *value += 1 };
+                if !work.rejected_before_scratch
+                    && (work.scratch.is_null() || unsafe { *work.scratch } != SCRATCH_MARKER)
+                {
+                    return status_error("fake compute scratch was not retained through flush");
+                }
+                if work.pending[0].is_null() {
+                    return status_error("fake compute did not submit to this stream");
+                }
+                if work.recording.is_null() || unsafe { *work.recording } != STATE_MARKER {
+                    return status_error(
+                        "fake submitted graph state was not retained through flush",
+                    );
+                }
+                for (index, value) in work.pending.into_iter().enumerate() {
+                    if !value.is_null() {
+                        unsafe {
+                            if !work.source.is_null() {
+                                *value = *work.source + index as u32 * 10;
+                            }
+                            *value += 1;
+                        };
+                    }
+                }
             }
             ptr::null_mut()
         }
@@ -2297,23 +2397,21 @@ mod tests {
             _: *const ort::OrtKeyValuePairs,
             out: *mut *mut ort::OrtSyncStreamImpl,
         ) -> ort::OrtStatusPtr {
-            unsafe {
-                *out = Box::into_raw(Box::new(Stream {
-                    api: ort::OrtSyncStreamImpl {
-                        ort_version_supported: ort::ORT_API_VERSION,
-                        GetHandle: Some(handle),
-                        Flush: Some(flush),
-                        Release: Some(release_stream),
-                        ..Default::default()
-                    },
-                    pending: [ptr::null_mut(); 2],
-                    scratch: ptr::null_mut(),
-                    producer: ptr::null_mut(),
-                    recording: ptr::null(),
-                    rejected_before_scratch: false,
-                }))
-                .cast();
-            }
+            let raw = Box::into_raw(Box::new(Stream {
+                api: ort::OrtSyncStreamImpl {
+                    ort_version_supported: ort::ORT_API_VERSION,
+                    GetHandle: Some(handle),
+                    Flush: Some(flush),
+                    Release: Some(release_stream),
+                    ..Default::default()
+                },
+                work: MockSubmission::default(),
+                queued: Vec::new(),
+                producer: ptr::null_mut(),
+            }))
+            .cast::<ort::OrtSyncStreamImpl>();
+            LAST_STREAM.with(|last| last.set(raw.addr()));
+            unsafe { *out = raw };
             ptr::null_mut()
         }
         unsafe extern "C" fn stream_aware(_: *const ort::OrtEpFactory) -> bool {
@@ -2330,6 +2428,7 @@ mod tests {
             std::sync::atomic::AtomicUsize::new(0);
         static DEVICE_ALLOCS: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
+        static COMPUTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         static FLUSHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         static FAIL_FLUSH: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
@@ -2390,6 +2489,9 @@ mod tests {
                     dst_data.cast::<u8>(),
                     source.byte_len(),
                 );
+                if streams.is_null() {
+                    LAST_SYNC_DESTINATION.with(|destination| destination.set(dst_data.addr()));
+                }
                 if !streams.is_null()
                     && source.tensor.dtype == ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
                 {
@@ -2445,6 +2547,7 @@ mod tests {
             state: *mut c_void,
             ctx: *mut ort::OrtKernelContext,
         ) -> ort::OrtStatusPtr {
+            COMPUTES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             run_reentry_hook();
             let api = unsafe { &*host::ort_api() };
             let (mut input, mut output, mut src, mut dst, mut stream) = (
@@ -2471,8 +2574,8 @@ mod tests {
                             "fake Device submission did not certify the exact stream",
                         );
                     }
-                    (*stream.cast::<Stream>()).recording = state.cast();
                 }
+                (*stream.cast::<Stream>()).start(state);
                 if matches!(
                     super::super::ffi_helpers::ort_value_from_ptr(input).storage,
                     HostOrtValueStorage::Resident(_) | HostOrtValueStorage::ExternalDevice { .. }
@@ -2484,15 +2587,19 @@ mod tests {
                     }
                     api.ReleaseStatus.unwrap()(status);
                 }
-                *dst.cast::<u32>() = *src.cast::<u32>();
-                (*stream.cast::<Stream>()).pending[0] = dst.cast();
+                (*stream.cast::<Stream>()).work.source = src.cast();
+                (*stream.cast::<Stream>()).work.pending[0] = dst.cast();
+                if info.addr() == 6 {
+                    // Scratch-free Compute used by the fixed-sequence fixture.
+                    (*stream.cast::<Stream>()).work.rejected_before_scratch = true;
+                    return ptr::null_mut();
+                }
                 let mut descriptor = ptr::null();
                 let status = api.GetTensorMemoryInfo.unwrap()(output, &mut descriptor);
                 if !status.is_null() {
                     return status;
                 }
                 let mut scratch = ptr::null_mut();
-                (*stream.cast::<Stream>()).rejected_before_scratch = false;
                 let status = api.KernelContext_GetScratchBuffer.unwrap()(
                     ctx,
                     descriptor,
@@ -2500,14 +2607,14 @@ mod tests {
                     &mut scratch,
                 );
                 if !status.is_null() {
-                    (*stream.cast::<Stream>()).rejected_before_scratch = true;
+                    (*stream.cast::<Stream>()).work.rejected_before_scratch = true;
                     return status;
                 }
                 if scratch.is_null() || scratch == dst {
                     return status_error("fake scratch must have distinct storage");
                 }
                 *scratch.cast::<u32>() = SCRATCH_MARKER;
-                (*stream.cast::<Stream>()).scratch = scratch.cast();
+                (*stream.cast::<Stream>()).work.scratch = scratch.cast();
                 if info.addr() == 5 {
                     // This fixture intentionally ignores the failure after
                     // the first successful workspace allocation.
@@ -2552,8 +2659,7 @@ mod tests {
                     if second_data == dst {
                         return status_error("fake outputs alias");
                     }
-                    *second_data.cast::<u32>() = *src.cast::<u32>() + 10;
-                    (*stream.cast::<Stream>()).pending[1] = second_data.cast();
+                    (*stream.cast::<Stream>()).work.pending[1] = second_data.cast();
                 }
             }
             ptr::null_mut()
@@ -2619,9 +2725,9 @@ mod tests {
                 }
                 let token = *seed_data.cast::<u32>();
                 *host_data.cast::<u32>() = token;
-                (*stream).recording = state.cast();
-                (*stream).pending = [host_data.cast(), ptr::null_mut()];
-                (*stream).rejected_before_scratch = token == 92;
+                (*stream).start(state);
+                (*stream).work.pending = [host_data.cast(), ptr::null_mut()];
+                (*stream).work.rejected_before_scratch = token == 92;
                 let scratch =
                     match super::super::device_submission::ReplayScratchAllocator::discover(
                         api, ctx,
@@ -2660,7 +2766,7 @@ mod tests {
                     Err(error) => return status_error(&error),
                 };
                 *first.cast::<u32>() = SCRATCH_MARKER;
-                (*stream).scratch = first.cast();
+                (*stream).work.scratch = first.cast();
                 if token == 99 {
                     return status_error("fake retained Compute failed after partial recording");
                 }
@@ -2790,9 +2896,9 @@ mod tests {
                 };
                 *y = 0;
                 let stream = stream.cast::<Stream>();
-                (*stream).pending = [y, ptr::null_mut()];
-                (*stream).recording = state.cast();
-                (*stream).rejected_before_scratch = true; // No scratch required by this recorder.
+                (*stream).start(state);
+                (*stream).work.pending = [y, ptr::null_mut()];
+                (*stream).work.rejected_before_scratch = true; // No scratch required by this recorder.
                 for operand in [sources[0], sources[1], sources[5]] {
                     let mut write = ptr::null_mut();
                     let status = api.GetTensorMutableData.unwrap()(operand.cast_mut(), &mut write);
@@ -2906,7 +3012,7 @@ mod tests {
                         shape: vec![1],
                         len: 4,
                     }],
-                    outputs: vec![spec; if mode == 0 { 1 } else { 2 }],
+                    outputs: vec![spec; if matches!(mode, 0 | 6) { 1 } else { 2 }],
                 })),
             })
         };
@@ -3103,7 +3209,10 @@ mod tests {
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
             assert_eq!(FLUSHES.load(Relaxed), flushes);
             assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies);
-            let error = stream.readback(&first).unwrap_err().to_string();
+            let error = stream
+                .with_readback(&first, |_| panic!("pending bytes escaped"))
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("PendingDispatch"), "{error}");
             let frees = DEVICE_FREES.load(Relaxed);
             let error = blocked_call.enqueue().err().unwrap().to_string();
@@ -3286,6 +3395,422 @@ mod tests {
                 .run(vec![PluginDeviceInput::Resident(&prepared)], None)
                 .is_err()
         );
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let token_of = |value: &PluginDeviceTensor| match &value.0.storage {
+                HostOrtValueStorage::Resident(buffer) => buffer.token,
+                _ => panic!("expected resident Device backing"),
+            };
+            let input_token = token_of(&prepared);
+            let stream = invocation.open_device_stream().unwrap();
+            let output = stream.allocate(4).unwrap();
+            let output_token = output.0.token;
+            let mut reader = invocation
+                .prepare_bound_dispatch(
+                    &stream,
+                    &[&prepared],
+                    &mut vec![output],
+                    &mut vec![stream.allocate(4).unwrap()],
+                    None,
+                )
+                .unwrap();
+            let allocations = DEVICE_ALLOCS.load(Relaxed);
+            let prepared = prepared.try_into_allocation().err().unwrap();
+            let pending = reader.enqueue().unwrap();
+            let prepared = prepared.try_into_allocation().err().unwrap();
+            assert_eq!(token_of(&prepared), input_token);
+            let mut completed = pending.finish_with_scratch().unwrap();
+            let mut input_loan = prepared.try_into_allocation().ok();
+            let error = other
+                .prepare_device_invocation(&resident_only[..1])
+                .unwrap()
+                .upload_input_into(0, &seed, &mut input_loan, None)
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("registered device allocator"));
+            assert_eq!(input_loan.as_ref().unwrap().0.token, input_token);
+            let input = invocation
+                .upload_input_into(0, &11_u32.to_ne_bytes(), &mut input_loan, None)
+                .unwrap();
+            assert!(input_loan.is_none());
+            assert_eq!(token_of(&input), input_token);
+            let output = completed
+                .outputs
+                .pop()
+                .unwrap()
+                .try_into_allocation()
+                .ok()
+                .unwrap();
+            let mut result = invocation
+                .prepare_bound_dispatch(
+                    &stream,
+                    &[&input],
+                    &mut vec![output],
+                    &mut completed.scratch,
+                    None,
+                )
+                .unwrap()
+                .enqueue()
+                .unwrap()
+                .finish()
+                .unwrap();
+            let result = result.pop().unwrap();
+            assert_eq!(token_of(&result), output_token);
+            let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            let word = stream
+                .with_readback(&result, |bytes| {
+                    u32::from_ne_bytes(bytes.try_into().unwrap())
+                })
+                .unwrap();
+            assert_eq!(word, 12);
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 1);
+            assert_eq!(stream.readback(&result).unwrap(), 12_u32.to_ne_bytes());
+            assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
+            let prepare = |stream: &PluginDeviceStream, input, scratch_bytes| {
+                invocation
+                    .prepare_bound_dispatch(
+                        stream,
+                        &[input],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        &mut vec![stream.allocate(scratch_bytes).unwrap()],
+                        None,
+                    )
+                    .unwrap()
+            };
+            let alternate_stream = invocation.open_device_stream().unwrap();
+            let mut calls = [
+                prepare(&stream, &first, 4),
+                prepare(&alternate_stream, &input, 4),
+            ];
+            let flushes = FLUSHES.load(Relaxed);
+            let computes = COMPUTES.load(Relaxed);
+            // SAFETY: the mock records all deferred work on the supplied stream.
+            let error = unsafe { stream.run_dispatches(&mut calls) }.err().unwrap();
+            assert!(error.to_string().contains("call 1 uses a different stream"));
+            assert_eq!(FLUSHES.load(Relaxed), flushes);
+            assert_eq!(COMPUTES.load(Relaxed), computes);
+            // Both preparations survive the preflight failure.
+            let [mut left, mut right] = calls;
+            left.enqueue().unwrap().finish().unwrap();
+            right.enqueue().unwrap().finish().unwrap();
+
+            let mut calls = [prepare(&stream, &first, 4), prepare(&stream, &input, 4)];
+            let allocations = DEVICE_ALLOCS.load(Relaxed);
+            let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            let flushes = FLUSHES.load(Relaxed);
+            let computes = COMPUTES.load(Relaxed);
+            let error = stream.run_certified_dispatches(&mut calls).err().unwrap();
+            assert!(error.to_string().contains("call 0 does not certify"));
+            assert_eq!(COMPUTES.load(Relaxed), computes);
+            assert_eq!(FLUSHES.load(Relaxed), flushes);
+            // SAFETY: the mock records all deferred work on the supplied stream.
+            let mut completed = unsafe { stream.run_dispatches(&mut calls) }
+                .unwrap()
+                .into_iter();
+            for expected in [44_u32, 12] {
+                let result = completed.next().unwrap();
+                let token = token_of(&result.outputs[0]);
+                // SAFETY: the mock token owns one initialized Host u32 after
+                // the stream fence. Production Device pointers are opaque.
+                assert_eq!(unsafe { *token.cast::<u32>() }, expected);
+                assert_eq!(result.scratch.len(), 1);
+            }
+            assert!(completed.next().is_none());
+            assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
+            assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies);
+
+            let prepare_consumer = |invocation: &super::super::PreparedDeviceInvocation| {
+                invocation
+                    .prepare_sequence_dispatch(
+                        &stream,
+                        &[DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        None,
+                    )
+                    .unwrap()
+            };
+            let mut consumer = prepare_consumer(&invocation);
+            let error = consumer.enqueue().err().unwrap();
+            assert!(error.to_string().contains("submit it with its producer"));
+            let mut linked = [consumer, prepare(&stream, &first, 4)];
+            let computes = COMPUTES.load(Relaxed);
+            let flushes = FLUSHES.load(Relaxed);
+            // SAFETY: the mock defers reading inputs and writing outputs until
+            // Flush, where it executes the queued work in submission order.
+            let error = unsafe { stream.run_dispatches(&mut linked) }.err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("select a strictly earlier producer")
+            );
+            assert_eq!(COMPUTES.load(Relaxed), computes);
+            assert_eq!(FLUSHES.load(Relaxed), flushes);
+
+            linked.swap(0, 1);
+            let allocations = DEVICE_ALLOCS.load(Relaxed);
+            let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            // SAFETY: the mock executes all queued reads and writes in order
+            // at Flush, including the consumer's read of the producer output.
+            let mut results = unsafe { stream.run_dispatches(&mut linked) }.unwrap();
+            assert_eq!(results.len(), 2);
+            for (result, expected) in results.iter().zip([44_u32, 45]) {
+                // SAFETY: the mock token owns one initialized Host u32 after Flush.
+                assert_eq!(
+                    unsafe { *token_of(&result.outputs[0]).cast::<u32>() },
+                    expected
+                );
+            }
+            assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
+            assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies);
+            let producer = results[0].outputs.pop().unwrap();
+            let token = token_of(&producer);
+            let reclaimed = producer
+                .try_into_allocation()
+                .unwrap_or_else(|_| panic!("the fence released the consumer's read-only loan"));
+            assert_eq!(reclaimed.0.token, token);
+
+            let mut different = shared(owner.clone(), 0);
+            let Some(DeviceContract::Static(partition)) =
+                &mut Arc::get_mut(&mut different).unwrap().device_contract
+            else {
+                panic!("expected a static mock partition");
+            };
+            partition.inputs[0].dtype = DataType::Int32;
+            let different = super::super::PluginCompiledKernel { shared: different }
+                .prepare_device_invocation(&resident_only[..1])
+                .unwrap();
+            let mut linked = [prepare(&stream, &first, 4), prepare_consumer(&different)];
+            let computes = COMPUTES.load(Relaxed);
+            let flushes = FLUSHES.load(Relaxed);
+            // SAFETY: the mock executes deferred work in stream submission order.
+            let error = unsafe { stream.run_dispatches(&mut linked) }.err().unwrap();
+            assert!(error.to_string().contains("call 1 input 0 expects Int32"));
+            assert_eq!(COMPUTES.load(Relaxed), computes);
+            assert_eq!(FLUSHES.load(Relaxed), flushes);
+
+            let incomplete = super::super::PluginCompiledKernel {
+                shared: shared(owner.clone(), 2),
+            }
+            .prepare_device_invocation(&resident_only)
+            .unwrap()
+            .prepare_bound_dispatch(
+                &stream,
+                &[&first],
+                &mut vec![stream.allocate(4).unwrap(), stream.allocate(4).unwrap()],
+                &mut vec![stream.allocate(4).unwrap()],
+                None,
+            )
+            .unwrap();
+            let mut linked = [incomplete, prepare_consumer(&invocation)];
+            let computes = COMPUTES.load(Relaxed);
+            let flushes = FLUSHES.load(Relaxed);
+            // SAFETY: the mock executes deferred work in stream submission order.
+            let error = unsafe { stream.run_dispatches(&mut linked) }.err().unwrap();
+            assert!(error.to_string().contains("did not acquire output 1"));
+            assert_eq!(COMPUTES.load(Relaxed), computes + 1);
+            assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
+
+            let mut calls = [
+                prepare(&stream, &first, 4),
+                prepare(&stream, &input, 3),
+                prepare(&stream, &first, 4),
+            ];
+            let computes = COMPUTES.load(Relaxed);
+            let flushes = FLUSHES.load(Relaxed);
+            let published = kernel.shared.calls.load(Relaxed);
+            // SAFETY: the mock records all deferred work on the supplied stream.
+            let error = unsafe { stream.run_dispatches(&mut calls) }.err().unwrap();
+            let error = error.to_string();
+            assert!(error.contains("sequence call 1 failed"));
+            assert!(error.contains("needs 4 bytes but has 3"));
+            assert_eq!(COMPUTES.load(Relaxed), computes + 2);
+            assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
+            assert_eq!(kernel.shared.calls.load(Relaxed), published);
+            assert_eq!(
+                *owner.device.as_ref().unwrap().transaction.lock().unwrap(),
+                DeviceTransaction::Idle
+            );
+        }
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let image = super::super::code::NativeCodeImage::current_process_with_extensions(
+                super::super::extensions::ResolvedPluginExtensions {
+                    capabilities: super::super::extensions::CAP_ORDERED_DEVICE_COMPUTE_V1,
+                    ordered_device_compute: Some(certify_mock_compute),
+                    ..Default::default()
+                },
+            );
+            let new_invocation = |factory, ep| {
+                let mut certified = runtime(factory, ep, boundary());
+                certified.lib = image.clone();
+                super::super::PluginCompiledKernel {
+                    shared: shared(Arc::new(certified), 6),
+                }
+                .prepare_device_invocation(&resident_only[..1])
+                .unwrap()
+            };
+            let invocation = new_invocation(&mut factory, &mut ep);
+            let stream = invocation.open_device_stream().unwrap();
+            assert!(!invocation.supports_ordered_dispatch_on(&stream));
+            let seed = invocation
+                .upload_input(0, &7_u32.to_ne_bytes(), None)
+                .unwrap();
+            let prepare = |seed: &PluginDeviceTensor, mut scratch| {
+                invocation
+                    .prepare_bound_dispatch(
+                        &stream,
+                        &[seed],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        &mut scratch,
+                        None,
+                    )
+                    .unwrap()
+            };
+            let mut calls = [
+                prepare(&seed, vec![]),
+                invocation
+                    .prepare_sequence_dispatch(
+                        &stream,
+                        &[DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        &mut vec![],
+                        None,
+                    )
+                    .unwrap(),
+                prepare(&seed, vec![]),
+            ];
+            let rejected = stream.prepare_fixed_sequence(&mut calls).err().unwrap();
+            assert!(rejected.to_string().contains("does not certify"));
+            CERTIFIED_STREAM.with(|expected| expected.set(LAST_STREAM.with(Cell::get)));
+            let mut scratch_bound = [prepare(&seed, vec![stream.allocate(4).unwrap()])];
+            let rejected = stream
+                .prepare_fixed_sequence(&mut scratch_bound)
+                .err()
+                .unwrap();
+            assert!(rejected.to_string().contains("no scratch loans"));
+            let mut fixed = stream.prepare_fixed_sequence(&mut calls).unwrap();
+            assert!(
+                fixed
+                    .with_readback(1, 0, |_| panic!("unpublished output"))
+                    .is_err()
+            );
+            let computes = COMPUTES.load(Relaxed);
+            let flushes = FLUSHES.load(Relaxed);
+            let allocations = DEVICE_ALLOCS.load(Relaxed);
+            let releases = STATE_RELEASES.load(Relaxed);
+            for _ in 0..2 {
+                fixed.run().unwrap();
+                assert_eq!(fixed.readback(0, 0).unwrap(), 8_u32.to_ne_bytes());
+                let word = fixed
+                    .with_readback(1, 0, |bytes| u32::from_ne_bytes(bytes.try_into().unwrap()))
+                    .unwrap();
+                assert_eq!(word, 9);
+            }
+            assert_eq!(COMPUTES.load(Relaxed), computes + 6);
+            assert_eq!(FLUSHES.load(Relaxed), flushes + 2);
+            assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
+            assert_eq!(STATE_RELEASES.load(Relaxed), releases);
+            assert!(!fixed.capture().unwrap());
+            assert_eq!(fixed.readback(2, 0).unwrap(), 8_u32.to_ne_bytes());
+            let pending = scratch_bound[0].enqueue().unwrap();
+            let busy = fixed.run().unwrap_err();
+            assert!(busy.to_string().contains("PendingDispatch"));
+            pending.finish().unwrap();
+            assert_eq!(fixed.readback(1, 0).unwrap(), 9_u32.to_ne_bytes());
+
+            let snapshot = fixed.readback(2, 0).unwrap();
+            let changed = 11_u32.to_ne_bytes();
+            let error = fixed.refill_input(1, 0, &changed).unwrap_err();
+            assert!(error.to_string().contains("is forwarded"));
+            let error = fixed.refill_input(0, 0, &changed).unwrap_err();
+            assert!(error.to_string().contains("still owned outside"));
+            let other_reader = prepare(&seed, vec![]);
+            let HostOrtValueStorage::Resident(buffer) = &seed.0.storage else {
+                panic!("expected resident input backing");
+            };
+            let input_address = buffer.token.addr();
+            drop(seed);
+            let error = fixed.refill_input(0, 0, &changed).unwrap_err();
+            assert!(error.to_string().contains("still owned outside"));
+            drop(other_reader);
+            let invalid = fixed.refill_input(0, 0, &changed[..2]).unwrap_err();
+            assert!(invalid.to_string().contains("requires 4 nonempty"));
+            assert_eq!(fixed.readback(2, 0).unwrap(), snapshot);
+            let allocations = DEVICE_ALLOCS.load(Relaxed);
+            let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            fixed.refill_input(0, 0, &changed).unwrap();
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 1);
+            assert_eq!(LAST_SYNC_DESTINATION.with(Cell::get), input_address);
+            assert!(fixed.readback(2, 0).is_err());
+            fixed.run().unwrap();
+            assert_eq!(fixed.readback(0, 0).unwrap(), 12_u32.to_ne_bytes());
+            assert_eq!(fixed.readback(1, 0).unwrap(), 13_u32.to_ne_bytes());
+            assert_eq!(fixed.readback(2, 0).unwrap(), 12_u32.to_ne_bytes());
+            assert_eq!(snapshot, 8_u32.to_ne_bytes());
+            assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
+            let releases = STATE_RELEASES.load(Relaxed);
+            drop(fixed);
+            assert_eq!(STATE_RELEASES.load(Relaxed), releases + 3);
+
+            let seed = invocation.upload_input(0, &changed, None).unwrap();
+            let mut failed = stream
+                .prepare_fixed_sequence(&mut [prepare(&seed, vec![])])
+                .unwrap();
+            let releases = STATE_RELEASES.load(Relaxed);
+            let frees = DEVICE_FREES.load(Relaxed);
+            FAIL_FLUSH.store(true, Relaxed);
+            let error = failed.run().unwrap_err();
+            FAIL_FLUSH.store(false, Relaxed);
+            assert!(error.to_string().contains("quarantined"));
+            assert!(failed.readback(0, 0).is_err());
+            assert!(
+                failed
+                    .run()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("no longer owns")
+            );
+            assert_eq!(STATE_RELEASES.load(Relaxed), releases);
+            assert_eq!(DEVICE_FREES.load(Relaxed), frees);
+
+            let next_invocation = new_invocation(&mut factory, &mut ep);
+            let next_stream = next_invocation.open_device_stream().unwrap();
+            CERTIFIED_STREAM.with(|expected| expected.set(LAST_STREAM.with(Cell::get)));
+            let next_seed = next_invocation.upload_input(0, &changed, None).unwrap();
+            let next_call = next_invocation
+                .prepare_bound_dispatch(
+                    &next_stream,
+                    &[&next_seed],
+                    &mut vec![next_stream.allocate(4).unwrap()],
+                    &mut vec![],
+                    None,
+                )
+                .unwrap();
+            let mut failed_refill = next_stream
+                .prepare_fixed_sequence(&mut [next_call])
+                .unwrap();
+            drop(next_seed);
+            let releases = STATE_RELEASES.load(Relaxed);
+            let frees = DEVICE_FREES.load(Relaxed);
+            FAIL_READBACK.store(true, Relaxed);
+            let error = failed_refill.refill_input(0, 0, &changed).unwrap_err();
+            FAIL_READBACK.store(false, Relaxed);
+            assert!(error.to_string().contains("quarantined"));
+            assert!(failed_refill.readback(0, 0).is_err());
+            assert!(
+                failed_refill
+                    .run()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("no longer owns")
+            );
+            assert_eq!(STATE_RELEASES.load(Relaxed), releases);
+            assert_eq!(DEVICE_FREES.load(Relaxed), frees);
+            CERTIFIED_STREAM.with(|expected| expected.set(0));
+        }
         let failed_runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
         let failed = super::super::PluginCompiledKernel {
             shared: shared(failed_runtime.clone(), 1),
@@ -3317,6 +3842,69 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
         );
+        let failed_upload = other
+            .prepare_device_invocation(&resident_only[..1])
+            .unwrap();
+        let failed_stream = failed_upload.open_device_stream().unwrap();
+        let mut loan = Some(failed_stream.allocate(4).unwrap());
+        let frees = DEVICE_FREES.load(std::sync::atomic::Ordering::Relaxed);
+        FAIL_READBACK.store(true, std::sync::atomic::Ordering::Relaxed);
+        let error = failed_upload
+            .upload_input_into(0, &seed, &mut loan, None)
+            .err()
+            .unwrap();
+        FAIL_READBACK.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(error.to_string().contains("fake readback failure"));
+        assert!(loan.is_none(), "failed transfer must retain the backing");
+        assert_eq!(
+            DEVICE_FREES.load(std::sync::atomic::Ordering::Relaxed),
+            frees
+        );
+        assert!(
+            failed_stream
+                .allocate(4)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Quarantined")
+        );
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
+            let kernel = super::super::PluginCompiledKernel {
+                shared: shared(runtime.clone(), 0),
+            };
+            let invocation = kernel
+                .prepare_device_invocation(&resident_only[..1])
+                .unwrap();
+            let stream = invocation.open_device_stream().unwrap();
+            let input = invocation.upload_input(0, &seed, None).unwrap();
+            let mut calls = [(); 2].map(|()| {
+                invocation
+                    .prepare_bound_dispatch(
+                        &stream,
+                        &[&input],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        None,
+                    )
+                    .unwrap()
+            });
+            let frees = DEVICE_FREES.load(Relaxed);
+            let releases = STATE_RELEASES.load(Relaxed);
+            FAIL_FLUSH.store(true, Relaxed);
+            // SAFETY: the mock records all deferred work on the supplied stream.
+            let error = unsafe { stream.run_dispatches(&mut calls) }.err().unwrap();
+            FAIL_FLUSH.store(false, Relaxed);
+            assert!(error.to_string().contains("withheld the output"));
+            assert_eq!(DEVICE_FREES.load(Relaxed), frees);
+            assert_eq!(STATE_RELEASES.load(Relaxed), releases);
+            assert_eq!(kernel.shared.calls.load(Relaxed), 0);
+            assert_eq!(
+                *runtime.device.as_ref().unwrap().transaction.lock().unwrap(),
+                DeviceTransaction::Quarantined
+            );
+        }
         for (mode, expected, transaction) in [
             (
                 2,
@@ -4352,8 +4940,9 @@ mod tests {
             let mut wrong = memory_info::identity(info).unwrap().0;
             wrong.id += 1;
             assert!(registered.resolve(Some(wrong)).is_none());
+            let lifetime = memory_info::lifetime(info);
             drop(registered);
-            assert!(memory_info::identity(info).is_none());
+            assert!(lifetime.upgrade().is_none());
         }
     }
 
@@ -4653,8 +5242,9 @@ mod tests {
         assert_eq!(registration.resolve(Some(actual)), Some(copied));
         actual.alignment = 32;
         assert!(registration.resolve(Some(actual)).is_none());
+        let lifetime = memory_info::lifetime(copied);
         drop(registration);
-        assert!(memory_info::identity(copied).is_none());
+        assert!(lifetime.upgrade().is_none());
         assert!(memory_info::identity(info).is_some());
         unsafe { memory_info::release(info) };
     }
@@ -4705,14 +5295,16 @@ mod tests {
             })
         });
         assert_ne!(copies[0], copies[1]);
+        let lifetimes = copies.map(memory_info::lifetime);
         unsafe { release_ep_device(handles[0]) };
-        assert!(memory_info::identity(copies[0]).is_none());
+        assert!(lifetimes[0].upgrade().is_none());
+        assert!(lifetimes[1].upgrade().is_some());
         assert_eq!(
             memory_info::identity(copies[1]),
             memory_info::identity(info)
         );
         drop(DISCOVERY.with_borrow_mut(Option::take));
-        assert!(memory_info::identity(copies[1]).is_none());
+        assert!(lifetimes[1].upgrade().is_none());
         assert!(memory_info::identity(info).is_some());
         unsafe { memory_info::release(info) };
     }

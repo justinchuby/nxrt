@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::Graph;
-use nxrt_loader::{AdmittedSafeTensors, WeightStore, bind_graph_keyed_weights};
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::{
     clip::{self, ClipDefinition, ClipModel, NormKind, NormWeights, VisionTask},
@@ -72,6 +72,7 @@ pub(super) fn square_patch_grid(
     image_size: &Size,
     patch_size: &Size,
     channels: Option<usize>,
+    positioned_prefix: usize,
 ) -> Result<(usize, usize, usize)> {
     let image = image_size.square(model, "image_size")?;
     let patch = patch_size.square(model, "patch_size")?;
@@ -79,9 +80,9 @@ pub(super) fn square_patch_grid(
         channels.unwrap_or(3) == 3 && image.is_multiple_of(patch),
         "{model} requires a square three-channel image divisible by the patch size; got image {image}, patch {patch}, channels {channels:?}"
     );
-    let positions = (image / patch).checked_pow(2).and_then(|n| n.checked_add(1))
+    let positions = (image / patch).checked_pow(2).and_then(|n| n.checked_add(positioned_prefix))
         .filter(|&n| i64::try_from(n).is_ok())
-        .with_context(|| format!("{model} patch grid and class token exceed ONNX Int64; restore the original image geometry"))?;
+        .with_context(|| format!("{model} patch grid and positioned prefix exceed ONNX Int64; restore the original image geometry"))?;
     Ok((image, patch, positions))
 }
 
@@ -302,11 +303,11 @@ fn import_vision(
             VisionGeometry::spatial(definition.build(options.graph_limits)?)
         }
     };
-    let (graph, weights) = bind_graph_keyed_weights(
-        graph,
-        &source.keyed_files(),
-        Some(admission),
-        &Default::default(),
+    let (graph, weights) = crate::bind_component(
+        "vision",
+        crate::ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
     )?;
-    Ok((geometry, graph, weights))
+    Ok((geometry, graph.into_parts().0, weights))
 }

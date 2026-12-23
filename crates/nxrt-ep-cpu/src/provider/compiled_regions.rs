@@ -10,10 +10,9 @@ use nxrt_ep_api::{
 };
 use nxrt_ir::{
     Graph, Node, NodeId, RUNTIME_DOMAIN, ValueId,
-    graph_rewrite::{InitializerResolver, OptimizerError, PassContext},
+    graph_rewrite::{OptimizerError, PassContext},
 };
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 
 const COMPILED_REGION: &str = "CompiledCpuRegion";
@@ -285,7 +284,7 @@ impl CpuExecutionProvider {
         if graph.nodes().is_empty() {
             return Ok(());
         }
-        let initializers = context.initializer_resolver().ok_or_else(|| {
+        context.initializer_resolver().ok_or_else(|| {
             decline("no initializer resolver was supplied; prepare the CPU candidate with its original model weights".into())
         })?;
         let cache = nxrt_ir::GraphViewCache::build(graph)
@@ -347,10 +346,10 @@ impl CpuExecutionProvider {
                     .compile_host_body(
                         graph,
                         &offer,
-                        initializers,
                         execution_resources,
                         storage,
-                        Some((context, scope)),
+                        context,
+                        Some(scope),
                     )
                     .map_err(|error| {
                         failure(
@@ -399,14 +398,19 @@ impl CpuExecutionProvider {
         &self,
         graph: &Graph,
         claim: &SourceRegionClaim,
-        initializers: &dyn InitializerResolver,
         execution_resources: Option<&Arc<ExecutionResources>>,
         output_storage: TensorBodyOutputStorage,
-        selection: Option<(&PassContext, GraphKernelScope)>,
+        context: &PassContext,
+        selection: Option<GraphKernelScope>,
     ) -> Result<(Node, Vec<ValueId>)> {
         let compiler = self.region_compiler()?;
         let leaf = self.compiler_leaf()?;
-        let scope = selection.map_or(GraphKernelScope::Unscoped, |(_, scope)| scope);
+        let initializers = context.initializer_resolver().ok_or_else(|| {
+            EpError::KernelFailed(
+                "selected CPU Host region requires an initializer resolver; supply its original model weights".into(),
+            )
+        })?;
+        let scope = selection.unwrap_or(GraphKernelScope::Unscoped);
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
             EpError::KernelFailed(format!(
                 "cannot compile the selected CPU region: {error}; provide a valid source graph"
@@ -478,14 +482,13 @@ impl CpuExecutionProvider {
             .copied()
             .filter(|id| !retained_set.contains(id))
             .collect();
-        let required_only = PassContext::new().with_required_only();
         let body = compiler.compile_host_region(
             TensorBodyRequest {
                 inputs: &runtime_inputs,
                 ..request
             },
             leaf,
-            selection.map_or(&required_only, |(context, _)| context),
+            context,
         )?;
         let kernel_owned = output_storage == TensorBodyOutputStorage::KernelOwned;
         if body.has_kernel_sized_outputs() != kernel_owned
@@ -571,20 +574,82 @@ impl CpuExecutionProvider {
 }
 
 impl HostRegionCompiler for CpuExecutionProvider {
+    fn required_host_work(
+        &self,
+        graph: &Graph,
+        claim: &SourceRegionClaim,
+    ) -> Result<Option<Arc<[nxrt_ep_api::KernelStructure]>>> {
+        let compiler = self.region_compiler()?;
+        let leaf = self.compiler_leaf()?;
+        let Some(lowered) = compiler.prepare_required_host_work(
+            TensorBodyRequest {
+                initializer_resolver: None,
+                execution_resources: None,
+                output_storage: TensorBodyOutputStorage::CallerProvided,
+                scope: GraphKernelScope::Unscoped,
+                graph,
+                nodes: &claim.node_ids,
+                inputs: &claim.input_values,
+                outputs: &claim.output_values,
+            },
+            leaf.as_ref(),
+        )?
+        else {
+            return Ok(None);
+        };
+        // Do not price only the outer nodes of a program with nested work.
+        if lowered.num_nodes() == 0
+            || !lowered.subgraphs().is_empty()
+            || !lowered.model_functions.is_empty()
+        {
+            return Ok(None);
+        }
+        let order = lowered.topological_order().map_err(|error| {
+            EpError::KernelFailed(format!(
+                "cannot report work for the prepared CPU Host region: {error}; select an acyclic region before pricing it"
+            ))
+        })?;
+        Ok(order
+            .into_iter()
+            .map(|id| {
+                let node = lowered.node(id);
+                // CPU scoped passes still run under required-only compilation.
+                // A body containing only Add and Relu cannot trigger their
+                // fusions; other bodies need a report from after those passes.
+                if node.has_runtime_artifact()
+                    || !node.is_default_domain()
+                    || !matches!(node.op_type.as_str(), "Add" | "Relu")
+                {
+                    return None;
+                }
+                let opset = lowered.effective_opset(node)?;
+                leaf.context
+                    .registry
+                    .lookup(&node.op_type, node.domain(), opset)?
+                    .lowered_host_work(&lowered, node)
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(Arc::from))
+    }
+
     fn compile_selected_host_region(
         &self,
         graph: &Graph,
         claim: &SourceRegionClaim,
-        initializers: &dyn InitializerResolver,
-        _model_path: Option<&Path>,
+        context: &PassContext,
         execution_resources: Option<&Arc<ExecutionResources>>,
     ) -> Result<Node> {
+        if context.requires_serializable_graph() {
+            return Err(EpError::KernelFailed(
+                "compiled CPU Host regions own in-process artifacts; export the portable source graph instead".into(),
+            ));
+        }
         self.compile_host_body(
             graph,
             claim,
-            initializers,
             execution_resources,
             TensorBodyOutputStorage::CallerProvided,
+            context,
             None,
         )
         .map(|(node, _)| node)

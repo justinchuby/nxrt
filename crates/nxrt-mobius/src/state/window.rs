@@ -64,8 +64,9 @@ impl GraphBuilder {
                 Some(initial),
             )
         };
+        let group = replacement(names.group);
         let edge = self.declare(
-            replacement(names.group),
+            group,
             [
                 port(
                     "overlap",
@@ -127,6 +128,21 @@ impl OpBuilder<'_> {
         let bounded = self.onnx("Less", &[(&retained).into(), Input::I64(width)], &[])?;
         let phase = self.onnx("Mod", &[(&safe_origin).into(), Input::I64(hop)], &[])?;
         let on_phase = self.onnx("Equal", &[(&phase).into(), Input::I64(0)], &[])?;
+        // A positive origin implies we emitted the previous frame. It
+        // ended at origin - hop + width, so the cursor must have reached
+        // that point. Compare the overlap to avoid adding to a large cursor.
+        let on_phase = if width > hop {
+            let first = self.onnx("Equal", &[(&safe_origin).into(), Input::I64(0)], &[])?;
+            let complete = self.onnx(
+                "GreaterOrEqual",
+                &[(&retained).into(), Input::I64(width - hop)],
+                &[],
+            )?;
+            let reachable = self.onnx("Or", &[(&first).into(), (&complete).into()], &[])?;
+            self.onnx("And", &[(&on_phase).into(), (&reachable).into()], &[])?
+        } else {
+            on_phase
+        };
         let drained = self.onnx("Equal", &[(&retained).into(), Input::I64(0)], &[])?;
         let correct_phase = select(self, ended, (&drained).into(), (&on_phase).into())?;
         let valid = self.onnx("And", &[(&ordered).into(), (&bounded).into()], &[])?;

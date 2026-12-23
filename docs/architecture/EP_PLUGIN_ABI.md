@@ -88,12 +88,23 @@ The handle belongs to the factory and exact capture generation that sealed
 it. Resetting that token revokes all its handles; a revoked handle reports
 zero segments and cannot replay a later capture in the same slot. Releasing
 the handle does not reset the installation. Keep the factory and loaded
-plugin alive until the release callback returns.
+plugin alive until the release callback returns. Reset all live installations
+for an owner before retiring that owner.
 
 For the synchronous CUDA plugin profile, the owning executable also retains
 its replay validation authority. Replay reports device validation flags
 before returning. If another validation submission is pending, replay
 refuses to launch rather than borrowing that submission's latch.
+
+The CUDA factory host can schedule independently retained executable segments
+with `replay_graph_sequence`. Each CUDA factory binds its captures to one
+immutable compute stream. Every handle must belong to that same factory;
+matching the device ordinal alone is insufficient. The host checks all
+handles and segment indices before launching and specifies their order. The
+backend still checks liveness at launch; the sequence is not transactional if a
+graph is retired concurrently or a launch fails. Callers serialize other work
+that touches the same bindings. Capture and resource ownership remain
+independent per graph owner.
 
 ### Runtime Discovery for First-Party CUDA Plugin (`NXRT_CUDA_EP_LIB`)
 
@@ -213,12 +224,57 @@ the actual scratch requests and keep the resulting loans. After fencing each
 subsequent dispatch, it can reuse those same loans without guessing scratch
 sizes from source operators. The observed workspace is not guaranteed for
 different geometry or value-dependent requests.
+The caller can also recover an output's original allocation after completion.
+Recovery fails without consuming the resident if a prepared or submitted
+reader still owns it. A completed input can likewise be reclaimed and
+refilled on the exact runtime without changing its Device address. Refill
+is a synchronous Host upload outside capture, not part of graph replay.
 Enqueue does not allocate Device backing, stage tensors, or flush the stream
 in the Native bridge; the caller explicitly finishes the submission before
 using any output. An undersized workspace fails rather than falling back to
 allocation. An abandoned submission or unproven fence quarantines the
-runtime and retains all in-flight owners. This is not capture admission or
-ordinary mixed-session scheduling.
+runtime and retains all in-flight owners. A caller that can certify same-stream
+ordering and independent in-flight lifetimes for its compiled kernels can
+submit prebound calls on the exact same stream with `run_dispatches`. A call
+can borrow an earlier output as immutable Device input within that sequence
+when the source and destination port metadata match exactly. The bridge
+enqueues in order and fences once. It stops before submitting a consumer if
+the producer fails or does not acquire all its outputs. No output is published
+unless the whole sequence succeeds. This is not capture admission or ordinary
+mixed-session scheduling.
+
+`run_certified_dispatches` admits the same sequence without a caller override.
+It uses the size-negotiated `CAP_ORDERED_DEVICE_COMPUTE_V1` callback from the
+pinned image to check every live `ComputeInfo` on the exact native stream.
+The host limits this route to prebound, static strict Device invocations.
+A missing or declined certificate leaves all preparations usable with
+individual fences. A certified call needs no host-provided Device scratch.
+The certificate does not promise that backend initialization never synchronizes.
+It is independent of Compile-batch ownership and capture support.
+
+`prepare_fixed_sequence` retains the same certified compiled states and Device
+bindings across fenced runs. The sequence exposes only owned Host snapshots
+of its outputs, so a later run can overwrite its private buffers at unchanged
+addresses. A submitted failure invalidates the plan; a missing completion
+fence quarantines the retained owners. The caller can refill resident inputs
+at the same address only after outside owners and prepared readers release
+them. A refill updates every in-sequence reader of that input and invalidates
+the prior outputs. A forwarded input is not refillable.
+
+An application can explicitly `capture()` a warmed fixed sequence if the
+pinned image advertises `CAP_BOUND_DEVICE_GRAPH_V1` and accepts every compiled
+call on that native stream. The CUDA pilot accepts the warmed direct unary
+path and returns a retained executable without installing a shared graph slot.
+The host owns the executable and all captured bindings together, fences each
+replay before publishing Host snapshots, and can refill inputs in place.
+Recording does not execute or publish outputs. A decline leaves ordinary runs
+available; an unproven failure quarantines the owners. This is not default
+mixed-session capture.
+
+`retire_capture` releases only that fixed sequence's fenced executable while
+retaining its bindings. The sequence then runs ordinarily and can be warmed
+again before recapture. Another sequence on the same stream keeps its
+independently owned executable.
 
 An explicitly trusted plugin that supports successive independent `Compile`
 calls on the same EP can compile selected disjoint regions into one Device
@@ -238,9 +294,43 @@ Device runtime can reuse a resident value without a copy. An execution lane
 keeps the Device stream across runs and budgets scratch for each dispatch
 because a static boundary does not by itself certify stable workspace requests.
 This path is not a change to automatic placement or capture policy.
+
+The opt-in `SelectedDeviceCover::build_automatic` entry point discovers Device
+offers first and asks the Host compiler to cover remaining source nodes.
+The Native governed plugin can report partial proposals on a query-only
+registration that refuses Compile; the ordinary ORT publication gate is
+unchanged. Proposals are checked as isolated regions on a strict execution
+registration. A bounded search tests uncovered source singletons for private
+opset rewrites and coalesces adjacent offers only if the resulting whole
+region is independently admitted.
+If there is no complete mixed cover, this entry point returns no plan so
+the caller can keep its existing whole-provider path.
 Referenced provider-owned initializers stay in the Compile projection, not in
 the invocation input list. Unused initializers are not projected or uploaded.
 The plugin still routes its internal kernel slots.
+
+Ordinary single-provider Native sessions use this search for governed static
+Device registrations explicitly certified with
+`CAP_INDEPENDENT_COMPUTE_INFOS_V1` from the exact pinned plugin image and
+configured with `PluginExecutionProvider::with_mixed_device_placement`.
+Older plugins stay exclusive. The setting supplies a per-region scratch
+allowance, not permission to fall back to an all-CPU graph. Without a
+complete mixed cover, ordinary strict selection still
+applies. The Host regions share the plugin's configured CPU context; a separate
+caller fallback or advanced resource configuration keeps the original path.
+The built-in governed CUDA selector requests this placement by default and
+uses the existing Device memory envelope as the maximum scratch allowance for
+one region. A plugin that does not advertise the guarantee remains strict. The
+session tries the ordinary whole-provider build first and searches the original
+source for a mixed cover only on a coverage decline, never after failed Compile.
+Built-in ROCm keeps its standard factory for the whole-provider attempt. On
+a coverage decline, a supporting image reports the selected ordinal's free
+physical memory through `CAP_PROBE_DEVICE_MEMORY_V1`; the same pinned image
+then uses a governed factory funded by that snapshot for the mixed retry.
+An older ROCm image without the probe keeps its original strict path.
+Heterogeneous placement must be enabled. Ordinary `run` opens its thread-local
+Device stream before any region executes; explicit execution lanes may retain a
+stream across calls. Neither path authorizes mixed device-graph capture.
 
 Strict Device shape planning can specialize `Reshape` and input-based
 `Squeeze`/`Unsqueeze` using bounded immutable owned rank-1 `Int64` operands in

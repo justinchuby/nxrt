@@ -137,7 +137,7 @@ fn prepare_variant(bytes: &[u8], kind: VisionKind, with_registers: bool) -> Resu
         "DINOv2 use_swiglu_ffn=true is unsupported; supply an original GELU MLP checkpoint"
     );
     let (image, patch, positions) =
-        square_patch_grid("DINOv2", &c.image_size, &c.patch_size, c.num_channels)?;
+        square_patch_grid("DINOv2", &c.image_size, &c.patch_size, c.num_channels, 1)?;
     let inner = c.hidden_size as f64 * c.mlp_ratio.unwrap_or(4.);
     ensure!(
         (1..=512).contains(&c.num_hidden_layers)

@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Define opt-in Rust state region probe, compile and synchronous dispatch contracts. Borrow store views for one invocation. Keep publication and concrete page ownership outside provider code.
 - Consume shared Rust wire types from nxrt-api. Keep official header comparison and ORT runtime loading out of the provider interface.
 - Define the no-op default of `ExecutionProvider::optimize_graph` and shared capability probes for converted nodes and placement. The host always calls the hook on the EP's private graph; the EP converts versions itself and runs its own rewrites within the caller’s optimization limit. Keep weight precomputation a separate opt-in and keep concrete optimizers and ONNX schema tooling out of the trait layer.
 - Core Execution Provider contract: `ExecutionProvider`, `Kernel`, `KernelFactory`, `TensorView`/`TensorMut`, workspace/resource traits, and inbound ORT EP C ABI bridge.

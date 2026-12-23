@@ -71,6 +71,7 @@ pub mod slice;
 pub mod sources;
 pub mod standard_activation;
 pub mod standard_math;
+pub mod state_region;
 pub mod tensor;
 pub use host_tensor_ref::HostTensorRef;
 pub mod weight;
@@ -112,6 +113,7 @@ pub use kernel::{
     WorkspaceLifetime, WorkspacePlanning, WorkspacePreparation, WorkspaceRequirement,
     WorkspaceTightFloor, WorkspaceView, structural_input_bytes,
 };
+pub use nxrt_cost_model::{KernelStructure, MemoryAccessPattern};
 pub use provider::{
     ArgmaxTieBreak, BoundBufferOwnership, BufferRetirement, CaptureRegionShapeStatus, DeviceBuffer,
     DeviceGraphExecutable, DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken,
@@ -176,6 +178,10 @@ mod error {
 
         #[error("kernel execution failed: {0}")]
         KernelFailed(String),
+
+        /// The source or discovered claim did not meet strict Device admission, before Compile.
+        #[error("{0}")]
+        DeviceClaimDeclined(String),
 
         /// Raw plugin Compute status, without inferring capacity or replay safety.
         #[error(

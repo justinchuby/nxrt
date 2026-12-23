@@ -4,17 +4,17 @@ use super::{
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
-    ImportOptions, ImportedEncoderCheckpoint, import_encoder_checkpoint,
-    import_masked_lm_checkpoint, import_sequence_classification_checkpoint,
-    import_token_classification_checkpoint,
+    ImportOptions, ImportedEncoderCheckpoint, import_albert_pretraining_checkpoint,
+    import_encoder_checkpoint, import_masked_lm_checkpoint,
+    import_sequence_classification_checkpoint, import_token_classification_checkpoint,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-const EMBED: usize = 3;
+pub(super) const EMBED: usize = 3;
 const PROJECTION: &str = "encoder.embedding_hidden_mapping_in";
 
-fn albert_weights() -> Weights {
+pub(super) fn albert_weights() -> Weights {
     let mut w = weights();
     for (name, tensor) in &mut w {
         if name.starts_with("embeddings.") {
@@ -88,7 +88,7 @@ fn config(class: &str, depth: usize, groups: usize, inner: usize) -> Value {
     })
 }
 
-fn reference_inputs(weights: &Weights, ids: &[i64], types: &[i64]) -> Vec<Vec<f32>> {
+pub(super) fn reference_inputs(weights: &Weights, ids: &[i64], types: &[i64]) -> Vec<Vec<f32>> {
     let row = |name: &str, i| &weights[name].values[i * EMBED..(i + 1) * EMBED];
     ids.iter()
         .enumerate()
@@ -109,7 +109,7 @@ fn reference_inputs(weights: &Weights, ids: &[i64], types: &[i64]) -> Vec<Vec<f3
         .collect()
 }
 
-fn check_native(
+pub(super) fn check_native(
     imported: &ImportedEncoderCheckpoint,
     ids: &[i64],
     types: &[i64],
@@ -145,7 +145,7 @@ fn check_native(
             ])
             .unwrap();
         let [output] = outputs.as_slice() else {
-            panic!("expected a single ALBERT output")
+            panic!("expected a single encoder output")
         };
         assert_eq!(output.shape, output_shape);
         let actual = output.to_vec_f32();
@@ -158,6 +158,164 @@ fn check_native(
             );
         }
     }
+}
+
+#[test]
+fn albert_pretraining_keeps_group_sharing_and_original_sentence_order_logits() {
+    let ids = [2, 1, 4, 3];
+    let types = [1, 0, 0, 1];
+    let keep = [1, 0, 1, 1];
+    let mut weights = albert_weights();
+    for (role, out, seed) in [("pooler", HIDDEN, 3), ("sop_classifier.classifier", 2, 9)] {
+        for (suffix, shape) in [("weight", vec![out, HIDDEN]), ("bias", vec![out])] {
+            let values = (0..shape.iter().product())
+                .map(|i| ((i * 13 + seed * 5) % 29) as f32 * 0.07 - 0.69)
+                .collect();
+            weights.insert(format!("{role}.{suffix}"), SourceTensor { shape, values });
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config("AlbertForPreTraining", 4, 2, 1);
+    cfg["num_labels"] = json!(2);
+    let source_key = |name: &str| {
+        if name.starts_with("sop_classifier.") {
+            name.to_owned()
+        } else {
+            source_name(name, 1)
+        }
+    };
+    write_mapped_checkpoint(root.path(), &weights, &cfg, |n| Some(source_key(n)), &[]);
+    let admission = Arc::new(Admission);
+    let pretrain = import_albert_pretraining_checkpoint(
+        root.path(),
+        admission.clone(),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let masked =
+        import_masked_lm_checkpoint(root.path(), admission.clone(), ImportOptions::default())
+            .unwrap_or_else(|e| panic!("{e:#}"));
+    let features = import_encoder_checkpoint(root.path(), admission, ImportOptions::default())
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(pretrain.model.output_name, "prediction_logits");
+    assert_eq!(pretrain.model.output_vocab, Some(VOCAB));
+    assert_eq!(pretrain.model.graph.opset_import(""), Some(29));
+    assert!(
+        pretrain
+            .model
+            .graph
+            .nodes()
+            .values()
+            .all(|n| n.is_default_domain())
+    );
+    assert!(
+        pretrain
+            .weights
+            .named_initializer("predictions.decoder.weight")
+            .is_none()
+    );
+    for (name, tensor) in &weights {
+        let name = source_key(name);
+        let bound = pretrain.weights.named_initializer(&name).unwrap();
+        assert_eq!(bound.weight().dims(), tensor.shape);
+        assert_eq!(
+            pretrain.weights.bytes(bound.weight()).unwrap(),
+            tensor
+                .values
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            pretrain
+                .weights
+                .external_mmap_provenance(bound.weight())
+                .is_some()
+        );
+        if name.starts_with("sop_classifier.") || name.starts_with("albert.pooler.") {
+            assert!(masked.weights.named_initializer(&name).is_none());
+            assert!(features.weights.named_initializer(&name).is_none());
+        }
+    }
+
+    let hidden = reference_blocks(
+        &weights,
+        reference_inputs(&weights, &ids, &types),
+        &keep,
+        EPSILON,
+        tanh_gelu,
+        [0, 0, 1, 1],
+    );
+    let prediction: Vec<_> = hidden
+        .iter()
+        .flat_map(|x| {
+            let transformed: Vec<_> = linear(&weights, "predictions.dense", x)
+                .into_iter()
+                .map(tanh_gelu)
+                .collect();
+            let x = norm(&weights, "predictions.LayerNorm", &transformed, EPSILON);
+            weights["embeddings.word_embeddings.weight"]
+                .values
+                .chunks_exact(EMBED)
+                .zip(&weights["predictions.bias"].values)
+                .map(|(row, bias)| row.iter().zip(&x).map(|(a, b)| a * b).sum::<f32>() + bias)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let pooled: Vec<_> = linear(&weights, "pooler", &hidden[0])
+        .into_iter()
+        .map(f32::tanh)
+        .collect();
+    let sop = linear(&weights, "sop_classifier.classifier", &pooled);
+    let shape = [1, ids.len()];
+    let input_ids = Tensor::from_i64(&shape, &ids).unwrap();
+    let token_types = Tensor::from_i64(&shape, &types).unwrap();
+    let attention_mask = Tensor::from_i64(&shape, &keep).unwrap();
+    for optimization in ["none", "all"] {
+        let mut session = InferenceSession::builder()
+            .model_graph(pretrain.model.graph.clone(), pretrain.weights.clone())
+            .device(DevicePreference::Cpu)
+            .option("optimization", optimization)
+            .build()
+            .unwrap();
+        assert!(
+            session
+                .outputs()
+                .iter()
+                .map(|p| p.name.as_str())
+                .eq(["prediction_logits", "sop_logits"])
+        );
+        let out = session
+            .run(&[
+                ("input_ids", &input_ids),
+                ("attention_mask", &attention_mask),
+                ("token_type_ids", &token_types),
+            ])
+            .unwrap();
+        assert_eq!(out.len(), 2);
+        for (output, expected, shape) in [
+            (&out[0], &prediction, &[1, ids.len(), VOCAB][..]),
+            (&out[1], &sop, &[1, 2][..]),
+        ] {
+            assert_eq!(output.shape, shape);
+            let actual = output.to_vec_f32();
+            assert_eq!(actual.len(), expected.len());
+            for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+                assert!(
+                    (a - b).abs() < 4e-4,
+                    "{optimization}[{i}]: Native={a} scalar={b}"
+                );
+            }
+        }
+    }
+    check_native(
+        &masked,
+        &ids,
+        &types,
+        &keep,
+        &[1, ids.len(), VOCAB],
+        &prediction,
+    );
 }
 
 #[test]

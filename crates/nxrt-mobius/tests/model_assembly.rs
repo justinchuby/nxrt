@@ -777,7 +777,34 @@ fn workflow_must_keep_authored_state_reuse_and_capabilities() {
             .unwrap()
             .finish()
     };
-    assemble(metadata.clone()).unwrap();
+    let serialized = serde_json::to_vec(&metadata).unwrap();
+    let reopened = assemble(serde_json::from_slice(&serialized).unwrap()).unwrap();
+    let workflow = &reopened
+        .metadata()
+        .unwrap()
+        .pipeline
+        .as_ref()
+        .unwrap()
+        .workflow;
+    assert_eq!(
+        workflow.serving.as_ref().unwrap().state_service.groups[&authored.name],
+        group
+    );
+    // Recurrent state is described by actual ports, recurrence and update. An
+    // operator tag cannot stand in for a compatible tensor on the feedback edge.
+    let mut candidate = metadata.clone();
+    candidate
+        .pipeline
+        .as_mut()
+        .unwrap()
+        .workflow
+        .state
+        .get_mut("matrix")
+        .unwrap()
+        .contract
+        .dtype = "uint32".into();
+    let error = assemble(candidate).err().expect("state dtype changed");
+    assert!(error.to_string().contains("matrix"), "{error}");
 
     let mut publish_reuse = group.clone();
     publish_reuse.reuse.prefix_reusable = true;
@@ -786,6 +813,36 @@ fn workflow_must_keep_authored_state_reuse_and_capabilities() {
     let mut disable_fork = group;
     disable_fork.capabilities.fork = false;
     for modified in [publish_reuse, publish_rollback, disable_fork] {
+        let mut parallel = metadata.clone();
+        let pipeline = parallel.pipeline.as_mut().unwrap();
+        let mut other = pipeline.workflow.clone();
+        other.components = Default::default();
+        pipeline.additional_workflows.insert("other".into(), other);
+        assemble(parallel.clone()).unwrap();
+        let other = parallel
+            .pipeline
+            .as_mut()
+            .unwrap()
+            .additional_workflows
+            .get_mut("other")
+            .unwrap();
+        *other
+            .serving
+            .as_mut()
+            .unwrap()
+            .state_service
+            .groups
+            .get_mut(&authored.name)
+            .unwrap() = modified.clone();
+        let err = assemble(parallel)
+            .err()
+            .expect("additional workflow changed authored contract");
+        assert!(
+            err.to_string().contains("other")
+                && err.to_string().contains("must publish authored reuse"),
+            "{err}"
+        );
+
         let mut candidate = metadata.clone();
         let groups = &mut candidate
             .pipeline
@@ -808,4 +865,16 @@ fn workflow_must_keep_authored_state_reuse_and_capabilities() {
             "{err}"
         );
     }
+}
+
+#[test]
+fn weight_binding_preserves_authored_identity_and_rejects_changed_ports() {
+    let component = stateless_linear::component(true);
+    let err = component
+        .bind_weights(|_| {
+            Ok::<_, nxrt_mobius::MobiusError>((passthrough(3), Arc::new(WeightStore::new())))
+        })
+        .err()
+        .expect("loader substituted an unrelated graph");
+    assert!(err.to_string().contains("public ports"), "{err}");
 }

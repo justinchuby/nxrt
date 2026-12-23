@@ -1813,6 +1813,26 @@ pub trait Kernel: Send + KernelType {
         true
     }
 
+    /// Certify that prebound Device execution can be queued on this exact
+    /// native stream with no intervening fence. Reads of forwarded operands
+    /// must follow their queued producers, and private backing must outlive
+    /// all uses, including on an error path. This is not capture admission.
+    fn orders_device_dispatch_on(&self, _native_stream: std::num::NonZeroUsize) -> bool {
+        false
+    }
+
+    /// Certify capture of the warmed, prebound Device call. All address-bearing
+    /// resources must be owned by its bindings or retained by this compiled
+    /// kernel and provider. Do not opt in for a cold kernel or a call that can
+    /// allocate, synchronize, or change residency during capture.
+    fn supports_fixed_device_graph(&self) -> bool {
+        false
+    }
+
+    /// Opt in to warming for fixed Device graph capture after the adapter
+    /// has proved this compiled call's boundary shapes cannot grow.
+    fn enable_fixed_device_graph(&mut self) {}
+
     /// Output slots describe the views this kernel receives, after any graph
     /// lowering, and preserve positions marked absent by that caller. Unknown geometry must
     /// remain Unresolved. Return Deferred when values or storage origins are

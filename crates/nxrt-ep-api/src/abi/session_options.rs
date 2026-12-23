@@ -26,6 +26,8 @@ const PRE_FACTORY_PREFIX: &str = "nxrt.pre_factory.";
 pub const STAGED_DEVICE_PARTITIONS: &CStr = c"nxrt.internal.staged_device_partitions";
 /// Host-owned CreateEp marker: nxrt compiles claims and has no ORT dispatcher registry.
 pub const NATIVE_COMPILE_ONLY: &CStr = c"nxrt.internal.native_compile_only";
+/// Host-owned CreateEp marker: capability proposals only; Compile is forbidden.
+pub const DEVICE_REGION_PROPOSALS_ONLY: &CStr = c"nxrt.internal.device_region_proposals_only";
 
 impl std::fmt::Debug for PluginSessionOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -348,7 +350,11 @@ mod tests {
 
     #[test]
     fn only_the_native_profile_controls_internal_markers() {
-        for key in [STAGED_DEVICE_PARTITIONS, NATIVE_COMPILE_ONLY] {
+        for key in [
+            STAGED_DEVICE_PARTITIONS,
+            NATIVE_COMPILE_ONLY,
+            DEVICE_REGION_PROPOSALS_ONLY,
+        ] {
             let supplied =
                 PluginSessionOptions::new([(key.to_str().unwrap().into(), "malformed".into())])
                     .unwrap();

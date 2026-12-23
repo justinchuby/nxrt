@@ -2,6 +2,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
+use nxrt_ep_api::DeviceGraphExecutable;
 use nxrt_ep_api::abi::PluginPartitionArtifact;
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{DataType, DeviceType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
@@ -15,6 +16,8 @@ use nxrt_session::{
 mod half_tree;
 #[path = "support/legacy_ml_classifier.rs"]
 mod legacy_ml_classifier;
+#[path = "support/mixed_device_cover.rs"]
+mod mixed_device_cover;
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_EP_LIB"]
@@ -85,6 +88,113 @@ fn cuda_factory_sealed_executable_replays_exact_segments() -> Result<(), Box<dyn
     assert_eq!(actual, input);
     assert!(factory.reset_owned_device_graph(replacement)?);
     factory.retire_owned_device_graphs(owner)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_EP_LIB"]
+fn cuda_factory_replays_independent_graph_owners_in_host_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::{DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken};
+    use nxrt_session::plugin_interop::cuda::{
+        CudaPluginBuffer, CudaPluginFactoryHandle, CudaPluginGraphExecutable,
+    };
+
+    fn capture_copy(
+        factory: &CudaPluginFactoryHandle,
+        owner: DeviceGraphOwner,
+        source: &CudaPluginBuffer,
+        output: &mut CudaPluginBuffer,
+    ) -> nxrt_ep_api::Result<(DeviceGraphToken, Arc<CudaPluginGraphExecutable>)> {
+        let token =
+            factory.begin_owned_device_graph_capture(owner, DeviceGraphSlot::Primary, None)?;
+        factory.copy_device_to_device(source, 0, output, 0, 8)?;
+        factory.end_owned_device_graph_capture(token)?;
+        Ok((
+            token,
+            factory
+                .retain_owned_device_graph_executable(token)?
+                .expect("CUDA executable tail"),
+        ))
+    }
+
+    let factory = CudaPluginFactoryHandle::open(0, None, None)?;
+    let producer = DeviceGraphOwner::new();
+    let consumer = DeviceGraphOwner::new();
+    let input = [2, 4, 6, 8, 10, 12, 14, 16];
+    let sentinel = [0x5a; 8];
+    let mut source = factory.allocate(8, 16)?;
+    let mut edge = factory.allocate(8, 16)?;
+    let mut output = factory.allocate(8, 16)?;
+    factory.copy_from_host(&input, &mut source)?;
+    let (producer_token, first) = capture_copy(&factory, producer, &source, &mut edge)?;
+    let (consumer_token, second) = capture_copy(&factory, consumer, &edge, &mut output)?;
+
+    let foreign_factory = CudaPluginFactoryHandle::open(0, None, None)?;
+    let mut foreign_source = foreign_factory.allocate(8, 16)?;
+    let mut foreign_output = foreign_factory.allocate(8, 16)?;
+    foreign_factory.copy_from_host(&input, &mut foreign_source)?;
+    let foreign_owner = DeviceGraphOwner::new();
+    let (foreign_token, foreign) = capture_copy(
+        &foreign_factory,
+        foreign_owner,
+        &foreign_source,
+        &mut foreign_output,
+    )?;
+
+    let mut actual = [0; 8];
+    for (invalid, message) in [
+        ((second.as_ref(), 1), "selects segment 1"),
+        ((foreign.as_ref(), 0), "belongs to another factory"),
+    ] {
+        factory.copy_from_host(&sentinel, &mut edge)?;
+        let error = factory
+            .replay_graph_sequence(&[(first.as_ref(), 0), invalid])
+            .unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+        factory.copy_to_host(&edge, &mut actual)?;
+        assert_eq!(
+            actual, sentinel,
+            "preflight must not launch the valid prefix"
+        );
+    }
+
+    factory.replay_graph_sequence(&[(second.as_ref(), 0), (first.as_ref(), 0)])?;
+    factory.copy_to_host(&output, &mut actual)?;
+    assert_eq!(
+        actual, sentinel,
+        "the host's order controls the data dependency"
+    );
+    factory.copy_from_host(&sentinel, &mut edge)?;
+    factory
+        .clone()
+        .replay_graph_sequence(&[(first.as_ref(), 0), (second.as_ref(), 0)])?;
+    factory.copy_to_host(&output, &mut actual)?;
+    assert_eq!(actual, input);
+
+    assert!(factory.reset_owned_device_graph(producer_token)?);
+    factory.retire_owned_device_graphs(producer)?;
+    assert!(!first.is_live());
+    assert!(second.is_live());
+    factory.copy_from_host(&sentinel, &mut output)?;
+    let error = factory
+        .replay_graph_sequence(&[(second.as_ref(), 0), (first.as_ref(), 0)])
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no longer has a live installation"),
+        "{error}"
+    );
+    factory.copy_to_host(&output, &mut actual)?;
+    assert_eq!(actual, sentinel);
+    factory.replay_graph_sequence(&[(second.as_ref(), 0)])?;
+    factory.copy_to_host(&output, &mut actual)?;
+    assert_eq!(actual, input);
+    assert!(factory.reset_owned_device_graph(consumer_token)?);
+    factory.retire_owned_device_graphs(consumer)?;
+    assert!(foreign_factory.reset_owned_device_graph(foreign_token)?);
+    foreign_factory.retire_owned_device_graphs(foreign_owner)?;
     Ok(())
 }
 
@@ -1578,6 +1688,123 @@ fn explicit_cuda_device_preferences_use_the_configured_plugin()
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires device 0 and the configured CUDA cdylib discoverable by ordinary Session selection"]
+fn built_in_cuda_selects_a_complete_mixed_region_cover() -> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 11);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let expanded = graph.create_named_value("expanded", DataType::Float32, static_shape([1, 2]));
+    let magnitudes =
+        graph.create_named_value("magnitudes", DataType::Float32, static_shape([1, 2]));
+    let wide = graph.create_named_value("wide", DataType::Float64, static_shape([1, 2]));
+    let wide_root = graph.create_named_value("wide_root", DataType::Float64, static_shape([1, 2]));
+    let root = graph.create_named_value("root", DataType::Float32, static_shape([1, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y, root]);
+    let mut unsqueeze = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
+    unsqueeze
+        .attributes
+        .insert("axes".into(), nxrt_ir::Attribute::Ints(vec![0]));
+    graph.insert_node(unsqueeze);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Abs",
+        vec![Some(expanded)],
+        vec![magnitudes],
+    ));
+    let cast = |input, output, dtype: DataType| {
+        let mut node = Node::new(NodeId(0), "Cast", vec![Some(input)], vec![output]);
+        node.attributes.insert(
+            "to".into(),
+            nxrt_ir::Attribute::Int(i64::from(dtype.to_onnx())),
+        );
+        node
+    };
+    graph.insert_node(cast(magnitudes, wide, DataType::Float64));
+    // Float64 Sqrt is supported by CPU, not the strict CUDA plugin.
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Sqrt",
+        vec![Some(wide)],
+        vec![wide_root],
+    ));
+    graph.insert_node(cast(wide_root, root, DataType::Float32));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Sub",
+        vec![Some(magnitudes), Some(root)],
+        vec![y],
+    ));
+
+    let builder = || {
+        InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .device(explicit_cuda_preference())
+    };
+    let assert_strict_decline = |result| {
+        assert!(matches!(
+            result,
+            Err(nxrt_session::SessionError::Optimize(
+                nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { reason, .. }
+            )) if reason.contains("strict Device requires one complete claim")
+        ));
+    };
+    assert_strict_decline(
+        builder()
+            .runtime_policy(nxrt_session::SessionRuntimePolicy::default().with_require_cuda(true))
+            .build(),
+    );
+    let session = builder().build();
+    if std::env::var_os("NXRT_HETERO").is_some_and(|value| {
+        !value.to_str().is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on"
+            )
+        })
+    }) {
+        assert_strict_decline(session);
+        return Ok(());
+    }
+
+    let mut session = session?;
+    let report = session
+        .heterogeneous_placement_report()
+        .expect("built-in CUDA should select the mixed cover without a plugin-specific setting");
+    assert!(report.contains("2 cross-provider transfer(s)"), "{report}");
+    assert!(report.contains("Sqrt"), "{report}");
+    assert_eq!(session.graph().opset_import(""), Some(11));
+    assert!(matches!(
+        session.enable_verify_sibling(),
+        Err(nxrt_session::SessionError::HeterogeneousExecutionUnsupported { .. })
+    ));
+    assert!(matches!(
+        session.allocate_device_binding_fixed_strides(
+            "",
+            "y",
+            DataType::Float32,
+            vec![1, 2],
+            vec![1, 2],
+        ),
+        Err(nxrt_session::SessionError::HeterogeneousExecutionUnsupported { .. })
+    ));
+    for (input, expected, root) in [
+        ([-1., 4.], [0., 2.], [1., 2.]),
+        ([9., -1.], [6., 0.], [3., 1.]),
+    ] {
+        let x = Tensor::from_f32(&[2], &input)?;
+        let output = session.run(&[("x", &x)])?;
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0].shape, [1, 2]);
+        assert_eq!(output[0].to_vec_f32(), expected);
+        assert_eq!(output[1].to_vec_f32(), root);
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std::error::Error>> {
@@ -1637,9 +1864,94 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+#[cfg(feature = "cuda")]
+fn built_in_cuda_batches_only_liveness_safe_device_pairs() -> Result<(), Box<dyn std::error::Error>>
+{
+    for shared_input in [true, false] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+        let second_input = if shared_input {
+            x
+        } else {
+            graph.create_named_value("other", DataType::Float32, static_shape([2]))
+        };
+        let wide = graph.create_named_value("wide", DataType::Float64, static_shape([2]));
+        let sigmoid = graph.create_named_value("sigmoid", DataType::Float32, static_shape([2]));
+        let relu = graph.create_named_value("relu", DataType::Float32, static_shape([2]));
+        let root = graph.create_named_value("root", DataType::Float64, static_shape([2]));
+        graph.add_input(x);
+        if !shared_input {
+            graph.add_input(second_input);
+        }
+        graph.add_input(wide);
+        graph.set_outputs(vec![sigmoid, relu, root]);
+        for (op, input, output) in [
+            ("Sigmoid", x, sigmoid),
+            ("Relu", second_input, relu),
+            ("Sqrt", wide, root),
+        ] {
+            graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]));
+        }
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .device(explicit_cuda_preference())
+            .build()?;
+        let report = session
+            .heterogeneous_placement_report()
+            .expect("mixed CUDA and CPU cover")
+            .to_owned();
+        assert!(report.contains("3 partition(s)"), "{report}");
+        assert!(report.contains("ai.onnx::Sqrt"), "{report}");
+        let x = Tensor::from_f32(&[2], &[-1., 1.])?;
+        let other = Tensor::from_f32(&[2], &[2., -3.])?;
+        let wide = Tensor::from_raw(
+            DataType::Float64,
+            vec![2],
+            &[4_f64, 9.].map(f64::to_ne_bytes).concat(),
+        )?;
+        let mut inputs = vec![("x", &x), ("wide", &wide)];
+        if !shared_input {
+            inputs.push(("other", &other));
+        }
+        let (trace, events) = nxrt_tracer::TraceContext::in_memory();
+        trace.set_enabled(true);
+        for _ in 0..2 {
+            let _span = trace.span("test.mixed_cuda", "test");
+            let outputs = session.run(&inputs)?;
+            let expected = [-1_f32, 1.].map(|x| 1. / (1. + (-x).exp()));
+            for (actual, expected) in outputs[0].to_vec_f32().into_iter().zip(expected) {
+                assert!((actual - expected).abs() <= 2e-6, "{actual} != {expected}");
+            }
+            assert_eq!(
+                outputs[1].to_vec_f32(),
+                if shared_input { [0., 1.] } else { [2., 0.] }
+            );
+            assert_eq!(
+                outputs[2].as_bytes(),
+                [2_f64, 3.].map(f64::to_ne_bytes).concat()
+            );
+        }
+        assert_eq!(
+            events
+                .events()
+                .iter()
+                .filter(|event| event.name == "session.device_pair")
+                .count(),
+            if shared_input { 2 } else { 0 },
+            "{report}, shared_input={shared_input}",
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_selected_regions_share_one_device_runtime()
 -> Result<(), Box<dyn std::error::Error>> {
-    use nxrt_ep_api::abi::{PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation};
+    use nxrt_ep_api::abi::{
+        DeviceDispatchInput, PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation,
+    };
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::LeaseLedger;
     use nxrt_session::plugin_interop::StrictDeviceRegionOffer;
@@ -1693,10 +2005,6 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
     assert_eq!(offers[1].runtime_inputs(), [a, root]);
     assert!(offers[1].claim().input_values.contains(&scale));
     assert_eq!(offers[1].claim().output_values, [y]);
-    let device_members: Vec<_> = offers
-        .iter()
-        .map(|offer| offer.claim().node_ids.clone())
-        .collect();
     assert_eq!(ledger.used(Tier::Device), 0);
     // SAFETY: this test loads the first-party CUDA cdylib built from this
     // checkout; each compile on one factory owns distinct ComputeInfo and weights.
@@ -1707,6 +2015,8 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
     let first = first.prepare_device_invocation(&[PluginOutputDisposition::Resident])?;
     let second = second.prepare_device_invocation(&[PluginOutputDisposition::Resident])?;
     let stream = first.open_device_stream()?;
+    assert!(!first.supports_ordered_dispatch_on(&stream));
+    assert!(!second.supports_ordered_dispatch_on(&stream));
     let run = |invocation: &PreparedDeviceInvocation, inputs: &[&PluginDeviceTensor]| {
         let mut output = vec![stream.allocate(8)?];
         let mut warmed = invocation
@@ -1719,11 +2029,17 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
         let cold = stream.readback(&warmed.outputs[0])?;
         let sizes: Vec<_> = warmed.scratch.iter().map(|loan| loan.byte_len()).collect();
         for _ in 0..2 {
+            let output = warmed
+                .outputs
+                .pop()
+                .expect("one completed output")
+                .try_into_allocation()
+                .unwrap_or_else(|_| panic!("the fenced output has no outstanding readers"));
             warmed = invocation
                 .prepare_bound_dispatch(
                     &stream,
                     inputs,
-                    &mut vec![stream.allocate(8)?],
+                    &mut vec![output],
                     &mut warmed.scratch,
                     None,
                 )?
@@ -1739,79 +2055,208 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
             );
         }
         assert_eq!(stream.readback(&warmed.outputs[0])?, cold);
-        Ok::<_, nxrt_ep_api::EpError>(warmed.outputs.pop().expect("one completed output"))
+        Ok::<_, nxrt_ep_api::EpError>(warmed)
     };
-    let before = first.upload_input(
+    let before = first.upload_input(0, &[0; 8], None)?;
+    let mut input_loan = Some(
+        before
+            .try_into_allocation()
+            .unwrap_or_else(|_| panic!("the untouched input has no outstanding readers")),
+    );
+    let before = first.upload_input_into(
         0,
         &[-4_f32, 4.]
             .into_iter()
             .flat_map(f32::to_ne_bytes)
             .collect::<Vec<_>>(),
+        &mut input_loan,
         None,
     )?;
-    let device_a = run(&first, &[&before])?;
-    let host_a = Tensor::from_raw(DataType::Float32, vec![1, 2], &stream.readback(&device_a)?)?;
+    let mut warm_a = run(&first, &[&before])?;
+    let device_a = &warm_a.outputs[0];
+    let host_a = Tensor::from_raw(DataType::Float32, vec![1, 2], &stream.readback(device_a)?)?;
     assert_eq!(host_a.to_vec_f32(), [0., 4.]);
     let mut cpu = InferenceSession::from_graph(source.isolate_region(&retained, &[a], &[root])?)?;
     let host_root = cpu.run(&[("a", &host_a)])?;
     let device_root = second.upload_input(1, host_root[0].as_bytes(), None)?;
-    let device_y = run(&second, &[&device_a, &device_root])?;
-    let actual = Tensor::from_raw(DataType::Float32, vec![1, 2], &stream.readback(&device_y)?)?;
+    let mut warm_y = run(&second, &[device_a, &device_root])?;
+    let actual = Tensor::from_raw(
+        DataType::Float32,
+        vec![1, 2],
+        &stream.readback(&warm_y.outputs[0])?,
+    )?;
     assert_eq!(actual.to_vec_f32(), [0., 4.]);
 
-    // The Host output must retain its authoritative Host storage without
-    // retaining the upload made for the second Device region.
-    source.set_outputs(vec![y, root]);
-    let limits = nxrt_loader::OnnxLoadLimits::default();
-    let host = Arc::new(
-        CpuExecutionProvider::initialized_with_resources(Default::default())?
-            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
-                weights.clone(),
-                limits,
-            ))),
-    );
-    let already_device: Vec<_> = device_members.iter().map(Vec::as_slice).collect();
-    let host_offers = nxrt_ep_api::SourceRegionClaim::query_with_retained_regions(
-        host.as_ref(),
-        &source,
-        &resolver,
-        None,
-        &already_device,
-    )?;
-    assert_eq!(host_offers.len(), 1);
-    assert_eq!(host_offers[0].node_ids, retained);
-    // SAFETY: this test uses the same first-party CUDA provider and library
-    // whose separate live ComputeInfos were exercised above.
-    let mut cover = unsafe {
-        nxrt_session::hetero::SelectedDeviceCover::build(
-            &source,
-            &weights,
-            host,
-            host_offers,
-            provider,
-            64 << 10,
-            &limits,
-        )
-    }?;
-    assert_eq!(cover.plan().partitions.len(), 3);
-    assert_eq!(cover.plan().transfers.len(), 2);
-    assert!(cover.plan().transfers.iter().any(|edge| edge.value == a
-        && edge.from.device_type == DeviceType::Cuda
-        && edge.to.device_type == DeviceType::Cpu));
-    assert!(cover.plan().transfers.iter().any(|edge| edge.value == root
-        && edge.from.device_type == DeviceType::Cpu
-        && edge.to.device_type == DeviceType::Cuda));
-    let mut lane = cover.execution_lane()?;
-    for (input, expected, host_root) in [
-        ([-4., 4.], [0., 4.], [0., 2.]),
-        ([9., -2.], [18., 0.], [3., 0.]),
-    ] {
-        let input = Tensor::from_f32(&[2], &input)?;
-        let outputs = lane.run(&[("x", &input)])?;
-        assert_eq!(outputs[0].to_vec_f32(), expected);
-        assert_eq!(outputs[1].to_vec_f32(), host_root);
+    let alternate = first.upload_input(0, &[3_f32, -1.].map(f32::to_ne_bytes).concat(), None)?;
+    let recycled = warm_y
+        .outputs
+        .pop()
+        .unwrap()
+        .try_into_allocation()
+        .unwrap_or_else(|_| panic!("the fenced output has no outstanding readers"));
+    let mut calls = [
+        first.prepare_bound_dispatch(
+            &stream,
+            &[&alternate],
+            &mut vec![stream.allocate(8)?],
+            &mut warm_a.scratch,
+            None,
+        )?,
+        second.prepare_sequence_dispatch(
+            &stream,
+            &[
+                DeviceDispatchInput::EarlierOutput { call: 0, output: 0 },
+                DeviceDispatchInput::Resident(&device_root),
+            ],
+            &mut vec![recycled],
+            &mut warm_y.scratch,
+            None,
+        )?,
+    ];
+    // SAFETY: both first-party kernels enqueue on this CUDA stream with
+    // separate ComputeInfo, state, outputs and scratch. The second kernel's
+    // read of the forwarded output follows the first kernel's queued write.
+    let completed = unsafe { stream.run_dispatches(&mut calls) }?;
+    assert_eq!(completed.len(), 2);
+    for (region, expected) in completed.iter().zip([[3_f32, 0.], [9., -4.]]) {
+        assert_eq!(
+            stream.readback(&region.outputs[0])?,
+            expected.map(f32::to_ne_bytes).concat()
+        );
     }
+
     Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_certifies_only_the_exact_ordered_compute() -> Result<(), Box<dyn std::error::Error>>
+{
+    use nxrt_ep_api::abi::{DeviceDispatchInput, FixedDeviceSequence, PluginOutputDisposition};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::LeaseLedger;
+
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let provider = governed_legacy_provider(ledger, PluginDeviceGeometry::Static)?;
+    let mut source = Graph::new();
+    source.set_opset_import("", 29);
+    let x = source.create_named_value("x", DataType::Float32, static_shape([2]));
+    let y = source.create_named_value("y", DataType::Float32, static_shape([2]));
+    source.add_input(x);
+    source.add_output(y);
+    source.insert_node(Node::new(NodeId(0), "Sigmoid", vec![Some(x)], vec![y]));
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let compile = || {
+        let mut offers = provider.strict_device_region_offers(&source, &resolver, None, &[])?;
+        assert_eq!(offers.len(), 1);
+        offers
+            .pop()
+            .unwrap()
+            .compile()?
+            .prepare_device_invocation(&[PluginOutputDisposition::Resident])
+    };
+    let invocation = compile()?;
+    let foreign = compile()?;
+    let stream = invocation.open_device_stream()?;
+    assert!(invocation.supports_ordered_dispatch_on(&stream));
+    assert!(!foreign.supports_ordered_dispatch_on(&stream));
+    let values = [-1_f32, 1.];
+    let prepare = |values: [f32; 2]| -> nxrt_ep_api::Result<_> {
+        let input = invocation.upload_input(0, &values.map(f32::to_ne_bytes).concat(), None)?;
+        let mut calls = [
+            invocation.prepare_bound_dispatch(
+                &stream,
+                &[&input],
+                &mut vec![stream.allocate(8)?],
+                &mut vec![],
+                None,
+            )?,
+            invocation.prepare_sequence_dispatch(
+                &stream,
+                &[DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }],
+                &mut vec![stream.allocate(8)?],
+                &mut vec![],
+                None,
+            )?,
+        ];
+        Ok((stream.prepare_fixed_sequence(&mut calls)?, input))
+    };
+    let run = |fixed: &mut FixedDeviceSequence,
+               values: [f32; 2]|
+     -> Result<(), Box<dyn std::error::Error>> {
+        fixed.run()?;
+        let mut expected = values;
+        for call in 0..2 {
+            expected = expected.map(|x| 1. / (1. + (-x).exp()));
+            let actual = Tensor::from_raw(DataType::Float32, vec![2], &fixed.readback(call, 0)?)?;
+            for (actual, expected) in actual.to_vec_f32().into_iter().zip(expected) {
+                assert!((actual - expected).abs() <= 2e-6, "{actual} != {expected}");
+            }
+        }
+        Ok(())
+    };
+    let refill = |fixed: &mut FixedDeviceSequence,
+                  values: [f32; 2]|
+     -> Result<(), Box<dyn std::error::Error>> {
+        fixed.refill_input(0, 0, &values.map(f32::to_ne_bytes).concat())?;
+        assert!(fixed.readback(0, 0).is_err());
+        run(fixed, values)
+    };
+    let (mut fixed, input) = prepare(values)?;
+    assert!(fixed.readback(0, 0).is_err());
+    assert!(
+        fixed.capture().is_err(),
+        "capture requires a successful warm run"
+    );
+    assert!(fixed.refill_input(0, 0, &[0; 8]).is_err());
+    drop(input);
+    run(&mut fixed, values)?;
+    assert!(
+        fixed.capture()?,
+        "warmed CUDA Sigmoid should record an actual graph"
+    );
+    assert!(
+        fixed.readback(0, 0).is_err(),
+        "recording must not publish replay outputs"
+    );
+
+    let (mut sibling, input) = prepare([4., 0.])?;
+    drop(input);
+    run(&mut sibling, [4., 0.])?;
+    assert!(sibling.capture()?);
+    refill(&mut fixed, [2., -2.])?;
+    refill(&mut sibling, [-4., 0.5])?;
+    refill(&mut fixed, [0., 4.])?;
+    refill(&mut sibling, [3., -1.])?;
+
+    assert!(fixed.retire_capture()?);
+    assert!(!fixed.retire_capture()?);
+    assert!(fixed.readback(0, 0).is_err());
+    assert!(
+        fixed.capture().is_err(),
+        "recapture requires an ordinary warm run"
+    );
+    refill(&mut sibling, [-0.5, 2.])?;
+    refill(&mut fixed, [1., -3.])?;
+    assert!(fixed.capture()?);
+    refill(&mut sibling, [2., 3.])?;
+    drop(fixed);
+    refill(&mut sibling, [0.25, 2.])?;
+    refill(&mut sibling, [-3., -2.])?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_schedules_mixed_device_cover() -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::LeaseLedger;
+
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let provider = governed_legacy_provider(ledger.clone(), PluginDeviceGeometry::Static)?;
+    // SAFETY: the first-party CUDA factory retains independent ComputeInfos on one CUDA context.
+    unsafe { mixed_device_cover::check(provider, ledger, false) }
 }
 
 #[test]
@@ -2414,8 +2859,12 @@ fn trusted_cuda_plugin_reuses_resident_input() -> Result<(), Box<dyn std::error:
     )?);
     // SAFETY: the runner supplies a trusted image whose CUDA work completes
     // on the invocation stream before Flush returns.
-    let library = unsafe { PluginLibrary::open(&path)?.with_device_execution() }
-        .with_empty_device_enumeration();
+    let library = unsafe {
+        PluginLibrary::open(&path)?.with_device_execution(
+            nxrt_ep_api::abi::PluginDeviceEnumeration::Plugin,
+            nxrt_ep_api::abi::PluginPlacement::Exclusive,
+        )
+    };
     let (_, kernel) = PluginExecutionPlan::compile_tensor_body(
         &relu_graph(4),
         None,

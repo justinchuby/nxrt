@@ -1161,7 +1161,9 @@ fn authored_symbolic_resident_package(
         state_groups: vec![DecoderStateGroup {
             name: "kv".into(),
             kind: StateKind::FullAttention,
-            properties: None,
+            retention: None,
+            compression: None,
+            extension: None,
             sequence_axis: Some(2),
             layout: "head_major_bnsh".into(),
             aliasing: StateAliasing::Forbidden,

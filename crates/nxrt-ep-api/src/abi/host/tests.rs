@@ -2177,11 +2177,14 @@ fn strict_device_ports_allow_only_unused_initializers_not_unused_runtime_inputs(
 #[test]
 fn strict_device_ports_reject_incomplete_extra_or_duplicate_claims() {
     let (graph, claim, [weight, spare]) = strict_device_port_order_fixture();
+    assert!(matches!(
+        crate::abi::device::canonicalize_complete_claim(&graph, &mut []),
+        Err(EpError::DeviceClaimDeclined(_)),
+    ));
     let checked = |bad: &mut [SubgraphClaim], expected: &str| {
         let error = crate::abi::device::canonicalize_complete_claim(&graph, bad).unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
     };
-    checked(&mut [], "one complete claim");
     checked(&mut [claim.clone(), claim.clone()], "one complete claim");
     let mut bad = claim.clone();
     bad.node_ids.pop();
@@ -2398,13 +2401,17 @@ fn mlx_native_device_add_readback_and_quarantine() {
     let library = unsafe {
         crate::abi::PluginLibrary::open(Path::new(&path))
             .unwrap()
-            .with_device_execution()
-    }
-    .with_device_candidate(crate::abi::PluginHardwareDevice::new(
-        ort::OrtHardwareDeviceType_GPU,
-        0x106b,
-        0,
-    ));
+            .with_device_execution(
+                crate::abi::PluginDeviceEnumeration::Explicit(
+                    crate::abi::PluginHardwareDevice::new(
+                        ort::OrtHardwareDeviceType_GPU,
+                        0x106b,
+                        0,
+                    ),
+                ),
+                crate::abi::PluginPlacement::Exclusive,
+            )
+    };
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 18);
     let shape = [2, 3];

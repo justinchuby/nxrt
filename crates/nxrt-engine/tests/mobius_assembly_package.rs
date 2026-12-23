@@ -237,3 +237,222 @@ fn native_reopens_manifest_assembly_with_shared_original_weights() -> anyhow::Re
     );
     Ok(())
 }
+
+fn kv_variant() -> anyhow::Result<ComponentArtifact> {
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Limits, Module, Parameter},
+        component::TensorBinding,
+        state::KvSpec,
+    };
+    use std::num::NonZeroUsize;
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 12,
+        max_inline_bytes: 32,
+    });
+    let p = g.symbol("past")?;
+    let cache = g.kv_input(
+        "kv",
+        0,
+        KvSpec {
+            batch: 1.into(),
+            heads: NonZeroUsize::MIN,
+            key_width: NonZeroUsize::MIN,
+            value_width: NonZeroUsize::new(4).unwrap(),
+            capacity: NonZeroUsize::new(8).unwrap(),
+        },
+        p,
+    )?;
+    let q = g.input("q", DataType::Float32, vec![1.into(); 4])?;
+    let k = g.input("k", DataType::Float32, vec![1.into(); 4])?;
+    let hidden = g.input(
+        "hidden",
+        DataType::Float32,
+        vec![1.into(), 1.into(), 3.into()],
+    )?;
+    let value_projection = nxrt_mobius::nn::Linear::new(
+        Parameter::new(TensorBinding {
+            name: "weight".into(),
+            storage_dtype: DataType::Float32,
+            storage_shape: vec![4, 3],
+            logical_shape: vec![4, 3],
+            packed_format: None,
+        }),
+        None,
+        DataType::Float32,
+    )?;
+    let v = value_projection.forward(&mut g.ops(), hidden)?;
+    let v = g.ops().reshape_to(&v, &[0, 0, 1, 4])?;
+    let v = g.ops().transpose(&v, &[0, 2, 1, 3])?;
+    let next = g.ops().kv_append(&cache, &k, &v)?;
+    let y = g.ops().kv_attention(&q, &next, None)?;
+    let bias = g.ops().parameter(&Parameter::new(TensorBinding {
+        name: "bias".into(),
+        storage_dtype: DataType::Float32,
+        storage_shape: vec![4],
+        logical_shape: vec![4],
+        packed_format: None,
+    }))?;
+    let result = g.ops().add(&y, &bias)?;
+    g.output("out", &result)?;
+    g.kv_output(&cache, &next)?;
+    Ok(g.finish_component_with_encoding(nxrt_mobius::state::StateEncoding::ExperimentalV1)?)
+}
+
+#[test]
+fn portable_and_explicit_kv_variants_share_packaged_projection_and_bias() -> anyhow::Result<()> {
+    use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+    use onnx_model_package::{ModelPackage, SelectionRequest};
+    let source = tempfile::tempdir()?;
+    let original = source.path().join(WEIGHTS);
+    fs::write(&original, stateless_linear::safetensors(true))?;
+    let dir = tempfile::tempdir()?;
+    let shared = dir.path().join("shared");
+    fs::create_dir(&shared)?;
+    let locations = [(original.canonicalize()?, WEIGHTS.to_owned())].into();
+    {
+        let (explicit, owner) = kv_variant()?.bind_weights(|g| -> anyhow::Result<_> {
+            Ok(bind_graph_keyed_weights(
+                g,
+                &[KeyedWeightFile::safetensors(&original)],
+                None,
+                &Default::default(),
+            )?)
+        })?;
+        let write = |file: &str, component: &ComponentArtifact| -> anyhow::Result<()> {
+            let model = Model::new(component.graph()).with_weights(&owner);
+            fs::write(
+                shared.join(file),
+                encode_model_with_external_data(&model, &locations)?,
+            )?;
+            Ok(())
+        };
+        write("state.onnx", &explicit)?;
+        let (portable, plan) = explicit.expand_kv()?;
+        assert_eq!(plan.operations().len(), 3);
+        assert_eq!(portable.parameters().len(), 2);
+        assert_eq!(portable.kv_feedback()?.len(), 1);
+        write("portable.onnx", &portable)?;
+    }
+    fs::copy(&original, shared.join(WEIGHTS))?;
+    source.close()?;
+    use onnx_model_package::{PreparedArtifact, PreparedSelection, PreparedTarget};
+    let target = PreparedTarget {
+        graph: "fixture-graph".into(),
+        weights: "fixture-projection-and-bias".into(),
+        semantics: "full-attention-v1".into(),
+        provider_abi: "cpu-1".into(),
+        compiler_abi: "compiler-1".into(),
+        runtime_abi: "runtime-1".into(),
+        device: "cpu".into(),
+        precision: "fp32".into(),
+        shape: "single".into(),
+        capacity: "8".into(),
+        options: "default".into(),
+    };
+    // Optional plan for another capacity was deliberately not distributed.
+    let other = PreparedArtifact {
+        target: PreparedTarget {
+            capacity: "16".into(),
+            ..target.clone()
+        },
+        file: "other.plan".into(),
+    };
+    let variant = |file: &str, plans: Vec<PreparedArtifact>| {
+        serde_json::json!({
+            "variant_directory":"shared","executor_info":{"nxrt":{"model_file":file,"prepared_v1":plans}}
+        })
+    };
+    fs::write(
+        dir.path().join("manifest.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version":"1.0","components":{"model":{"component_name":"model",
+                "variants":{"portable":variant("portable.onnx",vec![other]),"state":variant("state.onnx",vec![])}}}
+        }))?,
+    )?;
+    let package = ModelPackage::open(dir.path())?;
+    let cpu = || InferenceSession::builder().device(DevicePreference::Cpu);
+    let state = package.select_index("model", &SelectionRequest::named("state"))?;
+    assert_eq!(
+        state.load_prepared(&target, 128, |_, _| unreachable!())?,
+        PreparedSelection::Absent
+    );
+    let state = state.resolve()?;
+    let (explicit, owner) =
+        nxrt_loader::load_model_ir_with_weights(state.model_path, &Default::default())?;
+    let identities = |g: &Graph, weights: &nxrt_loader::WeightStore| -> anyhow::Result<_> {
+        let mut keys = Vec::new();
+        for (name, _, values) in stateless_linear::parameters(true) {
+            let (_, weight) = g
+                .initializers()
+                .iter()
+                .find(|(id, _)| g.value(**id).name.as_deref() == Some(name))
+                .unwrap();
+            let range = weights.external_backing_location(weight).unwrap();
+            assert_eq!(
+                range.0.canonicalize()?,
+                shared.join(WEIGHTS).canonicalize()?
+            );
+            assert_eq!(range.2, std::mem::size_of_val(values));
+            keys.push(weights.external_mapping_key(weight).unwrap());
+        }
+        assert_eq!(keys[0].0, keys[1].0);
+        assert_ne!(keys[0].1, keys[1].1);
+        Ok(keys)
+    };
+    let identity = identities(&explicit, &owner)?;
+    let mut mappings = nxrt_loader::WeightStore::new();
+    mappings.seed_shared_external_mappings_from(&owner);
+    let mut guarded = cpu().build_state_graph(explicit, owner)?;
+    let portable = package.select_index("model", &SelectionRequest::default())?;
+    assert_eq!(
+        portable.load_prepared(&target, 128, |_, _| unreachable!())?,
+        PreparedSelection::Incompatible
+    );
+    let portable = portable.resolve()?;
+    let (graph, owner) =
+        nxrt_loader::load_model_bytes_with_keyed_weights_filtered_and_shared_mappings(
+            &fs::read(&portable.model_path)?,
+            &portable.variant_directory,
+            &[],
+            &|_, _, _, _, _| false,
+            None,
+            &std::sync::Mutex::new(mappings),
+            &Default::default(),
+        )?;
+    assert!(graph.opset_import(nxrt_ir::state::DOMAIN).is_none());
+    assert_eq!(identities(&graph, &owner)?, identity);
+    let mut plain = cpu().model_graph(graph, owner).build()?;
+    drop(package);
+    let pk = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 1])?;
+    let pv = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 4])?;
+    let q = Tensor::zeros(DataType::Float32, vec![1; 4])?;
+    let k = Tensor::from_f32(&[1; 4], &[1.0])?;
+    let mut history = [pk, pv];
+    for (step, x) in stateless_linear::INPUT.chunks_exact(3).enumerate() {
+        let hidden = Tensor::from_f32(&[1, 1, 3], x)?;
+        let inputs = [
+            ("past_key_values.0.key", &history[0]),
+            ("past_key_values.0.value", &history[1]),
+            ("q", &q),
+            ("k", &k),
+            ("hidden", &hidden),
+        ];
+        let expected = plain.run(&inputs)?;
+        let actual = guarded.run(&inputs)?;
+        assert_eq!(expected.len(), 3);
+        assert_eq!(actual.len(), 3);
+        let values = stateless_linear::expected(false);
+        assert_eq!(actual[2].to_vec_f32(), values[..(step + 1) * 4]);
+        let context = std::array::from_fn::<_, 4, _>(|d| {
+            let sum = (0..=step).map(|row| values[4 * row + d]).sum::<f32>();
+            sum / (step + 1) as f32 + stateless_linear::BIAS[d]
+        });
+        assert_eq!(actual[0].to_vec_f32(), context);
+        for (a, b) in actual.iter().zip(&expected) {
+            assert_eq!(a.shape, b.shape);
+            assert_eq!(a.to_vec_f32(), b.to_vec_f32());
+        }
+        history = [actual[1].clone(), actual[2].clone()];
+    }
+    Ok(())
+}

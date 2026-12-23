@@ -1,6 +1,12 @@
 //! Shared non-causal bidirectional encoder, T5 encoder-decoder, and masked
 //! diffusion Transformer builders. All weights and geometry arrive as explicit
 //! typed definitions; container frontends supply already interpreted roles.
+mod convolution;
+mod disentangled;
+
+pub use convolution::FirstLayerConvolution;
+pub use disentangled::{DisentangledPosition, DisentangledScale, RelativeProjection};
+
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -77,6 +83,13 @@ pub enum EncoderPosEncoding {
         cos_sin_scale: f32,
         yarn: Option<(usize, f32, f32, f32)>,
     },
+    /// Full-head rotation from original `[positions, head_width]` rows with sine followed by cosine.
+    RotaryTable {
+        table: String,
+        layout: RotaryLayout,
+        rotate_value: bool,
+    },
+    Disentangled(Box<DisentangledPosition>),
     SymmetricAlibi {
         max_bias: f32,
     },
@@ -153,6 +166,27 @@ pub struct EncoderLayerDefinition {
 }
 
 #[derive(Clone, Debug)]
+pub enum EncoderLayer {
+    Attention(Box<EncoderLayerDefinition>),
+    Fourier(Box<FourierEncoderLayer>),
+}
+
+impl From<EncoderLayerDefinition> for EncoderLayer {
+    fn from(layer: EncoderLayerDefinition) -> Self {
+        Self::Attention(Box::new(layer))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FourierEncoderLayer {
+    pub mix_norm: NormSpec,
+    pub up: LinearWeights,
+    pub down: LinearWeights,
+    pub activation: Activation,
+    pub output_norm: NormSpec,
+}
+
+#[derive(Clone, Debug)]
 pub struct PerLayerEmbedInput {
     pub model_proj: LinearWeights,
     pub proj_norm: NormSpec,
@@ -169,13 +203,14 @@ pub enum EncoderHead {
     },
     /// Emit per-token vocabulary logits after the checkpoint's masked-language transform.
     MaskedLanguageModel(Box<MaskedLanguageHead>),
+    /// Emit both per-token vocabulary logits and the first-token sentence relationship logits.
+    Pretraining(Box<EncoderPretrainingHead>),
     /// Emit one vector of raw scores from the first token of the sequence.
     SequenceClassification(Box<SequenceClassificationHead>),
-    /// Apply one classifier to every token without pooling.
-    TokenClassification {
-        output: LinearWeights,
-        labels: usize,
-    },
+    /// Apply a task-selected projection, optionally after a normalized transform.
+    Classification(Box<ClassificationHead>),
+    /// Emit one raw score per token as `[1, sequence]`.
+    TokenScores(Box<TokenScoreHead>),
     /// Emit `[1, seq, vocab]` logits for masked diffusion language models
     /// (`dream`, `llada`, `llada-moe`, `rnd1`).
     MaskedDiffusionLm {
@@ -186,25 +221,83 @@ pub enum EncoderHead {
 
 #[derive(Clone, Debug)]
 pub struct MaskedLanguageHead {
-    pub transform: LinearWeights,
-    pub activation: Activation,
-    pub norm: NormSpec,
+    pub transform: PredictionTransform,
     pub decoder: LinearWeights,
     pub vocab_size: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct EncoderPretrainingHead {
+    pub masked: MaskedLanguageHead,
+    pub sentence: SequenceClassificationHead,
+    pub objective: SentenceObjective,
+}
+
 #[derive(Clone, Copy, Debug)]
-pub enum ClassifierActivation {
-    Relu,
+pub enum SentenceObjective {
+    NextSentence,
+    SentenceOrder,
+}
+
+impl SentenceObjective {
+    fn output_name(self) -> &'static str {
+        match self {
+            Self::NextSentence => "seq_relationship_logits",
+            Self::SentenceOrder => "sop_logits",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PredictionTransform {
+    pub dense: LinearWeights,
+    pub activation: Activation,
+    pub norm: NormSpec,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ClassificationTask {
+    SequenceCls,
+    SequenceMean,
+    Token,
+    Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClassificationHead {
+    pub task: ClassificationTask,
+    pub transform: Option<PredictionTransform>,
+    pub output: LinearWeights,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum EncoderActivation {
     Tanh,
+    Elementwise(Activation),
+}
+
+impl EncoderActivation {
+    fn forward(self, op: &mut OpBuilder<'_>, x: Value) -> Result<Value> {
+        match self {
+            Self::Tanh => op.unary("Tanh", &x),
+            Self::Elementwise(activation) => activation.forward(op, x),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct SequenceClassificationHead {
     pub transform: LinearWeights,
-    pub activation: ClassifierActivation,
+    pub activation: EncoderActivation,
     pub output: LinearWeights,
     pub labels: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct TokenScoreHead {
+    pub transform: LinearWeights,
+    pub activation: Activation,
+    pub output: LinearWeights,
 }
 
 #[derive(Clone, Debug)]
@@ -245,6 +338,19 @@ pub struct T5DecoderDefinition {
 }
 
 #[derive(Clone, Debug)]
+pub struct EncoderEmbeddingProjection {
+    pub input_width: usize,
+    pub weights: LinearWeights,
+    pub order: EmbeddingProjectionOrder,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbeddingProjectionOrder {
+    NormalizeThenProject,
+    ProjectThenNormalize,
+}
+
+#[derive(Clone, Debug)]
 pub struct EncoderDefinition {
     pub arch: String,
     pub hidden: usize,
@@ -252,14 +358,17 @@ pub struct EncoderDefinition {
     pub input_vocab: usize,
     pub embedding: String,
     pub embedding_scale: f32,
-    /// Optional small-width embedding view and post-embedding linear projection.
-    pub token_embd_proj: Option<(usize, LinearWeights)>,
+    /// Optional small-width embedding view and its ordered linear projection.
+    pub token_embd_proj: Option<EncoderEmbeddingProjection>,
     pub token_types: Option<String>,
     pub position_embedding: Option<String>,
     pub embedding_norm: Option<NormSpec>,
+    /// Apply the numeric input mask to normalized embedding rows before the first layer.
+    pub mask_embeddings: bool,
     pub norm_placement: EncoderNormPlacement,
     pub per_layer_input: Option<PerLayerEmbedInput>,
-    pub layers: Vec<EncoderLayerDefinition>,
+    pub layers: Vec<EncoderLayer>,
+    pub first_layer_convolution: Option<FirstLayerConvolution>,
     pub final_norm: Option<NormSpec>,
     pub head: EncoderHead,
     pub pooling: EncoderPooling,
@@ -274,9 +383,19 @@ pub struct BuiltEncoderModel {
     pub output_dim: usize,
     pub max_sequence_length: usize,
     pub pooling: EncoderPooling,
+    /// Name of the first graph output; additional outputs are described by `graph`.
     pub output_name: String,
     pub is_diffusion: bool,
     pub output_vocab: Option<usize>,
+}
+
+enum HeadValues {
+    Single(Value),
+    Pair {
+        primary: Value,
+        secondary: Value,
+        secondary_name: &'static str,
+    },
 }
 
 /// Optional explicit request ports for token-based encoders.
@@ -379,6 +498,108 @@ impl NonCausalEncoder {
         let weight = self.param(&w.weight)?;
         let bias = w.bias.as_deref().map(|b| self.param(b)).transpose()?;
         Linear::new(weight, bias, DataType::Float32)
+    }
+
+    fn make_grouped_projection(
+        &self,
+        weights: &LinearWeights,
+        groups: usize,
+        widths: [usize; 3],
+        biases: &[Option<String>; 3],
+    ) -> Result<crate::nn::Projection3> {
+        let [query, key, value] = biases
+            .each_ref()
+            .map(|name| name.as_deref().map(|name| self.param(name)).transpose());
+        crate::nn::Projection3::grouped(
+            self.make_linear(weights)?,
+            groups,
+            widths,
+            [query?, key?, value?],
+        )
+    }
+
+    fn prediction_transform(
+        &self,
+        op: &mut OpBuilder<'_>,
+        transform: &PredictionTransform,
+        x: Value,
+    ) -> Result<Value> {
+        let x = self.make_linear(&transform.dense)?.forward(op, x)?;
+        let x = transform.activation.forward(op, x)?;
+        self.apply_norm(op, &transform.norm, x)
+    }
+
+    fn encoder_attention_output(
+        &self,
+        op: &mut OpBuilder<'_>,
+        layer: &EncoderLayerDefinition,
+        ctx: Value,
+    ) -> Result<Value> {
+        let ctx = op.transpose(&ctx, &[0, 2, 1, 3])?;
+        let ctx = op.reshape_to(&ctx, &[1, -1, (layer.heads * layer.head_width) as i64])?;
+        self.make_linear(&layer.attn_out)?.forward(op, ctx)
+    }
+
+    fn fourier_layer(
+        &self,
+        op: &mut OpBuilder<'_>,
+        layer: &FourierEncoderLayer,
+        x: &Value,
+    ) -> Result<Value> {
+        let complex = op.onnx("Unsqueeze", &[x.into(), Input::Ints(&[-1])], &[])?;
+        let hidden_freq = op.onnx(
+            "DFT",
+            &[(&complex).into(), Input::Missing, Input::I64(2)],
+            &[],
+        )?;
+        let mixed = op.onnx(
+            "DFT",
+            &[(&hidden_freq).into(), Input::Missing, Input::I64(1)],
+            &[],
+        )?;
+        let real = op.onnx(
+            "Gather",
+            &[(&mixed).into(), Input::I64(0)],
+            &[("axis", Attribute::Int(-1))],
+        )?;
+        let residual = op.add(x, &real)?;
+        let x = self.apply_norm(op, &layer.mix_norm, residual)?;
+        let up = self.make_linear(&layer.up)?.forward(op, x.clone())?;
+        let activated = layer.activation.forward(op, up)?;
+        let down = self.make_linear(&layer.down)?.forward(op, activated)?;
+        let residual = op.add(&x, &down)?;
+        self.apply_norm(op, &layer.output_norm, residual)
+    }
+
+    fn masked_language_logits(
+        &self,
+        op: &mut OpBuilder<'_>,
+        head: &MaskedLanguageHead,
+        x: Value,
+    ) -> Result<Value> {
+        let x = self.prediction_transform(op, &head.transform, x)?;
+        self.make_linear(&head.decoder)?.forward(op, x)
+    }
+
+    fn sequence_classification_logits(
+        &self,
+        op: &mut OpBuilder<'_>,
+        head: &SequenceClassificationHead,
+        x: &Value,
+    ) -> Result<Value> {
+        let first = first_token(op, x)?;
+        let x = self.make_linear(&head.transform)?.forward(op, first)?;
+        let x = head.activation.forward(op, x)?;
+        let output = self.make_linear(&head.output)?;
+        if output.output_width() != head.labels {
+            return Err(bad(format!(
+                "sequence classifier {:?} has {} rows but declares {} labels; restore the original label projection",
+                head.output.weight,
+                output.output_width(),
+                head.labels
+            )));
+        }
+        output.forward(op, x)
     }
 
     fn apply_norm(&self, op: &mut OpBuilder<'_>, spec: &NormSpec, x: Value) -> Result<Value> {
@@ -592,7 +813,8 @@ impl NonCausalEncoder {
             .then(|| graph.input("token_type_ids", DataType::Int64, token_shape))
             .transpose()?;
         let padding_mask = attention_mask
-            .map(|mask| encoder_key_mask(&mut graph.ops(), &mask))
+            .as_ref()
+            .map(|mask| encoder_key_mask(&mut graph.ops(), mask))
             .transpose()?;
 
         // Build position vector [0, 1, ..., seq - 1] dynamically from sequence port shape.
@@ -639,15 +861,15 @@ impl NonCausalEncoder {
                 } else {
                     emb
                 };
-                if let Some((tok_w, _)) = &self.def.token_embd_proj
-                    && table.binding().logical_shape.last().copied() != Some(*tok_w)
+                if let Some(projection) = &self.def.token_embd_proj
+                    && table.binding().logical_shape.last().copied() != Some(projection.input_width)
                 {
                     emb = scope.onnx(
                         "Slice",
                         &[
                             (&emb).into(),
                             Input::Ints(&[0]),
-                            Input::Ints(&[*tok_w as i64]),
+                            Input::Ints(&[projection.input_width as i64]),
                             Input::Ints(&[2]),
                         ],
                         &[],
@@ -697,15 +919,31 @@ impl NonCausalEncoder {
                         read_parameter_rows(scope, &pos_param, &indices, DataType::Float32)?;
                     emb = scope.add(&emb, &pos_emb)?;
                 }
+                if let Some(projection) = &self.def.token_embd_proj
+                    && projection.order == EmbeddingProjectionOrder::ProjectThenNormalize
+                {
+                    emb = self.make_linear(&projection.weights)?.forward(scope, emb)?;
+                }
                 if let Some(norm) = &self.def.embedding_norm {
                     emb = self.apply_norm(scope, norm, emb)?;
                 }
-                if let Some((_, proj_w)) = &self.def.token_embd_proj {
-                    emb = self.make_linear(proj_w)?.forward(scope, emb)?;
+                if let Some(projection) = &self.def.token_embd_proj
+                    && projection.order == EmbeddingProjectionOrder::NormalizeThenProject
+                {
+                    emb = self.make_linear(&projection.weights)?.forward(scope, emb)?;
                 }
                 Ok(emb)
             })?
         };
+
+        if self.def.mask_embeddings
+            && let Some(mask) = &attention_mask
+        {
+            let mut op = graph.ops();
+            let mask = op.cast(mask, DataType::Float32)?;
+            let mask = op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[-1])], &[])?;
+            x = op.mul(&x, &mask)?;
+        }
 
         // Optional EmbeddingGemma2 per-layer input projection: [1, seq, n_layer, n_embd_per_layer]
         let per_layer_all = if let Some(ple) = &self.def.per_layer_input {
@@ -731,12 +969,22 @@ impl NonCausalEncoder {
             None
         };
 
+        let convolution = self
+            .def
+            .first_layer_convolution
+            .as_ref()
+            .map(|conv| (conv, x.clone()));
+
         // Cache RoPE cos/sin phases by unique (base, scale, rotary_width, factor_key, yarn)
         let mut rotary_cache: BTreeMap<String, (Rotary, Value, Value)> = BTreeMap::new();
         let mut relative_bias_cache: BTreeMap<(&str, usize, usize), Value> = BTreeMap::new();
 
         for (i, layer) in self.def.layers.iter().enumerate() {
             x = graph.ops().with_scope(format!("encoder/layers/{i}"), |lscope| {
+                let layer = match layer {
+                    EncoderLayer::Attention(layer) => layer,
+                    EncoderLayer::Fourier(layer) => return self.fourier_layer(lscope, layer, &x),
+                };
                 // 1. Attention sublayer
                 let residual_attn = x.clone();
                 let attn_in = match self.def.norm_placement {
@@ -783,9 +1031,9 @@ impl NonCausalEncoder {
                             }
                             (q, k, v)
                         }
-                        QkvWeights::Grouped { projection, groups, widths } => {
-                            let qkv = crate::nn::Projection3::grouped(
-                                self.make_linear(projection)?, *groups, *widths,
+                        QkvWeights::Grouped { projection, groups, widths, output_biases } => {
+                            let qkv = self.make_grouped_projection(
+                                projection, *groups, *widths, output_biases,
                             )?.forward(ascope, attn_in)?;
                             (qkv.query, qkv.key, qkv.value)
                         }
@@ -852,6 +1100,12 @@ impl NonCausalEncoder {
                     let mut attn_bias: Option<Value> = None;
                     match &layer.positional {
                         EncoderPosEncoding::None => {}
+                        EncoderPosEncoding::Disentangled(spec) => {
+                            let ctx = self.disentangled_context(
+                                ascope, layer, spec, [&q, &k, &v], &positions_1d, padding_mask.as_ref(),
+                            )?;
+                            return self.encoder_attention_output(ascope, layer, ctx);
+                        }
                         EncoderPosEncoding::Rotary {
                             base,
                             scale,
@@ -904,6 +1158,42 @@ impl NonCausalEncoder {
                             };
                             q = rotary.rotate(ascope, &q, &cos, &sin, layer.heads)?;
                             k = rotary.rotate(ascope, &k, &cos, &sin, layer.kv_heads)?;
+                        }
+                        EncoderPosEncoding::RotaryTable { table, layout, rotate_value } => {
+                            let width = i64::try_from(layer.head_width).ok()
+                                .filter(|&n| n > 0 && n % 2 == 0)
+                                .ok_or_else(|| bad(format!("rotary table {table:?} requires a positive even head width that fits ONNX Int64")))?;
+                            let (cos, sin) = ascope.memo_pair(
+                                &positions_2d,
+                                format!("encoder_rotary_table/{width}/{table}").into_bytes(),
+                                |s| {
+                                    let param = self.param(table)?;
+                                    if !matches!(param.binding().logical_shape.as_slice(),
+                                        [rows, cols] if *rows >= self.def.context && *cols == layer.head_width)
+                                    {
+                                        return Err(bad(format!(
+                                            "rotary table {table:?} has shape {:?}; restore at least {} position rows of width {width}",
+                                            param.binding().logical_shape,
+                                            self.def.context
+                                        )));
+                                    }
+                                    let table = read_parameter(s, &param, DataType::Float32)?;
+                                    let selected = s.onnx("Gather", &[(&table).into(), (&positions_2d).into()], &[])?;
+                                    let mut half = |start, end| s.onnx(
+                                        "Slice",
+                                        &[(&selected).into(), Input::Ints(&[start]), Input::Ints(&[end]), Input::Ints(&[-1])],
+                                        &[],
+                                    );
+                                    let sin = half(0, width / 2)?;
+                                    let cos = half(width / 2, width)?;
+                                    Ok((cos, sin))
+                                },
+                            )?;
+                            q = Rotary::apply_phases(ascope, &q, &cos, &sin, layer.heads, width, *layout)?;
+                            k = Rotary::apply_phases(ascope, &k, &cos, &sin, layer.kv_heads, width, *layout)?;
+                            if *rotate_value {
+                                v = Rotary::apply_phases(ascope, &v, &cos, &sin, layer.kv_heads, width, *layout)?;
+                            }
                         }
                         EncoderPosEncoding::SymmetricAlibi { max_bias } => {
                             attn_bias = Some(build_symmetric_alibi_bias(
@@ -978,14 +1268,7 @@ impl NonCausalEncoder {
                             ("scale", Attribute::Float(layer.attention_scale)),
                         ],
                     )?;
-                    let ctx = ascope.onnx(
-                        "Transpose",
-                        &[(&ctx).into()],
-                        &[("perm", Attribute::Ints(vec![0, 2, 1, 3]))],
-                    )?;
-                    let ctx = ascope
-                        .reshape_to(&ctx, &[1, -1, (layer.heads * layer.head_width) as i64])?;
-                    self.make_linear(&layer.attn_out)?.forward(ascope, ctx)
+                    self.encoder_attention_output(ascope, layer, ctx)
                 })?;
 
                 let post_attn = match self.def.norm_placement {
@@ -1122,6 +1405,15 @@ impl NonCausalEncoder {
 
                 Ok(layer_out)
             })?;
+            if i == 0
+                && let Some((conv, embeddings)) = &convolution
+            {
+                x = graph
+                    .ops()
+                    .with_scope("encoder/first_layer_convolution", |op| {
+                        self.convolve_first_layer(op, conv, embeddings, &x, attention_mask.as_ref())
+                    })?;
+            }
         }
 
         // Final normalization + output head
@@ -1138,43 +1430,84 @@ impl NonCausalEncoder {
                         for proj in projections {
                             x = self.make_linear(proj)?.forward(scope, x)?;
                         }
-                        Ok((x, "hidden_states".to_string(), *output_dim, false, None))
+                        Ok((HeadValues::Single(x), "hidden_states", *output_dim, false, None))
                     }
                     EncoderHead::MaskedLanguageModel(head) => {
-                        let transformed = self.make_linear(&head.transform)?.forward(scope, x)?;
-                        let activated = head.activation.forward(scope, transformed)?;
-                        let normed = self.apply_norm(scope, &head.norm, activated)?;
-                        let logits = self.make_linear(&head.decoder)?.forward(scope, normed)?;
+                        let logits = self.masked_language_logits(scope, head, x)?;
                         Ok((
-                            logits,
-                            "logits".into(),
+                            HeadValues::Single(logits),
+                            "logits",
                             head.vocab_size,
                             false,
                             Some(head.vocab_size),
                         ))
                     }
-                    EncoderHead::SequenceClassification(head) => {
-                        let first = scope.onnx(
-                            "Gather",
-                            &[(&x).into(), Input::I64(0)],
-                            &[("axis", Attribute::Int(1))],
-                        )?;
-                        let transformed =
-                            self.make_linear(&head.transform)?.forward(scope, first)?;
-                        let activated = match head.activation {
-                            ClassifierActivation::Relu => {
-                                Activation::Relu.forward(scope, transformed)?
-                            }
-                            ClassifierActivation::Tanh => {
-                                scope.onnx("Tanh", &[(&transformed).into()], &[])?
-                            }
-                        };
-                        let logits = self.make_linear(&head.output)?.forward(scope, activated)?;
-                        Ok((logits, "logits".into(), head.labels, false, None))
+                    EncoderHead::Pretraining(head) => {
+                        if head.sentence.labels != 2 {
+                            return Err(bad(format!(
+                                "{} requires two output rows, got {}; restore the original sentence head",
+                                head.objective.output_name(), head.sentence.labels
+                            )));
+                        }
+                        let sentence = self.sequence_classification_logits(scope, &head.sentence, &x)?;
+                        let masked = self.masked_language_logits(scope, &head.masked, x)?;
+                        Ok((HeadValues::Pair {
+                            primary: masked,
+                            secondary: sentence,
+                            secondary_name: head.objective.output_name(),
+                        }, "prediction_logits", head.masked.vocab_size, false, Some(head.masked.vocab_size)))
                     }
-                    EncoderHead::TokenClassification { output, labels } => {
-                        let logits = self.make_linear(output)?.forward(scope, x)?;
-                        Ok((logits, "logits".into(), *labels, false, None))
+                    EncoderHead::SequenceClassification(head) => {
+                        let logits = self.sequence_classification_logits(scope, head, &x)?;
+                        Ok((HeadValues::Single(logits), "logits", head.labels, false, None))
+                    }
+                    EncoderHead::Classification(head) => {
+                        let x = match head.task {
+                            ClassificationTask::SequenceCls => first_token(scope, &x)?,
+                            ClassificationTask::SequenceMean => mean_pool(scope, x, attention_mask.as_ref())?,
+                            ClassificationTask::Token | ClassificationTask::Span => x,
+                        };
+                        let x = if let Some(transform) = &head.transform {
+                            self.prediction_transform(scope, transform, x)?
+                        } else {
+                            x
+                        };
+                        let projection = self.make_linear(&head.output)?;
+                        let width = projection.output_width();
+                        let logits = projection.forward(scope, x)?;
+                        if matches!(head.task, ClassificationTask::Span) {
+                            if width != 2 {
+                                return Err(bad(format!(
+                                    "span output {:?} must have exactly two rows (start/end), got {width}; restore the original question-answering head",
+                                    head.output.weight,
+                                )));
+                            }
+                            let mut column = |index| scope.onnx(
+                                "Gather",
+                                &[(&logits).into(), Input::I64(index)],
+                                &[("axis", Attribute::Int(-1))],
+                            );
+                            Ok((HeadValues::Pair { primary: column(0)?, secondary: column(1)?, secondary_name: "end_logits" },
+                                "start_logits", 1, false, None))
+                        } else {
+                            Ok((HeadValues::Single(logits), "logits", width, false, None))
+                        }
+                    }
+                    EncoderHead::TokenScores(head) => {
+                        let transform = self.make_linear(&head.transform)?;
+                        let output = self.make_linear(&head.output)?;
+                        if output.output_width() != 1 {
+                            return Err(bad(format!(
+                                "token-score output {:?} must project to one score per token, got {} rows; restore the original scalar head",
+                                head.output.weight,
+                                output.output_width()
+                            )));
+                        }
+                        let x = transform.forward(scope, x)?;
+                        let x = head.activation.forward(scope, x)?;
+                        let logits = output.forward(scope, x)?;
+                        let scores = scope.onnx("Squeeze", &[(&logits).into(), Input::Ints(&[-1])], &[])?;
+                        Ok((HeadValues::Single(scores), "logits", 1, false, None))
                     }
                     EncoderHead::MaskedDiffusionLm {
                         output,
@@ -1182,8 +1515,8 @@ impl NonCausalEncoder {
                     } => {
                         let logits = self.make_linear(output)?.forward(scope, x)?;
                         Ok((
-                            logits,
-                            "logits".to_string(),
+                            HeadValues::Single(logits),
+                            "logits",
                             *output_vocab,
                             true,
                             Some(*output_vocab),
@@ -1192,7 +1525,17 @@ impl NonCausalEncoder {
                 }
             })?;
 
-        graph.output(&output_name, &final_out)?;
+        match final_out {
+            HeadValues::Single(value) => graph.output(output_name, &value)?,
+            HeadValues::Pair {
+                primary,
+                secondary,
+                secondary_name,
+            } => {
+                graph.output(output_name, &primary)?;
+                graph.output(secondary_name, &secondary)?;
+            }
+        }
         let built_graph = graph.finish()?;
         let source_bindings: Vec<TensorBinding> = self.def.tensors.values().cloned().collect();
         Ok(BuiltEncoderModel {
@@ -1202,7 +1545,7 @@ impl NonCausalEncoder {
             output_dim,
             max_sequence_length: max_seq,
             pooling: self.def.pooling,
-            output_name,
+            output_name: output_name.into(),
             is_diffusion,
             output_vocab,
         })
@@ -1360,13 +1703,16 @@ impl NonCausalEncoder {
                                     projection,
                                     groups,
                                     widths,
+                                    output_biases,
                                 } => {
-                                    let qkv = crate::nn::Projection3::grouped(
-                                        self.make_linear(projection)?,
-                                        *groups,
-                                        *widths,
-                                    )?
-                                    .forward(s, sa_in)?;
+                                    let qkv = self
+                                        .make_grouped_projection(
+                                            projection,
+                                            *groups,
+                                            *widths,
+                                            output_biases,
+                                        )?
+                                        .forward(s, sa_in)?;
                                     (qkv.query, qkv.key, qkv.value)
                                 }
                                 QkvWeights::Separate { query, key, value } => (
@@ -1572,6 +1918,35 @@ impl NonCausalEncoder {
 fn encoder_key_mask(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
     let keep = op.cast(mask, DataType::Bool)?;
     op.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[1, 2])], &[])
+}
+
+fn mean_pool(op: &mut OpBuilder<'_>, rows: Value, mask: Option<&Value>) -> Result<Value> {
+    let Some(mask) = mask else {
+        return op.onnx(
+            "ReduceMean",
+            &[(&rows).into(), Input::Ints(&[1])],
+            &[("keepdims", Attribute::Int(0))],
+        );
+    };
+    let count = op.onnx("ReduceSum", &[mask.into(), Input::Ints(&[1])], &[])?;
+    let count = op.cast(&count, DataType::Float32)?;
+    let weights = op.cast(mask, DataType::Float32)?;
+    let weights = op.onnx("Unsqueeze", &[(&weights).into(), Input::Ints(&[-1])], &[])?;
+    let weighted = op.mul(&rows, &weights)?;
+    let summed = op.onnx(
+        "ReduceSum",
+        &[(&weighted).into(), Input::Ints(&[1])],
+        &[("keepdims", Attribute::Int(0))],
+    )?;
+    op.div(&summed, &count)
+}
+
+fn first_token(op: &mut OpBuilder<'_>, rows: &Value) -> Result<Value> {
+    op.onnx(
+        "Gather",
+        &[rows.into(), Input::I64(0)],
+        &[("axis", Attribute::Int(1))],
+    )
 }
 
 /// Compute symmetric bidirectional ALiBi bias `[1, heads, seq, seq]` = `-slope_h * |i - j|`.

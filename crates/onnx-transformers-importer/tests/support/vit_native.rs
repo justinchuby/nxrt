@@ -87,26 +87,28 @@ fn source_name(name: &str, current: bool, qkv_bias: bool) -> Option<String> {
 
 pub(super) fn reference_tokens(w: &Weights, pixels: &[f32]) -> Vec<Vec<f32>> {
     let positions = &w["positions"].values;
-    let cls = w["cls"]
-        .values
-        .iter()
-        .zip(positions)
-        .map(|(a, b)| a + b)
-        .collect();
-    let mut rows = vec![cls];
-    let positioned_prefix = if let Some(distill) = w.get("distillation") {
+    let mut rows = Vec::new();
+    if let Some(cls) = w.get("cls") {
+        rows.push(
+            cls.values
+                .iter()
+                .zip(positions)
+                .map(|(a, b)| a + b)
+                .collect(),
+        );
+    }
+    if let Some(distill) = w.get("distillation") {
+        let offset = rows.len() * HIDDEN;
         rows.push(
             distill
                 .values
                 .iter()
-                .zip(&positions[HIDDEN..2 * HIDDEN])
+                .zip(&positions[offset..offset + HIDDEN])
                 .map(|(a, b)| a + b)
                 .collect(),
         );
-        2
-    } else {
-        1
-    };
+    }
+    let positioned_prefix = rows.len();
     if let Some(registers) = w.get("registers") {
         rows.extend(
             registers
@@ -283,6 +285,145 @@ fn vit_preserves_patch_coordinates_and_classifies_the_final_cls_token() {
             .err()
             .expect("fixed square-image profile must reject a rectangular input declaration");
             assert!(format!("{error:#}").contains("is not square"));
+        }
+    }
+}
+
+#[test]
+fn ijepa_returns_only_raster_tokens_and_classifies_their_final_mean() {
+    let root = tempfile::tempdir().unwrap();
+    let bare = tempfile::tempdir().unwrap();
+    let mut weights = fixture(true);
+    weights.remove("cls");
+    let positions = weights.get_mut("positions").unwrap();
+    positions.shape[1] -= 1;
+    positions.values.drain(..HIDDEN);
+    let mut cfg = json!({
+        "model_type":"ijepa", "architectures":["IJepaForImageClassification"], "image_size":IMAGE,
+        "patch_size":PATCH, "num_channels":CHANNELS, "hidden_size":HIDDEN, "num_hidden_layers":LAYERS,
+        "num_attention_heads":HEADS, "intermediate_size":INTERMEDIATE, "layer_norm_eps":EPSILON,
+        "mlp_ratio": INTERMEDIATE as f64 / HIDDEN as f64, "num_labels":LABELS, "torch_dtype":"float32",
+    });
+    let names = |n: &str, current: bool| source_name(n, current, true).unwrap();
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &cfg,
+        |n| Some(names(n, true).replacen("vit.", "ijepa.", 1)),
+        &[],
+    );
+    cfg["architectures"] = json!(["IJepaModel"]);
+    write_mapped_checkpoint(
+        bare.path(),
+        &weights,
+        &cfg,
+        |n| {
+            (!n.starts_with("classifier.")).then(|| {
+                let name = names(n, false);
+                name.strip_prefix("vit.").unwrap().to_owned()
+            })
+        },
+        &[],
+    );
+
+    let logits = import_image_classification_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let features =
+        import_image_feature_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+            .unwrap_or_else(|e| panic!("{e:#}"));
+    let base =
+        import_image_feature_checkpoint(bare.path(), Arc::new(Admission), ImportOptions::default())
+            .unwrap_or_else(|e| panic!("{e:#}"));
+    let layout = ImageFeatureLayout::Tokens {
+        sequence_length: POSITIONS - 1,
+        hidden_size: HIDDEN,
+    };
+    assert_eq!(features.layout, layout);
+    assert_eq!(base.layout, layout);
+    assert_eq!(features.pixel_dimensions, Some((IMAGE, IMAGE)));
+    assert!(
+        features
+            .weights
+            .named_initializer("classifier.weight")
+            .is_none()
+    );
+    for (name, tensor) in &weights {
+        let name = names(name, true).replacen("vit.", "ijepa.", 1);
+        let bound = logits.weights.named_initializer(&name).unwrap();
+        assert_eq!(bound.weight().dims(), tensor.shape);
+        assert_eq!(
+            logits.weights.bytes(bound.weight()).unwrap(),
+            tensor
+                .values
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            logits
+                .weights
+                .external_mmap_provenance(bound.weight())
+                .is_some()
+        );
+    }
+    let shape = [1, CHANNELS, IMAGE, IMAGE];
+    let pixels: Vec<_> = (0..shape.iter().product())
+        .map(|i| (i * 13 % 29) as f32 * 0.091 - 0.83)
+        .collect();
+    let input = Tensor::from_f32(&shape, &pixels).unwrap();
+    let tokens = reference_tokens(&weights, &pixels);
+    let pooled: Vec<_> = (0..HIDDEN)
+        .map(|i| tokens.iter().map(|row| row[i]).sum::<f32>() / tokens.len() as f32)
+        .collect();
+    let expected_logits = linear(&weights, "classifier", &pooled);
+    let expected_features: Vec<_> = tokens.into_iter().flatten().collect();
+    for opt in ["none", "all"] {
+        for (graph, weights, name, shape, expected) in [
+            (
+                &logits.graph,
+                &logits.weights,
+                "logits",
+                vec![1, LABELS],
+                &expected_logits,
+            ),
+            (
+                &features.graph,
+                &features.weights,
+                "hidden_states",
+                vec![1, POSITIONS - 1, HIDDEN],
+                &expected_features,
+            ),
+            (
+                &base.graph,
+                &base.weights,
+                "hidden_states",
+                vec![1, POSITIONS - 1, HIDDEN],
+                &expected_features,
+            ),
+        ] {
+            assert_eq!(graph.opset_import(""), Some(29));
+            assert!(graph.nodes().values().all(|n| n.is_default_domain()));
+            let mut session = InferenceSession::builder()
+                .model_graph(graph.clone(), weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", opt)
+                .build()
+                .unwrap();
+            assert_eq!(session.outputs()[0].name, name);
+            let output = session.run(&[("pixel_values", &input)]).unwrap();
+            assert_eq!(output[0].shape, shape);
+            let actual = output[0].to_vec_f32();
+            assert_eq!(actual.len(), expected.len());
+            for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+                assert!(
+                    (a - b).abs() < 5e-4,
+                    "{opt}, {name}[{i}]: Native={a} scalar={b}"
+                );
+            }
         }
     }
 }

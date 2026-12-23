@@ -229,6 +229,88 @@ for individual handles, wrappers, module fields or names. Graph/source
 identity, actual backing ownership, cancellation and output commit semantics
 remain separate correctness requirements.
 
+## Composing a decoder in a caller-owned graph
+
+A task owns public ports and feedback. A module consumes graph-local versions
+and returns their successors. This lets an application fuse audio features
+with token embeddings before calling the same dense layers as a built-in task.
+The [independent checkpoint consumer](../../examples/mobius-authoring/checkpoint/tests/public.rs)
+exports that example and the [Native reader](../../examples/mobius-authoring/native/tests/portable.rs)
+runs it after the source directory has been deleted.
+
+```text
+  tokens → TokenEmbedding ─┐
+                          Add → DenseForward → logits
+  audio features ─────────┘          ↑    │
+                           KvCache ──┘    └─→ next KvCache
+                               ↑                    │
+                               └── caller feedback ─┘
+```
+
+1. Lower the decoder for its effective context once. Use
+   `cache_specs(batch)` to get actual participating layers in forward order.
+   The context, layer, heads and separate key and value widths must match.
+2. Choose append KV with a shared symbolic past length or indexed KV with
+   contiguous absolute positions and the declared capacity. Indexed KV
+   requires unpadded full attention, equal K/V widths and default scale.
+   A single forward uses one addressing policy. Use
+   `position_history_input` for a mask that needs prior coordinates.
+3. Pass `Vec<KvCache>` into `DenseInputs`. Bind returned versions to the
+   original declarations with `kv_output` and `PositionHistory::bind`.
+   Use `transient_kv` for a self-contained prefill. A transient pair can
+   participate in causal attention but cannot be published as persistent
+   feedback. Graph identity is checked in both cases.
+4. Finish the component and use `bind_weights` to give the graph to a
+   keyed loader while preserving the authored interface. Supply the retained
+   owner to `ModelAssembly`. Binding, assembly and export require no session.
+
+### Who owns a state fact?
+
+A fact belongs in the state service contract when a decision **between calls**
+depends on it. An operator defines a transition from inputs and current state
+to outputs and successor state. The workflow specifies which successors travel
+together, where they go and what the runtime may do with them.
+
+```text
+ operator or portable subgraph          workflow and state service
+ ┌────────────────────────────┐         ┌───────────────────────────────┐
+ │ (input, old) → (out, next) │──ports─▶│ bind cells, validate, publish │
+ │ algorithm and parameters   │         │ reuse, fork, rollback bounds  │
+ └────────────────────────────┘         └──────────────┬────────────────┘
+                                                      ▼
+                                     EP storage, synchronization, views
+```
+
+| Example | Operator or subgraph | State contract across calls |
+|---|---|---|
+| LSTM | Gates and cell equations | H and C share one replacement group |
+| Linear attention | Matrix update and readout | Matrix port, shape recurrence and seed |
+| Causal convolution | Kernel and dilation determine history width | Actual history tensor and replacement |
+| Philox | Counter advancement and word order | Explicitly seeded uint32[6] feedback |
+| Audio framing | Hop, padding and end-of-stream logic | Overlap, cursor, origin and EOS form one group |
+| Sliding KV | Mask and position calculation | Optional `retention` describes the window and pinned prefix |
+| Compressed KV | How to compute each record | `compression` maps tokens to records and pairs records with carries |
+
+For example, switching an audio operator from dropping to padding the last
+frame changes the graph while the same four feedback ports still suffice.
+Conversely, rolling a compressed sequence back to 13 tokens with four tokens
+per record requires retaining three records and restoring the corresponding
+carry. The runtime needs that coordinate mapping even when the graph is idle.
+
+The author derives a retention bound only when the graph can guarantee it.
+Absence of a bound grants no additional eviction permission. A declaration
+alone does not implement compaction or authorize an EP to discard inputs.
+The Native CPU compact GQA path checks the graph window against explicit
+retention and declines the optimization for mismatched bounds or pinned
+tokens. Its contiguous suffix cannot represent a separate prefix.
+Use `extension` only for a required, versioned runtime service. A new operator
+with ordinary feedback needs no registration in the metadata crate.
+
+An equal tensor shape does not establish semantic interchangeability. Share
+only through explicitly identified workflow cells and compatible component
+bindings. The model graph remains part of the identity of any reusable state.
+Portable exports use ONNX feedback ports. See [experimental state operators](STATE_OPERATORS.md) for opt-in bounded FP32 KV export and its invocation guards.
+
 ## Final model assembly
 
 Hybrid QSA tasks bind two separate typed replacement edges: the pooled
@@ -262,15 +344,20 @@ starts with existing ONNX may adopt its final IR without changing its opset.
 
 `ModelAssembly::finish` binds the components to one typed
 `InferenceMetadata` declaration, checks port inventories and tensor contracts,
-and retains the original initializer owners supplied by the frontend. The root
-workflow must preserve the authored state group's reuse and capabilities,
-including eviction, rollback, snapshot, fork, and cascade dependencies. Direct
+and retains the original initializer owners supplied by the frontend. Each
+workflow must preserve the authored state contracts, reuse and capabilities
+of the components it invokes, including nested branches and loop setup.
+These checks cover eviction, rollback, snapshot, fork, and cascade dependencies. Direct
 SSA links cannot connect incompatible fixed graph extents, even when the
 portable declarations leave those axes unconstrained. A plain
 stateless graph needs neither a workflow nor metadata. PT2 continues to declare
 source-specific mutations and defaults; `Never` omits metadata, not the
 mutation signature or original initializer. Engine workflow preparation submits
 its final graph interfaces and typed workflow to the same metadata finalizer.
+Transformers encoder, decoder and vision components pass through assembly
+after binding the original checkpoint. GGUF validates topology and state
+ports after function packaging. Its keyed files remain unresolved until
+session admission, so graph construction performs no extra weight mapping.
 
 Assembly does not open files, serialize an ONNX model, or select an execution
 provider. A separate directory writer can use the retained owner to encode
@@ -362,3 +449,55 @@ GPU execution and unvalidated architectures/checkpoints remain outside these
 scoped results. Historical test counts do not transfer to later code.
 
 The shared dense decoder now has four explicit optional typed normalization slots, so OLMo2 can declare absent pre-norms and real branch post-norms without a second decoder loop. Full-projection Q/K RMS and StableLM per-head centered LayerNorm are separate typed semantics. Original NeoX, StableLM, Qwen2MoE and OLMo2 source frontends have scoped Native/NumPy/HF evidence; [Engine acceptance](../validation/2026-12-06-dense-engine/) additionally executes their original sources through preparation, canonical metadata validation and Native lifecycle with explicit test tokenizers. These authored F32 cases do not establish full checkpoints, production tokenizers, quantized-family or GPU parity.
+
+## Sharing a package across execution profiles
+
+When distributing both KV encodings, author the forward once. Finish
+with `StateEncoding::ExperimentalV1`, bind external weights once and write
+that component. Then consume it with `ComponentArtifact::expand_kv` and
+write the resulting portable component with the same weight owner. The
+conversion preserves public ports, roles and parameter IDs. A portable-only
+export still uses `finish_component()` directly.
+
+`ComponentArtifact::kv_feedback()` resolves the final input/output IDs and
+per-layer capacities from bounded append declarations. It pairs Key and
+Value by role within a layer, independent of declaration order. Assembly
+and expansion check these bindings against the experimental graph. A
+mismatched writer or bound must be corrected at the source. The returned
+IDs are local to that graph and must be resolved again after a reload.
+
+Resolve the semantic variant first. A portable graph and its experimental
+state graph can share the same external ranges. They still require independent
+graph validation. The [state operators](STATE_OPERATORS.md) example tests
+handoff after dropping the producer and reopening the two variants from a
+single package. The loader test runs two steps with a value projection and
+an output bias. It checks identical backing IDs, offsets, lengths and dtypes
+for each parameter across variants after deleting the original checkpoint. A provider can still make its own packed copy.
+
+Applications may serialize an array of `onnx_model_package::PreparedArtifact`
+as `executor_info.nxrt.prepared_v1`. Use `ModelPackage::select_index` and
+`SelectedVariantIndex::load_prepared` only when the host has independently
+established the following identities from the admitted graph and live target.
+
+|PreparedTarget fields|What must agree|
+|---|---|
+|graph, weights, semantics|Content identities for this computation, its exact weight set and its semantic contract|
+|provider_abi, compiler_abi, runtime_abi, device|Provider and compiler revisions, runtime ABI and device requirements|
+|precision, shape, capacity, options|Numeric mode, shape profile, bounds and all other compilation options|
+
+Use canonical versioned identities. Empty values are invalid and matching is
+exact. For a dimension without restrictions supply an explicit profile identity.
+The package library never infers compatibility from filenames or a provider name.
+
+- `Absent` and `Incompatible` leave the ordinary graph available for runtime
+  planning. A missing file belonging to a different profile is never opened.
+- A matched file is read under the package path policy and caller byte budget.
+  The caller approves the exact bytes for the independently derived target.
+  Authentication and permission to load executable code belong to the host.
+  An index entry cannot grant either. Load the returned bytes, without
+  reopening a filename. An ambiguous, missing, oversized or rejected matched
+  artifact is an error.
+- Full package validation checks every indexed file. It cannot verify whether
+  binary contents are suitable for a device. Default execution does not
+  load prepared files. This API provides optional admission and fallback.
+  Export and execution of native binaries belong to their providers.

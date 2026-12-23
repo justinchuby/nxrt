@@ -77,7 +77,7 @@ fn compare_fused_experts(checkpoint_env: &str, reference_env: &str, selections: 
                 "ml_drift",
                 "metal",
                 Default::default(),
-                nxrt_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+                nxrt_session::plugin_interop::PluginPlacement::AllowCpuFallback,
             )
             .unwrap(),
             Arc::new(CpuExecutionProvider::new().unwrap()),

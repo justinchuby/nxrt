@@ -1477,7 +1477,9 @@ impl Builder {
             group.to_string(),
             StateGroupContract {
                 kind,
-                properties: declared.and_then(|group| group.properties.clone()),
+                retention: declared.and_then(|group| group.retention),
+                compression: declared.and_then(|group| group.compression),
+                extension: declared.and_then(|group| group.extension.clone()),
                 sequence_axis: declared
                     .map(|group| group.sequence_axis)
                     .unwrap_or_else(|| (kind != StateKind::Recurrent).then_some(2)),

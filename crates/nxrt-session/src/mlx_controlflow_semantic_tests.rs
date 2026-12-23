@@ -7,12 +7,11 @@ use std::sync::Arc;
 fn plugin() -> Arc<PluginExecutionProvider> {
     let library = std::env::var_os("NXRT_MLX_PLUGIN_PATH")
         .expect("set NXRT_MLX_PLUGIN_PATH to the production MLX semantic/control-flow plugin");
-    let cpu = Arc::new(
-        nxrt_ep_cpu::CpuExecutionProvider::with_resources_and_backend(
-            Default::default(),
-            nxrt_ep_cpu::CpuBackend::Generic,
-        ),
+    let mut cpu = nxrt_ep_cpu::CpuExecutionProvider::with_resources_and_backend(
+        Default::default(),
+        nxrt_ep_cpu::CpuBackend::Generic,
     );
+    nxrt_ep_api::ExecutionProvider::initialize(&mut cpu, &Default::default()).unwrap();
     Arc::new(
         PluginExecutionProvider::new(
             crate::plugin_interop::NativePluginSpec::host(
@@ -21,10 +20,10 @@ fn plugin() -> Arc<PluginExecutionProvider> {
                 "mlx",
                 "mlx",
                 Default::default(),
-                crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+                crate::plugin_interop::PluginPlacement::AllowCpuFallback,
             )
             .unwrap(),
-            cpu,
+            Arc::new(cpu),
         )
         .unwrap(),
     )

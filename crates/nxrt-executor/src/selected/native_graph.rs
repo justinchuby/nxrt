@@ -555,6 +555,26 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         self.compile_body(request, leaf_provider, Some(pass_context))
     }
 
+    fn prepare_required_host_work(
+        &self,
+        request: TensorBodyRequest<'_>,
+        leaf_provider: &dyn ExecutionProvider,
+    ) -> nxrt_ep_api::Result<Option<Graph>> {
+        if request.scope != GraphKernelScope::Unscoped
+            || request.output_storage != TensorBodyOutputStorage::CallerProvided
+            || request.execution_resources.is_some()
+        {
+            return Ok(None);
+        }
+        let output = BodyOutputContract::for_request(&request, true);
+        Ok(
+            match self.prepare_tensor_body(&request, leaf_provider, output)? {
+                PreparedGraph::Ready { graph, .. } => Some(*graph),
+                PreparedGraph::Declined(_) => None,
+            },
+        )
+    }
+
     fn compile_root_host_program(
         &self,
         request: TensorBodyRequest<'_>,

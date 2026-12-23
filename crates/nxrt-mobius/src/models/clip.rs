@@ -232,6 +232,7 @@ pub enum VisionProjector {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClassifierPooling {
     ClassToken,
+    MeanPatches,
     ClassAndMeanPatches,
 }
 
@@ -690,7 +691,7 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
         } => {
             require(
                 "classifier",
-                has_cls,
+                *pooling == ClassifierPooling::MeanPatches || has_cls,
                 "class-token classification requires a declared class token",
             )?;
             let (labels, input) = validate_linear(&d, projection, &mut used)?;
@@ -3354,20 +3355,27 @@ impl ClipModel {
                 features.encoder_features.clone()
             }
             ProjectorModule::Classifier { index, pooling, .. } => {
-                let cls = token_at(op, &features.encoder_features, *index)?;
-                if *pooling == ClassifierPooling::ClassAndMeanPatches {
-                    let mean = op.onnx(
+                let mean_patches = |op: &mut OpBuilder<'_>| {
+                    op.onnx(
                         "ReduceMean",
                         &[Input::Value(&features.patch_features), Input::Ints(&[1])],
                         &[("keepdims", Attribute::Int(0))],
-                    )?;
-                    op.onnx(
-                        "Concat",
-                        &[(&cls).into(), (&mean).into()],
-                        &[("axis", Attribute::Int(1))],
-                    )?
-                } else {
-                    cls
+                    )
+                };
+                match pooling {
+                    ClassifierPooling::ClassToken => {
+                        token_at(op, &features.encoder_features, *index)?
+                    }
+                    ClassifierPooling::MeanPatches => mean_patches(op)?,
+                    ClassifierPooling::ClassAndMeanPatches => {
+                        let cls = token_at(op, &features.encoder_features, *index)?;
+                        let mean = mean_patches(op)?;
+                        op.onnx(
+                            "Concat",
+                            &[(&cls).into(), (&mean).into()],
+                            &[("axis", Attribute::Int(1))],
+                        )?
+                    }
                 }
             }
             _ => features.patch_features.clone(),

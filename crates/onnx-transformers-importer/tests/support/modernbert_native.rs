@@ -2,6 +2,8 @@ use super::{Admission, SourceTensor, Weights, add, gelu_exact, write_mapped_chec
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_encoder_checkpoint, import_masked_lm_checkpoint,
+    import_question_answering_checkpoint, import_sequence_classification_checkpoint,
+    import_token_classification_checkpoint,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -116,7 +118,7 @@ fn rotate(x: &mut [f32], pos: usize, base: f32) {
     }
 }
 
-fn reference(w: &Weights) -> (Vec<f32>, Vec<f32>) {
+fn reference(w: &Weights, keep: &[i64]) -> (Vec<f32>, Vec<f32>) {
     let embedding = &w["model.embeddings.tok_embeddings.weight"].values;
     let mut hidden: Vec<_> = IDS
         .iter()
@@ -154,7 +156,7 @@ fn reference(w: &Weights) -> (Vec<f32>, Vec<f32>) {
                 let scores: Vec<_> = qkv
                     .iter()
                     .enumerate()
-                    .filter(|(j, _)| KEEP[*j] != 0 && (layer != 1 || i.abs_diff(*j) <= 1))
+                    .filter(|(j, _)| keep[*j] != 0 && (layer != 1 || i.abs_diff(*j) <= 1))
                     .map(|(j, qkv_j)| {
                         let score = qkv[i][start..end]
                             .iter()
@@ -237,7 +239,7 @@ fn modernbert_retains_fused_geglu_and_distinct_rotary_windows_with_padding() {
             cfg["position_embedding_type"] = json!("absolute");
         }
         write_mapped_checkpoint(root.path(), &weights, &cfg, |n| Some(n.into()), &[]);
-        let (hidden, logits) = reference(&weights);
+        let (hidden, logits) = reference(&weights, &KEEP);
         let features =
             import_encoder_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
                 .unwrap_or_else(|e| panic!("{e:#}"));
@@ -309,6 +311,181 @@ fn modernbert_retains_fused_geglu_and_distinct_rotary_windows_with_padding() {
                         (a - b).abs() < 5e-4,
                         "{}[{i}]: Native={a} scalar={b}",
                         imported.model.output_name
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn modernbert_task_heads_preserve_normalized_transform_and_pooling_order() {
+    let mask = [0, 2, 1, 1, 0];
+    let ids = Tensor::from_i64(&[1, IDS.len()], &IDS).unwrap();
+    let keep = Tensor::from_i64(&[1, IDS.len()], &mask).unwrap();
+    for (class, pooling, labels, bias) in [
+        ("ModernBertForSequenceClassification", "cls", 3, false),
+        ("ModernBertForSequenceClassification", "mean", 3, true),
+        ("ModernBertForTokenClassification", "mean", 3, true),
+        ("ModernBertForQuestionAnswering", "cls", 2, false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut weights = fixture(bias);
+        weights.remove("decoder.bias");
+        weights.insert(
+            "classifier.weight".into(),
+            SourceTensor {
+                shape: vec![labels, HIDDEN],
+                values: (0..labels * HIDDEN)
+                    .map(|i| (i * 13 % 29) as f32 * 0.084 - 0.86)
+                    .collect(),
+            },
+        );
+        weights.insert(
+            "classifier.bias".into(),
+            SourceTensor {
+                shape: vec![labels],
+                values: (0..labels).map(|i| i as f32 * 0.23 - 0.14).collect(),
+            },
+        );
+        let cfg = json!({
+            "model_type":"modernbert", "architectures":[class], "num_labels":labels,
+            "hidden_size":HIDDEN, "num_attention_heads":HEADS, "intermediate_size":FF,
+            "num_hidden_layers":BASES.len(), "vocab_size":VOCAB, "max_position_embeddings":12,
+            "local_attention":2, "norm_eps":EPS, "norm_bias":bias, "attention_bias":bias,
+            "mlp_bias":bias, "classifier_bias":bias, "classifier_pooling":pooling,
+            "global_attn_every_n_layers":2, "global_rope_theta":BASES[0], "local_rope_theta":BASES[1],
+            "torch_dtype":"float32", "reference_compile":false, "unpad_no_grad":false,
+        });
+        write_mapped_checkpoint(root.path(), &weights, &cfg, |n| Some(n.into()), &[]);
+        let import = match class {
+            "ModernBertForSequenceClassification" => import_sequence_classification_checkpoint,
+            "ModernBertForTokenClassification" => import_token_classification_checkpoint,
+            _ => import_question_answering_checkpoint,
+        };
+        let sequence = class == "ModernBertForSequenceClassification";
+        let span = class == "ModernBertForQuestionAnswering";
+        let imported = import(root.path(), Arc::new(Admission), ImportOptions::default())
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        let features =
+            import_encoder_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+                .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(features.model.output_name, "hidden_states");
+        assert_eq!(imported.model.graph.opset_import(""), Some(29));
+        assert!(
+            imported
+                .model
+                .graph
+                .nodes()
+                .values()
+                .all(|node| node.is_default_domain())
+        );
+        for (role, data) in weights
+            .iter()
+            .filter(|(n, _)| n.starts_with("head.") || n.starts_with("classifier."))
+        {
+            let bound = imported.weights.named_initializer(role).unwrap();
+            assert_eq!(bound.weight().dims(), data.shape);
+            assert_eq!(
+                imported.weights.bytes(bound.weight()).unwrap(),
+                data.values
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                imported
+                    .weights
+                    .external_mmap_provenance(bound.weight())
+                    .is_some()
+            );
+            assert!(features.weights.named_initializer(role).is_none());
+        }
+
+        let classify = |x: &[f32]| {
+            let x: Vec<_> = linear(&weights, "head.dense", x)
+                .into_iter()
+                .map(gelu_exact)
+                .collect();
+            linear(&weights, "classifier", &norm(&weights, "head.norm", &x))
+        };
+        let (hidden, _) = reference(&weights, &mask);
+        let averaged = || {
+            (0..HIDDEN)
+                .map(|i| {
+                    hidden
+                        .chunks_exact(HIDDEN)
+                        .zip(mask)
+                        .map(|(row, m)| row[i] * m as f32)
+                        .sum::<f32>()
+                        / mask.into_iter().sum::<i64>() as f32
+                })
+                .collect::<Vec<_>>()
+        };
+        let (shape, expected) = if sequence {
+            let mean = averaged();
+            let cls = classify(&hidden[..HIDDEN]);
+            let weighted_mean = classify(&mean);
+            assert!(
+                cls.iter()
+                    .zip(&weighted_mean)
+                    .any(|(a, b)| (a - b).abs() > 0.01)
+            );
+            (
+                vec![1, labels],
+                vec![if pooling == "mean" {
+                    weighted_mean
+                } else {
+                    cls
+                }],
+            )
+        } else {
+            let rows: Vec<_> = hidden.chunks_exact(HIDDEN).map(classify).collect();
+            if span {
+                (
+                    vec![1, IDS.len()],
+                    (0..2)
+                        .map(|i| rows.iter().map(|row| row[i]).collect())
+                        .collect(),
+                )
+            } else {
+                (
+                    vec![1, IDS.len(), labels],
+                    vec![rows.into_iter().flatten().collect()],
+                )
+            }
+        };
+        for optimization in ["none", "all"] {
+            let mut session = InferenceSession::builder()
+                .model_graph(imported.model.graph.clone(), imported.weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", optimization)
+                .build()
+                .unwrap();
+            let names: &[&str] = if span {
+                &["start_logits", "end_logits"]
+            } else {
+                &["logits"]
+            };
+            assert!(
+                session
+                    .outputs()
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .eq(names.iter().copied())
+            );
+            let outputs = session
+                .run(&[("input_ids", &ids), ("attention_mask", &keep)])
+                .unwrap();
+            assert_eq!(outputs.len(), expected.len());
+            for (output, expected) in outputs.iter().zip(&expected) {
+                assert_eq!(output.shape, shape);
+                let actual = output.to_vec_f32();
+                assert_eq!(actual.len(), expected.len());
+                for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+                    assert!(
+                        (a - b).abs() < 5e-4,
+                        "{class} {pooling} {optimization}[{i}]: Native={a} scalar={b}"
                     );
                 }
             }

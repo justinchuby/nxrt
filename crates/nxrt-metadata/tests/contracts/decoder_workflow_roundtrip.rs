@@ -17,8 +17,8 @@ use std::{
 };
 
 use nxrt_metadata::schema::{
-    CompressedRecordFormat, CompressionRatio, StateAliasing, StateGroupContract,
-    StateGroupProperties, StateKind, WorkflowComponent, WorkflowSpec,
+    CompressedRecordContract, CompressedRecordFormat, CompressionRatio, StateAliasing,
+    StateGroupContract, StateKind, WorkflowComponent, WorkflowSpec,
 };
 use nxrt_metadata::{load_metadata, sole_decoder_component};
 
@@ -130,8 +130,8 @@ fn assert_heterogeneous_compressed_fixture(
     ] {
         let group = groups.get(name).expect("fixture record group");
         assert!(matches!(
-            &group.properties,
-            Some(StateGroupProperties::CompressedAttention {
+            &group.compression,
+            Some(CompressedRecordContract {
                 ratio: declared_ratio,
                 record_format,
                 ..
