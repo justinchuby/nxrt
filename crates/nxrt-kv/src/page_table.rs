@@ -3,7 +3,7 @@
 use crate::{
     Device, KvError, SequenceId,
     fp8::{Fp8Format, decode_f32 as decode_fp8, encode_f32 as encode_fp8},
-    telemetry::KvTelemetry,
+    telemetry::{KvTelemetry, TemporaryStore},
 };
 use std::sync::Arc;
 use std::{
@@ -744,7 +744,8 @@ impl Page {
         &self,
         target: Device,
         factory: &dyn KvPageStoreFactory,
-    ) -> Result<(Box<dyn KvPageStore>, PageMigration), KvError> {
+        telemetry: &TelemetryHandle,
+    ) -> Result<PreparedMigration, KvError> {
         let from = self.residency();
         let storage_types = self.storage_type_summary();
         let migration_error = |error: KvError| KvError::StateMigrationFailed {
@@ -761,6 +762,10 @@ impl Page {
         let mut replacement = factory
             .create(target, self.store_layout)
             .map_err(migration_error)?;
+        let observed = telemetry
+            .0
+            .as_ref()
+            .map(|t| t.temporary_store(replacement.allocated_bytes()));
         if replacement.residency() != target {
             return Err(migration_error(KvError::PageStoreWrongResidency {
                 requested: target,
@@ -771,14 +776,18 @@ impl Page {
             .store
             .copy_to(replacement.as_mut())
             .map_err(migration_error)?;
-        Ok((
+        if let Some(t) = &telemetry.0 {
+            t.note_migration(bytes_copied);
+        }
+        Ok(PreparedMigration {
             replacement,
-            PageMigration {
+            observed,
+            migration: PageMigration {
                 from,
                 to: target,
                 bytes_copied,
             },
-        ))
+        })
     }
 
     fn storage_type_summary(&self) -> String {
@@ -1129,6 +1138,30 @@ pub struct PageTable {
 #[derive(Debug, Default)]
 struct TelemetryHandle(Option<Arc<KvTelemetry>>);
 
+impl Drop for TelemetryHandle {
+    fn drop(&mut self) {
+        if let Some(t) = &self.0 {
+            t.end_traffic();
+        }
+    }
+}
+
+struct PreparedMigration {
+    replacement: Box<dyn KvPageStore>,
+    observed: Option<TemporaryStore>,
+    migration: PageMigration,
+}
+
+impl PreparedMigration {
+    fn install(mut self, page: &mut Page) -> PageMigration {
+        if let Some(t) = &mut self.observed {
+            t.replaces(page.allocated_bytes());
+        }
+        page.store = self.replacement;
+        self.migration
+    }
+}
+
 impl Clone for TelemetryHandle {
     fn clone(&self) -> Self {
         Self(None)
@@ -1165,6 +1198,7 @@ pub(crate) struct PageAllocationCheckpoint {
     device: Device,
     reused_page: Option<Page>,
     evicted_hot: Option<(PageId, Box<dyn KvPageStore>)>,
+    observed_snapshot: Option<TemporaryStore>,
     free_pages: HashMap<Device, Vec<PageId>>,
     stats: PageStats,
     clock: u64,
@@ -1201,12 +1235,8 @@ impl PageTable {
         }
         let transient_bytes = factory.allocation_bytes(target, page.store_layout);
         let _transient_lease = self.reserve_transient(transient_bytes)?;
-        let (replacement, migration) = page.prepare_migration(target, factory.as_ref())?;
-        self.pages
-            .get_mut(&page_id)
-            .expect("prepared page exists")
-            .store = replacement;
-        Ok(migration)
+        let prepared = page.prepare_migration(target, factory.as_ref(), &self.telemetry)?;
+        Ok(prepared.install(self.pages.get_mut(&page_id).expect("prepared page exists")))
     }
 
     fn migrate_residency_set(
@@ -1219,11 +1249,11 @@ impl PageTable {
             let factory = self.migration_factory.as_ref();
             let lease =
                 self.reserve_transient(factory.allocation_bytes(target, page.store_layout))?;
-            let (store, _) = page.prepare_migration(target, factory)?;
-            candidates.push((id, store, lease));
+            let prepared = page.prepare_migration(target, factory, &self.telemetry)?;
+            candidates.push((id, prepared, lease));
         }
-        for (id, store, _lease) in candidates {
-            self.pages.get_mut(&id).expect("prepared page exists").store = store;
+        for (id, prepared, _lease) in candidates {
+            prepared.install(self.pages.get_mut(&id).expect("prepared page exists"));
         }
         Ok(())
     }
@@ -1258,7 +1288,10 @@ impl PageTable {
         let [from, to] = self.pages.get_disjoint_mut([&source, &target]);
         let from = from.ok_or(KvError::PageNotFound(source))?;
         let to = to.ok_or(KvError::PageNotFound(target))?;
-        from.store.copy_to(to.store.as_mut())?;
+        let copied = from.store.copy_to(to.store.as_mut())?;
+        if let Some(t) = &self.telemetry.0 {
+            t.note_cow(copied);
+        }
         to.filled = from.filled;
         Ok(())
     }
@@ -1316,8 +1349,21 @@ impl PageTable {
         let transient_lease = self.reserve_transient(transient_bytes)?;
         let reused_page = reused_page_ref.cloned();
         let evicted_hot = evicted_page.map(|(page_id, page)| (page_id, page.store.clone()));
+        // A free destination and an eviction victim are mutually exclusive.
+        let observed_snapshot = self.telemetry.0.as_ref().and_then(|t| {
+            reused_page
+                .as_ref()
+                .map(Page::allocated_bytes)
+                .or_else(|| {
+                    evicted_hot
+                        .as_ref()
+                        .map(|(_, store)| store.allocated_bytes())
+                })
+                .map(|bytes| t.snapshot_store(bytes))
+        });
         let checkpoint = PageAllocationCheckpoint {
             device,
+            observed_snapshot,
             reused_page,
             evicted_hot,
             free_pages: self.free_pages.clone(),
@@ -1365,9 +1411,14 @@ impl PageTable {
         allocated_page: PageId,
     ) -> Result<(), KvError> {
         if let Some(page) = checkpoint.reused_page.take() {
+            if let Some(t) = &mut checkpoint.observed_snapshot {
+                t.replaces(self.pages[&allocated_page].allocated_bytes());
+            }
             self.pages.insert(allocated_page, page);
-        } else {
-            self.pages.remove(&allocated_page);
+        } else if let Some(page) = self.pages.remove(&allocated_page)
+            && let Some(t) = &self.telemetry.0
+        {
+            t.remove_store(page.allocated_bytes());
         }
         self.free_pages = std::mem::take(&mut checkpoint.free_pages);
         self.stats = checkpoint.stats;
@@ -1379,6 +1430,9 @@ impl PageTable {
                 .get_mut(&page_id)
                 .ok_or(KvError::PageNotFound(page_id))?;
             debug_assert_eq!(store.residency(), checkpoint.device);
+            if let Some(t) = &mut checkpoint.observed_snapshot {
+                t.replaces(page.allocated_bytes());
+            }
             page.store = store;
         }
         self.note_ref_count_change(1, 0);
@@ -1672,8 +1726,8 @@ impl PageTable {
         allocated
     }
 
-    /// Cumulative page activity since this table was created.
-    /// Attach a lock-free telemetry mirror to this pool.
+    /// Attach a dedicated lock-free telemetry mirror to this pool. Traffic
+    /// starts at attachment. Existing allocation statistics retain their history.
     ///
     /// Seeds the mirror from the pool's current state rather than leaving it at
     /// zero, because attaching to an already-warm pool would otherwise publish
@@ -1683,7 +1737,8 @@ impl PageTable {
         telemetry.publish_counters(&self.stats);
         let (in_use, shared) = self.live_page_counts();
         telemetry.set_live_gauges(in_use, shared);
-        self.telemetry = TelemetryHandle(Some(telemetry));
+        self.telemetry = TelemetryHandle(Some(Arc::clone(&telemetry)));
+        telemetry.start_traffic(self.pool_bytes());
     }
 
     /// Count live and shared pages by walking the pool.
@@ -1834,6 +1889,9 @@ impl PageTable {
             page.ref_count = 1;
             self.clock += 1;
             page.last_access = self.clock;
+            if let Some(t) = &self.telemetry.0 {
+                t.add_store(page.allocated_bytes());
+            }
             self.pages.insert(page_id, page);
             self.note_ref_count_change(0, 1);
             return Some(page_id);
@@ -2167,6 +2225,33 @@ mod migration_tests {
     }
 
     #[test]
+    fn observing_a_warm_pool_scopes_traffic_to_one_attachment() {
+        let (mut table, page) = mixed_table();
+        let meter = Arc::new(KvTelemetry::default());
+        table.attach_telemetry(meter.clone());
+        let bytes = table.pool_bytes();
+        table.migrate_page(page, Device::Cpu).unwrap();
+        let observed = meter.page_traffic();
+        assert_eq!(observed.migration_pages, 1);
+        assert_eq!(observed.peak_store_bytes, bytes * 2);
+        table.clone().migrate_page(page, Device::Gpu(0)).unwrap();
+        assert_eq!(meter.page_traffic(), observed);
+        table.attach_telemetry(meter.clone());
+        table.migrate_page(page, Device::Cpu).unwrap();
+        assert_eq!(
+            meter.page_traffic(),
+            crate::KvPageTraffic {
+                store_bytes: bytes,
+                peak_store_bytes: bytes,
+                ..Default::default()
+            }
+        );
+        drop(table);
+        assert_eq!(meter.page_traffic().store_bytes, 0);
+        assert_eq!(meter.page_traffic().peak_store_bytes, bytes);
+    }
+
+    #[test]
     fn later_page_refusal_keeps_the_sequence_in_its_source_tier() {
         let (mut table, first) = mixed_table();
         table.hot_capacity = 2;
@@ -2176,6 +2261,9 @@ mod migration_tests {
             table.pages.get_mut(&id).unwrap().ref_count = 1;
             table.push_page(1, id);
         }
+        let meter = Arc::new(KvTelemetry::default());
+        table.attach_telemetry(meter.clone());
+        let bytes = table.pool_bytes() / 2;
         let before = [first, second].map(|id| snapshot(&table.pages[&id]));
 
         table.set_migration_factory(Arc::new(FailSecondMigration::default()));
@@ -2183,6 +2271,11 @@ mod migration_tests {
         assert!(error.to_string().contains("second page refused"));
         assert_eq!(table.sequence_hot_pages(1), 2);
         assert_eq!(table.stats.hot_evictions, 0);
+        let traffic = meter.page_traffic();
+        assert_eq!(traffic.migration_pages, 1);
+        assert_eq!(traffic.migration_bytes, bytes);
+        assert_eq!(traffic.store_bytes, 2 * bytes);
+        assert_eq!(traffic.peak_store_bytes, 3 * bytes);
 
         table.set_migration_factory(Arc::new(HostPageStoreFactory));
         assert_eq!(table.evict_sequence_to_cold(1).unwrap(), 2);
@@ -2199,6 +2292,11 @@ mod migration_tests {
         table.set_migration_factory(Arc::new(HostPageStoreFactory));
         assert_eq!(table.restore_sequence_to_hot(1).unwrap(), 2);
         assert_eq!(table.get_sequence(1).unwrap(), [first, second]);
+        let traffic = meter.page_traffic();
+        assert_eq!(traffic.migration_pages, 6);
+        assert_eq!(traffic.migration_bytes, 6 * bytes);
+        assert_eq!(traffic.store_bytes, 2 * bytes);
+        assert_eq!(traffic.peak_store_bytes, 4 * bytes);
         assert_eq!(
             [first, second].map(|id| snapshot(&table.pages[&id])),
             before
@@ -2292,7 +2390,8 @@ mod migration_tests {
 
     impl KvPageStoreFactory for DeviceOnlyFactory {
         fn allocation_bytes(&self, _residency: Device, layout: PageStoreLayout) -> u64 {
-            layout.host_allocated_bytes()
+            // Deliberate padding distinguishes store size from payload copied.
+            layout.host_allocated_bytes() + 64
         }
 
         fn create(
@@ -2302,14 +2401,7 @@ mod migration_tests {
         ) -> Result<Box<dyn KvPageStore>, KvError> {
             Ok(Box::new(DeviceOnlyStore {
                 residency,
-                bytes: vec![
-                    0;
-                    layout.f32_len * size_of::<f32>()
-                        + layout.f16_len * size_of::<half::f16>()
-                        + layout.int8_len
-                        + layout.fp8_len
-                        + layout.scale_len * size_of::<f32>()
-                ],
+                bytes: vec![0; self.allocation_bytes(residency, layout) as usize],
             }))
         }
     }
@@ -2517,8 +2609,15 @@ mod migration_tests {
     #[test]
     fn device_only_store_has_no_implicit_host_view_or_materialization() {
         let (mut table, page_id) = mixed_table();
+        let meter = Arc::new(KvTelemetry::default());
+        table.attach_telemetry(meter.clone());
+        let bytes = table.pool_bytes();
         table.set_migration_factory(Arc::new(DeviceOnlyFactory));
         table.migrate_page(page_id, Device::Gpu(1)).unwrap();
+        let moved = meter.page_traffic();
+        assert_eq!(moved.migration_bytes, bytes);
+        assert_eq!(moved.store_bytes, bytes + 64);
+        assert_eq!(moved.peak_store_bytes, 2 * bytes + 64);
         let page = &table.pages[&page_id];
         assert_eq!(page.residency(), Device::Gpu(1));
         assert!(page.host_view().is_none());
@@ -2527,6 +2626,11 @@ mod migration_tests {
             Err(KvError::PageNotHostAddressable(id)) if id == page_id
         ));
         assert!(table.migrate_page(page_id, Device::Cpu).is_err());
+        let failed = meter.page_traffic();
+        assert_eq!(failed.peak_store_bytes, 2 * (bytes + 64));
+        assert_eq!(failed.store_bytes, table.pool_bytes());
+        assert_eq!(failed.migration_bytes, bytes);
+        assert_eq!(failed.migration_pages, 1);
     }
 }
 

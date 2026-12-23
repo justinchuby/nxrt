@@ -2384,7 +2384,10 @@ mod tests {
             .iter()
             .map(|(page_id, page)| (*page_id, page.residency()))
             .collect::<std::collections::HashMap<_, _>>();
-        for _ in 0..4 {
+        let meter = Arc::new(crate::KvTelemetry::default());
+        cache.page_table.attach_telemetry(meter.clone());
+        let bytes = cache.page_table.pool_bytes() / 3;
+        for attempt in 1..=4 {
             assert!(
                 cache
                     .append_token_kv(
@@ -2408,6 +2411,16 @@ mod tests {
                 residency_before
             );
             assert_eq!(cache.len(forked).unwrap(), 1);
+            // Restoring metadata cannot undo an already copied eviction.
+            let traffic = meter.page_traffic();
+            assert_eq!(traffic.cow_pages, 0);
+            assert_eq!(traffic.cow_bytes, 0);
+            assert_eq!(traffic.migration_pages, attempt);
+            assert_eq!(traffic.migration_bytes, attempt * bytes);
+            assert_eq!(traffic.snapshot_pages, attempt);
+            assert_eq!(traffic.snapshot_bytes, attempt * bytes);
+            assert_eq!(traffic.store_bytes, cache.page_table.pool_bytes());
+            assert_eq!(traffic.peak_store_bytes, 5 * bytes);
         }
 
         fail_copy.store(false, Ordering::Relaxed);
@@ -2417,6 +2430,9 @@ mod tests {
                 &borrowed_layers(&small_layers([5.0, 6.0, 7.0, 8.0])),
             )
             .unwrap();
+        assert_eq!(meter.page_traffic().cow_bytes, bytes);
+        assert_eq!(meter.page_traffic().store_bytes, 4 * bytes);
+        assert_eq!(meter.page_traffic().peak_store_bytes, 5 * bytes);
         assert_eq!(cache.len(forked).unwrap(), 2);
         assert_eq!(cache.page_table.pages[&shared_page].ref_count, 1);
     }
