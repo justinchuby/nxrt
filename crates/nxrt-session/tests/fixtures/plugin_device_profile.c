@@ -16,6 +16,7 @@ static size_t growth_fail_fence_at;
 size_t fixture_growth_bytes(void) { return growth_bytes; }
 static size_t staged_compute_calls;
 static size_t deferred_compiles;
+static bool synchronous_deferred;
 static size_t factory_calls, capability_calls, compile_calls;
 void fixture_build_stats(size_t *counts) {
     counts[0] = factory_calls;
@@ -274,6 +275,18 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         if (!bytes || bytes % sizeof(float))
             return api->CreateStatus(ORT_FAIL, "expected a nonempty float vector");
         const int64_t shape[] = {(int64_t)(bytes / sizeof(float))};
+        if (synchronous_deferred) {
+            if (stream) return api->CreateStatus(ORT_FAIL, "unexpected stream for synchronous Compute");
+            size_t count;
+            CHECK(api->KernelContext_GetOutputCount(context, &count));
+            for (size_t port = 0; port < count; ++port) {
+                CHECK(api->KernelContext_GetOutput(context, port, shape, 1, &output));
+                CHECK(api->GetTensorMutableData(output, &y));
+                for (size_t i = 0; i < bytes / sizeof(float); ++i)
+                    ((float *)y)[i] = ((const float *)x)[i] + (float)(port + 1);
+            }
+            return NULL;
+        }
         CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
         CHECK(api->GetTensorMutableData(output, &y));
         if (!stream) return api->CreateStatus(ORT_FAIL, "missing ordered stream");

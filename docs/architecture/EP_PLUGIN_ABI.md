@@ -444,10 +444,16 @@ the remaining Device regions or confirm exact proposed Device cuts. Exact
 cuts must form a complete disjoint, acyclic cover with the Host offers;
 each cut is admitted privately before any region compiles.
 
-Ordinary `run` opens a submission lane after input validation and before the
-first region executes. A synchronous plugin without a stream may consume
-Host inputs and return one Host result for a complete region. It cannot
-forward Device tensors. Failure to open an advertised stream propagates.
+The runtime records the factory's `IsStreamAware` capability during Device
+registration. Ordinary `run` opens a submission lane after input validation
+and before the first region executes. For a synchronous Device plugin
+without a stream, the plan stages external inputs and completed Host
+transfers in compiled port order. Every output must return to private Host
+staging before any downstream consumer or graph result sees it. The same
+rule applies to a whole graph and a region between Host producers and
+consumers. Preparation rejects resident Device edges when the factory lacks
+stream support. Failure to open an advertised stream propagates.
+
 For stream-aware plugins, `InferenceSession::execution_lane` retains the stream on the calling thread
 across invocations. Only `enable_fixed_sequence_capture` requests capture.
 The plugin must admit the ordered sequence and capture separately, including
