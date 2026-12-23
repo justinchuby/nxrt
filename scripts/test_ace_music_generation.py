@@ -1628,6 +1628,7 @@ class DraftGraphTest(FloatWorkflowTest):
 
     def _check_parallel_block(self, model_type, offset):
         import ace_music_dspark as draft
+        import onnx
         import onnx_ir as ir
 
         cfg = dict(
@@ -1675,7 +1676,8 @@ class DraftGraphTest(FloatWorkflowTest):
             draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, tensor, sample=greedy, sample_history=0)
 
             def run(name, **inputs):
-                return ReferenceEvaluator(str(Path(directory) / f"draft_{name}.onnx")).run(None, inputs)
+                artifact = "stop_draft_propose" if name == "propose_stop" else f"draft_{name}"
+                return ReferenceEvaluator(str(Path(directory) / f"{artifact}.onnx")).run(None, inputs)
 
             features = rng.normal(size=(2, 2, 8)).astype("f")
             pos = np.array([[0, 1], [2, 3]], np.int64)
@@ -1773,13 +1775,17 @@ class DraftGraphTest(FloatWorkflowTest):
 
             draft.export_graphs(
                 directory, cfg, taps, slice(4, 9), 16, stop_weights,
-                sample=greedy_stop, sample_history=0, stop_rows=(1, 3),
+                sample=greedy, sample_history=0, stop_rows=(1, 3), stop_sample=greedy_stop,
             )
+            shared, = run("features", **history, anchor=ids[:1, :1])
+            for head in ("draft_propose", "stop_draft_propose"):
+                graph = onnx.load(Path(directory) / f"{head}.onnx", load_external_data=False).graph
+                self.assertEqual({v.name for v in graph.input}, {"features", "anchor", "codes", "index", "draws"})
+                self.assertFalse(any(w.name.startswith(("layers.", "embed_tokens.")) for w in graph.initializer))
             for enabled, expected_id, local_id in [(False, 7, 3), (True, 3, -1)]:
                 proposed, verify, support, probs = run(
-                    "propose", **history, anchor=ids[:1, :1], index=np.array([1], np.int64),
-                    codes=np.zeros(5, np.int64), draws=np.zeros(5, np.float32),
-                    allow_stop=np.array([enabled]),
+                    "propose" if not enabled else "propose_stop", features=shared, anchor=ids[:1, :1],
+                    index=np.array([1], np.int64), codes=np.zeros(5, np.int64), draws=np.zeros(5, np.float32),
                 )
                 np.testing.assert_array_equal(proposed, [expected_id] * 3)
                 np.testing.assert_array_equal(verify[0, 1:], proposed)

@@ -601,9 +601,10 @@ def _until_stop_program(out_dir, workflow, codes, tokenizer):
     program = copy.deepcopy(codes)
     components = program["components"] = copy.deepcopy(workflow["components"])
     if "sample_verify_policy" in components:
-        if "package.allow_stop" not in program["inputs"]:
-            raise ValueError("Re-export --planning --drafter with --only lm metadata for terminal-aware proposals")
-        program["inputs"]["package.allow_stop"]["default"] = True
+        proposal = "stop_draft_propose.onnx"
+        if not (out_dir / proposal).is_file():
+            raise ValueError(f"Missing {proposal}. Re-export --planning --drafter with --only lm metadata")
+        components["draft_propose"]["implementation"]["artifact"] = proposal
         write_verify_policy(out_dir, first, stops=stops, request_draws=True, until_stop=True)
         components["sample_verify_policy"]["implementation"]["artifact"] = "stop_verify_policy.onnx"
     else:
@@ -1161,7 +1162,7 @@ def _publish_variants(
                 programs["sample_until_stop"] = _until_stop_program(
                     out_dir, workflow, programs["sample_codes"], text_variants[0]
                 )
-                learned.add("stop_coda")
+                learned.update(("stop_coda", "stop_draft_propose"))
             workflow.setdefault("manifest", {})["resident_programs"] = list(programs)
             planning_programs[name] = programs
             entries.append((name, workflow, entry))

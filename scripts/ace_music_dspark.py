@@ -42,7 +42,7 @@ def target_taps(config, layout, depth):
 
 def export_graphs(
     out, config, taps, music_ids, max_pos, tensor, *, sample=None, sample_history=None, draft_width=None,
-    stop_rows=(),
+    stop_rows=(), stop_sample=None,
 ):
     """The tensor callback returns source views, including contiguous vocabulary slices.
 
@@ -51,6 +51,8 @@ def export_graphs(
     """
     if sample is not None and (type(sample_history) is not int or sample_history < 0):
         raise ValueError(f"Set sample_history to the sampler's nonnegative lookback, got {sample_history}")
+    if bool(stop_rows) != (stop_sample is not None) or (stop_rows and sample is None):
+        raise ValueError("Supply a proposal sampler and a terminal sampler with its stop rows")
     if any(type(i) is not int or not 0 <= i < music_ids.start for i in stop_rows) or (
         list(stop_rows) != sorted(set(stop_rows))
     ):
@@ -109,25 +111,35 @@ def export_graphs(
         graph = ir.Graph([], [], nodes=[], opset_imports={"": OPSET}, name=name)
         gb = GraphBuilder(graph)
         op = gb.op
-        # Share one contiguous checkpoint view between both duration modes.
+        # Keep the fixed-duration head and TopK geometry unchanged.
         # Only eligible logits will reach the sampler, in token-ID order.
-        terminals = stop_rows if name == "draft_propose" else ()
-        rows = slice(terminals[0], music_ids.stop) if terminals else music_ids
-        projection_width = rows.stop - rows.start
+        terminals = stop_rows if name == "stop_draft_propose" else ()
 
-        def weight(key, shape, rows=None):
-            if key in graph.initializers:
-                return graph.initializers[key]
+        def weight(key, shape, rows=None, *, alias=None):
+            port = alias or key
+            if port in graph.initializers:
+                return graph.initializers[port]
             data = tensor(key, rows)
             if tuple(data.shape) != tuple(shape) or data.dtype != dtype:
                 raise ValueError(f"{key} needs {dtype} {shape}, got {data.dtype} {data.shape}")
-            value = ir.val(key, const_value=data)
+            value = ir.val(port, const_value=data)
             export_precision.record_source(value, dtype)
             graph.register_initializer(value)
             return value
 
         def linear(x, key, n, k, rows=None):
             return op.Gemm(x, weight(key + ".weight", (n, k), rows), transB=1)
+
+        def project_scores(x, key, k):
+            music = linear(x, key, scores, k, music_ids)
+            if not terminals:
+                return music
+            extra = [
+                op.Gemm(x, weight(key + ".weight", (1, k), slice(t, t + 1),
+                                  alias=f"{key}.stop.{t}"), transB=1)
+                for t in terminals
+            ]
+            return op.Concat(*extra, music, axis=-1)
 
         def output(value, port, shape):
             value.type = ir.TensorType(dtype)
@@ -136,16 +148,67 @@ def export_graphs(
 
         def condition(previous, base):
             row = op.Gather(weight("markov_head.markov_w1.weight", (vocab, rank)), previous)
-            bias = linear(row, "markov_head.markov_w2", projection_width, rank, rows)
+            bias = project_scores(row, "markov_head.markov_w2", rank)
             return op.Add(base, bias)
 
-        if name == "draft_condition":
+        def propose_rows(features, anchor):
+            logits = project_scores(features, "lm_head", width)
+            # Keep the Markov chain and its proposal distributions together.
+            index = gb.input("index", dtype=ir.DataType.INT64, shape=[1])
+            codes = gb.input("codes", dtype=ir.DataType.INT64, shape=["frames"])
+            draws = gb.input("draws", dtype=ir.DataType.FLOAT, shape=["frames"])
+            limit = op.Min(op.Sub(op.Sub(op.Shape(codes), index), [1]), [block])
+            codes, index, draws = onnx_verify.proposal_window(
+                op, codes, index, draws, history=sample_history, width=block,
+            )
+            sampler = stop_sample if terminals else sample
+            previous = anchor
+            proposals = []
+            masses = []
+            supports = []
+            for i in range(block):
+                row = condition(previous, op.Gather(logits, [i], axis=1))
+                if dtype != ir.DataType.FLOAT:
+                    row = op.Cast(row, to=ir.DataType.FLOAT)
+                previous, codes, support, q = sampler(op, row, codes, op.Add(index, [i]), draws)
+                proposals.append(previous)
+                masses.append(op.Unsqueeze(q, [0]))
+                supports.append(op.Unsqueeze(support, [0]))
+            # Include one zero-mass bonus row, even for a shortened last block.
+            def with_bonus(values, zero):
+                active = op.Slice(op.Concat(*values, axis=0), [0], limit, [0])
+                bonus = op.Expand([zero], op.Shape(values[0]))
+                return op.Concat(active, bonus, axis=0)
+
+            seq = op.Slice(op.Concat(*proposals, axis=1), [0], limit, [1])
+            for value, port, shape in (
+                (op.Squeeze(seq, [0]), "proposals", ["draft"]),
+                (op.Concat(anchor, seq, axis=1), "input_ids", [1, "sequence"]),
+            ):
+                value.type = ir.TensorType(ir.DataType.INT64)
+                value.shape = ir.Shape(shape)
+                gb.add_output(value, port)
+            for values, port, zero, kind in (
+                (supports, "proposal_ids", 0, ir.DataType.INT64),
+                (masses, "proposal_probs", 0.0, ir.DataType.FLOAT),
+            ):
+                value = with_bonus(values, zero)
+                value.type = ir.TensorType(kind)
+                value.shape = ir.Shape(["sequence", "support"])
+                gb.add_output(value, port)
+
+        # Both resident policies consume one shared transformer session.
+        if stop_rows and name in ("draft_propose", "stop_draft_propose"):
+            features = gb.input("features", dtype=dtype, shape=[1, block, width])
+            anchor = gb.input("anchor", dtype=ir.DataType.INT64, shape=[1, 1])
+            propose_rows(features, anchor)
+        elif name == "draft_condition":
             previous = gb.input("previous", dtype=ir.DataType.INT64, shape=["batch", 1])
             base = gb.input("base", dtype=dtype, shape=["batch", 1, scores])
             output(condition(previous, base), "logits", ["batch", 1, scores])
         else:
             extend = name == "draft_extend"
-            propose = name == "draft_propose"
+            propose = name in ("draft_propose", "draft_features")
             append = name == "draft_append" or extend
             length = "committed" if append else block
             history = {}
@@ -228,58 +291,13 @@ def export_graphs(
                 up = linear(x, prefix + "mlp.up_proj", mid, width)
                 hidden = op.Add(hidden, linear(op.SwiGLU(gate, up), prefix + "mlp.down_proj", width, mid))
             if not append:
-                logits = linear(norm(hidden, "norm"), "lm_head", projection_width, width, rows)
-                if propose:
-                    # Keep the Markov chain and its proposal distributions together.
-                    index = gb.input("index", dtype=ir.DataType.INT64, shape=[1])
-                    codes = gb.input("codes", dtype=ir.DataType.INT64, shape=["frames"])
-                    draws = gb.input("draws", dtype=ir.DataType.FLOAT, shape=["frames"])
-                    limit = op.Min(op.Sub(op.Sub(op.Shape(codes), index), [1]), [block])
-                    codes, index, draws = onnx_verify.proposal_window(
-                        op, codes, index, draws, history=sample_history, width=block,
-                    )
-                    if terminals:
-                        allow_stop = gb.input("allow_stop", dtype=ir.DataType.BOOL, shape=[1])
-                    previous = anchor
-                    proposals = []
-                    masses = []
-                    supports = []
-                    for i in range(block):
-                        row = condition(previous, op.Gather(logits, [i], axis=1))
-                        if dtype != ir.DataType.FLOAT:
-                            row = op.Cast(row, to=ir.DataType.FLOAT)
-                        if terminals:
-                            end = op.Gather(row, [t - rows.start for t in terminals], axis=2)
-                            end = op.Where(allow_stop, end, [float("-inf")])
-                            row = op.Concat(end, op.Slice(row, [-scores], [projection_width], [2]), axis=2)
-                        previous, codes, support, q = sample(op, row, codes, op.Add(index, [i]), draws)
-                        proposals.append(previous)
-                        masses.append(op.Unsqueeze(q, [0]))
-                        supports.append(op.Unsqueeze(support, [0]))
-                    # Include one zero-mass bonus row, even for a shortened last block.
-                    def with_bonus(values, zero):
-                        active = op.Slice(op.Concat(*values, axis=0), [0], limit, [0])
-                        bonus = op.Expand([zero], op.Shape(values[0]))
-                        return op.Concat(active, bonus, axis=0)
-
-                    seq = op.Slice(op.Concat(*proposals, axis=1), [0], limit, [1])
-                    for value, port, shape in (
-                        (op.Squeeze(seq, [0]), "proposals", ["draft"]),
-                        (op.Concat(anchor, seq, axis=1), "input_ids", [1, "sequence"]),
-                    ):
-                        value.type = ir.TensorType(ir.DataType.INT64)
-                        value.shape = ir.Shape(shape)
-                        gb.add_output(value, port)
-                    for values, port, zero, kind in (
-                        (supports, "proposal_ids", 0, ir.DataType.INT64),
-                        (masses, "proposal_probs", 0.0, ir.DataType.FLOAT),
-                    ):
-                        value = with_bonus(values, zero)
-                        value.type = ir.TensorType(kind)
-                        value.shape = ir.Shape(["sequence", "support"])
-                        gb.add_output(value, port)
+                features = norm(hidden, "norm")
+                if name == "draft_features":
+                    output(features, "features", [1, block, width])
+                elif propose:
+                    propose_rows(features, anchor)
                 else:
-                    output(logits, "base_logits", ["batch", block, scores])
+                    output(project_scores(features, "lm_head", width), "base_logits", ["batch", block, scores])
 
         path = Path(out) / (name + ".onnx")
         export_precision.save_model(ir.Model(graph, ir_version=14), path)
@@ -289,4 +307,7 @@ def export_graphs(
         build(name)
     if sample is not None:
         build("draft_propose")
+        if stop_rows:
+            build("draft_features")
+            build("stop_draft_propose")
         build("draft_extend")

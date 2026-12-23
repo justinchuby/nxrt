@@ -192,9 +192,11 @@ To let the LM end a song, export with `--planning --only lm metadata`
 in an existing audio package. Pass `--until-stop --seed 42` to
 `run_ace_music_planned.py`. For DSpark,
 include `--drafter PATH` when exporting the LM and metadata, then combine
-`--dspark` and `--until-stop`. Fixed and variable lengths share the target
-and draft graphs. Fixed-length sampling masks both terminal rows. With
-model-selected duration the target can end the song during prefill,
+`--dspark` and `--until-stop`. Fixed and variable lengths share target
+graphs and a single `draft_features` transformer. Fixed-length proposals
+score only music rows. The `stop_draft_propose` head also scores terminal
+rows from the same safetensors file. With model-selected duration the
+target can end the song during prefill,
 correction or bonus sampling, or by accepting a proposed terminal.
 The verifier discards everything after the first accepted terminal.
 Verification throughput excludes the terminal token.
