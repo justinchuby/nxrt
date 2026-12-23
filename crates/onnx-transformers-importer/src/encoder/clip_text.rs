@@ -1,7 +1,8 @@
+use super::contrastive_text::{PreNormText, TOKENS};
 use crate::{
-    CONFIG, ComponentArtifact, ImportOptions, Roles, absolute_seq2seq::norm, bind_component,
-    config::declared_dtype, family_registry::FamilyRegistration, open_checkpoint_weights,
-    read_checkpoint_metadata, resolver::checkpoint_identity,
+    CONFIG, ComponentArtifact, ImportOptions, bind_component, config::declared_dtype,
+    family_registry::FamilyRegistration, open_checkpoint_weights, read_checkpoint_metadata,
+    resolver::checkpoint_identity,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
@@ -9,10 +10,7 @@ use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     component::LinearWeights,
-    models::absolute_seq2seq::{
-        AbsolutePositions, AbsoluteSequence, AttentionWeights, EncoderStack, Seq2SeqLayer,
-        StackNormalization, TokenInput, TokenPool,
-    },
+    models::absolute_seq2seq::{AbsoluteSequence, EncoderStack, TokenPool},
     nn::Activation,
 };
 use serde::{Deserialize, de::IgnoredAny};
@@ -20,8 +18,6 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("clip_text_model")
     .with_explicit_component("import_clip_text_checkpoint");
-
-const TOKENS: &str = "embeddings.token_embedding.weight";
 
 pub struct ImportedClipText {
     pub graph: Graph,
@@ -43,8 +39,8 @@ pub fn import_clip_text_checkpoint(
 ) -> Result<ImportedClipText> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let profile = Profile::read(&bytes)?;
-    let max_sequence_length = options.context_limit.map_or(profile.positions, |limit| {
-        limit.get().min(profile.positions)
+    let max_sequence_length = options.context_limit.map_or(profile.positions(), |limit| {
+        limit.get().min(profile.positions())
     });
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let (sequence, stack, projector) = profile.bind(&source)?;
@@ -66,7 +62,7 @@ pub fn import_clip_text_checkpoint(
         graph: artifact.into_parts().0,
         weights,
         max_sequence_length,
-        vocab_size: profile.vocab,
+        vocab_size: profile.vocab(),
         projected_width: profile.projected_width,
     })
 }
@@ -181,14 +177,7 @@ pub(crate) fn metadata_field(name: &str) -> bool {
 }
 
 pub(crate) struct Profile {
-    pub(crate) vocab: usize,
-    hidden: usize,
-    intermediate: usize,
-    heads: usize,
-    layers: usize,
-    pub(crate) positions: usize,
-    epsilon: f32,
-    activation: Activation,
+    backbone: PreNormText,
     pub(crate) projected_width: Option<usize>,
     eos: u32,
     paired: bool,
@@ -303,18 +292,28 @@ impl Profile {
             ),
         };
         Ok(Self {
-            vocab,
-            hidden,
-            intermediate,
-            heads,
-            layers,
-            positions,
-            epsilon,
-            activation,
+            backbone: PreNormText {
+                vocab,
+                hidden,
+                intermediate,
+                heads,
+                layers,
+                positions,
+                epsilon,
+                activation,
+            },
             projected_width,
             eos,
             paired,
         })
+    }
+
+    pub(crate) fn vocab(&self) -> usize {
+        self.backbone.vocab
+    }
+
+    pub(crate) fn positions(&self) -> usize {
+        self.backbone.positions
     }
 
     pub(crate) fn pool(&self) -> TokenPool {
@@ -346,35 +345,10 @@ impl Profile {
                 "CLIP text must contain exactly one original embedding namespace (projected and paired checkpoints require text_model.); restore the original weights"
             ),
         };
-        let name = |role: &str| format!("{prefix}{role}");
-        let hidden = self.hidden;
-        let mut roles = Roles::new(source, &name(TOKENS), Some(DataType::Float32))?;
-        let embedding = roles.take(&name(TOKENS), &[self.vocab, hidden])?;
-        let position = roles.take(
-            &name("embeddings.position_embedding.weight"),
-            &[self.positions, hidden],
-        )?;
-        roles.omit_position_ids(source, &name("embeddings.position_ids"), self.positions)?;
-        let output = norm(&mut roles, &name("final_layer_norm"), hidden)?;
-        let mut layers = Vec::with_capacity(self.layers);
-        for i in 0..self.layers {
-            let key = |role| name(&format!("encoder.layers.{i}.{role}"));
-            layers.push(Seq2SeqLayer {
-                self_attention: AttentionWeights {
-                    query: roles.linear(&key("self_attn.q_proj"), hidden, hidden, true)?,
-                    key: roles.linear(&key("self_attn.k_proj"), hidden, hidden, true)?,
-                    value: roles.linear(&key("self_attn.v_proj"), hidden, hidden, true)?,
-                    output: roles.linear(&key("self_attn.out_proj"), hidden, hidden, true)?,
-                    norm: norm(&mut roles, &key("layer_norm1"), hidden)?,
-                },
-                expand: roles.linear(&key("mlp.fc1"), self.intermediate, hidden, true)?,
-                contract: roles.linear(&key("mlp.fc2"), hidden, self.intermediate, true)?,
-                ffn_norm: norm(&mut roles, &key("layer_norm2"), hidden)?,
-            });
-        }
+        let (stack, mut roles) = self.backbone.bind(source, prefix)?;
         let projector = self
             .projected_width
-            .map(|width| roles.linear("text_projection", width, hidden, false))
+            .map(|width| roles.linear("text_projection", width, self.backbone.hidden, false))
             .transpose()?;
         if let Some(unexpected) = roles.source.keys().find(|key| {
             !self.paired
@@ -386,28 +360,6 @@ impl Profile {
                 "unexpected CLIP text tensor {unexpected:?}; restore the original text tower layout"
             );
         }
-        Ok((
-            AbsoluteSequence {
-                hidden,
-                embedding_scale: 1.,
-                norm_epsilon: self.epsilon,
-                activation: self.activation,
-                tensors: roles.bindings,
-            },
-            EncoderStack {
-                input: TokenInput {
-                    embedding,
-                    positions: AbsolutePositions::Table {
-                        weight: position,
-                        offset: 0,
-                    },
-                    embedding_norm: None,
-                    heads: self.heads,
-                    stack_norm: StackNormalization::PreResidual { output },
-                },
-                layers,
-            },
-            projector,
-        ))
+        Ok((self.backbone.finish(roles), stack, projector))
     }
 }

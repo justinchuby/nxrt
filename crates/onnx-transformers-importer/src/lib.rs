@@ -58,6 +58,7 @@ pub use absolute_seq2seq::{ImportedAbsoluteSeq2SeqCheckpoint, import_absolute_se
 pub use clip::{ImportedClip, import_clip_checkpoint};
 pub use encoder::clip_text::{ImportedClipText, import_clip_text_checkpoint};
 pub use encoder::layoutlm::{ImportedLayoutLmCheckpoint, import_layoutlm_checkpoint};
+pub use encoder::siglip_text::{ImportedSiglipText, import_siglip_text_checkpoint};
 pub use encoder::xlm::{XlmFeaturePorts, import_xlm_feature_checkpoint};
 pub use encoder::{
     ImportedEncoderCheckpoint, import_albert_pretraining_checkpoint,
