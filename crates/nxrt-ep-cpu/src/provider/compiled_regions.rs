@@ -574,6 +574,52 @@ impl CpuExecutionProvider {
 }
 
 impl HostRegionCompiler for CpuExecutionProvider {
+    fn required_host_work(
+        &self,
+        graph: &Graph,
+        claim: &SourceRegionClaim,
+    ) -> Result<Option<Arc<[nxrt_ep_api::KernelStructure]>>> {
+        if claim.node_ids.len() != 1 {
+            return Ok(None);
+        }
+        let compiler = self.region_compiler()?;
+        let leaf = self.compiler_leaf()?;
+        let Some(lowered) = compiler.prepare_required_host_work(
+            TensorBodyRequest {
+                initializer_resolver: None,
+                execution_resources: None,
+                output_storage: TensorBodyOutputStorage::CallerProvided,
+                scope: GraphKernelScope::Unscoped,
+                graph,
+                nodes: &claim.node_ids,
+                inputs: &claim.input_values,
+                outputs: &claim.output_values,
+            },
+            leaf.as_ref(),
+        )?
+        else {
+            return Ok(None);
+        };
+        // The narrow known case is one registered kernel with no neighbours
+        // for even the required EP passes to combine into a different kernel.
+        if lowered.num_nodes() != 1 || !lowered.subgraphs().is_empty() {
+            return Ok(None);
+        }
+        let work = (|| {
+            let node = lowered.nodes().values().next()?;
+            if node.has_runtime_artifact() {
+                return None;
+            }
+            let opset = lowered.effective_opset(node)?;
+            leaf.context
+                .registry
+                .lookup(&node.op_type, node.domain(), opset)?
+                .lowered_host_work(&lowered, node)
+                .map(|work| Arc::from([work]))
+        })();
+        Ok(work)
+    }
+
     fn compile_selected_host_region(
         &self,
         graph: &Graph,

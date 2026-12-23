@@ -112,6 +112,7 @@ pub use kernel::{
     WorkspaceLifetime, WorkspacePlanning, WorkspacePreparation, WorkspaceRequirement,
     WorkspaceTightFloor, WorkspaceView, structural_input_bytes,
 };
+pub use nxrt_cost_model::{KernelStructure, MemoryAccessPattern};
 pub use provider::{
     ArgmaxTieBreak, BoundBufferOwnership, BufferRetirement, CaptureRegionShapeStatus, DeviceBuffer,
     DeviceGraphExecutable, DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken,

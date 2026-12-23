@@ -56,6 +56,12 @@ An unmeasured dispatch or launch cost yields a lower bound, not a point
 estimate for choosing a cover. Legacy leaf ranking is unchanged; finalized
 placement summaries price the physical copies that were actually selected.
 
+For required-only explicit Host covers, the linked CPU provider reports
+modeled tensor traffic and work when private preparation leaves one registered
+dense FP32 `Add` or `Relu` kernel. It certifies no Device launches for those
+Host kernels. Broadcast, unknown geometry, and other private programs remain
+unpriced unless a provider supplies their work.
+
 `HostRegionOffers::query` binds discovery to a source snapshot, its model
 path and initializer store, and the configured provider instances.
 `HostRegionOffers::plan` compares complete covers of those offers after

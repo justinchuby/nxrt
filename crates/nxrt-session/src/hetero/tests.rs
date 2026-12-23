@@ -2867,6 +2867,115 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
 }
 
 #[test]
+fn linked_cpu_host_work_prices_only_supported_private_bodies() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 13);
+    let shape = static_shape([4]);
+    let [a, b, sum] = ["a", "b", "sum"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, shape.clone()));
+    graph.set_inputs(vec![a, b]);
+    graph.set_outputs(vec![sum]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(a), Some(b)],
+        vec![sum],
+    ));
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let candidates: Vec<_> = [(0, 1.0e6), (1, 2.0e6)]
+        .into_iter()
+        .map(|(ep, rate)| {
+            let mut profile = DeviceProfile::new("synthetic host profile");
+            profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, rate)]);
+            profile.compute_throughput.set(DataType::Float32, rate);
+            EpCandidate::new(
+                EpId(ep),
+                linked_compile_only_cpu(&weights, limits),
+                EpHardwareProfile::from_device_profile(profile)
+                    .with_dispatch_overhead(Duration::ZERO),
+            )
+        })
+        .collect();
+    let snapshot =
+        HostRegionOffers::query(&graph, weights.clone(), None, candidates.clone(), &limits)
+            .unwrap();
+    for offer in snapshot.offers() {
+        let [work] = offer
+            .claim()
+            .lowered_work
+            .as_deref()
+            .expect("dense FP32 CPU Add work")
+        else {
+            panic!("expected exactly one modeled kernel");
+        };
+        assert_eq!(work.bytes_moved, 48);
+        assert_eq!(work.flops, Some(4));
+        assert_eq!(work.launch_count, 0);
+    }
+    let fast = snapshot
+        .search(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            |_| Ok(true),
+        )
+        .unwrap();
+    assert_eq!(fast.plan().partitions[0].ep, EpId(1));
+    let mut session = fast.into_session().unwrap();
+    let left = Tensor::from_f32(&[4], &[1., -2., 3., 4.]).unwrap();
+    let right = Tensor::from_f32(&[4], &[2., 2., -2., 1.]).unwrap();
+    assert_eq!(
+        session.run(&[("a", &left), ("b", &right)]).unwrap()[0].to_vec_f32(),
+        [3., 0., 1., 5.]
+    );
+    assert_eq!(session.graph().opset_import(""), Some(13));
+
+    graph.value_mut(b).set_shape(static_shape([1]));
+    let broadcast =
+        HostRegionOffers::query(&graph, weights.clone(), None, candidates.clone(), &limits)
+            .unwrap();
+    assert!(
+        broadcast
+            .offers()
+            .iter()
+            .all(|offer| offer.claim().lowered_work.is_none())
+    );
+    let chosen = broadcast
+        .search(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            |_| Ok(true),
+        )
+        .unwrap();
+    assert_eq!(chosen.plan().partitions[0].ep, EpId(0));
+    let relu = HostRegionOffers::query(
+        &build_chain(&["Relu"]),
+        weights.clone(),
+        None,
+        candidates.clone(),
+        &limits,
+    )
+    .unwrap();
+    let work = relu.offers()[0].claim().lowered_work.as_deref().unwrap();
+    assert_eq!(work[0].bytes_moved, 32);
+    assert_eq!(work[0].flops, Some(4));
+    let multi = HostRegionOffers::query(
+        &build_chain(&["Relu", "Relu"]),
+        weights,
+        None,
+        candidates,
+        &limits,
+    )
+    .unwrap();
+    assert!(
+        multi
+            .offers()
+            .iter()
+            .all(|offer| offer.claim().lowered_work.is_none())
+    );
+}
+
+#[test]
 fn host_cover_search_limits_resource_admission_trials() {
     let graph = primitive_add_relu_graph();
     let mut host = AcceleratorEp::new(vec!["Add", "Relu"]);
