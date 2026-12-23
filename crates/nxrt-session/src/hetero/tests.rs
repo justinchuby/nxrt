@@ -9422,6 +9422,7 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
             &label,
             "plugin_ordered_regions.c",
         );
+        let address = crate::plugin_provider::domain_tests::readback_address(&path);
         let (provider, ledger, stats) = deferred_region_provider(
             path,
             if fail {
@@ -9539,9 +9540,10 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
                 assert_eq!(stats()[1..], [4, 8, 1]);
                 continue;
             }
-            let values = lane
-                .run(&inputs)
-                .unwrap()
+            let results = lane.run(&inputs).unwrap();
+            assert_eq!(results[usize::from(mixed)].device_ptr().addr(), address(1));
+            assert_eq!(results.last().unwrap().device_ptr().addr(), address(0));
+            let values = results
                 .iter()
                 .map(|t| t.to_vec_f32()[0])
                 .collect::<Vec<_>>();
@@ -9689,6 +9691,7 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
         "whole-regions",
         "plugin_ordered_regions.c",
     );
+    let address = crate::plugin_provider::domain_tests::readback_address(&path);
     let (graph, writer) = deferred_device_graph();
     let weights = weights();
     let limits = OnnxLoadLimits::default();
@@ -9751,6 +9754,7 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
         let first = Tensor::from_f32(&[1], &[3.]).unwrap();
         let second = Tensor::from_f32(&[1], &[8.]).unwrap();
         let reference = session.run(&[("x", &first)]).unwrap();
+        assert_eq!(reference[0].device_ptr().addr(), address(0));
         assert_eq!(reference[0].to_vec_f32(), [4.]);
         assert_eq!(ledger.used(Tier::Device), 0);
 
@@ -9758,6 +9762,7 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
         lane.enable_fixed_sequence_capture().unwrap();
         let before = stats();
         let snapshot = lane.run(&[("x", &first)]).unwrap();
+        assert_eq!(snapshot[0].device_ptr().addr(), address(0));
         assert!(matches!(
             lane.device.fixed_sequences.as_ref().unwrap().get(&0),
             Some(FixedSequence::Prepared { calls: 1, .. })
@@ -9766,6 +9771,8 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
         let outputs = lane
             .run_host_inputs(&[("x", second.borrow_host().unwrap())])
             .unwrap();
+        assert_eq!(outputs[0].device_ptr().addr(), address(0));
+        assert_ne!(outputs[0].device_ptr(), snapshot[0].device_ptr());
         assert_eq!(outputs[0].to_vec_f32(), [9.]);
         assert_byte_identical(&snapshot, &reference);
         let after = stats();
@@ -10090,14 +10097,17 @@ fn ordered_device_fence_follows_independent_cpu_and_precedes_dependent_cpu() {
         "ordered-regions",
         "plugin_ordered_regions.c",
     );
+    let address = crate::plugin_provider::domain_tests::readback_address(&path);
     let (mut session, ledger, stats) = deferred_region_session(path, "ordered", true);
     let mut lane = session.execution_lane();
     let mut run = |x: f32, idx: i64| {
         let x = Tensor::from_f32(&[1], &[x]).unwrap();
         let a = Tensor::from_f32(&[1], &[4.]).unwrap();
         let idx = Tensor::from_i64(&[1], &[idx]).unwrap();
-        lane.run(&[("a", &a), ("x", &x), ("idx", &idx)])
-            .map(|out| out.iter().map(|v| v.to_vec_f32()[0]).collect::<Vec<_>>())
+        lane.run(&[("a", &a), ("x", &x), ("idx", &idx)]).map(|out| {
+            assert_eq!(out[1].device_ptr().addr(), address(0));
+            out.iter().map(|v| v.to_vec_f32()[0]).collect::<Vec<_>>()
+        })
     };
     assert_eq!(run(2., 0).unwrap(), [7., 3., 4.]);
     assert_eq!(ledger.used(Tier::Device), 8);

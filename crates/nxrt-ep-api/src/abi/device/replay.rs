@@ -1747,7 +1747,8 @@ impl PreparedDeviceReplay {
                 "this retained Device plan requires an explicit turn; begin a turn before running or committing state",
             ));
         }
-        let (outputs, successor) = self.run_forward(inputs, extents, ReplayCursor::Committed)?;
+        let (outputs, successor) =
+            self.run_forward(inputs, extents, ReplayCursor::Committed, StagedReadback)?;
         self.owner.as_mut().expect("fenced replay owner").last = Some(successor);
         Ok(outputs)
     }
@@ -1797,12 +1798,13 @@ impl PreparedDeviceReplay {
         })
     }
 
-    fn run_forward(
+    fn run_forward<T: ReadbackTarget>(
         &mut self,
         inputs: &[Option<&[u8]>],
         extents: &HashMap<SymbolId, usize>,
         cursor: ReplayCursor<'_>,
-    ) -> Result<(Vec<Option<Vec<u8>>>, ReplayPosition)> {
+        target: T,
+    ) -> Result<(Vec<Option<T::Output>>, ReplayPosition)> {
         let shared = &self.shared;
         let runtime = &shared.runtime;
         let contract = shared
@@ -1837,7 +1839,6 @@ impl PreparedDeviceReplay {
             *out = plan.map(|plan| plan.resolve(&partition)).transpose()?;
         }
         let boundary = runtime.device.as_ref().expect("replay Device boundary");
-        let mut transaction = available(boundary)?;
         let predecessor = last.map(|last| last.bank);
         let in_place = matches!(self.mode, ReplayMode::FixedStep(FixedReplayStorage::Append));
         let (slot, source) = if in_place {
@@ -1925,17 +1926,14 @@ impl PreparedDeviceReplay {
                     .map(|logical| (buffer.clone(), logical))
             })
             .collect::<Result<_>>()?;
+        // The Host allocation domain may invoke external code. Allocate before
+        // taking the transaction lock and drop after releasing it on rejection.
         let mut readbacks = self
             .host_slots
             .iter()
-            .map(|&index| {
-                let spec = &partition.outputs[index];
-                Ok((
-                    index,
-                    spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?,
-                ))
-            })
+            .map(|&index| Ok((index, target.prepare_readback(&partition.outputs[index])?)))
             .collect::<Result<Vec<_>>>()?;
+        let mut transaction = available(boundary)?;
         let generation = owner.generation.checked_add(1).ok_or_else(|| {
             kernel_error("retained Device generation is exhausted; recreate the plan")
         })?;
@@ -2050,14 +2048,11 @@ impl PreparedDeviceReplay {
                 failure.error,
             ));
         }
-        let mut result = vec![None; partition.outputs.len()];
+        let mut result: Vec<_> = std::iter::repeat_with(|| None)
+            .take(partition.outputs.len())
+            .collect();
         for (index, host) in readbacks {
-            let HostOrtValueStorage::Staging(bytes) = host.storage else {
-                unreachable!("Host staging")
-            };
-            // SAFETY: All requested readbacks completed into these owned buffers.
-            result[index] =
-                Some(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec());
+            result[index] = Some(target.finish(host));
         }
         owner.stream = context.stream.take().map(ComputeStream::into_owned);
         shared.calls.fetch_add(1, Ordering::Relaxed);
@@ -2095,12 +2090,13 @@ struct TurnProgress {
 }
 
 impl TurnProgress {
-    fn run(
+    fn run<T: ReadbackTarget>(
         &mut self,
         plan: &mut PreparedDeviceReplay,
         inputs: &[Option<&[u8]>],
         extents: &HashMap<SymbolId, usize>,
-    ) -> Result<Vec<Option<Vec<u8>>>> {
+        target: T,
+    ) -> Result<Vec<Option<T::Output>>> {
         if self.failed {
             return Err(if plan.owner.is_none() {
                 quarantined_replay()
@@ -2114,7 +2110,7 @@ impl TurnProgress {
             current: self.current.as_ref(),
             pinned: self.pinned,
         };
-        match plan.run_forward(inputs, extents, cursor) {
+        match plan.run_forward(inputs, extents, cursor, target) {
             Ok((outputs, successor)) => {
                 self.current = Some(successor);
                 self.progressed = true;
@@ -2147,7 +2143,19 @@ impl PreparedDeviceReplayTurn<'_> {
         inputs: &[Option<&[u8]>],
         extents: &HashMap<SymbolId, usize>,
     ) -> Result<Vec<Option<Vec<u8>>>> {
-        self.progress.run(self.plan, inputs, extents)
+        self.progress
+            .run(self.plan, inputs, extents, StagedReadback)
+    }
+
+    /// Use the caller's Host allocation domain for provisional outputs.
+    /// The enclosing turn still controls publication of the successor.
+    pub fn run_in(
+        &mut self,
+        inputs: &[Option<&[u8]>],
+        extents: &HashMap<SymbolId, usize>,
+        owner: &Arc<dyn crate::ExecutionProvider>,
+    ) -> Result<Vec<Option<crate::HostOutputBytes>>> {
+        self.progress.run(self.plan, inputs, extents, owner)
     }
 
     /// Publish the final already-fenced successor logically, without a Device copy.
@@ -2225,6 +2233,7 @@ impl OwnedPreparedDeviceReplayTurn {
             self.plan.as_deref_mut().expect("checked-out plan"),
             inputs,
             extents,
+            StagedReadback,
         )
     }
 

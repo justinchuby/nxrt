@@ -543,9 +543,9 @@ pub enum PluginOutputDisposition {
 }
 
 /// One completed output, in compiled port order.
-pub enum PluginDeviceOutput {
+pub enum PluginDeviceOutput<Host = Vec<u8>> {
     /// Contiguous native-endian tensor bytes.
-    Host(Vec<u8>),
+    Host(Host),
     Resident(PluginDeviceTensor),
 }
 
@@ -755,7 +755,7 @@ fn same_unique_members<T: Copy + Eq + std::hash::Hash>(
 }
 
 #[derive(Clone)]
-struct TensorSpec {
+pub(super) struct TensorSpec {
     dtype: DataType,
     shape: Vec<usize>,
     len: usize,
@@ -1546,6 +1546,51 @@ enum SubmissionInput<'a> {
     External(Box<dyn FnMut(usize) -> Result<usize>>),
 }
 
+/// Own the destination before submitting any transfer. Both implementations
+/// travel through the same completion and quarantine paths. Only a successful
+/// readback can turn this storage into a result.
+pub(super) trait ReadbackTarget: Copy {
+    type Output;
+    fn prepare_readback(self, spec: &TensorSpec) -> Result<HostOrtValue>;
+    fn finish(self, host: HostOrtValue) -> Self::Output;
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct StagedReadback;
+
+impl ReadbackTarget for StagedReadback {
+    type Output = Vec<u8>;
+
+    fn prepare_readback(self, spec: &TensorSpec) -> Result<HostOrtValue> {
+        spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))
+    }
+
+    fn finish(self, host: HostOrtValue) -> Vec<u8> {
+        let HostOrtValueStorage::Staging(bytes) = host.storage else {
+            unreachable!("private Host staging")
+        };
+        // SAFETY: the completed transfer initialized the owned staging range.
+        unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec()
+    }
+}
+
+impl ReadbackTarget for &Arc<dyn crate::ExecutionProvider> {
+    type Output = crate::HostOutputBytes;
+
+    fn prepare_readback(self, spec: &TensorSpec) -> Result<HostOrtValue> {
+        spec.value(HostOrtValueStorage::Output(
+            crate::host_output::HostAllocation::new(self, spec.len)?,
+        ))
+    }
+
+    fn finish(self, host: HostOrtValue) -> crate::HostOutputBytes {
+        let HostOrtValueStorage::Output(owner) = host.storage else {
+            unreachable!("provider-owned Host readback")
+        };
+        crate::HostOutputBytes::from_allocation(owner)
+    }
+}
+
 enum SubmissionCompletion {
     Readback(Vec<HostOrtValue>),
     Resident,
@@ -2121,24 +2166,19 @@ fn upload_prepared(
     Ok(resident_output(device))
 }
 
-pub(super) fn execute_prepared_device(
+pub(super) fn execute_prepared_device<T: ReadbackTarget>(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
     inputs: Vec<PluginDeviceInput<'_>>,
     host_slots: &[usize],
-) -> Result<Vec<PluginDeviceOutput>> {
+    target: T,
+) -> Result<Vec<PluginDeviceOutput<T::Output>>> {
     let completion = if host_slots.is_empty() {
         SubmissionCompletion::Resident
     } else {
         let staging = host_slots
             .iter()
-            .map(|&index| {
-                let spec = &contract.outputs[index];
-                Ok((
-                    index,
-                    spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?,
-                ))
-            })
+            .map(|&index| Ok((index, target.prepare_readback(&contract.outputs[index])?)))
             .collect::<Result<Vec<_>>>()?;
         SubmissionCompletion::Selective(staging)
     };
@@ -2146,11 +2186,9 @@ pub(super) fn execute_prepared_device(
     Ok(values
         .into_iter()
         .map(|value| match &value.storage {
-            // SAFETY: successful submission completed all writes and staging owns
-            // this initialized byte range until the copy returns.
-            HostOrtValueStorage::Staging(bytes) => PluginDeviceOutput::Host(
-                unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec(),
-            ),
+            HostOrtValueStorage::Staging(_) | HostOrtValueStorage::Output(_) => {
+                PluginDeviceOutput::Host(target.finish(value))
+            }
             _ => PluginDeviceOutput::Resident(resident_output(value)),
         })
         .collect())
