@@ -1201,6 +1201,7 @@ fn mlx_mixed_session_imports_warmed_cpu_boundary() {
         )
         .unwrap();
         let y = session
+            .execution_lane()
             .run_scoped_host_inputs(&[
                 ("z", factor.borrow_host().unwrap()),
                 ("x", x.borrow_host().unwrap()),

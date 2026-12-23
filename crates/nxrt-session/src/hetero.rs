@@ -71,13 +71,13 @@ use host_bindings::{HostBindings, HostPorts, RegionBindings};
 
 /// Index the caller's slice in place. The plan retains only argument indices.
 #[derive(Clone, Copy)]
-enum CoverInputs<'a> {
+pub(crate) enum RegionInputs<'a> {
     Tensors(&'a [(&'a str, &'a Tensor)]),
     Host(&'a [(&'a str, crate::HostTensorRef<'a>)]),
     ScopedHost(&'a [(&'a str, crate::HostTensorRef<'a>)]),
 }
 
-impl<'a> CoverInputs<'a> {
+impl<'a> RegionInputs<'a> {
     fn get(self, index: usize) -> RegionFeed<'a> {
         match self {
             Self::Tensors(inputs) => RegionFeed::Tensor(inputs[index].1),
@@ -687,26 +687,25 @@ pub fn plan_with_selected_host_regions(
     Ok(plan)
 }
 
-/// An explicit static mixed cover. Host assignments are supplied by the
-/// caller; the configured Device plugin offers and compiles the remaining
-/// closed regions. This does not change automatic provider selection.
-pub struct SelectedDeviceCover {
-    executor: HeterogeneousExecutor,
+/// A thread-local borrow of a session. Device regions reuse one stream across
+/// calls. Dropping the lane retires its captures and releases the session.
+pub struct SessionExecutionLane<'a> {
+    plan: &'a mut crate::session_plan::SessionPlan,
+    device: DeviceLane,
 }
 
-/// Thread-local execution lane for an explicit cover. Keep it across runs
-/// to reuse the same Device stream and any opt-in captures.
-pub struct SelectedDeviceRun<'a> {
-    executor: &'a mut HeterogeneousExecutor,
-    device: DeviceCoverLane,
-}
-
-impl SelectedDeviceRun<'_> {
-    /// Opt in to capture for eligible Device pairs with private ingress and
-    /// graph outputs. Later Host consumers use planned transfers;
-    /// Device consumers are not supported. Ordinary sessions remain eager.
-    pub fn enable_fixed_pair_capture(&mut self) {
+impl SessionExecutionLane<'_> {
+    /// Allow capture of eligible pairs with private ingress and graph outputs.
+    /// The plugin must separately admit each sequence. Other regions stay eager.
+    pub fn enable_fixed_pair_capture(&mut self) -> Result<()> {
+        if !matches!(&*self.plan, crate::session_plan::SessionPlan::Mixed { execution, .. } if execution.first_device.is_some())
+        {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: "fixed-pair capture requires mixed Device regions; use try_capture_with_device_bindings for a single Device program".into(),
+            });
+        }
         self.device.fixed_pairs.get_or_insert_with(HashMap::new);
+        Ok(())
     }
 
     /// Number of captured pairs currently owned by this lane.
@@ -719,13 +718,50 @@ impl SelectedDeviceRun<'_> {
         })
     }
 
+    /// Run with the same input validation and output order as the session.
     pub fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
-        self.executor
-            .run_with_device_lane(CoverInputs::Tensors(inputs), &mut self.device)
+        self.plan
+            .run_inputs(RegionInputs::Tensors(inputs), Some(&mut self.device))
+    }
+
+    /// Borrow Host bytes for this invocation only.
+    pub fn run_host_inputs(
+        &mut self,
+        inputs: &[(&str, crate::HostTensorRef<'_>)],
+    ) -> Result<Vec<Tensor>> {
+        self.plan
+            .run_inputs(RegionInputs::Host(inputs), Some(&mut self.device))
+    }
+
+    /// Loan aligned inputs to synchronous Host regions for this invocation.
+    pub fn run_scoped_host_inputs(
+        &mut self,
+        inputs: &[(&str, crate::HostTensorRef<'_>)],
+    ) -> Result<Vec<Tensor>> {
+        self.plan
+            .run_inputs(RegionInputs::ScopedHost(inputs), Some(&mut self.device))
     }
 }
 
-impl SelectedDeviceCover {
+impl crate::InferenceSession {
+    /// Borrow this session on the calling thread. Device streams open lazily
+    /// after input validation. Capture is opt-in and local to the lane.
+    pub fn execution_lane(&mut self) -> SessionExecutionLane<'_> {
+        SessionExecutionLane {
+            plan: &mut self.exec,
+            device: DeviceLane::default(),
+        }
+    }
+
+    /// Source placement for a mixed session. Single-provider programs have no
+    /// cross-provider placement.
+    pub fn heterogeneous_plan(&self) -> Option<&HeterogeneousPlan> {
+        match &self.exec {
+            crate::session_plan::SessionPlan::Mixed { execution, .. } => Some(&execution.plan),
+            crate::session_plan::SessionPlan::Selected(_) => None,
+        }
+    }
+
     /// Compile one complete cover on a Host compiler and a governed strict
     /// Device plugin. `scratch_bytes_per_region` is the allowance for each
     /// region's explicitly fenced workspace warmup.
@@ -733,7 +769,7 @@ impl SelectedDeviceCover {
     /// # Safety
     /// The configured Device plugin must preserve earlier ComputeInfos across
     /// subsequent GetCapability and Compile callbacks, including failure.
-    pub unsafe fn build(
+    pub unsafe fn from_selected_device_regions(
         graph: &Graph,
         weights: &Arc<WeightStore>,
         host: Arc<dyn ExecutionProvider>,
@@ -743,7 +779,7 @@ impl SelectedDeviceCover {
         limits: &OnnxLoadLimits,
     ) -> Result<Self> {
         let (providers, device_id) =
-            Self::device_cover_providers(host, device.clone(), device.as_ref())?;
+            HeterogeneousExecutor::device_cover_providers(host, device.clone(), device.as_ref())?;
         if host_offers.is_empty() {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: "select at least one complete region from a caller-buffer CPU compiler for the Host part of the mixed cover".into(),
@@ -782,8 +818,8 @@ impl SelectedDeviceCover {
             });
         }
         // SAFETY: the caller certifies repeated Compile on this exact provider.
-        unsafe {
-            Self::compile_cover(
+        let execution = unsafe {
+            HeterogeneousExecutor::compile_cover(
                 graph,
                 weights,
                 &providers,
@@ -795,8 +831,9 @@ impl SelectedDeviceCover {
                 None,
                 crate::PreparationOptions::DISABLED,
                 false,
-            )
-        }
+            )?
+        };
+        Self::from_device_execution(execution, &providers[0].provider)
     }
 
     /// Opt in to Device-first placement: prefer a whole Device program,
@@ -808,7 +845,7 @@ impl SelectedDeviceCover {
     /// # Safety
     /// The configured Device plugin must preserve earlier ComputeInfos across
     /// subsequent GetCapability and Compile callbacks, including failure.
-    pub unsafe fn build_automatic(
+    pub unsafe fn try_from_device_regions(
         graph: &Graph,
         weights: &Arc<WeightStore>,
         host: Arc<dyn ExecutionProvider>,
@@ -818,21 +855,33 @@ impl SelectedDeviceCover {
     ) -> Result<Option<Self>> {
         // SAFETY: this public entry point supplies the same repeated-Compile
         // authorization as the session integration.
-        unsafe {
-            Self::build_automatic_for_session(
+        let execution = unsafe {
+            HeterogeneousExecutor::build_automatic_for_session(
                 graph,
                 weights,
-                host,
+                host.clone(),
                 device,
                 scratch_bytes_per_region,
                 limits,
                 None,
                 crate::PreparationOptions::DISABLED,
                 false,
-            )
-        }
+            )?
+        };
+        execution
+            .map(|exec| Self::from_device_execution(exec, &host))
+            .transpose()
     }
 
+    fn from_device_execution(
+        execution: HeterogeneousExecutor,
+        host: &Arc<dyn ExecutionProvider>,
+    ) -> Result<Self> {
+        crate::session_plan::SessionPlan::mixed(execution, host).map(Self::from_region_plan)
+    }
+}
+
+impl HeterogeneousExecutor {
     #[allow(
         clippy::too_many_arguments,
         reason = "The session supplies its existing provider and preparation policies without changing default explicit-cover behavior"
@@ -969,21 +1018,19 @@ impl SelectedDeviceCover {
             }
             compiled.insert(key, (inputs, kernel));
         }
-        Ok(Self {
-            executor: HeterogeneousExecutor::build_with_device_regions(
-                plan,
-                graph,
-                weights,
-                providers,
-                None,
-                log_growing_symbols,
-                preparation,
-                limits,
-                None,
-                compiled,
-                scratch_bytes_per_region,
-            )?,
-        })
+        Self::build_with_device_regions(
+            plan,
+            graph,
+            weights,
+            providers,
+            None,
+            log_growing_symbols,
+            preparation,
+            limits,
+            None,
+            compiled,
+            scratch_bytes_per_region,
+        )
     }
 
     fn device_cover_providers(
@@ -1029,29 +1076,6 @@ impl SelectedDeviceCover {
             ],
             device_id,
         ))
-    }
-
-    pub fn plan(&self) -> &HeterogeneousPlan {
-        &self.executor.plan
-    }
-
-    pub(crate) fn into_executor(self) -> HeterogeneousExecutor {
-        self.executor
-    }
-
-    pub fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
-        self.execution_lane()?.run(inputs)
-    }
-
-    pub fn execution_lane(&mut self) -> Result<SelectedDeviceRun<'_>> {
-        let stream = self.executor.open_cover_stream()?;
-        Ok(SelectedDeviceRun {
-            executor: &mut self.executor,
-            device: DeviceCoverLane {
-                stream: Some(stream),
-                fixed_pairs: None,
-            },
-        })
     }
 }
 
@@ -1129,7 +1153,7 @@ impl SelectedHostCover {
             &self.providers,
             &self.limits,
         )?;
-        Ok(crate::InferenceSession::from_selected_host_cover(execution))
+        Ok(crate::InferenceSession::from_region_plan(execution))
     }
 }
 
@@ -2662,9 +2686,10 @@ impl DevicePorts {
 }
 
 #[derive(Default)]
-struct DeviceCoverLane {
-    stream: Option<nxrt_ep_api::abi::PluginDeviceStream>,
+pub(crate) struct DeviceLane {
+    // Release graph handles and their resident bindings before the stream.
     fixed_pairs: Option<HashMap<usize, PairCapture>>,
+    stream: Option<nxrt_ep_api::abi::PluginDeviceStream>,
 }
 
 enum PairCapture {
@@ -2970,7 +2995,7 @@ impl HeterogeneousExecutor {
                     && !device_kernels.contains_key(&part.nodes[0])
                 {
                     return Err(SessionError::Internal(
-                        "selected Device regions need their compiled runtime; execute them through SelectedDeviceCover instead of rebuilding from plan metadata".into(),
+                        "selected Device regions need their compiled runtime; run the original InferenceSession instead of rebuilding from plan metadata".into(),
                     ));
                 }
                 Ok((provider, part.selected_source_offer(&graph, provider)?))
@@ -3192,7 +3217,7 @@ impl HeterogeneousExecutor {
     fn with_device_readback<T>(
         &self,
         source: &RegionValue,
-        lane: &DeviceCoverLane,
+        lane: &DeviceLane,
         consume: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<T> {
         match source {
@@ -3222,7 +3247,7 @@ impl HeterogeneousExecutor {
         &self,
         transfer: Transfer,
         residents: &mut RegionValues,
-        lane: &DeviceCoverLane,
+        lane: &DeviceLane,
     ) -> Result<()> {
         let Transfer { value, to_ep, .. } = transfer;
         let source = residents.get(&(value, transfer.from_ep)).ok_or_else(|| {
@@ -3313,9 +3338,9 @@ impl HeterogeneousExecutor {
     fn run_native_partition(
         &mut self,
         partition_index: usize,
-        inputs: CoverInputs<'_>,
+        inputs: RegionInputs<'_>,
         residents: &mut RegionValues,
-        lane: &DeviceCoverLane,
+        lane: &DeviceLane,
         mut caller: Option<&mut RegionBindings>,
     ) -> Result<()> {
         let ep = self.partitions[partition_index].partition.ep;
@@ -3352,7 +3377,7 @@ impl HeterogeneousExecutor {
             if matches!(source, InputSource::External) {
                 match Self::producerless_source(&self.graph, *value, &self.inputs, inputs)? {
                     ProducerlessSource::ExternalInput(RegionFeed::Host(view))
-                        if matches!(inputs, CoverInputs::ScopedHost(_)) =>
+                        if matches!(inputs, RegionInputs::ScopedHost(_)) =>
                     {
                         loans.push((name.as_str(), *view));
                     }
@@ -3505,7 +3530,7 @@ impl HeterogeneousExecutor {
     fn upload_device_inputs(
         &mut self,
         index: usize,
-        inputs: CoverInputs<'_>,
+        inputs: RegionInputs<'_>,
         residents: &mut RegionValues,
     ) -> Result<()> {
         let part = &self.partitions[index];
@@ -3579,9 +3604,9 @@ impl HeterogeneousExecutor {
     fn run_device_regions(
         &mut self,
         index: usize,
-        inputs: CoverInputs<'_>,
+        inputs: RegionInputs<'_>,
         residents: &mut RegionValues,
-        lane: &mut DeviceCoverLane,
+        lane: &mut DeviceLane,
     ) -> Result<usize> {
         let stream = lane.stream.as_ref().expect("prepared mixed Device stream");
         if let Some(pairs) = &mut lane.fixed_pairs {
@@ -3708,7 +3733,7 @@ impl HeterogeneousExecutor {
     fn try_run_fixed_pair(
         &mut self,
         first: usize,
-        inputs: CoverInputs<'_>,
+        inputs: RegionInputs<'_>,
         residents: &mut RegionValues,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
         pairs: &mut HashMap<usize, PairCapture>,
@@ -3832,7 +3857,7 @@ impl HeterogeneousExecutor {
         graph: &'weight Graph,
         value: ValueId,
         ports: &TensorInputPlan,
-        inputs: CoverInputs<'input>,
+        inputs: RegionInputs<'input>,
     ) -> Result<ProducerlessSource<'input, 'weight>> {
         if let Some(weight) = graph.initializers().get(&value) {
             return Ok(ProducerlessSource::Initializer(weight));
@@ -3884,48 +3909,33 @@ impl HeterogeneousExecutor {
     }
 
     pub(crate) fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
-        self.run_with_device_lane(
-            CoverInputs::Tensors(inputs),
-            &mut DeviceCoverLane::default(),
-        )
+        self.run_inputs(RegionInputs::Tensors(inputs), None)
     }
 
-    pub(crate) fn run_host_inputs(
+    pub(crate) fn run_inputs(
         &mut self,
-        inputs: &[(&str, crate::HostTensorRef<'_>)],
+        inputs: RegionInputs<'_>,
+        lane: Option<&mut DeviceLane>,
     ) -> Result<Vec<Tensor>> {
-        self.run_with_device_lane(CoverInputs::Host(inputs), &mut DeviceCoverLane::default())
-    }
-
-    pub(crate) fn run_scoped_host_inputs(
-        &mut self,
-        inputs: &[(&str, crate::HostTensorRef<'_>)],
-    ) -> Result<Vec<Tensor>> {
-        self.require_host_schedule()?;
-        self.run_with_device_lane(
-            CoverInputs::ScopedHost(inputs),
-            &mut DeviceCoverLane::default(),
-        )
-    }
-
-    fn run_with_device_lane(
-        &mut self,
-        inputs: CoverInputs<'_>,
-        lane: &mut DeviceCoverLane,
-    ) -> Result<Vec<Tensor>> {
+        if matches!(inputs, RegionInputs::ScopedHost(_)) {
+            self.require_host_schedule()?;
+        }
         match inputs {
-            CoverInputs::Tensors(values) => self.inputs.bind(values)?,
-            CoverInputs::Host(values) | CoverInputs::ScopedHost(values) => {
+            RegionInputs::Tensors(values) => self.inputs.bind(values)?,
+            RegionInputs::Host(values) | RegionInputs::ScopedHost(values) => {
                 self.inputs.bind_host(values)?
             }
         }
-        self.execute_bound_plan(inputs, lane, None)
+        match lane {
+            Some(lane) => self.execute_bound_plan(inputs, lane, None),
+            None => self.execute_bound_plan(inputs, &mut DeviceLane::default(), None),
+        }
     }
 
     fn execute_bound_plan(
         &mut self,
-        inputs: CoverInputs<'_>,
-        lane: &mut DeviceCoverLane,
+        inputs: RegionInputs<'_>,
+        lane: &mut DeviceLane,
         mut caller: Option<&mut HostBindings>,
     ) -> Result<Vec<Tensor>> {
         if self.first_device.is_some() && lane.stream.is_none() {

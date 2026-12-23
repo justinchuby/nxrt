@@ -4911,8 +4911,10 @@ fn mixed_inputs_fail_before_first_dispatch_and_remain_replaceable() {
     let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
     let limits = OnnxLoadLimits::default();
     let plan = plan(&graph, &providers, &limits).unwrap();
-    let mut executor =
+    let execution =
         HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits).unwrap();
+    let mut executor =
+        crate::session_plan::SessionPlan::mixed(execution, &providers[1].provider).unwrap();
     let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     let other = Tensor::from_f32(&[4], &[8., 7., 6., 5.]).unwrap();
     let short = Tensor::from_f32(&[1], &[0.]).unwrap();
@@ -6549,8 +6551,10 @@ fn assigned_region_does_not_probe_a_second_cuda_factory_before_compilation() {
     let limits = OnnxLoadLimits::default();
     let graph = build_chain(&["Relu", "Neg"]);
     let plan = plan(&graph, &providers, &limits).unwrap();
-    let mut executor =
+    let execution =
         HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits).unwrap();
+    let mut executor =
+        crate::session_plan::SessionPlan::mixed(execution, &providers[1].provider).unwrap();
     let initial = executor
         .native_regions()
         .map(|e| e.cache_stats().misses)
@@ -6864,6 +6868,52 @@ fn guard_enabled_mixed_fails_closed() {
 }
 
 #[test]
+fn session_lanes_validate_and_rebind_without_device_resources_on_host() {
+    let graph = build_chain(&["Relu", "Abs", "Neg"]);
+    let cpu = crate::InferenceSession::from_graph(graph.clone()).unwrap();
+    assert!(cpu.heterogeneous_plan().is_none());
+    let mixed = crate::InferenceSession::from_region_plan(
+        crate::session_build::build_with_heterogeneous_enabled(
+            graph,
+            weights(),
+            accel_slot(0, vec!["Relu", "Neg"]).provider,
+            None,
+            &OnnxLoadLimits::default(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(mixed.heterogeneous_plan().unwrap().partitions.len(), 3);
+    for mut session in [cpu, mixed] {
+        let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        let expected = session.run(&[("x", &input)]).unwrap();
+        {
+            let mut lane = session.execution_lane();
+            assert!(matches!(
+                lane.enable_fixed_pair_capture(),
+                Err(SessionError::HeterogeneousExecutionUnsupported { .. })
+            ));
+            assert!(lane.run(&[]).is_err());
+            assert_byte_identical(&lane.run(&[("x", &input)]).unwrap(), &expected);
+            let changed = Tensor::from_f32(&[4], &[7., -5., 3., 0.]).unwrap();
+            let outputs = lane
+                .run_host_inputs(&[("x", changed.borrow_host().unwrap())])
+                .unwrap();
+            assert_eq!(outputs[0].to_vec_f32(), [-7., -0., -3., -0.]);
+            let scoped = lane
+                .run_scoped_host_inputs(&[("x", input.borrow_host().unwrap())])
+                .unwrap();
+            assert_byte_identical(&scoped, &expected);
+            assert!(lane.device.stream.is_none());
+            assert!(lane.device.fixed_pairs.is_none());
+        }
+        let result = std::thread::spawn(move || session.run(&[("x", &input)]).unwrap())
+            .join()
+            .unwrap();
+        assert_byte_identical(&result, &expected);
+    }
+}
+
+#[test]
 fn mixed_host_views_rebind_without_enabling_capture() {
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let accelerator: Arc<dyn ExecutionProvider> = Arc::new(AcceleratorEp::new(vec!["Relu", "Neg"]));
@@ -7095,7 +7145,7 @@ fn mixed_host_output_uses_terminal_owner_and_preserves_unbound_order() {
         &limits,
     )
     .unwrap();
-    let mut session = InferenceSession::from_selected_host_cover(
+    let mut session = InferenceSession::from_region_plan(
         crate::session_plan::SessionPlan::mixed(regions, &providers[1].provider).unwrap(),
     );
     let mut out = Tensor::from_f32(&[4], &[99.; 4]).unwrap();
