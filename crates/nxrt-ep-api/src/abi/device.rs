@@ -3713,6 +3713,8 @@ mod tests {
             assert_eq!(FLUSHES.load(Relaxed), flushes + 2);
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
             assert_eq!(STATE_RELEASES.load(Relaxed), releases);
+            assert!(!fixed.capture().unwrap());
+            assert_eq!(fixed.readback(2, 0).unwrap(), 8_u32.to_ne_bytes());
             let pending = scratch_bound[0].enqueue().unwrap();
             let busy = fixed.run().unwrap_err();
             assert!(busy.to_string().contains("PendingDispatch"));

@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Adapt a private paged KV fork to one synchronous row dispatch. Retire unpublished children on every failure and keep page identities out of provider kernels.
 - Keep nxrt-ort exclusively in dev-dependencies. Load Native placement through nxrt-runtime-config. In differential fixtures keep the ORT environment alive through the final shared session drop.
 - Invoke declared workflow components directly and reserve source weights once. Leave graph fusion to EPs and ahead-of-time tooling.
 - Keep one Native decoder owner per engine. Use complete committed boundaries for named forks and checkpoint restore. Keep ORT page mirroring and reference state under cfg(test).

@@ -352,9 +352,44 @@ latency, memory and transfer counters. Repeated unmasked invocations may reuse
 the most recent successful shape, dtype and port-order check. No tensor bytes
 are retained. Mask values are always checked again.
 
+## Selecting a state program
+
+A kernel that can compute Attention on tensors may have no way to read
+an existing page store. A provider opts into an exact, typed contract
+through the [Rust region API](../../crates/nxrt-ep-api/src/state_region.rs).
+A profile defines all source nodes, allowed accesses, guards, ordered outputs
+and completion checks. The [session selector](../../crates/nxrt-session/src/state/region.rs)
+takes providers in caller order. A compiler can decline or accept the
+entire region. The first compiler to accept receives the same immutable
+proof during compilation. There is no private graph rewrite, partial
+claim, implicit transfer or cross-EP split in this path.
+
+```text
+source graph ── IR proof ── probe providers (no store access)
+                               │
+                 all decline ──┤── accept whole region
+                      │                  │
+            guarded tensors          compile once
+                                         │
+              private candidate ── checked dispatch
+                                         │
+                               validate completion
+                                  /            \
+                           discard             caller decides
+```
+
+A missing compiler is a normal decline. Keep the original graph until
+selection is resolved. On a miss the caller may build the guarded tensor
+session. An accepted compilation failure or a failed dispatch ends that
+attempt. Never retry on another provider after a possible append.
+A binding must refer to the exact selected proof. Local node IDs can
+repeat across programs. A synchronous kernel must finish all accesses
+before returning on success or failure. Asynchronous devices require
+a separate completion contract. Legacy plugin ABI support remains unchanged.
+
 ## Opt-in CPU page execution
 
-The Engine's `native_decode::PagedKvStep::probe` borrows the source graph.
+`nxrt_ir::state::KvRowRegion::probe` borrows the source graph.
 Pass `None` for an experimental graph or a declared `KvFeedback` for the
 standard graph. A declined region leaves the tensor path available. The
 probe grants no access to a cache. It accepts only a closed single-layer
@@ -371,10 +406,30 @@ committed parent ── fork ── append one row ── read Q1, Q2, ...
       └─ still readable    release fork   return new sequence ID
 ```
 
+```rust
+let region = KvRowRegion::probe(&graph, feedback)
+    .map_err(anyhow::Error::msg)?.expect("closed KV step");
+let selection = StateProgram::select(region, &[&provider])?;
+// Inspect selection.declines before choosing a tensor fallback on a miss.
+if let Some(program) = selection.program {
+    let step = PagedKvStep::new(program);
+    let staged = step.stage(&mut cache, parent, &feeds)?;
+    consume(staged.contexts())?;
+    let successor = staged.commit();
+    // Keep parent alive until its readers finish.
+}
+```
+
+The standalone CPU provider reads through an invocation-scoped row view.
+Only the bound append pair can be staged, once. An incomplete output list
+or a second append fails completion validation. `bytes_read()` counts the
+logical size of every borrowed key and value row, including repeated
+reads. It excludes COW, storage traffic and explicit export.
+
 At dispatch the caller supplies a compatible sequence, FP32 page store and
 named contiguous rows. Batch, step and query length must be one, K/V widths
 equal, scaling default and visibility unrestricted. Under these conditions
-the causal GQA kernel at the final position sees exactly the full state.
+the CPU SDPA kernel at the final position sees exactly the full state.
 The binding check runs before fork. A partial final page uses copy-on-write.
 Additional readers consume that same successor without appending twice.
 Only the explicit export via `materialize_sequence` gathers a full history.

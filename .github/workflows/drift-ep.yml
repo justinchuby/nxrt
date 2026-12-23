@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/drift-ep.yml"
+      - ".github/scripts/check_drift_metal_archive.py"
       - ".github/scripts/drift_cargo_artifacts.py"
       - ".github/scripts/test_drift_cargo_artifacts.py"
       - "python/nxrt-ep-drift/**"
@@ -174,6 +175,8 @@ jobs:
             drift::tests::decoder_block::metal_v5_whole_graph_onnx_attention \
             | tee drift-artifacts/matrix-input-metal.log
           grep -F '7 passed; 0 failed' drift-artifacts/matrix-input-metal.log
+          python3 .github/scripts/check_drift_metal_archive.py \
+            cargo test --locked --release -p nxrt-ep-drift --lib --
           unset NXRT_ML_DRIFT_BACKEND_LIBRARY
           export NXRT_ML_DRIFT_TEST_PLUGIN="$(python -c 'import nxrt_ep_drift as ep; print(ep.get_library_path())')"
           cargo test --locked --release -p nxrt-ep-drift --test strict_session -- \

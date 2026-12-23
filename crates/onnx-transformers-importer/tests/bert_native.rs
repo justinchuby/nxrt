@@ -7,6 +7,8 @@ use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
 #[path = "support/albert_native.rs"]
 mod albert;
+#[path = "support/bert_generation_native.rs"]
+mod bert_generation;
 #[path = "support/convnext_native.rs"]
 mod convnext;
 #[path = "support/deberta_v2_native.rs"]

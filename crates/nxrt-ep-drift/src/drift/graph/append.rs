@@ -3,7 +3,7 @@ use super::*;
 use nxrt_ep_api::{DevicePtr, DevicePtrMut};
 use nxrt_ir::{DeviceId, compute_contiguous_strides, static_shape};
 
-use super::transfer::{HostCopy, Tail, copy_host};
+use super::transfer::{HostCopy, Prefix, Tail, copy_host};
 
 struct Port {
     input: usize,
@@ -150,6 +150,41 @@ fn positions_from_length(g: &Graph, shape: &Node, width: Option<usize>) -> Optio
         && !g.outputs().contains(positions)
         && logical_shape(g, *positions).ok()? == [count])
     .then_some(*positions)
+}
+
+// Only publish before dispatch when all live reads and other outputs are
+// disjoint. Overlapping bindings keep the original stage-then-publish order.
+fn disjoint_outputs(inputs: &[TensorView<'_>], outputs: &[TensorMut<'_>]) -> bool {
+    let range = |addr: usize, len: Option<usize>| Some(addr..addr.checked_add(len?)?);
+    let mut reads = Vec::with_capacity(inputs.len());
+    for x in inputs {
+        if x.is_absent() {
+            continue;
+        }
+        if !x.is_contiguous() {
+            return false;
+        }
+        let Some(r) = range(x.data_ptr::<u8>().addr(), x.checked_byte_size()) else {
+            return false;
+        };
+        reads.push(r);
+    }
+    for y in outputs {
+        if !y.is_contiguous() {
+            return false;
+        }
+        let Some(r) = range(
+            y.data.0.addr().wrapping_add(y.byte_offset),
+            y.checked_byte_size(),
+        ) else {
+            return false;
+        };
+        if reads.iter().any(|a| a.start < r.end && r.start < a.end) {
+            return false;
+        }
+        reads.push(r);
+    }
+    true
 }
 
 impl Bucket {
@@ -489,6 +524,9 @@ impl Bucket {
             .collect();
         let mut copies = Vec::with_capacity(self.ports.len());
         let populated = self.populated;
+        let mirror = populated != 0
+            && self.ports.iter().any(|p| p.write.is_some())
+            && disjoint_outputs(inputs, outputs);
         self.populated = self.cap;
         for p in &mut self.ports {
             let x = &inputs[p.input];
@@ -504,8 +542,9 @@ impl Bucket {
                     "Drift KV requires a dense host-accessible history matching the compiled dtype and logical length",
                 ));
             }
+            let mut prefix = Prefix::Copy;
             if let Some(w) = &mut p.write {
-                let y = &outputs[w.output];
+                let y = &mut outputs[w.output];
                 y.validate()?;
                 if !y.is_contiguous()
                     || !y.device.is_host_accessible()
@@ -516,6 +555,13 @@ impl Bucket {
                     return Err(invalid(
                         "Drift KV requires a dense host FP32 present tensor matching the appended length",
                     ));
+                }
+                if mirror {
+                    prefix = Prefix::Mirror {
+                        output: y.data_ptr_mut(),
+                        stride: (past + self.width) * p.row_bytes,
+                        populated: past.min(populated) * p.row_bytes,
+                    };
                 }
                 outs[w.output] = TensorMut::new(
                     DevicePtrMut(w.dst.as_mut_ptr().cast()),
@@ -560,13 +606,19 @@ impl Bucket {
                 bytes: past * p.row_bytes,
                 src_stride: past * p.row_bytes,
                 dst_stride: self.cap * p.row_bytes,
+                prefix,
                 tail: None,
             });
             feeds[p.input] =
                 TensorView::new(DevicePtr(dst.cast()), *dtype, shape, &p.input_stride, host);
         }
         // SAFETY: validated contiguous inputs and private padded history.
+        // Even after a failed invocation or a bucket switch the entire
+        // allocation is initialized. The previous length only bounds the
+        // comparison, never proves that a prefix belongs to this request.
         // Each input has one port and each history allocation stays live.
+        // Mirrored dense output rows were validated above and checked for
+        // disjointness before any writes. Only the delta needs the kernel.
         unsafe { copy_host(&mut copies) };
         copies.clear();
         self.populated = past;
@@ -634,6 +686,11 @@ impl Bucket {
                 bytes: past * p.row_bytes,
                 src_stride: self.cap * p.row_bytes,
                 dst_stride: (past + self.width) * p.row_bytes,
+                prefix: if mirror {
+                    Prefix::Published
+                } else {
+                    Prefix::Copy
+                },
                 tail: Some(delta),
             });
         }
@@ -874,6 +931,16 @@ fn check_append(width: usize) -> anyhow::Result<()> {
                 assert_eq!(&after[..t * 4], &source[row * t * 4..(row + 1) * t * 4]);
             }
         }
+        for head in 0..2 {
+            let offset = head * (t + width) * 4;
+            for port in [1, 2] {
+                assert_eq!(
+                    &dst[port][offset..offset + t * 4],
+                    &data[port + 1][head * t * 4..(head + 1) * t * 4],
+                    "past={t} head={head} port={port} step={step}"
+                );
+            }
+        }
         for token in 0..width {
             for i in 0..8 {
                 let a = (token * 8 + i + 1) as f32;
@@ -1034,4 +1101,38 @@ fn metal_read_only_half_history_preserves_heads_and_rewinds() -> anyhow::Result<
         }
     }
     Ok(())
+}
+
+#[test]
+fn early_publication_requires_disjoint_dense_views() {
+    let mut backing = [0f32; 12];
+    let ptr = backing.as_mut_ptr().cast();
+    let input = TensorView::new(
+        DevicePtr(ptr),
+        DataType::Float32,
+        &[4],
+        &[1],
+        DeviceId::cpu(),
+    );
+    let out = |offset| {
+        TensorMut::new(
+            DevicePtrMut(ptr),
+            DataType::Float32,
+            &[4],
+            &[1],
+            DeviceId::cpu(),
+        )
+        .with_byte_offset(offset)
+    };
+    assert!(disjoint_outputs(&[input], &[out(16), out(32)]));
+    assert!(!disjoint_outputs(&[input], &[out(12)]));
+    assert!(!disjoint_outputs(&[input], &[out(16), out(28)]));
+    let strided = TensorView::new(
+        DevicePtr(ptr),
+        DataType::Float32,
+        &[4],
+        &[2],
+        DeviceId::cpu(),
+    );
+    assert!(!disjoint_outputs(&[strided], &[out(16)]));
 }

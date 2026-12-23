@@ -1,6 +1,7 @@
 mod absolute;
 pub(crate) mod albert;
 pub(crate) mod bert;
+pub(crate) mod bert_generation;
 mod classification;
 pub(crate) mod deberta;
 pub(crate) mod distilbert;

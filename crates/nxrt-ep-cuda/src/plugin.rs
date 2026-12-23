@@ -369,6 +369,7 @@ mod cuda_impl {
                 let capturing = preflight_runtime.is_capturing().map_err(|error| format!("cannot inspect the registered CUDA stream capture state: {error}; restore the CUDA context and recreate the session"))?;
                 if capturing
                     && !owned_capture_for_preflight.load(std::sync::atomic::Ordering::Acquire)
+                    && !super::cuda_ext_hooks::is_bound_graph_recording_on(&preflight_runtime)
                 {
                     return Err("ORT external CUDA graph capture has no registered workspace ownership pins; end the capture and recreate the session in ordinary execution mode".into());
                 }
@@ -2320,6 +2321,152 @@ mod cuda_ext_hooks {
         }
     }
 
+    struct BoundGraphExecutable {
+        graph: crate::runtime::CudaRecordedGraph,
+        host_api: usize,
+    }
+
+    thread_local! {
+        static BOUND_GRAPH_RECORDING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn is_bound_graph_recording_on(runtime: &crate::runtime::CudaRuntime) -> bool {
+        BOUND_GRAPH_RECORDING.with(|active| active.get() == std::ptr::from_ref(runtime).addr())
+    }
+
+    struct BoundGraphRecordingScope(usize);
+
+    impl BoundGraphRecordingScope {
+        fn enter(runtime: &crate::runtime::CudaRuntime) -> Self {
+            Self(
+                BOUND_GRAPH_RECORDING
+                    .with(|active| active.replace(std::ptr::from_ref(runtime).addr())),
+            )
+        }
+    }
+
+    impl Drop for BoundGraphRecordingScope {
+        fn drop(&mut self) {
+            BOUND_GRAPH_RECORDING.with(|active| active.set(self.0));
+        }
+    }
+
+    unsafe extern "C" fn record_bound_graph(
+        factory: *mut ort::OrtEpFactory,
+        native_stream: usize,
+        infos: *const *const ort::OrtNodeComputeInfo,
+        count: usize,
+        context: *mut c_void,
+        record_calls: nxrt_ep_api::abi::extensions::RecordBoundDeviceCallsV1,
+        out: *mut *mut c_void,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| -> Result<(), String> {
+            if out.is_null() || infos.is_null() || count == 0 || context.is_null() {
+                return Err(
+                    "bound graph recording needs live compiled calls and an output slot".into(),
+                );
+            }
+            // SAFETY: the extension caller owns a writable handle slot.
+            unsafe { out.write(std::ptr::null_mut()) };
+            if count > isize::MAX as usize / std::mem::size_of::<*const ort::OrtNodeComputeInfo>() {
+                return Err("bound graph recording call count is too large".into());
+            }
+            let reg = lookup_factory(factory)?;
+            let Some(stream) = std::num::NonZeroUsize::new(native_stream) else {
+                return Ok(());
+            };
+            if stream.get() != reg.runtime.stream_ptr() as usize {
+                return Ok(());
+            }
+            // SAFETY: the extension caller retains the array and its compile
+            // results from this exact factory until recording returns.
+            for &info in unsafe { std::slice::from_raw_parts(infos, count) } {
+                let info =
+                    unsafe { nxrt_ep_plugin::compute::ExportedComputeInfo::from_callback(info) };
+                if !info.is_some_and(|info| info.supports_fixed_device_graph_on(stream)) {
+                    return Ok(());
+                }
+            }
+            let graph = reg
+                .runtime
+                .record_detached_graph(Vec::new(), || {
+                    // This is the synchronous, verified prebound callback on
+                    // this runtime, not an external recording of arbitrary Compute.
+                    let _recording = BoundGraphRecordingScope::enter(&reg.runtime);
+                    // SAFETY: the host retains the callback and all bound backing
+                    // across capture, replay, and release of the returned handle.
+                    if unsafe { record_calls(context) } == 1 {
+                        Ok(())
+                    } else {
+                        Err(nxrt_ep_api::EpError::KernelFailed(
+                            "host Device recording callback declined or failed".into(),
+                        ))
+                    }
+                })
+                .map_err(|error| error.to_string())?;
+            let executable = BoundGraphExecutable {
+                graph,
+                host_api: reg.api,
+            };
+            // SAFETY: ownership of this Box transfers to release_bound_graph.
+            unsafe { out.write(Box::into_raw(Box::new(executable)).cast()) };
+            Ok(())
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(message)) => factory_fail_status(factory, &message),
+            Err(_) => factory_fail_status(factory, "CUDA bound graph recording panicked"),
+        }
+    }
+
+    unsafe extern "C" fn replay_bound_graph(executable: *const c_void) -> *mut ort::OrtStatus {
+        // SAFETY: the caller owns this live handle from record_bound_graph.
+        let Some(executable) = (unsafe { executable.cast::<BoundGraphExecutable>().as_ref() })
+        else {
+            return panic_to_fail_status("CUDA bound graph replay requires a live handle");
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| executable.graph.replay())) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(error)) => fail_status_for_host(executable.host_api, &error.to_string()),
+            Err(_) => fail_status_for_host(executable.host_api, "CUDA bound graph replay panicked"),
+        }
+    }
+
+    unsafe extern "C" fn release_bound_graph(executable: *mut c_void) {
+        if !executable.is_null()
+            && std::panic::catch_unwind(|| {
+                // SAFETY: the caller consumes its unique fenced handle.
+                drop(unsafe { Box::from_raw(executable.cast::<BoundGraphExecutable>()) });
+            })
+            .is_err()
+        {
+            eprintln!("CUDA bound graph release panicked; recreate the factory");
+        }
+    }
+
+    pub(super) unsafe extern "C" fn query_bound_device_graph_api(
+        out: *mut nxrt_ep_api::abi::extensions::NxrtBoundDeviceGraphApiV1,
+    ) -> i32 {
+        use nxrt_ep_api::abi::extensions::NxrtBoundDeviceGraphApiV1;
+        if out.is_null() {
+            return -1;
+        }
+        let table = NxrtBoundDeviceGraphApiV1 {
+            record: Some(record_bound_graph),
+            replay: Some(replay_bound_graph),
+            release: Some(release_bound_graph),
+            ..Default::default()
+        };
+        // SAFETY: the caller provides an initialized table header.
+        if unsafe { std::ptr::addr_of!((*out).version).read() } != table.version
+            || unsafe { std::ptr::addr_of!((*out).struct_size).read() } < table.struct_size
+        {
+            return -2;
+        }
+        // SAFETY: the negotiated table fits the caller's writable buffer.
+        unsafe { out.write(table) };
+        0
+    }
+
     pub(super) unsafe extern "C" fn query_device_graph_api(out: *mut NxrtDeviceGraphApiV1) -> i32 {
         std::panic::catch_unwind(|| {
             if out.is_null() {
@@ -3005,16 +3152,16 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
     error_buf: *mut std::ffi::c_char,
     error_capacity: usize,
 ) -> i32 {
+    #[cfg(feature = "cuda")]
+    use nxrt_ep_api::abi::extensions::{
+        CAP_BOUND_DEVICE_GRAPH_V1, CAP_CUDA_LEGACY_STREAM_FENCE_V1, CAP_DEVICE_ARGMAX_V1,
+        CAP_DEVICE_GRAPH_V1, CAP_DEVICE_RUNTIME_V1, CAP_INDEPENDENT_COMPUTE_INFOS_V1,
+        CAP_OFFLOAD_TELEMETRY_V1, CAP_ORDERED_DEVICE_COMPUTE_V1, CAP_RETAIN_MODEL_FUNCTION_V1,
+        CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
+    };
     use nxrt_ep_api::abi::extensions::{
         CAP_CONFIGURE_V1, CAP_CREATE_CONFIGURED_FACTORY_V1, CAP_DEVICE_PROBE_V1,
         CAP_GOVERNED_FACTORY_V1, NxrtEpExtensionsV1, respond_extensions_v1,
-    };
-    #[cfg(feature = "cuda")]
-    use nxrt_ep_api::abi::extensions::{
-        CAP_CUDA_LEGACY_STREAM_FENCE_V1, CAP_DEVICE_ARGMAX_V1, CAP_DEVICE_GRAPH_V1,
-        CAP_DEVICE_RUNTIME_V1, CAP_INDEPENDENT_COMPUTE_INFOS_V1, CAP_OFFLOAD_TELEMETRY_V1,
-        CAP_ORDERED_DEVICE_COMPUTE_V1, CAP_RETAIN_MODEL_FUNCTION_V1,
-        CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
     };
 
     #[cfg(feature = "cuda")]
@@ -3031,6 +3178,7 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
             | CAP_DEVICE_RUNTIME_V1
             | CAP_INDEPENDENT_COMPUTE_INFOS_V1
             | CAP_ORDERED_DEVICE_COMPUTE_V1
+            | CAP_BOUND_DEVICE_GRAPH_V1
             | CAP_RETAIN_MODEL_FUNCTION_V1,
         configure: Some(nxrt_ep_configure_v1),
         create_governed_factory: Some(nxrt_ep_create_governed_factory_v1),
@@ -3045,6 +3193,7 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
         retain_model_function: Some(retain_packed_function),
         independent_compute_infos: Some(independent_compute_infos),
         ordered_device_compute: Some(ordered_device_compute),
+        query_bound_device_graph_api: Some(cuda_ext_hooks::query_bound_device_graph_api),
         ..NxrtEpExtensionsV1::default()
     };
     #[cfg(not(feature = "cuda"))]
