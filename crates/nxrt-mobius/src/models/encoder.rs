@@ -176,6 +176,8 @@ pub enum EncoderHead {
         output: LinearWeights,
         labels: usize,
     },
+    /// Emit one raw score per token as `[1, sequence]`.
+    TokenScores(Box<TokenScoreHead>),
     /// Emit `[1, seq, vocab]` logits for masked diffusion language models
     /// (`dream`, `llada`, `llada-moe`, `rnd1`).
     MaskedDiffusionLm {
@@ -197,6 +199,7 @@ pub struct MaskedLanguageHead {
 pub enum ClassifierActivation {
     Relu,
     Tanh,
+    GeluErf,
 }
 
 #[derive(Clone, Debug)]
@@ -205,6 +208,13 @@ pub struct SequenceClassificationHead {
     pub activation: ClassifierActivation,
     pub output: LinearWeights,
     pub labels: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct TokenScoreHead {
+    pub transform: LinearWeights,
+    pub activation: Activation,
+    pub output: LinearWeights,
 }
 
 #[derive(Clone, Debug)]
@@ -1168,6 +1178,9 @@ impl NonCausalEncoder {
                             ClassifierActivation::Tanh => {
                                 scope.onnx("Tanh", &[(&transformed).into()], &[])?
                             }
+                            ClassifierActivation::GeluErf => {
+                                Activation::GeluErf.forward(scope, transformed)?
+                            }
                         };
                         let logits = self.make_linear(&head.output)?.forward(scope, activated)?;
                         Ok((logits, "logits".into(), head.labels, false, None))
@@ -1175,6 +1188,22 @@ impl NonCausalEncoder {
                     EncoderHead::TokenClassification { output, labels } => {
                         let logits = self.make_linear(output)?.forward(scope, x)?;
                         Ok((logits, "logits".into(), *labels, false, None))
+                    }
+                    EncoderHead::TokenScores(head) => {
+                        let transform = self.make_linear(&head.transform)?;
+                        let output = self.make_linear(&head.output)?;
+                        if output.output_width() != 1 {
+                            return Err(bad(format!(
+                                "token-score output {:?} must project to one score per token, got {} rows; restore the original scalar head",
+                                head.output.weight,
+                                output.output_width()
+                            )));
+                        }
+                        let x = transform.forward(scope, x)?;
+                        let x = head.activation.forward(scope, x)?;
+                        let logits = output.forward(scope, x)?;
+                        let scores = scope.onnx("Squeeze", &[(&logits).into(), Input::Ints(&[-1])], &[])?;
+                        Ok((scores, "logits".into(), 1, false, None))
                     }
                     EncoderHead::MaskedDiffusionLm {
                         output,

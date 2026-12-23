@@ -11,6 +11,8 @@ mod albert;
 mod convnext;
 #[path = "support/dinov2_native.rs"]
 mod dinov2;
+#[path = "support/electra_native.rs"]
+mod electra;
 #[path = "support/masked_lm_native.rs"]
 mod masked_lm;
 #[path = "support/mobilenet_native.rs"]
