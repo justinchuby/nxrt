@@ -247,6 +247,10 @@ def write_verify_policy(out_dir, first_music, *, seed=42, request_draws=False, s
         row = op.Range(0, op.Squeeze(rows, [0]), 1)
         positions = op.Add(index, row)
         draft = op.Sub(proposals, [first_music])
+        if until_stop:
+            # Use the same compact negative IDs as the target and draft supports.
+            for i, token in enumerate(stops):
+                draft = op.Where(op.Equal(proposals, [token]), [i - len(stops)], draft)
         # Row r reads [r, r + window) from the padded prefix plus draft.
         # This drops r old codes and includes exactly the first r proposals.
         prefix, offsets = _history(op, codes, index, REPETITION_WINDOW)
@@ -259,8 +263,6 @@ def write_verify_policy(out_dir, first_music, *, seed=42, request_draws=False, s
         factors = _repetition_factors(op, recent, op.Shape(scores), offsets=offsets)
         ids, probs, _, cutoff, limit = _nucleus(op, scores, factors, block=True)
         if until_stop:
-            # Draft support is music-only. Negative target IDs carry zero
-            # proposal mass, so only a correction or bonus can terminate.
             ids = op.Sub(ids, [len(stops)])
         sources = (accept_draws, redraws) if request_draws else tuple(
             op.Constant(value=ir.tensor(stream)) for stream in streams
@@ -269,6 +271,10 @@ def write_verify_policy(out_dir, first_music, *, seed=42, request_draws=False, s
         selected = onnx_verify.sampled_prefix(
             op, draft, proposal_ids, proposal_probs, ids, _normalized(op, probs, cutoff, limit), accept, redraw
         )
+        if until_stop:
+            # An accepted terminal supersedes the remaining proposals and
+            # the bonus. Commit only the anchor and earlier music tokens.
+            selected = onnx_verify.through_first(op, selected, op.Less(selected, [0]))
         keep = op.Shape(selected)
         updated = op.ScatterElements(codes, op.Slice(positions, [0], keep, [0]), selected)
         last = op.Gather(selected, [-1])
@@ -314,20 +320,26 @@ def _draw_token(op, ids, cumulative, limit, draws, index):
     return op.Gather(ids, rank)
 
 
-def proposal_sampler(first_music, width, *, distribution=True):
+def proposal_sampler(first_music, width, *, distribution=True, stops=()):
+    if stops and width != CODE_COUNT + len(stops):
+        raise ValueError(f"Expected {len(stops)} terminal rows followed by {CODE_COUNT} music rows, got {width}")
+
     def build(op, logits, codes, index, draws):
         scores = op.Reshape(logits, [-1])
-        if width != CODE_COUNT:
+        if width != CODE_COUNT and not stops:
             scores = op.Slice(scores, [first_music], [first_music + CODE_COUNT], [0])
-        factors = _history_factors(op, codes, index, CODE_COUNT)
+        factors = _history_factors(op, codes, index, CODE_COUNT + len(stops), shift=len(stops))
         ids, probs, cumulative, cutoff, limit = _nucleus(op, scores, factors)
         selected = _draw_token(op, ids, cumulative, limit, draws, index)
-        result = (
-            op.Unsqueeze(op.Add(selected, [first_music]), [0]),
-            op.ScatterElements(codes, index, selected),
-        )
+        code = op.Sub(selected, [len(stops)]) if stops else selected
+        token = op.Add(code, [first_music])
+        if stops:
+            token = op.Where(op.Less(code, [0]), op.Gather(list(stops), op.Min(code, [-1])), token)
+        result = (op.Unsqueeze(token, [0]), op.ScatterElements(codes, index, code))
         if not distribution:
             return result
+        if stops:
+            ids = op.Sub(ids, [len(stops)])
         return (*result, ids, _normalized(op, probs, cutoff, limit))
 
     return build
@@ -367,17 +379,13 @@ def music_stops(tokenizer, first):
 
 def _until_stop(first, stops):
     """Score terminal rows too, recording a sentinel outside the local codebook."""
+    draw = proposal_sampler(first, CODE_COUNT + len(stops), distribution=False, stops=stops)
+
     def sample(op, logits, codes, index, draws):
-        width = CODE_COUNT + len(stops)
-        factors = _history_factors(op, codes, index, width, shift=len(stops))
-        ids, _, cumulative, _, limit = _nucleus(op, op.Reshape(logits, [-1]), factors)
-        selected = _draw_token(op, ids, cumulative, limit, draws, index)
-        code = op.Sub(selected, [len(stops)])
-        terminal = op.Less(code, [0])
-        token = op.Where(terminal, op.Gather(list(stops), op.Min(selected, [len(stops) - 1])), op.Add(code, [first]))
-        updated = op.ScatterElements(codes, index, code)
+        token, updated = draw(op, logits, codes, index, draws)
+        terminal = op.Less(op.Squeeze(token, [0]), [first])
         done = op.Or(terminal, op.Equal(op.Add(index, [1]), op.Shape(codes)))
-        return op.Unsqueeze(token, [0]), updated, op.Not(done), done, op.Identity([1])
+        return token, updated, op.Not(done), done, op.Identity([1])
 
     return sample
 
@@ -593,6 +601,10 @@ def _until_stop_program(out_dir, workflow, codes, tokenizer):
     program = copy.deepcopy(codes)
     components = program["components"] = copy.deepcopy(workflow["components"])
     if "sample_verify_policy" in components:
+        proposal = "stop_draft_propose.onnx"
+        if not (out_dir / proposal).is_file():
+            raise ValueError(f"Missing {proposal}. Re-export --planning --drafter with --only lm metadata")
+        components["draft_propose"]["implementation"]["artifact"] = proposal
         write_verify_policy(out_dir, first, stops=stops, request_draws=True, until_stop=True)
         components["sample_verify_policy"]["implementation"]["artifact"] = "stop_verify_policy.onnx"
     else:
@@ -1150,7 +1162,7 @@ def _publish_variants(
                 programs["sample_until_stop"] = _until_stop_program(
                     out_dir, workflow, programs["sample_codes"], text_variants[0]
                 )
-                learned.add("stop_coda")
+                learned.update(("stop_coda", "stop_draft_propose"))
             workflow.setdefault("manifest", {})["resident_programs"] = list(programs)
             planning_programs[name] = programs
             entries.append((name, workflow, entry))

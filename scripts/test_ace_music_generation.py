@@ -661,6 +661,67 @@ class CodePolicyTest(FloatWorkflowTest):
                     np.testing.assert_array_equal(masked[1], [0, 2, 3, 4, 0, 0])
                     self.assertFalse(masked[5].item())
 
+    def test_proposal_support_uses_the_same_negative_terminal_ids_as_verification(self):
+        import ace_music_audio_workflow as audio
+        from ace_music_generation import TOP_K, proposal_sampler
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stops = (3, 8)
+            width = CODE_COUNT + len(stops)
+            audio._save_helper(root, "draft", proposal_sampler(19, width, stops=stops), {
+                "logits": (audio.F, [1, 1, width]), "codes": audio.IDS,
+                "index": audio.COUNT, "draws": (audio.F, ["frames"]),
+            }, {
+                "token": (audio.I, [1, 1]), "updated": audio.IDS,
+                "ids": (audio.I, [TOP_K]), "probabilities": (audio.F, [TOP_K]),
+            })
+            model = ReferenceEvaluator(str(root / "draft.onnx"))
+            for col, token in enumerate((*stops, 19)):
+                scores = np.full((1, 1, width), -100, np.float32)
+                scores[0, 0, col] = 100
+                selected, history, support, masses = model.run(None, {
+                    "logits": scores, "codes": np.array([0, 1, 0], np.int64),
+                    "index": np.array([2], np.int64), "draws": np.full(3, 0.5, np.float32),
+                })
+                self.assertEqual(selected.item(), token)
+                self.assertEqual(history[-1], col - len(stops))
+                self.assertEqual(support[0], history[-1])
+                self.assertEqual(masses[0], 1)
+
+    def test_drafted_terminal_commits_only_earlier_music_or_takes_correction(self):
+        from ace_music_generation import write_verify_policy
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stops = (3, 8)
+            write_verify_policy(root, 19, request_draws=True, stops=stops, until_stop=True)
+            verify = ReferenceEvaluator(str(root / "stop_verify_policy.onnx"))
+            for where in range(3):
+                for col, stop in enumerate(stops):
+                    draft = np.array([21, 22, 23], np.int64)
+                    draft[where] = stop
+                    support = np.tile(np.arange(100, dtype=np.int64), (4, 1))
+                    support[where, where + 2] = col - len(stops)
+                    q = np.zeros_like(support, dtype=np.float32)
+                    q[range(3), [2, 3, 4]] = 1
+                    for accept in (True, False):
+                        logits = np.full((1, 4, CODE_COUNT + 2), -100, np.float32)
+                        logits[0, range(4), [4, 5, 6, 7]] = 10
+                        logits[0, where, col if accept else 9] = 100
+                        result = verify.run(None, {
+                            "logits": logits, "codes": np.zeros(6, np.int64), "index": np.array([1], np.int64),
+                            "proposals": draft, "proposal_ids": support, "proposal_probs": q,
+                            "counts": np.zeros(2, np.int64), "accept_draws": np.full(6, 0.5, np.float32),
+                            "redraws": np.full(6, 0.5, np.float32),
+                        })
+                        expected = [0] + [2, 3][:where] + [col - 2 if accept else 7] + [0] * (4 - where)
+                        np.testing.assert_array_equal(result[1], expected)
+                        self.assertEqual(result[0].item(), stop if accept else 26)
+                        self.assertEqual([x.item() for x in result[2:7]],
+                                         [where + 2, where + 1, 3 - where, accept, not accept])
+                        np.testing.assert_array_equal(result[-1], [1, 3])
+
     def test_verify_repetition_expires_one_code_per_accepted_proposal(self):
         import onnx
         from ace_music_generation import REPETITION_WINDOW, write_verify_policy
@@ -1567,6 +1628,7 @@ class DraftGraphTest(FloatWorkflowTest):
 
     def _check_parallel_block(self, model_type, offset):
         import ace_music_dspark as draft
+        import onnx
         import onnx_ir as ir
 
         cfg = dict(
@@ -1614,7 +1676,8 @@ class DraftGraphTest(FloatWorkflowTest):
             draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, tensor, sample=greedy, sample_history=0)
 
             def run(name, **inputs):
-                return ReferenceEvaluator(str(Path(directory) / f"draft_{name}.onnx")).run(None, inputs)
+                artifact = "stop_draft_propose" if name == "propose_stop" else f"draft_{name}"
+                return ReferenceEvaluator(str(Path(directory) / f"{artifact}.onnx")).run(None, inputs)
 
             features = rng.normal(size=(2, 2, 8)).astype("f")
             pos = np.array([[0, 1], [2, 3]], np.int64)
@@ -1691,6 +1754,44 @@ class DraftGraphTest(FloatWorkflowTest):
                 np.testing.assert_array_equal(verify, [sequence[:width + 1]])
                 np.testing.assert_array_equal(support[:-1, 0], proposed - 4)
                 np.testing.assert_array_equal(probs[:, 0], [1] * width + [0])
+
+            def stop_weights(name, rows):
+                if name == "lm_head.weight":
+                    return ir.tensor(np.zeros_like(w["lm_head"])[rows])
+                if name == "markov_head.markov_w1.weight":
+                    return ir.tensor(np.ones_like(w["markov_head.markov_w1"]))
+                if name == "markov_head.markov_w2.weight":
+                    # Control 2 is not a stop. Terminal 3 beats music token 7.
+                    value = np.zeros_like(w["markov_head.markov_w2"])
+                    value[[2, 3, 7]] = [[30, 30], [20, 20], [10, 10]]
+                    return ir.tensor(value[rows])
+                return tensor(name, rows)
+
+            def greedy_stop(op, row, codes, index, draws):
+                choice = op.Reshape(op.ArgMax(row, axis=-1, keepdims=0), [1])
+                token = op.Gather([1, 3, 4, 5, 6, 7, 8], choice)
+                local = op.Sub(choice, [2])
+                return op.Unsqueeze(token, [0]), op.ScatterElements(codes, index, local), local, op.Expand([1.0], [1])
+
+            draft.export_graphs(
+                directory, cfg, taps, slice(4, 9), 16, stop_weights,
+                sample=greedy, sample_history=0, stop_rows=(1, 3), stop_sample=greedy_stop,
+            )
+            shared, = run("features", **history, anchor=ids[:1, :1])
+            for head in ("draft_propose", "stop_draft_propose"):
+                graph = onnx.load(Path(directory) / f"{head}.onnx", load_external_data=False).graph
+                self.assertEqual({v.name for v in graph.input}, {"features", "anchor", "codes", "index", "draws"})
+                self.assertFalse(any(w.name.startswith(("layers.", "embed_tokens.")) for w in graph.initializer))
+            for enabled, expected_id, local_id in [(False, 7, 3), (True, 3, -1)]:
+                proposed, verify, support, probs = run(
+                    "propose" if not enabled else "propose_stop", features=shared, anchor=ids[:1, :1],
+                    index=np.array([1], np.int64), codes=np.zeros(5, np.int64), draws=np.zeros(5, np.float32),
+                )
+                np.testing.assert_array_equal(proposed, [expected_id] * 3)
+                np.testing.assert_array_equal(verify[0, 1:], proposed)
+                np.testing.assert_array_equal(support[:-1, 0], [local_id] * 3)
+                np.testing.assert_array_equal(probs[:, 0], [1, 1, 1, 0])
+
             angles = np.arange(16, dtype=np.float32)[:, None]
             for dtype in (ir.DataType.FLOAT16, ir.DataType.BFLOAT16):
                 def low_precision(name, rows, dtype=dtype):
