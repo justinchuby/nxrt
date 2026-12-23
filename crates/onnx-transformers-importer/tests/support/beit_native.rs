@@ -5,8 +5,8 @@ use super::{
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
-    ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
-    import_image_feature_checkpoint,
+    ImageFeatureLayout, ImportOptions, import_beit_masked_image_checkpoint,
+    import_image_classification_checkpoint, import_image_feature_checkpoint,
 };
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
@@ -221,7 +221,12 @@ fn fixture(profile: Profile) -> Weights {
     w
 }
 
-fn scalar_tokens(weights: &Weights, profile: Profile, pixels: &[f32]) -> Vec<Vec<f32>> {
+fn scalar_tokens(
+    weights: &Weights,
+    profile: Profile,
+    pixels: &[f32],
+    mask: Option<&[u8]>,
+) -> Vec<Vec<f32>> {
     let mut tokens = vec![weights[CLASS].values.clone()];
     for top in (0..IMAGE).step_by(PATCH) {
         for left in (0..IMAGE).step_by(PATCH) {
@@ -233,7 +238,12 @@ fn scalar_tokens(weights: &Weights, profile: Profile, pixels: &[f32]) -> Vec<Vec
                     }
                 }
             }
-            tokens.push(linear(weights, EMBEDDING, &patch));
+            let masked = mask.is_some_and(|mask| mask[tokens.len() - 1] != 0);
+            tokens.push(if masked {
+                weights["beit.embeddings.mask_token"].values.clone()
+            } else {
+                linear(weights, EMBEDDING, &patch)
+            });
         }
     }
     if let Some(position) = weights.get(POSITIONS) {
@@ -310,7 +320,7 @@ fn scalar_tokens(weights: &Weights, profile: Profile, pixels: &[f32]) -> Vec<Vec
 }
 
 fn scalar_logits(weights: &Weights, profile: Profile, pixels: &[f32]) -> Vec<f32> {
-    let tokens = scalar_tokens(weights, profile, pixels);
+    let tokens = scalar_tokens(weights, profile, pixels, None);
     let pooled = if profile.mean {
         (0..HIDDEN)
             .map(|d| tokens[1..].iter().map(|x| x[d]).sum::<f32>() / (TOKENS - 1) as f32)
@@ -721,7 +731,7 @@ fn relative_bias_features_keep_final_rows_and_omit_unused_weights() {
                 .is_some(),
             !profile.mean,
         );
-        let mut expected = scalar_tokens(&w, profile, &pixels);
+        let mut expected = scalar_tokens(&w, profile, &pixels, None);
         if !profile.mean {
             for row in &mut expected {
                 *row = norm(&w, profile.pool_norm(), row, EPSILON);
@@ -749,5 +759,188 @@ fn relative_bias_features_keep_final_rows_and_omit_unused_weights() {
                 );
             }
         }
+    }
+}
+
+const VISUAL_VOCAB: usize = 7;
+
+fn masked_image_config(profile: Profile) -> Value {
+    let mut cfg = profile.config();
+    cfg["architectures"] = json!(["BeitForMaskedImageModeling"]);
+    cfg["use_mask_token"] = json!(true);
+    cfg["vocab_size"] = json!(VISUAL_VOCAB);
+    cfg
+}
+
+fn masked_image_weights(profile: Profile) -> Weights {
+    let mut w = fixture(profile);
+    for key in [
+        "classifier.weight",
+        "classifier.bias",
+        "beit.pooler.layernorm.weight",
+        "beit.pooler.layernorm.bias",
+    ] {
+        w.remove(key);
+    }
+    tensor(
+        &mut w,
+        "beit.embeddings.mask_token",
+        &[1, 1, HIDDEN],
+        0.4,
+        0.047,
+    );
+    normalize(&mut w, "layernorm");
+    affine(&mut w, "lm_head", VISUAL_VOCAB, HIDDEN, true);
+    w
+}
+
+#[test]
+fn beit_masked_image_matches_all_patch_logits_for_mixed_and_empty_masks() {
+    let shape = [1, CHANNELS, IMAGE, IMAGE];
+    let pixels: Vec<_> = (0..shape.iter().product())
+        .map(|i| (i as f32 * 0.17).cos())
+        .collect();
+    let input = Tensor::from_f32(&shape, &pixels).unwrap();
+    for profile in [
+        Profile {
+            local: false,
+            shared: true,
+            ..LOCAL
+        },
+        SHARED,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let w = masked_image_weights(profile);
+        write_mapped_checkpoint(
+            dir.path(),
+            &w,
+            &masked_image_config(profile),
+            |key| Some(key.into()),
+            &[],
+        );
+        let model = import_beit_masked_image_checkpoint(
+            dir.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{profile:?}: {e:#}"));
+        assert_eq!(model.pixel_dimensions, (IMAGE, IMAGE));
+        assert_eq!(model.patch_count, TOKENS - 1);
+        assert_eq!(model.vocabulary_size, VISUAL_VOCAB);
+        assert_eq!(model.graph.opset_import(""), Some(29));
+        assert!(
+            model
+                .graph
+                .nodes()
+                .values()
+                .all(|node| node.is_default_domain())
+        );
+        for key in ["beit.embeddings.mask_token", "lm_head.weight"] {
+            let weight = model.weights.named_initializer(key).unwrap();
+            let expected: Vec<_> = w[key].values.iter().flat_map(|x| x.to_le_bytes()).collect();
+            assert_eq!(
+                model.weights.bytes(weight.weight()).unwrap(),
+                expected.as_slice()
+            );
+            assert!(
+                model
+                    .weights
+                    .external_mmap_provenance(weight.weight())
+                    .is_some()
+            );
+        }
+        for optimization in ["none", "all"] {
+            let mut session = InferenceSession::builder()
+                .model_graph(model.graph.clone(), model.weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", optimization)
+                .build()
+                .unwrap();
+            assert_eq!(session.outputs()[0].name, "logits");
+            let mut previous = None;
+            for mask in [[0, 0, 0, 0], [1, 0, 0, 1], [1, 1, 1, 1]] {
+                let expected: Vec<_> = scalar_tokens(&w, profile, &pixels, Some(&mask))
+                    .into_iter()
+                    .skip(1)
+                    .flat_map(|row| {
+                        let row = if profile.mean {
+                            row
+                        } else {
+                            norm(&w, "beit.layernorm", &row, EPSILON)
+                        };
+                        linear(&w, "lm_head", &norm(&w, "layernorm", &row, EPSILON))
+                    })
+                    .collect();
+                let mask_input =
+                    Tensor::from_raw(DataType::Bool, vec![1, TOKENS - 1], &mask).unwrap();
+                let out = session
+                    .run(&[("pixel_values", &input), ("bool_masked_pos", &mask_input)])
+                    .unwrap();
+                assert_eq!(out[0].shape, [1, TOKENS - 1, VISUAL_VOCAB]);
+                let logits = out[0].to_vec_f32();
+                for (a, b) in logits.iter().zip(&expected) {
+                    assert!(
+                        (a - b).abs() < 5e-4,
+                        "{profile:?} ({optimization}) {mask:?}: {a} != {b}"
+                    );
+                }
+                if let Some(prior) = previous.as_ref() {
+                    assert_ne!(&logits, prior);
+                }
+                previous = Some(logits);
+            }
+            let wrong_shape =
+                Tensor::from_raw(DataType::Bool, vec![1, TOKENS], &[0; TOKENS]).unwrap();
+            assert!(
+                session
+                    .run(&[("pixel_values", &input), ("bool_masked_pos", &wrong_shape)])
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn beit_masked_image_requires_the_original_head_and_mask_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = masked_image_weights(LOCAL);
+    for (field, value, missing, message) in [
+        (
+            "use_mask_token",
+            json!(false),
+            None,
+            "requires use_mask_token=true",
+        ),
+        ("vocab_size", json!(0), None, "vocab_size=0"),
+        (
+            "vocab_size",
+            json!(VISUAL_VOCAB),
+            Some("beit.embeddings.mask_token"),
+            "missing checkpoint tensor",
+        ),
+        (
+            "vocab_size",
+            json!(VISUAL_VOCAB + 1),
+            None,
+            "lm_head.weight",
+        ),
+    ] {
+        let mut cfg = masked_image_config(LOCAL);
+        cfg[field] = value;
+        write_mapped_checkpoint(
+            dir.path(),
+            &w,
+            &cfg,
+            |key| (Some(key) != missing).then(|| key.to_owned()),
+            &[],
+        );
+        let Err(err) = import_beit_masked_image_checkpoint(
+            dir.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        ) else {
+            panic!("accepted invalid masked BEiT checkpoint: {message}");
+        };
+        assert!(format!("{err:#}").contains(message), "{err:#}");
     }
 }

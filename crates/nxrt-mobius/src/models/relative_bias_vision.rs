@@ -168,6 +168,13 @@ pub enum RelativeBiasOutput {
     Features {
         final_norm: Option<AffineNormWeights>,
     },
+    MaskedTokens {
+        mask_token: String,
+        final_norm: Option<AffineNormWeights>,
+        head_norm: AffineNormWeights,
+        head: LinearWeights,
+        vocabulary: usize,
+    },
 }
 
 pub struct RelativeBiasVision {
@@ -222,7 +229,12 @@ impl RelativeBiasVision {
         )
     }
 
-    fn embed(&self, op: &mut OpBuilder<'_>, pixels: &Value) -> Result<Value> {
+    fn embed(
+        &self,
+        op: &mut OpBuilder<'_>,
+        pixels: &Value,
+        mask: Option<(&Value, &str)>,
+    ) -> Result<Value> {
         let g = &self.grid;
         self.parameter(
             &self.patch_weight,
@@ -238,6 +250,17 @@ impl RelativeBiasVision {
         .forward(op, &self.tensors, pixels, g.channels)?;
         let patches = op.reshape_to(&patches, &[1, g.hidden as i64, (g.tokens - 1) as i64])?;
         let patches = op.transpose(&patches, &[0, 2, 1])?;
+        let patches = if let Some((mask, name)) = mask {
+            let mask = op.onnx("Unsqueeze", &[mask.into(), Input::Ints(&[-1])], &[])?;
+            let mask = op.cast(&mask, FLOAT)?;
+            let keep = op.onnx("Sub", &[Input::F32(1.), (&mask).into()], &[])?;
+            let visible = op.mul(&patches, &keep)?;
+            let token = self.read(op, name, &[1, 1, g.hidden])?;
+            let replacements = op.mul(&token, &mask)?;
+            op.add(&visible, &replacements)?
+        } else {
+            patches
+        };
         let class = self.read(op, &self.class_token, &[1, 1, g.hidden])?;
         let tokens = concat(op, &class, &patches, 1)?;
         if let Some(position) = &self.absolute_positions {
@@ -342,6 +365,19 @@ impl RelativeBiasVision {
         op.add(&mlp, &x)
     }
 
+    fn patch_rows(&self, op: &mut OpBuilder<'_>, tokens: &Value) -> Result<Value> {
+        op.onnx(
+            "Slice",
+            &[
+                tokens.into(),
+                Input::Ints(&[1]),
+                Input::Ints(&[self.grid.tokens as i64]),
+                Input::Ints(&[1]),
+            ],
+            &[],
+        )
+    }
+
     fn pool(&self, op: &mut OpBuilder<'_>, tokens: Value, pooling: &Pooling) -> Result<Value> {
         let (pooled, norm) = match pooling {
             Pooling::ClassToken(norm) => (
@@ -353,16 +389,7 @@ impl RelativeBiasVision {
                 norm,
             ),
             Pooling::MeanPatches(norm) => {
-                let patches = op.onnx(
-                    "Slice",
-                    &[
-                        (&tokens).into(),
-                        Input::Ints(&[1]),
-                        Input::Ints(&[self.grid.tokens as i64]),
-                        Input::Ints(&[1]),
-                    ],
-                    &[],
-                )?;
+                let patches = self.patch_rows(op, &tokens)?;
                 let mean = op.onnx(
                     "ReduceMean",
                     &[(&patches).into(), Input::Ints(&[1])],
@@ -409,8 +436,23 @@ impl RelativeBiasVision {
                 g.image.into(),
             ],
         )?;
+        let mask = match &self.output {
+            RelativeBiasOutput::MaskedTokens { mask_token, .. } => Some((
+                graph.input(
+                    "bool_masked_pos",
+                    DataType::Bool,
+                    vec![1usize.into(), (g.tokens - 1).into()],
+                )?,
+                mask_token.as_str(),
+            )),
+            _ => None,
+        };
         let output = graph.ops().with_scope("relative_bias_vision", |op| {
-            let mut x = self.embed(op, &pixels)?;
+            let mut x = self.embed(
+                op,
+                &pixels,
+                mask.as_ref().map(|(value, name)| (value, *name)),
+            )?;
             let indices = (self.shared_bias.is_some()
                 || self.blocks.iter().any(|block| block.local_bias.is_some()))
             .then(|| g.relative_indices(op))
@@ -446,6 +488,28 @@ impl RelativeBiasVision {
                         None => x,
                     };
                     Ok(("hidden_states", x))
+                }
+                RelativeBiasOutput::MaskedTokens {
+                    final_norm,
+                    head_norm,
+                    head,
+                    vocabulary,
+                    ..
+                } => {
+                    if *vocabulary == 0 || i64::try_from(*vocabulary).is_err() {
+                        return Err(invalid(format!(
+                            "visual vocabulary size {vocabulary} must be positive and fit Int64"
+                        )));
+                    }
+                    let x = self.patch_rows(op, &x)?;
+                    let x = if let Some(norm) = final_norm {
+                        self.norm(norm)?.forward(op, x)?
+                    } else {
+                        x
+                    };
+                    let x = self.norm(head_norm)?.forward(op, x)?;
+                    let logits = self.linear(head, *vocabulary, g.hidden)?.forward(op, x)?;
+                    Ok(("logits", logits))
                 }
             }
         })?;

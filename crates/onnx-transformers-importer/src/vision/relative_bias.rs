@@ -58,8 +58,7 @@ struct Config {
     _drop_path: Option<IgnoredAny>,
     #[serde(rename = "initializer_range")]
     _initializer: Option<IgnoredAny>,
-    #[serde(rename = "vocab_size")]
-    _vocab_size: Option<IgnoredAny>,
+    vocab_size: Option<usize>,
     #[serde(rename = "problem_type")]
     _problem_type: Option<IgnoredAny>,
     #[serde(rename = "return_dict")]
@@ -95,28 +94,56 @@ struct Config {
 }
 
 fn prepare(bytes: &[u8], kind: VisionKind, source: SourceProfile) -> Result<PreparedVision> {
+    let task = match kind {
+        VisionKind::Classification => Task::Classification,
+        VisionKind::Features => Task::Features,
+    };
+    prepare_task(bytes, task, source)
+}
+
+pub(super) fn prepare_masked_beit(bytes: &[u8]) -> Result<PreparedVision> {
+    prepare_task(bytes, Task::MaskedTokens, BEIT_SOURCE)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Task {
+    Classification,
+    Features,
+    MaskedTokens,
+}
+
+fn prepare_task(bytes: &[u8], task: Task, source: SourceProfile) -> Result<PreparedVision> {
     let family = source.family;
     let c: Config = serde_json::from_slice(bytes).with_context(|| {
         format!("read {family} config.json; supply the original data-only vision config")
     })?;
     let classifier = c.architectures == [source.classifier];
-    let features = kind == VisionKind::Features;
     let base = c.architectures == [source.encoder];
+    let masked = task == Task::MaskedTokens;
+    let expected_architecture = match task {
+        Task::Features => format!("{} or {}", source.encoder, source.classifier),
+        Task::Classification => source.classifier.to_owned(),
+        Task::MaskedTokens => "BeitForMaskedImageModeling".into(),
+    };
+    let admissible = match task {
+        Task::Features => base || classifier,
+        Task::Classification => classifier,
+        Task::MaskedTokens => c.architectures == [expected_architecture.as_str()],
+    };
     ensure!(
-        c.model_type == source.model_type && (classifier || (features && base)),
-        "{family} import requires model_type={} with {}; got {:?} {:?}",
+        c.model_type == source.model_type && admissible,
+        "{family} import requires model_type={} with {expected_architecture}; got {:?} {:?}",
         source.model_type,
-        if features {
-            format!("{} or {}", source.encoder, source.classifier)
-        } else {
-            source.classifier.to_owned()
-        },
         c.model_type,
         c.architectures
     );
     ensure!(
-        features || !c.use_mask_token.unwrap_or(false),
+        task != Task::Classification || !c.use_mask_token.unwrap_or(false),
         "{family} use_mask_token=true is outside the unmasked classification profile; supply an original classifier without a mask token"
+    );
+    ensure!(
+        !masked || c.use_mask_token == Some(true),
+        "BEiT masked image modeling requires use_mask_token=true; restore the original pretraining config and learned mask token"
     );
     ensure!(
         !c.is_decoder.unwrap_or(false),
@@ -200,20 +227,32 @@ fn prepare(bytes: &[u8], kind: VisionKind, source: SourceProfile) -> Result<Prep
             "{family} hidden_act={other:?} is unsupported; supply an original GELU checkpoint"
         ),
     };
-    let (output, tokens, width) = match (kind, labels) {
-        (VisionKind::Features, labels) => (
+    let (output, tokens, width) = match (task, labels) {
+        (Task::Features, labels) => (
             SourceOutput::Features {
                 classifier_labels: labels,
             },
             Some(grid.tokens()),
             c.hidden_size,
         ),
-        (VisionKind::Classification, Some(labels)) => {
+        (Task::Classification, Some(labels)) => {
             (SourceOutput::Classification(labels), None, labels)
         }
-        (VisionKind::Classification, None) => anyhow::bail!(
+        (Task::Classification, None) => anyhow::bail!(
             "{family} classification requires a checkpoint with an original classifier head"
         ),
+        (Task::MaskedTokens, _) => {
+            let vocabulary = c.vocab_size.unwrap_or(8192);
+            ensure!(
+                vocabulary > 0 && i64::try_from(vocabulary).is_ok(),
+                "BEiT vocab_size={vocabulary} must be a positive Int64 visual vocabulary; restore the original config"
+            );
+            (
+                SourceOutput::MaskedTokens(vocabulary),
+                Some(grid.tokens() - 1),
+                vocabulary,
+            )
+        }
     };
     let geometry = Geometry {
         patch,
@@ -281,12 +320,13 @@ struct Geometry {
 enum SourceOutput {
     Classification(usize),
     Features { classifier_labels: Option<usize> },
+    MaskedTokens(usize),
 }
 
 impl SourceOutput {
-    fn is_classifier_checkpoint(self) -> bool {
+    fn wrapped_backbone(self) -> bool {
         match self {
-            Self::Classification(_) => true,
+            Self::Classification(_) | Self::MaskedTokens(_) => true,
             Self::Features { classifier_labels } => classifier_labels.is_some(),
         }
     }
@@ -375,7 +415,7 @@ fn definition(
         "{family} checkpoint exceeds the 16384-tensor limit; select a smaller original checkpoint"
     );
     let name = |role: &str| {
-        if g.output.is_classifier_checkpoint() {
+        if g.output.wrapped_backbone() {
             format!("{}.{role}", profile.root)
         } else {
             role.to_owned()
@@ -459,6 +499,15 @@ fn definition(
             };
             RelativeBiasOutput::Features { final_norm }
         }
+        SourceOutput::MaskedTokens(vocabulary) => RelativeBiasOutput::MaskedTokens {
+            mask_token: roles.take(&name("embeddings.mask_token"), &[1, 1, hidden])?,
+            final_norm: (!mean)
+                .then(|| norm(&mut roles, &name("layernorm"), hidden))
+                .transpose()?,
+            head_norm: norm(&mut roles, "layernorm", hidden)?,
+            head: roles.linear("lm_head", vocabulary, hidden, true)?,
+            vocabulary,
+        },
     };
     let [query, key, value, attention_output] = names.attention;
     let [up, down] = names.feed_forward;
