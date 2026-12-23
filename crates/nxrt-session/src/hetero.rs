@@ -50,9 +50,9 @@ use nxrt_ep_api::{
     executor_artifacts::ExecutorKernelScope,
 };
 pub use nxrt_executor::ProviderPlacement;
-use nxrt_executor::legalize_for_placement;
 #[cfg(test)]
 use nxrt_executor::{contains_model_function_calls, expand_model_function_nodes};
+use nxrt_executor::{legalize_for_placement, selected::TensorInputPlan};
 use nxrt_ir::{
     DataType, Graph, GraphViewCache, Node, NodeId, TensorLayout, ValueId, WeightRef,
     as_static_shape,
@@ -2541,6 +2541,8 @@ fn plan_releases(graph: &Graph, parts: &mut [PartitionExecutor]) {
 /// Persistent executor for an ordered cover. Individual regions may use the
 /// native executor or a compiled plugin. Both use the same boundary lifetimes.
 pub(crate) struct HeterogeneousExecutor {
+    inputs: TensorInputPlan,
+    first_device: Option<usize>,
     graph: Arc<Graph>,
     weights: Arc<WeightStore>,
     plan: HeterogeneousPlan,
@@ -2887,6 +2889,10 @@ impl HeterogeneousExecutor {
 
         plan_releases(&graph, &mut partition_executors);
         Ok(Self {
+            inputs: TensorInputPlan::new(&graph),
+            first_device: partition_executors
+                .iter()
+                .position(|p| matches!(p.runner, PartitionRunner::Device(_))),
             placement_report: placement_summary(&plan, &graph, providers),
             graph,
             weights: Arc::clone(weights),
@@ -2921,11 +2927,9 @@ impl HeterogeneousExecutor {
     }
 
     fn open_cover_stream(&self) -> Result<nxrt_ep_api::abi::PluginDeviceStream> {
-        let partition = self
-            .partitions
-            .iter()
-            .find(|part| matches!(part.runner, PartitionRunner::Device(_)))
-            .expect("selected Device cover has a Device partition");
+        let partition = &self.partitions[self
+            .first_device
+            .expect("selected Device cover has a Device partition")];
         let PartitionRunner::Device(invocation) = &partition.runner else {
             unreachable!("selected Device partition");
         };
@@ -3072,7 +3076,7 @@ impl HeterogeneousExecutor {
     fn run_native_partition(
         &mut self,
         partition_index: usize,
-        input_by_value: &HashMap<ValueId, &Tensor>,
+        inputs: &[(&str, &Tensor)],
         residents: &mut RegionValues,
         lane: &DeviceCoverLane,
     ) -> Result<()> {
@@ -3101,7 +3105,7 @@ impl HeterogeneousExecutor {
         } in input_feeds
         {
             if matches!(source, InputSource::External) {
-                match Self::producerless_source(&self.graph, *value, input_by_value)? {
+                match Self::producerless_source(&self.graph, *value, &self.inputs, inputs)? {
                     ProducerlessSource::ExternalInput(tensor) => {
                         normal_inputs.push((name.as_str(), tensor));
                     }
@@ -3228,7 +3232,7 @@ impl HeterogeneousExecutor {
     fn upload_device_inputs(
         &mut self,
         index: usize,
-        input_by_value: &HashMap<ValueId, &Tensor>,
+        inputs: &[(&str, &Tensor)],
         residents: &mut RegionValues,
     ) -> Result<()> {
         let part = &self.partitions[index];
@@ -3248,7 +3252,7 @@ impl HeterogeneousExecutor {
                 InputSource::Resident => continue,
                 InputSource::External => {
                     let ProducerlessSource::ExternalInput(tensor) =
-                        Self::producerless_source(&self.graph, *value, input_by_value)?
+                        Self::producerless_source(&self.graph, *value, &self.inputs, inputs)?
                     else {
                         return Err(SessionError::Internal(format!(
                             "Device initializer '{name}' was projected as a runtime input; compile with owned immutable initializers"
@@ -3318,11 +3322,11 @@ impl HeterogeneousExecutor {
     fn run_device_regions(
         &mut self,
         index: usize,
-        input_by_value: &HashMap<ValueId, &Tensor>,
+        inputs: &[(&str, &Tensor)],
         residents: &mut RegionValues,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
     ) -> Result<usize> {
-        self.upload_device_inputs(index, input_by_value, residents)?;
+        self.upload_device_inputs(index, inputs, residents)?;
         let part = &self.partitions[index];
         let PartitionRunner::Device(invocation) = &part.runner else {
             unreachable!("selected Device partition runner");
@@ -3430,23 +3434,14 @@ impl HeterogeneousExecutor {
     fn producerless_source<'input, 'weight>(
         graph: &'weight Graph,
         value: ValueId,
-        external_inputs: &'input HashMap<ValueId, &'input Tensor>,
+        ports: &TensorInputPlan,
+        inputs: &[(&str, &'input Tensor)],
     ) -> Result<ProducerlessSource<'input, 'weight>> {
         if let Some(weight) = graph.initializers().get(&value) {
             return Ok(ProducerlessSource::Initializer(weight));
         }
-        if graph.inputs().contains(&value) {
-            return external_inputs
-                .get(&value)
-                .copied()
-                .map(ProducerlessSource::ExternalInput)
-                .ok_or_else(|| {
-                    SessionError::Internal(format!(
-                        "heterogeneous graph input value {} ('{}') is unavailable",
-                        value.0,
-                        graph.value(value).name.as_deref().unwrap_or("<unnamed>")
-                    ))
-                });
+        if let Some(argument) = ports.argument(value) {
+            return Ok(ProducerlessSource::ExternalInput(inputs[argument].1));
         }
         Err(SessionError::Internal(format!(
             "producer-less heterogeneous value {} ('{}') is neither a graph input nor an \
@@ -3492,16 +3487,7 @@ impl HeterogeneousExecutor {
     }
 
     pub(crate) fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
-        let stream = if self
-            .partitions
-            .iter()
-            .any(|part| matches!(part.runner, PartitionRunner::Device(_)))
-        {
-            Some(self.open_cover_stream()?)
-        } else {
-            None
-        };
-        self.run_with_device_lane(inputs, &mut DeviceCoverLane { stream })
+        self.run_with_device_lane(inputs, &mut DeviceCoverLane::default())
     }
 
     fn run_with_device_lane(
@@ -3509,31 +3495,9 @@ impl HeterogeneousExecutor {
         inputs: &[(&str, &Tensor)],
         lane: &mut DeviceCoverLane,
     ) -> Result<Vec<Tensor>> {
-        let input_by_value: HashMap<ValueId, &Tensor> = self
-            .graph
-            .inputs()
-            .iter()
-            .filter_map(|&value| {
-                let name = self.graph.value(value).name.as_deref()?;
-                inputs
-                    .iter()
-                    .find(|(input_name, _)| *input_name == name)
-                    .map(|(_, tensor)| (value, *tensor))
-            })
-            .collect();
-        for &value in self.graph.inputs() {
-            if !self.graph.initializers().contains_key(&value)
-                && !input_by_value.contains_key(&value)
-            {
-                return Err(SessionError::Internal(format!(
-                    "missing required heterogeneous graph input '{}'",
-                    self.graph
-                        .value(value)
-                        .name
-                        .as_deref()
-                        .unwrap_or("<unnamed>")
-                )));
-            }
+        self.inputs.bind(inputs)?;
+        if self.first_device.is_some() && lane.stream.is_none() {
+            lane.stream = Some(self.open_cover_stream()?);
         }
 
         let mut residents = RegionValues::new();
@@ -3546,12 +3510,12 @@ impl HeterogeneousExecutor {
             next += match self.partitions[start].runner {
                 PartitionRunner::Device(_) => self.run_device_regions(
                     start,
-                    &input_by_value,
+                    inputs,
                     &mut residents,
                     lane.stream.as_ref().expect("prepared mixed Device stream"),
                 )?,
                 PartitionRunner::Native(_) => {
-                    self.run_native_partition(start, &input_by_value, &mut residents, lane)?;
+                    self.run_native_partition(start, inputs, &mut residents, lane)?;
                     1
                 }
             };
@@ -3589,7 +3553,12 @@ impl HeterogeneousExecutor {
                 continue;
             }
             if self.graph.value(value).producer().is_none() {
-                let output = match Self::producerless_source(&self.graph, value, &input_by_value)? {
+                let output = match Self::producerless_source(
+                    &self.graph,
+                    value,
+                    &self.inputs,
+                    inputs,
+                )? {
                     ProducerlessSource::ExternalInput(tensor) => {
                         let metadata = self.graph.value(value);
                         if metadata.dtype() == DataType::String
