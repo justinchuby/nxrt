@@ -1579,13 +1579,20 @@ impl HostRegionOffers {
                 index,
                 source: Box::new(source),
             };
-            let candidate = self.finalize_cover(regions).map_err(context)?;
-            if let Some(reason) = constraints.violation(&candidate) {
+            let candidate =
+                plan_selected_regions(Arc::clone(&self.source), true, regions).map_err(context)?;
+            let provider = |ep| self.candidate_provider(ep);
+            if let Some(reason) = constraints
+                .violation(&candidate)
+                .or_else(|| host_exclusive_conflict(&candidate.partitions, provider))
+            {
                 if first_decline.is_none() {
                     first_decline = Some((index, reason));
                 }
                 continue;
             }
+            let candidate =
+                finalize_host_cover(&self.source, candidate, provider).map_err(context)?;
             self.consider_cover(&planner, &mut best, candidate)
                 .map_err(context)?;
         }
@@ -1650,10 +1657,35 @@ impl HostRegionOffers {
             });
         }
         let mut best = None;
+        let mut first_decline = None;
+        let exclusive: HashMap<_, _> = self
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.provider.requires_exclusive_graph_claim())
+            .map(|candidate| (candidate.ep, candidate.provider.as_ref()))
+            .collect();
+        let mut exclusive_decline = None;
         let limit_reached = visit_disjoint_covers(
             &nodes,
             &by_node,
             |offer| &offer.claim.node_ids,
+            |selected, next| {
+                // An exclusive provider can join only a prefix it already owns.
+                let Some(first) = selected.first() else {
+                    return true;
+                };
+                if first.ep() == next.ep() {
+                    return true;
+                }
+                for ep in [first.ep(), next.ep()] {
+                    if let Some(provider) = exclusive.get(&ep) {
+                        exclusive_decline
+                            .get_or_insert_with(|| host_exclusive_conflict_reason(ep, *provider));
+                        return false;
+                    }
+                }
+                true
+            },
             |selected| {
                 if !ports.source_regions_are_schedulable(
                     selected.iter().map(|offer| offer.claim.node_ids.as_slice()),
@@ -1674,6 +1706,7 @@ impl HostRegionOffers {
                     Ok(candidate) => candidate,
                     Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
                         tracing::trace!(%placement_summary, "declining a complete Host cover");
+                        first_decline.get_or_insert(placement_summary);
                         return Ok(true);
                     }
                     Err(error) => return Err(error),
@@ -1695,9 +1728,11 @@ impl HostRegionOffers {
         }
         best.map(|selected| self.bind_plan(selected)).ok_or_else(|| {
             let reason = if limit_reached { "within its trial limit" } else { "from the available offers" };
+            let detail = first_decline.or(exclusive_decline)
+                .map_or_else(String::new, |reason| format!(" Incompatible offers: {reason}."));
             SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
-                    "Host cover search found no complete schedulable, resource-admitted cover {reason}; supply explicit covers or relax placement constraints"
+                    "Host cover search found no complete schedulable, resource-admitted cover {reason}; supply explicit covers or relax placement constraints.{detail}"
                 ),
             }
         })
@@ -1705,11 +1740,15 @@ impl HostRegionOffers {
 
     fn finalize_cover(&self, regions: Vec<Partition>) -> Result<HeterogeneousPlan> {
         plan_host_cover(Arc::clone(&self.source), regions, |ep| {
-            self.candidates
-                .iter()
-                .find(|candidate| candidate.ep == ep)
-                .map(|candidate| &candidate.provider)
+            self.candidate_provider(ep)
         })
+    }
+
+    fn candidate_provider(&self, ep: EpId) -> Option<&Arc<dyn ExecutionProvider>> {
+        self.candidates
+            .iter()
+            .find(|candidate| candidate.ep == ep)
+            .map(|candidate| &candidate.provider)
     }
 
     fn consider_cover(
@@ -1774,6 +1813,7 @@ fn visit_disjoint_covers<'a, T>(
     nodes: &[NodeId],
     by_node: &HashMap<NodeId, Vec<&'a T>>,
     members: impl Fn(&'a T) -> &'a [NodeId],
+    mut permits_extension: impl FnMut(&[&'a T], &'a T) -> bool,
     mut visit: impl FnMut(&[&'a T]) -> Result<bool>,
 ) -> Result<bool> {
     const EXTRA_HOST_COVER_TRIALS: usize = 64;
@@ -1801,11 +1841,14 @@ fn visit_disjoint_covers<'a, T>(
             }
             continue;
         };
+        *choice += 1;
+        if !permits_extension(&selected, offer) {
+            continue;
+        }
         if remaining == 0 {
             return Ok(true);
         }
         remaining -= 1;
-        *choice += 1;
         let member_ids = members(offer);
         if member_ids.iter().any(|id| covered.contains(id)) {
             continue;
@@ -1959,6 +2002,7 @@ fn select_host_offers<'a>(
                 &nodes,
                 &by_node,
                 |offer| &offer.node_ids,
+                |_, _| true,
                 |candidate| {
                     if !schedulable(candidate) {
                         return Ok(true);
@@ -2372,9 +2416,48 @@ fn plan_host_cover<'a>(
     provider: impl Fn(EpId) -> Option<&'a Arc<dyn ExecutionProvider>>,
 ) -> Result<HeterogeneousPlan> {
     let graph = source.into();
-    let mut plan = plan_selected_regions(Arc::clone(&graph), true, regions)?;
-    validate_host_cover_shapes(&graph, plan.partitions.iter())?;
-    validate_extracted_graph_claims(&graph, &plan.partitions, &provider)?;
+    let plan = plan_selected_regions(Arc::clone(&graph), true, regions)?;
+    if let Some(placement_summary) = host_exclusive_conflict(&plan.partitions, &provider) {
+        return Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary });
+    }
+    finalize_host_cover(&graph, plan, provider)
+}
+
+fn host_exclusive_conflict<'a>(
+    regions: &[Partition],
+    provider: impl Fn(EpId) -> Option<&'a Arc<dyn ExecutionProvider>>,
+) -> Option<String> {
+    let first = regions.first()?.ep;
+    if regions.iter().all(|region| region.ep == first) {
+        return None;
+    }
+    let mut checked = HashSet::new();
+    for region in regions {
+        if checked.insert(region.ep)
+            && let Some(provider) = provider(region.ep)
+            && provider.requires_exclusive_graph_claim()
+        {
+            return Some(host_exclusive_conflict_reason(region.ep, provider.as_ref()));
+        }
+    }
+    None
+}
+
+fn host_exclusive_conflict_reason(ep: EpId, provider: &dyn ExecutionProvider) -> String {
+    format!(
+        "provider '{}' (EpId({})) requires exclusive graph ownership and cannot share a Host cover; select its complete cover or use other providers",
+        provider.name(),
+        ep.0,
+    )
+}
+
+fn finalize_host_cover<'a>(
+    graph: &Graph,
+    mut plan: HeterogeneousPlan,
+    provider: impl Fn(EpId) -> Option<&'a Arc<dyn ExecutionProvider>>,
+) -> Result<HeterogeneousPlan> {
+    validate_host_cover_shapes(graph, plan.partitions.iter())?;
+    validate_extracted_graph_claims(graph, &plan.partitions, &provider)?;
     let mut checked = HashMap::new();
     plan.transfers.retain(|transfer| {
         let pair = (transfer.from_ep, transfer.to_ep);
@@ -3581,6 +3664,17 @@ impl HeterogeneousExecutor {
             .iter()
             .map(|slot| (slot.ep, Arc::clone(&slot.provider)))
             .collect();
+
+        if device_kernels.is_empty()
+            && plan
+                .partitions
+                .iter()
+                .any(|part| matches!(part.execution, PartitionExecution::CompiledHost(_)))
+            && let Some(placement_summary) =
+                host_exclusive_conflict(&plan.partitions, |ep| provider_by_ep.get(&ep))
+        {
+            return Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary });
+        }
 
         for &(from, to) in plan.shared_host_boundaries.iter() {
             if !provider_by_ep
