@@ -5500,6 +5500,38 @@ mod tests {
             drop(append);
             assert_eq!(DEVICE_FREES.load(Relaxed) - freed, 7);
 
+            // No earlier writer may commit or truncate when a later writer
+            // has an empty turn, a different end position or a shorter prefix.
+            FIXED_POISON.set(true);
+            let mut group = [(); 2].map(|_| {
+                replay::prepare_fixed_authorized(
+                    &compiled,
+                    &[2],
+                    &ceilings,
+                    &pairs,
+                    route,
+                    FixedReplayStorage::Append,
+                )
+                .unwrap()
+            });
+            FIXED_POISON.set(false);
+            for second_rows in [0, 2, 1] {
+                let mut turns = group
+                    .iter_mut()
+                    .map(|p| p.begin_turn().unwrap())
+                    .collect::<Vec<_>>();
+                provisional(&mut turns[0], 0).unwrap();
+                for row in 0..second_rows {
+                    provisional(&mut turns[1], row).unwrap();
+                }
+                let result = PreparedDeviceReplayTurn::commit_fixed_appends(turns);
+                assert_eq!(result.is_ok(), second_rows == 1, "{result:?}");
+            }
+            step(&mut group[0], &[1, 2], &[2, 3], &[20, 30], 0.).unwrap();
+            assert!(PreparedDeviceReplay::truncate_fixed_prefixes(&mut group, 2).is_err());
+            group[0].truncate_fixed_prefix(3).unwrap();
+            drop(group);
+
             // A failed fence must pin even a partially written bank. Reset
             // cannot turn an unconfirmed stream into a fresh session.
             let mut isolated = shared(Arc::new(runtime(&mut factory, &mut ep, boundary())), 1);

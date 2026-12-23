@@ -335,6 +335,38 @@ separate next-state tensor with `output_host` and commit it only after success.
 An optimization that copies a smaller interval cannot authorize rollback.
 That requires an explicit write-range guarantee across success and failure.
 
+### Fixed Device append
+
+For two static writers separated by a stateless Host region, bind both on
+the same session lane. The group order is independent of execution order.
+
+```rust
+let mut lane = session.execution_lane().bind_fixed_append(
+    &[
+        [("past_k0", "k0"), ("past_v0", "v0")],
+        [("past_k1", "k1"), ("past_v1", "v1")],
+    ],
+    1,
+)?;
+let outputs = lane.run(RegionInputs::Tensors(&feeds))?;
+```
+
+Each compiled Device writer must authorize private, in-place updates of
+both buffers. Omit past tensors from the feeds. Each writer checks its own
+positions against its committed length. Supply the same contiguous range to
+each. The lane rejects uncovered writers, shared Device inputs (including a
+single positions port planned for reuse), and unknown or mutable Native
+state. It never duplicates a planned upload or inserts an extra Host bridge.
+
+Only after all regions, fences and output conversions succeed does the
+lane publish a common prefix. A failed step can leave bytes in the private
+suffix. Retry at the previous committed length to overwrite them.
+`lane.truncate(rows)` checks every writer before discarding a suffix.
+Zero starts a new request. Unconfirmed completion quarantines the affected
+writer and prevents reuse of the group.
+
+### Region inputs and transfers
+
 Once the regions are ordered, preparation resolves each input to the
 caller's current input, a resident value, or a planned transfer. Only the
 first consumer on a destination requests a copy. A shared Host edge keeps

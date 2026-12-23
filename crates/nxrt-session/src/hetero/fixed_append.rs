@@ -1,4 +1,4 @@
-//! Exclusive, synchronous publication of a compiled Device append region.
+//! Exclusive, synchronous publication of compiled Device append regions.
 use super::*;
 use nxrt_ep_api::{
     abi::{PluginOutputDisposition, PreparedDeviceReplay, PreparedDeviceReplayTurn},
@@ -6,145 +6,211 @@ use nxrt_ep_api::{
 };
 use nxrt_ir::{Dim, SymbolId};
 
-/// A thread-local lane retaining two private, fixed-capacity state ports.
+/// A thread-local lane retaining a pair of private state ports per writer.
 /// The lane starts with an empty prefix. Dropping it retires the replay.
 pub struct FixedAppendLane<'a> {
     execution: &'a mut RegionRouting,
     native: &'a mut [Executor],
     bindings: HostBindings,
-    route: Route,
-    replay: PreparedDeviceReplay,
+    routes: Vec<Route>,
+    replays: Vec<PreparedDeviceReplay>,
+    private: HashSet<ValueId>,
 }
 
 struct Route {
+    region: usize,
     past: [ValueId; 2],
     output: ValueId,
     slot: usize,
 }
 
-fn unsupported() -> SessionError {
-    SessionError::UnsupportedModel { reason: "fixed append requires one strict Device region with Host-fed inputs and two private, terminal state pairs. Supply the compiled key/value names in order or use ordinary execution".into() }
+fn rejected(reason: impl std::fmt::Display) -> SessionError {
+    SessionError::UnsupportedModel {
+        reason: format!(
+            "fixed append rejected: {reason}. Bind one private K/V pair group per Device writer or use ordinary execution"
+        ),
+    }
 }
 
 impl<'a> SessionExecutionLane<'a> {
-    /// Bind [(past_key, present_key), (past_value, present_value)] on the
-    /// actual compiled region. Never substitute a different provider on refusal.
-    /// For a symbolic query axis, reserve up to maximum_rows per call.
+    /// Bind one [(past_key, present_key), (past_value, present_value)] per
+    /// Device writer in any region order. All writers advance together.
+    /// A symbolic query axis may use up to maximum_rows per call.
     /// A static writer requires its exact row count.
     pub fn bind_fixed_append(
         self,
-        pairs: [(&str, &str); 2],
+        writers: &[[(&str, &str); 2]],
         maximum_rows: usize,
     ) -> Result<FixedAppendLane<'a>> {
         let Some((execution, native)) = self.plan.routed_mut() else {
-            return Err(unsupported());
+            return Err(rejected("this session has no Device region plan"));
         };
-        let graph = execution.graph();
-        let index = execution.first_device.ok_or_else(unsupported)?;
-        let part = &execution.partitions[index];
-        let PartitionRunner::Device(call) = &part.runner else {
-            return Err(unsupported());
-        };
-        if execution
-            .partitions
-            .iter()
-            .skip(index + 1)
-            .any(|p| matches!(p.runner, PartitionRunner::Device(_)))
-            || part.input_feeds.iter().any(|f| !f.can_refill_from_host())
-        {
-            return Err(unsupported());
+        if writers.is_empty() || maximum_rows == 0 {
+            return Err(rejected(
+                "supply at least one writer and a positive maximum_rows",
+            ));
         }
-        for (input, output) in pairs {
-            if execution.boundary_ports().route(Some(input), output)?.0 != index {
-                return Err(unsupported());
+        if let Some(index) = native
+            .iter_mut()
+            .position(|child| !has_stateless_inventory(child))
+        {
+            return Err(rejected(format!(
+                "Native executor {index} cannot certify stateless execution for retry"
+            )));
+        }
+        let mut requested = HashMap::new();
+        let ports = execution.boundary_ports();
+        for pairs in writers {
+            let [key, value] = pairs.map(|(i, o)| ports.route(Some(i), o));
+            let ((region, Some(pk), k), (other, Some(pv), v)) = (key?, value?) else {
+                return Err(rejected(format!("missing state inputs for {pairs:?}")));
+            };
+            if region != other || pk == pv || k == v {
+                return Err(rejected(format!(
+                    "expected two distinct state pairs on one writer, got {pairs:?} on regions {region} and {other}"
+                )));
+            }
+            if requested.insert(region, ([pk, pv], [k, v])).is_some() {
+                return Err(rejected(format!("duplicate writer for region {region}")));
             }
         }
-        let inputs: Vec<_> = part.input_feeds.iter().map(|f| f.value).collect();
-        let outputs = part.output_values.as_slice();
-        let writer = call.invocation.kernel();
-
-        if inputs.len() != 6
-            || outputs.len() != 3
-            || maximum_rows == 0
-            || inputs.iter().any(|&id| graph.is_initializer(id))
-        {
-            return Err(unsupported());
-        }
-        let slot = |values: &[ValueId], name: &str| {
-            values
+        let graph = execution.graph();
+        let mut bindings = HostBindings::default();
+        let mut private = HashSet::new();
+        let mut routes = Vec::with_capacity(requested.len());
+        let mut replays = Vec::with_capacity(requested.len());
+        for (region, part) in execution.partitions.iter().enumerate() {
+            let PartitionRunner::Device(call) = &part.runner else {
+                continue;
+            };
+            let (past, present) = requested.remove(&region).ok_or_else(|| {
+                rejected(format!("missing state pairs for Device region {region}"))
+            })?;
+            if let Some(feed) = part
+                .input_feeds
                 .iter()
-                .position(|&v| graph.value(v).name.as_deref() == Some(name))
-                .ok_or_else(unsupported)
-        };
-        let [key, value] =
-            pairs.map(|(i, o)| -> Result<_> { Ok((slot(&inputs, i)?, slot(outputs, o)?)) });
-        let pairs = [key?, value?];
-        let past = pairs.map(|(i, _)| inputs[i]);
-        let present = pairs.map(|(_, o)| outputs[o]);
-        if past[0] == past[1]
-            || present[0] == present[1]
-            || past.iter().any(|id| graph.outputs().contains(id))
-            || past
+                .find(|f| !f.can_refill_from_host() || graph.is_initializer(f.value))
+            {
+                return Err(rejected(format!(
+                    "region {region} input '{}' requires a fresh Host feed for private replay",
+                    feed.name
+                )));
+            }
+            if past
                 .iter()
                 .chain(&present)
                 .any(|&id| !nxrt_ir::is_fully_static(graph.value(id).shape()))
-        {
-            return Err(unsupported());
+            {
+                return Err(rejected(format!(
+                    "region {region} requires static state shapes"
+                )));
+            }
+            let inputs: Vec<_> = part.input_feeds.iter().map(|f| f.value).collect();
+            let outputs = part.output_values.as_slice();
+            let writer = call.invocation.kernel();
+
+            if inputs.len() != 6 || outputs.len() != 3 {
+                return Err(rejected(format!(
+                    "region {region} needs six inputs and three outputs, got {} and {}",
+                    inputs.len(),
+                    outputs.len()
+                )));
+            }
+            let slot = |values: &[ValueId], id| {
+                values.iter().position(|&v| v == id).ok_or_else(|| {
+                    rejected(format!("region {region} lacks compiled state port {id:?}"))
+                })
+            };
+            let [key, value] = [0, 1].map(|i| -> Result<_> {
+                Ok((slot(&inputs, past[i])?, slot(outputs, present[i])?))
+            });
+            let pairs = [key?, value?];
+            let slot = outputs
+                .iter()
+                .position(|id| !present.contains(id))
+                .ok_or_else(|| rejected(format!("region {region} has no public result")))?;
+            let route = Route {
+                region,
+                past,
+                output: outputs[slot],
+                slot,
+            };
+            let capacity = match graph.value(route.output).shape() {
+                [_, _, Dim::Symbolic(rows), _] => HashMap::from([(*rows, maximum_rows)]),
+                [_, _, Dim::Static(rows), _] if *rows == maximum_rows => HashMap::new(),
+                shape => {
+                    return Err(rejected(format!(
+                        "region {region} result {shape:?} needs a symbolic query axis or width {maximum_rows}"
+                    )));
+                }
+            };
+            let mut policy = [PluginOutputDisposition::Resident; 3];
+            policy[slot] = PluginOutputDisposition::Host;
+            let invocation = writer.prepare_device_invocation(&policy)?;
+            let replay = invocation.prepare_fixed_pair_replay(
+                &capacity,
+                &pairs,
+                FixedReplayStorage::Append,
+            )?;
+            bindings.bound.extend(present);
+            private.extend(past);
+            routes.push(route);
+            replays.push(replay);
         }
-        let slot = outputs
-            .iter()
-            .position(|id| !present.contains(id))
-            .ok_or_else(unsupported)?;
-        let route = Route {
-            past,
-            output: outputs[slot],
-            slot,
-        };
-        let capacity = match graph.value(route.output).shape() {
-            [_, _, Dim::Symbolic(rows), _] => HashMap::from([(*rows, maximum_rows)]),
-            [_, _, Dim::Static(rows), _] if *rows == maximum_rows => HashMap::new(),
-            _ => return Err(unsupported()),
-        };
-        let mut policy = [PluginOutputDisposition::Resident; 3];
-        policy[slot] = PluginOutputDisposition::Host;
-        let invocation = writer.prepare_device_invocation(&policy)?;
-        let replay =
-            invocation.prepare_fixed_pair_replay(&capacity, &pairs, FixedReplayStorage::Append)?;
-        let mut bindings = HostBindings::default();
-        bindings.bound.extend(present);
+        if let Some(region) = requested.keys().min() {
+            return Err(rejected(format!("region {region} is not a Device writer")));
+        }
         Ok(FixedAppendLane {
             native,
             execution,
             bindings,
-            route,
-            replay,
+            routes,
+            replays,
+            private,
         })
     }
 }
 
 pub(super) struct Submission<'a, 'p> {
-    route: &'a Route,
-    turn: &'a mut PreparedDeviceReplayTurn<'p>,
+    writers: std::iter::Zip<
+        std::slice::Iter<'a, Route>,
+        std::slice::IterMut<'a, PreparedDeviceReplayTurn<'p>>,
+    >,
 }
 
 impl Submission<'_, '_> {
     pub(super) fn run<'a>(
         &mut self,
+        region: usize,
         feeds: &[RegionInput],
         extents: &HashMap<SymbolId, usize>,
         owner: &Arc<dyn ExecutionProvider>,
         mut read: impl FnMut(&RegionInput) -> Result<&'a [u8]>,
     ) -> Result<(ValueId, nxrt_ep_api::HostOutputBytes)> {
+        let (route, turn) = self
+            .writers
+            .next()
+            .filter(|(route, _)| route.region == region)
+            .ok_or_else(|| {
+                SessionError::Internal(format!(
+                    "missing prepared append turn for region {region}. Rebind the session lane"
+                ))
+            })?;
         let mut payloads = [None; 6];
         for (feed, payload) in feeds.iter().zip(&mut payloads) {
-            if !self.route.past.contains(&feed.value) {
+            if !route.past.contains(&feed.value) {
                 *payload = Some(read(feed)?);
             }
         }
-        let mut outputs = self.turn.run_in(&payloads, extents, owner)?;
+        let mut outputs = turn.run_in(&payloads, extents, owner)?;
         Ok((
-            self.route.output,
-            outputs[self.route.slot].take().ok_or_else(unsupported)?,
+            route.output,
+            outputs[route.slot].take().ok_or_else(|| {
+                SessionError::Internal(format!(
+                    "fixed writer {region} omitted public output {}. Check the compiled writer",
+                    route.slot
+                ))
+            })?,
         ))
     }
 }
@@ -152,7 +218,10 @@ impl Submission<'_, '_> {
 impl FixedAppendLane<'_> {
     /// Discard an unaccepted suffix. Use zero to start a fresh request.
     pub fn truncate(&mut self, rows: usize) -> Result<()> {
-        Ok(self.replay.truncate_fixed_prefix(rows)?)
+        Ok(PreparedDeviceReplay::truncate_fixed_prefixes(
+            &mut self.replays,
+            rows,
+        )?)
     }
 
     /// Supply only ordinary graph inputs. Private outputs are None in graph
@@ -162,13 +231,19 @@ impl FixedAppendLane<'_> {
         if matches!(inputs, RegionInputs::ScopedHost(_)) {
             return Err(crate::executor::scoped_host_graph_error().into());
         }
-        let route = &self.route;
-        let private = |id| route.past.contains(&id);
-        let extents = self.execution.inputs.bind_extents(inputs, private)?;
-        let mut turn = self.replay.begin_turn()?;
+        let extents = self
+            .execution
+            .inputs
+            .bind_extents(inputs, |id| self.private.contains(&id))?;
+        // Preserve the inline single-writer path. Larger groups pass their
+        // existing allocation to the batch commit after output conversion.
+        let mut turns: smallvec::SmallVec<[_; 1]> = self
+            .replays
+            .iter_mut()
+            .map(PreparedDeviceReplay::begin_turn)
+            .collect::<std::result::Result<_, _>>()?;
         let binding = Submission {
-            route,
-            turn: &mut turn,
+            writers: self.routes.iter().zip(&mut turns),
         };
         let outputs = RegionOutputs::bound(self.execution.outputs.len(), |outputs| {
             self.execution.execute_bound_plan(
@@ -183,7 +258,10 @@ impl FixedAppendLane<'_> {
                 Some(binding),
             )
         })?;
-        turn.commit()?;
+        match turns.into_inner() {
+            Ok([turn]) => turn.commit()?,
+            Err(group) => PreparedDeviceReplayTurn::commit_fixed_appends(group.into_vec())?,
+        }
         Ok(outputs)
     }
 }
@@ -207,6 +285,8 @@ mod tests {
         Whole,
         HostTail,
         HostBothSides,
+        TwoWriters,
+        SharedInput,
     }
 
     fn build(path: &Path, cover: Cover, ledger: Arc<LeaseLedger>) -> InferenceSession {
@@ -285,6 +365,44 @@ mod tests {
                 .build()
                 .unwrap();
         }
+        let mut writers = vec![[writer]];
+        let (y, private) = if matches!(cover, Cover::TwoWriters | Cover::SharedInput) {
+            let [pk2, pv2, k2, v2] = ["pk2", "pv2", "k2", "v2"].map(|name| {
+                g.create_named_value(name, DataType::Float16, static_shape([1, 1, 4, 1]))
+            });
+            let [dk2, dv2] = ["dk2", "dv2"].map(|name| {
+                g.create_named_value(name, DataType::Float16, static_shape([1, 1, 1, 1]))
+            });
+            let [q2, y2] = ["q2", "y2"].map(|name| {
+                g.create_named_value(name, DataType::Float32, static_shape([1, 1, 1, 1]))
+            });
+            for id in [pk2, pv2, dk2, dv2] {
+                g.add_input(id);
+            }
+            let pos2 = if matches!(cover, Cover::SharedInput) {
+                pos
+            } else {
+                let id = g.create_named_value("pos2", DataType::Int64, static_shape([1, 1]));
+                g.add_input(id);
+                id
+            };
+            g.insert_node(Node::new(NodeId(1), "Neg", vec![Some(y)], vec![q2]));
+            let mut next = Node::new(
+                NodeId(2),
+                "TestAppend",
+                [pk2, pv2, dk2, dv2, q2, pos2]
+                    .into_iter()
+                    .map(Some)
+                    .collect(),
+                vec![k2, v2, y2],
+            );
+            next.set_domain("fixture");
+            writers.push([g.insert_node(next)]);
+            (y2, vec![k2, v, k, v2])
+        } else {
+            (y, vec![k, v])
+        };
+        let regions: Vec<_> = writers.iter().map(|r| r.as_slice()).collect();
         let idx = g.create_named_value("idx", DataType::Int64, static_shape([1]));
         let z = g.create_named_value("z", DataType::Float32, static_shape([1, 1, 1, 1]));
         g.add_input(idx);
@@ -294,7 +412,7 @@ mod tests {
             vec![Some(y), Some(idx)],
             vec![z],
         ));
-        g.set_outputs(vec![z, k, v, y]);
+        g.set_outputs([vec![z], private, vec![y]].concat());
         let limits = OnnxLoadLimits::default();
         let weights = Arc::new(WeightStore::new());
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
@@ -311,10 +429,10 @@ mod tests {
             &g,
             &resolver,
             None,
-            &[&[writer]],
+            &regions,
         )
         .unwrap();
-        // SAFETY: the fixture compiles one writer and keeps its ComputeInfo live.
+        // SAFETY: the fixture compiles each writer and keeps its ComputeInfo live.
         unsafe {
             InferenceSession::from_selected_device_regions(
                 &g,
@@ -322,7 +440,7 @@ mod tests {
                 host,
                 offers,
                 provider,
-                Some(&[&[writer]]),
+                Some(&regions),
                 64 << 10,
                 &limits,
             )
@@ -330,22 +448,131 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn fixed_append_publication() {
-        let (_dir, path) = crate::plugin_provider::domain_tests::device_fixture("fixed-append");
-        let address = crate::plugin_provider::domain_tests::readback_address(&path);
+    fn append_counts(path: &Path) -> impl Fn() -> [usize; 4] {
         // SAFETY: this test built the library above. Its synchronous stats
         // callback fills exactly four size_t entries on this thread.
-        let fixture = unsafe { libloading::Library::new(&path) }.unwrap();
-        let stats =
-            unsafe { fixture.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_append_stats\0") }
-                .unwrap();
-        let counts = || {
+        let fixture = unsafe { libloading::Library::new(path) }.unwrap();
+        move || {
+            let stats = unsafe {
+                fixture.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_append_stats\0")
+            }
+            .unwrap();
+
             let mut values = [0; 4];
             // SAFETY: stats cannot outlive the library or retain this array.
             unsafe { stats(values.as_mut_ptr()) };
             values
-        };
+        }
+    }
+
+    #[test]
+    fn fixed_append_commits_across_host_bridge() {
+        const SECOND: [(&str, &str); 2] = [("pk2", "k2"), ("pv2", "v2")];
+        let (_dir, path) = crate::plugin_provider::domain_tests::device_fixture("append-bridge");
+        let ledger = LeaseLedger::new_for_device(DeviceKey::device(7), 64 << 20, 0, 0);
+        {
+            let mut shared = build(&path, Cover::SharedInput, ledger.clone());
+            let error = shared
+                .execution_lane()
+                .bind_fixed_append(&[PAIRS, SECOND], 1)
+                .err()
+                .expect("shared upload must be refused");
+            assert!(error.to_string().contains("input 'pos'"), "{error}");
+        }
+        let counts = append_counts(&path);
+        let mut session = build(&path, Cover::TwoWriters, ledger.clone());
+        assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 4);
+        for invalid in [
+            &[][..],
+            &[PAIRS],
+            &[PAIRS, PAIRS],
+            &[[PAIRS[0], SECOND[1]], [SECOND[0], PAIRS[1]]],
+        ] {
+            assert!(
+                session
+                    .execution_lane()
+                    .bind_fixed_append(invalid, 1)
+                    .is_err()
+            );
+        }
+        let before = counts();
+        let mut lane = session
+            .execution_lane()
+            .bind_fixed_append(&[SECOND, PAIRS], 1)
+            .unwrap();
+        let prepared = counts();
+        assert_eq!(prepared[0] - before[0], 14);
+        let charged = ledger.used(Tier::Device);
+        assert!(charged > 0);
+        let step =
+            |lane: &mut FixedAppendLane<'_>, pos: i64, pos2: i64, a: u16, b: u16, index: i64| {
+                let update = |tag: u16| {
+                    Tensor::from_raw(DataType::Float16, vec![1, 1, 1, 1], &tag.to_ne_bytes())
+                        .unwrap()
+                };
+                let a = update(a);
+                let b = update(b);
+                let q = Tensor::from_f32(&[1, 1, 1, 1], &[0.]).unwrap();
+                let pos = Tensor::from_i64(&[1, 1], &[pos]).unwrap();
+                let pos2 = Tensor::from_i64(&[1, 1], &[pos2]).unwrap();
+                let idx = Tensor::from_i64(&[1], &[index]).unwrap();
+                let out = lane.run(RegionInputs::Tensors(&[
+                    ("q", &q),
+                    ("pos", &pos),
+                    ("pos2", &pos2),
+                    ("idx", &idx),
+                    ("dk", &a),
+                    ("dv", &a),
+                    ("dk2", &b),
+                    ("dv2", &b),
+                ]))?;
+                assert_eq!(out.len(), 6);
+                assert!(out[1..5].iter().all(Option::is_none));
+                let y = out[5].as_ref().unwrap().to_vec_f32();
+                assert_eq!(out[0].as_ref().unwrap().to_vec_f32(), y);
+                assert_eq!(lane.execution.last_transfer_count(), 3);
+                Ok::<_, SessionError>(y[0])
+            };
+        // Flush adds one to each Y. Neg between the two writers cancels
+        // those increments, leaving twice the difference of the prefix sums.
+        assert_eq!(step(&mut lane, 0, 0, 1, 4, 0).unwrap(), 6.);
+        assert!(step(&mut lane, 1, 2, 21, 25, 0).is_err());
+        let error = step(&mut lane, 1, 1, 22, 99, 0).unwrap_err();
+        assert!(
+            error.to_string().contains("failed after private append"),
+            "{error}"
+        );
+        let error = step(&mut lane, 1, 1, 23, 30, 1).unwrap_err();
+        assert!(error.to_string().contains("out of"), "{error}");
+        assert!(lane.truncate(2).is_err());
+        assert_eq!(step(&mut lane, 1, 1, 2, 7, 0).unwrap(), 16.);
+        lane.truncate(1).unwrap();
+        assert_eq!(step(&mut lane, 1, 1, 5, 6, 0).unwrap(), 8.);
+        lane.truncate(0).unwrap();
+        assert_eq!(step(&mut lane, 0, 0, 4, 6, 0).unwrap(), 4.);
+        // Seven first-layer submissions, six second-layer submissions.
+        // Only Q, updates and positions enter each writer. Only Y leaves
+        // successful writers, including both on the downstream Host failure.
+        assert_eq!(
+            counts(),
+            [
+                prepared[0],
+                prepared[1] + 13 * 16,
+                prepared[2] + 12 * 4,
+                prepared[3] + 13
+            ]
+        );
+        assert_eq!(ledger.used(Tier::Device), charged);
+        drop(lane);
+        drop(session);
+        assert_eq!(ledger.used(Tier::Device), 0);
+    }
+
+    #[test]
+    fn fixed_append_publication() {
+        let (_dir, path) = crate::plugin_provider::domain_tests::device_fixture("fixed-append");
+        let address = crate::plugin_provider::domain_tests::readback_address(&path);
+        let counts = append_counts(&path);
         for cover in [Cover::Whole, Cover::HostTail, Cover::HostBothSides] {
             let mixed = !matches!(cover, Cover::Whole);
             let projected = matches!(cover, Cover::HostBothSides);
@@ -362,12 +589,12 @@ mod tests {
             assert!(
                 session
                     .execution_lane()
-                    .bind_fixed_append(swapped, width)
+                    .bind_fixed_append(&[swapped], width)
                     .is_err()
             );
             let mut lane = session
                 .execution_lane()
-                .bind_fixed_append(PAIRS, width)
+                .bind_fixed_append(&[PAIRS], width)
                 .unwrap();
             let prepared = counts();
             assert_eq!(prepared[0] - before[0], 7);
