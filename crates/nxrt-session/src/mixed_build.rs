@@ -543,9 +543,7 @@ fn certified_device_settings<'a>(
             DeviceCoverPolicy::WholeDevice(slot)
         }
     };
-    let policy = if let Selection::Assigned(slot) = mode.selection {
-        DeviceCoverPolicy::WholeDevice(slot)
-    } else if let Selection::Ordered(slot) = mode.selection {
+    let policy = if let Selection::Assigned(slot) | Selection::Ordered(slot) = mode.selection {
         single_device(slot)
     } else if matches!(memory, DevicePlacement::Whole)
         // The plugin's allocator still owns its complete program. A different
