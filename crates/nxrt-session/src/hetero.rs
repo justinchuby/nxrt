@@ -3270,29 +3270,29 @@ fn plan_device_submissions(parts: &mut [PartitionExecutor]) {
     }
 }
 
-/// Compile last uses once from the final ordered port bindings. Each copy
-/// lives through its last consumer. Keep graph outputs and their Host mirrors
-/// through publication so returning a Device result never repeats a readback.
-fn plan_releases(graph: &Graph, parts: &mut [PartitionExecutor]) {
-    let outputs: HashSet<_> = graph.outputs().iter().copied().collect();
+/// Track each realization through its last consumer. Publication extends
+/// only the selected backing, which can be a Host mirror of a Device output.
+fn plan_releases(outputs: &[OutputSlot], parts: &mut [PartitionExecutor]) {
     let mut last = HashMap::new();
     for (index, part) in parts.iter().enumerate() {
         for input in &part.input_feeds {
-            let value = input.value;
-            if graph.value(value).producer().is_none() {
-                if matches!(part.runner, PartitionRunner::Device(_)) {
-                    // An upload is independent of any returned Host input.
-                    last.insert((value, input.owner), index);
+            match input.source {
+                // External Host inputs are borrowed. Device uploads have
+                // their own lifetime even when the Host input is returned.
+                InputSource::External if matches!(part.runner, PartitionRunner::Native(_)) => {
+                    continue;
                 }
-                continue;
+                InputSource::Materialize(transfer) => {
+                    last.insert((input.value, transfer.from_ep), index);
+                }
+                InputSource::External | InputSource::Resident => {}
             }
-            if outputs.contains(&value) {
-                continue;
-            }
-            if let InputSource::Materialize(transfer) = input.source {
-                last.insert((value, transfer.from_ep), index);
-            }
-            last.insert((value, input.owner), index);
+            last.insert((input.value, input.owner), index);
+        }
+    }
+    for &slot in outputs {
+        if let OutputSlot::Resident(value, owner) = slot {
+            last.remove(&(value, owner));
         }
     }
     for (key, index) in last {
@@ -3608,7 +3608,8 @@ impl HeterogeneousExecutor {
             });
         }
 
-        plan_releases(&graph, &mut partition_executors);
+        let outputs = plan_outputs(&graph, &partition_executors)?;
+        plan_releases(&outputs, &mut partition_executors);
         if !device_ports.is_empty() {
             plan_device_submissions(&mut partition_executors);
         }
@@ -3618,7 +3619,7 @@ impl HeterogeneousExecutor {
             transfers: TransferRecovery::default(),
             inputs: TensorInputPlan::new(&graph),
             boundary_ports: Default::default(),
-            outputs: plan_outputs(&graph, &partition_executors)?,
+            outputs,
             first_device: partition_executors
                 .iter()
                 .position(|p| matches!(p.runner, PartitionRunner::Device(_))),

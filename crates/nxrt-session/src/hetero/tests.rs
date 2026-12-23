@@ -5523,12 +5523,11 @@ fn returned_boundary_survives_its_last_consumer_and_failed_invocations() {
     let plan = plan(&graph, &providers, &limits).unwrap();
     let mut executor =
         HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits).unwrap();
-    assert!(
-        executor
-            .partitions
-            .iter()
-            .all(|part| part.release_after.iter().all(|&(id, _)| id != y))
-    );
+    // Only the original result is published. Its CPU copy can be
+    // released as soon as the consuming region has completed.
+    assert!(executor.outputs.contains(&OutputSlot::Resident(y, EpId(0))));
+    assert!(executor.partitions[0].release_after.is_empty());
+    assert_eq!(executor.partitions[1].release_after, [(y, EpId(1))]);
     for data in [[-1., 2., -3., 4.], [7., -5., 3., 0.]] {
         let missing = executor.run(&[]).unwrap_err();
         assert!(
@@ -8306,6 +8305,21 @@ fn deferred_region_session(
             .collect::<Vec<_>>(),
         [writer, independent, dependent]
     );
+    let crate::session_plan::SessionPlan::Mixed { execution, .. } = &session.exec else {
+        panic!("expected the Device writer and two Host regions");
+    };
+    let device = plan.partitions[0].ep;
+    let host = plan.partitions[2].ep;
+    let published = if host_reads_y { host } else { device };
+    assert_eq!(execution.outputs[1], OutputSlot::Resident(y, published));
+    assert_eq!(execution.partitions[0].release_after, [(x, device)]);
+    assert!(execution.partitions[1].release_after.is_empty());
+    if host_reads_y {
+        // The Host mirror serves both the Add and publication.
+        assert_eq!(execution.partitions[2].release_after, [(y, device)]);
+    } else {
+        assert!(execution.partitions[2].release_after.is_empty());
+    }
     (session, ledger, stats)
 }
 
