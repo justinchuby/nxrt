@@ -2772,7 +2772,7 @@ fn selected_mixed_cuda_lane_retains_early_released_private_bindings()
     for (public_intermediate, public_tail, late_reader, recorded_calls) in [
         (true, true, None, 3),
         (false, true, None, 3),
-        (false, false, None, 0), // The tail needs an eager Host readback and reads Tanh.
+        (false, false, None, 3), // The private tail has a planned Host mirror.
         (true, true, Some("x"), 0),
         (false, true, Some("sigmoid"), 0),
     ] {
@@ -2920,11 +2920,11 @@ fn selected_mixed_cuda_lane_retains_early_released_private_bindings()
                 .filter(|event| event.name == "session.captured_device_readback")
                 .count(),
             if captured {
-                2 * (1 + usize::from(public_intermediate) + usize::from(public_tail))
+                2 * (2 + usize::from(public_intermediate))
             } else {
                 0
             },
-            "only captured public Device outputs are read back, reusing the planned Host mirror"
+            "read back public outputs and the Host consumer's tail once per run"
         );
         if !public_intermediate && recorded_calls == 3 {
             assert!(ledger.used(Tier::Device) > baseline);
