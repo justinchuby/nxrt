@@ -550,6 +550,77 @@ pub struct PipelineModelDirectory {
     pub tokenizer_assets: PipelineTokenizerAssets,
 }
 
+/// One profile and its resolved program from the same pinned package.
+pub struct ChatAssets {
+    pub program: crate::PipelineAssets,
+    pub root: nxrt_loader::PackageRoot,
+    pub contract: nxrt_metadata::task_profiles::ChatContract,
+    pub template: crate::ChatTemplate,
+}
+
+impl ChatAssets {
+    pub fn load(
+        root: &Path,
+        profile: Option<&str>,
+        limits: &nxrt_loader::OnnxLoadLimits,
+    ) -> Result<Self> {
+        let invalid = ModelIoError::InvalidArgument;
+        let (program, root, (contract, text)) = crate::PipelineAssets::load_selected(
+            root,
+            limits,
+            |metadata, read| {
+                let contract = nxrt_metadata::task_profiles::chat_contract(metadata, profile)
+                    .map_err(invalid)?;
+                if metadata
+                    .generation
+                    .as_ref()
+                    .is_some_and(|g| g.defaults.is_some() || !g.overrides.is_empty())
+                    || metadata
+                        .package
+                        .as_ref()
+                        .is_some_and(|p| p.tool_protocol.is_some())
+                {
+                    return Err(invalid("chat v1 supports greedy text only, remove generation settings and tool protocols".into()));
+                }
+                let text = read(&contract.template, "chat template")?;
+                Ok((contract.workflow.clone(), (contract, text)))
+            },
+        )?;
+        let tokenizer = program
+            .shared_tokenizer
+            .as_ref()
+            .ok_or_else(|| invalid("chat requires the declared package tokenizer".into()))?;
+        if tokenizer.contiguous_token_id_prefix_len() != contract.vocabulary
+            || tokenizer.maximum_token_id().map(|n| n as usize) != Some(contract.vocabulary - 1)
+        {
+            return Err(invalid(format!(
+                "profiles.{} requires contiguous tokenizer IDs 0..{}, check package.tokenizer.vocab_size and the logits width",
+                contract.profile, contract.vocabulary
+            )));
+        }
+        let spelling = |id| {
+            tokenizer
+                .inner()
+                .id_to_token(id)
+                .ok_or_else(|| invalid(format!("missing chat control token {id}")))
+        };
+        let template = crate::ChatTemplate::from_source_with_special_tokens(
+            text,
+            contract.bos.map(spelling).transpose()?,
+            Some(spelling(contract.eos[0])?),
+        );
+        template
+            .validate_source()
+            .map_err(|e| invalid(format!("{}: {e}", contract.template)))?;
+        Ok(Self {
+            program,
+            root,
+            contract,
+            template,
+        })
+    }
+}
+
 impl crate::PipelineAssets {
     /// Load a native workflow and its declared tokenizer without probing
     /// neighboring graphs or caches. Keep the package immutable while in use.
@@ -558,6 +629,19 @@ impl crate::PipelineAssets {
         entrypoint: Option<&str>,
         limits: &nxrt_loader::OnnxLoadLimits,
     ) -> Result<(Self, nxrt_loader::PackageRoot)> {
+        let (program, root, ()) =
+            Self::load_selected(root, limits, |_, _| Ok((entrypoint.map(str::to_owned), ())))?;
+        Ok((program, root))
+    }
+
+    fn load_selected<T>(
+        root: &Path,
+        limits: &nxrt_loader::OnnxLoadLimits,
+        select: impl FnOnce(
+            &InferenceMetadata,
+            &dyn Fn(&str, &str) -> Result<String>,
+        ) -> Result<(Option<String>, T)>,
+    ) -> Result<(Self, nxrt_loader::PackageRoot, T)> {
         use crate::package_members::Members;
         use nxrt_loader::{PackageMembers, PackageRoot};
         use std::io::Read;
@@ -614,23 +698,29 @@ impl crate::PipelineAssets {
         };
         let metadata_path = artifact(name, "inference metadata")?;
         let max = limits.text_bytes.get();
-        let text = if let Some(source) = &archive {
-            let bytes = source
-                .read(Path::new(name), max as u64)
-                .map_err(|e| invalid(format!("{name} under text_bytes limit {max}: {e}")))?;
-            String::from_utf8(bytes).map_err(|e| invalid(format!("{name} requires UTF-8: {e}")))?
-        } else {
-            let mut text = String::new();
-            std::fs::File::open(&metadata_path)?
-                .take(max.saturating_add(1) as u64)
-                .read_to_string(&mut text)?;
-            text
+        let read_text = |name: &str, field: &str| -> Result<String> {
+            let path = artifact(name, field)?;
+            let text = if let Some(source) = &archive {
+                let bytes = source
+                    .read(Path::new(name), max as u64)
+                    .map_err(|e| invalid(format!("{name} under text_bytes limit {max}: {e}")))?;
+                String::from_utf8(bytes)
+                    .map_err(|e| invalid(format!("{name} requires UTF-8: {e}")))?
+            } else {
+                let mut text = String::new();
+                std::fs::File::open(&path)?
+                    .take(max.saturating_add(1) as u64)
+                    .read_to_string(&mut text)?;
+                text
+            };
+            if text.len() > max {
+                return Err(invalid(format!(
+                    "{name} exceeds the text_bytes limit {max}, reduce the document or raise the load limit"
+                )));
+            }
+            Ok(text)
         };
-        if text.len() > max {
-            return Err(invalid(format!(
-                "{name} exceeds the text_bytes limit {max}, reduce the document or raise the load limit"
-            )));
-        }
+        let text = read_text(name, "inference metadata")?;
         let metadata = nxrt_metadata::parse_metadata(
             &text,
             Path::new(name).extension().and_then(|s| s.to_str()),
@@ -642,8 +732,9 @@ impl crate::PipelineAssets {
             .pipeline
             .as_ref()
             .ok_or_else(|| invalid(format!("{name} needs a pipeline.workflow")))?;
+        let (entrypoint, selected) = select(&metadata, &read_text)?;
         let mut workflow = pipeline
-            .selected_workflow(entrypoint)
+            .selected_workflow(entrypoint.as_deref())
             .map_err(invalid)?
             .resolved_program();
         let invoked = workflow.invoked_components();
@@ -687,7 +778,25 @@ impl crate::PipelineAssets {
         } else {
             (
                 PackageRoot::Directory(root.clone().into()),
-                shared.as_ref().map(TokenizerAsset::load).transpose()?,
+                shared
+                    .as_ref()
+                    .map(|asset| {
+                        if !asset.format.is_standalone_json() {
+                            return asset.load();
+                        }
+                        let mut bytes = Vec::new();
+                        std::fs::File::open(&asset.path)?
+                            .take((max as u64).saturating_add(1))
+                            .read_to_end(&mut bytes)?;
+                        if bytes.len() > max {
+                            return Err(invalid(format!(
+                                "tokenizer {} exceeds text_bytes limit {max}",
+                                asset.path.display()
+                            )));
+                        }
+                        crate::Tokenizer::from_json_bytes(&bytes, &asset.path.display().to_string())
+                    })
+                    .transpose()?,
             )
         };
         let directory = PipelineModelDirectory {
@@ -706,7 +815,11 @@ impl crate::PipelineAssets {
                 per_component: Default::default(),
             },
         };
-        Ok((Self::hosted(directory, *limits, tokenizer), package))
+        Ok((
+            Self::hosted(directory, *limits, tokenizer),
+            package,
+            selected,
+        ))
     }
 }
 

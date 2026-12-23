@@ -1201,6 +1201,31 @@
       ],
       "type": "object"
     },
+    "ChatSpec": {
+      "additionalProperties": false,
+      "description": "Chat v1 advances the same state for every prompt and generated token.\nThe template contains any special-token spellings and is a package asset.",
+      "properties": {
+        "template": {
+          "type": "string"
+        },
+        "token_input": {
+          "description": "Workflow input id, independent of its application-facing alias.",
+          "type": "string"
+        },
+        "workflow": {
+          "description": "Omit to use the root workflow.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "template",
+        "token_input"
+      ],
+      "type": "object"
+    },
     "ComponentBatchCapacity": {
       "additionalProperties": false,
       "description": "Batching capacity of one invocation of a component.\n\nThis describes the shape of an invocation, never a scheduling policy: which\ndimensions must already agree before two contributions can share a call, and\nhow much the assembled call may materialize. A runtime decides whether to\ngroup at all, and may always group fewer; the package only says what its\nartifact tolerates.\n\nEverything here is keyed by shape symbol rather than by axis index. Ports of\none component routinely differ in rank — a rank-3 payload, a rank-1\ncompanion, a rank-2 pooled output — so an axis index is only meaningful\nrelative to one port, while a symbol names the same quantity on every port\nthat mentions it.",
@@ -6303,6 +6328,17 @@
       "additionalProperties": false,
       "description": "One executable task profile that shares the package's common facts.\n\nGenerative and non-generative tasks live in one document. Each profile\ncarries its own version and a requirement class so a strict reader can skip\nan optional profile it does not understand while still rejecting unknown\ncore fields.",
       "properties": {
+        "chat": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChatSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Token-at-a-time chat profile. Output role \"logits\" is declared in outputs."
+        },
         "config": {
           "additionalProperties": true,
           "description": "Forward-compatible structured configuration payload for custom or future\nprofile kinds/versions. Built-in profiles at supported versions reject\nunexpected keys here so typos still fail closed, while unknown or\nfuture-version `ignorable` profiles can carry arbitrary domain config\nwithout failing deserialization on older readers.",

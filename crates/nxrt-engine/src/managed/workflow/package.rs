@@ -26,12 +26,20 @@ impl ManagedWorkflow {
     pub fn open_package(
         root: &Path,
         entrypoint: Option<&str>,
-        mut options: ManagedLoadOptions,
+        options: ManagedLoadOptions,
     ) -> Result<Self> {
         let (assets, root_source) =
             PipelineAssets::load_entrypoint(root, entrypoint, &options.limits).with_context(
                 || format!("load workflow {entrypoint:?} under '{}'", root.display()),
             )?;
+        Self::bind_package(assets, root_source, options)
+    }
+
+    pub(crate) fn bind_package(
+        assets: PipelineAssets,
+        root_source: nxrt_loader::PackageRoot,
+        mut options: ManagedLoadOptions,
+    ) -> Result<Self> {
         let directory = &assets.directory;
         let metadata = directory
             .metadata

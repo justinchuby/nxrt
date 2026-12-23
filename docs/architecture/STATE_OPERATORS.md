@@ -339,6 +339,66 @@ each committed K and V against explicit invocations. It also checks a
 nonzero seed, paged and dense slots, one external mapping and rejection
 of a bias that would change the number of rows.
 
+### Running a packaged chat profile
+
+The workflow defines a token transition. The chat profile tells the engine
+how to turn messages into calls and where to read scores. A graph sees the
+same inputs whether it is processing a prompt or generating a reply.
+
+```text
+messages -> template -> tokenizer -> prompt IDs
+                                          |
+                                     one ID at a time
+                                          v
+                                +---------------------+
+                                | workflow + private  |<-- next non-EOS ID
+                                | state for this call |          |
+                                +---------------------+          |
+                                          |                      |
+                                     final row --------------> argmax
+```
+
+Example fields alongside a workflow with input `token` and output `scores`
+in `inference_metadata.yaml`:
+
+```yaml
+package:
+  tokenizer:
+    vocab_size: 6
+    artifacts: [{location: tokenizer.json}]
+    special_tokens: {eos_token_id: [5]}
+profiles:
+  text:
+    kind: chat
+    version: "1"
+    generation_affecting: true
+    chat: {template: chat.jinja, token_input: token}
+    outputs: {logits: scores}
+```
+
+```rust,ignore
+let mut chat = ManagedChat::open_package(root, Some("text"), options, limits)?;
+let reply = chat.complete(&[ChatMessage::user("hello")], 8.try_into()?, &control)?;
+```
+
+Use `None` for a unique supported chat profile. Set `chat.workflow` to
+select an additional program. The profile references workflow IDs, so the
+application alias and graph port names can differ. The input is a required
+application int64 [1,1] tensor. Other inputs must be literals. The logits
+output supplies one Host float32 row [1,V] or [1,1,V] over contiguous
+tokenizer IDs. V1 uses one standalone JSON tokenizer. The template owns
+special-token insertion. It receives the declared BOS and first EOS
+spellings and the generation prompt flag. All declared EOS IDs stop decoding.
+
+Each call reserves room in its logical token budget for the complete prompt
+and the requested reply. The engine advances a fresh worker for each ID,
+including the last generated ID at the length limit. EOS terminates before
+feedback. Cancellation or failure drops the private worker. Success returns
+text, IDs, the stop reason and the resulting state together. V1 supports
+whole-response greedy text. It rejects generation settings and tool protocols.
+Use the [relocatable fixture](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/chat.rs)
+to compare both storage formats against explicit state transitions.
+
 ## Version semantics
 
 A stateful computation describes a transition. For instance, two decoders can
