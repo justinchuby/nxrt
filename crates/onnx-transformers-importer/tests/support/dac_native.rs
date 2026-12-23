@@ -1,11 +1,12 @@
 use super::{
     Admission, SourceTensor, Weights,
-    audio_reference::{Rows, filter, transpose},
+    audio_reference::{Rows, filter, filter_strided, transpose},
     write_mapped_checkpoint,
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
     DacDecoderInput, ImportOptions, import_checkpoint, import_dac_decoder_checkpoint,
+    import_dac_encoder_checkpoint,
 };
 use serde_json::{Value, json};
 use std::{fs, num::NonZeroUsize, sync::Arc};
@@ -310,4 +311,306 @@ fn dac_decoder_rejects_mismatched_geometry_and_storage_roles() {
         format!("{err:#}").contains("use import_dac_decoder_checkpoint"),
         "{err:#}"
     );
+}
+
+fn encoder_fixture() -> Weights {
+    let mut weights = fixture();
+    let mut seed = 0x7d1c_63f2u32;
+    let mut put = |name, shape: Vec<usize>, center| {
+        let values = (0..shape.iter().product())
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                center + (seed >> 24) as f32 * (0.68 / 255.) - 0.34
+            })
+            .collect();
+        weights.insert(name, SourceTensor { shape, values });
+    };
+    let mut conv = |stem: &str, shape: [usize; 3], out| {
+        put(format!("{stem}.weight"), shape.to_vec(), 0.);
+        put(format!("{stem}.bias"), vec![out], 0.);
+    };
+    conv("encoder.conv1", [1, 1, 7], 1);
+    let mut channels = 1;
+    for (i, stride) in STRIDES.into_iter().rev().enumerate() {
+        let out = channels * 2;
+        conv(
+            &format!("encoder.block.{i}.conv1"),
+            [out, channels, 2 * stride],
+            out,
+        );
+        for j in 1..=3 {
+            let prefix = format!("encoder.block.{i}.res_unit{j}");
+            conv(
+                &format!("{prefix}.conv1"),
+                [channels, channels, 7],
+                channels,
+            );
+            conv(
+                &format!("{prefix}.conv2"),
+                [channels, channels, 1],
+                channels,
+            );
+        }
+        channels = out;
+    }
+    conv("encoder.conv2", [WIDTH, channels, 3], WIDTH);
+    for i in 0..2 {
+        conv(
+            &format!("quantizer.quantizers.{i}.in_proj"),
+            [DIM, WIDTH, 1],
+            DIM,
+        );
+    }
+    let mut channels = 1;
+    for i in 0..STRIDES.len() {
+        let prefix = format!("encoder.block.{i}");
+        put(format!("{prefix}.snake1.alpha"), vec![1, channels, 1], 0.9);
+        for j in 1..=3 {
+            for snake in 1..=2 {
+                put(
+                    format!("{prefix}.res_unit{j}.snake{snake}.alpha"),
+                    vec![1, channels, 1],
+                    0.7,
+                );
+            }
+        }
+        channels *= 2;
+    }
+    put("encoder.snake1.alpha".into(), vec![1, channels, 1], 1.1);
+    weights
+}
+
+fn analysis_reference(w: &Weights, samples: &[f32]) -> Rows {
+    let rows: Rows = samples.iter().map(|&x| vec![x]).collect();
+    let mut x = filter(w, "encoder.conv1", &rows, 1);
+    for (i, stride) in [2, 3].into_iter().enumerate() {
+        let p = format!("encoder.block.{i}");
+        for (j, dilation) in [1, 3, 9].into_iter().enumerate() {
+            let unit = format!("{p}.res_unit{}", j + 1);
+            let y = snake(w, &format!("{unit}.snake1"), x.clone());
+            let y = filter(w, &format!("{unit}.conv1"), &y, dilation);
+            let y = snake(w, &format!("{unit}.snake2"), y);
+            let y = filter(w, &format!("{unit}.conv2"), &y, 1);
+            for (x, y) in x.iter_mut().flatten().zip(y.into_iter().flatten()) {
+                *x += y;
+            }
+        }
+        let x_snake = snake(w, &format!("{p}.snake1"), x);
+        x = filter_strided(w, &format!("{p}.conv1"), &x_snake, 1, stride, i + 1);
+    }
+    let x = snake(w, "encoder.snake1", x);
+    filter(w, "encoder.conv2", &x, 1)
+}
+
+fn code_reference(w: &Weights, mut residual: Rows, count: usize) -> (Rows, Vec<i64>, Rows) {
+    fn normalize(row: &[f32]) -> Vec<f32> {
+        let length = row.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+        row.iter().map(|&x| x / length).collect()
+    }
+    let frames = residual.len();
+    let mut sum = vec![vec![0.; WIDTH]; frames];
+    let mut codes = Vec::new();
+    let mut latents = vec![vec![]; frames];
+    for i in 0..count {
+        let prefix = format!("quantizer.quantizers.{i}");
+        let table = &w[&format!("{prefix}.codebook.weight")].values;
+        let projected = filter(w, &format!("{prefix}.in_proj"), &residual, 1);
+        let embeddings: Rows = projected
+            .iter()
+            .enumerate()
+            .map(|(t, row)| {
+                latents[t].extend(row);
+                let x = normalize(row);
+                let norm = x.iter().map(|x| x * x).sum::<f32>();
+                let mut best = (0, f32::NEG_INFINITY);
+                for (i, weights) in table.chunks_exact(DIM).enumerate() {
+                    let weights = normalize(weights);
+                    let dot = x
+                        .iter()
+                        .zip(&weights)
+                        .map(|(&x, &y)| (2. * x) * y)
+                        .sum::<f32>();
+                    let norm_book = weights.iter().map(|x| x * x).sum::<f32>();
+                    let score = -(norm - dot) + norm_book;
+                    if score > best.1 {
+                        best = (i, score);
+                    }
+                }
+                codes.push(best.0 as i64);
+                let selected = &table[best.0 * DIM..(best.0 + 1) * DIM];
+                row.iter()
+                    .zip(selected)
+                    .map(|(&x, &y)| x + (y - x))
+                    .collect()
+            })
+            .collect();
+        let quantized = filter(w, &format!("{prefix}.out_proj"), &embeddings, 1);
+        for ((target, residual), x) in sum
+            .iter_mut()
+            .flatten()
+            .zip(residual.iter_mut().flatten())
+            .zip(quantized.into_iter().flatten())
+        {
+            *target += x;
+            *residual -= x;
+        }
+    }
+    (sum, codes, latents)
+}
+
+#[test]
+fn dac_encoder_preserves_frame_geometry_and_residual_code_sequence() {
+    let w = encoder_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    write_mapped_checkpoint(dir.path(), &w, &config(), |key| Some(key.into()), &[]);
+    let width_key = "quantizer.quantizers.1.in_proj.weight";
+    for prefix in [NonZeroUsize::new(1), None] {
+        let count = prefix.map_or(2, NonZeroUsize::get);
+        let model = import_dac_encoder_checkpoint(
+            dir.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+            prefix,
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(model.minimum_samples, 4);
+        assert_eq!(model.sampling_rate, 16000);
+        assert_eq!(model.graph.opset_import(""), Some(29));
+        assert!(model.graph.nodes().values().all(|n| n.is_default_domain()));
+        assert!(
+            model
+                .weights
+                .named_initializer("decoder.conv1.weight")
+                .is_none()
+        );
+        assert_eq!(
+            model.weights.named_initializer(width_key).is_some(),
+            count == 2
+        );
+        if count == 2 {
+            let weight = model.weights.named_initializer(width_key).unwrap();
+            let expected = w[width_key]
+                .values
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                model.weights.bytes(weight.weight()).unwrap(),
+                expected.as_slice()
+            );
+            assert!(
+                model
+                    .weights
+                    .external_mmap_provenance(weight.weight())
+                    .is_some()
+            );
+        }
+        for opt in ["none", "all"] {
+            let mut session = InferenceSession::builder()
+                .model_graph(model.graph.clone(), model.weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", opt)
+                .build()
+                .unwrap();
+            assert_eq!(
+                session
+                    .outputs()
+                    .iter()
+                    .map(|o| o.name.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "quantized_representation",
+                    "audio_codes",
+                    "projected_latents"
+                ]
+            );
+            for samples in [4, 11, 77] {
+                let input: Vec<_> = (0..2 * samples)
+                    .map(|i| (i as f32 * 0.53).sin() + 0.2 * (i as f32 * 0.1).cos())
+                    .collect();
+                let tensor = Tensor::from_f32(&[2, 1, samples], &input).unwrap();
+                let actual = session.run(&[("input_values", &tensor)]).unwrap();
+                let frames = (samples / 2 + 1) / 3;
+                assert_eq!(actual[0].shape, [2, WIDTH, frames]);
+                assert_eq!(actual[1].shape, [2, count, frames]);
+                assert_eq!(actual[2].shape, [2, count * DIM, frames]);
+                let mut expected = [vec![], vec![]];
+                let mut codes = Vec::new();
+                for row in input.chunks_exact(samples) {
+                    let (quantized, ids, projected) =
+                        code_reference(&w, analysis_reference(&w, row), count);
+                    codes.extend(ids);
+                    for (dst, rows) in expected.iter_mut().zip([quantized, projected]) {
+                        for c in 0..rows[0].len() {
+                            dst.extend(rows.iter().map(|row| row[c]));
+                        }
+                    }
+                }
+                assert_eq!(
+                    actual[1].to_vec_i64(),
+                    codes,
+                    "{opt}, prefix {count}, samples {samples}"
+                );
+                for (port, expected) in [0, 2].into_iter().zip(expected) {
+                    for (i, (a, b)) in actual[port]
+                        .to_vec_f32()
+                        .into_iter()
+                        .zip(expected)
+                        .enumerate()
+                    {
+                        assert!(
+                            (a - b).abs() < 3e-5,
+                            "{opt}, prefix {count}, samples {samples}, output {port}[{i}]: {a} != {b}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dac_encoder_normalizes_codes_and_preserves_first_tie() {
+    let mut weights = encoder_fixture();
+    let prefix = "quantizer.quantizers.0";
+    weights
+        .get_mut(&format!("{prefix}.in_proj.weight"))
+        .unwrap()
+        .values
+        .fill(0.);
+    weights
+        .get_mut(&format!("{prefix}.in_proj.bias"))
+        .unwrap()
+        .values = vec![10., 0.];
+    weights
+        .get_mut(&format!("{prefix}.codebook.weight"))
+        .unwrap()
+        .values = vec![1., 0., -1., 0., 10., 0., 0., 0.];
+    let dir = tempfile::tempdir().unwrap();
+    write_mapped_checkpoint(dir.path(), &weights, &config(), |key| Some(key.into()), &[]);
+    let Err(err) = import_dac_encoder_checkpoint(
+        dir.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+        NonZeroUsize::new(3),
+    ) else {
+        panic!("requesting an absent codebook must fail");
+    };
+    assert!(format!("{err:#}").contains("declares 2"), "{err:#}");
+    let model = import_dac_encoder_checkpoint(
+        dir.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+        NonZeroUsize::new(1),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut session = InferenceSession::builder()
+        .model_graph(model.graph, model.weights)
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap();
+    let input = Tensor::from_f32(&[1, 1, 4], &[0.; 4]).unwrap();
+    let output = session.run(&[("input_values", &input)]).unwrap();
+    assert_eq!(output[1].to_vec_i64(), [0]);
+    assert_eq!(output[2].to_vec_f32(), [10., 0.]);
 }

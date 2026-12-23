@@ -1,4 +1,7 @@
-//! DAC waveform synthesis from latent frames or residual codebook IDs.
+//! DAC waveform analysis and synthesis with residual vector quantization.
+
+mod encoder;
+pub use encoder::{DacDownsample, DacEncoder, DacQuantizer};
 
 use super::audio_convolution::{AudioConvolution, is_original_float};
 use crate::{
@@ -39,7 +42,7 @@ pub struct DacDecoder {
 
 fn invalid(detail: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!(
-        "DAC decoder: {detail}; supply the original decoder weights and matching geometry"
+        "DAC: {detail}; supply the original codec weights and matching geometry"
     ))
 }
 
@@ -96,17 +99,8 @@ fn from_codes(
 ) -> Result<Value> {
     let mut result = None;
     for (i, codebook) in codebooks.iter().enumerate() {
-        let b = codebook.table.binding();
-        let &[vocab, dim] = b.logical_shape.as_slice() else {
-            return Err(invalid(format!("codebook {:?} must be rank two", b.name)));
-        };
-        if !is_original_float(&codebook.table, &[vocab, dim]) {
-            return Err(invalid(format!(
-                "codebook {:?} must be a dense Float32 matrix, got {:?} {:?}",
-                b.name, b.storage_dtype, b.storage_shape
-            )));
-        }
         let x = op.with_scope(format!("quantizers/{i}"), |op| {
+            let (table, vocab, dim) = codebook.read(op)?;
             let indices = op.onnx(
                 "Gather",
                 &[codes.into(), Input::I64(i as i64)],
@@ -122,9 +116,7 @@ fn from_codes(
                 ],
                 &[],
             )?;
-            let table = read_parameter(op, &codebook.table, FLOAT)?;
-            let rows = op.onnx("Gather", &[(&table).into(), (&indices).into()], &[])?;
-            let rows = op.transpose(&rows, &[0, 2, 1])?;
+            let rows = embedding(op, &table, &indices)?;
             codebook.projection.same_length(op, &rows, [dim, width], 1)
         })?;
         result = Some(match result {
@@ -133,6 +125,27 @@ fn from_codes(
         });
     }
     result.ok_or_else(|| invalid("select a nonempty codebook prefix"))
+}
+
+impl DacCodebook {
+    fn read(&self, op: &mut OpBuilder<'_>) -> Result<(Value, usize, usize)> {
+        let b = self.table.binding();
+        let &[vocab, dim] = b.logical_shape.as_slice() else {
+            return Err(invalid(format!("codebook {:?} must be rank two", b.name)));
+        };
+        if !is_original_float(&self.table, &[vocab, dim]) {
+            return Err(invalid(format!(
+                "codebook {:?} must be a dense Float32 matrix, got {:?} {:?}",
+                b.name, b.storage_dtype, b.storage_shape
+            )));
+        }
+        Ok((read_parameter(op, &self.table, FLOAT)?, vocab, dim))
+    }
+}
+
+fn embedding(op: &mut OpBuilder<'_>, table: &Value, indices: &Value) -> Result<Value> {
+    let rows = op.onnx("Gather", &[table.into(), indices.into()], &[])?;
+    op.transpose(&rows, &[0, 2, 1])
 }
 
 impl DacUpsample {
@@ -155,15 +168,21 @@ impl DacUpsample {
             .convolution
             .transpose(op, &x, self.stride, self.stride.div_ceil(2))?;
         for residual in &self.residuals {
-            let y = snake(op, &x, &residual.first_alpha, output)?;
-            let y = residual
-                .dilated
-                .same_length(op, &y, [output; 2], residual.dilation)?;
-            let y = snake(op, &y, &residual.second_alpha, output)?;
-            let y = residual.pointwise.same_length(op, &y, [output; 2], 1)?;
-            x = op.add(&x, &y)?;
+            x = residual.forward(op, &x, output)?;
         }
         Ok((x, output))
+    }
+}
+
+impl DacResidual {
+    fn forward(&self, op: &mut OpBuilder<'_>, x: &Value, channels: usize) -> Result<Value> {
+        let y = snake(op, x, &self.first_alpha, channels)?;
+        let y = self
+            .dilated
+            .same_length(op, &y, [channels; 2], self.dilation)?;
+        let y = snake(op, &y, &self.second_alpha, channels)?;
+        let y = self.pointwise.same_length(op, &y, [channels; 2], 1)?;
+        op.add(x, &y)
     }
 }
 

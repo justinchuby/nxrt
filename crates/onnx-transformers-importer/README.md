@@ -605,8 +605,17 @@ codebooks and accepts Int64 `audio_codes` `[batch, codebooks, frames]`.
 `quantized_representation` `[batch, hidden_size, frames]`. Both return
 Float32 `audio_values` `[batch, samples]`. Each transpose convolution
 preserves the source's odd-stride geometry: a stage with stride `s`
-produces `input_frames * s - (s % 2)` samples. Encoding, training losses,
-and final waveform trimming are outside this route.
+produces `input_frames * s - (s % 2)` samples. The caller handles final waveform
+trimming.
+
+`import_dac_encoder_checkpoint` accepts mono Float32 `input_values`
+`[batch, 1, samples]`, at least the reported `minimum_samples`. Select a codebook
+prefix or leave it unspecified to use every codebook. It returns Int64
+`audio_codes` `[batch, codebooks, frames]`, Float32 `quantized_representation`
+`[batch, hidden_size, frames]`, and Float32 `projected_latents`
+`[batch, codebooks * codebook_dim, frames]`. A stage of stride `s` produces
+`floor((input_samples + (s % 2)) / s)` frames. The graph preserves the
+source's L2-normalized residual code search, but does not compute training loss.
 
 `import_encodec_encoder_checkpoint` exports one chunk of EnCodec encoding.
 Supply Float32 `input_values` as `[batch, channels, samples]`, with caller
