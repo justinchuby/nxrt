@@ -1,13 +1,13 @@
 use crate::{
     CONFIG, ComponentArtifact, ImportOptions, bind_component, encoder::clip_text,
     family_registry::FamilyRegistration, open_checkpoint_weights, read_checkpoint_metadata,
-    resolver::checkpoint_identity, vision::clip_vision,
+    resolver::checkpoint_identity, score_parameter, vision::clip_vision,
 };
 use anyhow::{Context, Result, ensure};
-use nxrt_ir::{DataType, Graph};
+use nxrt_ir::Graph;
 use nxrt_loader::WeightStore;
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::{builder::Parameter, component::TensorBinding, models::clip::contrastive};
+use nxrt_mobius::models::clip::contrastive;
 use std::{path::Path, sync::Arc};
 
 const LOGIT_SCALE: &str = "logit_scale";
@@ -55,25 +55,7 @@ pub fn import_clip_checkpoint(
         .projected_width
         .context("joint CLIP requires positive projection_dim; restore the original config")?;
     let tower = vision.bind(&source)?;
-    let (_, scale) = source
-        .tensors()
-        .find(|(name, _)| *name == LOGIT_SCALE)
-        .context(
-            "CLIP checkpoint is missing logit_scale; restore the original learned similarity scale",
-        )?;
-    ensure!(
-        scale.shape.is_empty() && scale.dtype == DataType::Float32,
-        "CLIP logit_scale must be an original Float32 scalar, got {:?} {:?}; restore the original paired checkpoint",
-        scale.dtype,
-        scale.shape,
-    );
-    let scale = Parameter::new(TensorBinding {
-        name: LOGIT_SCALE.into(),
-        storage_dtype: scale.dtype,
-        storage_shape: scale.shape.clone(),
-        logical_shape: scale.shape.clone(),
-        packed_format: None,
-    });
+    let scale = score_parameter(&source, "CLIP", LOGIT_SCALE, &[])?;
     let graph = contrastive::build(
         &sequence,
         &encoder,
