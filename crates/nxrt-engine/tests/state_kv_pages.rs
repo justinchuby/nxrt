@@ -1,6 +1,6 @@
 //! The existing causal paged GQA is equivalent to a full read only for the
 //! single new row, no window, equal key/value widths and default scale.
-use nxrt_engine::native_decode::PagedKvStep;
+use nxrt_engine::native_decode::{PagedKvStep, gqa_present_allocations};
 use nxrt_ir::DataType;
 use nxrt_kv::{KvCacheOps, KvDType, LayerKv, PageTensorConfig, PagedKvCache};
 use nxrt_mobius::{
@@ -69,6 +69,7 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
     let second = Tensor::from_f32(&[1, 2, 1, 2], &q2)?;
     let q = [0.75, -1.25, 0.25, 0.5];
     let query = Tensor::from_f32(&[1, 2, 1, 2], &q)?;
+    let flat_allocations = gqa_present_allocations();
     for p in [0, 3, 4, 5, 15] {
         let mut cache = PagedKvCache::new_with_tensor_config(
             PageTensorConfig {
@@ -146,11 +147,39 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
         let parent = cache.materialize_sequence(root)?;
         assert_eq!(parent.layers[0].key, saved.layers[0].key);
         assert_eq!(parent.layers[0].value, saved.layers[0].value);
+        if p == 5 {
+            // A full read cannot use a sequence with an evicted prefix.
+            // The GQA cut check fails after the private fork has been made.
+            cache.apply_sliding_window(root, 1)?;
+            assert_eq!(cache.retained_range(root)?, 4..5);
+            let live = cache.page_table.live_page_counts();
+            let rows = [
+                ("q", q.as_slice()),
+                ("q2", &q2),
+                ("k", &q[..2]),
+                ("v", &q2[..2]),
+            ];
+            let error = direct
+                .stage(&mut cache, root, &rows)
+                .err()
+                .expect("evicted prefix admitted");
+            assert!(
+                matches!(
+                    error.downcast_ref::<nxrt_kv::KvError>(),
+                    Some(nxrt_kv::KvError::PositionEvicted { .. })
+                ),
+                "{error:#}"
+            );
+            assert_eq!(cache.page_table.sequences.len(), 2);
+            assert_eq!(cache.page_table.live_page_counts(), live);
+            assert_eq!(cache.retained_range(root)?, 4..5);
+        }
         cache.remove(root)?;
         let remaining = cache.materialize_sequence(b)?;
         assert_eq!(&remaining.layers[0].key[2 * p..], &[-0.5, 0.5]);
         cache.remove(b)?;
     }
+    assert_eq!(gqa_present_allocations(), flat_allocations);
     Ok(())
 }
 

@@ -47,8 +47,8 @@ loopback sparse registry. Each example is copied to a fresh standalone Cargo
 workspace with its own lockfile. It rejects path/git and replacement sources
 for workspace packages, runtime/EP dependencies in the authoring examples, and importer/ORT
 dependencies in the execution-only example. Cargo tests run locked and offline
-after resolution. A success receipt requires exactly **5 authoring**, **3
-checkpoint**, and **3 Native** tests with zero ignored. `--construction-only`
+after resolution. A success receipt requires exactly **6 authoring**, **3
+checkpoint**, and **4 Native** tests with zero ignored. `--construction-only`
 skips the separate Native reader; it is not evidence of runtime execution.
 
 If direct crates.io downloads are unavailable, pass `--external-index

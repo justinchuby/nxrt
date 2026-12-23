@@ -116,3 +116,60 @@ cuts. It does not demonstrate a need to standardize four new serialized
 operators. In particular the Metal run uses ordinary tensor expansion. An
 upstream proposal would still need independent backend review and a concrete
 case where bindings and existing operators cannot express the required result.
+
+## Acceptance record for Mobius and functional state
+
+These local runs use the same host as the probe. Counts below cover separate
+test targets. The focused state suite is included in the first row.
+
+|Scope|Passed|Skipped or excluded|
+|---|---:|---|
+|IR, KV, Mobius, GGUF, Transformers and Torch unit and integration tests|1060|21 ignored, including two import probes run separately above|
+|Session library|174|20 ignored|
+|Engine library, Native run|2032|34 ignored, 40 reference-only tests filtered out|
+|Engine package and page integration targets|4|0|
+|ONNX model package|22|0|
+|Independent archive consumers|13|0|
+
+The Native runs used an unavailable ORT library. The Engine filter excluded
+the 40 tests separately identified as requiring ORT in the base revision.
+These counts exclude remote CI and unsupported hardware. Repeat the focused
+runs from the repository root.
+
+```sh
+export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort
+cargo test --locked -p nxrt-ir -p nxrt-kv -p nxrt-mobius -p onnx-gguf-importer -p onnx-transformers-importer -p onnx-torch-importer --tests
+cargo test --locked -p nxrt-session --lib
+cargo test --locked -p nxrt-engine --test state_kv_pages --test mobius_assembly_package
+cargo test --locked -p onnx-model-package
+python3 .github/scripts/verify_native_dependencies.py
+python3 .github/scripts/verify_hotpath_invariants.py
+```
+
+- The [independent consumers](../../../examples/mobius-authoring/README.md)
+  resolved 41 archive files from a private loopback registry. Six author,
+  three checkpoint and four reader tests passed. Mobius has three direct
+  workspace production dependencies, IR, metadata and shape inference. The
+  Torch importer does not pull in the GGUF frontend. The dependency checker
+  verified eight product roots under default, minimal and CUDA features.
+- The [state tests](../../../crates/nxrt-mobius/src/state/tests.rs)
+  ran 29 tests across KV, linear attention, causal convolution, recurrent
+  cells, Philox and windowing. They include all five cuts of a four-token
+  hybrid candidate, stochastic diffusion retry and 256 logical Philox
+  streams split across two workers in reverse order. Only the KV subset
+  described in the wire contract has experimental serialization.
+- The [page tests](../../../crates/nxrt-engine/tests/state_kv_pages.rs)
+  check unchanged full-page identities and a distinct partial tail, two
+  readers per append, a zero delta in the flat GQA present allocation
+  counter and cleanup after a missing prefix or lease refusal. This counter
+  only covers the flat GQA allocator. Page metadata, tail copies, attention
+  reads and explicit host exports still cost work.
+- Package tests cover an encoder, denoiser and VAE fixture, shared external
+  ranges and guarded prepared-artifact selection. The host approves exact
+  bytes after matching its own target. No vendor binary was executed.
+
+This evidence is limited to the tested profiles. GPU-native paged execution,
+GPU Philox replay, direct ANE and CUDA execution, asynchronous publication
+across providers and large-checkpoint throughput remain unverified. The
+assembly and decoder fixtures are deliberately small. There is no historical
+before/after timing for the original GGUF extraction.

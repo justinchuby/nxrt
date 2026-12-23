@@ -963,3 +963,78 @@ fn speculative_cuts_replay_hybrid_state_and_keep_the_decision_draws() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn logical_streams_survive_worker_reordering_and_odd_sample_counts() {
+    fn worker(streams: &[[u32; 6]]) -> Vec<(Vec<f32>, Vec<f32>)> {
+        let mut g = builder();
+        let rng = g.rng_input("noise", "rng", "next").unwrap();
+        let mut op = g.ops();
+        let (u, state) = op.rng_uniform_block(&rng).unwrap();
+        let three = op
+            .onnx("Gather", &[(&u).into(), Input::Ints(&[0, 1, 2])], &[])
+            .unwrap();
+        let (z, next) = op.rng_normal_block(&state).unwrap();
+        g.output("uniform", &three).unwrap();
+        g.output("normal", &z).unwrap();
+        g.rng_output(&rng, &next).unwrap();
+        let mut s = session(g.finish_component().unwrap().into_parts().0);
+        streams
+            .iter()
+            .map(|stream| {
+                let input = Tensor::from_raw(
+                    DataType::Uint32,
+                    vec![6],
+                    &stream.map(u32::to_le_bytes).concat(),
+                )
+                .unwrap();
+                let output = s.run(&[("rng", &input)]).unwrap();
+                let mut expected = *stream;
+                expected[0] = 2;
+                assert!(
+                    output[2].as_bytes() == expected.map(u32::to_le_bytes).concat(),
+                    "Philox4x32-10 stream position mismatch"
+                );
+                (output[0].to_vec_f32(), output[1].to_vec_f32())
+            })
+            .collect()
+    }
+    let labels = (1..=256)
+        .map(|i| NonZeroU64::new(i).unwrap())
+        .collect::<Vec<_>>();
+    let mut streams = PhiloxSeed::new(17).split(&labels).unwrap();
+    let expected = worker(&streams);
+    streams.reverse();
+    let reordered = std::thread::scope(|scope| {
+        let (a, b) = streams.split_at(91);
+        let left = scope.spawn(|| worker(a));
+        let right = worker(b);
+        left.join()
+            .unwrap()
+            .into_iter()
+            .chain(right)
+            .rev()
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(expected.len(), reordered.len());
+    for (a, b) in expected.iter().zip(&reordered) {
+        assert_eq!(a.0.len(), 3);
+        assert_eq!(a.1.len(), 4);
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1, b.1);
+    }
+    // Fixed labels make these broad smoke checks deterministic. Exact
+    // algorithm and lane order are pinned by the known-answer tests.
+    let u = expected
+        .iter()
+        .flat_map(|x| x.0.iter().copied())
+        .collect::<Vec<_>>();
+    let z = expected
+        .iter()
+        .flat_map(|x| x.1.iter().copied())
+        .collect::<Vec<_>>();
+    assert!(u.iter().all(|x| (0.0..1.0).contains(x)));
+    assert!((u.iter().sum::<f32>() / u.len() as f32 - 0.5).abs() < 0.05);
+    assert!((z.iter().sum::<f32>() / z.len() as f32).abs() < 0.12);
+    assert!((z.iter().map(|x| x * x).sum::<f32>() / z.len() as f32 - 1.).abs() < 0.2);
+}
