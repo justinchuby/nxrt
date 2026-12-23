@@ -527,7 +527,6 @@ struct ReplayBank {
 struct ReplayOwner {
     banks: Vec<ReplayBank>,
     inputs: Vec<Option<Rc<DeviceBuffer>>>,
-    allocator: Rc<DeviceAllocator>,
     transfer: Transfer,
     stream: Option<InvocationStream>,
     generation: u64,
@@ -1644,7 +1643,6 @@ fn prepare_layout(
         owner: Some(ReplayOwner {
             banks,
             inputs,
-            allocator,
             transfer,
             stream: Some(stream),
             generation: 0,
@@ -1867,11 +1865,9 @@ impl PreparedDeviceReplay {
         let state = bank.state.as_ref().expect("retained state");
         let mut context = HostKernelContext::device(bound, outputs);
         context.device_scratch = Some(RefCell::new(DeviceScratch {
-            allocator: owner.allocator.clone(),
             info: boundary.info,
             live,
-            buffers: Vec::new(),
-            replay: Some(ScratchLoans {
+            backing: ScratchBacking::Replay(ScratchLoans {
                 slots: scratch,
                 next: 0,
                 rejected: false,
@@ -1929,25 +1925,24 @@ impl PreparedDeviceReplay {
             context.device_index_seals = index_seals;
             Ok(())
         })();
-        context.stream = Some(stream);
+        context.stream = Some(ComputeStream::Owned(stream));
         let outcome = (|| -> std::result::Result<(), ComputeFailure> {
             upload?;
             compute_and_flush(&mut context, runtime, shared.index, |context| unsafe {
                 (shared.compute)(shared.info, state.raw, context)
             })?;
-            context
+            let scratch = context
                 .device_scratch
                 .as_ref()
                 .expect("replay scratch")
-                .borrow()
-                .replay
-                .as_ref()
-                .expect("retained scratch")
-                .require_complete()
-                .map_err(|error| ComputeFailure {
-                    error,
-                    completed: true,
-                })?;
+                .borrow();
+            let ScratchBacking::Replay(replay) = &scratch.backing else {
+                unreachable!("retained scratch");
+            };
+            replay.require_complete().map_err(|error| ComputeFailure {
+                error,
+                completed: true,
+            })?;
             let written = context
                 .acquired_device_outputs()
                 .map_err(|error| ComputeFailure {
@@ -1971,7 +1966,7 @@ impl PreparedDeviceReplay {
                 // Both the predecessor and the pinned turn baseline were
                 // read-only. Retiring this slot cannot change either.
                 bank.state = None;
-                owner.stream = context.stream.take();
+                owner.stream = context.stream.take().map(ComputeStream::into_owned);
                 return Err(failure.error);
             }
             return Err(quarantine_submission(
@@ -1989,7 +1984,7 @@ impl PreparedDeviceReplay {
             result[index] =
                 Some(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec());
         }
-        owner.stream = context.stream.take();
+        owner.stream = context.stream.take().map(ComputeStream::into_owned);
         shared.calls.fetch_add(1, Ordering::Relaxed);
         Ok((
             result,
