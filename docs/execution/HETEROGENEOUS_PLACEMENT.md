@@ -514,8 +514,10 @@ the copy path. Caller inputs and initializers retain their original owners.
   independent Host work. Later replays can overlap that work again.
   Other plans keep liveness-scheduled eager dispatch. A one-shot session run
   doesn't retain these bindings. Use `disable_fixed_sequences` on a lane to
-  force ordinary eager dispatch. An externally bound run also ends automatic
-  reuse on that lane, rather than rebuilding fixed storage between bound runs.
+  force ordinary eager dispatch. Switching between ordinary and bound Host
+  ports preserves the fixed Device sequence. Only private Device addresses
+  enter its capture. A fixed append owns separate Device ports and ends
+  automatic reuse on that lane.
 - `enable_fixed_sequence_reuse` cancels a pending default recording and
   keeps fixed eager execution, including eligible cuts that cross an earlier
   eager release. It does not retire already captured graphs.
@@ -567,9 +569,27 @@ the copy path. Caller inputs and initializers retain their original owners.
   rather than appearing as free copies or one-element estimates.
   The existing model assumes no link cost for same-device and unified-host
   paths; a measured bandwidth without measured latency is only a lower bound.
-- Each child executor owns its kernel cache, workspace sizing, initializer
-  materialization, and memory accounting. One EP does not size or free another
-  EP's storage.
+- Each Native region sizes workspace from its own kernel metadata.
+  Regions running serially on the identical provider instance can share
+  scratch when the funding scope matches and the provider declares
+  synchronous Host completion. Each
+  lifetime uses the largest minimum, preference and alignment in that lane.
+  Separate provider instances retain separate lanes even on one device.
+  The execution scope returns the whole lane on success, error or unwind,
+  including its pressure registration. Captures, pins and private arenas
+  cannot borrow a shared lane.
+
+Call `prepare_with_device_bindings` with a complete routed invocation before
+running it. Preparation validates the feeds and bound ports, reserves known
+workspace and leaves outputs untouched. The report sums the capacity bounds
+of independently funded lanes. A later preparation after pressure must
+readmit physical allocations even if kernel metadata still matches.
+
+A session call reports Device scratch as deferred. Preparing on a retained
+execution lane can open its stream and check the scratch-free declaration
+of each compiled call without uploading tensors or launching kernels.
+Dynamic requests stay deferred. Dispatch checks the actual stream again.
+Even a complete report grants no permission to record or replay a graph.
 
 `InferenceSession::heterogeneous_placement_report()` exposes assigned node
 counts by EP and planned cross-provider transfer counts. Session warmup,

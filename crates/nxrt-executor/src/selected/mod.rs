@@ -987,6 +987,9 @@ mod geometry;
 pub(crate) use dynamic_shapes::bind_shape_symbols;
 use dynamic_shapes::*;
 use geometry::*;
+mod region_workspace;
+use region_workspace::WorkspaceReservation;
+pub use region_workspace::{RegionExecution, RegionWorkspaces};
 mod workspace_reuse;
 #[cfg(test)]
 use workspace_reuse::WorkspaceReuse;

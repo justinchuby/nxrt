@@ -14,6 +14,9 @@
 #[path = "region_resources_tests.rs"]
 mod region_resources_tests;
 
+#[path = "workspace_tests.rs"]
+mod workspace_tests;
+
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11539,17 +11542,40 @@ fn fixed_sequence_refills_from_the_current_host_region_before_replay() {
     assert_eq!(plan.transfers.len(), 2);
     let host = plan.partitions[0].ep;
     let device = plan.partitions[1].ep;
+    let mut bound = [
+        session
+            .allocate_device_binding("x", None::<String>, DataType::Float32, vec![1], vec![1])
+            .unwrap(),
+        session
+            .allocate_device_output_binding("y", DataType::Float32, vec![1], vec![1])
+            .unwrap(),
+    ];
     let mut lane = session.execution_lane();
-    for (round, value) in [-3., -7., -4., -9.].into_iter().enumerate() {
+    lane.prepare_with_device_bindings(&[], &mut bound)
+        .unwrap()
+        .require_complete()
+        .unwrap();
+    assert_eq!(ledger.used(Tier::Device), 0);
+    for (round, value) in [-3., -7., -4., -9., -6., -8.].into_iter().enumerate() {
         let before = stats();
         let x = Tensor::from_f32(&[1], &[value]).unwrap();
-        let out = if round % 2 == 0 {
-            lane.run(&[("x", &x)]).unwrap()
+        if round == 1 || round == 3 {
+            // Change Host addresses during recording and again after replay.
+            bound[0].write_bytes(0, x.as_bytes()).unwrap();
+            let outputs = lane
+                .run_with_device_bindings(RegionInputs::Tensors(&[]), &mut bound)
+                .unwrap();
+            assert!(outputs[0].is_none());
+            assert_eq!(bound[1].read_bytes().unwrap(), (value - 1.).to_ne_bytes());
         } else {
-            lane.run_host_inputs(&[("x", x.borrow_host().unwrap())])
-                .unwrap()
-        };
-        assert_eq!(out[0].to_vec_f32(), [value - 1.]);
+            let out = if round % 2 == 0 {
+                lane.run(&[("x", &x)]).unwrap()
+            } else {
+                lane.run_host_inputs(&[("x", x.borrow_host().unwrap())])
+                    .unwrap()
+            };
+            assert_eq!(out[0].to_vec_f32(), [value - 1.]);
+        }
         let after = stats();
         assert_eq!(after[0] - before[0], if round == 0 { 2 } else { 0 });
         assert_eq!((after[1] - before[1], after[2] - before[2]), (4, 4));
@@ -11694,9 +11720,28 @@ fn check_terminal_host_writers(profile: &str) {
         let mut z = session
             .allocate_device_output_binding("z", DataType::Float32, vec![1], vec![1])
             .unwrap();
+        let before = stats();
+        let report = session
+            .prepare_with_device_bindings(&inputs, std::slice::from_mut(&mut z))
+            .unwrap();
+        assert!(
+            report
+                .require_complete()
+                .unwrap_err()
+                .to_string()
+                .contains("Device region #0")
+        );
+        assert_eq!(stats(), before);
+        assert_eq!(ledger.used(Tier::Device), 0);
         let sentinel = 91f32.to_ne_bytes();
         z.write_bytes(0, &sentinel).unwrap();
         let mut lane = session.execution_lane();
+        let report = lane
+            .prepare_with_device_bindings(&inputs, std::slice::from_mut(&mut z))
+            .unwrap();
+        assert_eq!(report.require_complete().is_ok(), profile == "ordered");
+        assert_eq!(ledger.used(Tier::Device), 0);
+        assert_eq!(z.read_bytes().unwrap(), sentinel);
         let failed = Tensor::from_f32(&[1], &[-1.]).unwrap();
         let bad = [("a", &a), ("x", &failed), ("idx", &idx), ("past", &past)];
         let error = lane

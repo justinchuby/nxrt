@@ -365,6 +365,15 @@ impl RegionRouting {
         bindings: &mut [DeviceIoBinding],
         lane: Option<&mut DeviceLane>,
     ) -> Result<DeviceBindingOutputs> {
+        let mut plan = self.persistent_bindings(native, bindings)?;
+        self.dispatch_host_bindings(native, inputs, &mut plan, lane)
+    }
+
+    fn persistent_bindings<'a>(
+        &self,
+        native: &[Executor],
+        bindings: &'a mut [DeviceIoBinding],
+    ) -> Result<HostBindings<'a>> {
         let mut plan = HostBindings::default();
         for binding in bindings {
             binding.require_usable()?;
@@ -419,7 +428,51 @@ impl RegionRouting {
             )?;
             group.persistent.push(port);
         }
-        self.dispatch_host_bindings(native, inputs, &mut plan, lane)
+        Ok(plan)
+    }
+
+    pub(crate) fn prepare_workspaces(
+        &mut self,
+        native: &mut [Executor],
+        inputs: &[(&str, &Tensor)],
+        bindings: &mut [DeviceIoBinding],
+        lane: Option<&mut DeviceLane>,
+    ) -> Result<crate::WorkspacePreparationReport> {
+        use crate::WorkspacePreparationReport;
+        let plan = self.persistent_bindings(native, bindings)?;
+        self.inputs
+            .bind_extents(RegionInputs::Tensors(inputs), |id| plan.bound.contains(&id))?;
+        self.transfers.settle()?;
+        let report = self.workspaces.prepare(native)?;
+        let Some(first) = self.first_device else {
+            return Ok(report);
+        };
+        // A budget or a past run cannot certify a future stream. A retained
+        // lane can ask the same compiled call and stream as eager dispatch.
+        let stream = if let Some(lane) = lane {
+            self.ensure_device_stream(lane)?;
+            lane.stream.as_ref()
+        } else {
+            None
+        };
+        let mut pending = Vec::new();
+        for (index, part) in self.partitions.iter().enumerate().skip(first) {
+            let PartitionRunner::Device(call) = &part.runner else {
+                continue;
+            };
+            if !stream.is_some_and(|s| call.invocation.supports_ordered_dispatch_on(s)) {
+                pending.push(format!(
+                    "Device region #{index} requires scratch admission or a scratch-free certificate on its execution stream"
+                ));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(report);
+        }
+        Ok(report.merge(WorkspacePreparationReport::Deferred {
+            known: crate::WorkspaceBounds::NONE,
+            pending,
+        }))
     }
 
     /// # Safety
