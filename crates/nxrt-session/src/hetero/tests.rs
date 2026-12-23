@@ -9759,61 +9759,161 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
     }
 }
 
+fn split_state_session(
+    graph: &Graph,
+    providers: [ProviderPlacement; 2],
+) -> crate::InferenceSession {
+    let parts = graph
+        .nodes()
+        .iter()
+        .zip(&providers)
+        .map(|((id, node), provider)| {
+            partition_from_offer(
+                provider,
+                SourceRegionClaim {
+                    node_ids: vec![id],
+                    input_values: node.input_values().collect(),
+                    output_values: node.output_values().collect(),
+                    lowered_work: None,
+                },
+            )
+        })
+        .collect();
+    let plan = plan_selected_regions(graph.clone(), false, parts).unwrap();
+    let regions = SessionPlan::build(
+        plan,
+        graph,
+        &weights(),
+        &providers,
+        &providers[0].provider,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    crate::InferenceSession::from_region_plan(regions)
+}
+
 #[test]
-fn region_inventory_refuses_unknown_or_mutable_suffix_before_any_callback() {
-    for (providers, suffix, reason) in [
-        (
-            [cpu_slot(0), cpu_slot(1)],
-            "RandomUniformLike",
-            "implicit node state",
-        ),
-        (
-            [cpu_slot(0), accel_slot(1, vec!["Neg"])],
-            "Neg",
-            "no portable semantic-state inventory",
-        ),
+fn region_inventory_refuses_unknown_suffix_before_lending_a_mutable_prefix() {
+    let graph = build_chain(&["RandomUniformLike", "Neg"]);
+    let mut session = split_state_session(&graph, [cpu_slot(0), accel_slot(1, vec!["Neg"])]);
+    for error in [
+        session.visit_initial_node_execution_states(|_, _| panic!("partial initial inventory")),
+        session.visit_node_execution_states(|_, _| panic!("partial live inventory")),
     ] {
-        let graph = build_chain(&["Abs", suffix]);
-        let parts = graph
-            .nodes()
-            .iter()
-            .zip(&providers)
-            .map(|((id, node), provider)| {
-                partition_from_offer(
-                    provider,
-                    SourceRegionClaim {
-                        node_ids: vec![id],
-                        input_values: node.input_values().collect(),
-                        output_values: node.output_values().collect(),
-                        lowered_work: None,
-                    },
-                )
-            })
-            .collect();
-        let plan = plan_selected_regions(graph.clone(), false, parts).unwrap();
-        let regions = SessionPlan::build(
-            plan,
-            &graph,
-            &weights(),
-            &providers,
-            &providers[0].provider,
-            None,
-            &OnnxLoadLimits::default(),
-        )
+        let error = error.unwrap_err().to_string();
+        assert!(
+            error.contains("Native executor 1")
+                && error.contains("no portable semantic-state inventory"),
+            "{error}"
+        );
+    }
+    let input = Tensor::from_f32(&[4], &[1.; 4]).unwrap();
+    session.run(&[("x", &input)]).unwrap();
+}
+
+#[test]
+fn region_node_state_restores_colliding_local_ids_in_source_order() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 22);
+    let [x, a, b] = ["x", "a", "b"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([4])));
+    graph.add_input(x);
+    // Both executors see local node zero. The producer runs first despite
+    // its larger source ID, and both streams must survive independently.
+    for (input, output, seed) in [(a, b, 27.), (x, a, 42.)] {
+        let mut node = Node::new(
+            NodeId(0),
+            "RandomUniformLike",
+            vec![Some(input)],
+            vec![output],
+        );
+        node.attributes
+            .insert("seed".into(), Attribute::Float(seed));
+        graph.insert_node(node);
+    }
+    graph.set_outputs(vec![a, b]);
+    let mut split = split_state_session(&graph, [cpu_slot(0), cpu_slot(1)]);
+    let mut direct = crate::InferenceSession::builder()
+        .model_graph(graph, weights())
+        .execution_provider(cpu_slot(0).provider)
+        .build()
         .unwrap();
-        let mut session = crate::InferenceSession::from_region_plan(regions);
-        for error in [
-            session.visit_initial_node_execution_states(|_, _| panic!("partial initial inventory")),
-            session.visit_node_execution_states(|_, _| panic!("partial live inventory")),
-        ] {
-            let error = error.unwrap_err().to_string();
-            assert!(
-                error.contains("Native executor 1") && error.contains(reason),
-                "{error}"
-            );
+    let capture = |session: &mut crate::InferenceSession, initial| {
+        let mut states = Vec::new();
+        let mut save = |path: &crate::NodeExecutionStatePath,
+                        state: &dyn nxrt_ep_api::NodeRunState|
+         -> crate::NodeStateVisitResult {
+            let mut payload = vec![0; state.portable_len()];
+            state.write_portable(&mut payload)?;
+            states.push((path.clone(), state.portable_schema(), payload));
+            Ok(())
+        };
+        if initial {
+            session
+                .visit_initial_node_execution_states(&mut save)
+                .unwrap();
+        } else {
+            session.visit_node_execution_states(&mut save).unwrap();
         }
-        let input = Tensor::from_f32(&[4], &[1.; 4]).unwrap();
-        session.run(&[("x", &input)]).unwrap();
+        states
+    };
+    let input = Tensor::from_f32(&[4], &[1.; 4]).unwrap();
+    let run = |session: &mut crate::InferenceSession| session.run(&[("x", &input)]).unwrap();
+    let initial = capture(&mut direct, true);
+    assert_eq!(initial.len(), 2);
+    assert_eq!(initial[0].0.node, NodeId(0));
+    assert_eq!(initial[1].0.node, NodeId(1));
+    assert_eq!(capture(&mut split, false), initial);
+    assert!(
+        split
+            .exec
+            .require_stateless_regions()
+            .unwrap_err()
+            .to_string()
+            .contains("implicit node state")
+    );
+    let first = run(&mut split);
+    assert_ne!(first[0].as_bytes(), first[1].as_bytes());
+    assert_eq!(capture(&mut direct, false), initial);
+    assert_byte_identical(&first, &run(&mut direct));
+    let saved = capture(&mut direct, false);
+    assert_ne!(saved, initial);
+    assert_eq!(capture(&mut split, true), initial);
+    assert_eq!(capture(&mut split, false), saved);
+    let second = run(&mut direct);
+    assert_byte_identical(&run(&mut split), &second);
+    for (snapshot, expected) in [(&saved, &second), (&initial, &first)] {
+        let mut entries = snapshot.iter();
+        split
+            .visit_node_execution_states(|path, state| {
+                let (id, schema, payload) = entries.next().unwrap();
+                assert_eq!(path, id);
+                assert_eq!(state.portable_schema(), *schema);
+                state.restore_portable(payload)?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(entries.next().is_none());
+        assert_byte_identical(&run(&mut split), expected);
+    }
+}
+
+#[test]
+fn region_node_state_rejects_reused_slots_without_source_results() {
+    let graph = build_chain(&["RandomUniformLike", "RandomUniformLike"]);
+    let mut split = split_state_session(&graph, [cpu_slot(0), cpu_slot(1)]);
+    let (routes, _) = split.exec.routed_mut().unwrap();
+    routes.partitions[1].partition.nodes[0] = NodeId(0);
+    for error in [
+        split.visit_initial_node_execution_states(|_, _| panic!("partial initial inventory")),
+        split.visit_node_execution_states(|_, _| panic!("partial live inventory")),
+    ] {
+        let error = error.unwrap_err().to_string();
+        assert!(
+            error.contains("Native executor 1") && error.contains("no proven source"),
+            "{error}"
+        );
     }
 }
 
