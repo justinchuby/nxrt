@@ -294,8 +294,10 @@ nodes are replaced. An operational failure compiling an accepted region is
 reported to the caller, not retried on the next provider. The default CPU
 path for eligible models with known-rank tensor ports probes one complete
 Host region, whether the source is file-backed, encoded in memory, or supplied
-as IR with its original weights. The whole source can contain disconnected
-components; ordinary mixed-region discovery still partitions them
+as IR with its original weights. The compiler checks the tensor ports and
+private graph bodies when deciding whether to offer the root; the session
+only chooses when to request a whole program. The whole source can contain
+disconnected components; ordinary mixed-region discovery still partitions them
 separately. Symbolic dimensions, initializer defaults, tensor
 control flow, and portable state for top-level or nested random streams
 remain part of the session interface. It adopts the compiled executor as the

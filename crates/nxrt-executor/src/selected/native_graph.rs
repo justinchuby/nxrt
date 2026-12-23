@@ -343,20 +343,26 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         scope: GraphKernelScope,
         search: HostRegionSearch,
     ) -> nxrt_ep_api::Result<Vec<SourceRegionClaim>> {
-        if search == HostRegionSearch::CompleteGraph
-            && (scope != GraphKernelScope::Unscoped
+        let complete = search == HostRegionSearch::CompleteGraph;
+        if complete {
+            if scope != GraphKernelScope::Unscoped
                 || output_storage != TensorBodyOutputStorage::KernelOwned
-                || !retained.is_empty())
-        {
-            return Ok(Vec::new());
+                || !retained.is_empty()
+            {
+                return Ok(Vec::new());
+            }
+            if let Err(reason) = Self::validate_root_host_program(graph, leaf_provider) {
+                tracing::trace!(provider = leaf_provider.name(), %reason, "declining root Host offer");
+                return Ok(Vec::new());
+            }
         }
         let cache = nxrt_ir::GraphViewCache::build(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
-        if search == HostRegionSearch::CompleteGraph {
+        if complete {
             let nodes: Vec<_> = view.nodes().collect();
             let claim = SourceRegionClaim::from_membership(&view, &nodes, |_| true);
             return if !claim.output_values.is_empty()
-                && self.admits_root_host_program(graph, leaf_provider)?
+                && self.admits_lowered_host_root(graph, leaf_provider)?
             {
                 Ok(vec![claim])
             } else {
@@ -727,18 +733,42 @@ impl NativeGraphCompiler {
                 leaf.name()
             ));
         }
-        Self::validate_tensor_program(graph, TensorProgramPolicy::Root)
+        if graph.nodes().is_empty() || graph.outputs().is_empty() {
+            return Err("a whole Host program needs source nodes and a public output".into());
+        }
+        for &id in graph.inputs().iter().chain(graph.outputs()) {
+            if graph.value(id).tensor_shape().is_none() {
+                return Err(format!(
+                    "root Host port {:?} ({id:?}) has no known tensor rank; declare its rank before compiling a whole Host program",
+                    graph.value(id).name,
+                ));
+            }
+        }
+        Self::validate_tensor_program(graph, TensorProgramPolicy::Root)?;
+        let flat_string_root = graph.subgraphs().is_empty();
+        let mut scopes = vec![graph];
+        while let Some(scope) = scopes.pop() {
+            if let Some((id, value)) = scope
+                .values()
+                .iter()
+                .find(|(_, value)| !Self::host_tensor_storage(value, flat_string_root))
+            {
+                return Err(format!(
+                    "root Host value {:?} ({id:?}) has no supported tensor storage ({:?}); give the program typed, byte-addressable values or use ordinary execution",
+                    value.name,
+                    value.tensor_dtype(),
+                ));
+            }
+            scopes.extend(scope.subgraphs().values());
+        }
+        Ok(())
     }
 
-    fn admits_root_host_program(
+    fn admits_lowered_host_root(
         &self,
         graph: &Graph,
         leaf: &dyn ExecutionProvider,
     ) -> nxrt_ep_api::Result<bool> {
-        if let Err(reason) = Self::validate_root_host_program(graph, leaf) {
-            tracing::trace!(provider = leaf.name(), %reason, "declining root Host offer");
-            return Ok(false);
-        }
         let lowered = match leaf.lower_closed_region(graph) {
             Ok(lowered) => lowered,
             Err(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { reason, .. }) => {
@@ -764,6 +794,12 @@ impl NativeGraphCompiler {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    fn host_tensor_storage(value: &nxrt_ir::Value, allow_strings: bool) -> bool {
+        value.tensor_dtype().is_some_and(|dtype| {
+            dtype.byte_size() != 0 || (allow_strings && dtype == DataType::String)
+        })
     }
 
     fn prepare_tensor_body(
@@ -1057,11 +1093,11 @@ impl NativeGraphCompiler {
         let mut scopes = vec![graph];
         while let Some(scope) = scopes.pop() {
             if nested_contract
-                && scope.inputs().iter().chain(scope.outputs()).any(|&id| {
-                    scope.value(id).tensor_dtype().is_none_or(|dtype| {
-                        dtype.byte_size() == 0 && !(flat_string_root && dtype == DataType::String)
-                    })
-                })
+                && scope
+                    .inputs()
+                    .iter()
+                    .chain(scope.outputs())
+                    .any(|&id| !Self::host_tensor_storage(scope.value(id), flat_string_root))
             {
                 return Err(
                     "nested Host regions require byte-addressable tensor ports in every body"
