@@ -1268,7 +1268,7 @@ impl Executor {
                     && !optional_values.contains_key(vid)
             })
             .collect();
-        let graph_output_set: FastSet<ValueId> = graph.outputs().iter().copied().collect();
+        let output_positions = OutputPositions::new(&graph);
         let input_binding_shape_policies =
             Self::build_input_binding_shape_policies(&graph, &plan, &input_index);
         let mut immutable_mmap_provenance = FastMap::default();
@@ -1399,7 +1399,7 @@ impl Executor {
             scratch_external_bindings: ExternalBindings::default(),
             scratch_resolved_shapes: FastMap::default(),
             buffer_candidate_ids,
-            graph_output_set,
+            output_positions,
             immutable_mmap_provenance,
             input_binding_shape_policies,
             decode_memo_enabled: true,
@@ -1616,7 +1616,7 @@ impl Executor {
             if step
                 .outputs
                 .iter()
-                .any(|id| self.graph_output_set.contains(id))
+                .any(|id| self.output_positions.contains(id))
                 && kernel.may_produce_views(&step.input_dtypes)
             {
                 return Err(unsupported("may produce an aliased/view output".into()));
@@ -2651,7 +2651,7 @@ impl Executor {
             if external.inputs.contains_key(&vid) || external.outputs.contains_key(&vid) {
                 continue;
             }
-            if !self.graph_output_set.contains(&vid)
+            if !self.output_positions.contains(&vid)
                 && self
                     .graph
                     .try_value(vid)

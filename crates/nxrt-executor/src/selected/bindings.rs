@@ -1717,30 +1717,34 @@ impl Executor {
     }
 
     pub fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
-        self.run_outputs(inputs)?
-            .into_iter()
-            .map(|output| {
-                match output {
-                    SessionOutput::Tensor(tensor) => Ok(tensor),
-                    SessionOutput::Sequence(_) | SessionOutput::MapSequence(_) | SessionOutput::Map(_) => Err(RuntimeError::SequenceOp {
-                        op: "<graph output>".to_string(),
-                        reason: "the tensor-only run API received a container graph output; use InferenceSession::run_outputs to preserve it".to_string(),
-                    }),
-                }
-            })
-            .collect()
+        self.run_tensors("run", inputs)
     }
 
     pub fn run_host_inputs(
         &mut self,
         inputs: &[(&str, crate::HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        let outputs = self.execute_eager_region(inputs, &ExternalBindings::default(), None)?;
-        outputs.into_iter().map(|output| match output {
-            Some(SessionOutput::Tensor(tensor)) => Ok(tensor),
-            Some(SessionOutput::Sequence(_) | SessionOutput::MapSequence(_) | SessionOutput::Map(_)) => Err(RuntimeError::SequenceOp { op: "<graph output>".into(), reason: "run_host_inputs returns only tensor outputs; use run_outputs with owned Tensor inputs for container graph outputs".into() }),
-            None => Err(RuntimeError::Internal("run_host_inputs unexpectedly suppressed an unbound graph output; inspect the output binding plan".into())),
-        }).collect()
+        self.run_tensors("run_host_inputs", inputs)
+    }
+
+    fn run_tensors<I: RunInput>(
+        &mut self,
+        operation: &'static str,
+        inputs: &[(&str, I)],
+    ) -> Result<Vec<Tensor>> {
+        self.execute_eager_region(inputs, &ExternalBindings::default(), None)?
+            .into_iter()
+            .map(|output| match output {
+                Some(SessionOutput::Tensor(tensor)) => Ok(tensor),
+                Some(_) => Err(RuntimeError::SequenceOp {
+                    op: "<graph output>".into(),
+                    reason: format!("{operation} returns only tensors and received a container graph output. Use InferenceSession::run_outputs with owned Tensor inputs to preserve it."),
+                }),
+                None => Err(RuntimeError::Internal(format!(
+                    "{operation} suppressed an unbound graph output. Inspect the output binding plan."
+                ))),
+            })
+            .collect()
     }
 
     pub fn run_outputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<SessionOutput>> {

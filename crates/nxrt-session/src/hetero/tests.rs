@@ -5020,6 +5020,117 @@ fn borrowed_host_output_is_copied_before_publication() {
 }
 
 #[test]
+fn repeated_string_results_match_across_whole_and_mixed_plans() {
+    let mut graph = string_then_numeric_graph();
+    let [number, text] = [graph.outputs()[0], graph.outputs()[1]];
+    graph.set_outputs(vec![text, number, text, number, text]);
+    let mut whole = crate::InferenceSession::from_graph(graph.clone()).unwrap();
+    let providers = [accel_slot(0, vec!["Neg"]), cpu_slot(1)];
+    let limits = OnnxLoadLimits::default();
+    let mut mixed = HeterogeneousExecutor::build(
+        plan(&graph, &providers, &limits).unwrap(),
+        &graph,
+        &weights(),
+        &providers,
+        None,
+        &limits,
+    )
+    .unwrap();
+    for (value, word) in [(3., "a"), (-2., "b")] {
+        let x = Tensor::from_f32(&[4], &[value; 4]).unwrap();
+        let strings = Tensor::from_strings(vec![4], vec![word.to_owned(); 4]).unwrap();
+        let feeds = [("x", &x), ("text", &strings)];
+        for outputs in [
+            whole.run_outputs(&feeds).unwrap(),
+            mixed.run_outputs(&feeds).unwrap(),
+        ] {
+            assert_eq!(outputs[3].as_tensor().unwrap().to_vec_f32(), [-value; 4]);
+            assert_eq!(
+                outputs[4].as_tensor().unwrap().as_strings().unwrap(),
+                vec![word.repeat(2); 4]
+            );
+        }
+        for mut result in [whole.run(&feeds).unwrap(), mixed.run(&feeds).unwrap()] {
+            assert_eq!(result.len(), 5);
+            for slot in [0, 2, 4] {
+                assert_eq!(result[slot].as_strings().unwrap(), vec![word.repeat(2); 4]);
+            }
+            assert_eq!(result[1].to_vec_f32(), [-value; 4]);
+            result[1].unique_host_bytes_mut().unwrap().fill(0);
+            assert_eq!(result[3].to_vec_f32(), [-value; 4]);
+        }
+    }
+}
+
+#[test]
+fn repeated_terminal_bindings_keep_original_positions_on_whole_and_mixed_plans() {
+    let mut graph = build_chain(&["Relu", "Neg"]);
+    let x = graph.inputs()[0];
+    let y = graph.outputs()[0];
+    // Exercise both inline and spilled result positions with one bound value.
+    graph.set_outputs([y, x].repeat(12));
+    let whole = crate::InferenceSession::from_graph(graph.clone()).unwrap();
+    let mixed = crate::InferenceSession::from_region_plan(
+        crate::session_build::build_with_heterogeneous_enabled(
+            graph,
+            weights(),
+            accel_slot(0, vec!["Relu"]).provider,
+            None,
+            &OnnxLoadLimits::default(),
+        )
+        .unwrap(),
+    );
+    assert!(mixed.heterogeneous_plan().is_some());
+    for mut session in [whole, mixed] {
+        let mut output = Tensor::from_f32(&[4], &[99.; 4]).unwrap();
+        for value in [7., 4.] {
+            let x = Tensor::from_f32(&[4], &[value; 4]).unwrap();
+            let binding = crate::ExternalTensorBinding::output_host("t1", &mut output);
+            // SAFETY: the synchronous Host writer owns this distinct terminal destination.
+            let (results, stats) =
+                unsafe { session.run_with_external_tensor_bindings(&[("x", &x)], &mut [binding]) }
+                    .unwrap();
+            assert_eq!(output.to_vec_f32(), [-value; 4]);
+            assert_eq!(stats.len(), 1);
+            assert_eq!(results.len(), 24);
+            for pair in results.chunks_exact(2) {
+                assert!(pair[0].is_none());
+                assert_eq!(pair[1].as_ref().unwrap().to_vec_f32(), [value; 4]);
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_map_results_keep_typed_rows_after_a_later_run() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 5);
+    let scores = graph.create_named_value("scores", DataType::Float32, static_shape([1, 2]));
+    let maps = graph.create_named_value("maps", DataType::Undefined, vec![]);
+    graph.add_input(scores);
+    graph.set_outputs(vec![maps, scores, maps]);
+    let mut zip = Node::new(NodeId(0), "ZipMap", vec![Some(scores)], vec![maps]);
+    zip.set_domain("ai.onnx.ml");
+    zip.attributes
+        .insert("classlabels_int64s".into(), Attribute::Ints(vec![1, 0]));
+    graph.insert_node(zip);
+    let mut session = crate::InferenceSession::from_graph(graph).unwrap();
+    let mut run = |values: [f32; 2]| {
+        let x = Tensor::from_f32(&[1, 2], &values).unwrap();
+        session.run_outputs(&[("scores", &x)]).unwrap()
+    };
+    let first = run([1., 2.]);
+    let second = run([3., 4.]);
+    for (outputs, values) in [(first, [1., 2.]), (second, [3., 4.])] {
+        assert_eq!(outputs[1].as_tensor().unwrap().to_vec_f32(), values);
+        for slot in [0, 2] {
+            let maps = outputs[slot].as_map_sequence().unwrap();
+            assert_eq!(maps.values_at(0).unwrap(), [values[1], values[0]]);
+        }
+    }
+}
+
+#[test]
 fn repeated_results_are_independent_and_keep_the_first_output_position() {
     let mut graph = build_chain(&["Relu", "Abs"]);
     let x = graph.inputs()[0];

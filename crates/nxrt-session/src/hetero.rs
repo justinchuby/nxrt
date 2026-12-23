@@ -52,7 +52,7 @@ pub use nxrt_executor::ProviderPlacement;
 use nxrt_executor::{contains_model_function_calls, expand_model_function_nodes};
 use nxrt_executor::{
     legalize_for_placement,
-    selected::{RegionFeed, TensorInputPlan},
+    selected::{OutputPositions, RegionFeed, TensorInputPlan},
 };
 use nxrt_ir::{
     DataType, Graph, GraphViewCache, Node, NodeId, TensorLayout, ValueId, WeightRef,
@@ -2749,6 +2749,48 @@ enum OutputSlot {
     Repeat(usize),
 }
 
+/// Publish directly into the caller's result type, retaining the graph's
+/// original indices even for externally bound and repeated outputs.
+enum Publication<'a> {
+    Tensors(&'a mut Vec<Tensor>),
+    Values(&'a mut Vec<crate::SessionOutput>),
+    Bound(&'a mut HostBindings, &'a mut crate::DeviceBindingOutputs),
+}
+
+impl Publication<'_> {
+    fn region(&mut self, index: usize) -> Option<&mut RegionBindings> {
+        match self {
+            Self::Bound(plan, _) => plan.regions.get_mut(&index),
+            _ => None,
+        }
+    }
+
+    fn push(&mut self, tensor: Tensor) {
+        match self {
+            Self::Tensors(outputs) => outputs.push(tensor),
+            Self::Values(outputs) => outputs.push(crate::SessionOutput::Tensor(tensor)),
+            Self::Bound(_, outputs) => outputs.push(Some(tensor)),
+        }
+    }
+
+    fn repeat(&mut self, first: usize) -> Result<()> {
+        let tensor = match self {
+            Self::Tensors(outputs) => &outputs[first],
+            Self::Values(outputs) => outputs[first]
+                .as_tensor()
+                .expect("mixed plans publish tensors"),
+            Self::Bound(_, outputs) => {
+                let duplicate = outputs[first].as_ref().map(Tensor::try_clone).transpose()?;
+                outputs.push(duplicate);
+                return Ok(());
+            }
+        };
+        let copy = tensor.try_clone()?;
+        self.push(copy);
+        Ok(())
+    }
+}
+
 fn plan_outputs(graph: &Graph, parts: &[PartitionExecutor]) -> Result<Box<[OutputSlot]>> {
     // Only a materialized Host copy of a Device result is a readback
     // destination. Never infer a mirror from matching device labels.
@@ -2777,16 +2819,15 @@ fn plan_outputs(graph: &Graph, parts: &[PartitionExecutor]) -> Result<Box<[Outpu
             }
         }
     }
-    let mut first = HashMap::new();
+    let positions = OutputPositions::new(graph);
     graph
         .outputs()
         .iter()
         .enumerate()
         .map(|(index, &value)| {
-            if let Some(&slot) = first.get(&value) {
+            if let Some(slot) = positions.repeated_from(index, value) {
                 return Ok(OutputSlot::Repeat(slot));
             }
-            first.insert(value, index);
             if graph.value(value).producer().is_none() {
                 return Ok(OutputSlot::Forward(value));
             }
@@ -3944,18 +3985,35 @@ impl HeterogeneousExecutor {
                 self.inputs.bind_host(values)?
             }
         }
+        let mut outputs = Vec::with_capacity(self.outputs.len());
+        let target = Publication::Tensors(&mut outputs);
         match lane {
-            Some(lane) => self.execute_bound_plan(inputs, lane, None),
-            None => self.execute_bound_plan(inputs, &mut DeviceLane::default(), None),
+            Some(lane) => self.execute_bound_plan(inputs, lane, target)?,
+            None => self.execute_bound_plan(inputs, &mut DeviceLane::default(), target)?,
         }
+        Ok(outputs)
+    }
+
+    pub(crate) fn run_outputs(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+    ) -> Result<Vec<crate::SessionOutput>> {
+        self.inputs.bind(inputs)?;
+        let mut outputs = Vec::with_capacity(self.outputs.len());
+        self.execute_bound_plan(
+            RegionInputs::Tensors(inputs),
+            &mut DeviceLane::default(),
+            Publication::Values(&mut outputs),
+        )?;
+        Ok(outputs)
     }
 
     fn execute_bound_plan(
         &mut self,
         inputs: RegionInputs<'_>,
         lane: &mut DeviceLane,
-        mut caller: Option<&mut HostBindings>,
-    ) -> Result<Vec<Tensor>> {
+        mut publication: Publication<'_>,
+    ) -> Result<()> {
         if self.first_device.is_some() && lane.stream.is_none() {
             lane.stream = Some(self.open_cover_stream()?);
         }
@@ -3977,9 +4035,7 @@ impl HeterogeneousExecutor {
                         inputs,
                         &mut residents,
                         lane,
-                        caller
-                            .as_deref_mut()
-                            .and_then(|plan| plan.regions.get_mut(&start)),
+                        publication.region(start),
                     )?;
                     1
                 }
@@ -4019,11 +4075,12 @@ impl HeterogeneousExecutor {
             )));
         }
 
-        let slots = caller.map_or(&*self.outputs, |plan| plan.unbound.as_slice());
-        let mut outputs: Vec<Tensor> = Vec::with_capacity(slots.len());
-        for &slot in slots {
+        for &slot in &self.outputs {
             let tensor = match slot {
-                OutputSlot::Repeat(index) => outputs[index].try_clone()?,
+                OutputSlot::Repeat(index) => {
+                    publication.repeat(index)?;
+                    continue;
+                }
                 OutputSlot::Forward(value) => {
                     match Self::producerless_source(&self.graph, value, &self.inputs, inputs)? {
                         ProducerlessSource::ExternalInput(RegionFeed::Host(view)) => {
@@ -4057,6 +4114,12 @@ impl HeterogeneousExecutor {
                     }
                 }
                 OutputSlot::Resident(value, ep) => {
+                    if let Publication::Bound(plan, outputs) = &mut publication
+                        && plan.bound.contains(&value)
+                    {
+                        outputs.push(None);
+                        continue;
+                    }
                     let resident = residents.remove(&(value, ep)).ok_or_else(|| {
                         SessionError::Internal(format!(
                             "graph output value {} was never produced on EpId({})",
@@ -4083,7 +4146,7 @@ impl HeterogeneousExecutor {
                     }
                 }
             };
-            outputs.push(tensor);
+            publication.push(tensor);
         }
         for (_key, resident) in residents {
             resident.release()?;
@@ -4092,7 +4155,7 @@ impl HeterogeneousExecutor {
                 *self.last_release_counts.entry(_key).or_default() += 1;
             }
         }
-        Ok(outputs)
+        Ok(())
     }
 }
 

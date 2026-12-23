@@ -1011,6 +1011,7 @@ mod optional_ops;
 mod platform;
 mod prefetch;
 mod run;
+pub use run::OutputPositions;
 mod sequence_ops;
 #[cfg(test)]
 use platform::auto_detect_cpu_ep;
