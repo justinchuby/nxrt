@@ -2387,3 +2387,26 @@ fn borrowed_filters_keep_their_callback_lifetime_and_original_slots() {
     assert!(!g.is_constant_initializer(w));
     assert!(plan(&g).is_err());
 }
+
+#[test]
+fn static_shape_program_is_folded_only_on_the_private_partition() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let dims = [1, 16, 2, 2];
+    let x = g.create_value(DataType::Float32, static_shape(dims));
+    g.add_input(x);
+    let shape = g.create_value(DataType::Int64, static_shape([4]));
+    g.insert_node(Node::new(NodeId(0), "Shape", vec![Some(x)], vec![shape]));
+    let y = op(&mut g, "Reshape", &[x, shape], &dims, &[]);
+    let z = op(&mut g, "Sigmoid", &[y], &dims, &[]);
+    g.add_output(z);
+    let batch = nxrt_ir::Dim::Symbolic(g.intern_symbol("output_batch"));
+    g.value_mut(z).set_dim(0, batch);
+    let plan = borrowed_plan(&g, &HashMap::new()).unwrap();
+    assert_eq!(plan.outputs[0].shape(), dims);
+    assert_eq!(plan.output_shapes, [dims]);
+    assert_eq!(g.value(z).shape()[0], batch);
+    assert_eq!(g.num_nodes(), 3);
+    assert!(g.value(shape).producer().is_some());
+    assert!(g.initializer(shape).is_none());
+}
