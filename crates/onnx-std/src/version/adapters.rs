@@ -41,6 +41,7 @@ pub(super) enum Action {
     Equal19,
     Quantize19,
     Erf13,
+    Mod28,
     ReduceLog28,
     Hamming29,
     LinearAttention29,
@@ -160,6 +161,23 @@ impl OpAdapter for Builtin {
                     graph,
                     "Erf opset 13 no longer accepts integer tensors",
                 )?,
+                Action::Mod28 => {
+                    // Before revision 28, floating point only supports
+                    // truncation. Do not activate floor mode by upgrading.
+                    let mode = match nxrt_ir::modulo::ModMode::parse(node) {
+                        Ok(mode) => mode,
+                        Err(reason) => return incompatible(reason),
+                    };
+                    if let Some(dtype) = input_type(node, graph, 0)
+                        .or_else(|| input_type(node, graph, 1))
+                        .or_else(|| output_type(node, graph))
+                        .filter(|&dtype| dtype != DataType::Undefined)
+                        && let Err(reason) = mode.validate_dtype(u64::from(self.source), dtype)
+                    {
+                        return incompatible(reason);
+                    }
+                    false
+                }
                 Action::ReduceLog28 => require_float(
                     node,
                     graph,
@@ -299,6 +317,7 @@ pub(super) fn register(converter: &mut super::VersionConverter) {
     converter.register(Builtin::new("DFT", 19, 20, Axis("axis", 2, 1)));
     converter.register(Builtin::new("GridSample", 19, 20, GridSample20));
     converter.register(Builtin::new("GroupNormalization", 20, 21, GroupNorm21));
+    converter.register(Builtin::new("Mod", 27, 28, Mod28));
     converter.register(Builtin::new("ReduceLogSum", 27, 28, ReduceLog28));
     converter.register(Builtin::new("ReduceLogSumExp", 27, 28, ReduceLog28));
     converter.register(Builtin::new("HammingWindow", 28, 29, Hamming29));

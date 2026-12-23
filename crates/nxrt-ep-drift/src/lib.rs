@@ -1360,6 +1360,17 @@ impl ExecutionProvider for DriftProvider {
         dtypes: &[DataType],
         _layouts: &[TensorLayout],
     ) -> KernelMatch {
+        // Single-node conversion has no dtype facts. Validate the
+        // authored mode here before routing to the current kernel.
+        if node.is_default_domain()
+            && node.op_type == "Mod"
+            && opset < nxrt_ir::modulo::FLOAT_FLOOR_SINCE
+            && let Some(&dtype) = dtypes.first()
+            && let Err(reason) = nxrt_ir::modulo::ModMode::parse(node)
+                .and_then(|mode| mode.validate_dtype(opset, dtype))
+        {
+            return KernelMatch::unsupported(reason);
+        }
         if !direct_port_conversion(node, opset)
             && let Some(matched) = route(
                 node,

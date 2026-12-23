@@ -242,6 +242,31 @@ fn slice_topk_and_pad_convert_legacy_attributes() {
 }
 
 #[test]
+fn mod_upgrade_preserves_the_source_mode_and_dtype_contract() {
+    for (dtype, fmod, allowed) in [
+        (DataType::Float32, None, false),
+        (DataType::Float32, Some(0), false),
+        (DataType::Float32, Some(1), true),
+        (DataType::Int32, None, true),
+    ] {
+        let mut g = graph(18);
+        let a = input(&mut g, "a", dtype, &[3]);
+        let b = input(&mut g, "b", dtype, &[3]);
+        let y = output(&mut g, "y", dtype, &[3]);
+        let id = node(&mut g, "mod", "Mod", &[Some(a), Some(b)], &[y]);
+        if let Some(mode) = fmod {
+            attr(&mut g, id, "fmod", Attribute::Int(mode));
+        }
+        let report = VersionConverter::for_runtime()
+            .convert_graph(&mut g, 29)
+            .unwrap();
+        assert_eq!(report.is_success(), allowed, "{}", report.diagnostics());
+        assert_eq!(g.opset_import(""), Some(if allowed { 29 } else { 18 }));
+        assert_eq!(g.node(id).attr("fmod").and_then(Attribute::as_int), fmod);
+    }
+}
+
+#[test]
 fn topk_does_not_activate_future_order_attributes() {
     for name in ["largest", "sorted"] {
         let mut source = graph(9);
