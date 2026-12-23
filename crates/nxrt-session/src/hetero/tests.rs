@@ -5557,12 +5557,23 @@ fn default_executor_opt_in_uses_mixed_plan_instead_of_whole_cpu_fallback() {
     assert!(report.contains("1 node(s) on cpu_ep"), "{report}");
     assert!(report.contains("2 cross-provider transfer(s)"), "{report}");
 
+    executor.warmup().unwrap();
+    let warmed = executor.cache_stats();
+    assert_eq!(
+        warmed.entries, 3,
+        "each Native region owns one cached kernel"
+    );
+    assert_eq!(executor.native_regions_mut().count(), 3);
     let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
     assert_eq!(
         executor.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
         vec![-0.0, -2.0, -0.0, -4.0]
     );
 
+    let ran = executor.cache_stats();
+    assert_eq!(ran.entries, warmed.entries);
+    assert_eq!(ran.misses, warmed.misses);
+    assert!(ran.hits + ran.prebind_hits > warmed.hits + warmed.prebind_hits);
     let binding_error = executor
         .run_with_device_bindings(&[("x", &x)], &mut [])
         .unwrap_err()

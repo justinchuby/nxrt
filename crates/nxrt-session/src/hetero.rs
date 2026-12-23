@@ -58,7 +58,6 @@ use nxrt_ir::{
     as_static_shape,
 };
 use nxrt_loader::WeightStore;
-use nxrt_tracer::TraceContext;
 
 use crate::error::{Result, SessionError};
 use crate::executor::{Executor, executor_owns_node};
@@ -2922,12 +2921,22 @@ impl HeterogeneousExecutor {
         self.primary_device
     }
 
-    pub(crate) fn set_trace_context(&mut self, trace: TraceContext) {
-        for partition in &mut self.partitions {
-            if let PartitionRunner::Native(executor) = &mut partition.runner {
-                executor.set_trace_context(trace.clone());
-            }
-        }
+    pub(crate) fn native_regions(&self) -> impl Iterator<Item = &Executor> {
+        self.partitions
+            .iter()
+            .filter_map(|part| match &part.runner {
+                PartitionRunner::Native(exec) => Some(exec),
+                PartitionRunner::Device(_) => None,
+            })
+    }
+
+    pub(crate) fn native_regions_mut(&mut self) -> impl Iterator<Item = &mut Executor> {
+        self.partitions
+            .iter_mut()
+            .filter_map(|part| match &mut part.runner {
+                PartitionRunner::Native(exec) => Some(exec),
+                PartitionRunner::Device(_) => None,
+            })
     }
 
     #[cfg(test)]

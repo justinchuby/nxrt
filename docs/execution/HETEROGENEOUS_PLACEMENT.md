@@ -197,7 +197,10 @@ Graph outputs and their Host mirrors stay live through publication.
   EP's storage.
 
 `InferenceSession::heterogeneous_placement_report()` exposes assigned node
-counts by EP and planned cross-provider transfer counts.
+counts by EP and planned cross-provider transfer counts. Session warmup,
+trace configuration and intermediate release policy reach each Native
+executor in the plan. Cache and control-flow counters sum those executors.
+They exclude the private caches of opaque Device dispatches.
 
 ## Correctness invariants
 
