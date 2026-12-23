@@ -529,6 +529,13 @@ The test executable and debug plugin had SHA-256 digests
 `3e93bf059a3a2878d21e0fdcfb21ae4fd4dceb466986e26ddede40ea02ba48b8`
 and `0e9afa0c89c5585eee4744c0f0ef4de38d5ae861d803e7a377b5ad1b710eab76`.
 
+### Forking at a page boundary
+
+The [matched fork comparison](fork.md) checks both attention readers and
+the complete published state against an independent oracle. It separates
+page copies, rollback storage and Metal repacking from end-to-end latency
+at 16 and 19 committed rows.
+
 ### Persistent reader bindings
 
 Run `cargo test --locked -p nxrt-engine --test state_kv_pages replica::dispatch`.
