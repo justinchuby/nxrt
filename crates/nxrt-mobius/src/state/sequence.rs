@@ -597,7 +597,13 @@ impl GraphBuilder {
         spec: RecurrentStateSpec,
         layer: Option<usize>,
     ) -> Result<RecurrentState> {
-        self.declare(replacement(names.group), [spec.port(names, layer)?])
+        let mut group = replacement(names.group);
+        // Layer members may share one heterogeneous service group. Only
+        // standalone declarations describe the entire group with this profile.
+        if layer.is_none() {
+            group.properties = Some(nxrt_metadata::StateGroupProperties::LinearAttention);
+        }
+        self.declare(group, [spec.port(names, layer)?])
             .map(RecurrentState)
     }
 
@@ -623,7 +629,14 @@ impl GraphBuilder {
         spec: ConvHistorySpec,
         layer: Option<usize>,
     ) -> Result<ConvHistory> {
-        let edge = self.declare(replacement(names.group), [spec.port(names, layer)?])?;
+        let mut group = replacement(names.group);
+        if layer.is_none() {
+            group.properties = Some(nxrt_metadata::StateGroupProperties::CausalConv {
+                kernel: spec.kernel,
+                dilation: spec.dilation,
+            });
+        }
+        let edge = self.declare(group, [spec.port(names, layer)?])?;
         Ok(ConvHistory { edge, spec })
     }
 

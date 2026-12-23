@@ -488,7 +488,7 @@ impl ResolvedDecoder {
             }
             built.graph.model_metadata_props = props.into();
         }
-        package_functions::package_gguf_functions(&mut built.graph)?;
+        finish_graph("decision", &mut built.graph, &[])?;
         Ok(built)
     }
     pub fn is_non_causal_encoder(&self) -> bool {
@@ -533,7 +533,7 @@ impl ResolvedDecoder {
         };
         let mut built = enc.build_with_source(sequence_source, self.context_limit, limits)?;
         self.stamp_graph_metadata(&mut built.graph);
-        package_functions::package_gguf_functions(&mut built.graph)?;
+        finish_graph("encoder", &mut built.graph, &[])?;
         Ok(built)
     }
 
@@ -549,7 +549,7 @@ impl ResolvedDecoder {
         };
         let mut built = enc.build_t5_decoder(self.context_limit, limits)?;
         self.stamp_graph_metadata(&mut built.graph);
-        package_functions::package_gguf_functions(&mut built.graph)?;
+        finish_graph("decoder", &mut built.graph, &built.state_groups)?;
         Ok(built)
     }
 
@@ -586,7 +586,7 @@ impl ResolvedDecoder {
         };
         let mut built = wt.build(self.context_limit, limits)?;
         self.stamp_graph_metadata(&mut built.graph);
-        package_functions::package_gguf_functions(&mut built.graph)?;
+        finish_graph("audio", &mut built.graph, &[])?;
         Ok(built)
     }
 
@@ -948,9 +948,20 @@ impl ResolvedDecoder {
             }
             built.graph.model_metadata_props = props.into();
         }
-        package_functions::package_gguf_functions(&mut built.graph)?;
+        finish_graph("decoder", &mut built.graph, &built.decoder.state_groups)?;
         Ok(built)
     }
+}
+
+/// Keyed weights remain unresolved until the session admits them. Validate the
+/// final interface here without opening a second mapping or copying the graph.
+fn finish_graph(
+    name: &str,
+    graph: &mut nxrt_ir::Graph,
+    groups: &[nxrt_metadata::DecoderStateGroup],
+) -> Result<()> {
+    package_functions::package_gguf_functions(graph)?;
+    nxrt_mobius::component::ComponentArtifact::validate_graph(name, graph, groups)
 }
 
 /// Canonical `llama.cpp` `llama_ftype` display label for `general.file_type`.

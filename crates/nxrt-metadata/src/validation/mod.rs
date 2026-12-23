@@ -672,6 +672,18 @@ fn find_speculative_region(
     }
 }
 
+impl WorkflowSpec {
+    /// Components actually invoked, including nested branches and loop setup.
+    /// Additional workflows share the primary registry but have their own state.
+    pub fn invoked_components(&self) -> BTreeSet<String> {
+        let mut invoked = BTreeSet::new();
+        for step in &self.steps {
+            collect_invoked_components(step, &mut invoked);
+        }
+        invoked
+    }
+}
+
 /// Every component invoked anywhere beneath a step.
 fn collect_invoked_components(step: &WorkflowStep, invoked: &mut BTreeSet<String>) {
     match step {

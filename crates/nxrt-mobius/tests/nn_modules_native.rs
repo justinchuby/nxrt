@@ -669,7 +669,7 @@ fn unpacked_parameter_geometry_refuses_before_registration_then_native_retry() {
         .input("input", DataType::Float32, vec![2.into(), 2.into()])
         .unwrap();
     let mut bad = fixture.parameter("up").binding().clone();
-    bad.logical_shape = vec![2, 3]; // Source is [3,2], not a decoded packed matrix.
+    bad.logical_shape = vec![2, 4]; // A row-major view must retain all six original elements.
     let bad = Parameter::new(bad);
     let error = task.ops().parameter(&bad).unwrap_err();
     assert!(

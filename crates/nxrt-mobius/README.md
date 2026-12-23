@@ -15,7 +15,15 @@ keys and have no GGUF field or filename conventions. Original factor banks and
 whole concatenated gate/up matrices retain their source bindings; only selected
 factor roles and actual coefficient consumers become graph initializers.
 
-`state` declares graph-local versions, not runtime storage. Bind a typed input
+A caller composing a `DenseForward` in its own graph uses
+`cache_specs(batch)` to declare each participating layer with `kv_input` or
+`indexed_kv_input`. Pass the resulting `Vec<KvCache>` in `DenseInputs`.
+Bind each returned successor with `kv_output`. Use
+`position_history_input` and `PositionHistory::bind` when the attention
+mask needs actual prior coordinates. A self-contained invocation can start
+with `transient_kv` and has no persistent feedback ports.
+
+`state` declares graph-local versions. The runtime owns storage. Bind a typed input
 and its successor once, then use `finish_component` to retain the feedback
 contract alongside the actual ONNX inputs and outputs. The portable profiles
 include growing and indexed KV, read-only encoder KV, LinearAttention with

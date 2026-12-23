@@ -502,12 +502,10 @@ pub(crate) fn plan_automatic_host_split(
     model_path: Option<&Path>,
 ) -> Result<Option<HeterogeneousPlan>> {
     let regions = discover_host_region_cover(graph, providers, weights, limits, model_path, true)?;
-    if !regions
-        .iter()
-        .any(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
-        || !regions
-            .iter()
-            .any(|region| region.execution == PartitionExecution::Extracted)
+    let primary = providers[0].ep;
+    if !regions.iter().any(|region| {
+        region.ep == primary && matches!(region.execution, PartitionExecution::CompiledHost(_))
+    }) || !regions.iter().any(|region| region.ep != primary)
     {
         return Ok(None);
     }
@@ -2338,6 +2336,15 @@ impl HeterogeneousExecutor {
 
     pub(crate) fn placement_report(&self) -> &str {
         &self.placement_report
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn compiled_host_partition_count(&self) -> usize {
+        self.plan
+            .partitions
+            .iter()
+            .filter(|part| matches!(part.execution, PartitionExecution::CompiledHost(_)))
+            .count()
     }
 
     pub(crate) fn graph(&self) -> &Graph {

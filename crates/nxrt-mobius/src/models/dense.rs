@@ -2494,19 +2494,6 @@ pub(crate) enum CausalAttentionMask<'a> {
     },
 }
 /// Format-independent causal Attention and logical cache outputs.
-pub(crate) fn causal_attention(
-    op: &mut OpBuilder<'_>,
-    query: Value,
-    key: Value,
-    value: Value,
-    cache: KvValues,
-    options: CausalAttentionOptions<'_>,
-) -> Result<(Value, KvValues)> {
-    let (context, cache) =
-        causal_attention_with_cache(op, query, key, value, DenseCache::Tensors(cache), options)?;
-    Ok((context, cache.into_tensors()?))
-}
-
 pub(crate) fn causal_attention_with_state(
     op: &mut OpBuilder<'_>,
     query: Value,
@@ -2515,25 +2502,6 @@ pub(crate) fn causal_attention_with_state(
     cache: &KvCache,
     options: CausalAttentionOptions<'_>,
 ) -> Result<(Value, KvCache)> {
-    let (context, cache) = causal_attention_with_cache(
-        op,
-        query,
-        key,
-        value,
-        DenseCache::Declared(cache.clone()),
-        options,
-    )?;
-    cache.into_declared().map(|next| (context, next))
-}
-
-fn causal_attention_with_cache(
-    op: &mut OpBuilder<'_>,
-    query: Value,
-    key: Value,
-    value: Value,
-    cache: DenseCache,
-    options: CausalAttentionOptions<'_>,
-) -> Result<(Value, DenseCache)> {
     lower_causal_attention(
         op,
         query,
@@ -2553,16 +2521,15 @@ pub(crate) fn causal_attention_with_pending_state(
     cache: &KvCache,
     options: CausalAttentionOptions<'_>,
 ) -> Result<(Value, crate::state::PendingCausalKv)> {
-    let (context, cache) = lower_causal_attention(
+    lower_causal_attention(
         op,
         query,
         key,
         value,
-        DenseCache::Declared(cache.clone()),
+        cache,
         options,
         OpBuilder::kv_causal_attention_pending,
-    )?;
-    cache.into_declared().map(|present| (context, present))
+    )
 }
 
 type CausalKvEmitter<'a, C> = fn(
@@ -2580,10 +2547,10 @@ fn lower_causal_attention<'a, C>(
     query: Value,
     key: Value,
     value: Value,
-    cache: DenseCache,
+    cache: &KvCache,
     options: CausalAttentionOptions<'_>,
     emit: CausalKvEmitter<'a, C>,
-) -> Result<(Value, DenseCache<C>)> {
+) -> Result<(Value, C)> {
     let CausalAttentionOptions {
         query_heads,
         kv_heads,
@@ -2596,7 +2563,7 @@ fn lower_causal_attention<'a, C>(
     let (mask, window, is_causal) = match mask {
         CausalAttentionMask::AppendOrder { mask, window } => (mask.cloned(), window, 1),
         CausalAttentionMask::AppendLinearBias(bias) => (
-            Some(bias.for_appended_keys(op, &query, cache.operands()[0])?),
+            Some(bias.for_appended_keys(op, &query, &cache.operands()[0])?),
             None,
             1,
         ),
@@ -2669,34 +2636,15 @@ fn lower_causal_attention<'a, C>(
         attributes.push(("qk_matmul_output_mode", Attribute::Int(2)));
     }
     let qkv = [&query, &key, &value];
-    let (mut context, cache, scores) = match cache {
-        DenseCache::Declared(past) => {
-            let (context, next, scores) = emit(
-                op,
-                &past,
-                qkv,
-                mask.as_ref(),
-                &attributes,
-                sinks.is_some(),
-                window,
-            )?;
-            (context, DenseCache::Declared(next), scores)
-        }
-        DenseCache::Tensors(past) => {
-            let (context, [key, value], scores) = op.attention_with_past(
-                qkv,
-                [&past.key, &past.value],
-                mask.as_ref(),
-                &attributes,
-                sinks.is_some(),
-            )?;
-            (
-                context,
-                DenseCache::Tensors(KvValues { key, value }),
-                scores,
-            )
-        }
-    };
+    let (mut context, cache, scores) = emit(
+        op,
+        cache,
+        qkv,
+        mask.as_ref(),
+        &attributes,
+        sinks.is_some(),
+        window,
+    )?;
     if let Some(sinks) = sinks {
         let scores = scores.ok_or_else(|| {
             invalid(
@@ -2855,47 +2803,6 @@ impl QueryKeyNormalizer {
         Ok((query, key))
     }
 }
-#[derive(Clone)]
-pub struct KvValues {
-    pub key: Value,
-    pub value: Value,
-}
-enum DenseCache<C = KvCache> {
-    Declared(C),
-    Tensors(KvValues),
-}
-impl<C> DenseCache<C> {
-    fn into_declared(self) -> Result<C> {
-        match self {
-            Self::Declared(next) => Ok(next),
-            Self::Tensors(_) => Err(invalid(
-                "cache participant",
-                "declared KV must return typed feedback from its Attention operation",
-            )),
-        }
-    }
-}
-impl DenseCache {
-    fn operands(&self) -> [&Value; 2] {
-        match self {
-            Self::Declared(cache) => {
-                let [key, value] = cache.operands();
-                [key, value]
-            }
-            Self::Tensors(cache) => [&cache.key, &cache.value],
-        }
-    }
-
-    fn into_tensors(self) -> Result<KvValues> {
-        match self {
-            Self::Tensors(values) => Ok(values),
-            Self::Declared(_) => Err(invalid(
-                "cache participant",
-                "declared KV cannot be returned as an external tensor pair; bind its successor to its original declaration",
-            )),
-        }
-    }
-}
 /// One real graph-owned position-history tensor, never reconstructed from length.
 #[derive(Clone)]
 pub struct PositionHistory(PositionHistoryValue);
@@ -2907,6 +2814,20 @@ enum PositionHistoryValue {
 }
 
 impl PositionHistory {
+    /// Publish the successor of the same graph-local coordinate declaration.
+    pub fn bind(&self, graph: &mut GraphBuilder, successor: &Self) -> Result<()> {
+        let (PositionHistoryValue::Declared(input), PositionHistoryValue::Declared(next)) =
+            (&self.0, &successor.0)
+        else {
+            return Err(invalid(
+                "position history",
+                "only a declared coordinate input and its typed successor can bind feedback; use DenseForward::position_history_input",
+            ));
+        };
+        graph.coordinate_history_output(input, next)
+    }
+
+    /// Use an invocation-local coordinate tensor without publishing feedback.
     pub fn new(op: &OpBuilder<'_>, value: Value) -> Result<Self> {
         Self::validate_type(op, &value)?;
         Ok(Self(PositionHistoryValue::Tensor(value)))
@@ -2942,7 +2863,7 @@ impl PositionHistory {
             }
         }
     }
-    fn validate(&self, op: &OpBuilder<'_>, positions: &Value, caches: &[DenseCache]) -> Result<()> {
+    fn validate(&self, op: &OpBuilder<'_>, positions: &Value, caches: &[KvCache]) -> Result<()> {
         let history = op
             .type_info(self.value())?
             .ok_or_else(|| invalid("position history", "missing declared type"))?;
@@ -2991,38 +2912,26 @@ impl PositionHistory {
 pub struct DenseInputs {
     pub embeddings: Value,
     pub positions: Value,
-    pub caches: Vec<KvValues>,
+    pub caches: Vec<KvCache>,
     pub position_history: Option<PositionHistory>,
 }
 pub struct DenseOutputs {
     pub logits: Value,
     pub hidden: Value,
-    pub caches: Vec<KvValues>,
+    pub caches: Vec<KvCache>,
     pub position_history: Option<PositionHistory>,
-}
-struct ForwardInputs {
-    embeddings: Value,
-    positions: Value,
-    caches: Vec<DenseCache>,
-    position_history: Option<PositionHistory>,
-}
-struct ForwardOutputs {
-    logits: Value,
-    hidden: Value,
-    caches: Vec<DenseCache>,
-    position_history: Option<PositionHistory>,
 }
 struct BlockInputs {
     hidden: Value,
     positions: Value,
-    cache: Option<DenseCache>,
+    cache: Option<KvCache>,
     position_history: Option<Value>,
     attention_mask: Option<Value>,
     fixed_write: Option<Value>,
 }
 struct BlockOutputs {
     hidden: Value,
-    cache: Option<DenseCache>,
+    cache: Option<KvCache>,
 }
 #[derive(Clone)]
 struct RotarySpec {
@@ -3150,7 +3059,7 @@ impl CausalBlock {
         input: BlockInputs,
         rotary: Option<&Rotary>,
         need_branch: bool,
-    ) -> Result<(Option<Value>, Value, DenseCache)> {
+    ) -> Result<(Option<Value>, Value, KvCache)> {
         let normalized = match &self.attention_norm {
             Some(norm) => op.with_scope("input_layernorm", |op| {
                 norm.forward(op, input.hidden.clone())
@@ -3247,9 +3156,6 @@ impl CausalBlock {
                 };
                 let mask = input.attention_mask.as_ref()
                     .ok_or_else(|| invalid("fixed KV", "missing causal mask"))?;
-                let DenseCache::Declared(cache) = cache else {
-                    return Err(invalid("fixed KV", "indexed attention requires declared fixed-capacity state"));
-                };
                 let (context, cache) = geometry.forward_state(
                     op,
                     crate::nn::ProjectionValues { query, key, value },
@@ -3257,14 +3163,14 @@ impl CausalBlock {
                     mask,
                     &cache,
                 )?;
-                (context, DenseCache::Declared(cache))
+                (context, cache)
             } else {
-                causal_attention_with_cache(
+                causal_attention_with_state(
                     op,
                     query,
                     key,
                     value,
-                    cache,
+                    &cache,
                     CausalAttentionOptions {
                         query_heads: self.query_heads,
                         kv_heads: self.kv_heads,
@@ -4066,6 +3972,7 @@ impl DenseDecoder {
     }
 }
 pub struct DenseForward<'a> {
+    capacity: NonZeroUsize,
     decoder: &'a DenseDecoder,
     rotaries: Vec<Option<Rotary>>,
 }
@@ -4099,6 +4006,7 @@ impl DenseDecoder {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(DenseForward {
+            capacity: effective_context,
             decoder: self,
             rotaries,
         })
@@ -4113,6 +4021,33 @@ impl Module for DenseForward<'_> {
 }
 
 impl DenseDecoder {
+    fn validate_attention_inputs(&self, fixed: bool, masked: bool) -> Result<()> {
+        if fixed {
+            let supported = self.supports_attention_mask()
+                && self.cache_layers.iter().all(|&i| {
+                    let AttentionModule::Causal(layer) = &self.blocks[i].attention else {
+                        return false;
+                    };
+                    matches!(layer.mask, ResolvedCausalMask::AppendOrder { window: None })
+                        && layer.width == layer.value_width
+                        && layer.attention_scale.is_none()
+                        && layer.attention_softcap.is_none()
+                });
+            require(
+                "fixed KV",
+                supported && !masked,
+                "requires contiguous unpadded full attention with default scale and equal key/value width. Use the dynamic cache for this graph",
+            )?;
+        }
+        if masked && !self.supports_attention_mask() {
+            return Err(invalid(
+                "attention_mask",
+                "this dense decoder uses position-history or attention-sink attention and does not accept an external attention_mask input",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn is_dense_causal(&self) -> bool {
         !self.blocks.is_empty()
             && self.blocks.iter().all(|block| {
@@ -4148,48 +4083,85 @@ impl DenseDecoder {
 }
 
 impl DenseForward<'_> {
+    /// Declare actual prior coordinates when this mask depends on them.
+    /// Pass the same batch and past symbols as the KV declarations.
+    pub fn position_history_input(
+        &self,
+        graph: &mut GraphBuilder,
+        batch: nxrt_ir::Dim,
+        past: nxrt_ir::Dim,
+    ) -> Result<Option<PositionHistory>> {
+        if !self.decoder.position_history {
+            return Ok(None);
+        }
+        if !matches!(past, nxrt_ir::Dim::Symbolic(_)) {
+            return Err(invalid(
+                "position history",
+                "use the same symbolic past length as the append cache",
+            ));
+        }
+        let history = graph.coordinate_history(batch, past, self.capacity)?;
+        Ok(Some(PositionHistory(PositionHistoryValue::Declared(
+            history,
+        ))))
+    }
+
+    /// Ordered participating source layers and their exact logical KV geometry.
+    pub fn cache_specs(
+        &self,
+        batch: nxrt_ir::Dim,
+    ) -> impl Iterator<Item = Result<(usize, KvSpec)>> + '_ {
+        self.decoder.cache_layers.iter().map(move |&i| {
+            let AttentionModule::Causal(layer) = &self.decoder.blocks[i].attention else {
+                return Err(invalid(
+                    "cache participants",
+                    format!("original source layer {i} is not its validated causal cache owner"),
+                ));
+            };
+            let positive = |size| {
+                NonZeroUsize::new(size).ok_or_else(|| {
+                    invalid(
+                        "cache geometry",
+                        format!("source layer {i} must have positive KV head counts and widths"),
+                    )
+                })
+            };
+            let shape = KvSpec {
+                batch,
+                heads: positive(layer.kv_heads)?,
+                key_width: positive(layer.width)?,
+                value_width: positive(layer.value_width)?,
+                capacity: self.capacity,
+            };
+            Ok((i, shape))
+        })
+    }
+
     fn forward_with_logits_indices(
         &self,
         op: &mut OpBuilder<'_>,
         input: DenseInputs,
         logits_indices: Option<&Value>,
     ) -> Result<DenseOutputs> {
-        let output = self.forward_with_inputs(
-            op,
-            ForwardInputs {
-                embeddings: input.embeddings,
-                positions: input.positions,
-                caches: input.caches.into_iter().map(DenseCache::Tensors).collect(),
-                position_history: input.position_history,
-            },
-            logits_indices,
-            None,
-            None,
-            None,
-        )?;
-        Ok(DenseOutputs {
-            logits: output.logits,
-            hidden: output.hidden,
-            caches: output
-                .caches
-                .into_iter()
-                .map(DenseCache::into_tensors)
-                .collect::<Result<_>>()?,
-            position_history: output.position_history,
-        })
+        self.forward_with_inputs(op, input, logits_indices, None, None)
     }
 
     fn forward_with_inputs(
         &self,
         op: &mut OpBuilder<'_>,
-        input: ForwardInputs,
+        input: DenseInputs,
         logits_indices: Option<&Value>,
         attention_mask: Option<&Value>,
-        fixed_capacity: Option<usize>,
         mut residuals: Option<&mut Vec<Value>>,
-    ) -> Result<ForwardOutputs> {
+    ) -> Result<DenseOutputs> {
         let decoder = self.decoder;
-        let embedding_dtype=op.type_info(&input.embeddings)?.ok_or_else(||invalid("embedding dtype","dense computation requires declared Float32 embeddings before graph construction"))?.dtype;
+        let embeddings = op.type_info(&input.embeddings)?.ok_or_else(|| {
+            invalid(
+                "embedding dtype",
+                "dense computation requires declared Float32 embeddings before graph construction",
+            )
+        })?;
+        let embedding_dtype = embeddings.dtype;
         if embedding_dtype != DataType::Float32 {
             return Err(invalid(
                 "embedding dtype",
@@ -4200,9 +4172,6 @@ impl DenseForward<'_> {
         }
         let positions = op.type_info(&input.positions)?;
         if decoder.rotary_sections.is_some() {
-            let embeddings = op
-                .type_info(&input.embeddings)?
-                .expect("checked embedding type");
             require(
                 "MRoPE position_ids",
                 embeddings.rank() == 3
@@ -4220,11 +4189,6 @@ impl DenseForward<'_> {
         {
             position.validate_ids(op, &input.positions)?;
         }
-        for cache in &input.caches {
-            for value in cache.operands() {
-                op.type_info(value)?;
-            }
-        }
         require(
             "cache participants",
             input.caches.len() == decoder.cache_layers.len(),
@@ -4234,24 +4198,57 @@ impl DenseForward<'_> {
                 decoder.cache_layers
             ),
         )?;
+        let batch = embeddings
+            .shape
+            .first()
+            .and_then(|dim| {
+                dim.as_symbol().map(nxrt_ir::Dim::Symbolic).or_else(|| {
+                    usize::try_from(dim.as_const()?)
+                        .ok()
+                        .map(nxrt_ir::Dim::Static)
+                })
+            })
+            .ok_or_else(|| invalid("embeddings", "supply a batched embedding tensor"))?;
+        let mut indexed = None;
+        for (cache, spec) in input.caches.iter().zip(self.cache_specs(batch)) {
+            let (layer, spec) = spec?;
+            let fixed = cache.check_dense_layer(op, layer, spec)?;
+            if indexed
+                .replace(fixed)
+                .is_some_and(|previous| previous != fixed)
+            {
+                return Err(invalid(
+                    "cache participants",
+                    "use a consistent indexed or append policy across this dense forward",
+                ));
+            }
+        }
+        let fixed = indexed.unwrap_or(false);
+        decoder.validate_attention_inputs(fixed, attention_mask.is_some())?;
+        if fixed {
+            require(
+                "fixed KV positions",
+                embeddings.rank() == 3
+                    && positions.is_some_and(|p| {
+                        p.dtype == DataType::Int64 && p.shape[..] == embeddings.shape[..2]
+                    }),
+                "supply INT64 [batch, tokens] positions matching the embeddings for contiguous indexed KV writes",
+            )?;
+        }
+        let fixed_capacity = fixed.then_some(self.capacity.get());
         match (decoder.position_history, &input.position_history) {
             (true, Some(history)) => {
                 history.validate(op, &input.positions, &input.caches)?;
-                let embedding = op
-                    .type_info(&input.embeddings)?
-                    .expect("embedding type already checked");
-                let positions = op
-                    .type_info(&input.positions)?
-                    .expect("position type checked above");
-                if embedding.rank() != 3
-                    || embedding.shape[0] != positions.shape[0]
-                    || embedding.shape[1] != positions.shape[1]
+                let positions = positions.expect("position type checked above");
+                if embeddings.rank() != 3
+                    || embeddings.shape[0] != positions.shape[0]
+                    || embeddings.shape[1] != positions.shape[1]
                 {
                     return Err(invalid(
                         "position coordinates",
                         format!(
                             "embedding {:?} and positions {:?} must share actual batch/tokens extents or symbols",
-                            embedding.shape, positions.shape
+                            embeddings.shape, positions.shape
                         ),
                     ));
                 }
@@ -4377,7 +4374,7 @@ impl DenseForward<'_> {
                 None => Ok(logits),
             }
         })?;
-        Ok(ForwardOutputs {
+        Ok(DenseOutputs {
             logits,
             hidden,
             caches,
@@ -4468,29 +4465,7 @@ impl CausalLMTask {
                 "supply strictly increasing block-input indices after the embedding stage for a dynamic append-order causal decoder",
             )?;
         }
-        if fixed {
-            let supported = module.supports_attention_mask()
-                && module.cache_layers.iter().all(|&i| {
-                    let AttentionModule::Causal(layer) = &module.blocks[i].attention else {
-                        return false;
-                    };
-                    matches!(layer.mask, ResolvedCausalMask::AppendOrder { window: None })
-                        && layer.width == layer.value_width
-                        && layer.attention_scale.is_none()
-                        && layer.attention_softcap.is_none()
-                });
-            require(
-                "fixed KV",
-                supported && attention_mask_input.is_none(),
-                "requires contiguous unpadded full attention with default scale and equal key/value width. Use the dynamic cache for this graph",
-            )?;
-        }
-        if attention_mask_input.is_some() && !module.supports_attention_mask() {
-            return Err(invalid(
-                "attention_mask",
-                "this dense decoder uses position-history or attention-sink attention and does not accept an external attention_mask input",
-            ));
-        }
+        module.validate_attention_inputs(fixed, attention_mask_input.is_some())?;
         let capacity =
             std::num::NonZeroUsize::new(self.options.effective_context(module.max_sequence_length))
                 .ok_or_else(|| invalid("task context", "effective capacity must be positive"))?;
@@ -4565,62 +4540,31 @@ impl CausalLMTask {
         } else {
             None
         };
-        let (position_history, history_state) = if module.position_history {
-            let state = graph.coordinate_history(batch, past, capacity)?;
-            (
-                Some(PositionHistory(PositionHistoryValue::Declared(
-                    state.clone(),
-                ))),
-                Some(state),
-            )
-        } else {
-            (None, None)
-        };
+        let history_state = lowered.position_history_input(&mut graph, batch, past)?;
         let mut caches = Vec::new();
         let mut cache_states = Vec::new();
-        for &i in &module.cache_layers {
-            let AttentionModule::Causal(layer) = &module.blocks[i].attention else {
-                return Err(invalid(
-                    "cache participants",
-                    format!("original source layer {i} is not its validated causal cache owner"),
-                ));
-            };
-            let positive = |size| {
-                NonZeroUsize::new(size).ok_or_else(|| {
-                    invalid(
-                        "cache geometry",
-                        format!("source layer {i} must have positive KV head counts and widths"),
-                    )
-                })
-            };
-            let shape = KvSpec {
-                batch,
-                heads: positive(layer.kv_heads)?,
-                key_width: positive(layer.width)?,
-                value_width: positive(layer.value_width)?,
-                capacity,
-            };
+        for spec in lowered.cache_specs(batch) {
+            let (i, shape) = spec?;
             let name = format!("decoder_kv.{i}");
             let cache = if fixed {
                 graph.indexed_kv_input(&name, i, shape, nxrt_metadata::StateAliasing::Permitted)?
             } else {
                 graph.decoder_kv_input(&name, i, shape, past, bounded_append)?
             };
-            caches.push(DenseCache::Declared(cache.clone()));
+            caches.push(cache.clone());
             cache_states.push(cache);
         }
         let mut residuals = Vec::new();
         let result = lowered.forward_with_inputs(
             &mut graph.ops(),
-            ForwardInputs {
+            DenseInputs {
                 embeddings: input,
                 positions,
                 caches,
-                position_history,
+                position_history: history_state.clone(),
             },
             logits_indices.as_ref(),
             attention_mask.as_ref(),
-            fixed.then_some(capacity.get()),
             (fixed || !tap_layers.is_empty()).then_some(&mut residuals),
         )?;
         if !tap_layers.is_empty() {
@@ -4652,26 +4596,16 @@ impl CausalLMTask {
             ));
         }
         for (state, cache) in cache_states.iter().zip(result.caches) {
-            match cache {
-                DenseCache::Declared(next) => graph.kv_output(state, &next)?,
-                DenseCache::Tensors(_) => {
-                    return Err(invalid(
-                        "cache participants",
-                        "declared KV must return the typed successor from its actual append or indexed update",
-                    ));
-                }
-            }
+            graph.kv_output(state, &cache)?;
         }
         if let Some(state) = &history_state {
-            let Some(PositionHistory(PositionHistoryValue::Declared(next))) =
-                result.position_history
-            else {
-                return Err(invalid(
+            let next = result.position_history.ok_or_else(|| {
+                invalid(
                     "position history",
-                    "position-ordered task must return the typed successor from its actual coordinate append",
-                ));
-            };
-            graph.coordinate_history_output(state, &next)?;
+                    "position-ordered forward must return its typed coordinate successor",
+                )
+            })?;
+            state.bind(&mut graph, &next)?;
         }
         let (graph, groups) = graph.finish_component()?.into_parts();
         let mut groups = groups.into_iter();
@@ -4798,7 +4732,7 @@ impl CausalLMTask {
                 &[1, layer.kv_heads as i64, 0, layer.value_width as i64],
                 DataType::Float32,
             )?;
-            caches.push(KvValues { key, value });
+            caches.push(op.transient_kv(key, value)?);
         }
         let embeddings = op.with_scope("model/embed_tokens", |op| {
             crate::models::embedding::TokenEmbedding::new(module.input_embedding.clone())?
@@ -5076,6 +5010,52 @@ mod tests {
         assert!(
             task.build_profile_with_taps(&module, limits, None, None, false, &[2, 1])
                 .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_attention_checks_positions_before_emitting_nodes() -> Result<()> {
+        let module = DenseDecoder::new(resolve(definition(), 4, 64)?, 4096)?;
+        let lowered = module.lower(NonZeroUsize::new(64).unwrap())?;
+        let mut graph = GraphBuilder::new(Limits {
+            max_nodes: 1024,
+            max_inline_bytes: 4096,
+        });
+        let tokens = graph.symbol("tokens")?;
+        let embeddings = graph.input(
+            "embeddings",
+            DataType::Float32,
+            vec![1.into(), tokens, 16.into()],
+        )?;
+        let wrong = graph.input("wrong", DataType::Int64, vec![1.into(), 1.into()])?;
+        let correct = graph.input("positions", DataType::Int64, vec![1.into(), tokens])?;
+        let (layer, spec) = lowered.cache_specs(1.into()).next().unwrap()?;
+        let cache =
+            graph.indexed_kv_input("self", layer, spec, nxrt_metadata::StateAliasing::Permitted)?;
+        let inputs = |positions| DenseInputs {
+            embeddings: embeddings.clone(),
+            positions,
+            caches: vec![cache.clone()],
+            position_history: None,
+        };
+        let error = lowered
+            .forward(&mut graph.ops(), inputs(wrong))
+            .err()
+            .expect("mismatched token dimension");
+        assert!(error.to_string().contains("fixed KV positions"), "{error}");
+        let result = lowered.forward(&mut graph.ops(), inputs(correct))?;
+        graph.output("logits", &result.logits)?;
+        graph.kv_output(&cache, &result.caches[0])?;
+        let artifact = graph.finish_component()?;
+        assert_eq!(
+            artifact
+                .graph()
+                .nodes()
+                .iter()
+                .filter(|(_, n)| n.op_type == "TensorScatter")
+                .count(),
+            2
         );
         Ok(())
     }

@@ -14,7 +14,7 @@ use crate::{
     CONFIG, ImportOptions, open_checkpoint_weights, read_checkpoint_metadata, registry, resolver,
 };
 use anyhow::{Context, Result, ensure};
-use nxrt_loader::{AdmittedSafeTensors, WeightStore, bind_graph_keyed_weights};
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::encoder::{
     BuiltEncoderModel, EncoderDefinition, EncoderPositions, EncoderRequestPorts, NonCausalEncoder,
@@ -208,13 +208,12 @@ fn import_encoder_task(
             options.graph_limits,
         )
         .context("build the encoder task; verify original tensor roles and geometry")?;
-    let (graph, weights) = bind_graph_keyed_weights(
-        model.graph,
-        &source.keyed_files(),
-        Some(admission),
-        &Default::default(),
-    )
-    .context("bind encoder initializers to the original SafeTensors mappings")?;
-    model.graph = graph;
+    let (graph, weights) = crate::bind_component(
+        "encoder",
+        crate::ComponentArtifact::from_graph(model.graph),
+        &source,
+        admission,
+    )?;
+    model.graph = graph.into_parts().0;
     Ok(ImportedEncoderCheckpoint { model, weights })
 }

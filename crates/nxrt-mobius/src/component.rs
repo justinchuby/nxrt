@@ -73,7 +73,48 @@ impl ComponentArtifact {
 
     /// Adopt a final graph from a frontend that owns its source declarations.
     pub fn from_graph(graph: Graph) -> Self {
-        Self::new(graph, Vec::new(), BTreeMap::new(), Default::default())
+        Self::from_parts(graph, Vec::new())
+    }
+
+    /// Reattach a frontend's authored groups after keyed weight binding.
+    /// ModelAssembly checks them against the final graph before publication.
+    pub fn from_parts(graph: Graph, groups: Vec<DecoderStateGroup>) -> Self {
+        Self::new(graph, groups, BTreeMap::new(), Default::default())
+    }
+
+    /// Bind keyed sources in place in the construction pipeline. The loader
+    /// consumes the graph and returns its immutable owner. Preserve parameter,
+    /// role and feedback identities for the final ModelAssembly checks.
+    pub fn bind_weights<W, E>(
+        self,
+        bind: impl FnOnce(Graph) -> std::result::Result<(Graph, std::sync::Arc<W>), E>,
+    ) -> std::result::Result<(Self, std::sync::Arc<W>), E>
+    where
+        E: From<MobiusError>,
+    {
+        self.map_preserving_interface("weight binding", bind)
+    }
+
+    fn map_preserving_interface<T, E>(
+        mut self,
+        operation: &str,
+        transform: impl FnOnce(Graph) -> std::result::Result<(Graph, T), E>,
+    ) -> std::result::Result<(Self, T), E>
+    where
+        E: From<MobiusError>,
+    {
+        let interface = self.graph_info()?;
+        let inputs = self.graph.inputs().to_vec();
+        let outputs = self.graph.outputs().to_vec();
+        let (graph, result) = transform(self.graph)?;
+        self.graph = graph;
+        if self.graph.inputs() != inputs
+            || self.graph.outputs() != outputs
+            || self.graph_info()? != interface
+        {
+            return Err(invalid(format_args!("{operation} changed public port identity; preserve named public ports or supply an explicit graph remap")).into());
+        }
+        Ok((self, result))
     }
 
     pub fn graph(&self) -> &Graph {
@@ -88,27 +129,18 @@ impl ComponentArtifact {
     /// The candidate is consumed on failure, so no partly rewritten component
     /// can escape. To change port IDs or names, use `rebind_graph` instead.
     pub fn lower_preserving_interface<E>(
-        mut self,
+        self,
         lower: impl FnOnce(&mut Graph) -> std::result::Result<(), E>,
     ) -> std::result::Result<Self, E>
     where
         E: From<MobiusError>,
     {
-        let interface = self.graph_info()?;
-        let inputs = self.graph.inputs().to_vec();
-        let outputs = self.graph.outputs().to_vec();
-        lower(&mut self.graph)?;
-        if self.graph.inputs() != inputs
-            || self.graph.outputs() != outputs
-            || self.graph_info()? != interface
-        {
-            return Err(invalid(
-                "lowering changed public port identity; supply an explicit graph remap",
-            )
-            .into());
-        }
-        self.validate_local_contract("lowered component")?;
-        Ok(self)
+        let (component, ()) = self.map_preserving_interface("lowering", |mut graph| {
+            lower(&mut graph)?;
+            Ok::<_, E>((graph, ()))
+        })?;
+        component.validate_local_contract("lowered component")?;
+        Ok(component)
     }
 
     /// Replace the graph after a rewrite. Every public value and parameter
@@ -160,7 +192,7 @@ impl ComponentArtifact {
             ));
         }
         let renamed = |name: &str, old: &[ValueId]| -> Result<String> {
-            let id = self.named_port(name, old)?;
+            let id = Self::named_port(&self.graph, name, old)?;
             graph
                 .try_value(remap[&id])
                 .and_then(|v| v.name.clone())
@@ -275,16 +307,7 @@ impl ComponentArtifact {
     }
 
     pub(crate) fn validate_local_contract(&self, name: &str) -> Result<()> {
-        self.graph.validate().map_err(|errors| {
-            invalid(format_args!(
-                "{name:?} graph failed validation: {}",
-                errors
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ))
-        })?;
+        Self::validate_graph(name, &self.graph, &self.state_groups)?;
         for (&value, parameter) in &self.parameters {
             let weight = self.graph.initializer(value).ok_or_else(|| {
                 invalid(format_args!(
@@ -304,10 +327,30 @@ impl ComponentArtifact {
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// Check graph structure and feedback at the unresolved, keyed-weight boundary.
+    /// Binding and admission still require a retained owner at assembly time.
+    pub fn validate_graph(
+        name: &str,
+        graph: &Graph,
+        state_groups: &[DecoderStateGroup],
+    ) -> Result<()> {
+        graph.validate().map_err(|errors| {
+            invalid(format_args!(
+                "{name:?} graph failed validation: {}",
+                errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ))
+        })?;
         let mut groups = BTreeSet::new();
         let mut inputs = BTreeSet::new();
         let mut outputs = BTreeSet::new();
-        for group in &self.state_groups {
+        for group in state_groups {
             if !groups.insert(&group.name) {
                 return Err(invalid(format_args!(
                     "{name:?} duplicates state group {:?}",
@@ -315,21 +358,21 @@ impl ComponentArtifact {
                 )));
             }
             for port in &group.ports {
-                let input = self.named_port(&port.input, self.graph.inputs())?;
-                let output = self.named_port(&port.output, self.graph.outputs())?;
+                let input = Self::named_port(graph, &port.input, graph.inputs())?;
+                let output = Self::named_port(graph, &port.output, graph.outputs())?;
                 if !inputs.insert(input) || !outputs.insert(output) || input == output {
                     return Err(invalid(format_args!(
                         "{name:?} state group {:?} repeats feedback input {:?} or successor {:?}",
                         group.name, port.input, port.output
                     )));
                 }
-                check_tensor(&self.graph, input, &port.contract, &port.input, None)?;
+                check_tensor(graph, input, &port.contract, &port.input, None)?;
                 let growing = match &port.recurrence {
                     ShapeRecurrence::Growing { axis, .. }
                     | ShapeRecurrence::Bounded { axis, .. } => Some(*axis),
                     _ => None,
                 };
-                check_tensor(&self.graph, output, &port.contract, &port.output, growing)?;
+                check_tensor(graph, output, &port.contract, &port.output, growing)?;
                 if growing.is_some_and(|axis| axis >= port.contract.shape.len())
                     || port
                         .batch_axis
@@ -345,7 +388,7 @@ impl ComponentArtifact {
         Ok(())
     }
 
-    pub(crate) fn reconcile_workflow(&self, name: &str, workflow: &WorkflowSpec) -> Result<()> {
+    pub(crate) fn reconcile_roles(&self, name: &str, workflow: &WorkflowSpec) -> Result<()> {
         let declaration = workflow
             .components
             .get(name)
@@ -367,6 +410,10 @@ impl ComponentArtifact {
                 )));
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn reconcile_state(&self, name: &str, workflow: &WorkflowSpec) -> Result<()> {
         for authored in &self.state_groups {
             let published = workflow
                 .serving
@@ -379,13 +426,15 @@ impl ComponentArtifact {
                     ))
                 })?;
             if published.kind != authored.kind
+                || published.properties != authored.properties
+                || published.quantization != authored.quantization
                 || published.aliasing != authored.aliasing
                 || published.sequence_axis != authored.sequence_axis
                 || published.layout != authored.layout
                 || published.update != authored.update
             {
                 return Err(invalid(format_args!(
-                    "{name:?} state group {:?} disagrees with workflow kind, layout, axis, aliasing or update",
+                    "{name:?} state group {:?} disagrees with workflow kind, properties, quantization, layout, axis, aliasing or update",
                     authored.name
                 )));
             }
@@ -465,11 +514,11 @@ impl ComponentArtifact {
         Ok(())
     }
 
-    fn named_port(&self, name: &str, ports: &[ValueId]) -> Result<ValueId> {
+    fn named_port(graph: &Graph, name: &str, ports: &[ValueId]) -> Result<ValueId> {
         ports
             .iter()
             .copied()
-            .find(|&id| self.graph.try_value(id).and_then(|v| v.name.as_deref()) == Some(name))
+            .find(|&id| graph.try_value(id).and_then(|v| v.name.as_deref()) == Some(name))
             .ok_or_else(|| {
                 invalid(format_args!(
                     "declared port {name:?} is absent from the final graph"
