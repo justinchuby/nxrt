@@ -672,7 +672,13 @@ pub(super) fn op(
         }
         ("Elu", [x]) if only(&["alpha"]) => b.elu(x, parameter("alpha", 1.)?),
         ("LeakyRelu", [x]) if only(&["alpha"]) => b.leaky_relu(x, parameter("alpha", 0.01)?),
-        ("Softplus", [x]) if only(&[]) => b.softplus(x),
+        ("Softplus", [x]) if only(&[]) => {
+            // Keep exp inside native FP16 softplus below overflow.
+            let positive = b.relu(x).map_err(error)?;
+            let negative = b.subtraction(x, &positive).map_err(error)?;
+            let tail = b.subtraction(&negative, &positive).map_err(error)?;
+            b.addition(&positive, &b.softplus(&tail).map_err(error)?)
+        }
         ("Softsign", [x]) if only(&[]) => b.softsign(x),
         ("GlobalAveragePool" | "GlobalMaxPool", [x])
             if only(&[]) && (3..=4).contains(&x.shape().len()) =>

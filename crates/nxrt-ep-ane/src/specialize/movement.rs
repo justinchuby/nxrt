@@ -157,6 +157,20 @@ impl Compiler<'_> {
 
 /// Fold an immutable bias table at compilation. MIL only accepts dynamic
 /// UInt16 gather indices, so embed the selected values in the program.
+pub(super) fn reverse_axis(g: &Graph, n: &Node) -> Result<Option<usize>> {
+    let indices = constant(g, input(n, 1)?, DataType::Int64)?;
+    let [len] = indices.dims[..] else {
+        return Ok(None);
+    };
+    let shape = dims(g, input(n, 0)?)?;
+    let axis = axis(n, shape.len())?;
+    let reversed = len == shape[axis]
+        && indices.data.chunks_exact(8).enumerate().all(|(i, bytes)| {
+            i64::from_le_bytes(bytes.try_into().unwrap()) == (len - 1 - i) as i64
+        });
+    Ok(reversed.then_some(axis))
+}
+
 pub(super) fn gather(g: &Graph, b: &Builder, n: &Node) -> Result<Tensor> {
     let data = input(n, 0)?;
     let [rows, width] = dims(g, data)?[..] else {

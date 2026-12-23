@@ -2119,3 +2119,188 @@ fn native_rotary_and_grouped_attention_match_reference() {
         }
     }
 }
+
+fn recurrence(seq: usize, mode: &str) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let f = DataType::Float32;
+    let mut inputs = Vec::new();
+    for (i, shape) in [
+        vec![1, seq, 32],
+        vec![1, seq, 32],
+        vec![1, seq, 16],
+        vec![1, 2, 16, 8],
+        vec![1, seq, 2],
+        vec![1, seq, 2],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if (i == 4 && !mode.contains("gated")) || (i == 5 && !mode.contains("delta")) {
+            inputs.push(None);
+            continue;
+        }
+        let v = g.create_value(f, static_shape(shape));
+        g.add_input(v);
+        inputs.push(Some(v));
+    }
+    let y = g.create_value(f, static_shape([1, seq, 16]));
+    let state = g.create_value(f, static_shape([1, 2, 16, 8]));
+    let mut n = Node::new(NodeId(0), "LinearAttention", inputs, vec![y, state]);
+    for key in ["q_num_heads", "kv_num_heads"] {
+        n.attributes.insert(key.into(), Attribute::Int(2));
+    }
+    n.attributes.insert(
+        "update_rule".into(),
+        Attribute::String(mode.as_bytes().to_vec()),
+    );
+    g.insert_node(n);
+    g.set_outputs(vec![y, state]);
+    g
+}
+
+#[test]
+fn recurrence_checks_shapes_and_gates() {
+    for mode in ["linear", "gated", "delta", "gated_delta"] {
+        for seq in [1, 32, 65] {
+            let mut g = recurrence(seq, mode);
+            let p = plan(&g).unwrap();
+            assert_eq!(p.outputs[0].shape(), [1, seq, 16]);
+            assert_eq!(p.outputs[1].shape(), [1, 2, 16, 8]);
+            g.node_mut(NodeId(0)).attributes_mut().insert(
+                "update_rule".into(),
+                Attribute::String(if mode == "linear" {
+                    b"delta".to_vec()
+                } else {
+                    b"linear".to_vec()
+                }),
+            );
+            assert!(plan(&g).is_err());
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_recurrence_matches_token_updates() {
+    for (mode, seq) in [
+        ("gated_delta", 69),
+        ("linear", 32),
+        ("gated", 33),
+        ("delta", 17),
+        ("delta", 64),
+        ("gated_delta", 1),
+    ] {
+        let g = recurrence(seq, mode);
+        let sample = |n: usize, salt: usize| {
+            (0..n)
+                .map(|i| (((i * 17 + salt * 3 + i / 7) % 37) as f32 - 18.) / 64.)
+                .collect::<Vec<_>>()
+        };
+        let q = sample(seq * 32, 1);
+        // Repeated unit keys make a power-series triangular solve overflow in FP16.
+        let k = if seq == 64 {
+            vec![0.25; seq * 32]
+        } else {
+            sample(seq * 32, 2)
+        };
+        let v = sample(seq * 16, 3);
+        let past = sample(256, 4);
+        let mut inputs = vec![&q[..], &k[..], &v[..], &past[..]];
+        let decay: Vec<_> = (0..seq * 2).map(|i| -((i % 5) as f32) / 32.).collect();
+        let beta: Vec<_> = (0..seq * 2)
+            .map(|i| {
+                if seq == 64 {
+                    1.
+                } else {
+                    (i % 7 + 1) as f32 / 8.
+                }
+            })
+            .collect();
+        if mode.contains("gated") {
+            inputs.push(&decay);
+        }
+        if mode.contains("delta") {
+            inputs.push(&beta);
+        }
+        let actual = run_native(g, &inputs);
+        let mut state = past;
+        let mut y = vec![0f32; seq * 16];
+        for t in 0..seq * 2 {
+            let s = &mut state[(t % 2) * 128..][..128];
+            if mode.contains("gated") {
+                for z in s.iter_mut() {
+                    *z *= decay[t].exp();
+                }
+            }
+            for j in 0..8 {
+                let mut u = v[t * 8 + j];
+                if mode.contains("delta") {
+                    for i in 0..16 {
+                        u -= s[i * 8 + j] * k[t * 16 + i];
+                    }
+                    u *= beta[t];
+                }
+                for i in 0..16 {
+                    s[i * 8 + j] += k[t * 16 + i] * u;
+                    y[t * 8 + j] += q[t * 16 + i] * s[i * 8 + j] * 0.25;
+                }
+            }
+        }
+        for (idx, expected) in [y, state].iter().enumerate() {
+            let max = expected
+                .iter()
+                .zip(&actual[idx])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                actual[idx].iter().all(|x| x.is_finite()) && max < 0.001,
+                "{mode} {seq} output {idx} max {max}"
+            );
+        }
+    }
+}
+
+#[test]
+fn recurrence_optional_state_and_invalid_heads() {
+    let mut g = recurrence(17, "gated_delta");
+    g.replace_input(NodeId(0), 3, None);
+    g.remove_input(3);
+    g.set_outputs(vec![g.outputs()[0]]);
+    assert!(plan(&g).is_ok());
+    g.node_mut(NodeId(0))
+        .attributes_mut()
+        .insert("q_num_heads".into(), Attribute::Int(4));
+    assert!(plan(&g).is_err());
+}
+
+fn reverse_softplus(indices: &[i64]) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 4]));
+    g.add_input(x);
+    let idx = weight(&mut g, DataType::Int64, &[4], indices);
+    let y = op(
+        &mut g,
+        "Gather",
+        &[x, idx],
+        &[1, 4],
+        &[("axis", Attribute::Int(-1))],
+    );
+    let z = op(&mut g, "Softplus", &[y], &[1, 4], &[]);
+    g.set_outputs(vec![z]);
+    g
+}
+#[test]
+fn reverse_requires_full_permutation() {
+    assert!(plan(&reverse_softplus(&[3, 2, 1, 0])).is_ok());
+    assert!(plan(&reverse_softplus(&[3, 2, 1, 1])).is_err());
+}
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_reverse_softplus() {
+    let out = run_native(reverse_softplus(&[3, 2, 1, 0]), &[&[-12., 0., 2., 13.]]);
+    for (x, y) in [13f32, 2., 0., -12.].into_iter().zip(&out[0]) {
+        assert!((x.exp().ln_1p() - y).abs() < 0.003);
+    }
+}

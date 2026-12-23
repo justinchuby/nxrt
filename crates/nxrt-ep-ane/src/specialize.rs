@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 mod fourier;
 pub(super) use fourier::Fourier;
+mod linear_attention;
 mod movement;
 mod projection;
 mod regions;
@@ -207,6 +208,19 @@ impl Compiler<'_> {
     fn node(&mut self, n: &Node, out: ValueId) -> Result<Tensor> {
         let g = self.g;
         let id = input(n, 0)?;
+        if n.op_type == "CastLike"
+            && n.inputs().len() == 2
+            && n.attributes.is_empty()
+            && g.value(input(n, 1)?).dtype() == DataType::Float32
+            && g.value(out).dtype() == DataType::Float32
+        {
+            if g.value(id).dtype() == DataType::Float32 {
+                return self.value(id);
+            }
+            if matches!(g.value(id).dtype(), DataType::BFloat16 | DataType::Float16) {
+                return projection::projection_constant(g, &self.b, id, &dims(g, id)?, false);
+            }
+        }
         if n.op_type == "Cast"
             && casts_to_fp32(n)
             && g.is_constant_initializer(id)
@@ -215,14 +229,19 @@ impl Compiler<'_> {
             let shape = dims(g, id)?;
             return projection::projection_constant(g, &self.b, id, &shape, false);
         }
-        if n.op_type == "Attention" && n.inputs().len() == 3 {
+        if (n.op_type == "Attention" && n.inputs().len() == 3)
+            || (n.op_type == "Add"
+                && matches!(g.value(out).dtype(), DataType::Float16 | DataType::BFloat16))
+        {
             let dtype = g.value(out).dtype();
 
             for v in n.input_values() {
                 if g.value(v).dtype() != dtype {
-                    return Err(
-                        "Attention requires matching query, key, value and output types".into(),
-                    );
+                    return Err(format!(
+                        "{} requires matching operand and output types",
+                        n.op_type
+                    )
+                    .into());
                 }
                 if matches!(dtype, DataType::Float16 | DataType::BFloat16)
                     && !self.values.contains_key(&v)
@@ -237,6 +256,13 @@ impl Compiler<'_> {
             && n.attributes.keys().all(|k| k == "axis")
             && !dims(g, input(n, 1)?)?.is_empty()
         {
+            if let Some(axis) = movement::reverse_axis(g, n)? {
+                let x = self.value(id)?;
+                if x.shape() != dims(g, id)? {
+                    return Err("reverse Gather requires untiled input".into());
+                }
+                return Ok(self.b.reverse(&x, &[axis as i64])?);
+            }
             return movement::gather(g, &self.b, n);
         }
         if n.op_type == "Transpose"
@@ -378,7 +404,8 @@ impl Compiler<'_> {
                 let source = dims(g, id)?;
                 if requested.contains(&0)
                     || dims(g, input(n, 1)?)? != [requested.len()]
-                    || source != x.shape()
+                    || (source != x.shape()
+                        && !(op == "Expand" && source.is_empty() && x.shape() == [1]))
                 {
                     return Err(format!(
                         "{op} requires positive static vector metadata and an untiled input"
@@ -465,6 +492,24 @@ impl Compiler<'_> {
             "Sigmoid" if n.attributes.is_empty() && n.inputs().len() == 1 => logistic(b, &x),
             "Neg" => Ok(b.multiplication(&x, &scalar(b, -1.)?)?),
             "Exp" => Ok(b.exponent(&x)?),
+            "ReduceSumSquare"
+                if n.inputs().len() == 2
+                    && g.effective_opset(n).is_some_and(|v| v >= 18)
+                    && n.attributes
+                        .iter()
+                        .all(|(k, v)| k == "keepdims" && v.as_int() == Some(1))
+                    && x.shape() == dims(g, id)? =>
+            {
+                let axes = param(1)?;
+                if x.shape().is_empty()
+                    || dims(g, input(n, 1)?)? != [1]
+                    || nxrt_ir::try_resolve_axis(axes[0], x.shape().len())
+                        != Some(x.shape().len() - 1)
+                {
+                    return Err("expected last-axis ReduceSumSquare".into());
+                }
+                Ok(b.reduction_sum_square(&x, &[-1])?)
+            }
             "ReduceMin" | "ReduceMax" | "ReduceMean" | "ReduceSum" => {
                 let mut axes = param(1)?;
                 if x.shape() != dims(g, id)?
@@ -512,7 +557,10 @@ fn projection_result(g: &Graph, n: &Node, v: ValueId) -> bool {
     matches!(dtype, DataType::Float16 | DataType::BFloat16)
         && !g.value(v).is_graph_output()
         && (n.op_type == "Gemm"
-            || matches!(n.op_type.as_str(), "CausalConvWithState" | "Attention")
+            || matches!(
+                n.op_type.as_str(),
+                "CausalConvWithState" | "Attention" | "Add"
+            )
             || (n.op_type == "Transpose"
                 && n.input_values()
                     .next()
@@ -525,6 +573,9 @@ fn projection_result(g: &Graph, n: &Node, v: ValueId) -> bool {
         && g.uses(v).iter().all(|&(id, slot)| {
             let next = g.node(id);
             (next.op_type == "Attention" && slot < 3)
+                || (next.op_type == "Add"
+                    && slot < 2
+                    && next.input_values().all(|v| g.value(v).dtype() == dtype))
                 || slot == 0
                     && (matches!(
                         next.op_type.as_str(),
@@ -611,7 +662,7 @@ fn build(g: &Graph) -> Result<lower::Plan> {
             })
             || (!matches!(
                 n.op_type.as_str(),
-                "Resize" | "Slice" | "Clip" | "CausalConvWithState"
+                "Resize" | "Slice" | "Clip" | "CausalConvWithState" | "LinearAttention"
             ) && n.inputs().iter().any(Option::is_none))
         {
             return Err(format!(
@@ -619,7 +670,10 @@ fn build(g: &Graph) -> Result<lower::Plan> {
             )
             .into());
         }
-        if matches!(n.op_type.as_str(), "Split" | "CausalConvWithState") {
+        if matches!(
+            n.op_type.as_str(),
+            "Split" | "CausalConvWithState" | "LinearAttention"
+        ) {
             // Packed head fusion may have bypassed every output.
             if n.outputs().iter().flatten().any(|v| live.contains(v)) {
                 live.extend(n.input_values());
@@ -688,6 +742,13 @@ fn build(g: &Graph) -> Result<lower::Plan> {
     let mut tiled = HashMap::new();
     for id in order {
         let n = g.node(id);
+        if n.op_type == "LinearAttention" {
+            if n.outputs().iter().flatten().any(|v| live.contains(v)) {
+                c.linear_attention(n, &live)
+                    .map_err(|e| format!("lowering LinearAttention {id:?}: {e}"))?;
+            }
+            continue;
+        }
         if n.op_type == "CausalConvWithState" {
             if n.outputs().iter().flatten().any(|v| live.contains(v)) {
                 c.causal_conv(n, &live)
@@ -730,6 +791,9 @@ fn build(g: &Graph) -> Result<lower::Plan> {
             }
             tiled.insert(out, [t.shape()[2], t.shape()[3]]);
         } else if t.shape() != shape
+            && !(shape.is_empty()
+                && t.shape() == [1]
+                && matches!(n.op_type.as_str(), "Cast" | "CastLike"))
             && !(matches!(shape.as_slice(),[1,n] if *n>16384)
                 && t.shape() == [1, 1, shape[1] / 128, 128])
         {
