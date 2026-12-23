@@ -301,8 +301,8 @@ mutating core `v1` or recreating a linear minor-version staircase:
      readers that recognize the profile mechanism. Built-in profiles at
      supported versions reject unexpected `config` keys so typos still fail
      closed.
-4. **Typed extension variants on algorithmic geometry enums**:
-   - `StateGroupProperties::Extension { identity, version, config }` and
+4. **Required services for state groups and proposal executors**:
+   - `StateGroupContract.extension = StateGroupExtension { identity, version, config }` and
      `SpeculativeProposalExecution::Extension { identity, version, config }`
      let future state mechanisms or speculative proposal schemes evolve under
      the same namespace convention while keeping built-in variants strictly
@@ -1149,13 +1149,13 @@ append along an explicit per-layer record axis at a typed token-to-record ratio;
 compressor carries replace a fixed tensor after every step. They therefore
 **MUST** be separate `compressed_attention` groups:
 
-- `properties.ratio` is `ratio4` or `ratio128`;
-- `properties.record_format` is `fp8_e4m3_block64` or `f32`;
+- `compression.ratio` gives the positive integer number of source tokens per record;
+- `compression.record_format` is `fp8_e4m3_block64` or `f32`;
 - record groups use `update: append`, declare `sequence_axis`, and use
-  `compressed_kv` plus the ratio-4-only `index_key` role;
+  `compressed_kv` plus `index_key` when `compression.indexed` is true;
 - carry groups use `update: replace`, omit `sequence_axis`, and use
-  `compression_carry` plus the ratio-4-only `index_carry` role;
-- the paired groups repeat identical typed properties and cascade together.
+  `compression_carry` plus `index_carry` when `compression.indexed` is true;
+- the paired groups declare identical `compression` contracts and cascade together.
 
 Every state cell declares its request batch axis through
 `contract.batch_layout`. Record groups additionally declare their record axis;

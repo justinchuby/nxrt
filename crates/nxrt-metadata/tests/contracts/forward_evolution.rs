@@ -8,7 +8,7 @@
 //! - Unknown `requirement: required` extensions and profiles fail closed with
 //!   actionable diagnostics naming the exact `id@version`, and succeed when
 //!   explicitly admitted via `validate_metadata_with_extensions`.
-//! - Typed `StateGroupProperties::Extension` and
+//! - Typed `StateGroupExtension` and
 //!   `SpeculativeProposalExecution::Extension` enforce namespaced identifiers
 //!   and fail closed unless admitted.
 //! - Future core `schema_version` (`v1.1`, `v2.0`) fails before `serde` with a
@@ -305,8 +305,7 @@ pipeline:
         groups:
           ring_kv:
             kind: full_attention
-            properties:
-              kind: extension
+            extension:
               identity: pkg.nxrt.ring-kv
               version: "1"
               config: { ring_chunks: 4 }

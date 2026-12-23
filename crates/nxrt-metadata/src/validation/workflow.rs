@@ -635,7 +635,7 @@ pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String
                 );
             }
             validate_state_update(group_name, group, workflow, errors);
-            validate_state_group_properties(group_name, group, workflow, errors);
+            validate_state_service_contract(group_name, group, workflow, errors);
             validate_state_port_layers(group_name, group, errors);
             validate_attention_component_declares_sequence_role(
                 group_name, group, workflow, errors,
@@ -2300,74 +2300,35 @@ pub(super) fn validate_scatter_control_ports(
     }
 }
 
-// Profiles describe a whole logical tuple. Component port maps are keyed by
-// state cell, so ordering them lexically must never determine tensor roles.
-fn matches_recurrent_profile(
-    profile: &crate::StateGroupProperties,
-    contracts: &[&crate::TensorContract],
-) -> bool {
-    use crate::{StateGroupProperties as Profile, TensorDimension::Fixed};
-    let float = |ty: &crate::TensorContract| {
-        matches!(
-            ty.dtype.as_str(),
-            "float16" | "bfloat16" | "float32" | "float64"
-        )
-    };
-    match (profile, contracts) {
-        (Profile::Philox4x32Ten, [stream]) => {
-            stream.dtype == "uint32" && stream.shape == [Fixed(6)]
-        }
-        (Profile::LinearAttention, [matrix]) => float(matrix) && matrix.shape.len() == 4,
-        (Profile::CausalConv { kernel, dilation }, [history]) => {
-            let width = (kernel.get() - 1)
-                .checked_mul(dilation.get())
-                .and_then(|width| i64::try_from(width).ok());
-            float(history)
-                && history.shape.len() == 3
-                && width.is_some_and(|n| n < i64::MAX && history.shape[2] == Fixed(n))
-        }
-        (Profile::Rnn | Profile::Gru, [hidden]) => float(hidden) && hidden.shape.len() == 3,
-        (Profile::Lstm, [hidden, cell]) => {
-            float(hidden)
-                && hidden.shape.len() == 3
-                && hidden.dtype == cell.dtype
-                && hidden.shape == cell.shape
-        }
-        (Profile::StreamingWindow { width, .. }, [_, _, _, _]) => {
-            contracts
-                .iter()
-                .filter(|c| c.dtype == "int64" && c.shape.is_empty())
-                .count()
-                == 2
-                && contracts
-                    .iter()
-                    .any(|c| c.dtype == "bool" && c.shape.is_empty())
-                && contracts
-                    .iter()
-                    .any(|c| c.dtype == "float32" && c.shape == [Fixed((width.get() - 1) as i64)])
-        }
-        _ => false,
-    }
-}
-
-pub(super) fn validate_state_group_properties(
+fn validate_state_service_contract(
     group_name: &str,
     group: &crate::schema::StateGroupContract,
     workflow: &crate::schema::WorkflowSpec,
     errors: &mut Vec<String>,
 ) {
     use crate::schema::{
-        CompressedRecordFormat, CompressionRecurrence, StateGroupProperties, StateKind,
+        CompressedRecordContract, CompressedRecordFormat, CompressionRecurrence, StateKind,
         StatePortRole, StateUpdate,
     };
-
-    match (group.kind, group.properties.as_ref()) {
+    if let Some(window) = group.retention {
+        if group.kind != StateKind::SlidingAttention {
+            errors.push(format!(
+                "state service group '{group_name}' declares window retention for {:?}; only sliding_attention may declare retention",
+                group.kind
+            ));
+        }
+        if window.sink_tokens >= window.window_size.get() {
+            errors.push(format!(
+                "sliding-attention state group '{group_name}' requires sink_tokens ({}) strictly smaller than window_size ({})",
+                window.sink_tokens, window.window_size
+            ));
+        }
+    }
+    match (group.kind, group.compression.as_ref()) {
         (
             StateKind::CompressedAttention,
-            Some(StateGroupProperties::CompressedAttention {
-                record_format,
-                recurrence,
-                ..
+            Some(CompressedRecordContract {
+                record_format, recurrence, ..
             }),
         ) => {
             if *record_format == CompressedRecordFormat::Fp4E2m1Block32 {
@@ -2445,68 +2406,13 @@ pub(super) fn validate_state_group_properties(
                 }
             }
         }
-        (
-            StateKind::SlidingAttention,
-            Some(StateGroupProperties::SlidingAttention {
-                window_size,
-                sink_tokens,
-            }),
-        ) => {
-            if *sink_tokens >= window_size.get() {
-                errors.push(format!(
-                    "sliding-attention state group '{group_name}' declares sink_tokens \
-                     ({sink_tokens}) >= window_size ({window_size}); sink_tokens must be \
-                     strictly smaller than window_size"
-                ));
-            }
-        }
-        (
-            StateKind::Recurrent,
-            Some(
-                profile @ (StateGroupProperties::Philox4x32Ten
-                | StateGroupProperties::StreamingWindow { .. }
-                | StateGroupProperties::LinearAttention
-                | StateGroupProperties::CausalConv { .. }
-                | StateGroupProperties::Rnn
-                | StateGroupProperties::Gru
-                | StateGroupProperties::Lstm),
-            ),
-        ) => {
-            if group.update != Some(StateUpdate::Replace) || group.sequence_axis.is_some() {
-                errors.push(format!("state group '{group_name}' profile {profile:?} requires replacement without a sequence axis"));
-            }
-            if let StateGroupProperties::StreamingWindow { width, hop, .. } = profile
-                && (hop > width || width.get() > i64::MAX as usize / 2)
-            {
-                errors.push(format!("state group '{group_name}' streaming hop {hop} and width {width} require 1 <= hop <= width <= INT64_MAX/2"));
-            }
-            for (component, aliases) in &group.ports {
-                let contracts = aliases
-                    .keys()
-                    .filter_map(|cell| workflow.state.get(cell).map(|state| &state.contract))
-                    .collect::<Vec<_>>();
-                if contracts.len() != aliases.len() {
-                    // The state alias validator reports missing cells with their names.
-                    continue;
-                }
-                if !matches_recurrent_profile(profile, &contracts) {
-                    errors.push(format!("state group '{group_name}' component '{component}' has incompatible tensor contracts for {profile:?}; restore the authored state tuple and dimensions"));
-                }
-            }
-        }
-        (_, Some(StateGroupProperties::Extension { .. })) => {
-            // Syntactic identity/version validation and extension admission are
-            // enforced uniformly by `validate_extensions_and_admission`.
-        }
         (StateKind::CompressedAttention, None) => errors.push(format!(
-            "state service group '{group_name}' has kind compressed_attention but declares no \
-             compressed_attention properties"
+            "state service group '{group_name}' has no compression contract; supply ratio and record_format for compressed_attention"
         )),
-        (kind, Some(properties)) => errors.push(format!(
-            "state service group '{group_name}' declares incompatible properties {properties:?} \
-             for kind '{kind:?}'"
+        (kind, Some(_)) => errors.push(format!(
+            "state service group '{group_name}' declares compression for {kind:?}; only compressed_attention uses compressed records"
         )),
-        _ => {}
+        (_, None) => {}
     }
 }
 
@@ -2514,32 +2420,19 @@ pub(super) fn validate_compressed_attention_layers(
     state_service: &crate::schema::StateServiceContract,
     errors: &mut Vec<String>,
 ) {
-    use crate::schema::{
-        CompressionRatio, StateGroupProperties, StateKind, StatePortAccess, StatePortRole,
-    };
+    use crate::schema::{CompressedRecordContract, StateKind, StatePortAccess, StatePortRole};
 
-    type Properties = (
-        CompressionRatio,
-        crate::schema::CompressedRecordFormat,
-        bool,
-        crate::schema::CompressionRecurrence,
+    type LayerEntry = (
+        Option<CompressedRecordContract>,
+        BTreeMap<StatePortRole, String>,
     );
-    type LayerEntry = (Option<Properties>, BTreeMap<StatePortRole, String>);
     let mut layers: BTreeMap<(String, usize), LayerEntry> = BTreeMap::new();
 
     for (group_name, group) in &state_service.groups {
         if group.kind != StateKind::CompressedAttention {
             continue;
         }
-        let properties = group.properties.as_ref().and_then(|props| match props {
-            StateGroupProperties::CompressedAttention {
-                ratio,
-                record_format,
-                indexed,
-                recurrence,
-            } => Some((*ratio, *record_format, *indexed, *recurrence)),
-            _ => None,
-        });
+        let compression = group.compression;
         for (component, aliases) in &group.ports {
             let mut group_layers: BTreeMap<usize, Vec<(StatePortRole, String)>> = BTreeMap::new();
             for (cell, alias) in aliases {
@@ -2557,11 +2450,11 @@ pub(super) fn validate_compressed_attention_layers(
             for (layer, group_roles) in group_layers {
                 let entry = layers
                     .entry((component.clone(), layer))
-                    .or_insert_with(|| (properties, BTreeMap::new()));
-                if entry.0 != properties {
+                    .or_insert_with(|| (compression, BTreeMap::new()));
+                if entry.0 != compression {
                     errors.push(format!(
                         "compressed-attention layer {layer} for component '{component}' has \
-                         contradictory properties across state groups (including '{group_name}')"
+                         contradictory compression contracts across state groups (including '{group_name}')"
                     ));
                 }
                 for (role, cell) in group_roles {
@@ -2576,8 +2469,8 @@ pub(super) fn validate_compressed_attention_layers(
         }
     }
 
-    for ((component, layer), (properties, roles)) in layers {
-        let Some((ratio, _, indexed, _)) = properties else {
+    for ((component, layer), (compression, roles)) in layers {
+        let Some(CompressedRecordContract { ratio, indexed, .. }) = compression else {
             continue;
         };
         let expected: &[StatePortRole] = if indexed {

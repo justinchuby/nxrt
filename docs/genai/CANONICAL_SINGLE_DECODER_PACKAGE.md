@@ -140,7 +140,7 @@ they have different update disciplines:
 ```yaml
 compressed_records.2:
   kind: compressed_attention
-  properties: {kind: compressed_attention, ratio: ratio4,
+  compression: {ratio: 4, indexed: true,
                record_format: fp8_e4m3_block64, recurrence: standard}
   sequence_axis: 1
   layout: batch_record_feature
@@ -153,7 +153,7 @@ compressed_records.2:
               role: index_key, layer: 2}
 compressed_carries.2:
   kind: compressed_attention
-  properties: {kind: compressed_attention, ratio: ratio4,
+  compression: {ratio: 4, indexed: true,
                record_format: fp8_e4m3_block64, recurrence: standard}
   layout: batch_carry_slot_stream_feature
   update: {kind: replace}

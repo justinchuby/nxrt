@@ -660,7 +660,9 @@ mod reference_typed_state_admission_tests {
             state_groups: vec![DecoderStateGroup {
                 name: "history".into(),
                 kind: StateKind::Recurrent,
-                properties: None,
+                retention: None,
+                compression: None,
+                extension: None,
                 sequence_axis: None,
                 layout: "explicit".into(),
                 aliasing: StateAliasing::Forbidden,

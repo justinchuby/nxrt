@@ -327,7 +327,9 @@ pub(crate) fn declare_inference_metadata(
                 gname,
                 StateGroupContract {
                     kind: g.settings.kind,
-                    properties: None,
+                    retention: None,
+                    compression: None,
+                    extension: None,
                     sequence_axis: g.settings.sequence_axis,
                     layout: g.settings.layout,
                     logical_lengths: None,

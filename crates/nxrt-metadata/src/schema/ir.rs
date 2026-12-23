@@ -1735,13 +1735,15 @@ pub struct StateServiceContract {
 pub struct StateGroupContract {
     /// Semantic kind of the state in this group.
     pub kind: StateKind,
-    /// Typed algorithmic properties carried by this state group.
-    ///
-    /// Most state kinds need no additional properties. Compressed-attention
-    /// state must declare its compression cadence and record representation
-    /// because neither is recoverable from tensor names or shapes.
+    /// Optional group-wide retention guarantee. Never infer eviction from a graph mask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub properties: Option<StateGroupProperties>,
+    pub retention: Option<WindowRetention>,
+    /// Token-to-record progression shared by a compressed stream and its carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<CompressedRecordContract>,
+    /// Required runtime service, admitted by exact identity and version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<Box<StateGroupExtension>>,
     /// Axis whose extent represents logical sequence positions.
     ///
     /// Required for sequence-growing and indexed-scatter state. Fixed-size
@@ -1980,75 +1982,51 @@ pub enum StateKind {
     Encoder,
 }
 
-/// Algorithmic properties of a semantic state group.
+/// How the runtime groups record and carry ports and maps tokens to records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompressedRecordContract {
+    /// Positive number of source tokens accumulated per emitted record.
+    pub ratio: CompressionRatio,
+    /// Storage representation of the compressed-KV record stream.
+    pub record_format: CompressedRecordFormat,
+    /// Whether this compressed layer also carries learned index state
+    /// (`index_key` records and `index_carry` state).
+    #[serde(default)]
+    pub indexed: bool,
+    /// Recurrence discipline used by the compressor.
+    #[serde(default)]
+    pub recurrence: CompressionRecurrence,
+}
+
+/// A sliding group may retain this window and its pinned prefix across calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WindowRetention {
+    /// Maximum number of recent tokens retained in the sliding window.
+    pub window_size: std::num::NonZeroUsize,
+    /// Leading attention-sink tokens pinned permanently alongside the
+    /// sliding window (StreamingLLM); 0 means no sink tokens.
+    #[serde(default)]
+    pub sink_tokens: usize,
+}
+
+/// A required state service outside the built-in runtime contract.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum StateGroupProperties {
-    /// Caller-owned UINT32[6], little word first: block, stream, key.
-    /// One transition consumes one four-word Philox4x32-10 block.
-    #[serde(rename = "philox4x32_10")]
-    Philox4x32Ten,
-    /// Chronological axis-zero stream. Flush either pads or drops the tail.
-    StreamingWindow {
-        width: std::num::NonZeroUsize,
-        hop: std::num::NonZeroUsize,
-        zero_pad: bool,
-    },
-    /// One fixed-size key-by-value matrix per head.
-    LinearAttention,
-    /// Chronological raw input samples retained for a causal convolution.
-    CausalConv {
-        kernel: std::num::NonZeroUsize,
-        dilation: std::num::NonZeroUsize,
-    },
-    /// Hidden state of one forward cell. The port batch axis describes layout.
-    Rnn,
-    Gru,
-    /// Hidden and cell tensors form one atomic successor.
-    Lstm,
-    /// Properties shared by the record and carry groups of one compressed-
-    /// attention layer.
-    CompressedAttention {
-        /// Positive number of source tokens accumulated per emitted record.
-        ratio: CompressionRatio,
-        /// Storage representation of the compressed-KV record stream.
-        record_format: CompressedRecordFormat,
-        /// Whether this compressed layer also carries learned index state
-        /// (`index_key` records and `index_carry` state).
-        #[serde(default)]
-        indexed: bool,
-        /// Recurrence discipline used by the compressor.
-        #[serde(default)]
-        recurrence: CompressionRecurrence,
-    },
-    /// Per-group sliding-window and attention-sink geometry for hybrid or
-    /// streaming-window attention layers (supports models with multiple
-    /// distinct window sizes across layer groups).
-    SlidingAttention {
-        /// Maximum number of recent tokens retained in the sliding window.
-        window_size: std::num::NonZeroUsize,
-        /// Leading attention-sink tokens pinned permanently alongside the
-        /// sliding window (StreamingLLM); 0 means no sink tokens.
-        #[serde(default)]
-        sink_tokens: usize,
-    },
-    /// Forward-compatible namespaced state-group properties for future
-    /// attention or recurrent state mechanisms without mutating core `v1`.
-    /// Fails closed unless the runtime explicitly admits `(identity, version)`.
-    Extension {
-        /// Namespaced extension identifier (e.g. `pkg.nxrt.ring-kv`).
-        #[schemars(
-            length(min = 3),
-            regex(pattern = r"^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$")
-        )]
-        identity: String,
-        /// Exact extension version (e.g. `"1"`).
-        #[schemars(length(min = 1), regex(pattern = r".*\S.*"))]
-        version: String,
-        /// Extension-owned structured configuration payload.
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        config: BTreeMap<String, serde_json::Value>,
-    },
+#[serde(deny_unknown_fields)]
+pub struct StateGroupExtension {
+    /// Namespaced extension identifier (e.g. `pkg.nxrt.ring-kv`).
+    #[schemars(
+        length(min = 3),
+        regex(pattern = r"^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$")
+    )]
+    pub identity: String,
+    /// Exact extension version (e.g. `"1"`).
+    #[schemars(length(min = 1), regex(pattern = r".*\S.*"))]
+    pub version: String,
+    /// Extension-owned structured configuration payload.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub config: BTreeMap<String, serde_json::Value>,
 }
 
 /// Positive token-to-record cadence for block-compressed attention.
