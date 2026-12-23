@@ -6,7 +6,7 @@ use crate::{
     nn::{Activation, LayerNorm, Linear, read_parameter, read_parameter_rows},
     state::KvSpec,
 };
-use nxrt_ir::{Attribute, DataType, Graph};
+use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 use std::{collections::BTreeMap, num::NonZeroUsize};
 
 const FLOAT: DataType = DataType::Float32;
@@ -25,6 +25,7 @@ pub struct AttentionWeights {
 }
 
 pub struct TokenInput {
+    pub embedding: String,
     pub positions: AbsolutePositions,
     pub embedding_norm: Option<(EmbeddingNormSite, AffineNorm)>,
     pub heads: usize,
@@ -41,6 +42,9 @@ pub enum AbsolutePositions {
     CountedSinusoidal {
         pad_id: u32,
     },
+    /// Contiguous positions, with half-width sine and cosine bands. For an
+    /// odd width the sine band has the additional frequency.
+    SequentialSinusoidal,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,7 +72,6 @@ pub struct CrossDecoderLayer {
 
 pub struct AbsoluteSeq2Seq {
     pub hidden: usize,
-    pub embedding: String,
     pub embedding_scale: f32,
     pub norm_epsilon: f32,
     pub activation: Activation,
@@ -329,7 +332,7 @@ impl AbsoluteSeq2Seq {
         cached: Option<&Value>,
         input: &TokenInput,
     ) -> Result<Value> {
-        let token = read_parameter_rows(op, &self.parameter(&self.embedding)?, ids, FLOAT)?;
+        let token = read_parameter_rows(op, &self.parameter(&input.embedding)?, ids, FLOAT)?;
         let mut token = op.onnx(
             "Mul",
             &[(&token).into(), Input::F32(self.embedding_scale)],
@@ -338,22 +341,26 @@ impl AbsoluteSeq2Seq {
         if let Some((EmbeddingNormSite::BeforePosition, norm)) = &input.embedding_norm {
             token = self.norm(op, token, norm)?;
         }
+        let mut sequential = || -> Result<Value> {
+            match positions {
+                Some(positions) => Ok(positions.clone()),
+                None => sequence_positions(op, ids),
+            }
+        };
         let pos = match &input.positions {
             AbsolutePositions::Table { weight, offset } => {
                 let offset = i64::try_from(*offset)
                     .map_err(|_| invalid("absolute position table offset must fit ONNX Int64"))?;
-                let generated;
-                let positions = if let Some(positions) = positions {
-                    positions
-                } else {
-                    generated = sequence_positions(op, ids)?;
-                    &generated
-                };
-                let indices = op.onnx("Add", &[positions.into(), Input::I64(offset)], &[])?;
+                let positions = sequential()?;
+                let indices = op.onnx("Add", &[(&positions).into(), Input::I64(offset)], &[])?;
                 read_parameter_rows(op, &self.parameter(weight)?, &indices, FLOAT)?
             }
             AbsolutePositions::CountedSinusoidal { pad_id } => {
                 self.counted_sinusoidal(op, ids, *pad_id, cached)?
+            }
+            AbsolutePositions::SequentialSinusoidal => {
+                let positions = sequential()?;
+                self.sequential_sinusoidal(op, &positions)?
             }
         };
         let x = op.add(&token, &pos)?;
@@ -362,6 +369,55 @@ impl AbsoluteSeq2Seq {
         } else {
             Ok(x)
         }
+    }
+
+    fn sequential_sinusoidal(&self, op: &mut OpBuilder<'_>, positions: &Value) -> Result<Value> {
+        let sine_lanes = self.hidden.div_ceil(2) as i64;
+        let lanes = op.onnx(
+            "Range",
+            &[Input::I64(0), Input::I64(sine_lanes), Input::I64(1)],
+            &[],
+        )?;
+        // The source computes the phases and trigonometry in Float64 before
+        // storing the results as Float32. Use the same precision in the graph.
+        let lanes = op.cast(&lanes, DataType::Float64)?;
+        let width_scale = TensorData::from_raw(
+            DataType::Float64,
+            vec![],
+            (2. / self.hidden as f64).to_le_bytes().to_vec(),
+        );
+        let base =
+            TensorData::from_raw(DataType::Float64, vec![], 10_000_f64.to_le_bytes().to_vec());
+        let exponent = op.onnx("Mul", &[(&lanes).into(), Input::Tensor(&width_scale)], &[])?;
+        let denominators = op.onnx("Pow", &[Input::Tensor(&base), (&exponent).into()], &[])?;
+        let positions = op.cast(positions, DataType::Float64)?;
+        let positions = unsqueeze(op, &positions, &[-1])?;
+        let phase = op.onnx("Div", &[(&positions).into(), (&denominators).into()], &[])?;
+        let sin = op.unary("Sin", &phase)?;
+        if self.hidden == 1 {
+            return op.cast(&sin, FLOAT);
+        }
+        let cos_phase = if self.hidden.is_multiple_of(2) {
+            phase
+        } else {
+            op.onnx(
+                "Slice",
+                &[
+                    (&phase).into(),
+                    Input::Ints(&[0]),
+                    Input::Ints(&[sine_lanes - 1]),
+                    Input::Ints(&[-1]),
+                ],
+                &[],
+            )?
+        };
+        let cos = op.unary("Cos", &cos_phase)?;
+        let values = op.onnx(
+            "Concat",
+            &[(&sin).into(), (&cos).into()],
+            &[("axis", Attribute::Int(-1))],
+        )?;
+        op.cast(&values, FLOAT)
     }
 
     fn counted_sinusoidal(

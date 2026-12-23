@@ -18,6 +18,9 @@ use serde::{Deserialize, de::IgnoredAny};
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 const SHARED: &str = "model.shared.weight";
+const ENCODER_EMBEDDING: &str = "model.encoder.embed_tokens.weight";
+const DECODER_EMBEDDING: &str = "model.decoder.embed_tokens.weight";
+const OUTPUT: &str = "lm_head.weight";
 const LOGITS_BIAS: &str = "final_logits_bias";
 const NORM_EPSILON: f32 = 1e-5;
 
@@ -27,7 +30,10 @@ pub struct ImportedAbsoluteSeq2SeqCheckpoint {
     pub encoder_weights: Arc<WeightStore>,
     pub decoder_weights: Arc<WeightStore>,
     pub max_sequence_length: usize,
+    /// Number of source token IDs.
     pub vocab_size: usize,
+    /// Number of target token IDs and output logits.
+    pub decoder_vocab_size: usize,
     pub decoder_start_token_id: Option<u32>,
 }
 
@@ -41,6 +47,7 @@ pub(crate) const MBART: FamilyRegistration = registration("mbart");
 pub(crate) const BLENDERBOT: FamilyRegistration = registration("blenderbot");
 pub(crate) const BLENDERBOT_SMALL: FamilyRegistration = registration("blenderbot-small");
 pub(crate) const M2M100: FamilyRegistration = registration("m2m_100");
+pub(crate) const MARIAN: FamilyRegistration = registration("marian");
 pub(crate) const PEGASUS: FamilyRegistration = registration("pegasus");
 
 /// Import a supported absolute-position encoder and decoder with typed
@@ -90,6 +97,7 @@ pub fn import_absolute_seq2seq_checkpoint(
         decoder_weights,
         max_sequence_length: prepared.max_sequence_length,
         vocab_size: prepared.vocab_size,
+        decoder_vocab_size: prepared.decoder_vocab_size,
         decoder_start_token_id: prepared.decoder_start_token_id,
     })
 }
@@ -98,6 +106,7 @@ struct PreparedComponents {
     model: AbsoluteSeq2Seq,
     max_sequence_length: usize,
     vocab_size: usize,
+    decoder_vocab_size: usize,
     decoder_start_token_id: Option<u32>,
 }
 
@@ -129,20 +138,31 @@ struct Profile {
     scale_embedding: bool,
     activation: &'static str,
     logits_bias: bool,
+    configurable_vocab: bool,
     decoder_start: Option<u32>,
     legacy_layernorm_variant: Option<&'static str>,
 }
 
 #[derive(Clone, Copy)]
 enum PositionSource {
-    Table { offset: usize, frozen: bool },
+    Table {
+        offset: usize,
+        frozen: bool,
+        may_regenerate: bool,
+    },
     CountedSinusoidal,
 }
 
 #[derive(Clone, Copy)]
 enum PositionLayout {
-    Table { offset: usize, rows: usize },
-    CountedSinusoidal { pad_id: u32 },
+    Table {
+        offset: usize,
+        rows: usize,
+        may_regenerate: bool,
+    },
+    CountedSinusoidal {
+        pad_id: u32,
+    },
 }
 
 impl Profile {
@@ -153,12 +173,14 @@ impl Profile {
             positions: PositionSource::Table {
                 offset: 2,
                 frozen: false,
+                may_regenerate: false,
             },
             embedding_norms: [Some(AfterPosition); 2],
             pre_norm: false,
             scale_embedding: false,
             activation: "gelu",
             logits_bias: true,
+            configurable_vocab: false,
             decoder_start: Some(2),
             legacy_layernorm_variant: None,
         };
@@ -167,6 +189,7 @@ impl Profile {
             positions: PositionSource::Table {
                 offset: 0,
                 frozen: false,
+                may_regenerate: false,
             },
             embedding_norms: [None; 2],
             pre_norm: true,
@@ -195,10 +218,23 @@ impl Profile {
                 positions: PositionSource::Table {
                     offset: 0,
                     frozen: true,
+                    may_regenerate: false,
                 },
                 decoder_start: Some(0),
                 legacy_layernorm_variant: None,
                 ..BLENDERBOT_PROFILE
+            }),
+            "marian" => Ok(Self {
+                architecture: "MarianMTModel",
+                positions: PositionSource::Table {
+                    offset: 0,
+                    frozen: true,
+                    may_regenerate: true,
+                },
+                embedding_norms: [None; 2],
+                configurable_vocab: true,
+                decoder_start: Some(58_100),
+                ..BART_PROFILE
             }),
             "m2m_100" => Ok(Self {
                 architecture: "M2M100ForConditionalGeneration",
@@ -211,7 +247,7 @@ impl Profile {
                 ..BLENDERBOT_PROFILE
             }),
             _ => anyhow::bail!(
-                "model_type={model_type:?} is unsupported; supply an original BART, mBART, BlenderBot, BlenderBot Small, Pegasus, or M2M100 conditional generation checkpoint"
+                "model_type={model_type:?} is unsupported; supply an original BART, mBART, BlenderBot, BlenderBot Small, Marian, Pegasus, or M2M100 conditional generation checkpoint"
             ),
         }
     }
@@ -231,6 +267,9 @@ struct Config {
     architectures: Option<Vec<String>>,
     d_model: usize,
     vocab_size: usize,
+    decoder_vocab_size: Option<usize>,
+    #[serde(default = "enabled")]
+    share_encoder_decoder_embeddings: bool,
     max_position_embeddings: usize,
     encoder_layers: usize,
     decoder_layers: usize,
@@ -320,6 +359,8 @@ struct Config {
     _early_stopping: Option<IgnoredAny>,
     #[serde(rename = "num_beams")]
     _num_beams: Option<IgnoredAny>,
+    #[serde(rename = "bad_words_ids")]
+    _bad_words_ids: Option<IgnoredAny>,
     #[serde(rename = "no_repeat_ngram_size")]
     _no_repeat_ngram_size: Option<IgnoredAny>,
     #[serde(rename = "encoder_no_repeat_ngram_size")]
@@ -354,10 +395,7 @@ fn prepare(bytes: &[u8], context_limit: Option<NonZeroUsize>) -> Result<Prepared
         config.is_encoder_decoder,
         config.is_decoder
     );
-    ensure!(
-        config.tie_word_embeddings,
-        "{architecture} requires tie_word_embeddings=true and original model.shared.weight; untied heads are not admitted"
-    );
+    let decoder_vocab_size = validate_vocab(&config, profile)?;
     ensure!(
         config
             .attention_implementation
@@ -469,8 +507,9 @@ fn prepare(bytes: &[u8], context_limit: Option<NonZeroUsize>) -> Result<Prepared
         "{architecture} layer counts must each be at most 512; select a smaller checkpoint"
     );
     let positions = match profile.positions {
-        PositionSource::Table { offset, .. } => PositionLayout::Table {
+        PositionSource::Table { offset, may_regenerate, .. } => PositionLayout::Table {
             offset,
+            may_regenerate,
             rows: config
                 .max_position_embeddings
                 .checked_add(offset)
@@ -491,9 +530,8 @@ fn prepare(bytes: &[u8], context_limit: Option<NonZeroUsize>) -> Result<Prepared
     };
     let decoder_start_token_id = profile.resolve_decoder_start(config.decoder_start_token_id);
     ensure!(
-        decoder_start_token_id.is_none_or(|id| (id as usize) < config.vocab_size),
-        "{architecture} decoder_start_token_id={decoder_start_token_id:?} is outside vocab_size={}",
-        config.vocab_size
+        decoder_start_token_id.is_none_or(|id| (id as usize) < decoder_vocab_size),
+        "{architecture} decoder_start_token_id={decoder_start_token_id:?} is outside the target vocabulary of {decoder_vocab_size} rows"
     );
     let activation = match config
         .activation_function
@@ -518,12 +556,42 @@ fn prepare(bytes: &[u8], context_limit: Option<NonZeroUsize>) -> Result<Prepared
     });
     Ok(Box::new(move |source| {
         Ok(PreparedComponents {
-            model: definition(&config, source, positions, activation, profile)?,
+            model: definition(
+                &config,
+                source,
+                positions,
+                activation,
+                profile,
+                decoder_vocab_size,
+            )?,
             max_sequence_length,
             vocab_size: config.vocab_size,
+            decoder_vocab_size,
             decoder_start_token_id,
         })
     }))
+}
+
+fn validate_vocab(config: &Config, profile: Profile) -> Result<usize> {
+    let architecture = profile.architecture;
+    let target = config.decoder_vocab_size.unwrap_or(config.vocab_size);
+    ensure!(
+        target > 0 && i64::try_from(target).is_ok(),
+        "{architecture} decoder_vocab_size={target} must be positive and fit ONNX Int64"
+    );
+    ensure!(
+        profile.configurable_vocab
+            || (config.decoder_vocab_size.is_none()
+                && config.share_encoder_decoder_embeddings
+                && config.tie_word_embeddings),
+        "{architecture} requires tied, shared vocabulary weights; separate decoder_vocab_size or untied weights are not supported"
+    );
+    ensure!(
+        !config.share_encoder_decoder_embeddings
+            || (target == config.vocab_size && config.tie_word_embeddings),
+        "{architecture} share_encoder_decoder_embeddings=true requires matching source and target vocabularies and a tied head; restore the original sharing flags"
+    );
+    Ok(target)
 }
 
 fn norm(roles: &mut Roles<'_>, stem: &str, width: usize) -> Result<AffineNorm> {
@@ -558,21 +626,40 @@ fn layer(roles: &mut Roles<'_>, stem: &str, hidden: usize, ffn: usize) -> Result
     })
 }
 
+#[derive(Clone, Copy)]
+struct InputLayout {
+    hidden: usize,
+    positions: PositionLayout,
+    pre_norm: bool,
+}
+
 fn input(
     roles: &mut Roles<'_>,
     stem: &str,
-    hidden: usize,
-    positions: PositionLayout,
+    embedding: String,
     heads: usize,
-    profile: Profile,
+    layout: InputLayout,
     embedding_norm_site: Option<EmbeddingNormSite>,
 ) -> Result<TokenInput> {
+    let hidden = layout.hidden;
     Ok(TokenInput {
-        positions: match positions {
-            PositionLayout::Table { rows, offset } => AbsolutePositions::Table {
-                weight: roles.take(&format!("{stem}.embed_positions.weight"), &[rows, hidden])?,
+        embedding,
+        positions: match layout.positions {
+            PositionLayout::Table {
+                rows,
                 offset,
-            },
+                may_regenerate,
+            } => {
+                let key = format!("{stem}.embed_positions.weight");
+                if may_regenerate && !roles.source.contains_key(key.as_str()) {
+                    AbsolutePositions::SequentialSinusoidal
+                } else {
+                    AbsolutePositions::Table {
+                        weight: roles.take(&key, &[rows, hidden])?,
+                        offset,
+                    }
+                }
+            }
             PositionLayout::CountedSinusoidal { pad_id } => {
                 AbsolutePositions::CountedSinusoidal { pad_id }
             }
@@ -583,7 +670,7 @@ fn input(
             })
             .transpose()?,
         heads,
-        stack_norm: if profile.pre_norm {
+        stack_norm: if layout.pre_norm {
             StackNormalization::PreResidual {
                 output: norm(roles, &format!("{stem}.layer_norm"), hidden)?,
             }
@@ -593,12 +680,31 @@ fn input(
     })
 }
 
+fn check_alias(
+    roles: &mut Roles<'_>,
+    source: &AdmittedSafeTensors,
+    alias: &str,
+    original: &str,
+    shape: [usize; 2],
+    architecture: &str,
+) -> Result<()> {
+    if roles.source.contains_key(alias) {
+        roles.omit(alias, &shape)?;
+        ensure!(
+            source.tensor_bytes(alias) == source.tensor_bytes(original),
+            "{architecture} tied tensor {alias:?} differs from {original}; restore the original tied checkpoint"
+        );
+    }
+    Ok(())
+}
+
 fn definition(
     config: &Config,
     set: &AdmittedSafeTensors,
     positions: PositionLayout,
     activation: Activation,
     profile: Profile,
+    target_vocab: usize,
 ) -> Result<AbsoluteSeq2Seq> {
     let architecture = profile.architecture;
     ensure!(
@@ -606,39 +712,58 @@ fn definition(
         "{architecture} checkpoint exceeds the 16384-tensor limit; select a smaller checkpoint"
     );
     let hidden = config.d_model;
-    let vocab = config.vocab_size;
-    let mut roles = Roles::new(set, SHARED, Some(DataType::Float32))?;
-    let embedding = roles.take(SHARED, &[vocab, hidden])?;
-    for alias in [
-        "model.encoder.embed_tokens.weight",
-        "model.decoder.embed_tokens.weight",
-        "lm_head.weight",
-    ] {
-        if roles.source.contains_key(alias) {
-            roles.take(alias, &[vocab, hidden])?;
-            ensure!(
-                set.tensor_bytes(alias) == set.tensor_bytes(SHARED),
-                "{architecture} tied tensor {alias:?} differs from {SHARED}; restore the original tied checkpoint"
-            );
-            roles.bindings.remove(alias);
+    let shared = config.share_encoder_decoder_embeddings;
+    let source_embedding = if shared { SHARED } else { ENCODER_EMBEDDING };
+    let mut roles = Roles::new(set, source_embedding, Some(DataType::Float32))?;
+    let source_embedding = roles.take(source_embedding, &[config.vocab_size, hidden])?;
+    let target_shape = [target_vocab, hidden];
+    let target_embedding = if shared {
+        for alias in [ENCODER_EMBEDDING, DECODER_EMBEDDING] {
+            check_alias(
+                &mut roles,
+                set,
+                alias,
+                &source_embedding,
+                target_shape,
+                architecture,
+            )?;
         }
-    }
+        source_embedding.clone()
+    } else {
+        roles.take(DECODER_EMBEDDING, &target_shape)?
+    };
+    let output_weight = if config.tie_word_embeddings {
+        check_alias(
+            &mut roles,
+            set,
+            OUTPUT,
+            &target_embedding,
+            target_shape,
+            architecture,
+        )?;
+        target_embedding.clone()
+    } else {
+        roles.take(OUTPUT, &target_shape)?
+    };
+    let layout = InputLayout {
+        positions,
+        hidden,
+        pre_norm: profile.pre_norm,
+    };
     let encoder_input = input(
         &mut roles,
         "model.encoder",
-        hidden,
-        positions,
+        source_embedding,
         config.encoder_attention_heads,
-        profile,
+        layout,
         profile.embedding_norms[0],
     )?;
     let decoder_input = input(
         &mut roles,
         "model.decoder",
-        hidden,
-        positions,
+        target_embedding,
         config.decoder_attention_heads,
-        profile,
+        layout,
         profile.embedding_norms[1],
     )?;
     let encoder_layers = (0..config.encoder_layers)
@@ -663,24 +788,23 @@ fn definition(
     let logits_bias = if !profile.logits_bias {
         LogitsBias::None
     } else if roles.source.contains_key(LOGITS_BIAS) {
-        LogitsBias::Parameter(roles.take(LOGITS_BIAS, &[1, vocab])?)
+        LogitsBias::Parameter(roles.take(LOGITS_BIAS, &[1, target_vocab])?)
     } else {
         // The pinned loader allows this zero-initialized buffer to be missing.
         LogitsBias::Zero
     };
     if let Some(name) = roles.source.keys().next() {
         anyhow::bail!(
-            "unexpected {architecture} tensor {name:?}; restore the original tied layout"
+            "unexpected {architecture} tensor {name:?}; restore the original layout for the declared sharing options"
         );
     }
     Ok(AbsoluteSeq2Seq {
         hidden,
         output: LinearWeights {
-            weight: embedding.clone(),
+            weight: output_weight,
             bias: None,
             scale: None,
         },
-        embedding,
         embedding_scale: if config.scale_embedding.unwrap_or(profile.scale_embedding) {
             (hidden as f64).sqrt() as f32
         } else {
