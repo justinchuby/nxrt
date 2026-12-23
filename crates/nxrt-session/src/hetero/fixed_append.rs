@@ -93,7 +93,11 @@ impl<'a> SessionExecutionLane<'a> {
             {
                 return Err(rejected(format!(
                     "region {region} input '{}' requires a fresh Host feed for private replay",
-                    feed.name
+                    graph
+                        .value(feed.value)
+                        .name
+                        .as_deref()
+                        .unwrap_or(&feed.name)
                 )));
             }
             if past
