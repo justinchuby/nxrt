@@ -1,6 +1,5 @@
 //! Exclusive, synchronous publication of a compiled Device append region.
 use super::*;
-use crate::session_plan::SessionPlan;
 use nxrt_ep_api::{
     abi::{PluginOutputDisposition, PreparedDeviceReplay, PreparedDeviceReplayTurn},
     device_recording::FixedReplayStorage,
@@ -10,7 +9,8 @@ use nxrt_ir::{Dim, SymbolId};
 /// A thread-local lane retaining two private, fixed-capacity state ports.
 /// The lane starts with an empty prefix. Dropping it retires the replay.
 pub struct FixedAppendLane<'a> {
-    execution: &'a mut HeterogeneousExecutor,
+    execution: &'a mut RegionRouting,
+    native: &'a mut [Executor],
     bindings: HostBindings,
     route: Route,
     replay: PreparedDeviceReplay,
@@ -37,7 +37,7 @@ impl<'a> SessionExecutionLane<'a> {
         pairs: [(&str, &str); 2],
         maximum_rows: usize,
     ) -> Result<FixedAppendLane<'a>> {
-        let SessionPlan::Mixed { execution, .. } = self.plan else {
+        let Some((execution, native)) = self.plan.routed_mut() else {
             return Err(unsupported());
         };
         let graph = execution.graph();
@@ -118,6 +118,7 @@ impl<'a> SessionExecutionLane<'a> {
         let mut bindings = HostBindings::default();
         bindings.bound.extend(present);
         Ok(FixedAppendLane {
+            native,
             execution,
             bindings,
             route,
@@ -182,6 +183,7 @@ impl FixedAppendLane<'_> {
         };
         let outputs = RegionOutputs::bound(self.execution.outputs.len(), |outputs| {
             self.execution.execute_bound_plan(
+                self.native,
                 inputs,
                 &extents,
                 &mut DeviceLane::default(),

@@ -83,7 +83,7 @@ fn cuda_verify_sibling_preserves_logical_narrow_attention() {
             )
             .unwrap()
         };
-        let primary = crate::session_plan::SessionPlan::Selected(build(graph));
+        let primary = crate::session_plan::SessionPlan::direct(build(graph));
         let uses_storage_attention = |graph: &Graph| {
             graph.nodes().iter().any(|(_, node)| {
                 node.domain() == nxrt_ir::RUNTIME_DOMAIN
@@ -223,7 +223,7 @@ fn recurrent_state_graph() -> Graph {
 }
 
 fn build_main_exec(graph: Graph) -> crate::session_plan::SessionPlan {
-    crate::session_plan::SessionPlan::Selected(
+    crate::session_plan::SessionPlan::direct(
         crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),

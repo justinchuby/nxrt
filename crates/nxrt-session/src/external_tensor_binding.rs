@@ -208,17 +208,19 @@ impl InferenceSession {
         output: &str,
         slot: &str,
     ) -> Option<&nxrt_ir::Node> {
-        match &self.exec {
-            crate::session_plan::SessionPlan::Selected(exec)
-                if exec.device_id().is_host_accessible() =>
-            {
-                host_writer(exec.graph(), input, output, slot)
-            }
-            crate::session_plan::SessionPlan::Selected(_) => None,
-            crate::session_plan::SessionPlan::Mixed { execution, .. } => {
-                execution.host_alias_writer(input, output, slot)
-            }
+        if let Some(routes) = self.exec.routing() {
+            return routes.host_alias_writer(
+                self.exec.native_regions().as_slice(),
+                input,
+                output,
+                slot,
+            );
         }
+        let exec = self.exec.single()?;
+        if !exec.device_id().is_host_accessible() {
+            return None;
+        }
+        host_writer(exec.graph(), input, output, slot)
     }
 
     /// Execute one eager forward and return transfer statistics in binding order.
@@ -261,13 +263,13 @@ impl crate::session_plan::SessionPlan {
         external: &mut [ExternalTensorBinding<'_>],
         lane: Option<&mut crate::hetero::DeviceLane>,
     ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
-        let exec = match self {
-            Self::Selected(exec) => exec,
-            Self::Mixed { execution, .. } => {
-                // SAFETY: same synchronous lifetime and caller alias contract.
-                return unsafe { execution.run_external_host(inputs, external, lane) };
-            }
-        };
+        if let Some((routes, native)) = self.routed_mut() {
+            // SAFETY: same synchronous lifetime and caller alias contract.
+            return unsafe { routes.run_external_host(native, inputs, external, lane) };
+        }
+        let exec = self
+            .single_mut()
+            .expect("unrouted session has one Native region");
         let mut bindings = Vec::with_capacity(external.len());
         for binding in external {
             // SAFETY: external owners stay borrowed for the whole call.

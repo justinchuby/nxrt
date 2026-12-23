@@ -91,11 +91,11 @@ pub(super) struct HostBindings {
     pub(super) bound: HashSet<ValueId>,
 }
 
-impl HeterogeneousExecutor {
-    pub(super) fn require_host_schedule(&self) -> Result<()> {
+impl RegionRouting {
+    pub(super) fn require_host_schedule(&self, native: &[Executor]) -> Result<()> {
         if self.first_device.is_some()
-            || self
-                .native_regions()
+            || native
+                .iter()
                 .any(|region| !region.device_id().is_host_accessible())
         {
             return Err(crate::executor::scoped_host_graph_error().into());
@@ -108,19 +108,21 @@ impl HeterogeneousExecutor {
             .get_or_init(|| BoundaryPorts::index(&self.graph, &self.partitions))
     }
 
-    fn host_writer(&self, region: usize) -> Option<&Executor> {
-        match &self.partitions[region].runner {
-            PartitionRunner::Native(child) if child.device_id().is_host_accessible() => Some(child),
-            _ => None,
-        }
+    fn host_writer<'a>(&self, native: &'a [Executor], region: usize) -> Option<&'a Executor> {
+        let PartitionRunner::Native(index) = self.partitions[region].runner else {
+            return None;
+        };
+        let child = &native[index.0];
+        child.device_id().is_host_accessible().then_some(child)
     }
 
-    pub(crate) fn host_alias_writer(
+    pub(crate) fn host_alias_writer<'a>(
         &self,
+        native: &'a [Executor],
         input: &str,
         output: &str,
         slot: &str,
-    ) -> Option<&nxrt_ir::Node> {
+    ) -> Option<&'a nxrt_ir::Node> {
         let (region, Some(past), out) = self.boundary_ports().route(Some(input), output).ok()?
         else {
             return None;
@@ -131,7 +133,7 @@ impl HeterogeneousExecutor {
         let PartitionExecution::CompiledHost(_) = part.partition.execution else {
             return None;
         };
-        let child = self.host_writer(region)?;
+        let child = self.host_writer(native, region)?;
         let data = part.input_feeds.iter().find(|feed| feed.value == past)?;
         let index = part.input_feeds.iter().find(|feed| {
             matches!(feed.source, InputSource::External)
@@ -151,12 +153,13 @@ impl HeterogeneousExecutor {
     /// InferenceSession::run_with_external_tensor_bindings.
     pub(crate) unsafe fn run_external_host(
         &mut self,
+        native: &mut [Executor],
         inputs: RegionInputs<'_>,
         external: &mut [ExternalTensorBinding<'_>],
         lane: Option<&mut DeviceLane>,
     ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
         if matches!(inputs, RegionInputs::ScopedHost(_)) {
-            self.require_host_schedule()?;
+            self.require_host_schedule(native)?;
         }
         let mut plan = HostBindings::default();
         let mut past = HashSet::new();
@@ -191,7 +194,7 @@ impl HeterogeneousExecutor {
                     )));
                 }
             }
-            let child = self.host_writer(region).ok_or_else(|| unsupported(format!(
+            let child = self.host_writer(native, region).ok_or_else(|| unsupported(format!(
                 "output '{output}' belongs to region #{region} without synchronous Host access; leave that output unbound for readback"
             )))?;
             let regional = (input.map(subgraph_value_name), subgraph_value_name(out));
@@ -209,6 +212,7 @@ impl HeterogeneousExecutor {
 
         let outputs = RegionOutputs::bound(self.outputs.len(), |outputs| {
             self.dispatch(
+                native,
                 inputs,
                 &extents,
                 lane,

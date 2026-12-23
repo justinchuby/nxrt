@@ -1,7 +1,6 @@
 use super::*;
 use crate::hetero::{
-    DeviceBuild, DeviceCoverPolicy, HeterogeneousExecutor, HeterogeneousPlan, PlacementDecision,
-    ProviderPlacement,
+    DeviceBuild, DeviceCoverPolicy, HeterogeneousPlan, PlacementDecision, ProviderPlacement,
 };
 use crate::plugin_provider::DevicePlacement;
 
@@ -141,11 +140,12 @@ fn build_host_candidate(
     if let Some(resources) = &selected.execution_resources {
         resources.validate_provider(owner.as_ref())?;
     }
-    match HeterogeneousExecutor::build_with_logging(
+    match SessionPlan::build_with_logging(
         plan,
         graph,
         weights,
         providers,
+        owner,
         selected.execution_resources.clone(),
         log_growing_symbols,
         preparation,
@@ -153,7 +153,7 @@ fn build_host_candidate(
         None,
         Some(cpu),
     ) {
-        Ok(execution) => SessionPlan::mixed(execution, owner).map(Some),
+        Ok(execution) => Ok(Some(execution)),
         Err(SessionError::LegacyHostBoundaryDeclined { reason }) => {
             // Ordinary placement may select different boundaries. No accepted
             // Host offer has been compiled in this abandoned attempt.
@@ -270,7 +270,7 @@ pub(super) fn build_with_placement(
         selected,
     } = environment;
     build_selected_for_session(graph, weights, ep, placement_mode, selected)
-        .map(SessionPlan::Selected)
+        .map(SessionPlan::direct)
 }
 
 struct CertifiedDevice<'a> {
@@ -370,7 +370,7 @@ pub(super) fn build_whole_candidate(
             environment.placement_mode,
             environment.selected,
         )
-        .map(SessionPlan::Selected);
+        .map(SessionPlan::direct);
     };
     let mode = environment.placement_mode;
     let selected = environment.selected;
@@ -393,7 +393,7 @@ pub(super) fn build_whole_candidate(
         // SAFETY: whole-only placement compiles once. Splitting requires
         // independent Compile batches on this exact pinned image.
         let result = unsafe {
-            HeterogeneousExecutor::build_automatic_for_session(
+            SessionPlan::build_automatic_for_session(
                 &graph,
                 &weights,
                 cpu.clone(),
@@ -432,7 +432,7 @@ pub(super) fn build_whole_candidate(
                 usize::MAX,
                 DeviceCoverPolicy::WholeDevice(policy.device_slot()),
             ) {
-                Ok(cover) => return SessionPlan::mixed(cover, cpu),
+                Ok(cover) => return Ok(cover),
                 Err(
                     decline @ SessionError::Optimize(
                         nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. },
@@ -447,7 +447,7 @@ pub(super) fn build_whole_candidate(
             plan(Arc::new(governed), scratch_bytes, policy)?
         }
     };
-    SessionPlan::mixed(cover, cpu)
+    Ok(cover)
 }
 
 fn automatic_host_fallback(
@@ -650,17 +650,17 @@ pub(super) fn build(
     limits: &nxrt_loader::OnnxLoadLimits,
     shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
 ) -> Result<SessionPlan> {
-    let heterogeneous = HeterogeneousExecutor::build_with_logging(
+    SessionPlan::build_with_logging(
         plan,
         graph,
         weights,
         providers,
+        cpu,
         execution_resources,
         log_growing_symbols,
         preparation,
         limits,
         shared_weights,
         None,
-    )?;
-    SessionPlan::mixed(heterogeneous, cpu)
+    )
 }

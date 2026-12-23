@@ -222,6 +222,60 @@ uses two events per copy and makes no guarantee of device overlap. Run
 `copy_async_fence_orders_h2d_prefetch_through_ep_api` with CUDA hardware to
 check both directions by delaying each queue separately.
 
+## Mixed Device/Host capture probe
+
+`mixed_cuda_capture_cost_probe` compares four isolated, warm execution lanes
+on the same synthetic FP32 graph: three exact Device regions
+(`Sigmoid -> Tanh -> Sigmoid`) and a Host `Softplus` reader. It checks ordinary
+eager submission, retired capture with the same fixed bindings, actual graph
+replay, and a second ordinary eager lane as a null. It checks the submission
+trace and changed-input parity outside the timer.
+
+Run on an idle NVIDIA device under the shared queue and host lock. From a
+checkout with the matching native CUDA toolchain:
+
+```sh
+tq run bash scripts/hostlock.sh run --owner "$USER" --reason "mixed CUDA capture" -- bash -c '
+    set -e
+    cargo build --release --locked -p nxrt-ep-cuda --lib
+    export NXRT_CUDA_PLUGIN_PATH="${CARGO_TARGET_DIR:-$PWD/target}/release/libnxrt_ep_cuda.so"
+    CUDA_VISIBLE_DEVICES=0 RAYON_NUM_THREADS=2 cargo test --release --locked \
+      -p nxrt-session --features cuda --test trusted_cuda_plugin \
+      mixed_cuda_capture_cost_probe -- --exact --ignored --nocapture
+'
+```
+
+The eight balanced samples per arm time synchronous calls through output
+publication and drop, not individual GPU kernels. A final repeat exposes
+drift. The paired warm recapture/no-record runs time the whole invocation
+following retirement, not recording alone. Report the ledger's retained
+Device bytes separately from driver overhead or peak memory. This probe does
+not justify enabling capture by default for a model.
+
+On one NVIDIA H200 (driver 580.196.07, CUDA 13.5.79), the release
+probe on runtime revision `282954ddf` gave the following synchronous
+microseconds per run, median [min, max] of eight 384-run batches per arm:
+
+| FP32 elements | Ordinary eager | Fixed eager | Replay | Eager null |
+|---:|---:|---:|---:|---:|
+| 256 | 63.71 [63.56, 63.82] | 46.38 [46.30, 46.47] | 41.28 [41.19, 41.37] | 63.98 [63.91, 66.09] |
+| 16,384 | 125.22 [125.10, 125.48] | 106.84 [106.72, 107.04] | 102.77 [102.73, 102.86] | 124.94 [124.75, 125.15] |
+
+Both shapes traced three single-call eager submissions, one three-call
+prepared-eager submission, and one three-call graph replay. Most of the
+observed eager-to-replay difference was already present with fixed
+bindings and one fence. The warm no-record and recapture invocation
+medians were 48.28 and 81.74 us at 256 elements, and 114.52 and 152.85 us
+at 16,384 elements. No-record always preceded recapture, so these are run
+latencies, not isolated capture costs or a break-even estimate.
+
+The host lock was held, no foreign compute PID was sampled on the GPU,
+and warm clock samples were 1,980 MHz. The closing repeat moved at most
+0.3% on the three measured paths and 3.2% on the eager null. All four
+lanes charged 2 MiB of retained Device backing at both widths under a
+64 MiB ledger limit. This does not resolve sub-granule lifetime differences
+or CUDA graph driver overhead.
+
 ## Multi-component / routed decoders (step-inputs capture, default-on)
 
 A multi-component pipeline decoder (e.g. gemma-3n / gemma4-e2b, and the
