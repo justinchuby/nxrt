@@ -1,0 +1,36 @@
+---
+name: inference-performance-triage
+description: Prioritize inference optimizations when a model misses a latency or throughput target, trails a reference implementation, or shows little end-to-end gain after tuning. Use for choosing experiments and deciding whether to ship, pivot, or run a full benchmark across CPU, GPU and accelerator backends.
+---
+
+# Close an inference performance gap
+
+Start with the user's unit of success. For a three-minute song in under three minutes, the budget is 180 wall seconds from request to usable output. For streaming, measure first playable audio and stalls separately. Keep memory savings, cold start and steady-state speed as separate results.
+
+## Before changing code
+
+1. Inspect the fastest relevant reference **early**. Pin its revision, read the actual execution path and inspect per-sample records. Compare stages, precision of both target and draft, cache layout, batch size, sampler, solver evaluations, output length, warmup, concurrency and timing boundaries. Flag unmatched settings. A published result on different hardware gives direction, not a controlled speedup.
+2. Establish the ordinary path on the same machine. Confirm the built plugin, model variant, dispatched kernels and fallbacks. Reuse saved prompts or intermediate inputs to isolate stages. Keep a separate end-to-end control through the user's real entry point.
+3. Rank opportunities by seconds recoverable on the critical path. For serial stages, a stage taking `t` seconds sped up by `s` saves `t × (1 − 1/s)`. For concurrent work, trace overlap and waits before attributing time. If removing a stage entirely still misses the target, identify what else must change.
+4. Write one falsifiable prediction before implementing. State the bottleneck, expected wall-time saving, cheapest experiment that could disprove it, and what result would change direction.
+
+## Find where the time goes
+
+- For memory-bound decode, estimate the bandwidth ceiling from bytes actually required per step, including repeated layer visits, scales, KV reads and any materialization. Compare with measured sustainable bandwidth. Account for batching and weight reuse. Peak bandwidth alone cannot predict application speed.
+- Benchmark the hot primitive at real shapes and dtypes. Test single-row GEMV and short verification GEMM separately. Check packed-weight consumption, copies, device waits, host round trips and command submissions. Count physical work after lowering. Graph node counts alone cannot establish dispatch cost.
+- If kernels are fast but the stage is slow, time the gaps between kernels and graphs. If a kernel is slow, fix that path before tuning scheduling around it. Preserve public model semantics and put provider-specific optimizations in the provider.
+- For speculative decoding, run **draft off first**, then the same target with draft enabled. Include proposal, sampling, verification, acceptance, KV commit or rollback and synchronization. Compare committed output tokens per elapsed second. Break even when average round cost is below ordinary time per token times committed tokens per round, over the same decode interval. Acceptance and proposals per second are diagnostics.
+
+## Spend benchmark time deliberately
+
+Start with a short representative replay. Include different prompt lengths and an additional architecture for a shared optimization where available. For long-context problems, replay a late window or prefill a long prefix. A tiny empty-cache test can miss the bottleneck.
+
+Warm both paths, alternate run order, isolate competing workloads and report variability. Separate prefill from steady decode. Compare equal work and hold quality settings fixed. Validate outputs, cache state and stopping behavior. For stochastic paths check the sampling distribution and quality even when seeds match.
+
+If repeated gains are within noise, or a proxy improves while the user's metric regresses, revisit the trace before adding more optimizations. Preserve a useful independent memory win under its own metric. Avoid changing defaults on an incomplete control.
+
+Run the full suite to verify a promising change, investigate a long-only failure, establish a missing baseline or fulfill an explicit request. Include cold start, sustained performance, quality, peak memory and regression coverage relevant to the claim. Report measured before/after, remaining gap and next experiment. Commits, merged PRs and elapsed effort do not measure progress toward a speed target.
+
+## Worked example from [nxrt #4721](https://github.com/justinchuby/nxrt/issues/4721)
+
+A ten-song run took 2,985 s for 2,138 s of audio. Music decoding alone consumed 1,609 s. Even making the entire 855 s render stage free would leave roughly 2,130 s, barely real time. Investigate the LM immediately. In a short probe, a draft change raised codes per round from 2.10 to 2.65 while throughput fell from 40.7 to 38.4 codes/s. The ordinary control was interrupted. Finish that control before claiming speculative speedup. These historical measurements do not prescribe a universal draft width.
