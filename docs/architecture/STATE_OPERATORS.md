@@ -636,6 +636,63 @@ not derive earlier recurrent values from a final value. The sibling-session
 test in `crates/nxrt-engine/tests/state_kv_pages/layers.rs` compares every
 retained row and the next recurrent update with a sequential reference.
 
+### Sparse checkpoints and paid replay
+
+Long proposals can make one recurrent state per token too expensive.
+An engine can choose intermediate snapshots where every group has an
+exact value. A group describes absolute boundaries with `RecoveryCuts`.
+A snapshot after n inputs is `n..=n`. A group with a compressed record
+and a pending tail must include only cuts where it can recover both.
+`RecoveryCuts::attention` derives coverage from actual retained pages,
+sink requirements and the requested lookback. Coverage alone grants no
+right to rewind a sequence. The caller must verify the input match,
+compatible owners and restore capability and keep the versions alive.
+
+```text
+verified input match                     48
+KV coverage         0 ──────────────────────────── 64
+group A             0        32     40             64
+group B             0        32        46          64
+joint snapshots     0        32                    64
+                             └── replay 16 ─► 48
+```
+
+The minimum of 40 and 46 would select a missing snapshot in group B.
+Intersect the intervals first, then query the latest common predecessor.
+An empty intersection has no restart, even at zero. A plan reports the
+match, the direct cut and the half-open input range to reconstruct.
+
+```rust
+let common = kv.intersect(&a).intersect(&b);
+let plan = common.plan(48).expect("verified common prefix");
+assert_eq!(plan.replay(), 32..48);
+
+// Start at zero and propose 64 steps with these checkpoint positions.
+let pending = stack.stage_sparse(ticket, &tokens, &common, advance)?;
+let accepted = NonZeroUsize::new(48).unwrap();
+assert_eq!(pending.plan(accepted)?, plan);
+let recovered = pending.publish_prefix(accepted, 16)?;
+assert_eq!(recovered.pin.get().rows(), 48);
+```
+
+For new proposals `stage_sparse` treats the supplied cuts as a retention
+schedule. It always has the pinned base and retains the complete final
+carry. Partial acceptance selects an actual staged checkpoint or the
+base. The engine checks the explicit replay budget before trimming the
+private suffix, runs only the missing steps with the same inputs and
+callback, and publishes once. A mismatch against a saved output via
+`PartialEq`, a failed step or cancellation discards the entire attempt.
+The base and intermediate cuts never get re-published during replay.
+The result reports replay reads separately from proposal reads.
+
+This mode requires a deterministic transition. Store every relevant input,
+including previous sampling decisions. Output comparison cannot detect
+hidden side effects or prove equality of unobserved state. Use ordinary
+`stage` for no replay. Both paths retain the proposed outputs. Only
+the sparse path borrows the inputs and callback until the decision.
+The checkpoint schedule applies to this proposal, with no automatic
+cross-request lookup or permanent snapshot index.
+
 ## Accepting only part of a candidate
 
 The Mobius test `speculative_cuts_replay_hybrid_state_and_keep_the_decision_draws`

@@ -31,17 +31,28 @@ fn store(pages: usize, scratch_pages: usize) -> anyhow::Result<PagedKvStore> {
     )?)
 }
 
+#[path = "layers/sparse.rs"]
+mod sparse;
+
 fn stack(pool: &PagedKvStore, encoding: StateEncoding) -> anyhow::Result<PagedLayers> {
+    stack_with_capacity(pool, encoding, 16)
+}
+
+fn stack_with_capacity(
+    pool: &PagedKvStore,
+    encoding: StateEncoding,
+    capacity: usize,
+) -> anyhow::Result<PagedLayers> {
     let cpu = CpuExecutionProvider::new()?;
     let program = |dv| -> anyhow::Result<_> {
-        let graph = fixture_with_geometry(encoding, 16, dv)?;
+        let graph = fixture_with_geometry(encoding, capacity, dv)?;
         let feedback = graph
             .opset_import(nxrt_ir::state::DOMAIN)
             .is_none()
             .then(|| nxrt_ir::state::KvFeedback {
                 past: graph.inputs()[..2].try_into().unwrap(),
                 present: graph.outputs()[2..].try_into().unwrap(),
-                capacity: 16.try_into().unwrap(),
+                capacity: capacity.try_into().unwrap(),
             });
         let proof = KvRowRegion::probe(&graph, feedback)
             .map_err(anyhow::Error::msg)?

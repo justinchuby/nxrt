@@ -1,5 +1,8 @@
 //! Dependent layers and an immutable carry share one committed boundary.
 //! A later query may depend on earlier contexts, so bind it only when ready.
+mod sparse;
+pub use sparse::{RecoveredPrefix, SparsePagedLayers};
+
 use super::super::{Candidate, PagedKvStep, geometries};
 use super::{PagedHistory, PagedKvStore};
 use anyhow::{Context, Result, ensure};
@@ -67,6 +70,17 @@ impl PagedLayers {
         inputs: &[I],
         mut advance: impl FnMut(&mut PagedLayerStep<'_>, &C, &I) -> Result<(C, R)>,
     ) -> Result<PendingPagedLayers<C, R>> {
+        self.stage_retaining(ticket, inputs, &mut advance, |_| true)
+            .map(PendingPagedLayers)
+    }
+
+    fn stage_retaining<C, I, R>(
+        &self,
+        ticket: WriteTicket<PagedBundle<C>>,
+        inputs: &[I],
+        advance: &mut impl FnMut(&mut PagedLayerStep<'_>, &C, &I) -> Result<(C, R)>,
+        mut retain: impl FnMut(usize) -> bool,
+    ) -> Result<StagedLayers<C, R>> {
         ticket.ensure_active()?;
         let base = ticket.base().get();
         if !Arc::ptr_eq(&self.store.0, &base.history.store.0) {
@@ -87,36 +101,31 @@ impl PagedLayers {
         let seq = candidate.sequence();
         let mut carries = Vec::new();
         let mut outputs = Vec::new();
+        let mut rolling = None;
         for (offset, input) in inputs.iter().enumerate() {
             ticket.ensure_active()?;
-            let mut step = PagedLayerStep {
-                token: candidate.cache.begin_token(seq).with_context(|| {
-                    format!(
-                        "reserve paged stack token {offset} at position {}",
-                        base.rows() + offset
-                    )
-                })?,
-                steps: &self.steps,
-                bytes_read: &candidate.bytes_read,
-                active: &|| ticket.ensure_active(),
-                failed: false,
-            };
-            let previous = carries.last().unwrap_or(&base.carry);
-            let (carry, output) = advance(&mut step, previous, input).with_context(|| {
-                format!(
-                    "advance paged stack token {offset} at position {}",
-                    step.position()
-                )
+            let position = base.rows() + offset;
+            let previous = rolling
+                .as_ref()
+                .or_else(|| carries.last())
+                .unwrap_or(&base.carry);
+            let token = candidate.cache.begin_token(seq).with_context(|| {
+                format!("reserve paged stack token {offset} at position {position}")
             })?;
-            ticket.ensure_active()?;
-            ensure!(
-                !step.failed,
-                "paged stack token {offset} suppressed a layer failure, discard the attempt and retry"
-            );
-            step.token
-                .finish()
-                .with_context(|| format!("finish paged stack token {offset}"))?;
-            carries.push(carry);
+            let (carry, output) = self.run_token(
+                token,
+                &candidate.bytes_read,
+                &ticket,
+                previous,
+                input,
+                advance,
+            )?;
+            if retain(position + 1) {
+                carries.push(carry);
+                rolling = None;
+            } else {
+                rolling = Some(carry);
+            }
             outputs.push(output);
         }
         let bytes_read = candidate.bytes_read.get();
@@ -127,13 +136,43 @@ impl PagedLayers {
         };
         drop(loan);
         ticket.ensure_active()?;
-        Ok(PendingPagedLayers {
+        Ok(StagedLayers {
             ticket,
             history,
             carries,
             outputs,
             bytes_read,
         })
+    }
+
+    fn run_token<C, I, R>(
+        &self,
+        token: TokenAppend<'_>,
+        bytes_read: &Cell<usize>,
+        ticket: &WriteTicket<PagedBundle<C>>,
+        previous: &C,
+        input: &I,
+        advance: &mut impl FnMut(&mut PagedLayerStep<'_>, &C, &I) -> Result<(C, R)>,
+    ) -> Result<(C, R)> {
+        let position = token.position();
+        let mut step = PagedLayerStep {
+            token,
+            steps: &self.steps,
+            bytes_read,
+            active: &|| ticket.ensure_active(),
+            failed: false,
+        };
+        let result = advance(&mut step, previous, input)
+            .with_context(|| format!("advance paged stack at position {position}"))?;
+        ticket.ensure_active()?;
+        ensure!(
+            !step.failed,
+            "paged stack at position {position} suppressed a layer failure, discard the attempt and retry"
+        );
+        step.token
+            .finish()
+            .with_context(|| format!("finish paged stack at position {position}"))?;
+        Ok(result)
     }
 }
 
@@ -192,7 +231,9 @@ impl PagedLayerStep<'_> {
 
 /// Each legal nonempty cut has an exact carry, never a truncated final carry.
 #[must_use = "publish a complete cut or drop to abort all groups"]
-pub struct PendingPagedLayers<C, R> {
+pub struct PendingPagedLayers<C, R>(StagedLayers<C, R>);
+
+struct StagedLayers<C, R> {
     ticket: WriteTicket<PagedBundle<C>>,
     history: PagedHistory,
     carries: Vec<C>,
@@ -202,26 +243,29 @@ pub struct PendingPagedLayers<C, R> {
 
 impl<C, R> PendingPagedLayers<C, R> {
     pub fn outputs(&self) -> &[R] {
-        &self.outputs
+        &self.0.outputs
     }
     pub fn bytes_read(&self) -> usize {
-        self.bytes_read
+        self.0.bytes_read
     }
 
-    pub fn publish_prefix(mut self, accepted: NonZeroUsize) -> Result<VersionPin<PagedBundle<C>>> {
-        self.ticket.ensure_active()?;
+    pub fn publish_prefix(self, accepted: NonZeroUsize) -> Result<VersionPin<PagedBundle<C>>> {
+        let StagedLayers {
+            ticket,
+            mut history,
+            mut carries,
+            ..
+        } = self.0;
+        ticket.ensure_active()?;
         let count = accepted.get();
         ensure!(
-            count <= self.carries.len(),
+            count <= carries.len(),
             "cannot accept {count} tokens from {} staged boundaries, choose a shorter cut",
-            self.carries.len()
+            carries.len()
         );
-        let cut = self.ticket.base().get().rows() + count;
-        self.history.trim(cut)?;
-        let carry = self.carries.swap_remove(count - 1);
-        Ok(self.ticket.publish_pinned(PagedBundle {
-            history: self.history,
-            carry,
-        })?)
+        let cut = ticket.base().get().rows() + count;
+        history.trim(cut)?;
+        let carry = carries.swap_remove(count - 1);
+        Ok(ticket.publish_pinned(PagedBundle { history, carry })?)
     }
 }
