@@ -83,10 +83,12 @@ extracted region if its selected provider claims a member as a graph-backed
 kernel; claims for nodes assigned elsewhere do not block it. An incompatible
 cost-based split fails rather than silently reassigning the node. An
 assignment to just one provider still runs the whole graph on that provider.
-An exclusive Host assignment may select one exact, whole-graph offer for a
-graph with private control-flow bodies and fixed tensor ports. The provider
-compiles the bodies under the same Host resource scope. A partial offer
-cannot turn a control-flow body into a region boundary.
+A fixed Host assignment (including pins or exclusions) may select one
+exact, whole-graph offer for a graph with private control-flow bodies and
+fixed tensor ports. Explicit resource admission can compare such offers
+across providers without splitting the graph. The provider compiles the
+bodies under the same Host resource scope. A partial offer cannot turn
+a control-flow body into a region boundary.
 For both automatic and ordered selection, legacy
 boundary checks run before accepted Host offers compile. A legacy boundary
 decline may retry ordinary placement; a compiled-region failure is terminal.

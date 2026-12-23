@@ -3781,50 +3781,158 @@ fn fixed_private_if_graph() -> Graph {
 }
 
 #[test]
-fn exclusive_host_cover_keeps_fixed_control_flow_private() {
+fn fixed_host_assignments_keep_control_flow_private() {
     let graph = fixed_private_if_graph();
     let weights = weights();
     let slots = crate::ExecutionProviderOrder::new(Arc::new(AcceleratorEp::new(vec![])))
         .then(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()));
-    let mut session = crate::InferenceSession::builder()
-        .model_graph(graph.clone(), weights)
-        .execution_providers(slots)
-        .placement_control(PlacementControl::new().require_exclusive(EpId(1)))
+    let order = graph.topological_order().unwrap();
+    for (policy, control) in [
+        (
+            "exclusive",
+            PlacementControl::new().require_exclusive(EpId(1)),
+        ),
+        (
+            "pinned",
+            PlacementControl::new().pin_region(
+                crate::RegionSelector::Nodes(order.iter().copied().collect()),
+                EpId(1),
+            ),
+        ),
+        ("excluded", PlacementControl::new().exclude_ep(EpId(0))),
+    ] {
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(slots.clone())
+            .placement_control(control)
+            .build()
+            .unwrap_or_else(|error| panic!("{policy} Host assignment: {error}"));
+        let plan = session.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(plan.partitions.len(), 1);
+        assert_eq!(plan.partitions[0].ep, EpId(1));
+        assert_eq!(plan.partitions[0].nodes, order);
+        assert!(plan.transfers.is_empty());
+        let source = plan.legalized_graph.as_deref().unwrap();
+        assert_eq!(source.opset_import(""), Some(11));
+        assert!(source.subgraphs().values().all(|body| {
+            body.nodes().values().any(|node| {
+                node.op_type == "Unsqueeze"
+                    && node.inputs().len() == 1
+                    && node.attributes.contains_key("axes")
+            })
+        }));
+
+        let mut retained_output = None;
+        for (take_then, values) in [
+            (true, [-2., 3., -7., 8.]),
+            (true, [2., -3., 7., -8.]),
+            (false, [4., -1., 5., -9.]),
+            (true, [-3., 2., 9., 7.]),
+        ] {
+            let condition =
+                Tensor::from_raw(DataType::Bool, vec![], &[u8::from(take_then)]).unwrap();
+            let x = Tensor::from_f32(&[4], &values).unwrap();
+            let inputs = [("condition", &condition), ("x", &x)];
+            let actual = session.run(&inputs).unwrap();
+            assert_byte_identical(&actual, &reference(&graph, &inputs));
+            if retained_output.is_none() {
+                retained_output = actual.into_iter().next();
+            }
+        }
+        assert_eq!(retained_output.unwrap().to_vec_f32(), [0., 3., 0., 8.]);
+    }
+}
+
+#[test]
+fn private_control_flow_resource_admission_compares_only_exact_whole_offers() {
+    let graph = fixed_private_if_graph();
+    let weights = weights();
+    let nodes = graph.topological_order().unwrap();
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let members: Vec<_> = view.nodes().collect();
+    let whole = SourceRegionClaim::from_membership(&view, &members, |_| true);
+    let single = |member| {
+        SourceRegionClaim::from_membership(&view, std::slice::from_ref(&member), |n| n == member)
+    };
+    let head = single(members[0]);
+    let tail = single(members[1]);
+    let mut extra_port = whole.clone();
+    extra_port.output_values.extend(&head.output_values);
+    let mut invalid = AcceleratorEp::new(vec![]);
+    invalid.host_model_paths = Some(ModelPathLog::default());
+    invalid.host_offers = Some(vec![head, tail, extra_port]);
+    invalid.host_work_failure = Some("unusable control-flow offer was priced");
+
+    let mut denied = AcceleratorEp::new(vec![]);
+    denied.host_model_paths = Some(ModelPathLog::default());
+    denied.host_offers = Some(vec![whole]);
+    let denied = Arc::new(denied);
+    let visits = Arc::new(Mutex::new(Vec::new()));
+    let admissions = visits.clone();
+    let slots = crate::ExecutionProviderOrder::new(Arc::new(invalid))
+        .then(denied.clone())
+        .then(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()));
+    let builder = || {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(slots.clone())
+            .option("optimization", "none")
+    };
+    let split = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(1))
+        .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(2));
+    let Err(error) = builder()
+        .placement_control(split)
+        .compiled_host_placement(|_| {
+            panic!("resource admission cannot authorize a control-flow cut")
+        })
+        .build()
+    else {
+        panic!("pins across providers cannot select an exact whole offer");
+    };
+    assert!(matches!(
+        error,
+        SessionError::HeterogeneousExecutionUnsupported { .. }
+    ));
+    assert!(
+        denied
+            .host_model_paths
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut session = builder()
+        .compiled_host_placement(move |cover| {
+            let [region] = cover.partitions.as_slice() else {
+                panic!("private control flow must remain in one region");
+            };
+            assert_eq!(region.nodes, nodes);
+            assert_eq!(region.outputs, graph.outputs());
+            assert!(cover.transfers.is_empty());
+            admissions.lock().unwrap().push(region.ep);
+            Ok(region.ep == EpId(2))
+        })
         .build()
         .unwrap();
-    let plan = session.heterogeneous_plan().unwrap();
-    assert!(plan.is_compiled_host_cover());
-    assert_eq!(plan.partitions.len(), 1);
-    assert_eq!(plan.partitions[0].ep, EpId(1));
-    assert_eq!(plan.partitions[0].nodes, graph.topological_order().unwrap());
-    assert!(plan.transfers.is_empty());
-    let source = plan.legalized_graph.as_deref().unwrap();
-    assert_eq!(source.opset_import(""), Some(11));
-    assert!(source.subgraphs().values().all(|body| {
-        body.nodes().values().any(|node| {
-            node.op_type == "Unsqueeze"
-                && node.inputs().len() == 1
-                && node.attributes.contains_key("axes")
-        })
-    }));
-
-    let mut retained_output = None;
-    for (take_then, values) in [
-        (true, [-2., 3., -7., 8.]),
-        (true, [2., -3., 7., -8.]),
-        (false, [4., -1., 5., -9.]),
-        (true, [-3., 2., 9., 7.]),
-    ] {
-        let condition = Tensor::from_raw(DataType::Bool, vec![], &[u8::from(take_then)]).unwrap();
-        let x = Tensor::from_f32(&[4], &values).unwrap();
-        let inputs = [("condition", &condition), ("x", &x)];
-        let actual = session.run(&inputs).unwrap();
-        assert_byte_identical(&actual, &reference(&graph, &inputs));
-        if retained_output.is_none() {
-            retained_output = actual.into_iter().next();
-        }
-    }
-    assert_eq!(retained_output.unwrap().to_vec_f32(), [0., 3., 0., 8.]);
+    assert_eq!(*visits.lock().unwrap(), [EpId(1), EpId(2)]);
+    assert!(denied.compiled_host_claims.lock().unwrap().is_empty());
+    assert!(
+        session
+            .heterogeneous_plan()
+            .unwrap()
+            .is_compiled_host_cover()
+    );
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    let actual = session
+        .run(&[("condition", &condition), ("x", &x)])
+        .unwrap();
+    assert_eq!(actual[0].to_vec_f32(), [0., 2., 0., 4.]);
 }
 
 #[test]
