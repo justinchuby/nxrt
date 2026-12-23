@@ -55,21 +55,36 @@ impl Executor {
 }
 
 /// Only the issuing executor may apply a compact output to its local port.
-#[derive(Clone, Copy)]
 pub struct KvTail {
-    pub(super) owner: ExecutorInstanceId,
-    pub(super) output: ValueId,
+    owner: ExecutorInstanceId,
+    output: ValueId,
+    dtype: DataType,
     full: [usize; 4],
     rows: usize,
 }
 
 impl KvTail {
-    pub(super) fn matches_destination(&self, binding: &DeviceIoBinding) -> bool {
+    pub(super) fn validate(
+        &self,
+        executor: &Executor,
+        name: &str,
+        binding: &DeviceIoBinding,
+    ) -> Result<()> {
         let mut shape = self.full;
         shape[2] = self.rows;
-        !binding.binds_input()
-            && binding.physical_shape() == shape
-            && binding.logical_shape() == shape
+        if executor.instance_id() != self.owner
+            || executor.output_index.get(name) != Some(&self.output)
+            || binding.binds_input()
+            || binding.dtype != self.dtype
+            || binding.physical_shape() != shape
+            || binding.logical_shape() != shape
+        {
+            return Err(RuntimeError::Internal(format!(
+                "compact KV binding '{name}' must belong to the certified writer and match its output-only {:?} {shape:?} destination. Rebuild the region bindings",
+                self.dtype
+            )));
+        }
+        Ok(())
     }
 
     pub fn history(&self) -> &[usize; 4] {
@@ -77,9 +92,19 @@ impl KvTail {
     }
 }
 
+/// One slot per caller binding, including ordinary ports. Projection
+/// borrows the proof before grouping bindings into private region order.
+pub struct KvTails(SmallVec<[Option<KvTail>; 2]>);
+
+impl KvTails {
+    pub fn get(&self, binding: usize) -> Option<&KvTail> {
+        self.0.get(binding)?.as_ref()
+    }
+}
+
 /// Check source geometry against the actual compiled writer. The writer
 /// resolves the three source names and proves exclusive use of the history.
-pub fn caller_sized_kv_tail_shapes<'a>(
+pub fn bind_kv_tails<'a>(
     graph: &Graph,
     writer: impl Fn(&str, &str, &str) -> Option<HostWriter<'a>>,
     inputs: &[(&str, crate::HostTensorRef<'_>)],
@@ -87,7 +112,7 @@ pub fn caller_sized_kv_tail_shapes<'a>(
     pairs: &[(&str, &str)],
     positions: &str,
     require_retained: bool,
-) -> Result<HashMap<ValueId, KvTail>> {
+) -> Result<KvTails> {
     let invalid = |reason: String| RuntimeError::UnsupportedModel {
         reason: format!("caller-sized compact KV: {reason}"),
     };
@@ -110,12 +135,13 @@ pub fn caller_sized_kv_tail_shapes<'a>(
         )));
     }
     let captures = graph.captured_inputs_by_node();
-    let mut full_shapes = HashMap::new();
     if pairs.is_empty() {
         return Err(invalid(
             "supply the names of the certified past/present pairs".into(),
         ));
     }
+    let mut tails = KvTails(SmallVec::new());
+    tails.0.resize_with(bindings.len(), || None);
     for &(past, present) in pairs {
         let history = input(past)
             .ok_or_else(|| invalid(format!("supply the retained Host input '{past}'")))?;
@@ -153,18 +179,21 @@ pub fn caller_sized_kv_tail_shapes<'a>(
             )));
         }
         let expected = [1, heads, rows, width];
-        let mut matching = bindings.iter().filter(|b| b.output_name() == Some(present));
-        let exact = matching.next().is_some_and(|b| {
+        let mut matching = bindings
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.output_name() == Some(present));
+        let destination = matching.next().filter(|(_, b)| {
             !b.binds_input()
                 && b.dtype == history.dtype()
                 && b.physical_shape() == expected
                 && b.logical_shape() == expected
         });
-        if !exact || matching.next().is_some() {
+        let (Some((index, _)), None) = (destination, matching.next()) else {
             return Err(invalid(format!(
                 "bind '{present}' once as an output-only buffer matching the history dtype with exact draft shape {expected:?}"
             )));
-        }
+        };
         let value = graph
             .outputs()
             .iter()
@@ -208,16 +237,14 @@ pub fn caller_sized_kv_tail_shapes<'a>(
                 "terminal output '{present}' from '{past}' has no caller-sized compact declaration covering {rows} rows; use ordinary full output"
             )));
         };
-        if full_shapes
-            .insert(
-                value,
-                KvTail {
-                    owner: writer.executor.instance_id(),
-                    output: writer.output,
-                    full: [1, heads, capacity, width],
-                    rows,
-                },
-            )
+        if tails.0[index]
+            .replace(KvTail {
+                owner: writer.executor.instance_id(),
+                output: writer.output,
+                dtype: history.dtype(),
+                full: [1, heads, capacity, width],
+                rows,
+            })
             .is_some()
         {
             return Err(invalid(format!(
@@ -225,7 +252,7 @@ pub fn caller_sized_kv_tail_shapes<'a>(
             )));
         }
     }
-    Ok(full_shapes)
+    Ok(tails)
 }
 
 /// Owns the executor's one port table until the last use of its borrowed
@@ -253,6 +280,17 @@ impl<'exec, 'input> BindingScope<'exec, 'input> {
         lifetime: RunBindingLifetime,
     ) -> Result<Self> {
         let mut scope = Self::from_scratch(executor, (), lifetime);
+        for tail in regional.iter().filter_map(|port| port.compact_history) {
+            // The projection exclusively borrows the validated destination.
+            // The receiving executor must still be the certified writer.
+            if tail.owner != scope.executor.instance_id() {
+                return Err(RuntimeError::Internal(
+                    "compact KV loan belongs to another executor. Bind it on the certified writer"
+                        .into(),
+                ));
+            }
+            scope.bindings.projected_tails = true;
+        }
         scope
             .executor
             .bind_device_ports(&mut scope.bindings, bindings, regional, geometry)?;
@@ -694,14 +732,7 @@ impl Executor {
         inputs: &[(&str, crate::HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<crate::DeviceBindingOutputs> {
-        self.run_scoped_bound_outputs(
-            Some(inputs),
-            &[],
-            bindings,
-            &mut [],
-            Default::default(),
-            &mut [],
-        )
+        self.run_scoped_bound_outputs(Some(inputs), &[], bindings, &mut [], None, &mut [])
     }
 
     pub fn run_with_caller_sized_kv_tails(
@@ -712,7 +743,7 @@ impl Executor {
         positions: &str,
         require_retained: bool,
     ) -> Result<crate::DeviceBindingOutputs> {
-        let tails = caller_sized_kv_tail_shapes(
+        let tails = bind_kv_tails(
             self.graph(),
             |past, present, slot| self.host_writer(past, present, slot),
             inputs,
@@ -721,7 +752,7 @@ impl Executor {
             positions,
             require_retained,
         )?;
-        self.run_scoped_bound_outputs(Some(inputs), &[], bindings, &mut [], tails, &mut [])
+        self.run_scoped_bound_outputs(Some(inputs), &[], bindings, &mut [], Some(&tails), &mut [])
     }
 
     pub(super) fn run_device_bindings<I: RunInput>(
@@ -741,7 +772,7 @@ impl Executor {
         feeds: &[(&str, RegionFeed<'_>)],
         bindings: &mut [DeviceIoBinding],
         regional: &mut [RegionBinding<'_>],
-        compact_tail_full_shapes: HashMap<ValueId, KvTail>,
+        direct_tails: Option<&KvTails>,
         buffers: &mut [RegionBuffer<'_>],
     ) -> Result<crate::DeviceBindingOutputs> {
         // A Host invocation still requires Host access with zero supplied
@@ -752,7 +783,7 @@ impl Executor {
         let inputs = host.unwrap_or_default();
         let (mut scope, submission) =
             BindingScope::eager(self, bindings, regional, RunBindingLifetime::Scoped)?;
-        scope.bindings.compact_tail_full_shapes = compact_tail_full_shapes;
+        scope.bindings.direct_tails = direct_tails;
         scope
             .executor
             .bind_region_buffers(&mut scope.bindings, buffers)?;
@@ -829,4 +860,90 @@ impl Executor {
             .executor
             .run_scoped(&copied, captures.owned, &scope.bindings)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn compact_kv_proof_follows_the_bound_port_and_its_writer() {
+    use nxrt_ir::{Node, NodeId, static_shape};
+    // This exercises binding only. No CPU kernel receives a compact output.
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, y, z] = ["x", "y", "z"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1, 2, 5, 3])));
+    graph.add_input(x);
+    for (index, out) in [y, z].into_iter().enumerate() {
+        graph.insert_node(Node::new(
+            NodeId(index as u32),
+            "Neg",
+            vec![Some(x)],
+            vec![out],
+        ));
+        graph.add_output(out);
+    }
+    let build = || {
+        session_build::build(
+            graph.clone(),
+            Arc::new(WeightStore::new()),
+            auto_detect_cpu_ep().unwrap(),
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap()
+    };
+    let mut exec = build();
+    let mut other = build();
+    let allocate = |name: &str, rows| {
+        let shape = vec![1, 2, rows, 3];
+        exec.allocate_device_output_binding(name.into(), DataType::Float32, shape.clone(), shape)
+            .unwrap()
+    };
+    let mut full = [allocate("y", 5)];
+    let mut compact = allocate("z", 2);
+    let proof = KvTail {
+        owner: exec.instance_id(),
+        output: exec.output_index["z"],
+        dtype: DataType::Float32,
+        full: [1, 2, 5, 3],
+        rows: 2,
+    };
+    assert!(proof.validate(&exec, "y", &compact).is_err());
+    assert!(proof.validate(&exec, "z", &full[0]).is_err());
+    compact.dtype = DataType::Int32;
+    assert!(proof.validate(&exec, "z", &compact).is_err());
+    compact.dtype = DataType::Float32;
+    let mut projected = [RegionBinding::new(&mut compact, None, Some("z".into())).unwrap()];
+    projected[0].project_tail(&exec, &proof).unwrap();
+    // Identical output IDs and shapes cannot delegate a second executor.
+    let error = BindingScope::device(
+        &mut other,
+        &mut [],
+        &mut projected,
+        PortGeometry::Current,
+        RunBindingLifetime::Scoped,
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("certified writer"), "{error}");
+    let mut scope = BindingScope::device(
+        &mut exec,
+        &mut full,
+        &mut projected,
+        PortGeometry::Current,
+        RunBindingLifetime::Scoped,
+    )
+    .unwrap();
+    scope.bindings.finish_ports();
+    let external = &scope.bindings;
+    assert!(external.has_compact_tails());
+    assert!(external.compact_tail(&external.outputs[&y]).is_none());
+    assert!(std::ptr::eq(
+        external.compact_tail(&external.outputs[&z]).unwrap(),
+        &proof
+    ));
+    drop(scope);
+    let scope = BindingScope::persistent(&mut exec, &mut full, PortGeometry::Current).unwrap();
+    assert!(!scope.bindings.has_compact_tails());
+    assert!(!scope.bindings.outputs.contains_key(&z));
 }

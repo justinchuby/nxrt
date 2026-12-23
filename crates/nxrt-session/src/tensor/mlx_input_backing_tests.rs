@@ -695,7 +695,25 @@ fn mlx_retained_kv_tail_uses_exact_compiled_rows() {
         assert_eq!(output.physical_shape(), patch_shape);
         let mut expected = vec![0xa5; n];
         output.write_bytes(0, &expected).unwrap();
-        for (base, valid) in [(0, true), (5, false), (5 - rows, true)] {
+        let feed = session
+            .allocate_device_binding(
+                name,
+                None::<String>,
+                patch_type,
+                patch_shape.to_vec(),
+                patch_shape.to_vec(),
+            )
+            .unwrap();
+        let mut bindings = [output, feed];
+        // Keep the original Host-feed case, then put the compact destination
+        // on either side of another binding. In mixed plans they belong to
+        // different regions, so the local index can differ from the caller's.
+        for (base, valid, output_slot) in [
+            (0, true, 0),
+            (5, false, 1),
+            (5 - rows, true, 1),
+            (1, true, 0),
+        ] {
             let mut positions: Vec<_> = (base..base + rows).map(|p| p as i64).collect();
             if !valid && rows == 2 {
                 positions = vec![1, 3];
@@ -712,26 +730,52 @@ fn mlx_retained_kv_tail_uses_exact_compiled_rows() {
                 })
                 .collect();
             let patch = Tensor::from_raw(patch_type, patch_shape.to_vec(), &patch_bytes).unwrap();
+            if bindings[output_slot].output_name().is_none() {
+                bindings.swap(0, 1);
+            }
+            bindings[1 - output_slot]
+                .write_bytes(0, patch.as_bytes())
+                .unwrap();
             let invoke = |session: &mut crate::InferenceSession,
                           history: &Tensor,
-                          output: &mut DeviceIoBinding| {
+                          bindings: &mut [DeviceIoBinding],
+                          pairs: &[(&str, &str)]| {
+                let feeds = [
+                    ("history", history.borrow_host().unwrap()),
+                    ("positions", slot.borrow_host().unwrap()),
+                    (name, patch.borrow_host().unwrap()),
+                ];
+                let host_patch = base == 0;
                 session.run_host_inputs_with_retained_kv_tails(
-                    &[
-                        ("history", history.borrow_host().unwrap()),
-                        ("positions", slot.borrow_host().unwrap()),
-                        (name, patch.borrow_host().unwrap()),
-                    ],
-                    std::slice::from_mut(output),
-                    &[("history", "next")],
+                    if host_patch { &feeds } else { &feeds[..2] },
+                    if host_patch {
+                        &mut bindings[..1]
+                    } else {
+                        bindings
+                    },
+                    pairs,
                     "positions",
                 )
             };
+            let pair = ("history", "next");
             if base == 0 {
-                let error = invoke(&mut session, &make(), &mut output).unwrap_err();
+                let error = invoke(&mut session, &make(), &mut bindings, &[pair]).unwrap_err();
                 assert!(error.to_string().contains("live original"), "{error}");
-                assert_eq!(output.read_bytes_range(0, n).unwrap(), expected);
+                assert_eq!(
+                    bindings[output_slot].read_bytes_range(0, n).unwrap(),
+                    expected
+                );
             }
-            let result = invoke(&mut session, &history, &mut output);
+            if output_slot == 1 && valid {
+                let error =
+                    invoke(&mut session, &history, &mut bindings, &[pair, pair]).unwrap_err();
+                assert!(error.to_string().contains("requested twice"), "{error}");
+                assert_eq!(
+                    bindings[output_slot].read_bytes_range(0, n).unwrap(),
+                    expected
+                );
+            }
+            let result = invoke(&mut session, &history, &mut bindings, &[pair]);
             if valid {
                 assert!(result.unwrap()[0].is_none());
                 let full = reference
@@ -759,7 +803,10 @@ fn mlx_retained_kv_tail_uses_exact_compiled_rows() {
                     "{error}"
                 );
             }
-            assert_eq!(output.read_bytes_range(0, n).unwrap(), expected);
+            assert_eq!(
+                bindings[output_slot].read_bytes_range(0, n).unwrap(),
+                expected
+            );
             assert_eq!(history.as_bytes().as_ptr(), address);
             assert_eq!(history.as_bytes(), original);
         }
