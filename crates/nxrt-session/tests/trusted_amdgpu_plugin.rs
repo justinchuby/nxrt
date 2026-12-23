@@ -374,10 +374,27 @@ fn rocm_plugin_rejects_bad_ordinal_and_unclaimed_matmul() {
         build(0, DataType::Int32, 29).is_err(),
         "strict ROCm must never fall back to CPU MatMul"
     );
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn built_in_rocm_keeps_legacy_matmul_on_the_whole_provider()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut session = build(0, DataType::Float32, 28)?;
+    assert!(session.heterogeneous_placement_report().is_none());
+    assert_eq!(session.graph().opset_import(""), Some(28));
+    let node = session.graph().nodes().values().next().unwrap();
     assert!(
-        build(0, DataType::Float32, 28).is_err(),
-        "strict ROCm must reject pre-29 graphs"
+        node.runtime_artifact::<PluginPartitionArtifact>().is_some(),
+        "ROCm must privately prepare the older source instead of using Host fallback"
     );
+    let a = Tensor::from_f32(&[2, 2], &[1., 2., 3., 4.])?;
+    let b = Tensor::from_f32(&[2, 2], &[5., 6., 7., 8.])?;
+    assert_eq!(
+        session.run(&[("a", &a), ("b", &b)])?[0].to_vec_f32(),
+        [19., 22., 43., 50.]
+    );
+    Ok(())
 }
 
 #[test]
