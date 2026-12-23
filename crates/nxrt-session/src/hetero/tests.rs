@@ -6083,7 +6083,7 @@ fn compiled_host_split_passes_the_source_path_and_optimization_limit() {
     let mut host = AcceleratorEp::new(vec!["Add"]);
     host.host_model_paths = Some(paths.clone());
     let host = Arc::new(host);
-    let providers = [
+    let mut providers = [
         ProviderPlacement {
             ep: EpId(0),
             provider: host.clone(),
@@ -6095,9 +6095,16 @@ fn compiled_host_split_passes_the_source_path_and_optimization_limit() {
     let weights = Arc::new(WeightStore::new());
     let limits = OnnxLoadLimits::default();
     let model_path = std::path::absolute("selected-host-source.onnx").unwrap();
-    let plan = plan_automatic_host_split(&graph, &providers, &weights, &limits, Some(&model_path))
-        .unwrap()
-        .expect("a compiled Add followed by a CPU Relu must split");
+    let plan = plan_automatic_host_split(
+        &graph,
+        &mut providers,
+        &weights,
+        &limits,
+        Some(&model_path),
+        None,
+    )
+    .unwrap()
+    .expect("a compiled Add followed by a CPU Relu must split");
     let Err(error) = SessionPlan::build_with_logging(
         plan,
         &graph,
@@ -6340,9 +6347,10 @@ fn shared_host_boundary_requires_the_same_fallback_instance_at_build() {
     let limits = OnnxLoadLimits::default();
     let shared = plan_automatic_host_split(
         &graph,
-        &[host.clone(), cpu.clone()],
+        &mut [host.clone(), cpu.clone()],
         &weights,
         &limits,
+        None,
         None,
     )
     .unwrap()
@@ -6366,8 +6374,8 @@ fn shared_host_boundary_requires_the_same_fallback_instance_at_build() {
     let replacement = cpu_slot(1);
     assert_eq!(replacement.provider.device_id(), cpu.provider.device_id());
     assert!(!Arc::ptr_eq(&replacement.provider, &cpu.provider));
-    let providers = [host, replacement];
-    let copied = plan_automatic_host_split(&graph, &providers, &weights, &limits, None)
+    let mut providers = [host, replacement];
+    let copied = plan_automatic_host_split(&graph, &mut providers, &weights, &limits, None, None)
         .unwrap()
         .unwrap();
     assert!(shared::private_edges(&graph, &copied).is_empty());
@@ -9306,6 +9314,119 @@ fn costed_split_rejects_graph_claims_only_on_its_assigned_extracted_nodes() {
             ));
         }
     }
+}
+
+#[test]
+fn automatic_host_cover_prepares_only_a_needed_compiling_fallback() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let offers: Vec<_> = graph
+        .nodes()
+        .iter()
+        .map(|(id, node)| SourceRegionClaim {
+            node_ids: vec![id],
+            input_values: node.input_values().collect(),
+            output_values: node.output_values().collect(),
+            lowered_work: None,
+        })
+        .collect();
+    for primary_count in [1, 2] {
+        let forks = Arc::new(AtomicUsize::new(0));
+        let mut fallback = AcceleratorEp::new(vec![]);
+        fallback.device = DeviceId::cpu();
+        fallback.host_compiler_forks = Some(forks.clone());
+        let fallback = Arc::new(fallback);
+
+        let mut primary = AcceleratorEp::new(vec![]);
+        primary.host_model_paths = Some(ModelPathLog::default());
+        primary.host_offers = Some(offers[..primary_count].to_vec());
+        primary.return_host_artifact = true;
+        primary.automatic_host_fallback = Some(fallback.clone());
+        let primary = Arc::new(primary);
+        let mut session = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights(),
+            crate::ExecutionProviderOrder::new(primary.clone()),
+            false,
+            true,
+            Some(fallback.clone()),
+            None,
+            &OnnxLoadLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            forks.load(Ordering::Relaxed),
+            usize::from(primary_count == 1)
+        );
+        assert_eq!(
+            primary.compiled_host_claims.lock().unwrap().as_slice(),
+            &offers[..primary_count],
+        );
+        let routing = session.routing().expect("the automatic cover must execute");
+        assert!(routing.program.plan.is_compiled_host_cover());
+        if primary_count == 1 {
+            let compiler = routing.program.providers[&EpId(1)]
+                .as_any()
+                .and_then(|provider| provider.downcast_ref::<CpuExecutionProvider>())
+                .expect("the selected fallback must be the compiling CPU fork");
+            assert!(compiler.shares_host_allocation_context(&fallback.inner));
+        } else {
+            assert!(
+                routing
+                    .program
+                    .plan
+                    .partitions
+                    .iter()
+                    .all(|region| region.ep == EpId(0))
+            );
+        }
+        let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [1., 0., 3., 0.]
+        );
+    }
+}
+
+#[test]
+fn automatic_host_discovery_keeps_a_declining_fork_for_the_legacy_retry() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let mut primary = AcceleratorEp::new(vec!["Neg"]);
+    primary.host_model_paths = Some(ModelPathLog::default());
+    let mut declining = AcceleratorEp::new(vec![]);
+    declining.device = DeviceId::cpu();
+    declining.host_model_paths = Some(ModelPathLog::default());
+    let declining: Arc<dyn ExecutionProvider> = Arc::new(declining);
+    let cpu = cpu_slot(1).provider;
+    let mut providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: Arc::new(primary),
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: cpu.clone(),
+        },
+    ];
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let result = plan_automatic_host_split(
+        &graph,
+        &mut providers,
+        &weights,
+        &limits,
+        None,
+        Some(&|| Ok(Some(declining.clone()))),
+    );
+    assert!(matches!(result, Err(SessionError::UnsupportedOp { .. })));
+    assert!(Arc::ptr_eq(&providers[1].provider, &declining));
+    providers[1].provider = cpu;
+    let plan = plan_automatic_host_split(&graph, &mut providers, &weights, &limits, None, None)
+        .unwrap()
+        .expect("the original CPU can complete a legacy cover");
+    assert!(matches!(
+        plan.partitions[1].execution,
+        PartitionExecution::Extracted
+    ));
 }
 
 #[test]

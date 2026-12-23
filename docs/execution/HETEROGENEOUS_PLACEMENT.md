@@ -63,6 +63,8 @@ When a mixed plan needs a compiled Host fallback, the session either uses
 the configured provider's compiler or asks it for a compiling fork of the
 same execution context. The fork must retain the device and resource domain;
 a configured fallback is never replaced with an independently funded CPU.
+Automatic and ordered Host discovery prepare that fork only when the
+preceding providers leave source nodes uncovered.
 Host covers can use compiled fallback regions alongside legacy extracted
 regions. Legacy regions still require static geometry. Host cover planning,
 ordered legacy placement, and cost-based split assignments reject an

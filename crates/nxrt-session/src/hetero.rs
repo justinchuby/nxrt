@@ -608,19 +608,20 @@ pub fn plan_with_host_region_discovery(
 
 pub(crate) fn plan_automatic_host_split(
     graph: &Graph,
-    providers: &[ProviderPlacement],
+    providers: &mut [ProviderPlacement],
     weights: &WeightStore,
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
+    compile_fallback: Option<&PrepareHostFallback<'_>>,
 ) -> Result<Option<HeterogeneousPlan>> {
-    let regions = discover_host_region_cover(
+    let regions = discover_host_cover_with_fallback(
         graph,
         providers,
         weights,
         limits,
         model_path,
         HostOfferMode::Automatic,
-        None,
+        compile_fallback,
     )?;
     let primary = providers[0].ep;
     if regions.len() < 2
@@ -651,6 +652,43 @@ pub(crate) fn plan_ordered_host_cover(
     model_path: Option<&Path>,
     compile_fallback: Option<&PrepareHostFallback<'_>>,
 ) -> Result<Option<HeterogeneousPlan>> {
+    let graph = match &source {
+        HostCoverSource::Borrowed(graph) => graph,
+        HostCoverSource::Retained(graph) => graph.as_ref(),
+    };
+    let regions = discover_host_cover_with_fallback(
+        graph,
+        providers,
+        weights,
+        limits,
+        model_path,
+        HostOfferMode::PreferWhole,
+        compile_fallback,
+    )?;
+    if !regions
+        .iter()
+        .any(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
+    {
+        return Ok(None);
+    }
+    let graph = match source {
+        HostCoverSource::Borrowed(graph) => Arc::new(graph.clone()),
+        HostCoverSource::Retained(graph) => graph,
+    };
+    let mut plan = plan_host_cover(graph, regions, |ep| host_provider(providers, ep))?;
+    plan.host_model_path = model_path.map(Path::to_path_buf);
+    Ok(Some(plan))
+}
+
+fn discover_host_cover_with_fallback(
+    graph: &Graph,
+    providers: &mut [ProviderPlacement],
+    weights: &WeightStore,
+    limits: &OnnxLoadLimits,
+    model_path: Option<&Path>,
+    mode: HostOfferMode,
+    compile_fallback: Option<&PrepareHostFallback<'_>>,
+) -> Result<Vec<Partition>> {
     let prepared = std::cell::OnceCell::new();
     let prepare = || {
         let compile = compile_fallback.expect("only called with a fallback compiler");
@@ -666,35 +704,21 @@ pub(crate) fn plan_ordered_host_cover(
             provider,
         }))
     };
-    let graph = match &source {
-        HostCoverSource::Borrowed(graph) => graph,
-        HostCoverSource::Retained(graph) => graph.as_ref(),
-    };
     let regions = discover_host_region_cover(
         graph,
         providers,
         weights,
         limits,
         model_path,
-        HostOfferMode::PreferWhole,
+        mode,
         compile_fallback.map(|_| &prepare as &_),
-    )?;
+    );
+    // Keep the fork on a discovery decline so the automatic caller can
+    // distinguish it from a decline by the original fallback.
     if let Some(slot) = prepared.into_inner() {
         *providers.last_mut().expect("validated provider list") = slot;
     }
-    if !regions
-        .iter()
-        .any(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
-    {
-        return Ok(None);
-    }
-    let graph = match source {
-        HostCoverSource::Borrowed(graph) => Arc::new(graph.clone()),
-        HostCoverSource::Retained(graph) => graph,
-    };
-    let mut plan = plan_host_cover(graph, regions, |ep| host_provider(providers, ep))?;
-    plan.host_model_path = model_path.map(Path::to_path_buf);
-    Ok(Some(plan))
+    regions
 }
 
 fn discover_host_region_cover<'a>(
