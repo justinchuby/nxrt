@@ -13,7 +13,6 @@ use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
-    builder::Parameter,
     models::clip::{
         self, AttentionWeights, ClassTokenPlacement, ClassifierPooling, ClipDefinition, ClipModel,
         FfnWeights, LayerWeights, PositionEmbeddingKind, VisionProjector, VisionRotary,
@@ -172,18 +171,14 @@ impl TowerProfile {
         };
         let g = &self.geometry;
         let (mut definition, mut roles) = backbone(g, source, prefix)?;
-        let scale = take_parameter(
-            &mut roles,
-            &format!("{prefix}{CLS_NORM}.weight"),
-            &[g.hidden],
-        )?;
-        let bias = take_parameter(&mut roles, &format!("{prefix}{CLS_NORM}.bias"), &[g.hidden])?;
+        let scale = roles.take_parameter(&format!("{prefix}{CLS_NORM}.weight"), &[g.hidden])?;
+        let bias = roles.take_parameter(&format!("{prefix}{CLS_NORM}.bias"), &[g.hidden])?;
         let norm = LayerNorm::new(scale, Some(bias), g.epsilon, DataType::Float32)?;
         let projection = self
             .projected_width
             .map(|width| {
                 let weight =
-                    take_parameter(&mut roles, "visual_projection.weight", &[width, g.hidden])?;
+                    roles.take_parameter("visual_projection.weight", &[width, g.hidden])?;
                 Ok::<_, anyhow::Error>(Linear::new(weight, None, DataType::Float32)?)
             })
             .transpose()?;
@@ -201,13 +196,6 @@ impl TowerProfile {
         let model = ClipModel::new(clip::resolve(definition, 512, 16_384)?)?;
         Ok(PooledVisionTower::new(model, norm, projection)?)
     }
-}
-
-fn take_parameter(roles: &mut Roles<'_>, key: &str, shape: &[usize]) -> Result<Parameter> {
-    let name = roles.take(key, shape)?;
-    let binding = roles.bindings.remove(&name)
-        .with_context(|| format!("CLIP readout parameter {name:?} lost its source binding; check the original role layout"))?;
-    Ok(Parameter::new(binding))
 }
 
 #[derive(Deserialize)]

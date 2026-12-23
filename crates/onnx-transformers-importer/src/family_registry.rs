@@ -11,7 +11,7 @@ use crate::{
     vision::{
         PreparedVision, VisionKind, beit, clip_vision, convnext, dinov2, dinov3_vit, efficientnet,
         levit, mobilenet, mobilevit, poolformer, qwen2_vl_tower, regnet, resnet, segformer,
-        siglip_classifier, swin, vit,
+        siglip_vision, swin, vit,
     },
     waveform, whisper,
 };
@@ -171,8 +171,9 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
         .with_encoder(roberta::prepare_prelayernorm, true),
     FamilyRegistration::new("roformer").with_encoder(roformer::prepare, true),
     segformer::REGISTRATION,
-    siglip_classifier::REGISTRATION,
+    siglip_vision::REGISTRATION,
     siglip_text::REGISTRATION,
+    siglip_vision::TOWER,
     squeezebert::REGISTRATION,
     swin::REGISTRATION,
     FamilyRegistration::new("t5").with_encoder_decoder(t5::prepare),
