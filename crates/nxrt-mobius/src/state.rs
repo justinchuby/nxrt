@@ -465,10 +465,24 @@ pub struct KvSpec {
     pub capacity: NonZeroUsize,
 }
 
-/// Fixed-cache geometry and its existing port naming convention.
+/// Per-lane Int64 controls for one fixed-capacity snapshot. Lengths are
+/// in 1..=capacity. Circular origins are nonnegative and wrap modulo capacity.
+#[derive(Clone, Copy, Debug)]
+pub enum IndexedKvRead<'a> {
+    Prefix {
+        valid_lengths: &'a Value,
+    },
+    Circular {
+        oldest: &'a Value,
+        valid_lengths: &'a Value,
+    },
+}
+
+/// Fixed-cache geometry, address mode and port naming convention.
 #[derive(Clone, Copy, Debug)]
 pub struct IndexedKvSpec {
     geometry: KvSpec,
+    mode: IndexedMode,
     slot_prefix: &'static str,
 }
 
@@ -476,25 +490,41 @@ impl From<KvSpec> for IndexedKvSpec {
     fn from(geometry: KvSpec) -> Self {
         Self {
             geometry,
+            mode: IndexedMode::Linear,
             slot_prefix: "",
         }
     }
 }
 
 impl KvSpec {
-    pub(crate) fn fixed_slots(self) -> IndexedKvSpec {
+    /// Declare a ring. Use `kv_indexed_update` for writes and
+    /// `IndexedKvRead::Circular` for reads in chronological mask order.
+    pub fn circular_slots(self) -> IndexedKvSpec {
         IndexedKvSpec {
-            geometry: self,
-            slot_prefix: "fixed_",
+            mode: IndexedMode::Circular,
+            ..self.into()
         }
     }
+
+    pub(crate) fn fixed_slots(self) -> IndexedKvSpec {
+        IndexedKvSpec {
+            slot_prefix: "fixed_",
+            ..self.into()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndexedMode {
+    Linear,
+    Circular,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KvUpdate {
     Append,
     UnboundedAppend,
-    Indexed,
+    Indexed(IndexedMode),
     Local { roles: bool },
 }
 
@@ -624,7 +654,12 @@ impl KvCache {
                 state.capacity
             )));
         }
-        Ok(state.update == KvUpdate::Indexed)
+        if state.update == KvUpdate::Indexed(IndexedMode::Circular) {
+            return Err(invalid(format!(
+                "dense layer {layer} requires absolute positions; use linear storage or author ring reads with IndexedKvRead::Circular"
+            )));
+        }
+        Ok(state.update == KvUpdate::Indexed(IndexedMode::Linear))
     }
 
     fn check_causal_write(&self, op: &OpBuilder<'_>) -> Result<()> {
@@ -696,6 +731,7 @@ impl GraphBuilder {
     ) -> Result<KvCache> {
         let IndexedKvSpec {
             geometry: spec,
+            mode,
             slot_prefix,
         } = spec.into();
         self.declare_kv(
@@ -704,7 +740,7 @@ impl GraphBuilder {
             spec,
             spec.capacity.get().into(),
             KvDeclaration {
-                update: KvUpdate::Indexed,
+                update: KvUpdate::Indexed(mode),
                 aliasing,
                 maximum_name: "",
                 slot_prefix,
@@ -1051,8 +1087,9 @@ impl OpBuilder<'_> {
         Ok((context, [key, value], scores))
     }
 
-    /// Write a linear slice at each batch lane's Int64 offset. The caller
-    /// supplies in-bounds offsets for the current chunk, not valid lengths.
+    /// Write a contiguous chunk at each lane's nonnegative Int64 offset.
+    /// Linear writes must fit. Circular writes wrap the sequence coordinate
+    /// only. A chunk must fit within one full capacity in either mode.
     pub fn kv_indexed_update(
         &mut self,
         past: &KvCache,
@@ -1060,12 +1097,18 @@ impl OpBuilder<'_> {
         value: &Value,
         start: &Value,
     ) -> Result<KvCache> {
-        self.kv_write_check(past, key, value, KvUpdate::Indexed)?;
+        let update = past.declared()?.update;
+        let KvUpdate::Indexed(mode) = update else {
+            return Err(invalid(
+                "kv_indexed_update requires fixed storage declared with indexed_kv_input",
+            ));
+        };
+        self.kv_write_check(past, key, value, update)?;
         let [pk, pv] = past.operands();
         let batch = rank4(self, pk, "indexed KV storage")?.shape[0].clone();
         self.kv_control(start, &batch, "write offsets")?;
-        let key = indexed_component(self, pk, key, start)?;
-        let value = indexed_component(self, pv, value, start)?;
+        let key = indexed_component(self, pk, key, start, mode)?;
+        let value = indexed_component(self, pv, value, start, mode)?;
         Ok(past.successor([key, value]))
     }
 
@@ -1078,7 +1121,7 @@ impl OpBuilder<'_> {
         value: &Value,
         positions: &Value,
     ) -> Result<KvCache> {
-        self.kv_write_check(past, key, value, KvUpdate::Indexed)?;
+        self.kv_write_check(past, key, value, KvUpdate::Indexed(IndexedMode::Linear))?;
         let current = rank4(self, key, "indexed KV updates")?;
         if current.shape != rank4(self, value, "indexed KV values")?.shape {
             return Err(invalid(
@@ -1151,36 +1194,71 @@ impl OpBuilder<'_> {
         Ok(result)
     }
 
-    /// Read only the valid prefix of each fixed buffer. The caller provides
-    /// lengths in 1..=capacity and (if masked) a visible key per query row.
+    /// Read a valid prefix or a circular window. The optional Bool
+    /// `[B,1,U,C]` mask uses chronological order (column zero is oldest).
+    /// Supply at least one visible key per query. This reads one version:
+    /// split a chunk if a later write would evict a key needed by an earlier query.
     pub fn kv_indexed_attention(
         &mut self,
         query: &Value,
         state: &KvCache,
-        valid_lengths: &Value,
+        read: IndexedKvRead<'_>,
         mask: Option<&Value>,
     ) -> Result<Value> {
         let state = state.declared()?;
         self.builder.check_edge(&state.edge)?;
-        if state.update != KvUpdate::Indexed {
-            return Err(invalid(
-                "indexed KV read needs fixed-capacity storage; use kv_attention for append state",
-            ));
-        }
-        let batch = rank4(self, &state.edge.values[0], "indexed KV storage")?.shape[0].clone();
+        let (oldest, valid_lengths) = match (state.update, read) {
+            (KvUpdate::Indexed(IndexedMode::Linear), IndexedKvRead::Prefix { valid_lengths }) => {
+                (None, valid_lengths)
+            }
+            (
+                KvUpdate::Indexed(IndexedMode::Circular),
+                IndexedKvRead::Circular {
+                    oldest,
+                    valid_lengths,
+                },
+            ) => (Some(oldest), valid_lengths),
+            (KvUpdate::Indexed(IndexedMode::Circular), _) => {
+                return Err(invalid(
+                    "circular KV requires the oldest position per row; use IndexedKvRead::Circular",
+                ));
+            }
+            (KvUpdate::Indexed(IndexedMode::Linear), _) => {
+                return Err(invalid(
+                    "linear KV starts at slot zero; use IndexedKvRead::Prefix",
+                ));
+            }
+            _ => {
+                return Err(invalid(
+                    "indexed KV read needs fixed-capacity storage; use kv_attention for append state",
+                ));
+            }
+        };
+        let [key, value] = &state.edge.values;
+        self.validate_kv_query(query, key)?;
+        let batch = rank4(self, key, "indexed KV storage")?.shape[0].clone();
         self.kv_control(valid_lengths, &batch, "valid lengths")?;
-        if let Some(mask) = mask {
-            self.check_kv_mask(query, &state.edge.values[0], mask)?;
+        if let Some(origin) = oldest {
+            self.kv_control(origin, &batch, "oldest positions")?;
         }
-        let positions = self.onnx(
+        if let Some(mask) = mask {
+            self.check_kv_mask(query, key, mask)?;
+        }
+        let capacity = state.capacity.get() as i64;
+        let slots = self.onnx(
             "Range",
-            &[
-                Input::I64(0),
-                Input::I64(state.capacity.get() as i64),
-                Input::I64(1),
-            ],
+            &[Input::I64(0), Input::I64(capacity), Input::I64(1)],
             &[],
         )?;
+        // Keep both caches in physical order. Rotate just the visibility
+        // information. Subtraction is safe even for an INT64_MAX origin.
+        let positions = if let Some(origin) = oldest {
+            let origin = self.onnx("Unsqueeze", &[origin.into(), Input::Ints(&[1, 2, 3])], &[])?;
+            let distance = self.sub(&slots, &origin)?;
+            self.onnx("Mod", &[(&distance).into(), Input::I64(capacity)], &[])?
+        } else {
+            slots
+        };
         let lengths = self.onnx(
             "Unsqueeze",
             &[valid_lengths.into(), Input::Ints(&[1, 2, 3])],
@@ -1188,12 +1266,23 @@ impl OpBuilder<'_> {
         )?;
         let visible = self.onnx("Less", &[(&positions).into(), (&lengths).into()], &[])?;
         let visible = if let Some(mask) = mask {
+            let physical;
+            let mask = if oldest.is_some() {
+                let shape = self.shape(mask)?;
+                let indices = self.onnx("Expand", &[(&positions).into(), (&shape).into()], &[])?;
+                physical = self.onnx(
+                    "GatherElements",
+                    &[mask.into(), (&indices).into()],
+                    &[("axis", Attribute::Int(3))],
+                )?;
+                &physical
+            } else {
+                mask
+            };
             self.onnx("And", &[(&visible).into(), mask.into()], &[])?
         } else {
             visible
         };
-        let [key, value] = &state.edge.values;
-        self.validate_kv_query(query, key)?;
         read_components(self, query, key, value, Some(&visible))
     }
 
@@ -1326,13 +1415,18 @@ fn indexed_component(
     past: &Value,
     update: &Value,
     start: &Value,
+    mode: IndexedMode,
 ) -> Result<Value> {
+    let mode = match mode {
+        IndexedMode::Linear => "linear",
+        IndexedMode::Circular => "circular",
+    };
     op.onnx(
         "TensorScatter",
         &[past.into(), update.into(), start.into()],
         &[
             ("axis", Attribute::Int(2)),
-            ("mode", Attribute::String(b"linear".to_vec())),
+            ("mode", Attribute::String(mode.as_bytes().to_vec())),
         ],
     )
 }
