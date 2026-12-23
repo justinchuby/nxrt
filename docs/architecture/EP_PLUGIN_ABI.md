@@ -260,6 +260,11 @@ and their provider's existing upload and release contract. Arbitrary graph
 passes, new initializer backing, staged Device claims, and CPU fallback are not
 part of this opt-in. The ORT and nxrt C ABIs do not change.
 
+Private Device opset lowering can decline a proposal without blocking
+ordinary placement. If the provider's `lower_closed_region` hook instead
+reports `ProviderOperationFailed`, discovery or compilation returns that
+cause in the callback's status rather than trying the legacy leaf path.
+
 ## 2. Shape Specialization & One-Model-For-All-EPs Rule
 
 **Portable ONNX graphs and inference metadata remain symbolic and EP-agnostic; static-shape specialization is an EP compile-time responsibility, never a universal model constraint.**

@@ -360,14 +360,14 @@ impl ExportedEp {
         &self,
         source: &nxrt_ir::Graph,
         owned: &[nxrt_ir::ValueId],
-    ) -> Option<nxrt_ir::Graph> {
+    ) -> Result<Option<nxrt_ir::Graph>, String> {
         if self.host_accessible
             || self.staged_device_partitions
             || !self.inventories_node_run_state
             || self.device_initializer_ownership
                 != crate::factory::DeviceInitializerOwnership::Governed
         {
-            return None;
+            return Ok(None);
         }
         self.ep.with(|provider| {
             crate::compile_optimizer::lower_device_region(
@@ -648,9 +648,16 @@ fn ep_get_capability_inner(
     let mut graph_kernel_nodes = std::collections::HashSet::new();
     let exclusions = exported.operator_exclusions;
     // A closed rewrite can own source operators that are not independently
-    // executable. Restrict this admission to the declared host-accessible ABI;
-    // the existing device-placement and partial-GPU gates stay intact.
-    let rewritten = if !owns_initializers && exported.lower_device_region(ir_graph, &[]).is_some() {
+    // executable. Keep the existing Device profile and boundary gates.
+    let lowered_device = if owns_initializers {
+        false
+    } else {
+        match exported.lower_device_region(ir_graph, &[]) {
+            Ok(candidate) => candidate.is_some(),
+            Err(reason) => return fail_status(&format!("GetCapability: Device region: {reason}")),
+        }
+    };
+    let rewritten = if lowered_device {
         match crate::compile_optimizer::whole_graph_claim(ir_graph) {
             Ok(claim) => claim,
             Err(reason) => return fail_status(&format!("GetCapability: Device region: {reason}")),
@@ -687,7 +694,7 @@ fn ep_get_capability_inner(
             if rewrite.is_some()
                 || (owns_initializers
                     && exported
-                        .lower_device_region(ir_graph, &strict_initializers)
+                        .lower_device_region(ir_graph, &strict_initializers)?
                         .is_some())
             {
                 crate::compile_optimizer::whole_graph_claim(ir_graph)
@@ -1586,7 +1593,13 @@ fn ep_compile_inner(
         let mut lowered_region = if owns_initializers {
             None
         } else {
-            exported.lower_device_region(source, &[])
+            match exported.lower_device_region(source, &[]) {
+                Ok(candidate) => candidate,
+                Err(reason) => {
+                    cleanup_partial_infos(out_infos, i);
+                    return fail_status(&format!("Compile: subgraph {i} Device region: {reason}"));
+                }
+            }
         };
         // Keep ORT schema admission identical to the ordinary compilation path.
         let partition_allowed = source.nodes().values().all(|node| {
@@ -1693,7 +1706,13 @@ fn ep_compile_inner(
             None
         };
         if owns_initializers && device_rewrite.is_none() {
-            lowered_region = exported.lower_device_region(source, &owned_initializers);
+            lowered_region = match exported.lower_device_region(source, &owned_initializers) {
+                Ok(candidate) => candidate,
+                Err(reason) => {
+                    cleanup_partial_infos(out_infos, i);
+                    return fail_status(&format!("Compile: subgraph {i} Device region: {reason}"));
+                }
+            };
         }
         let binds_private_device_literals = lowered_region.is_some();
         let (device_rewrite_graph, device_graph_kernels, packed_bindings) = device_rewrite
@@ -3341,8 +3360,9 @@ mod tests {
         use nxrt_ir::{
             Graph, Node, NodeId, Shape, TensorData, TensorLayout, WeightRef, static_shape,
         };
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-        struct DeviceProbe(nxrt_ep_cpu::CpuExecutionProvider);
+        struct DeviceProbe(nxrt_ep_cpu::CpuExecutionProvider, Option<Arc<AtomicBool>>);
         impl ExecutionProvider for DeviceProbe {
             fn name(&self) -> &str {
                 "owned_axes_probe"
@@ -3379,6 +3399,27 @@ mod tests {
             fn sync(&self) -> Result<()> {
                 self.0.sync()
             }
+            fn lower_closed_region(
+                &self,
+                graph: &Graph,
+            ) -> nxrt_ir::graph_rewrite::Result<Option<Graph>> {
+                if self
+                    .1
+                    .as_ref()
+                    .is_some_and(|fault| fault.load(Ordering::Relaxed))
+                {
+                    return Err(
+                        nxrt_ir::graph_rewrite::OptimizerError::ProviderOperationFailed {
+                            provider: self.name().into(),
+                            operation: "preparing the private Device region".into(),
+                            source: Box::new(std::io::Error::other(
+                                "injected Device lowering failure",
+                            )),
+                        },
+                    );
+                }
+                self.0.lower_closed_region(graph)
+            }
             fn supports_op(
                 &self,
                 node: &Node,
@@ -3387,6 +3428,9 @@ mod tests {
                 dtypes: &[DataType],
                 layouts: &[TensorLayout],
             ) -> KernelMatch {
+                if self.1.is_some() && opset < 29 {
+                    return KernelMatch::unsupported("probe requires privately lowered opset 29");
+                }
                 self.0.supports_op(node, opset, shapes, dtypes, layouts)
             }
             fn get_kernel(
@@ -3415,6 +3459,113 @@ mod tests {
                 EpGraphSupportInfo_AddNodesToFuse: Some(add_claim),
                 ..Default::default()
             })
+        }
+
+        #[test]
+        #[cfg_attr(
+            miri,
+            ignore = "isolates the process-global callback API in a test child"
+        )]
+        fn device_region_operation_failure_is_not_missing_coverage() {
+            const CHILD: &str = "DEVICE_REGION_OPERATION_FAILURE_TEST_CHILD";
+            if std::env::var_os(CHILD).is_none() {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "ep::tests::owned_axes::device_region_operation_failure_is_not_missing_coverage", "--nocapture"])
+                    .env(CHILD, "1")
+                    .output().unwrap();
+                let stdout = String::from_utf8_lossy(&result.stdout);
+                assert!(
+                    result.status.success() && stdout.contains("1 passed"),
+                    "{stdout}\n{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                return;
+            }
+            for owns_initializer in [false, true] {
+                assert_device_lowering_failure(owns_initializer);
+            }
+        }
+
+        fn assert_device_lowering_failure(owns_initializer: bool) {
+            let mut graph = Graph::new();
+            graph.set_opset_import("", 13);
+            let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+            let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
+            graph.add_input(x);
+            graph.add_output(y);
+            if owns_initializer {
+                let weight =
+                    graph.create_named_value("weight", DataType::Float32, static_shape([2]));
+                graph.set_initializer(
+                    weight,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        DataType::Float32,
+                        vec![2],
+                        [1.0_f32, 2.0]
+                            .into_iter()
+                            .flat_map(f32::to_le_bytes)
+                            .collect(),
+                    ))),
+                );
+                graph.insert_node(Node::new(
+                    NodeId(0),
+                    "Add",
+                    vec![Some(x), Some(weight)],
+                    vec![y],
+                ));
+            } else {
+                graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![y]));
+            }
+            nxrt_ep_api::abi::with_ort_graph(&graph, |host, mut raw| {
+                let api = Box::leak(Box::new(ort::OrtApi {
+                    GetEpApi: Some(get_ep_api),
+                    ..*host
+                }));
+                let fail = Arc::new(AtomicBool::new(false));
+                let mut ep = ExportedEp::new(Box::new(DeviceProbe(
+                    nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap(),
+                    Some(fail.clone()),
+                )));
+                ep.device_initializer_ownership =
+                    crate::factory::DeviceInitializerOwnership::Governed;
+                ep.inventories_node_run_state = true;
+                let ep = ptr::from_mut(&mut ep).cast::<ort::OrtEp>();
+                let path = std::path::Path::new("Device region probe");
+                let mut claim = (0usize, false);
+                unsafe {
+                    crate::status::set_host_api(api);
+                    let status = ep_get_capability(ep, raw, ptr::from_mut(&mut claim).cast());
+                    nxrt_ep_api::abi::check_host_status(path, "GetCapability", status).unwrap();
+                    assert_eq!(claim, (1, owns_initializer));
+
+                    fail.store(true, Ordering::Relaxed);
+                    let mut info = ptr::null_mut();
+                    let status =
+                        ep_compile(ep, &mut raw, ptr::null_mut(), 1, &mut info, ptr::null_mut());
+                    let error = nxrt_ep_api::abi::check_host_status(path, "Compile", status)
+                        .unwrap_err()
+                        .to_string();
+                    assert!(
+                        error.contains("Compile: subgraph 0 Device region:")
+                            && error.contains("injected Device lowering failure"),
+                        "{error}"
+                    );
+                    assert!(info.is_null());
+
+                    claim = (0, false);
+                    let status = ep_get_capability(ep, raw, ptr::from_mut(&mut claim).cast());
+                    let error = nxrt_ep_api::abi::check_host_status(path, "GetCapability", status)
+                        .unwrap_err()
+                        .to_string();
+                    assert!(
+                        error.contains("GetCapability: Device ")
+                            && error.contains("injected Device lowering failure"),
+                        "{error}"
+                    );
+                    assert_eq!(claim, (0, false));
+                }
+            })
+            .unwrap();
         }
 
         #[test]
@@ -3532,6 +3683,7 @@ mod tests {
                     unsafe { crate::status::set_host_api(api) };
                     let mut ep = ExportedEp::new(Box::new(DeviceProbe(
                         nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap(),
+                        None,
                     )));
                     ep.device_initializer_ownership = crate::factory::DeviceInitializerOwnership::Provider;
                     let ep = ptr::from_mut(&mut ep).cast::<ort::OrtEp>();
@@ -3610,6 +3762,7 @@ mod tests {
                     unsafe { crate::status::set_host_api(api) };
                     let mut ep = ExportedEp::new(Box::new(DeviceProbe(
                         nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap(),
+                        None,
                     )));
                     ep.device_initializer_ownership = crate::factory::DeviceInitializerOwnership::Provider;
                     let ep = ptr::from_mut(&mut ep).cast::<ort::OrtEp>();
