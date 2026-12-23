@@ -112,12 +112,13 @@ fn prefix_window_dense_export_executes_attention_with_discontinuous_history() ->
         &[("axis", Attribute::Int(1))],
     )?;
     let mask = nn::PrefixWindowMask::new(2, 3)?;
-    let (context, cache) = causal_attention(
+    let past = graph.ops().transient_kv(pk, pv)?;
+    let (context, cache) = causal_attention_with_state(
         &mut graph.ops(),
         query,
         key,
         value,
-        KvValues { key: pk, value: pv },
+        &past,
         CausalAttentionOptions {
             query_heads: 1,
             kv_heads: 1,
@@ -132,8 +133,8 @@ fn prefix_window_dense_export_executes_attention_with_discontinuous_history() ->
         },
     )?;
     graph.output("context", &context)?;
-    graph.output("present_key", &cache.key)?;
-    graph.output("present_value", &cache.value)?;
+    graph.output("present_key", &cache.operands()[0])?;
+    graph.output("present_value", &cache.operands()[1])?;
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph.finish()?, vec![])
         .device(DevicePreference::Cpu)
@@ -346,24 +347,23 @@ fn position_history_requires_exact_coordinate_cache_contract_before_nodes_then_v
     )?;
     let owned = PositionHistory::new(&graph.ops(), history)?;
     let lower = module.lower(std::num::NonZeroUsize::new(5).unwrap())?;
-    for (history, key, expected) in [
-        (None, key.clone(), "requires_history=true"),
+    for (history, key, past_value, expected) in [
+        (None, key.clone(), value.clone(), "requires_history=true"),
         (
             Some(owned.clone()),
+            wrong_key.clone(),
             wrong_key,
             "must share exact batch/past",
         ),
     ] {
+        let cache = graph.ops().transient_kv(key, past_value)?;
         let error = lower
             .forward(
                 &mut graph.ops(),
                 DenseInputs {
                     embeddings: embeddings.clone(),
                     positions: positions.clone(),
-                    caches: vec![KvValues {
-                        key,
-                        value: value.clone(),
-                    }],
+                    caches: vec![cache],
                     position_history: history,
                 },
             )
@@ -372,12 +372,13 @@ fn position_history_requires_exact_coordinate_cache_contract_before_nodes_then_v
             .to_string();
         assert!(error.contains(expected), "{error}");
     }
+    let cache = graph.ops().transient_kv(key, value)?;
     let good = lower.forward(
         &mut graph.ops(),
         DenseInputs {
             embeddings,
             positions,
-            caches: vec![KvValues { key, value }],
+            caches: vec![cache],
             position_history: Some(owned),
         },
     )?;
@@ -408,12 +409,13 @@ fn position_history_requires_exact_coordinate_cache_contract_before_nodes_then_v
         DataType::Float32,
         vec![2.into(), 2.into(), 3.into(), 4.into()],
     )?;
+    let cache = fresh.ops().transient_kv(key, value)?;
     let output = lower.forward(
         &mut fresh.ops(),
         DenseInputs {
             embeddings,
             positions,
-            caches: vec![KvValues { key, value }],
+            caches: vec![cache],
             position_history: Some(history),
         },
     )?;

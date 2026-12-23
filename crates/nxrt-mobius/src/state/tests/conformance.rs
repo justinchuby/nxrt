@@ -5,6 +5,7 @@ use crate::{
     nn::{CausalDepthwiseConv, ShortConvActivation},
 };
 use nxrt_ir::{TensorData, WeightRef};
+use nxrt_metadata::StateGroupProperties;
 
 fn nz(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).unwrap()
@@ -267,6 +268,17 @@ fn audio_convolution_and_linear_recurrence_match_chronological_oracle() {
         g.recurrent_state_output(&state, &result.next).unwrap();
         let (mut graph, groups) = g.finish_component().unwrap().into_parts();
         assert_eq!(groups.len(), 2);
+        assert_eq!(
+            groups[0].properties,
+            Some(StateGroupProperties::CausalConv {
+                kernel: nz(2),
+                dilation: nz(2),
+            })
+        );
+        assert_eq!(
+            groups[1].properties,
+            Some(StateGroupProperties::LinearAttention)
+        );
         assert!(
             groups
                 .iter()
@@ -434,6 +446,14 @@ fn recurrent_cells_carry_active_lanes_and_keep_lstm_tuple_atomic() {
         }
         g.hidden_state_output(&h, &result.next).unwrap();
         let (graph, groups) = g.finish_component().unwrap().into_parts();
+        assert_eq!(
+            groups[0].properties,
+            Some(match cell {
+                RecurrentCell::Rnn => StateGroupProperties::Rnn,
+                RecurrentCell::Gru => StateGroupProperties::Gru,
+                RecurrentCell::Lstm => StateGroupProperties::Lstm,
+            })
+        );
         assert_eq!(groups[0].ports.len(), if lstm { 2 } else { 1 });
         assert_eq!(groups[0].aliasing, StateAliasing::Forbidden);
         let op_type = if lstm {
@@ -567,6 +587,14 @@ fn window_replays_chunk_partitions_and_flush_is_distinct_from_empty_push() {
         g.window_state_output(&state, &result.next).unwrap();
         let artifact = g.finish_component().unwrap();
         assert_eq!(artifact.state_groups()[0].ports.len(), 4);
+        assert_eq!(
+            artifact.state_groups()[0].properties,
+            Some(StateGroupProperties::StreamingWindow {
+                width: nz(4),
+                hop: nz(2),
+                zero_pad: matches!(tail, WindowTail::ZeroPad)
+            })
+        );
         let mut session = session(artifact.into_parts().0);
         let run = |s: &mut InferenceSession, samples: &[f32], flush, state: &[Tensor]| {
             s.run(&[
@@ -667,7 +695,12 @@ fn stochastic_denoising_advances_explicit_stream_and_replays_checkpoint() {
         g.output("denoised", &latent).unwrap();
         g.output("step_noise", &noise.unwrap()).unwrap();
         g.rng_output(&rng, &next).unwrap();
-        g.finish_component().unwrap().into_parts().0
+        let (graph, groups) = g.finish_component().unwrap().into_parts();
+        assert_eq!(
+            groups[0].properties,
+            Some(StateGroupProperties::Philox4x32Ten)
+        );
+        graph
     };
     let mut unrolled = session(graph(2));
     let mut session = session(graph(1));

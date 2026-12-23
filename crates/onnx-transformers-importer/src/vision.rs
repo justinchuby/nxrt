@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::Graph;
-use nxrt_loader::{AdmittedSafeTensors, WeightStore, bind_graph_keyed_weights};
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::{
     clip::{self, ClipDefinition, ClipModel, NormKind, NormWeights, VisionTask},
@@ -303,11 +303,11 @@ fn import_vision(
             VisionGeometry::spatial(definition.build(options.graph_limits)?)
         }
     };
-    let (graph, weights) = bind_graph_keyed_weights(
-        graph,
-        &source.keyed_files(),
-        Some(admission),
-        &Default::default(),
+    let (graph, weights) = crate::bind_component(
+        "vision",
+        crate::ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
     )?;
-    Ok((geometry, graph, weights))
+    Ok((geometry, graph.into_parts().0, weights))
 }

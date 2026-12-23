@@ -183,7 +183,7 @@ fn kv_causal_attention_matches_direct_attention_graph_and_checks_lineage() -> Re
             } else {
                 (key, value)
             };
-            g.bind(&cache.edge, &cache.edge.successor([key, value]))?;
+            g.kv_output(&cache, &cache.successor([key, value]))?;
             (context, scores)
         };
         g.output("context", &context)?;
@@ -503,4 +503,36 @@ fn explicit_philox_feedback_matches_raw_vectors_and_split_is_order_independent()
     let child_b = run(&mut s, split[1]);
     assert_ne!(words(&child_a[0]), words(&child_b[0]));
     assert_eq!(words(&run(&mut s, split[0])[0]), words(&child_a[0]));
+}
+
+#[test]
+fn dense_cache_validates_source_layer_capacity_and_transient_lifetime() -> Result<()> {
+    let mut g = builder();
+    let past = g.symbol("past")?;
+    let cache = g.kv_input("history", 3, spec(), past)?;
+    assert!(!cache.check_dense_layer(&g.ops(), 3, spec())?);
+    let wrong = KvSpec {
+        capacity: NonZeroUsize::MIN,
+        ..spec()
+    };
+    for (layer, expected) in [(2, spec()), (3, wrong)] {
+        let error = cache
+            .check_dense_layer(&g.ops(), layer, expected)
+            .unwrap_err();
+        assert!(error.to_string().contains("lowering context"), "{error}");
+    }
+    let a = g.input("a", DataType::Float32, vec![1.into(); 4])?;
+    let b = g.input("b", DataType::Float32, vec![1.into(); 4])?;
+    let bad = g.input("bad", DataType::Float32, vec![2.into(); 4])?;
+    assert!(g.ops().transient_kv(a.clone(), bad).is_err());
+    let temporary = g.ops().transient_kv(a, b)?;
+    assert!(!temporary.check_dense_layer(&g.ops(), 3, spec())?);
+    let error = g.kv_output(&cache, &temporary).unwrap_err();
+    assert!(error.to_string().contains("transient KV"), "{error}");
+    assert!(
+        temporary
+            .check_dense_layer(&builder().ops(), 3, spec())
+            .is_err()
+    );
+    Ok(())
 }

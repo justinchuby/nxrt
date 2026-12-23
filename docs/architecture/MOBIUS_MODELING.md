@@ -229,6 +229,51 @@ for individual handles, wrappers, module fields or names. Graph/source
 identity, actual backing ownership, cancellation and output commit semantics
 remain separate correctness requirements.
 
+## Composing a decoder in a caller-owned graph
+
+A task owns public ports and feedback. A module consumes graph-local versions
+and returns their successors. This lets an application fuse audio features
+with token embeddings before calling the same dense layers as a built-in task.
+The [independent checkpoint consumer](../../examples/mobius-authoring/checkpoint/tests/public.rs)
+exports that example and the [Native reader](../../examples/mobius-authoring/native/tests/portable.rs)
+runs it after the source directory has been deleted.
+
+```text
+  tokens → TokenEmbedding ─┐
+                          Add → DenseForward → logits
+  audio features ─────────┘          ↑    │
+                           KvCache ──┘    └─→ next KvCache
+                               ↑                    │
+                               └── caller feedback ─┘
+```
+
+1. Lower the decoder for its effective context once. Use
+   `cache_specs(batch)` to get actual participating layers in forward order.
+   The context, layer, heads and separate key and value widths must match.
+2. Choose append KV with a shared symbolic past length or indexed KV with
+   contiguous absolute positions and the declared capacity. Indexed KV
+   requires unpadded full attention, equal K/V widths and default scale.
+   A single forward uses one addressing policy. Use
+   `position_history_input` for a mask that needs prior coordinates.
+3. Pass `Vec<KvCache>` into `DenseInputs`. Bind returned versions to the
+   original declarations with `kv_output` and `PositionHistory::bind`.
+   Use `transient_kv` for a self-contained prefill. A transient pair can
+   participate in causal attention but cannot be published as persistent
+   feedback. Graph identity is checked in both cases.
+4. Finish the component and use `bind_weights` to give the graph to a
+   keyed loader while preserving the authored interface. Supply the retained
+   owner to `ModelAssembly`. Binding, assembly and export require no session.
+
+Standalone recurrent groups carry their algorithm in
+`StateGroupProperties`. The portable profiles identify the Philox4x32-10
+six-word stream, the window width, hop and tail policy, the convolution
+kernel and dilation, a linear-attention matrix or the recurrent cell kind.
+The workflow schema checks the profile against the state tuple. Heterogeneous
+groups with several layer roles keep their compound feedback contracts.
+A portable ONNX-only consumer sees explicit tensors. Persist the workflow
+metadata alongside the graph to retain semantic properties. This leaves
+`pkg.nxrt.state` experimental export disabled.
+
 ## Final model assembly
 
 Hybrid QSA tasks bind two separate typed replacement edges: the pooled
@@ -262,15 +307,20 @@ starts with existing ONNX may adopt its final IR without changing its opset.
 
 `ModelAssembly::finish` binds the components to one typed
 `InferenceMetadata` declaration, checks port inventories and tensor contracts,
-and retains the original initializer owners supplied by the frontend. The root
-workflow must preserve the authored state group's reuse and capabilities,
-including eviction, rollback, snapshot, fork, and cascade dependencies. Direct
+and retains the original initializer owners supplied by the frontend. Each
+workflow must preserve the authored state properties, reuse and capabilities
+of the components it invokes, including nested branches and loop setup.
+These checks cover eviction, rollback, snapshot, fork, and cascade dependencies. Direct
 SSA links cannot connect incompatible fixed graph extents, even when the
 portable declarations leave those axes unconstrained. A plain
 stateless graph needs neither a workflow nor metadata. PT2 continues to declare
 source-specific mutations and defaults; `Never` omits metadata, not the
 mutation signature or original initializer. Engine workflow preparation submits
 its final graph interfaces and typed workflow to the same metadata finalizer.
+Transformers encoder, decoder and vision components pass through assembly
+after binding the original checkpoint. GGUF validates topology and state
+ports after function packaging. Its keyed files remain unresolved until
+session admission, so graph construction performs no extra weight mapping.
 
 Assembly does not open files, serialize an ONNX model, or select an execution
 provider. A separate directory writer can use the retained owner to encode

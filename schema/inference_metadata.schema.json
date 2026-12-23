@@ -5758,6 +5758,131 @@
       "oneOf": [
         {
           "additionalProperties": false,
+          "description": "Caller-owned UINT32[6], little word first: block, stream, key.\nOne transition consumes one four-word Philox4x32-10 block.",
+          "properties": {
+            "kind": {
+              "const": "philox4x32_10",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Chronological axis-zero stream. Flush either pads or drops the tail.",
+          "properties": {
+            "hop": {
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "streaming_window",
+              "type": "string"
+            },
+            "width": {
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "zero_pad": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "width",
+            "hop",
+            "zero_pad"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "One fixed-size key-by-value matrix per head.",
+          "properties": {
+            "kind": {
+              "const": "linear_attention",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Chronological raw input samples retained for a causal convolution.",
+          "properties": {
+            "dilation": {
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "kernel": {
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "causal_conv",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "kernel",
+            "dilation"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Hidden state of one forward cell. The port batch axis describes layout.",
+          "properties": {
+            "kind": {
+              "const": "rnn",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "gru",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Hidden and cell tensors form one atomic successor.",
+          "properties": {
+            "kind": {
+              "const": "lstm",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Properties shared by the record and carry groups of one compressed-\nattention layer.",
           "properties": {
             "indexed": {

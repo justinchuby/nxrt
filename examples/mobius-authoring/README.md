@@ -10,12 +10,18 @@ application:
 - `checkpoint` registers its own manifest convention and Transformers config
   resolver. It reuses the built-in typed dense model over admitted SafeTensors.
   The result keeps its original owner after the host is dropped.
+  A second model combines text embeddings with per-token audio features,
+  calls the public `DenseForward` with a declared KV pair and exports the
+  resulting opset-29 graph with the original SafeTensors file.
 
 The `native` reader is a separate crate with **no** dependency on either
 author, Mobius, Torch, Transformers, or ORT. It opens the stateless ONNX
 outputs and the checkpoint graph with its package-local original SafeTensors
 bytes, after the source directory has been deleted. It compares all three
-Native CPU results to scalar formulas.
+Native CPU results to scalar formulas. For the audio-conditioned decoder it
+compares split and single-pass logits and checks both KV tensors against
+the exact expected features. The reader supplies the explicit feedback
+tensors directly. The example needs no tokenizer or runtime plugin.
 
 ## Run against release archives without publishing
 
@@ -37,8 +43,8 @@ loopback sparse registry. Each example is copied to a fresh standalone Cargo
 workspace with its own lockfile. It rejects path/git and replacement sources
 for workspace packages, runtime/EP dependencies in the authoring examples, and importer/ORT
 dependencies in the execution-only example. Cargo tests run locked and offline
-after resolution. A success receipt requires exactly **5 authoring**, **2
-checkpoint**, and **2 Native** tests with zero ignored. `--construction-only`
+after resolution. A success receipt requires exactly **5 authoring**, **3
+checkpoint**, and **3 Native** tests with zero ignored. `--construction-only`
 skips the separate Native reader; it is not evidence of runtime execution.
 
 If direct crates.io downloads are unavailable, pass `--external-index

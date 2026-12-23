@@ -57,7 +57,7 @@ pub struct RngState(Edge<1>);
 impl GraphBuilder {
     /// Declares caller-supplied state; there is deliberately no implicit seed.
     pub fn rng_input(&mut self, name: &str, input: &str, next: &str) -> Result<RngState> {
-        let group = group(
+        let mut group = group(
             name.into(),
             StateKind::Recurrent,
             "explicit",
@@ -65,6 +65,7 @@ impl GraphBuilder {
             StateAliasing::Forbidden,
             None,
         );
+        group.properties = Some(nxrt_metadata::StateGroupProperties::Philox4x32Ten);
         self.declare(
             group,
             [Port {

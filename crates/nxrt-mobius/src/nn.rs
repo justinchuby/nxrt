@@ -113,53 +113,52 @@ pub(crate) fn read_parameter_rows(
     indices: &Value,
     dtype: DataType,
 ) -> Result<Value> {
-    compute_dtype(dtype)?;
-    parameter.validate_geometry()?;
-    let binding = parameter.binding();
-    // Packed blocks need DequantizePacked -> Gather for selected-row fusion.
-    // Plain fixed-width elements can be gathered before arithmetic conversion.
-    let table = if binding.packed_format.is_some() {
-        read_parameter(op, parameter, dtype)?
-    } else {
-        let raw = op.parameter(parameter)?;
-        unpacked_parameter_view(op, binding, raw)?
-    };
-    let rows = functional::embedding(op, &table, indices)?;
-    if binding.packed_format.is_none() && binding.storage_dtype != dtype {
-        op.cast(&rows, dtype)
-    } else {
-        Ok(rows)
-    }
+    lookup_rows(op, parameter, indices, dtype, false)
 }
 
 /// Collapse leading table axes as row-major views before selected-row lookup.
-/// Original parameter geometry remains unchanged at the source boundary.
 pub(crate) fn read_flattened_parameter_rows(
     op: &mut OpBuilder<'_>,
     parameter: &Parameter,
     indices: &Value,
     dtype: DataType,
 ) -> Result<Value> {
+    lookup_rows(op, parameter, indices, dtype, true)
+}
+
+fn lookup_rows(
+    op: &mut OpBuilder<'_>,
+    parameter: &Parameter,
+    indices: &Value,
+    dtype: DataType,
+    flatten: bool,
+) -> Result<Value> {
     compute_dtype(dtype)?;
-    let rank = parameter.binding().logical_shape.len();
-    if rank < 2 {
+    parameter.validate_geometry()?;
+    let binding = parameter.binding();
+    let rank = binding.logical_shape.len();
+    if flatten && rank < 2 {
         return Err(invalid(
             "flattened row lookup needs a table of rank at least two",
         ));
     }
-    let raw = if parameter.binding().packed_format.is_some() {
+    // Packed blocks need DequantizePacked before lookup. Fixed-width storage
+    // keeps its original precision until after selection in both table views.
+    let mut table = if binding.packed_format.is_some() {
         read_parameter(op, parameter, dtype)?
     } else {
-        parameter.validate_geometry()?;
-        op.parameter(parameter)?
+        let raw = op.parameter(parameter)?;
+        unpacked_parameter_view(op, binding, raw)?
     };
-    let table = op.onnx(
-        "Flatten",
-        &[(&raw).into()],
-        &[("axis", Attribute::Int(rank as i64 - 1))],
-    )?;
+    if flatten {
+        table = op.onnx(
+            "Flatten",
+            &[(&table).into()],
+            &[("axis", Attribute::Int(rank as i64 - 1))],
+        )?;
+    }
     let rows = functional::embedding(op, &table, indices)?;
-    if parameter.binding().packed_format.is_none() && parameter.binding().storage_dtype != dtype {
+    if binding.packed_format.is_none() && binding.storage_dtype != dtype {
         op.cast(&rows, dtype)
     } else {
         Ok(rows)
@@ -946,3 +945,38 @@ mod linear_distance_bias;
 pub use linear_distance_bias::{
     LinearDistanceBias, PositionBiasInputs, PositionCausalMask, PositionMaskValue,
 };
+
+#[test]
+fn flattened_lookup_uses_logical_rank_and_retains_storage() -> Result<()> {
+    use crate::{
+        builder::{GraphBuilder, Limits},
+        component::TensorBinding,
+    };
+    let mut graph = GraphBuilder::new(Limits {
+        max_nodes: 8,
+        max_inline_bytes: 256,
+    });
+    let indices = graph.input("indices", DataType::Int64, vec![1.into()])?;
+    let parameter = Parameter::new(TensorBinding {
+        name: "table".into(),
+        storage_dtype: DataType::Float16,
+        storage_shape: vec![6, 4],
+        logical_shape: vec![2, 3, 4],
+        packed_format: None,
+    });
+    let rows =
+        read_flattened_parameter_rows(&mut graph.ops(), &parameter, &indices, DataType::Float32)?;
+    graph.output("rows", &rows)?;
+    let graph = graph.finish()?;
+    assert_eq!(
+        graph.value(graph.outputs()[0]).shape(),
+        &[1.into(), 4.into()]
+    );
+    let table = graph
+        .initializers()
+        .values()
+        .find(|w| w.dtype() == DataType::Float16)
+        .unwrap();
+    assert_eq!(table.dims(), [6, 4]);
+    Ok(())
+}
