@@ -594,6 +594,20 @@ impl NativeComponentSet {
             | NativeComponentSources::KeyedGraphs(_, placement) => *placement,
             NativeComponentSources::BoundGraphs(..) => None,
         };
+        if let Some((policy, _)) = placement {
+            let names: Vec<_> = match &sources {
+                NativeComponentSources::Files { models, .. } => {
+                    models.keys().map(String::as_str).collect()
+                }
+                NativeComponentSources::KeyedGraphs(graphs, _) => {
+                    graphs.keys().map(String::as_str).collect()
+                }
+                NativeComponentSources::BoundGraphs(..) => {
+                    unreachable!("bound owners already validated")
+                }
+            };
+            policy.validate_components(&names)?;
+        }
         let prepare = |component: &str| -> anyhow::Result<_> {
             let Some((policy, scope)) = placement else {
                 return Ok(None);
@@ -693,8 +707,23 @@ impl NativeComponentSet {
 
     /// Diagnostic label of the native device these sessions run on, used by
     /// `execution_provider_status` so a Native engine reports its real device.
-    pub(crate) fn device_label(&self) -> &str {
-        &self.device_label
+    pub(crate) fn device_label(&self) -> String {
+        let mut routes = self
+            .components
+            .iter()
+            .filter_map(|(name, component)| {
+                let provider = component
+                    .placement_run
+                    .as_ref()?
+                    .component_provider_name()?;
+                Some(format!("{name}={provider}"))
+            })
+            .collect::<Vec<_>>();
+        if routes.is_empty() {
+            return self.device_label.clone();
+        }
+        routes.sort_unstable();
+        format!("{} [{}]", self.device_label, routes.join(", "))
     }
 
     /// Reject inefficient growing-shape KV cache workflows on Native plugin EPs
