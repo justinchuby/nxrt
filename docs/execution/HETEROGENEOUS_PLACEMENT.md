@@ -383,6 +383,12 @@ the private Device ports can enter a recording, and a failed transfer can
 quarantine its staging without keeping a caller pointer. These uploads
 still count as transfers.
 
+The routing context checks each exclusive source input and terminal output
+against one set of bound value IDs. Reservation validates the same provider,
+shape, alias and storage constraints as execution without creating region
+loans. Each call returns an empty ID set to its own context, including on
+failure. A supplied port can change or disappear on the next call.
+
 Workspace reservation, eager execution and replay share reusable port maps
 keyed by region-local value and role. Each invocation claims its slots again,
 including projected device ports and scoped Host inputs. Duplicate owners
