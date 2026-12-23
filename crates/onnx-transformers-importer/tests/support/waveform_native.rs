@@ -2,8 +2,9 @@ use super::{Admission, SourceTensor, Weights, gelu_exact, linear, norm, write_ma
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
-    ImportOptions, WaveformMask, import_hubert_checkpoint, import_wav2vec2_checkpoint,
-    import_waveform_classification_checkpoint, import_waveform_ctc_checkpoint,
+    ImportOptions, WaveformMask, import_data2vec_audio_checkpoint, import_hubert_checkpoint,
+    import_wav2vec2_checkpoint, import_waveform_classification_checkpoint,
+    import_waveform_ctc_checkpoint,
 };
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
@@ -18,6 +19,7 @@ const LABELS: usize = 6;
 // Deliberately differs from the stem normalization epsilon.
 const EPS: f32 = 0.003;
 const POSITION: &str = "encoder.pos_conv_embed.conv";
+const STACK: &str = "encoder.pos_conv_embed.layers";
 const LAYER: &str = "encoder.layers.0";
 
 fn config(layer_norm: bool, kernel: usize, bias: bool) -> Value {
@@ -113,6 +115,37 @@ fn fixture(layer_norm: bool, kernel: usize, bias: bool, legacy: bool) -> Weights
     weights
 }
 
+fn stacked_fixture(cfg: &mut Value, kernel: usize, bias: bool) -> Weights {
+    let mut w = fixture(true, kernel, bias, false);
+    let (g, v) = position_names(false);
+    w.remove(&g).unwrap();
+    w.remove(&v).unwrap();
+    w.remove(&format!("{POSITION}.bias")).unwrap();
+    cfg["num_conv_pos_embeddings"] = json!(2);
+    cfg["conv_pos_kernel_size"] = json!(kernel);
+    for i in 0..2 {
+        let weight_shape = vec![HIDDEN, HIDDEN / GROUPS, kernel];
+        let values = (0..weight_shape.iter().product())
+            .map(|n| ((n * 17 + 3 + i * 19) % 31) as f32 * 0.041 - 0.51)
+            .collect();
+        w.insert(
+            format!("{STACK}.{i}.conv.weight"),
+            SourceTensor {
+                shape: weight_shape,
+                values,
+            },
+        );
+        w.insert(
+            format!("{STACK}.{i}.conv.bias"),
+            SourceTensor {
+                shape: vec![HIDDEN],
+                values: (0..HIDDEN).map(|d| (d + i) as f32 * 0.093 - 0.24).collect(),
+            },
+        );
+    }
+    w
+}
+
 fn conv(
     x: &[Vec<f32>],
     weight: &SourceTensor,
@@ -204,6 +237,48 @@ fn encoder(
     for frame in &mut x[valid..] {
         frame.fill(0.);
     }
+    let position = if w.contains_key(&format!("{STACK}.0.conv.weight")) {
+        let mut y = x.clone();
+        for i in 0..2 {
+            y = conv(
+                &y,
+                &w[&format!("{STACK}.{i}.conv.weight")],
+                Some(&w[&format!("{STACK}.{i}.conv.bias")]),
+                GROUPS,
+                1,
+                kernel / 2,
+            );
+            if kernel.is_multiple_of(2) {
+                y.pop();
+            }
+            for row in &mut y {
+                let mean = row.iter().sum::<f32>() / HIDDEN as f32;
+                let variance = row.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / HIDDEN as f32;
+                row.iter_mut()
+                    .for_each(|x| *x = gelu_exact((*x - mean) / (variance + 1e-5).sqrt()));
+            }
+        }
+        y
+    } else {
+        weight_normalized_position(w, &x, kernel, legacy)
+    };
+    for (frame, pos) in x.iter_mut().zip(position) {
+        for (f, p) in frame.iter_mut().zip(pos) {
+            *f += p;
+        }
+        if !pre {
+            *frame = norm(w, "encoder.layer_norm", frame, EPS);
+        }
+    }
+    scalar_attention_ffn(w, x, valid, pre)
+}
+
+fn weight_normalized_position(
+    w: &Weights,
+    x: &[Vec<f32>],
+    kernel: usize,
+    legacy: bool,
+) -> Vec<Vec<f32>> {
     let (g, v) = position_names(legacy);
     let v = &w[&v];
     let g = &w[&g].values;
@@ -225,7 +300,7 @@ fn encoder(
         }
     }
     let mut position = conv(
-        &x,
+        x,
         &effective,
         Some(&w[&format!("{POSITION}.bias")]),
         GROUPS,
@@ -235,14 +310,13 @@ fn encoder(
     if kernel.is_multiple_of(2) {
         position.pop();
     }
-    for (frame, pos) in x.iter_mut().zip(position) {
-        for (f, p) in frame.iter_mut().zip(pos) {
-            *f += gelu_exact(p);
-        }
-        if !pre {
-            *frame = norm(w, "encoder.layer_norm", frame, EPS);
-        }
+    for value in position.iter_mut().flatten() {
+        *value = gelu_exact(*value);
     }
+    position
+}
+
+fn scalar_attention_ffn(w: &Weights, x: Vec<Vec<f32>>, valid: usize, pre: bool) -> Vec<Vec<f32>> {
     let attn_input = if pre {
         x.iter()
             .map(|f| norm(w, &format!("{LAYER}.layer_norm"), f, EPS))
@@ -480,6 +554,20 @@ fn waveform_classifiers_match_raw_tap_mixing_and_masked_mean() {
             true,
             false,
         ),
+        (
+            "data2vec-audio",
+            "Data2VecAudioForSequenceClassification",
+            true,
+            true,
+            false,
+        ),
+        (
+            "data2vec-audio",
+            "Data2VecAudioForAudioFrameClassification",
+            false,
+            false,
+            false,
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
         let mut cfg = config(true, 4, true);
@@ -491,7 +579,12 @@ fn waveform_classifiers_match_raw_tap_mixing_and_masked_mean() {
         cfg["id2label"] = json!({"0":"one","1":"two","2":"three"});
         cfg["label2id"] = json!({"one":0,"two":1,"three":2});
         cfg["problem_type"] = json!("single_label_classification");
-        let mut w = fixture(true, 4, true, false);
+        let mut w = if family == "data2vec-audio" {
+            stacked_fixture(&mut cfg, 4, true)
+        } else {
+            fixture(true, 4, true, false)
+        };
+        let namespace = family.replace('-', "_");
         if weighted {
             w.insert(
                 "layer_weights".into(),
@@ -531,7 +624,7 @@ fn waveform_classifiers_match_raw_tap_mixing_and_masked_mean() {
                     {
                         name.to_owned()
                     } else {
-                        format!("{family}.{name}")
+                        format!("{namespace}.{name}")
                     },
                 )
             },
@@ -689,6 +782,7 @@ fn waveform_ctc_logits_match_scalar_post_and_pre_norm_backbones() {
     for (family, class, pre) in [
         ("wav2vec2", "Wav2Vec2ForCTC", false),
         ("hubert", "HubertForCTC", true),
+        ("data2vec-audio", "Data2VecAudioForCTC", false),
     ] {
         let root = tempfile::tempdir().unwrap();
         let mut cfg = config(true, 4, true);
@@ -697,7 +791,11 @@ fn waveform_ctc_logits_match_scalar_post_and_pre_norm_backbones() {
         cfg["do_stable_layer_norm"] = json!(pre);
         cfg["vocab_size"] = json!(LABELS);
         cfg["pad_token_id"] = json!(4);
-        let mut w = fixture(true, 4, true, false);
+        let mut w = if family == "data2vec-audio" {
+            stacked_fixture(&mut cfg, 4, true)
+        } else {
+            fixture(true, 4, true, false)
+        };
         if family == "hubert" {
             cfg["feat_proj_layer_norm"] = json!(false);
             w.remove("feature_projection.layer_norm.weight").unwrap();
@@ -719,11 +817,12 @@ fn waveform_ctc_logits_match_scalar_post_and_pre_norm_backbones() {
                 values: (0..LABELS).map(|i| i as f32 * 0.083 - 0.2).collect(),
             },
         );
+        let namespace = family.replace('-', "_");
         let source_key = |name: &str| {
             if name.starts_with("lm_head.") {
                 name.to_owned()
             } else {
-                format!("{family}.{name}")
+                format!("{namespace}.{name}")
             }
         };
         write_mapped_checkpoint(root.path(), &w, &cfg, |name| Some(source_key(name)), &[]);
@@ -809,6 +908,83 @@ fn waveform_ctc_logits_match_scalar_post_and_pre_norm_backbones() {
             }
         }
     }
+}
+
+#[test]
+fn data2vec_audio_feature_graph_preserves_the_grouped_position_stack() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(true, 3, false);
+    cfg["model_type"] = json!("data2vec-audio");
+    cfg["architectures"] = json!(["Data2VecAudioModel"]);
+    cfg.as_object_mut().unwrap().remove("feat_extract_norm");
+    let w = stacked_fixture(&mut cfg, 3, false);
+    write(root.path(), &w, &cfg);
+    let imported = import_data2vec_audio_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+        WaveformMask::Unmasked,
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let bytes = fs::read(root.path().join("model.safetensors")).unwrap();
+    let body = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let header: Value = serde_json::from_slice(&bytes[8..body]).unwrap();
+    for (name, tensor) in w.iter().filter(|(name, _)| name.starts_with(STACK)) {
+        let bound = imported.weights.named_initializer(name).unwrap();
+        let (_, offset, len) = imported
+            .weights
+            .external_mmap_provenance(bound.weight())
+            .unwrap();
+        assert_eq!(
+            (offset, len),
+            (
+                body + header[name]["data_offsets"][0].as_u64().unwrap() as usize,
+                tensor.values.len() * 4
+            ),
+        );
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(imported.graph, imported.weights)
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap();
+    assert_eq!(
+        session
+            .outputs()
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["last_hidden_state", "extract_features"],
+    );
+    let wave: Vec<_> = (0..17).map(|i| (i as f32 * 0.21).cos()).collect();
+    let features = stem(&w, &wave, true);
+    let hidden = encoder(&w, &features, features.len(), 3, false, false);
+    let tensor = Tensor::from_f32(&[1, wave.len()], &wave).unwrap();
+    let actual = session.run(&[("input_values", &tensor)]).unwrap();
+    for (tensor, rows) in actual.iter().zip([hidden, features]) {
+        assert_eq!(tensor.shape[1], rows.len());
+        let actual = tensor.to_vec_f32();
+        let expected: Vec<_> = rows.into_iter().flatten().collect();
+        assert_eq!(actual.len(), expected.len());
+        for (a, b) in actual.iter().zip(expected) {
+            assert!((a - b).abs() < 5e-4, "Native={a} scalar={b}");
+        }
+    }
+    cfg["num_conv_pos_embeddings"] = json!(0);
+    fs::write(
+        root.path().join("config.json"),
+        serde_json::to_vec(&cfg).unwrap(),
+    )
+    .unwrap();
+    let Err(err) = import_data2vec_audio_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+        WaveformMask::Unmasked,
+    ) else {
+        panic!("must reject an empty position stack");
+    };
+    assert!(format!("{err:#}").contains("num_conv_pos_embeddings"));
 }
 
 #[test]

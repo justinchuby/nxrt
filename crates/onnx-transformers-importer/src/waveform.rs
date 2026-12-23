@@ -12,8 +12,8 @@ use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     component::LinearWeights,
     models::waveform_transformer_encoder::{
-        AffineNorm, EncoderNormalization, FrameOutput, Ports, PositionConv, StemConv, StemNorm,
-        TransformerLayer, WaveformTransformerEncoder,
+        AffineNorm, EncoderNormalization, FrameOutput, Ports, PositionConv, PositionConvLayer,
+        PositionEmbedding, StemConv, StemNorm, TransformerLayer, WaveformTransformerEncoder,
     },
     nn::Activation,
 };
@@ -28,6 +28,9 @@ pub(crate) const WAV2VEC2: crate::family_registry::FamilyRegistration =
 pub(crate) const HUBERT: crate::family_registry::FamilyRegistration =
     crate::family_registry::FamilyRegistration::new("hubert")
         .with_explicit_component("import_hubert_checkpoint");
+pub(crate) const DATA2VEC_AUDIO: crate::family_registry::FamilyRegistration =
+    crate::family_registry::FamilyRegistration::new("data2vec-audio")
+        .with_explicit_component("import_data2vec_audio_checkpoint");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaveformMask {
@@ -44,7 +47,7 @@ pub enum WaveformMask {
 /// `geometry.minimum_samples(batch)`. Mask mode selects the graph input schema.
 ///
 /// Output `last_hidden_state` is Float32 `[batch, frames, hidden_size]`.
-/// Wav2Vec2 also returns normalized `extract_features` before projection.
+/// Wav2Vec2 and Data2Vec Audio also return normalized `extract_features` before projection.
 /// Outputs have `geometry.frames(samples)` frames, including padded queries.
 pub struct ImportedWaveformFeatures {
     pub graph: Graph,
@@ -94,7 +97,17 @@ pub fn import_hubert_checkpoint(
     import_features(directory, admission, options, mask, Family::Hubert)
 }
 
-/// Import raw Float32 frame `logits` for adapter-free Wav2Vec2 or HuBERT CTC.
+/// Import the original local SafeTensors for an eval-mode `Data2VecAudioModel`.
+pub fn import_data2vec_audio_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    mask: WaveformMask,
+) -> Result<ImportedWaveformFeatures> {
+    import_features(directory, admission, options, mask, Family::Data2VecAudio)
+}
+
+/// Import raw Float32 frame `logits` for adapter-free waveform CTC models.
 /// The caller supplies waveform preprocessing, crops to valid frames using
 /// the same input lengths, and performs CTC collapse or beam search.
 pub fn import_waveform_ctc_checkpoint(
@@ -139,7 +152,7 @@ pub fn import_waveform_ctc_checkpoint(
     })
 }
 
-/// Import a Float32 waveform sequence classifier or Wav2Vec2 frame classifier.
+/// Import a supported Float32 waveform sequence or frame classifier.
 /// For sequence logits a right-padding mask excludes invalid frames from the
 /// mean; frame logits retain the full frame width, including padded queries.
 pub fn import_waveform_classification_checkpoint(
@@ -200,7 +213,7 @@ fn import_features(
             mask,
             FrameOutput::Features {
                 hidden: "last_hidden_state",
-                extracted: (family == Family::Wav2Vec2).then_some("extract_features"),
+                extracted: (family != Family::Hubert).then_some("extract_features"),
             },
         ),
     )?;
@@ -249,6 +262,7 @@ fn open_waveform(
 enum Family {
     Wav2Vec2,
     Hubert,
+    Data2VecAudio,
 }
 
 impl Family {
@@ -256,8 +270,9 @@ impl Family {
         match model_type {
             "wav2vec2" => Ok(Self::Wav2Vec2),
             "hubert" => Ok(Self::Hubert),
+            "data2vec-audio" => Ok(Self::Data2VecAudio),
             _ => anyhow::bail!(
-                "waveform model_type {model_type:?} is unsupported; supply Wav2Vec2 or HuBERT"
+                "waveform model_type {model_type:?} is unsupported; supply Wav2Vec2, HuBERT, or Data2Vec Audio"
             ),
         }
     }
@@ -268,6 +283,8 @@ impl Family {
             (Self::Wav2Vec2, true) => "Wav2Vec2ForCTC",
             (Self::Hubert, false) => "HubertModel",
             (Self::Hubert, true) => "HubertForCTC",
+            (Self::Data2VecAudio, false) => "Data2VecAudioModel",
+            (Self::Data2VecAudio, true) => "Data2VecAudioForCTC",
         }
     }
 }
@@ -322,6 +339,7 @@ struct Config {
     conv_bias: Option<bool>,
     num_feat_extract_layers: Option<usize>,
     num_conv_pos_embeddings: Option<usize>,
+    conv_pos_kernel_size: Option<usize>,
     num_conv_pos_embedding_groups: Option<usize>,
     do_stable_layer_norm: Option<bool>,
     add_adapter: Option<bool>,
@@ -463,8 +481,16 @@ fn prepare(
             (Family::Wav2Vec2, [name]) if name == "Wav2Vec2ForAudioFrameClassification" => {
                 ("Wav2Vec2ForAudioFrameClassification", Some(false))
             }
+            (Family::Data2VecAudio, [name]) if name == "Data2VecAudioForSequenceClassification" => {
+                ("Data2VecAudioForSequenceClassification", Some(true))
+            }
+            (Family::Data2VecAudio, [name])
+                if name == "Data2VecAudioForAudioFrameClassification" =>
+            {
+                ("Data2VecAudioForAudioFrameClassification", Some(false))
+            }
             _ => anyhow::bail!(
-                "waveform classification cannot use architectures={:?} for model_type={:?}; supply an original Wav2Vec2 or HuBERT sequence classifier or Wav2Vec2 frame classifier",
+                "waveform classification cannot use architectures={:?} for model_type={:?}; supply an original Wav2Vec2, HuBERT, or Data2Vec Audio sequence classifier, or a supported frame classifier",
                 c.architectures,
                 c.model_type
             ),
@@ -509,13 +535,19 @@ fn prepare(
         c.feat_extract_activation.as_deref(),
     )?;
     let ffn_activation = activation(class, "hidden_act", c.hidden_act.as_deref())?;
-    let all_layer_norm = match c.feat_extract_norm.as_deref().unwrap_or("group") {
+    let stacked_positions = family == Family::Data2VecAudio;
+    let default_stem = if stacked_positions { "layer" } else { "group" };
+    let all_layer_norm = match c.feat_extract_norm.as_deref().unwrap_or(default_stem) {
         "group" => false,
         "layer" => true,
         norm => anyhow::bail!(
             "{class} feat_extract_norm={norm:?} is unsupported; supply original group or layer normalization"
         ),
     };
+    ensure!(
+        !stacked_positions || (all_layer_norm && c.do_stable_layer_norm != Some(true)),
+        "{class} requires a layer-normalized stem and post-residual encoder; restore feat_extract_norm and do_stable_layer_norm"
+    );
     let hidden = c.hidden_size.unwrap_or(768);
     let heads = c.num_attention_heads.unwrap_or(12);
     let intermediate = c.intermediate_size.unwrap_or(3072);
@@ -525,7 +557,20 @@ fn prepare(
     let conv_stride = c.conv_stride.unwrap_or_else(|| vec![5, 2, 2, 2, 2, 2, 2]);
     let conv_kernel = c.conv_kernel.unwrap_or_else(|| vec![10, 3, 3, 3, 3, 2, 2]);
     let conv_bias = c.conv_bias.unwrap_or(false);
-    let pos_kernel = c.num_conv_pos_embeddings.unwrap_or(128);
+    let (pos_kernel, pos_layers) = if stacked_positions {
+        let layers = c.num_conv_pos_embeddings.unwrap_or(5);
+        ensure!(
+            (1..=128).contains(&layers),
+            "{class} num_conv_pos_embeddings={layers} must describe 1 to 128 positional convolution layers"
+        );
+        (c.conv_pos_kernel_size.unwrap_or(19), Some(layers))
+    } else {
+        ensure!(
+            c.conv_pos_kernel_size.is_none(),
+            "{class} uses num_conv_pos_embeddings for the positional convolution kernel; remove the incompatible conv_pos_kernel_size override"
+        );
+        (c.num_conv_pos_embeddings.unwrap_or(128), None)
+    };
     let pos_groups = c.num_conv_pos_embedding_groups.unwrap_or(16);
     let positive_i64 = |n: usize| n > 0 && i64::try_from(n).is_ok();
     let ctc_labels = if ctc {
@@ -557,7 +602,7 @@ fn prepare(
         .transpose()?;
     ensure!(
         family == Family::Hubert || c.feat_proj_layer_norm != Some(false),
-        "Wav2Vec2 requires the original feature projection LayerNorm; feat_proj_layer_norm=false is unsupported"
+        "{class} requires the original feature projection LayerNorm; feat_proj_layer_norm=false is unsupported"
     );
     ensure!(
         (1..=32).contains(&conv_dim.len())
@@ -583,7 +628,7 @@ fn prepare(
             && positive_i64(pos_kernel)
             && pos_groups > 0
             && hidden.is_multiple_of(pos_groups),
-        "{class} invalid encoder dimensions: hidden_size={hidden}, num_attention_heads={heads}, intermediate_size={intermediate}, num_hidden_layers={layer_count}, num_conv_pos_embeddings={pos_kernel}, num_conv_pos_embedding_groups={pos_groups}; supply positive Int64 geometry with dividing head/group counts and 1 to 128 Transformer layers"
+        "{class} invalid encoder dimensions: hidden_size={hidden}, num_attention_heads={heads}, intermediate_size={intermediate}, num_hidden_layers={layer_count}, positional kernel={pos_kernel}, num_conv_pos_embedding_groups={pos_groups}; supply positive Int64 geometry with dividing head/group counts and 1 to 128 Transformer layers"
     );
     ensure!(
         epsilon.is_finite() && epsilon > 0.,
@@ -599,6 +644,7 @@ fn prepare(
         (_, Task::Features(_)) => "",
         (Family::Wav2Vec2, _) => "wav2vec2.",
         (Family::Hubert, _) => "hubert.",
+        (Family::Data2VecAudio, _) => "data2vec_audio.",
     };
     let feature_layer_norm = c.feat_proj_layer_norm.unwrap_or(true);
     let pre_norm = c.do_stable_layer_norm.unwrap_or(false);
@@ -655,31 +701,50 @@ fn prepare(
             channels,
             true,
         )?;
-        let pos = format!("{prefix}encoder.pos_conv_embed.conv");
-        let modern = [
-            format!("{pos}.parametrizations.weight.original0"),
-            format!("{pos}.parametrizations.weight.original1"),
-        ];
-        let legacy = [format!("{pos}.weight_g"), format!("{pos}.weight_v")];
-        let [magnitude, direction] = match (
-            modern
-                .iter()
-                .any(|key| roles.source.contains_key(key.as_str())),
-            legacy
-                .iter()
-                .any(|key| roles.source.contains_key(key.as_str())),
-        ) {
-            (true, false) => modern,
-            (false, true) => legacy,
-            _ => anyhow::bail!(
-                "{class} {pos} requires one original weight-normalized pair (parametrizations.weight.original0/original1 or weight_g/weight_v), not a mixed or folded convolution"
-            ),
-        };
-        let position = PositionConv {
-            magnitude: roles.take(&magnitude, &[1, 1, pos_kernel])?,
-            direction: roles.take(&direction, &[hidden, hidden / pos_groups, pos_kernel])?,
-            bias: roles.take(&format!("{pos}.bias"), &[hidden])?,
-            groups: pos_groups,
+        let position_root = format!("{prefix}encoder.pos_conv_embed");
+        let position = if let Some(depth) = pos_layers {
+            let layers = (0..depth)
+                .map(|i| {
+                    let stem = format!("{position_root}.layers.{i}.conv");
+                    Ok(PositionConvLayer {
+                        weight: roles.take(
+                            &format!("{stem}.weight"),
+                            &[hidden, hidden / pos_groups, pos_kernel],
+                        )?,
+                        bias: roles.take(&format!("{stem}.bias"), &[hidden])?,
+                    })
+                })
+                .collect::<Result<_>>()?;
+            PositionEmbedding::LayerNormalizedStack {
+                layers,
+                groups: pos_groups,
+                epsilon: 1e-5,
+            }
+        } else {
+            let stem = format!("{position_root}.conv");
+            let modern = [
+                format!("{stem}.parametrizations.weight.original0"),
+                format!("{stem}.parametrizations.weight.original1"),
+            ];
+            let legacy = [format!("{stem}.weight_g"), format!("{stem}.weight_v")];
+            let present = |names: &[String; 2]| {
+                names
+                    .iter()
+                    .any(|key| roles.source.contains_key(key.as_str()))
+            };
+            let [magnitude, direction] = match (present(&modern), present(&legacy)) {
+                (true, false) => modern,
+                (false, true) => legacy,
+                _ => anyhow::bail!(
+                    "{class} {stem} requires one original weight-normalized pair (parametrizations.weight.original0/original1 or weight_g/weight_v), not a mixed or folded convolution"
+                ),
+            };
+            PositionEmbedding::WeightNormalized(PositionConv {
+                magnitude: roles.take(&magnitude, &[1, 1, pos_kernel])?,
+                direction: roles.take(&direction, &[hidden, hidden / pos_groups, pos_kernel])?,
+                bias: roles.take(&format!("{stem}.bias"), &[hidden])?,
+                groups: pos_groups,
+            })
         };
         let stack_norm = norm(
             &mut roles,
