@@ -365,10 +365,21 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyFault {
+    Submission,
+    SecondSubmission,
+    Wait,
+    Unwind,
+    Completion,
+}
+
 struct AsyncAcceleratorEp {
     inner: AcceleratorEp,
-    pending: Mutex<Option<(Vec<u8>, usize)>>,
+    pending: Mutex<Vec<(Vec<u8>, usize)>>,
+    fault: Mutex<Option<CopyFault>>,
     waits: Arc<AtomicUsize>,
+    drains: AtomicUsize,
 }
 
 struct DeviceSizedKernel;
@@ -391,7 +402,9 @@ impl AsyncAcceleratorEp {
     fn new(allowed: Vec<&'static str>, waits: Arc<AtomicUsize>) -> Self {
         Self {
             inner: AcceleratorEp::new(allowed),
-            pending: Mutex::new(None),
+            pending: Mutex::default(),
+            fault: Mutex::default(),
+            drains: AtomicUsize::new(0),
             waits,
         }
     }
@@ -446,6 +459,13 @@ impl ExecutionProvider for AsyncAcceleratorEp {
     }
 
     fn deallocate(&self, buffer: DeviceBuffer) -> EpResult<()> {
+        if !buffer.is_borrowed() {
+            let address = buffer.as_ptr() as usize;
+            self.pending
+                .lock()
+                .unwrap()
+                .retain(|(_, dst)| *dst != address);
+        }
         self.inner.deallocate(buffer)
     }
 
@@ -459,8 +479,18 @@ impl ExecutionProvider for AsyncAcceleratorEp {
         dst: &mut DeviceBuffer,
         size: usize,
     ) -> EpResult<Fence> {
+        // SAFETY: the CPU-backed producer initialized the logical range.
         let bytes = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), size) }.to_vec();
-        *self.pending.lock().expect("pending copy lock") = Some((bytes, dst.as_mut_ptr() as usize));
+        let mut pending = self.pending.lock().unwrap();
+        pending.push((bytes, dst.as_mut_ptr() as usize));
+        let fault = *self.fault.lock().unwrap();
+        if fault == Some(CopyFault::Submission)
+            || (fault == Some(CopyFault::SecondSubmission) && pending.len() == 2)
+        {
+            return Err(nxrt_ep_api::EpError::KernelFailed(
+                "injected event recording failure".into(),
+            ));
+        }
         Ok(Fence::new(1))
     }
 
@@ -468,19 +498,16 @@ impl ExecutionProvider for AsyncAcceleratorEp {
         if fence.is_signalled() {
             return Ok(());
         }
-        let (bytes, destination) = self
-            .pending
-            .lock()
-            .expect("pending copy lock")
-            .take()
-            .expect("wait must consume a pending async copy");
-        // SAFETY: the destination allocation is owned by the live binding that
-        // requested the copy and remains allocated until this wait returns.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), destination as *mut u8, bytes.len());
-        }
         self.waits.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        // A stream wait does not make the data visible to the Host.
+        let fault = *self.fault.lock().unwrap();
+        match fault {
+            Some(CopyFault::Wait) => Err(nxrt_ep_api::EpError::KernelFailed(
+                "injected wait failure".into(),
+            )),
+            Some(CopyFault::Unwind) => panic!("injected wait unwind"),
+            _ => Ok(()),
+        }
     }
 
     fn copy_to_host(&self, src: &DeviceBuffer, dst: &mut [u8]) -> EpResult<()> {
@@ -488,6 +515,22 @@ impl ExecutionProvider for AsyncAcceleratorEp {
     }
 
     fn sync(&self) -> EpResult<()> {
+        let mut pending = self.pending.lock().unwrap();
+        if !pending.is_empty() {
+            self.drains.fetch_add(1, Ordering::Relaxed);
+            if self.fault.lock().unwrap().is_some() {
+                return Err(nxrt_ep_api::EpError::KernelFailed(
+                    "injected incomplete transfer".into(),
+                ));
+            }
+        }
+        for (bytes, destination) in pending.drain(..) {
+            // SAFETY: destinations remain owned until sync. Deallocation
+            // removes a pending write before it can reach freed storage.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), destination as *mut u8, bytes.len());
+            }
+        }
         self.inner.sync()
     }
 }
@@ -6650,6 +6693,184 @@ fn mixed_string_outputs_stay_host_owned_and_keep_graph_order() {
     assert_eq!(outputs[2].as_strings().unwrap(), &["aa", "bb", "aa", ""]);
     assert!(outputs[2].device().is_host_accessible());
     assert!(outputs[2].device_ptr().is_null());
+}
+
+fn transfer_fixture(
+    graph: &Graph,
+) -> (
+    HeterogeneousExecutor,
+    Arc<AcceleratorEp>,
+    Arc<AsyncAcceleratorEp>,
+) {
+    let mut source = AcceleratorEp::new(vec!["Relu", "Abs"]);
+    source.device = DeviceId::cpu();
+    let source = Arc::new(source);
+    let dest = Arc::new(AsyncAcceleratorEp::new(vec!["Neg", "Add"], Arc::default()));
+    let providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: source.clone(),
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: dest.clone(),
+        },
+    ];
+    let limits = OnnxLoadLimits::default();
+    let placement = plan(graph, &providers, &limits).unwrap();
+    assert_eq!(placement.partitions.len(), 2);
+    let executor =
+        HeterogeneousExecutor::build(placement, graph, &weights(), &providers, None, &limits)
+            .unwrap();
+    (executor, source, dest)
+}
+
+#[test]
+fn async_transfer_failures_retain_both_endpoints_until_retry() {
+    let (mut sibling, _, _) = transfer_fixture(&build_chain(&["Relu", "Neg"]));
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let retry = Tensor::from_f32(&[4], &[7., -6., 5., -4.]).unwrap();
+    for fault in [
+        CopyFault::Submission,
+        CopyFault::Wait,
+        CopyFault::Completion,
+        CopyFault::Unwind,
+    ] {
+        let (mut executor, source, dest) = transfer_fixture(&build_chain(&["Relu", "Neg"]));
+        let frees = || {
+            (
+                source.frees.load(Ordering::Relaxed),
+                dest.inner.frees.load(Ordering::Relaxed),
+            )
+        };
+        let baseline = frees();
+        *dest.fault.lock().unwrap() = Some(fault);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            executor.run(&[("x", &input)])
+        }));
+        match fault {
+            CopyFault::Unwind => assert!(result.is_err()),
+            _ => assert!(
+                result
+                    .unwrap()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("injected")
+            ),
+        }
+        assert_eq!(dest.drains.load(Ordering::Relaxed), 1);
+        assert_eq!(dest.pending.lock().unwrap().len(), 1);
+        assert_eq!(frees(), baseline, "{fault:?}");
+        let error = executor.run(&[("x", &retry)]).unwrap_err();
+        assert!(error.to_string().contains("quarantined"), "{error}");
+        assert_eq!(dest.pending.lock().unwrap().len(), 1);
+        assert_eq!(frees(), baseline);
+        assert_eq!(
+            sibling.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [-0., -2., -0., -4.]
+        );
+
+        *dest.fault.lock().unwrap() = None;
+        let result = executor.run(&[("x", &retry)]).unwrap();
+        assert!(dest.pending.lock().unwrap().is_empty());
+        assert_eq!(result[0].to_vec_f32(), [-7., -0., -5., -0.]);
+        let after = frees();
+        assert!(after.0 > baseline.0 && after.1 > baseline.1);
+    }
+}
+
+#[test]
+fn async_transfer_teardown_drains_before_releasing_owners() {
+    let (mut executor, source, dest) = transfer_fixture(&build_chain(&["Relu", "Neg"]));
+    let input = Tensor::from_f32(&[4], &[3.; 4]).unwrap();
+    *dest.fault.lock().unwrap() = Some(CopyFault::Wait);
+    assert!(executor.run(&[("x", &input)]).is_err());
+    assert_eq!(dest.drains.load(Ordering::Relaxed), 1);
+    let source_frees = source.frees.load(Ordering::Relaxed);
+    let target_frees = dest.inner.frees.load(Ordering::Relaxed);
+    *dest.fault.lock().unwrap() = None;
+    drop(executor);
+    assert_eq!(dest.drains.load(Ordering::Relaxed), 2);
+    assert!(dest.pending.lock().unwrap().is_empty());
+    assert!(source.frees.load(Ordering::Relaxed) > source_frees);
+    assert!(dest.inner.frees.load(Ordering::Relaxed) > target_frees);
+}
+
+#[test]
+fn async_transfer_batch_keeps_earlier_copies_on_partial_submission() {
+    let mut graph = build_chain(&["Relu", "Abs"]);
+    let b = graph.outputs()[0];
+    let a = graph.node(graph.value(b).producer().unwrap()).inputs()[0].unwrap();
+    let sum = graph.create_named_value("sum", DataType::Float32, static_shape([4]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(a), Some(b)],
+        vec![sum],
+    ));
+    graph.set_outputs(vec![sum]);
+    let (mut executor, source, dest) = transfer_fixture(&graph);
+    assert_eq!(executor.plan.transfers.len(), 2);
+    let input = Tensor::from_f32(&[4], &[1., -2., 3., -4.]).unwrap();
+    *dest.fault.lock().unwrap() = Some(CopyFault::SecondSubmission);
+    let error = executor.run(&[("x", &input)]).unwrap_err();
+    assert!(error.to_string().contains("event recording"), "{error}");
+    assert_eq!(dest.waits.load(Ordering::Relaxed), 1);
+    assert_eq!(dest.pending.lock().unwrap().len(), 2);
+    assert_eq!(source.frees.load(Ordering::Relaxed), 0);
+    assert_eq!(dest.inner.frees.load(Ordering::Relaxed), 0);
+    assert_eq!(dest.drains.load(Ordering::Relaxed), 1);
+    *dest.fault.lock().unwrap() = None;
+    let result = executor.run(&[("x", &input)]).unwrap();
+    assert_eq!(result[0].to_vec_f32(), [2., 0., 6., 0.]);
+    // One recovery drain, then one Host visibility boundary for both inputs.
+    assert_eq!(dest.drains.load(Ordering::Relaxed), 3);
+    assert_eq!(dest.waits.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn async_transfer_only_the_submitting_provider_inherits_stream_order() {
+    let private = || {
+        let mut ep = AsyncAcceleratorEp::new(vec![], Arc::default());
+        ep.inner.device = DeviceId::new(DeviceType::Cuda, 0);
+        Arc::new(ep)
+    };
+    let dest = private();
+    let owner: Arc<dyn ExecutionProvider> = dest.clone();
+    let other: Arc<dyn ExecutionProvider> = private();
+    let cpu = cpu_slot(0).provider;
+    let transfer = Transfer {
+        value: ValueId(0),
+        from_ep: EpId(0),
+        to_ep: EpId(1),
+        from: cpu.device_id(),
+        to: owner.device_id(),
+    };
+    assert_eq!(owner.device_id(), other.device_id());
+    for consumer in [&owner, &other] {
+        let mut source = ResidentValue::allocate(DataType::Uint8, vec![4], cpu.clone()).unwrap();
+        cpu.copy_from_host(&[1, 2, 3, 4], source.buffer_mut())
+            .unwrap();
+        let mut values = RegionValues::from([(
+            (transfer.value, transfer.from_ep),
+            RegionValue::Buffer(source),
+        )]);
+        let mut recovery = TransferRecovery::default();
+        let mut batch = TransferBatch::new(&mut values, &owner, &mut recovery);
+        let target = ResidentValue::allocate(DataType::Uint8, vec![4], owner.clone()).unwrap();
+        batch.submit(transfer, target, 4).unwrap();
+        let initial = dest.drains.load(Ordering::Relaxed);
+        batch.before_consumer(consumer).unwrap();
+        assert_eq!(
+            dest.drains.load(Ordering::Relaxed) - initial,
+            usize::from(!Arc::ptr_eq(consumer, &owner))
+        );
+        // A successful scoped consumer has synchronized its own provider.
+        consumer.sync().unwrap();
+        batch.completed();
+        assert_eq!(dest.drains.load(Ordering::Relaxed), initial + 1);
+        assert!(dest.pending.lock().unwrap().is_empty());
+    }
 }
 
 #[test]
