@@ -111,11 +111,65 @@ pub(super) fn try_build_ordered_host_split(
         graph,
         weights,
         &providers,
-        cpu,
+        Some(cpu),
         log_growing_symbols,
         preparation,
         selected,
     )
+}
+
+pub(super) fn try_build_homogeneous_host_cover(
+    graph: &Graph,
+    weights: &Arc<WeightStore>,
+    provider: ProviderPlacement,
+    mode: BuildPlacement,
+    selected: &BuildEnvironment,
+) -> Result<Option<SessionPlan>> {
+    let ordered = matches!(mode.selection, Selection::Ordered(_));
+    let Some(compiler) = provider.provider.host_region_compiler() else {
+        return Ok(None);
+    };
+    if mode.require_cuda
+        || mode.preserve_single_opset
+        || selected.node_state_scope.is_some()
+        || selected.shared_weights.is_some()
+        || !provider.provider.device_id().is_host_accessible()
+        || (!ordered && compiler.automatic_host_fallback().is_none())
+        || graph
+            .nodes()
+            .values()
+            .any(|node| node.has_runtime_artifact())
+        || nxrt_executor::contains_model_function_calls(graph)
+    {
+        return Ok(None);
+    }
+
+    let limits = &selected.load_limits;
+    let path = selected.model_path.as_deref();
+    let mut providers = [provider];
+    let plan = if ordered {
+        crate::hetero::plan_ordered_host_split(graph, &mut providers, weights, limits, path, None)
+    } else {
+        crate::hetero::plan_automatic_host_split(graph, &providers, weights, limits, path)
+    };
+    match plan {
+        Ok(Some(plan)) => build_host_candidate(
+            plan,
+            graph,
+            weights,
+            &providers,
+            None,
+            mode.log_growing_symbols,
+            mode.preparation,
+            selected,
+        ),
+        Ok(None)
+        | Err(
+            SessionError::UnsupportedOp { .. }
+            | SessionError::HeterogeneousExecutionUnsupported { .. },
+        ) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 #[allow(
@@ -127,7 +181,7 @@ fn build_host_candidate(
     graph: &Graph,
     weights: &Arc<WeightStore>,
     providers: &[ProviderPlacement],
-    cpu: &Arc<dyn ExecutionProvider>,
+    fallback: Option<&Arc<dyn ExecutionProvider>>,
     log_growing_symbols: bool,
     preparation: crate::PreparationOptions,
     selected: &BuildEnvironment,
@@ -147,6 +201,11 @@ fn build_host_candidate(
     let owner = if let Some(slot) = winner {
         &slot.provider
     } else {
+        let cpu = fallback.ok_or_else(|| {
+            SessionError::Internal(
+                "mixed Host cover has no Host allocation owner; rebuild it with the configured CPU fallback".into(),
+            )
+        })?;
         // An appended, unused CPU need not join the caller's resource domain.
         match &selected.execution_resources {
             Some(resources)
@@ -177,7 +236,7 @@ fn build_host_candidate(
         preparation,
         &selected.load_limits,
         None,
-        Some(cpu),
+        fallback,
     ) {
         Ok(mut execution) => {
             if let (Some((routes, _)), Some(allocator)) = (execution.routed_mut(), allocator) {
@@ -289,6 +348,20 @@ pub(super) fn build_with_placement(
         || matches!(environment.placement_mode.selection, Selection::Assigned(_))
     {
         return build_whole_candidate(graph, weights, ep, environment);
+    }
+    if !environment.placement_mode.hetero_enabled
+        && let Some(exec) = try_build_homogeneous_host_cover(
+            &graph,
+            &weights,
+            ProviderPlacement {
+                ep: EpId(0),
+                provider: ep.clone(),
+            },
+            environment.placement_mode,
+            &environment.selected,
+        )?
+    {
+        return Ok(exec);
     }
     if let Some(exec) = try_build(&graph, &weights, &ep, &mut environment)? {
         if let Some(scope) = &environment.selected.node_state_scope {
@@ -634,7 +707,7 @@ fn try_build(
             graph,
             weights,
             &providers,
-            &cpu,
+            Some(&cpu),
             log_growing_symbols,
             environment.placement_mode.preparation,
             &environment.selected,

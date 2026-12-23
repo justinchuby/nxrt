@@ -1,7 +1,8 @@
 # Heterogeneous CPU+CUDA Placement
 
 > Automatic heterogeneous placement is enabled by default for eligible
-> static top-level graphs. Set `NXRT_HETERO=0` to disable numeric splitting.
+> static top-level graphs. Set `NXRT_HETERO=0` to disable numeric splitting
+> across providers.
 > Native CUDA requests with top-level managed strings still attempt mixed
 > placement when CPU fallback is allowed. `NXRT_REQUIRE_CUDA=1` rejects CPU
 > placement.
@@ -72,8 +73,8 @@ whole-graph preparation and its existing fallback rules. Accepted compilation
 failures are not retried on another provider. Control-flow child executors do
 not split by default.
 
-With split placement enabled, a complete compiled Host cover can contain
-multiple regions from one provider. The session keeps their original
+Even with mixed placement disabled, a complete compiled Host cover can
+contain multiple regions from one provider. The session keeps their original
 boundaries rather than requiring a fused whole-graph artifact or probing
 standalone kernels again. Edges between these regions do not need a
 cross-provider transfer. The sole provider owns output storage, including
