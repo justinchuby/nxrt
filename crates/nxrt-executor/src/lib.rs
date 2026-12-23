@@ -22,7 +22,7 @@ mod workspace;
 pub use artifacts::{
     ArtifactBuildFailure, ArtifactBuildTransaction, ArtifactScope,
     CapturedProviderArtifactRequirement, CompiledProviderArtifacts, ExecutorRouteResidency,
-    cleanup_provider_call, record_cleanup_error,
+    cleanup_provider_call, issue_executor_instance_id, record_cleanup_error,
 };
 pub use epcontext::{EpContextPlacement, restore_ep_context_nodes, validate_ep_context_opsets};
 pub use functions::{

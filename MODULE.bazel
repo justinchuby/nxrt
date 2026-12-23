@@ -44,3 +44,7 @@ use_repo(crate, "crates")
 mlx_sdk = use_repo_rule("//bazel:local.bzl", "mlx_sdk")
 
 mlx_sdk(name = "mlx_sdk")
+
+manifest_dirs = use_repo_rule("//bazel:local.bzl", "manifest_dirs")
+
+manifest_dirs(name = "manifest_dirs")

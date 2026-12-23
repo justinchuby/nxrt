@@ -9,9 +9,17 @@
 ## What exists today
 
 `nxrt-session::hetero` plans a mixed-provider graph and executes its
-topologically ordered convex partitions through one ordinary child `Executor`
-per partition. The existing `HeterogeneousPlan` remains the authority for node
-assignment, partition boundaries, and cross-provider transfers.
+topologically ordered convex partitions. Each partition owns a Native
+`Executor` or an opaque Device invocation. `HeterogeneousPlan` determines
+node assignment, partition boundaries, and cross-provider transfers.
+
+The session owns a distinct identity and keeps the original allocation
+provider for session-level grants. It reads the legalized graph and canonical
+weights from the mixed plan. No empty CPU graph is compiled. Native statistics
+and workspace diagnostics come from real regions. Their local value IDs are
+private, so the primary-buffer visitor does not report them as source values.
+Operations requiring one persistent binding or capture owner reject a mixed
+plan before dispatch.
 
 Standalone Rust callers can configure initialized native EPs with
 `SessionBuilder::execution_providers(ExecutionProviderOrder::new(primary).then(secondary))`
@@ -197,7 +205,14 @@ Graph outputs and their Host mirrors stay live through publication.
   compiled calls certify the exact stream. The second call must not need
   early staging, and no Device input of the first may need to be reclaimed
   before the second. Other regions keep their individual fences. This does
-  not enable graph capture.
+  not enable graph capture in ordinary sessions.
+- An explicit `SelectedDeviceRun` lane can opt into fixed-pair capture.
+  This slice keeps ingress private to the pair and captures only when all
+  pair outputs are graph outputs with no region consumers. The lane refills
+  inputs in place and publishes owned Host results after replay; dropping
+  the lane releases its captures. Declined pairs use ordinary execution.
+  The first eligible run includes a warmup and a recording attempt. A failed
+  capture or replay is reported for that run and is not retried in that lane.
 - Placement estimates charge an inbound realization to its first consuming
   partition. Unknown link rates or symbolic transfer sizes remain unknown,
   rather than appearing as free copies or one-element estimates.

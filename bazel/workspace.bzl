@@ -1,82 +1,72 @@
 """Build the workspace targets using Cargo's resolved features."""
 
-load("@crates//:crates.bzl", "aliases", "all_crate_deps", "crate_edition")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_shared_library", "rust_static_library")
-load(":packages.bzl", "PACKAGES")
-load(":rust.bzl", "crate_tests")
+load(":packages.bzl", "PACKAGES", "TEST_CONFIGS")
+load(":rust.bzl", "bin_label", "crate_options", "crate_tests", "label", "shared_library_file")
 
-def _flags(name):
-    if name in ["nxrt-python", "onnx-std-python"]:
-        return select({":macos": ["-Clink-arg=-Wl,-undefined,dynamic_lookup"], "//conditions:default": []})
-    if name == "nxrt-ep-cpu":
-        # Match the per-package release override in Cargo.toml.
-        return select({":release": ["-Ccodegen-units=1"], "//conditions:default": []})
+_BINARIES = [binary for spec in PACKAGES.values() for binary in spec.get("bins", {})]
+_MANUAL = ["nxrt-ep-mlx", "nxrt-mlx-sys"]
+
+def _windows_arg_limit(name):
+    # The cdylib link passes one argument file per transitive build script and
+    # exceeds the 32767 character CreateProcessW limit on Windows.
+    if name == "nxrt-cli":
+        return select({"@platforms//os:windows": ["@platforms//:incompatible"], "//conditions:default": []})
     return []
 
-def _label(name):
-    return ":" + (name + "-lib" if name in ["nxrt", "nxrt-router"] else name)
+def _library(name, spec, config = None):
+    path = spec["path"]
+    extra = native.glob([path + "/fixtures/*.txt"]) if name == "nxrt-einsum-conformance" else []
+    crate_name = spec["lib"]
+    if spec["types"] == ["cdylib"] and crate_name in _BINARIES:
+        # MSVC writes <crate>.pdb next to both outputs. Keep them apart.
+        crate_name = name.replace("-", "_")
+    return dict(
+        crate_name = crate_name,
+        crate_root = spec["src"],
+        srcs = native.glob([path + "/src/**/*.rs"]),
+        compile_data = extra + native.glob([path + "/src/**", path + "/schemas/**", path + "/Cargo.toml", path + "/README.md", path + "/vendor/llama-chat/assets/**"], allow_empty = True, exclude = [path + "/src/**/*.rs"]),
+        **crate_options(name, spec, config)
+    )
 
 def _declare(name, spec):
     path = spec["path"]
-    edges = spec["deps"]
-    deps = [_label(d) for d in edges.get("common", [])]
-    for platform in ["apple", "linux"]:
-        if platform in edges:
-            deps += select({":" + platform: [_label(d) for d in edges[platform]], "//conditions:default": []})
-    scripts = {
-        "nxrt-ir": [":onnx-proto"],
-        "nxrt-server": [":server-assets"],
-        "nxrt-ep-mlx": [":mlx-build"],
-        "nxrt-mlx-sys": [":mlx-sys-build"],
-    }
-    deps += scripts.get(name, [])
-    external = all_crate_deps(package_name = path, normal = True)
-
-    # xtask launches Cargo at runtime from the checkout. Never bake in
-    # the temporary execution root of the compiler action.
-    env = {"CARGO_MANIFEST_DIR": "$${pwd}/" + path, "CARGO": "cargo"}
-    if name == "xtask":
-        env["CARGO_MANIFEST_DIR"] = "./" + path
-    attrs = dict(
-        rustc_flags = _flags(name),
-        rustc_env = env,
-        tags = ["manual"] if name in ["nxrt-ep-mlx", "nxrt-mlx-sys"] else [],
-        crate_features = spec["features"],
-        proc_macro_deps = all_crate_deps(package_name = path, proc_macro = True),
-        aliases = {":nxrt-ane-bindings": "ane"} if name == "nxrt-ep-ane" else aliases(package_name = path),
-        version = spec["version"],
-        edition = crate_edition(package_name = path),
-    )
+    tags = ["manual"] if name in _MANUAL else []
+    rlib = "lib" in spec.get("types", []) or "rlib" in spec.get("types", [])
     if "lib" in spec:
-        extra = native.glob([path + "/fixtures/*.txt"]) if name == "nxrt-einsum-conformance" else []
-        options = dict(
-            crate_name = spec["lib"],
-            crate_root = spec["src"],
-            srcs = native.glob([path + "/src/**/*.rs"]),
-            compile_data = extra + native.glob([path + "/src/**", path + "/schemas/**", path + "/Cargo.toml", path + "/README.md", path + "/vendor/llama-chat/assets/**"], allow_empty = True, exclude = [path + "/src/**/*.rs"]),
-            deps = deps + external,
-            **attrs,
-        )
-        if "lib" in spec["types"] or "rlib" in spec["types"]:
-            lib = _label(name)[1:]
-            rust_library(name = lib, testonly = name in ["nxrt-einsum-conformance", "nxrt-paged-attention-conformance"], **options)
-            crate_tests(name, path, lib, options)
+        library = _library(name, spec)
+        if rlib:
+            rust_library(name = label(name)[1:], testonly = name in ["nxrt-einsum-conformance", "nxrt-paged-attention-conformance"], tags = tags, **library)
         if "cdylib" in spec["types"]:
-            rust_shared_library(name = name if spec["types"] == ["cdylib"] else name + "-shared", **options)
+            shared = name if spec["types"] == ["cdylib"] else name + "-shared"
+            rust_shared_library(
+                name = shared,
+                tags = tags,
+                target_compatible_with = _windows_arg_limit(name),
+                **library
+            )
+            shared_library_file(name = name + "-cdylib", library = ":" + shared, tags = ["manual"])
         if "staticlib" in spec["types"]:
-            rust_static_library(name = name + "-static", **options)
-        deps = deps + [_label(name)]
+            rust_static_library(name = name + "-static", tags = tags, **library)
+        for config, test_config in TEST_CONFIGS.items():
+            if name in test_config["variants"]:
+                # Only tests link these, so `//...` builds them on demand.
+                rust_library(name = label(name, config)[1:], testonly = True, tags = ["manual"], **_library(name, spec, config))
+    options = crate_options(name, spec)
+    deps = options.pop("deps") + ([label(name)] if rlib else [])
     for binary, src in spec.get("bins", {}).items():
         rust_binary(
-            name = binary if name != "nxrt-server" else "nxrt-server-bin",
+            name = bin_label(name, binary)[1:],
             crate_name = binary.replace("-", "_"),
             crate_root = src,
             srcs = native.glob([path + "/src/**/*.rs"]),
-            deps = deps + external,
-            **attrs,
+            deps = deps,
+            tags = tags,
+            **options
         )
+    crate_tests(name, spec, _library(name, spec, spec.get("test", {}).get("config")) if "lib" in spec else None)
 
 def workspace_crates():
-    """Declare all default library and binary targets from Cargo metadata."""
+    """Declare all default library, binary and test targets from Cargo metadata."""
     for name, spec in PACKAGES.items():
         _declare(name, spec)
