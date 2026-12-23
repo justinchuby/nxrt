@@ -290,14 +290,19 @@ fn check(compiled: bool) {
                 .and_then(serde_json::Value::as_array)
         })
         .unwrap();
-    for mode in ["created", "reused", "scoped"] {
-        assert!(
-            events
-                .iter()
-                .any(|e| e["cat"] == "ep.input_wrap" && e["args"]["mode"] == mode),
-            "must prove actual input wrap mode {mode}"
-        );
-    }
+    let modes: Vec<_> = events
+        .iter()
+        .filter(|e| e["cat"] == "ep.input_wrap")
+        .map(|e| e["args"]["mode"].as_str().unwrap())
+        .collect();
+    // Each registered origin/layout imports on its first use. Only the
+    // three unregistered invocations may take the scoped wrap path.
+    let mut expected = ["reused"; 21];
+    expected[0] = "created";
+    expected[12] = "created";
+    expected[15..18].fill("scoped");
+    expected[18] = "created";
+    assert_eq!(modes, expected);
     let path = if compiled { "general" } else { "eager" };
     assert!(
         events

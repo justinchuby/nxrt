@@ -6,7 +6,7 @@ pub use batch::{BoundPagedBatch, PagedChunk, PagedChunkOutcome, PendingPagedChun
 
 use super::{PagedKvStep, geometry};
 use anyhow::{Result, ensure};
-use nxrt_ir::state::KvRowRegion;
+use nxrt_ir::state::{KvRowInputs, KvRowRegion};
 use nxrt_kv::{KvCacheOps, MaterializedKv, PagedKvCache, SequenceId};
 use nxrt_session::state::{StateConflict, StateHandle, StateProgram, VersionPin, WriteTicket};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -166,7 +166,7 @@ impl PagedKvSession {
     pub fn stage(
         &self,
         ticket: WriteTicket<PagedHistory>,
-        inputs: &[(&str, &[f32])],
+        inputs: KvRowInputs<'_>,
     ) -> Result<PendingPagedStep> {
         ticket.ensure_active()?;
         let base = ticket.base().get();

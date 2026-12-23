@@ -90,8 +90,10 @@ impl ExecutionProvider for Mock {
 }
 
 impl StateCompiler<KvRowRegion> for Mock {
-    fn probe(&self, _: &KvRowRegion) -> StateSupport {
-        if matches!(self.fault, Fault::Decline) {
+    fn probe(&self, region: &KvRowRegion) -> StateSupport {
+        if region.mask_inputs() != 0 {
+            StateSupport::Decline("only unrestricted reads supported")
+        } else if matches!(self.fault, Fault::Decline) {
             StateSupport::Decline("unavailable row profile")
         } else {
             StateSupport::Whole
@@ -131,6 +133,32 @@ impl StateKernel<KvRowRegion> for Fault {
             _ => unreachable!(),
         }
     }
+}
+
+#[test]
+fn one_masked_reader_requires_whole_region_support() -> anyhow::Result<()> {
+    let graph = fixture_with_masks(
+        StateEncoding::ExperimentalV1,
+        16,
+        2,
+        [Some("visible"), None],
+    )?;
+    let proof = || KvRowRegion::probe(&graph, None).unwrap().unwrap();
+    let ep = Mock {
+        inner: CpuExecutionProvider::new()?,
+        fault: Fault::Compile,
+        pause: None,
+    };
+    let cpu = CpuExecutionProvider::new()?;
+    let fallback = StateProgram::select(proof(), &[&ep])?;
+    assert!(fallback.program.is_none());
+    assert_eq!(
+        fallback.declines[0].reason,
+        "only unrestricted reads supported"
+    );
+    let selected = StateProgram::select(proof(), &[&ep, &cpu])?;
+    assert_eq!(selected.program.unwrap().provider(), cpu.name());
+    Ok(())
 }
 
 #[test]
@@ -189,7 +217,7 @@ fn only_a_decline_allows_fallback_and_every_failed_stage_retains_its_parent() ->
                 .unwrap(),
         );
         let error = plan
-            .stage(&mut cache, root, &feeds)
+            .stage(&mut cache, root, KvRowInputs::unmasked(&feeds))
             .err()
             .expect("faulty candidate published");
         let reason = if matches!(fault, Fault::AfterAppend) {
@@ -205,7 +233,9 @@ fn only_a_decline_allows_fallback_and_every_failed_stage_retains_its_parent() ->
         assert_eq!(cache.materialize_sequence(root)?.layers[0].value, [6., 7.]);
     }
     let retry = PagedKvStep::new(selected.program.unwrap());
-    let child = retry.stage(&mut cache, root, &feeds)?.commit();
+    let child = retry
+        .stage(&mut cache, root, KvRowInputs::unmasked(&feeds))?
+        .commit();
     assert_eq!(
         cache.materialize_sequence(child)?.layers[0].value,
         [6., 7., 3., 4.]
@@ -236,7 +266,7 @@ fn query_sized_context_is_rejected_after_private_append() -> anyhow::Result<()> 
     let q = &[1., 0., 0., 1.][..];
     let feeds = [("q", q), ("q2", q), ("k", &[1., 2.]), ("v", &[3., 4., 5.])];
     let error = step
-        .stage(&mut cache, root, &feeds)
+        .stage(&mut cache, root, KvRowInputs::unmasked(&feeds))
         .err()
         .expect("published a truncated context");
     assert!(
@@ -389,21 +419,27 @@ fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> any
     let q = &[0.; 4][..];
     let feeds = [("q", q), ("q2", q), ("k", &[1., 2.]), ("v", &[3., 4.])];
     let other = store.start()?;
-    fast.stage(other.reserve(&other.version()?)?, &feeds)?
-        .publish()?;
+    fast.stage(
+        other.reserve(&other.version()?)?,
+        KvRowInputs::unmasked(&feeds),
+    )?
+    .publish()?;
     let head = store.start()?;
     let before = head.pin()?;
     let ticket = head.reserve(before.version())?;
     let cancel = ticket.cancellation();
     std::thread::scope(|scope| -> anyhow::Result<()> {
-        let active = scope.spawn(|| slow.stage(ticket, &feeds));
+        let active = scope.spawn(|| slow.stage(ticket, KvRowInputs::unmasked(&feeds)));
         rx.recv_timeout(std::time::Duration::from_secs(10))?;
         assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
         // Drop an unrelated live sequence while provider code owns the cache.
         drop(other);
         assert!(before.get().export().unwrap_err().is::<PagedStoreBusy>());
         let overlapping = fast
-            .stage(head.reserve(before.version())?, &feeds)
+            .stage(
+                head.reserve(before.version())?,
+                KvRowInputs::unmasked(&feeds),
+            )
             .err()
             .unwrap();
         assert!(overlapping.is::<PagedStoreBusy>());
@@ -417,8 +453,11 @@ fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> any
     })?;
     assert_eq!(store.live_page_counts()?, (0, 0));
     assert_eq!(before.version(), &head.version()?);
-    fast.stage(head.reserve(before.version())?, &feeds)?
-        .publish()?;
+    fast.stage(
+        head.reserve(before.version())?,
+        KvRowInputs::unmasked(&feeds),
+    )?
+    .publish()?;
     assert_eq!(head.pin()?.get().rows(), 1);
 
     // Cancel in the first member's first dispatch. Its second token must
@@ -426,7 +465,7 @@ fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> any
     let branch = head.pin()?.fork();
     let base = head.version()?;
     let fork = branch.version()?;
-    let steps = [&feeds[..]; 2];
+    let steps = [KvRowInputs::unmasked(&feeds); 2];
     let batch = slow.bind_batch(&[
         PagedChunk {
             handle: &head,

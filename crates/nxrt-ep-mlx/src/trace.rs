@@ -199,6 +199,8 @@ struct Summary {
     managed_wrap_count: u64,
     managed_wrap_bytes: u64,
     managed_wrap_aligned: u64,
+    managed_borrowed_bytes: u64,
+    managed_copied_bytes: u64,
     copy_wrap_count: u64,
     copy_wrap_bytes: u64,
     delta_copyout_count: u64,
@@ -211,6 +213,22 @@ struct Summary {
 }
 
 impl Summary {
+    fn managed_wrap(&mut self, bytes: u64, source: *const u8, actual: *const u8) {
+        self.managed_wrap_count += 1;
+        self.managed_wrap_bytes += bytes;
+        if !source.is_null() && source.addr().is_multiple_of(16384) {
+            self.managed_wrap_aligned += 1;
+        }
+        // A null data pointer cannot establish either outcome.
+        if !source.is_null() && !actual.is_null() {
+            if std::ptr::eq(source, actual) {
+                self.managed_borrowed_bytes += bytes;
+            } else {
+                self.managed_copied_bytes += bytes;
+            }
+        }
+    }
+
     fn forget_partition(&mut self, partition_id: usize) {
         for path in [
             ComputePath::Decode,
@@ -643,25 +661,13 @@ impl MlxTracer {
         resolved
     }
 
-    /// **Memory view** — record one boundary input wrap. `aligned` is whether the ORT buffer
-    /// was page-aligned (so MLX takes the true zero-copy `newBufferWithBytesNoCopy` path);
-    /// an unaligned buffer falls back to MLX's internal allocate+copy. Folds bytes moved and
-    /// the zero-copy/copy split into the summary; emits a `mlx.mem_wrap_bytes` counter (JSON).
-    pub fn record_managed_wrap(&self, bytes: u64, aligned: bool) {
-        if !self.active() {
-            return;
-        }
-        {
-            let mut s = match self.summary.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            s.managed_wrap_count += 1;
-            s.managed_wrap_bytes += bytes;
-            if aligned {
-                s.managed_wrap_aligned += 1;
-            }
-        }
+    /// Compare MLX's concrete storage with the requested Host span. Page
+    /// alignment remains a separate diagnostic even if import falls back.
+    pub(crate) fn record_managed_wrap(&self, bytes: u64, source: *const u8, actual: *const u8) {
+        self.summary
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .managed_wrap(bytes, source, actual);
         if self.is_enabled() {
             self.push_counter("mlx.mem_wrap_bytes", "bytes", bytes as f64);
         }
@@ -847,9 +853,10 @@ impl MlxTracer {
 
         // Memory view.
         out.push_str(&format!(
-            "  memory:  managed-wrap {} ({} zero-copy aligned), {:.2} MiB borrowed; copy-wrap {}, {:.2} MiB\n",
+            "  memory:  managed-wrap {} ({} aligned), {:.2} MiB borrowed, {:.2} MiB copied, copy-wrap {}, {:.2} MiB\n",
             s.managed_wrap_count, s.managed_wrap_aligned,
-            s.managed_wrap_bytes as f64 / (1024.0 * 1024.0),
+            s.managed_borrowed_bytes as f64 / (1024.0 * 1024.0),
+            s.managed_copied_bytes as f64 / (1024.0 * 1024.0),
             s.copy_wrap_count, s.copy_wrap_bytes as f64 / (1024.0 * 1024.0)
         ));
         out.push_str(&format!(
@@ -889,6 +896,8 @@ impl MlxTracer {
                 .with("cache_retrace", s.cache_retrace)
                 .with("managed_wrap_bytes", s.managed_wrap_bytes)
                 .with("managed_wrap_aligned", s.managed_wrap_aligned)
+                .with("managed_borrowed_bytes", s.managed_borrowed_bytes)
+                .with("managed_copied_bytes", s.managed_copied_bytes)
                 .with("delta_copyout_bytes", s.delta_copyout_bytes)
                 .with("full_copyout_bytes", s.full_copyout_bytes);
             self.ctx
@@ -2002,6 +2011,23 @@ fn region_event(
 #[cfg(test)]
 mod tests {
     use super::{CacheState, ComputePath, Summary};
+
+    #[test]
+    fn managed_wrap_counts_only_confirmed_borrows_and_copies() {
+        #[repr(align(16384))]
+        struct Page([u8; 16384]);
+        let a = Box::new(Page([0; 16384]));
+        let b = Box::new(Page([1; 16384]));
+        let ptr = a.0.as_ptr();
+        let mut summary = Summary::default();
+        summary.managed_wrap(128, ptr, ptr);
+        summary.managed_wrap(256, ptr, b.0.as_ptr());
+        summary.managed_wrap(64, ptr, std::ptr::null());
+        assert_eq!(summary.managed_wrap_aligned, 3);
+        assert_eq!(summary.managed_wrap_bytes, 448);
+        assert_eq!(summary.managed_borrowed_bytes, 128);
+        assert_eq!(summary.managed_copied_bytes, 256);
+    }
 
     #[test]
     fn regional_success_trace_reports_packed_members_without_notrace_work() {
