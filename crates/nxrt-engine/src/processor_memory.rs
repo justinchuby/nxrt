@@ -149,6 +149,17 @@ impl ProcessorAllocationScope {
     pub(crate) fn same_scope(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
+    /// Independent sibling scopes may move funded Host payloads only when
+    /// both the Host ledger and the process-wide accounting domain agree.
+    pub(crate) fn shares_host_funding(&self, other: &Self) -> bool {
+        self.host_authority_id() == other.host_authority_id()
+            && self
+                .inner
+                .manager
+                .as_ref()
+                .zip(other.inner.manager.as_ref())
+                .is_some_and(|(a, b)| a.is_same_instance(b))
+    }
     pub(crate) fn host_authority_id(&self) -> nxrt_memory_governor::MemoryAuthorityId {
         self.inner.memory.authority_id(Tier::Host)
     }
@@ -1178,6 +1189,32 @@ pipeline:
         assert_eq!(books.used(Tier::Host), 0);
         assert!(manager.snapshot().unwrap().allocations.is_empty());
     }
+    #[test]
+    fn host_funding_matches_both_books_and_process_across_scopes() -> anyhow::Result<()> {
+        let manager = ProcessMemoryManager::new()?;
+        let books = || {
+            Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                DeviceKey::HOST,
+                0,
+                4096,
+                0,
+            )))
+        };
+        let local = books();
+        let a = ProcessorAllocationScope::external_host(local.clone(), &manager)?;
+        let b = ProcessorAllocationScope::external_host(local.clone(), &manager)?;
+        let other_books = ProcessorAllocationScope::external_host(books(), &manager)?;
+        let other_manager =
+            ProcessorAllocationScope::external_host(local, &ProcessMemoryManager::new()?)?;
+        assert!(!a.same_scope(&b));
+        assert!(a.shares_host_funding(&b));
+        assert!(!a.shares_host_funding(&other_books));
+        assert!(!a.shares_host_funding(&other_manager));
+        let standalone = ProcessorAllocationScope::standalone(4096);
+        assert!(!standalone.shares_host_funding(&standalone));
+        Ok(())
+    }
+
     #[test]
     fn foreign_manager_or_authority_uses_scope_grant_without_foreign_allocations() {
         for foreign_authority in [false, true] {

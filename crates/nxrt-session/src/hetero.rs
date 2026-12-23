@@ -643,9 +643,9 @@ pub struct SelectedDeviceRun<'a> {
 }
 
 impl SelectedDeviceRun<'_> {
-    /// Opt in to capture for eligible Device pairs with private backing and
-    /// no region consumers of their graph outputs. Ordinary sessions remain
-    /// eager.
+    /// Opt in to capture for eligible Device pairs with private ingress and
+    /// graph outputs. Later Host consumers use planned transfers;
+    /// Device consumers are not supported. Ordinary sessions remain eager.
     pub fn enable_fixed_pair_capture(&mut self) {
         self.device.fixed_pairs.get_or_insert_with(HashMap::new);
     }
@@ -2343,13 +2343,53 @@ impl ResidentValue {
     fn buffer(&self) -> &DeviceBuffer {
         self.buffer
             .as_ref()
-            .expect("resident buffer is taken only during Drop")
+            .expect("resident buffer already published or released")
     }
 
     fn buffer_mut(&mut self) -> &mut DeviceBuffer {
         self.buffer
             .as_mut()
-            .expect("resident buffer is taken only during Drop")
+            .expect("resident buffer already published or released")
+    }
+
+    /// Publish an ordinary contiguous partition output or its completed Host
+    /// mirror. No views, initializers or persistent workspaces enter this path.
+    ///
+    /// # Safety
+    /// All producers and consumers must have finished, the logical bytes must
+    /// be initialized and no binding may retain the allocation.
+    unsafe fn publish(mut self) -> Result<Tensor> {
+        let buffer = self.buffer();
+        if buffer.device().is_host_accessible()
+            && buffer.device() == self.owner.device_id()
+            && !buffer.is_borrowed()
+            && self
+                .shape
+                .iter()
+                .try_fold(1usize, |len, dim| len.checked_mul(*dim))
+                .and_then(|len| self.dtype.checked_storage_bytes(len))
+                .is_some_and(|len| len.max(1) == buffer.len())
+        {
+            let owned = self.buffer.take().expect("checked above");
+            // SAFETY: allocate_committed supplied this exact, owned, contiguous
+            // buffer. Completion is the caller's obligation. Taking it disarms
+            // both release and Drop and keeps its original allocator alive.
+            return Ok(unsafe {
+                Tensor::from_owned_buffer(
+                    Arc::clone(&self.owner),
+                    self.dtype,
+                    std::mem::take(&mut self.shape),
+                    owned,
+                )
+            });
+        }
+        // SAFETY: the caller established completion. The resident still owns
+        // the source and will retire it after this synchronous copy.
+        let tensor = unsafe {
+            Tensor::copy_from_device_buffer(&self.owner, buffer, self.dtype, self.shape.clone())?
+        };
+        self.release()?;
+        Ok(tensor)
     }
 
     fn release(mut self) -> Result<()> {
@@ -2533,6 +2573,67 @@ fn can_share_fence(ep: EpId, release_after: &[(ValueId, EpId)], next: &[RegionIn
             .all(|input| input.owner == ep && matches!(input.source, InputSource::Resident))
 }
 
+/// Output order and backing selection are fixed by the finalized cover.
+/// Only repeated positions need an independent copy of an earlier result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputSlot {
+    Forward(ValueId),
+    Resident(ValueId, EpId),
+    Repeat(usize),
+}
+
+fn plan_outputs(graph: &Graph, parts: &[PartitionExecutor]) -> Result<Box<[OutputSlot]>> {
+    // Only a materialized Host copy of a Device result is a readback
+    // destination. Never infer a mirror from matching device labels.
+    let mut mirrors = HashMap::new();
+    for part in parts {
+        for feed in &part.input_feeds {
+            if let InputSource::Materialize(transfer) = feed.source
+                && transfer.to.is_host_accessible()
+                && graph.value(feed.value).is_graph_output()
+            {
+                mirrors.entry(feed.value).or_insert(transfer.to_ep);
+            }
+        }
+    }
+    let mut owners = HashMap::new();
+    for part in parts {
+        for &value in &part.output_values {
+            if graph.value(value).is_graph_output() {
+                let owner = match part.runner {
+                    PartitionRunner::Device(_) => {
+                        mirrors.get(&value).copied().unwrap_or(part.partition.ep)
+                    }
+                    PartitionRunner::Native(_) => part.partition.ep,
+                };
+                owners.insert(value, owner);
+            }
+        }
+    }
+    let mut first = HashMap::new();
+    graph
+        .outputs()
+        .iter()
+        .enumerate()
+        .map(|(index, &value)| {
+            if let Some(&slot) = first.get(&value) {
+                return Ok(OutputSlot::Repeat(slot));
+            }
+            first.insert(value, index);
+            if graph.value(value).producer().is_none() {
+                return Ok(OutputSlot::Forward(value));
+            }
+            let owner = owners.get(&value).ok_or_else(|| {
+                SessionError::Internal(format!(
+                    "graph output value {} has no producing region",
+                    value.0
+                ))
+            })?;
+            Ok(OutputSlot::Resident(value, *owner))
+        })
+        .collect()
+}
+
 /// Compile last uses once from the final ordered port bindings. Each copy
 /// lives through its last consumer. Keep graph outputs and their Host mirrors
 /// through publication so returning a Device result never repeats a readback.
@@ -2571,6 +2672,7 @@ fn plan_releases(graph: &Graph, parts: &mut [PartitionExecutor]) {
 /// native executor or a compiled plugin. Both use the same boundary lifetimes.
 pub(crate) struct HeterogeneousExecutor {
     inputs: TensorInputPlan,
+    outputs: Box<[OutputSlot]>,
     first_device: Option<usize>,
     graph: Arc<Graph>,
     weights: Arc<WeightStore>,
@@ -2919,6 +3021,7 @@ impl HeterogeneousExecutor {
         plan_releases(&graph, &mut partition_executors);
         Ok(Self {
             inputs: TensorInputPlan::new(&graph),
+            outputs: plan_outputs(&graph, &partition_executors)?,
             first_device: partition_executors
                 .iter()
                 .position(|p| matches!(p.runner, PartitionRunner::Device(_))),
@@ -3011,6 +3114,35 @@ impl HeterogeneousExecutor {
             .unwrap_or(0)
     }
 
+    fn with_device_readback<T>(
+        &self,
+        source: &RegionValue,
+        lane: &DeviceCoverLane,
+        consume: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        match source {
+            RegionValue::Opaque(device) => lane
+                .stream
+                .as_ref()
+                .expect("Device producer has a registered stream")
+                .with_readback(device, consume)?,
+            RegionValue::FixedOutput { pair, call, output } => {
+                let Some(PairCapture::Captured(sequence)) =
+                    lane.fixed_pairs.as_ref().and_then(|pairs| pairs.get(pair))
+                else {
+                    return Err(SessionError::Internal(format!(
+                        "captured Device pair #{pair} has no executable in its lane; rebuild the execution lane"
+                    )));
+                };
+                let _span = nxrt_tracer::current_context()
+                    .or_else(nxrt_tracer::global_context)
+                    .map(|trace| trace.span("session.captured_device_readback", "session"));
+                sequence.with_readback(*call, *output, consume)?
+            }
+            _ => unreachable!("Device readback requires an opaque or captured value"),
+        }
+    }
+
     fn materialize_on(
         &self,
         transfer: Transfer,
@@ -3026,7 +3158,7 @@ impl HeterogeneousExecutor {
         })?;
         let source = match source {
             RegionValue::Buffer(source) => source,
-            RegionValue::Opaque(device) => {
+            RegionValue::Opaque(_) | RegionValue::FixedOutput { .. } => {
                 let owner = self.providers[&to_ep].clone();
                 if !transfer.to.is_host_accessible() || !owner.device_id().is_host_accessible() {
                     return Err(SessionError::Internal(format!(
@@ -3038,20 +3170,12 @@ impl HeterogeneousExecutor {
                 let shape = as_static_shape(metadata.shape()).expect("validated static shape");
                 let mut destination =
                     ResidentValue::allocate(to_ep, metadata.dtype(), shape, owner.clone())?;
-                lane.stream
-                    .as_ref()
-                    .expect("Device producer has a registered stream")
-                    .with_readback(device, |bytes| {
-                        owner.copy_from_host(bytes, destination.buffer_mut())
-                    })??;
+                self.with_device_readback(source, lane, |bytes| {
+                    owner.copy_from_host(bytes, destination.buffer_mut())?;
+                    Ok(())
+                })?;
                 residents.insert((value, to_ep), RegionValue::Buffer(destination));
                 return Ok(());
-            }
-            RegionValue::FixedOutput { .. } => {
-                return Err(SessionError::Internal(format!(
-                    "captured Device output value#{} must have no region consumers; rebuild with ordinary execution for this boundary",
-                    value.0,
-                )));
             }
             RegionValue::Strings(_) => {
                 return Err(SessionError::Internal(format!(
@@ -3501,9 +3625,8 @@ impl HeterogeneousExecutor {
                 pairs.insert(first, PairCapture::Declined);
                 return Ok(false);
             };
-            // The lane alone owns the staged ingress and writable outputs.
-            // No later region may retain/read either, and this narrow slice
-            // introduces no Host transfers or externally writable bindings.
+            // The lane alone owns staged ingress and writable Device outputs.
+            // Only already planned Device-to-Host edges can leave the pair.
             if a.partition.ep != b.partition.ep
                 || !can_share_fence(a.partition.ep, &a.release_after, &b.input_feeds)
                 || !a.input_feeds.iter().all(|input| {
@@ -3522,7 +3645,14 @@ impl HeterogeneousExecutor {
                     .all(|value| {
                         self.graph.outputs().contains(value)
                             && self.partitions.iter().all(|part| {
-                                !part.input_feeds.iter().any(|input| input.value == *value)
+                                part.input_feeds.iter().all(|input| {
+                                    input.value != *value
+                                        || (matches!(part.runner, PartitionRunner::Native(_))
+                                            && input.owner != a.partition.ep
+                                            && self.providers[&input.owner]
+                                                .device_id()
+                                                .is_host_accessible())
+                                })
                             })
                     })
                 || !invocation.supports_ordered_dispatch_on(stream)
@@ -3716,118 +3846,63 @@ impl HeterogeneousExecutor {
             )));
         }
 
-        let mut outputs = Vec::with_capacity(self.graph.outputs().len());
-        let mut published_device_outputs: HashMap<ValueId, Tensor> = HashMap::new();
-        for &value in self.graph.outputs() {
-            if let Some(tensor) = published_device_outputs.get(&value) {
-                outputs.push(tensor.clone());
-                continue;
-            }
-            if self.graph.value(value).producer().is_none() {
-                let output = match Self::producerless_source(
-                    &self.graph,
-                    value,
-                    &self.inputs,
-                    inputs,
-                )? {
-                    ProducerlessSource::ExternalInput(tensor) => {
-                        let metadata = self.graph.value(value);
-                        if metadata.dtype() == DataType::String
-                            && (tensor.dtype != DataType::String
-                                || as_static_shape(metadata.shape()).as_deref()
-                                    != Some(tensor.shape.as_slice()))
-                        {
-                            return Err(SessionError::Internal(format!(
-                                "input '{}' is returned as a managed string output and requires \
+        let mut outputs: Vec<Tensor> = Vec::with_capacity(self.outputs.len());
+        for &slot in &self.outputs {
+            let tensor = match slot {
+                OutputSlot::Repeat(index) => outputs[index].try_clone()?,
+                OutputSlot::Forward(value) => {
+                    match Self::producerless_source(&self.graph, value, &self.inputs, inputs)? {
+                        ProducerlessSource::ExternalInput(tensor) => {
+                            let metadata = self.graph.value(value);
+                            if metadata.dtype() == DataType::String
+                                && (tensor.dtype != DataType::String
+                                    || as_static_shape(metadata.shape()).as_deref()
+                                        != Some(tensor.shape.as_slice()))
+                            {
+                                return Err(SessionError::Internal(format!(
+                                    "input '{}' is returned as a managed string output and requires \
                                  tensor(string) with shape {:?}; got {:?} {:?}. Supply a matching host tensor",
-                                metadata.name.as_deref().unwrap_or("<unnamed>"),
-                                metadata.shape(),
-                                tensor.dtype,
-                                tensor.shape,
-                            )));
+                                    metadata.name.as_deref().unwrap_or("<unnamed>"),
+                                    metadata.shape(),
+                                    tensor.dtype,
+                                    tensor.shape,
+                                )));
+                            }
+                            tensor.try_clone()?
                         }
-                        tensor.clone()
+                        ProducerlessSource::Initializer(weight) => {
+                            self.initializer_output(value, weight)?
+                        }
                     }
-                    ProducerlessSource::Initializer(weight) => {
-                        self.initializer_output(value, weight)?
+                }
+                OutputSlot::Resident(value, ep) => {
+                    let resident = residents.remove(&(value, ep)).ok_or_else(|| {
+                        SessionError::Internal(format!(
+                            "graph output value {} was never produced on EpId({})",
+                            value.0, ep.0
+                        ))
+                    })?;
+                    #[cfg(test)]
+                    {
+                        *self.last_release_counts.entry((value, ep)).or_default() += 1;
                     }
-                };
-                outputs.push(output);
-                continue;
-            }
-            let producer = self.graph.value(value).producer().expect("checked above");
-            let ep = self.plan.node_placement[&producer];
-            if let Some(RegionValue::FixedOutput { pair, call, output }) =
-                residents.get(&(value, ep))
-            {
-                let Some(PairCapture::Captured(sequence)) =
-                    lane.fixed_pairs.as_ref().and_then(|pairs| pairs.get(pair))
-                else {
-                    return Err(SessionError::Internal(format!(
-                        "captured Device output value#{} has no executable in its lane; rebuild the execution lane",
-                        value.0
-                    )));
-                };
-                let metadata = self.graph.value(value);
-                let shape = as_static_shape(metadata.shape()).expect("validated static shape");
-                let tensor = sequence.with_readback(*call, *output, |bytes| {
-                    Tensor::from_raw(metadata.dtype(), shape, bytes)
-                })??;
-                published_device_outputs.insert(value, tensor.clone());
-                outputs.push(tensor);
-                continue;
-            }
-            if let Some(RegionValue::Strings(tensor)) = residents.get(&(value, ep)) {
-                outputs.push(tensor.clone());
-                continue;
-            }
-            if let Some(RegionValue::Opaque(device)) = residents.get(&(value, ep)) {
-                let tensor = if let Some(host) = residents.iter().find_map(|((id, _), resident)| {
-                    let host = resident.buffer_owner()?;
-                    (*id == value && host.buffer().device().is_host_accessible()).then_some(host)
-                }) {
-                    // SAFETY: this is a completed Host realization of the
-                    // same source value, still retained in `residents`.
-                    unsafe {
-                        Tensor::copy_from_device_buffer(
-                            &host.owner,
-                            host.buffer(),
-                            host.dtype,
-                            host.shape.clone(),
-                        )?
+                    match resident {
+                        source @ (RegionValue::Opaque(_) | RegionValue::FixedOutput { .. }) => {
+                            let metadata = self.graph.value(value);
+                            let shape =
+                                as_static_shape(metadata.shape()).expect("validated static shape");
+                            self.with_device_readback(&source, lane, |bytes| {
+                                Ok(Tensor::from_raw(metadata.dtype(), shape, bytes)?)
+                            })?
+                        }
+                        RegionValue::Strings(tensor) => tensor,
+                        // SAFETY: all regions completed and dropped their scoped
+                        // bindings. This fresh resident is published just once.
+                        RegionValue::Buffer(resident) => unsafe { resident.publish()? },
                     }
-                } else {
-                    let metadata = self.graph.value(value);
-                    let shape = as_static_shape(metadata.shape()).expect("validated static shape");
-                    lane.stream
-                        .as_ref()
-                        .expect("Device producer has a registered stream")
-                        .with_readback(device, |bytes| {
-                            Tensor::from_raw(metadata.dtype(), shape, bytes)
-                        })??
-                };
-                published_device_outputs.insert(value, tensor.clone());
-                outputs.push(tensor);
-                continue;
-            }
-            let resident = residents
-                .get(&(value, ep))
-                .and_then(RegionValue::buffer_owner)
-                .ok_or_else(|| {
-                    SessionError::Internal(format!(
-                        "graph output value {} was never produced on EpId({})",
-                        value.0, ep.0
-                    ))
-                })?;
-            // SAFETY: this completed partition output is still owned by resident.owner.
-            outputs.push(unsafe {
-                Tensor::copy_from_device_buffer(
-                    &resident.owner,
-                    resident.buffer(),
-                    resident.dtype,
-                    resident.shape.clone(),
-                )?
-            });
+                }
+            };
+            outputs.push(tensor);
         }
         for (_key, resident) in residents {
             resident.release()?;

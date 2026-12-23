@@ -1805,7 +1805,35 @@ fn native_decoder_auto_derives_hybrid_state_io() {
         .expect("hybrid decoder auto-derives its decoder-state io from the graph");
 }
 
-pub(super) fn fixed_test_decoder(capacity: usize) -> anyhow::Result<NativeDecodeSession> {
+pub(super) fn fixed_test_pair(
+    capacity: usize,
+) -> anyhow::Result<(NativeDecodeSession, NativeDecodeSession)> {
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    let scope = crate::ProcessorAllocationScope::external_host(
+        Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            nxrt_memory_api::DeviceKey::HOST,
+            0,
+            1 << 20,
+            0,
+        ))),
+        &ProcessMemoryManager::new()?,
+    )?;
+    let open = || -> anyhow::Result<_> {
+        let mut decoder = fixed_test_decoder_with_scope(capacity, Some(scope.clone()))?;
+        decoder.fixed_prefix_identity = Some([42; 32]);
+        Ok(decoder)
+    };
+    Ok((open()?, open()?))
+}
+
+fn fixed_test_decoder(capacity: usize) -> anyhow::Result<NativeDecodeSession> {
+    fixed_test_decoder_with_scope(capacity, None)
+}
+
+fn fixed_test_decoder_with_scope(
+    capacity: usize,
+    scope: Option<crate::ProcessorAllocationScope>,
+) -> anyhow::Result<NativeDecodeSession> {
     use nxrt_metadata::{
         BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin,
         DecoderStatePort, LiteralValue, LoopStatePair, ScalarValue, ShapeRecurrence, StateAliasing,
@@ -1938,7 +1966,7 @@ pub(super) fn fixed_test_decoder(capacity: usize) -> anyhow::Result<NativeDecode
             ..Default::default()
         },
         Some(&io),
-        None,
+        scope,
     )?;
     decoder.set_prefill_chunk_size(Some(1));
     Ok(decoder)
@@ -1947,8 +1975,9 @@ pub(super) fn fixed_test_decoder(capacity: usize) -> anyhow::Result<NativeDecode
 #[test]
 fn fixed_prefix_transfer_preserves_ownership_and_refuses_incompatible_state() -> anyhow::Result<()>
 {
-    let mut source = fixed_test_decoder(4)?;
-    let mut target = fixed_test_decoder(4)?;
+    let (mut source, mut target) = fixed_test_pair(4)?;
+    source.fixed_prefix_identity = None;
+    target.fixed_prefix_identity = None;
     source.decode(&[3, 5], 0)?;
     let original = source.past.version().unwrap();
     let seed = target.past.version().unwrap();

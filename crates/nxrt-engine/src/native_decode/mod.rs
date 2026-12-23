@@ -1461,6 +1461,8 @@ impl NativeDecodeSession {
     /// Transfer a committed, unpadded fixed-attention prefix into a reset
     /// decoder of the same imported program. Both sessions retain their own
     /// executors. Tensor buffers and allocation credits travel together.
+    /// Use one Host funding domain or explicitly arrange destination-owned
+    /// outputs with [Self::share_fixed_prefix_outputs_with] before prefill.
     pub fn transfer_fixed_prefix_to(&mut self, next: &mut Self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.fixed_prefix_identity.is_some()
@@ -1482,6 +1484,14 @@ impl NativeDecodeSession {
                     .zip(next.shared_state_allocator.as_ref())
                     .is_some_and(|(source, destination)| Arc::ptr_eq(source, destination)),
                 "transfer the prefix to the decoder that supplied its shared allocator"
+            );
+        } else {
+            anyhow::ensure!(
+                self.semantic_payload_scope
+                    .as_ref()
+                    .zip(next.semantic_payload_scope.as_ref())
+                    .is_some_and(|(a, b)| a.shares_host_funding(b)),
+                "prefix handoff requires the same Host memory authority and process manager. Open both decoders from one prepared model or explicitly bind the destination's shared allocator before prefill"
             );
         }
         for session in [&mut *self, &mut *next] {
@@ -2727,7 +2737,7 @@ impl NativeDecodeSession {
             .map(|tensor| (tensor.to_vec_f32(), tensor.shape.clone()))
     }
 
-    #[cfg(all(test, target_os = "macos", feature = "staged-kv-tail-test-probe"))]
+    #[cfg(test)]
     pub(crate) fn host_state_bytes_for_test(&self, name: &str) -> anyhow::Result<&[u8]> {
         Ok(self
             .past

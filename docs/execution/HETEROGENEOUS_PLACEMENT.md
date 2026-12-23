@@ -193,7 +193,18 @@ the producer's allocation and owner.
 Each invocation stores values by source value and owning EP. The plan
 records the last consumer of each realization independently. When a region
 completes, the owner can release a source even if a copy still has readers.
-Graph outputs and their Host mirrors stay live through publication.
+Graph outputs and their Host mirrors stay live through publication. The
+compiled output list records the owning region, a materialized Host mirror
+when available for a Device result, or a forwarded caller input or
+initializer. Repeated output positions refer to the first result and receive
+an independent tensor. Each unique Device output is read back at most once
+during publication, including fixed-pair replay.
+
+Once all scoped bindings have ended, a completed, contiguous Host allocation
+can move directly to its output tensor. The allocation must be owned, agree
+with its provider's device and have the exact storage length. The tensor
+keeps the original allocator alive through its own drop. Other buffers use
+the copy path. Caller inputs and initializers retain their original owners.
 
 - Native numeric boundaries use provider-owned `DeviceBuffer` storage.
   H2D and D2D copies wait on a fence before use. D2H copies write into
@@ -207,10 +218,12 @@ Graph outputs and their Host mirrors stay live through publication.
   before the second. Other regions keep their individual fences. This does
   not enable graph capture in ordinary sessions.
 - An explicit `SelectedDeviceRun` lane can opt into fixed-pair capture.
-  This slice keeps ingress private to the pair and captures only when all
-  pair outputs are graph outputs with no region consumers. The lane refills
-  inputs in place and publishes owned Host results after replay; dropping
-  the lane releases its captures. Declined pairs use ordinary execution.
+  This slice keeps ingress private to the pair and requires its outputs to
+  be graph outputs. Later Host consumers use their planned Device-to-Host
+  copies, which also serve public output publication. Pairs with Device
+  consumers of their outputs stay eager. The lane refills inputs in place, owns
+  captured Device storage, and releases captures on drop. Declined pairs use
+  ordinary execution.
   The first eligible run includes a warmup and a recording attempt. A failed
   capture or replay is reported for that run and is not retried in that lane.
 - Placement estimates charge an inbound realization to its first consuming
