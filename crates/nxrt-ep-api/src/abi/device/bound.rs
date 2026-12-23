@@ -107,11 +107,15 @@ impl BoundCall {
         }
     }
 
-    fn publish(self) -> CompletedDeviceDispatch {
+    fn record_completion(&self) {
         self.state
             .shared
             .calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn publish(self) -> CompletedDeviceDispatch {
+        self.record_completion();
         let Self {
             state, mut context, ..
         } = self;
@@ -155,6 +159,15 @@ pub struct PreparedDeviceWarmup(PreparedDeviceDispatch);
 pub struct CompletedDeviceDispatch {
     pub outputs: Vec<PluginDeviceTensor>,
     pub scratch: Vec<PluginDeviceAllocation>,
+}
+
+/// A certified sequence with fixed, caller-owned Device bindings. Its
+/// outputs remain private because subsequent runs overwrite them in place.
+/// Readback returns an owned Host snapshot after a successful fence.
+pub struct FixedDeviceSequence {
+    stream: PluginDeviceStream,
+    calls: Option<Vec<BoundCall>>,
+    completed: bool,
 }
 
 pub(in crate::abi) enum DispatchWorkspace<'a> {
@@ -363,11 +376,46 @@ impl PluginDeviceStream {
         self.run_dispatches_impl(dispatches, true)
     }
 
+    /// Retain the certified compiled calls, their state, and their fixed
+    /// bindings across runs. Preparation failures leave the calls intact.
+    /// The resulting sequence cannot expose resident outputs that would be
+    /// overwritten by its next run.
+    pub fn prepare_fixed_sequence(
+        &self,
+        dispatches: &mut [PreparedDeviceDispatch],
+    ) -> Result<FixedDeviceSequence> {
+        let (calls, _reservation) =
+            self.admit_dispatches(dispatches, true, DeviceTransaction::PreparingDispatch)?;
+        Ok(FixedDeviceSequence {
+            stream: Self {
+                stream: self.stream.clone(),
+                allocator: self.allocator.clone(),
+            },
+            calls: Some(calls),
+            completed: false,
+        })
+    }
+
     fn run_dispatches_impl(
         &self,
         dispatches: &mut [PreparedDeviceDispatch],
         require_certificate: bool,
     ) -> Result<Vec<CompletedDeviceDispatch>> {
+        let (calls, reservation) = self.admit_dispatches(
+            dispatches,
+            require_certificate,
+            DeviceTransaction::PendingDispatch,
+        )?;
+        PendingCalls::submit(calls, reservation)
+            .finish(|calls| calls.into_iter().map(BoundCall::publish).collect())
+    }
+
+    fn admit_dispatches(
+        &self,
+        dispatches: &mut [PreparedDeviceDispatch],
+        require_certificate: bool,
+        phase: DeviceTransaction,
+    ) -> Result<(Vec<BoundCall>, DispatchReservation<'_>)> {
         if dispatches.is_empty() {
             return Err(kernel_error(
                 "Device dispatch sequence is empty; provide at least one prepared call",
@@ -449,8 +497,7 @@ impl PluginDeviceStream {
                 forwarding.push((index, link.input, buffer.token, input));
             }
         }
-        let reservation =
-            DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
+        let reservation = DispatchReservation::acquire(boundary, phase)?;
         let mut calls: Vec<_> = dispatches
             .iter_mut()
             .map(|dispatch| dispatch.call.take().expect("checked Device dispatch"))
@@ -466,18 +513,23 @@ impl PluginDeviceStream {
                 .live
                 .insert(token);
         }
-        PendingCalls::submit(calls, reservation)
-            .finish(|calls| calls.into_iter().map(BoundCall::publish).collect())
+        Ok((calls, reservation))
     }
 
     /// Explicit synchronous readback of a completed allocation from this
     /// runtime. It is not part of dispatch or completion.
     pub fn readback(&self, tensor: &PluginDeviceTensor) -> Result<Vec<u8>> {
+        self.readback_value(&tensor.0)
+    }
+
+    fn readback_value(&self, value: &HostOrtValue) -> Result<Vec<u8>> {
         let runtime = &self.stream.runtime;
         let boundary = runtime.device.as_ref().expect("Device stream");
         let reservation =
             DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
-        let HostOrtValueStorage::Resident(buffer) = &tensor.0.storage else {
+        let (HostOrtValueStorage::Resident(buffer)
+        | HostOrtValueStorage::BoundDeviceOutput(buffer)) = &value.storage
+        else {
             unreachable!("completed tensor has a resident owner");
         };
         if !Arc::ptr_eq(&buffer.allocator.runtime, runtime) || buffer.info != boundary.info {
@@ -485,11 +537,10 @@ impl PluginDeviceStream {
                 "readback needs a completed tensor from this exact Device runtime; use the tensor's issuing stream",
             ));
         }
-        let dtype = DataType::from_onnx(tensor.0.tensor.dtype as _).ok_or_else(|| {
+        let dtype = DataType::from_onnx(value.tensor.dtype as _).ok_or_else(|| {
             kernel_error("resident readback received an unknown tensor dtype; bind an output from a compiled numeric Device port")
         })?;
-        let shape = tensor
-            .0
+        let shape = value
             .tensor
             .dims
             .as_ref()
@@ -520,6 +571,61 @@ impl PluginDeviceStream {
         // SAFETY: the Native Device copy without a stream completes before
         // returning; HostStaging owns this initialized range.
         Ok(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec())
+    }
+}
+
+impl FixedDeviceSequence {
+    /// Run in order on the retained stream and fence once. A submitted
+    /// failure invalidates the sequence, including any previous outputs.
+    pub fn run(&mut self) -> Result<()> {
+        if self.calls.is_none() {
+            return Err(kernel_error(
+                "fixed Device sequence no longer owns its prepared calls; prepare a new sequence before running again",
+            ));
+        }
+        let boundary = self
+            .stream
+            .stream
+            .runtime
+            .device
+            .as_ref()
+            .expect("Device stream");
+        let reservation =
+            DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
+        self.completed = false;
+        let mut calls = self.calls.take().expect("validated fixed Device sequence");
+        for call in &mut calls {
+            call.context.reset_bound_device_outputs();
+        }
+        self.calls = Some(PendingCalls::submit(calls, reservation).finish(|calls| {
+            for call in &calls {
+                call.record_completion();
+            }
+            calls
+        })?);
+        self.completed = true;
+        Ok(())
+    }
+
+    /// Read an owned snapshot of one output after a successful run. No
+    /// reference to the writable backing escapes the sequence.
+    pub fn readback(&self, call: usize, output: usize) -> Result<Vec<u8>> {
+        if !self.completed {
+            return Err(kernel_error(
+                "fixed Device sequence has no successfully fenced outputs; complete a run before reading it",
+            ));
+        }
+        let value = self
+            .calls
+            .as_ref()
+            .and_then(|calls| calls.get(call))
+            .and_then(|call| call.context.bound_device_output(output))
+            .ok_or_else(|| {
+                kernel_error(format!(
+                    "fixed Device sequence has no output {output} for call {call}; select a prepared call and its bound output slot"
+                ))
+            })?;
+        self.stream.readback_value(value)
     }
 }
 
