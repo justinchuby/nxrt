@@ -33,7 +33,7 @@
 //!
 //! Mixed plans require tensor-only DAGs with fixed boundary shapes.
 //! Fully compiled Host plans may have private dynamic intermediates.
-//! Persistent state bindings, control flow, sequences, aliased output boundaries,
+//! Persistent state bindings, control flow, sequences, cross-region aliases,
 //! dynamic boundary shapes, partition-level CUDA-graph capture, and multi-GPU
 //! peer copies fail closed before execution.
 
@@ -65,6 +65,9 @@ use crate::error::{Result, SessionError};
 use crate::executor::{Executor, executor_owns_node};
 use crate::placement::{EpCandidate, PlacementControl, PlacementPlanner};
 use crate::tensor::{DeviceIoBinding, ExternalMemorySpec, Tensor};
+
+mod host_bindings;
+use host_bindings::{HostBindings, HostPorts, RegionBindings};
 
 /// Index the caller's slice in place. The plan retains only argument indices.
 #[derive(Clone, Copy)]
@@ -2830,6 +2833,7 @@ fn plan_releases(graph: &Graph, parts: &mut [PartitionExecutor]) {
 /// native executor or a compiled plugin. Both use the same boundary lifetimes.
 pub(crate) struct HeterogeneousExecutor {
     inputs: TensorInputPlan,
+    host_ports: std::sync::OnceLock<HostPorts>,
     outputs: Box<[OutputSlot]>,
     first_device: Option<usize>,
     graph: Arc<Graph>,
@@ -3087,6 +3091,7 @@ impl HeterogeneousExecutor {
         Ok(Self {
             shared,
             inputs: TensorInputPlan::new(&graph),
+            host_ports: Default::default(),
             outputs: plan_outputs(&graph, &partition_executors)?,
             first_device: partition_executors
                 .iter()
@@ -3311,6 +3316,7 @@ impl HeterogeneousExecutor {
         inputs: CoverInputs<'_>,
         residents: &mut RegionValues,
         lane: &DeviceCoverLane,
+        mut caller: Option<&mut RegionBindings>,
     ) -> Result<()> {
         let ep = self.partitions[partition_index].partition.ep;
         let input_feeds = &self.partitions[partition_index].input_feeds;
@@ -3337,6 +3343,12 @@ impl HeterogeneousExecutor {
             source,
         } in input_feeds
         {
+            if caller
+                .as_ref()
+                .is_some_and(|ports| ports.inputs.contains(value))
+            {
+                continue;
+            }
             if matches!(source, InputSource::External) {
                 match Self::producerless_source(&self.graph, *value, &self.inputs, inputs)? {
                     ProducerlessSource::ExternalInput(RegionFeed::Host(view))
@@ -3375,7 +3387,11 @@ impl HeterogeneousExecutor {
         let mut output_residents = Vec::with_capacity(output_values.len());
         for &value in output_values {
             let metadata = self.graph.value(value);
-            if metadata.dtype() == DataType::String {
+            if metadata.dtype() == DataType::String
+                || caller
+                    .as_ref()
+                    .is_some_and(|ports| ports.outputs.contains(&value))
+            {
                 continue;
             }
             let shape = as_static_shape(metadata.shape()).expect("validated static shape");
@@ -3388,8 +3404,12 @@ impl HeterogeneousExecutor {
             output_residents.push((value, resident));
         }
 
-        let mut bindings: Vec<DeviceIoBinding> =
-            Vec::with_capacity(input_feeds.len() + output_residents.len());
+        let mut bindings = caller
+            .as_deref_mut()
+            .map(|ports| std::mem::take(&mut ports.loans))
+            .unwrap_or_default();
+        let caller_count = bindings.len();
+        bindings.reserve(input_feeds.len() + output_residents.len());
         for RegionInput {
             value,
             name,
@@ -3451,7 +3471,11 @@ impl HeterogeneousExecutor {
         }
 
         let returned = child.run_region(&normal_inputs, &loans, &mut bindings)?;
-        drop(bindings);
+        // Retire all interior descriptors before their residents move.
+        bindings.truncate(caller_count);
+        if let Some(ports) = caller {
+            ports.loans = bindings;
+        }
         if returned.len() != output_values.len() {
             return Err(SessionError::Internal(
                 "heterogeneous partition returned the wrong number of outputs".into(),
@@ -3877,14 +3901,7 @@ impl HeterogeneousExecutor {
         &mut self,
         inputs: &[(&str, crate::HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        // Check the entire schedule before a prefix can observe a caller loan.
-        if self.first_device.is_some()
-            || self
-                .native_regions()
-                .any(|region| !region.device_id().is_host_accessible())
-        {
-            return Err(crate::executor::scoped_host_graph_error().into());
-        }
+        self.require_host_schedule()?;
         self.run_with_device_lane(
             CoverInputs::ScopedHost(inputs),
             &mut DeviceCoverLane::default(),
@@ -3902,6 +3919,15 @@ impl HeterogeneousExecutor {
                 self.inputs.bind_host(values)?
             }
         }
+        self.execute_bound_plan(inputs, lane, None)
+    }
+
+    fn execute_bound_plan(
+        &mut self,
+        inputs: CoverInputs<'_>,
+        lane: &mut DeviceCoverLane,
+        mut caller: Option<&mut HostBindings>,
+    ) -> Result<Vec<Tensor>> {
         if self.first_device.is_some() && lane.stream.is_none() {
             lane.stream = Some(self.open_cover_stream()?);
         }
@@ -3918,7 +3944,15 @@ impl HeterogeneousExecutor {
                     self.run_device_regions(start, inputs, &mut residents, lane)?
                 }
                 PartitionRunner::Native(_) => {
-                    self.run_native_partition(start, inputs, &mut residents, lane)?;
+                    self.run_native_partition(
+                        start,
+                        inputs,
+                        &mut residents,
+                        lane,
+                        caller
+                            .as_deref_mut()
+                            .and_then(|plan| plan.regions.get_mut(&start)),
+                    )?;
                     1
                 }
             };
@@ -3957,8 +3991,9 @@ impl HeterogeneousExecutor {
             )));
         }
 
-        let mut outputs: Vec<Tensor> = Vec::with_capacity(self.outputs.len());
-        for &slot in &self.outputs {
+        let slots = caller.map_or(&*self.outputs, |plan| plan.unbound.as_slice());
+        let mut outputs: Vec<Tensor> = Vec::with_capacity(slots.len());
+        for &slot in slots {
             let tensor = match slot {
                 OutputSlot::Repeat(index) => outputs[index].try_clone()?,
                 OutputSlot::Forward(value) => {

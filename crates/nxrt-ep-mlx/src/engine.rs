@@ -3925,6 +3925,30 @@ impl<'a> TranslationContext<'a> {
         self.shared_kv
     }
 
+    /// Eager linear scatter has already validated its live slot. Never
+    /// bake that slot into a trace or reuse a nested body's input index.
+    /// Copy-out checks the actual destination against this direct input.
+    pub(crate) fn record_scatter_interval(
+        &mut self,
+        past: &TensorRef,
+        output: &OutRef,
+        offset: i64,
+        rows: i64,
+    ) {
+        if self.subgraph_depth == 0
+            && !self.is_capturing()
+            // Reading a device input's raw Host address can itself
+            // materialize the whole cache. Keep device publication separate.
+            && !crate::device::enabled()
+            && self.plan.scatter_stats.input_name_uses.get(&past.name) == Some(&1)
+            && !self.kctx.is_null()
+            && past.source == Src::CtxInput
+            && self.plan.scatter_stats.can_direct_write_output(output)
+        {
+            self.record_kv_present(&output.name, offset, rows, past.ctx_index, 0);
+        }
+    }
+
     /// Register a shared-buffer KV `present` output for delta copy-out. `offset`/`count` are the new
     /// K/V rows written this step (axis 2 of `[B,kv,cap,hd]`) and `past_ctx_index` is the ctx index
     /// of the matching `past` input (whose buffer `present` should alias). In the EAGER path this

@@ -1,0 +1,204 @@
+//! Routing for invocation-owned Host buffers. The session stores only port
+//! identities. Addresses and owners live in one synchronous invocation.
+use super::*;
+use crate::{DeviceBindingOutputs, DeviceBindingTransferStats, ExternalTensorBinding};
+
+#[derive(Default)]
+pub(super) struct HostPorts {
+    inputs: HashMap<String, (ValueId, usize)>,
+    outputs: HashMap<String, (ValueId, usize)>,
+}
+
+impl HostPorts {
+    fn index(graph: &Graph, parts: &[PartitionExecutor]) -> Self {
+        let mut ports = Self::default();
+        let mut shared = HashSet::new();
+        let mut consumed = HashSet::new();
+        for (index, part) in parts.iter().enumerate() {
+            for feed in &part.input_feeds {
+                let value = graph.value(feed.value);
+                consumed.insert(feed.value);
+                if matches!(feed.source, InputSource::External)
+                    && !value.is_graph_output()
+                    && !graph.is_initializer(feed.value)
+                    && let Some(name) = &value.name
+                    && ports
+                        .inputs
+                        .insert(name.clone(), (feed.value, index))
+                        .is_some()
+                {
+                    shared.insert(feed.value);
+                }
+            }
+            for &id in &part.output_values {
+                let value = graph.value(id);
+                if value.is_graph_output()
+                    && let Some(name) = &value.name
+                {
+                    ports.outputs.insert(name.clone(), (id, index));
+                }
+            }
+        }
+        ports.inputs.retain(|_, (id, _)| !shared.contains(id));
+        ports.outputs.retain(|_, (id, _)| !consumed.contains(id));
+        ports
+    }
+
+    fn route(
+        &self,
+        input: Option<&str>,
+        output: &str,
+    ) -> Result<(usize, Option<ValueId>, ValueId)> {
+        let &(out, writer) = self.outputs.get(output).ok_or_else(|| {
+            unsupported(format!(
+                "output '{output}' must be a produced graph output with no other consuming region"
+            ))
+        })?;
+        let past = match input {
+            None => None,
+            Some(name) => match self.inputs.get(name) {
+                Some(&(id, reader)) if reader == writer => Some(id),
+                _ => {
+                    return Err(unsupported(format!(
+                        "input '{name}' must be read exclusively by the region writing '{output}' and cannot also be returned"
+                    )));
+                }
+            },
+        };
+        Ok((writer, past, out))
+    }
+}
+
+fn unsupported(reason: String) -> SessionError {
+    SessionError::UnsupportedModel {
+        reason: format!(
+            "mixed Host binding rejected: {reason}; supply distinct ordinary tensors or use a single compatible region"
+        ),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RegionBindings {
+    pub(super) inputs: HashSet<ValueId>,
+    pub(super) outputs: HashSet<ValueId>,
+    pub(super) loans: Vec<DeviceIoBinding>,
+    order: Vec<usize>,
+}
+
+#[derive(Default)]
+pub(super) struct HostBindings {
+    pub(super) regions: HashMap<usize, RegionBindings>,
+    pub(super) unbound: Vec<OutputSlot>,
+    positions: Vec<usize>,
+}
+
+impl HeterogeneousExecutor {
+    pub(super) fn require_host_schedule(&self) -> Result<()> {
+        if self.first_device.is_some()
+            || self
+                .native_regions()
+                .any(|region| !region.device_id().is_host_accessible())
+        {
+            return Err(crate::executor::scoped_host_graph_error().into());
+        }
+        Ok(())
+    }
+
+    fn host_ports(&self) -> &HostPorts {
+        self.host_ports
+            .get_or_init(|| HostPorts::index(&self.graph, &self.partitions))
+    }
+
+    /// # Safety
+    /// Same exclusive lifetime, alias legality and completion requirements as
+    /// InferenceSession::run_with_external_tensor_bindings.
+    pub(crate) unsafe fn run_external_host(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        external: &mut [ExternalTensorBinding<'_>],
+    ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
+        self.require_host_schedule()?;
+        let mut plan = HostBindings::default();
+        let mut past = HashSet::new();
+        let mut bound = HashSet::new();
+        let ports = self.host_ports();
+        for (index, binding) in external.iter_mut().enumerate() {
+            let (input, output) = binding.host_ports().ok_or_else(|| {
+                unsupported(format!(
+                    "'{}' requires an exclusive Host tensor for mixed execution",
+                    binding.name()
+                ))
+            })?;
+            let (region, input, out) = ports.route(input, output)?;
+            if !bound.insert(out) || input.is_some_and(|id| !past.insert(id)) {
+                return Err(unsupported(format!(
+                    "duplicate binding for '{}' or '{output}'",
+                    binding.name()
+                )));
+            }
+            for id in input.into_iter().chain([out]) {
+                let port = self.graph.value(id);
+                if port.dtype().bit_size() == 0
+                    || port.dtype() != binding.dtype()
+                    || as_static_shape(port.shape()).as_deref() != Some(binding.shape())
+                {
+                    return Err(unsupported(format!(
+                        "port '{}' expects {:?} {:?}, got {:?} {:?}",
+                        port.name.as_deref().unwrap_or("<unnamed>"),
+                        port.dtype(),
+                        port.shape(),
+                        binding.dtype(),
+                        binding.shape()
+                    )));
+                }
+            }
+            let PartitionRunner::Native(child) = &self.partitions[region].runner else {
+                unreachable!("Host schedule checked above")
+            };
+            let regional = (input.map(subgraph_value_name), subgraph_value_name(out));
+            // SAFETY: the mapped ports are exclusive to this region, and the
+            // caller keeps each allocation borrowed until all loans retire.
+            let loan = unsafe { binding.loan(child, Some(regional)) }?;
+            loan.require_usable()?;
+            let group = plan.regions.entry(region).or_default();
+            group.inputs.extend(input);
+            group.outputs.insert(out);
+            group.loans.push(loan);
+            group.order.push(index);
+        }
+        self.inputs
+            .bind_with_external(inputs, |id| past.contains(&id))?;
+
+        // Keep the normal publication path compact. Remap repeated unbound
+        // positions after suppressing every caller-owned output occurrence.
+        let mut remap: Vec<Option<usize>> = Vec::with_capacity(self.outputs.len());
+        for (position, &slot) in self.outputs.iter().enumerate() {
+            let keep = match slot {
+                OutputSlot::Resident(id, _) if bound.contains(&id) => None,
+                OutputSlot::Repeat(first) => remap[first].map(OutputSlot::Repeat),
+                _ => Some(slot),
+            };
+            remap.push(keep.map(|slot| {
+                plan.positions.push(position);
+                plan.unbound.push(slot);
+                plan.unbound.len() - 1
+            }));
+        }
+        let returned = self.execute_bound_plan(
+            CoverInputs::Tensors(inputs),
+            &mut DeviceCoverLane::default(),
+            Some(&mut plan),
+        )?;
+        let mut outputs: DeviceBindingOutputs = (0..self.outputs.len()).map(|_| None).collect();
+        for (position, tensor) in plan.positions.into_iter().zip(returned) {
+            outputs[position] = Some(tensor);
+        }
+        let mut stats = vec![DeviceBindingTransferStats::default(); external.len()];
+        for group in plan.regions.values() {
+            for (&index, loan) in group.order.iter().zip(&group.loans) {
+                stats[index] = loan.transfer_stats();
+            }
+        }
+        Ok((outputs, stats))
+    }
+}

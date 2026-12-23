@@ -90,6 +90,38 @@ impl<'a> ExternalTensorBinding<'a> {
         matches!(self.access, Access::Write(_) | Access::Host(None, _))
     }
 
+    pub(crate) fn host_ports(&self) -> Option<(Option<&str>, &str)> {
+        match self.access {
+            Access::Host(Some(output), _) => Some((Some(self.name), output)),
+            Access::Host(None, _) => Some((None, self.name)),
+            _ => None,
+        }
+    }
+
+    /// # Safety
+    /// The descriptor must stay within this synchronous exclusive loan.
+    /// Regional names must identify these same ports on the target executor.
+    pub(crate) unsafe fn loan(
+        &mut self,
+        exec: &crate::executor::Executor,
+        regional: Option<(Option<String>, String)>,
+    ) -> Result<crate::DeviceIoBinding> {
+        let mut spec = self.memory_spec(exec.device_id())?;
+        if let Some((input, output)) = regional {
+            spec.input_name = input.unwrap_or_default();
+            spec.output_name = Some(output);
+        }
+        // SAFETY: the caller holds the exclusive allocation until completion.
+        let mut loan = unsafe { exec.device_binding_from_external_memory(spec) }?;
+        if let Access::Host(Some(_), state) = &self.access
+            && let Some(owner) = state.retained_host_owner()
+        {
+            // SAFETY: the descriptor above points into this exact allocation.
+            unsafe { loan.retain_scoped_input_owner(owner) };
+        }
+        Ok(loan)
+    }
+
     fn memory_spec(&mut self, device: nxrt_ir::DeviceId) -> Result<ExternalMemorySpec> {
         Ok(match &mut self.access {
             Access::Read(owner) => {
@@ -137,10 +169,14 @@ impl<'a> ExternalTensorBinding<'a> {
 impl InferenceSession {
     /// Execute one eager forward and return transfer statistics in binding order.
     /// The temporary bindings cannot be extracted or retained by the caller.
+    /// Mixed plans accept exclusive Host outputs and aliases confined to one
+    /// synchronous region. Every bound output must be terminal across regions.
     ///
     /// # Safety
     /// Each allocation must belong to this Session's selected device and context,
     /// meet its alignment requirements, and have the requested read/write access.
+    /// Aliasing must be valid for every path of the actual compiled writer.
+    /// A caller relying on bounded writes must verify that exact declaration.
     /// The provider must complete all accesses through these bindings before
     /// returning, including on error or unwind. A registered Host alias may
     /// retain outstanding read-only work if the provider quarantines the
@@ -150,25 +186,17 @@ impl InferenceSession {
         inputs: &[(&str, &Tensor)],
         external: &mut [ExternalTensorBinding<'_>],
     ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
-        // Refuse before requesting unique access to any caller-owned state.
-        let exec = self
-            .exec
-            .require_persistent_mut("execution with persistent device bindings/state")?;
+        let exec = match &mut self.exec {
+            crate::session_plan::SessionPlan::Selected(exec) => exec,
+            crate::session_plan::SessionPlan::Mixed { execution, .. } => {
+                // SAFETY: same synchronous lifetime and caller alias contract.
+                return unsafe { execution.run_external_host(inputs, external) };
+            }
+        };
         let mut bindings = Vec::with_capacity(external.len());
         for binding in external {
-            // SAFETY: the owners remain borrowed and the caller guarantees device,
-            // alignment and synchronous completion for all of these allocations.
-            let mut loan = unsafe {
-                exec.device_binding_from_external_memory(binding.memory_spec(exec.device_id())?)
-            }?;
-            if let Access::Host(Some(_), state) = &binding.access
-                && let Some(owner) = state.retained_host_owner()
-            {
-                // SAFETY: this loan was created above from this exact state's
-                // external Host memory specification.
-                unsafe { loan.retain_scoped_input_owner(owner) };
-            }
-            bindings.push(loan);
+            // SAFETY: external owners stay borrowed for the whole call.
+            bindings.push(unsafe { binding.loan(exec, None) }?);
         }
         let outputs = exec.run_with_scoped_device_bindings(inputs, &mut bindings)?;
         let stats = bindings
