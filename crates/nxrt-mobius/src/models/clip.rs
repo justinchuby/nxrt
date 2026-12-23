@@ -5,6 +5,8 @@
 //! All weight keys and geometry are semantic inputs; no container names, file I/O,
 //! or decoder ABI live here. Quantized (`pkg.gguf`) and floating weights both lower
 //! cleanly through `nn::Linear`.
+pub mod pooled;
+
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
