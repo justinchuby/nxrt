@@ -1002,6 +1002,8 @@ impl PluginExecutionProvider {
     /// Permit automatic Host/Device region placement for this governed
     /// strict-static registration. Disabling heterogeneous placement still
     /// admits a complete cover made only of this provider's Device regions.
+    /// An explicit whole-graph assignment can also use those regions without
+    /// changing the assigned provider or recruiting Host work.
     /// This pins the exact plugin image to check its
     /// independent ComputeInfo guarantee. A whole Device graph remains
     /// preferred; an incomplete mixed cover does not authorize all-CPU fallback.

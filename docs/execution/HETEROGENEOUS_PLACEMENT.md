@@ -156,8 +156,10 @@ stream-aware factory, including mixed covers and those that reuse an upload.
 Placement checks this before compiling any selected region. An incomplete
 cover cannot enlist Host regions during the ordered
 probe. A whole-graph assignment from the planner is binding. Only the assigned
-provider may offer a private Host root or use the existing whole-provider path;
-failure to cover the graph does not authorize another provider.
+provider may offer a private Host root or compile the graph. An already
+governed Device registration can satisfy that assignment with a complete
+Device-only cover on its original ordinal and provider slot. Assignment
+does not authorize a new factory, Host completion, or another provider.
 An eligible exclusive Host assignment without a finite budget can keep a
 complete set of declared regions instead of probing standalone ops. Pins must
 name the assigned provider. The planner validates their source references

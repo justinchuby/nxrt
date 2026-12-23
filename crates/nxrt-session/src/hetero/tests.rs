@@ -15142,9 +15142,9 @@ fn assigned_device_region_owns_slot_zero_and_cannot_advance() {
         "assigned-device-slot",
         "plugin_ordered_regions.c",
     );
-    let (provider, _, stats) = deferred_region_provider(path, "ordered");
+    let (provider, ledger, stats) = deferred_region_provider(path, "ordered");
     let device = Arc::new(provider.with_mixed_device_placement(0).unwrap());
-    let build = |graph: Graph| {
+    let build = |device: &Arc<crate::PluginExecutionProvider>, graph: Graph| {
         let slots = [
             ProviderPlacement {
                 ep: EpId(0),
@@ -15173,7 +15173,7 @@ fn assigned_device_region_owns_slot_zero_and_cannot_advance() {
         )
     };
     let (graph, writer) = deferred_device_graph();
-    let compiled = build(graph).unwrap();
+    let compiled = build(&device, graph).unwrap();
     let Some(execution) = compiled.routing() else {
         panic!("assigned slot must use the region plan");
     };
@@ -15182,13 +15182,73 @@ fn assigned_device_region_owns_slot_zero_and_cannot_advance() {
         execution.program.plan.partitions[0].execution,
         PartitionExecution::CompiledDevice
     );
+    assert_eq!(stats()[3], 1);
+    drop(compiled);
+
+    let (mut chain, head) = deferred_device_graph();
+    let intermediate = chain.outputs()[0];
+    let output = chain.create_named_value("z", DataType::Float32, static_shape([1]));
+    let mut node = Node::new(
+        NodeId(0),
+        "Deferred",
+        vec![Some(intermediate)],
+        vec![output],
+    );
+    node.set_domain("fixture");
+    let tail = chain.insert_node(node);
+    chain.set_outputs(vec![output]);
+    let mut incomplete = chain.clone();
+    incomplete.node_mut(tail).set_op_type("Relu");
+    incomplete.node_mut(tail).set_domain("");
+
     assert!(matches!(
-        build(build_chain(&["Relu"])),
+        build(&provider, chain.clone()),
         Err(SessionError::Optimize(
             nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
         ))
     ));
-    assert_eq!(stats()[3], 1);
+    assert_eq!(stats()[3], 1, "assignment alone does not authorize cuts");
+
+    let mut compiled =
+        build(&device, chain).expect("a complete Device cover honors the assigned owner");
+    let plan = &compiled.routing().unwrap().program.plan;
+    let [first, second] = plan.partitions.as_slice() else {
+        panic!("the provider offers each node as a separate Device region");
+    };
+    for (region, id) in [(first, head), (second, tail)] {
+        assert_eq!(region.ep, EpId(0));
+        assert_eq!(region.nodes, [id]);
+        assert_eq!(region.device, DeviceId::new(DeviceType::Custom(42), 7));
+        assert_eq!(region.execution, PartitionExecution::CompiledDevice);
+    }
+    assert!(plan.transfers.is_empty());
+    for value in [-4., 7.] {
+        let before = stats();
+        let input = Tensor::from_f32(&[1], &[value]).unwrap();
+        assert_eq!(
+            compiled.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [value + 2.]
+        );
+        let after = stats();
+        assert_eq!((after[1] - before[1], after[2] - before[2]), (4, 4));
+    }
+    assert_eq!(stats()[3], 3);
+    drop(compiled);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+
+    assert!(matches!(
+        build(&device, incomplete),
+        Err(SessionError::Optimize(
+            nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+        ))
+    ));
+    assert!(matches!(
+        build(&device, build_chain(&["Relu"])),
+        Err(SessionError::Optimize(
+            nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+        ))
+    ));
+    assert_eq!(stats()[3], 3, "an incomplete assignment must not Compile");
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
