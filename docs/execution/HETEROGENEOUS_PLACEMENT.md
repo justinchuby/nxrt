@@ -138,6 +138,10 @@ requirements. When multiple providers compete for a partially pinned graph,
 independent closed offers must preserve every hardware-eligible assignment
 before the planner compares larger covers. An incomplete cover or missing
 independent offer leaves the existing planner in charge.
+Unpinned Host graphs can also use this comparison when explicit placement
+supplies a cost model and requests `optimization=none`. The complete cover
+must have a calibrated estimate, not just a lower bound; otherwise the
+existing planner remains in charge.
 Assignments with EPContext cache or export configuration keep their existing
 placement and export path.
 Compiled EPContext artifacts are restored on the primary and do not participate

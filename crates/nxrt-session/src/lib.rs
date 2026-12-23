@@ -1776,7 +1776,9 @@ impl SessionBuilder {
             }
             let candidates = placement_candidates(&providers);
             let mut planner = PlacementPlanner::new(candidates).with_control(control);
-            if let Some(cost_model) = self.placement_cost_model.take() {
+            let cost_model = self.placement_cost_model.take();
+            let compare_unpinned_covers = cost_model.is_some() && level == OptimizationLevel::None;
+            if let Some(cost_model) = cost_model {
                 planner = planner.with_cost_model(cost_model);
             }
             let declared_host = (prefer_compiled_host_root
@@ -1786,6 +1788,7 @@ impl SessionBuilder {
             .then_some(placement::DeclaredHostPlanning {
                 model_path: model_path.as_deref(),
                 weights: &weights,
+                compare_unpinned_covers,
                 preparation: PreparationOptions {
                     level,
                     conversion: opset_conversion,

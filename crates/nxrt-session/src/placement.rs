@@ -628,9 +628,10 @@ pub(crate) struct DeclaredHostPlanning<'a> {
     pub(crate) model_path: Option<&'a std::path::Path>,
     pub(crate) preparation: crate::PreparationOptions,
     pub(crate) weights: &'a Arc<WeightStore>,
+    pub(crate) compare_unpinned_covers: bool,
 }
 
-struct PricedPinnedHostCover {
+struct PricedHostCover {
     plan: HeterogeneousPlan,
     cost: LoweredCoverCost,
     analyses: HashMap<NodeId, NodeWorkloadAnalysis>,
@@ -939,7 +940,7 @@ impl PlacementPlanner {
         Ok(HostCoverConstraints { hard, pinned_nodes })
     }
 
-    fn try_plan_pinned_host_cover(
+    fn try_plan_competing_host_covers(
         &self,
         graph: &Graph,
         limits: &OnnxLoadLimits,
@@ -947,7 +948,7 @@ impl PlacementPlanner {
         effective_budgets: &HashMap<EpId, Option<u64>>,
         providers: &[ProviderPlacement],
         context: DeclaredHostPlanning<'_>,
-    ) -> Result<Option<PricedPinnedHostCover>> {
+    ) -> Result<Option<PricedHostCover>> {
         if !crate::session_build::hetero_placement_env_enabled(true) {
             return Ok(None);
         }
@@ -964,12 +965,18 @@ impl PlacementPlanner {
             return Ok(None);
         }
         let mut source = graph.clone();
-        context
-            .preparation
-            .normalize_validate_source(&mut source, false)?;
-        let analyses = analyze_graph(&source, self.control.phase).nodes;
-        let pinned = hard.resolve_pins(&source, &analyses)?;
-        if pinned.is_empty() {
+        // Keep discovery in canonical source coordinates. The ordinary
+        // session ingress and the selected provider still validate semantics.
+        source.normalize_domains();
+        let analyses =
+            (!hard.pins.is_empty()).then(|| analyze_graph(&source, self.control.phase).nodes);
+        let pinned = if let Some(analyses) = &analyses {
+            hard.resolve_pins(&source, analyses)?
+        } else {
+            HashMap::new()
+        };
+        let unpinned = pinned.is_empty();
+        if unpinned && !context.compare_unpinned_covers {
             return Ok(None);
         }
         let fully_pinned = pinned.len() == source.num_nodes();
@@ -984,7 +991,7 @@ impl PlacementPlanner {
                 .filter(|ep| !hard.excluded.contains(ep))
                 .collect()
         };
-        if fully_pinned && owners.len() < 2 {
+        if (fully_pinned || unpinned) && owners.len() < 2 {
             return Ok(None);
         }
         let candidates: HashMap<_, _> = self
@@ -1002,6 +1009,8 @@ impl PlacementPlanner {
                 return Ok(None);
             }
         }
+        nxrt_loader::validate_native_source(&source)?;
+        let analyses = analyses.unwrap_or_else(|| analyze_graph(&source, self.control.phase).nodes);
         if pinned.iter().any(|(node, (ep, _))| {
             hardware_rejection(&analyses[node], &candidates[ep].hardware_profile).is_some()
         }) {
@@ -1031,7 +1040,7 @@ impl PlacementPlanner {
         let mut offers = match result {
             Ok(offers) => offers,
             Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. }) => {
-                tracing::trace!(%error, "declining pinned Host offer discovery");
+                tracing::trace!(%error, "declining Host offer discovery");
                 return Ok(None);
             }
             Err(error) => return Err(error),
@@ -1057,15 +1066,23 @@ impl PlacementPlanner {
         offers.populate_required_work()?;
         match offers.search_with_constraints(self, &constraints, true, |_| Ok(true)) {
             Ok(selected) => {
+                if unpinned
+                    && selected
+                        .estimated_cost()
+                        .is_none_or(|cost| cost.is_lower_bound)
+                {
+                    tracing::trace!("keeping legacy placement for unpriced unpinned Host covers");
+                    return Ok(None);
+                }
                 let (plan, cost) = selected.into_costed_plan();
-                Ok(Some(PricedPinnedHostCover {
+                Ok(Some(PricedHostCover {
                     plan,
                     cost,
                     analyses,
                 }))
             }
             Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. }) => {
-                tracing::trace!(%error, "declining pinned Host cover");
+                tracing::trace!(%error, "declining Host cover");
                 Ok(None)
             }
             Err(error) => Err(error),
@@ -1203,7 +1220,9 @@ impl PlacementPlanner {
             .collect();
 
         let (declared_cover, priced_analysis) = if let Some(context) = declared_host
-            && (hard.exclusive.is_some() || !hard.pins.is_empty())
+            && (hard.exclusive.is_some()
+                || !hard.pins.is_empty()
+                || context.compare_unpinned_covers)
             && self.control.shared_weight_group.is_none()
             && nxrt_loader::ep_context_nodes(graph).next().is_none()
             && !graph
@@ -1250,7 +1269,7 @@ impl PlacementPlanner {
                 } else {
                     (None, None)
                 }
-            } else if let Some(cover) = self.try_plan_pinned_host_cover(
+            } else if let Some(cover) = self.try_plan_competing_host_covers(
                 graph,
                 limits,
                 &hard,
