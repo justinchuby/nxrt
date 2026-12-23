@@ -639,6 +639,15 @@ kernel-count prefix and sample standard deviation. Supply at least
 visible samples per row when using right padding. The training objective is
 not part of the graph.
 
+## Scene text recognition
+
+`import_mgp_str_checkpoint` imports MGP-STR from original Float32
+SafeTensors. Pass batch-one NCHW `pixel_values` at the checkpoint's fixed
+image dimensions. It returns raw `character_logits`, `bpe_logits`, and
+`wordpiece_logits` as `[1, max_token_length, vocabulary]`. With
+`output_a3_attentions=true`, the graph also outputs the corresponding
+attention maps over the CLS and patch rows. Text decoding is caller-side.
+
 ## Multimodal connectors
 
 `import_idefics3_connector_checkpoint` imports Idefics3's original

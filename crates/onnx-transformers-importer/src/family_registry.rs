@@ -159,6 +159,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     absolute_seq2seq::MARIAN,
     absolute_seq2seq::MBART,
     FamilyRegistration::new("megatron-bert").with_encoder(bert::prepare_megatron, true),
+    crate::vision::mgp_str::REGISTRATION,
     FamilyRegistration::new("mobilenet_v2").with_vision(mobilenet::prepare),
     mobilevit::REGISTRATION,
     FamilyRegistration::new("modernbert").with_encoder(modernbert::prepare, true),
