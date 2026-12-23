@@ -128,6 +128,12 @@ impl WorkflowNodeHost for ControlledWorkflowHost<'_, '_> {
         Ok(())
     }
 
+    fn commit_participants(&mut self) {
+        if let Some(host) = self.inner.as_deref_mut() {
+            host.commit_participants();
+        }
+    }
+
     fn turn_committed(&mut self, outcome: TurnTransactionOutcome) {
         self.control.finish_commit();
         if let Some(host) = self.inner.as_deref_mut() {

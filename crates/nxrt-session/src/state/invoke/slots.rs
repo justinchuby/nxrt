@@ -17,6 +17,11 @@ pub struct StateSlots(HashMap<Arc<str>, StateValue>);
 
 impl StateSlots {
     pub fn start(values: &[(&str, StateValue)]) -> Result<StateHandle<Self>> {
+        Ok(StateHandle::new(Self::new(values)?))
+    }
+
+    /// Prepare an owned bundle for a caller that already has a transaction.
+    pub fn new(values: &[(&str, StateValue)]) -> Result<Self> {
         let mut slots = HashMap::with_capacity(values.len());
         for (slot, value) in values {
             if slot.is_empty() || slots.insert(Arc::from(*slot), value.clone()).is_some() {
@@ -28,7 +33,7 @@ impl StateSlots {
         if slots.is_empty() {
             return Err(rejected("provide at least one initial state slot".into()));
         }
-        Ok(StateHandle::new(Self(slots)))
+        Ok(Self(slots))
     }
 
     pub fn get(&self, slot: &str) -> Result<&StateValue> {
@@ -326,23 +331,53 @@ impl BoundInvocation {
         let mut result = self.evaluate(base, tensors)?;
         ticket.ensure_active()?;
         let mut candidate = base.clone();
+        self.replace(&mut candidate, &mut result)?;
+        Ok(Candidate {
+            state: candidate,
+            outputs: result.tensors,
+        })
+    }
+
+    /// Advance a private workflow frame. The caller owns publication of the
+    /// complete turn. Copy the slot map only on the first write to a shared
+    /// cut. A reader never changes the frame.
+    pub fn apply(
+        &mut self,
+        frame: &mut Arc<StateSlots>,
+        tensors: &[(&str, &Tensor)],
+    ) -> Result<HashMap<String, Tensor>> {
+        let mut result = self.evaluate(frame, tensors)?;
+        if !self.is_read_only() {
+            self.replace(Arc::make_mut(frame), &mut result)?;
+        }
+        Ok(result.tensors)
+    }
+
+    fn replace(&self, candidate: &mut StateSlots, result: &mut InvocationOutputs) -> Result<()> {
+        // Validate all successors before changing any member. Binding proved
+        // distinct successor lineages and evaluate resolved every input.
+        for b in &self.bindings {
+            if let Some(name) = &b.successor
+                && !result.states.contains_key(name)
+            {
+                return Err(rejected(format!(
+                    "missing successor {name:?} for slot {:?}, check the execution result",
+                    b.slot
+                )));
+            }
+        }
         for b in &self.bindings {
             if let Some(name) = &b.successor {
-                let value = result.states.remove(name).ok_or_else(|| {
-                    rejected(format!(
-                        "missing successor {name:?} for slot {:?}, check the execution result",
-                        b.slot
-                    ))
-                })?;
+                let value = result
+                    .states
+                    .remove(name)
+                    .expect("validated distinct successor");
                 *candidate
                     .0
                     .get_mut(b.slot.as_str())
                     .expect("resolved in evaluate") = value;
             }
         }
-        Ok(Candidate {
-            state: candidate,
-            outputs: result.tensors,
-        })
+        Ok(())
     }
 }

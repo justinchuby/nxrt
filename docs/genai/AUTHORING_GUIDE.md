@@ -124,6 +124,14 @@ requirement. An executor must still support every affected participant.
 The direct opaque executor rejects a mixed plan. Its [retained outcomes](../architecture/STATE_OPERATORS.md#selecting-a-retained-outcome)
 cover all slots in a caller-owned bundle.
 
+When the workflow controls execution, bind a
+[managed workflow](../architecture/STATE_OPERATORS.md#running-a-mixed-workflow)
+with explicit sessions for the invoked graphs. It executes tensor carries
+and opaque slots together across loops and publishes once per successful
+turn. Use `run_tensors` for application inputs or `run` for request controls.
+Each state represents one logical request. This in-memory API requires
+commit-only output and fixed graphs with explicit state.
+
 See the [executable multi-session example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots.rs)
 for two groups, a required prefix and a reader with a nonempty precondition.
 
