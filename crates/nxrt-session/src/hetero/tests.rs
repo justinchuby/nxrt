@@ -8081,3 +8081,137 @@ fn mixed_host_alias_rejects_cross_region_mutation_before_dispatch() {
             .eq(initial)
     );
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordered_device_fence_follows_independent_cpu_and_precedes_dependent_cpu() {
+    use crate::{
+        InferenceSession, PluginExecutionProvider,
+        plugin_interop::{PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec},
+    };
+    use nxrt_ep_api::abi::GovernedDeviceMemory;
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "ordered-regions",
+        "plugin_ordered_regions.c",
+    );
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(7), 64 << 20, 0, 0);
+    let memory =
+        GovernedDeviceMemory::new(7, Arc::new(LedgerGovernor::new(ledger.clone()))).unwrap();
+    // SAFETY: this local fixture defers the writer's last increment to Flush
+    // and certifies exactly one prebound call with no scratch.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
+            path,
+            Some("ordered".into()),
+            "fixture",
+            DeviceType::Custom(42),
+            Default::default(),
+            PluginDeviceFactory::Governed(memory),
+            PluginDeviceGeometry::Static,
+        )
+    }
+    .unwrap();
+    let provider = Arc::new(
+        PluginExecutionProvider::new(spec, Arc::new(CpuExecutionProvider::new().unwrap())).unwrap(),
+    );
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("fixture", 1);
+    let [x, a, y, b, z] = ["x", "a", "y", "b", "z"]
+        .map(|n| graph.create_named_value(n, DataType::Float32, static_shape([1])));
+    let idx = graph.create_named_value("idx", DataType::Int64, static_shape([1]));
+    graph.set_inputs(vec![x, a, idx]);
+    graph.set_outputs(vec![z, y, b]);
+    let mut node = Node::new(NodeId(0), "Deferred", vec![Some(x)], vec![y]);
+    node.set_domain("fixture");
+    let writer = graph.insert_node(node);
+    let independent = graph.insert_node(Node::new(
+        NodeId(1),
+        "Gather",
+        vec![Some(a), Some(idx)],
+        vec![b],
+    ));
+    let dependent = graph.insert_node(Node::new(NodeId(2), "Add", vec![Some(y), Some(b)], vec![z]));
+    let limits = OnnxLoadLimits::default();
+    let weights = Arc::new(WeightStore::new());
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                limits,
+            ))),
+    );
+    let offers = vec![
+        SourceRegionClaim {
+            node_ids: vec![independent],
+            input_values: vec![a, idx],
+            output_values: vec![b],
+            lowered_work: None,
+        },
+        SourceRegionClaim {
+            node_ids: vec![dependent],
+            input_values: vec![y, b],
+            output_values: vec![z],
+            lowered_work: None,
+        },
+    ];
+    // SAFETY: the image owns one immutable ComputeInfo for this exact writer.
+    let mut session = unsafe {
+        InferenceSession::from_selected_device_regions(
+            &graph,
+            &weights,
+            host,
+            offers,
+            provider,
+            Some(&[&[writer]]),
+            64 << 10,
+            &limits,
+        )
+    }
+    .unwrap();
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(
+        plan.partitions
+            .iter()
+            .map(|p| p.nodes[0])
+            .collect::<Vec<_>>(),
+        [writer, independent, dependent]
+    );
+    let mut lane = session.execution_lane();
+    let mut run = |x: f32, idx: i64| {
+        let x = Tensor::from_f32(&[1], &[x]).unwrap();
+        let a = Tensor::from_f32(&[1], &[4.]).unwrap();
+        let idx = Tensor::from_i64(&[1], &[idx]).unwrap();
+        lane.run(&[("a", &a), ("x", &x), ("idx", &idx)])
+            .map(|out| out.iter().map(|v| v.to_vec_f32()[0]).collect::<Vec<_>>())
+    };
+    assert_eq!(run(2., 0).unwrap(), [7., 3., 4.]);
+    let error = run(5., 1).unwrap_err().to_string();
+    assert!(error.contains("out of"), "{error}");
+    assert_eq!(ledger.used(Tier::Device), 0);
+    assert_eq!(run(6., 0).unwrap(), [11., 7., 4.]);
+    // A failed launch must skip even independent work and still drain the stream.
+    let error = run(-1., 1).unwrap_err().to_string();
+    assert!(
+        error.contains("failed after enqueue") && !error.contains("out of"),
+        "{error}"
+    );
+    assert_eq!(run(8., 0).unwrap(), [13., 9., 4.]);
+    // Both errors prove Gather ran before the failing fence. Nothing is
+    // published and the unfenced buffers remain charged after teardown.
+    let error = run(-2., 1).unwrap_err().to_string();
+    assert!(
+        error.contains("fixture replay fence failed") && error.contains("out of"),
+        "{error}"
+    );
+    let retained = ledger.used(Tier::Device);
+    assert!(retained >= 8);
+    assert!(run(1., 0).is_err());
+    drop(lane);
+    drop(session);
+    assert_eq!(ledger.used(Tier::Device), retained);
+}

@@ -178,6 +178,19 @@ pub struct FixedDeviceSequence {
     completed: bool,
 }
 
+// The executable must outlive all submitted work, even on a failed fence.
+// Release it before the addresses captured in its calls.
+struct CapturedCalls {
+    executable: FixedGraphExecutable,
+    calls: Vec<BoundCall>,
+}
+
+impl AsRef<[BoundCall]> for CapturedCalls {
+    fn as_ref(&self) -> &[BoundCall] {
+        &self.calls
+    }
+}
+
 struct FixedGraphExecutable {
     raw: std::ptr::NonNull<c_void>,
     api: super::super::extensions::NxrtBoundDeviceGraphApiV1,
@@ -419,7 +432,7 @@ impl PluginDeviceStream {
         &self,
         dispatches: &mut [PreparedDeviceDispatch],
     ) -> Result<Vec<CompletedDeviceDispatch>> {
-        self.run_dispatches_impl(dispatches, SequenceAdmission::CallerCertified)
+        self.run_dispatches_impl(dispatches, SequenceAdmission::CallerCertified, || {})
     }
 
     /// Execute a sequence only if the owning plugin certifies each compiled
@@ -430,7 +443,19 @@ impl PluginDeviceStream {
         &self,
         dispatches: &mut [PreparedDeviceDispatch],
     ) -> Result<Vec<CompletedDeviceDispatch>> {
-        self.run_dispatches_impl(dispatches, SequenceAdmission::PluginCertified)
+        self.run_certified_dispatches_during(dispatches, || {})
+    }
+
+    /// Run independent Host work on the calling thread between successful
+    /// submission and the completion fence. No results or reusable backing
+    /// are exposed until the stream completes. A partial submission skips
+    /// the callback and still fences every enqueued call.
+    pub fn run_certified_dispatches_during(
+        &self,
+        dispatches: &mut [PreparedDeviceDispatch],
+        independent: impl FnOnce(),
+    ) -> Result<Vec<CompletedDeviceDispatch>> {
+        self.run_dispatches_impl(dispatches, SequenceAdmission::PluginCertified, independent)
     }
 
     /// Retain the certified compiled calls, their state, and their fixed
@@ -461,9 +486,11 @@ impl PluginDeviceStream {
         &self,
         dispatches: &mut [PreparedDeviceDispatch],
         admission: SequenceAdmission,
+        independent: impl FnOnce(),
     ) -> Result<Vec<CompletedDeviceDispatch>> {
         let (calls, reservation) = self.admit_dispatches(dispatches, admission)?;
         PendingCalls::submit(calls, reservation)
+            .during(independent)
             .finish(|calls| calls.into_iter().map(BoundCall::publish).collect())
     }
 
@@ -974,9 +1001,12 @@ impl FixedDeviceSequence {
     /// Run in order on the retained stream and fence once. A submitted
     /// failure invalidates the sequence, including any previous outputs.
     pub fn run(&mut self) -> Result<()> {
-        if self.executable.is_some() {
-            return self.replay_captured();
-        }
+        self.run_during(|| {})
+    }
+
+    /// Run independent work after dispatch or graph launch, before waiting
+    /// on the retained stream. The callback cannot borrow this sequence.
+    pub fn run_during(&mut self, independent: impl FnOnce()) -> Result<()> {
         if self.calls.is_none() {
             return Err(kernel_error(
                 "fixed Device sequence no longer owns its prepared calls; prepare a new sequence before running again",
@@ -993,49 +1023,37 @@ impl FixedDeviceSequence {
             DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
         self.completed = false;
         let mut calls = self.calls.take().expect("validated fixed Device sequence");
-        for call in &mut calls {
-            call.context.reset_bound_device_outputs();
-        }
-        self.calls = Some(PendingCalls::submit(calls, reservation).finish(|calls| {
-            for call in &calls {
-                call.record_completion();
+        if let Some(executable) = self.executable.take() {
+            let retained = CapturedCalls { executable, calls };
+            let completed = PendingCalls::launch(retained, reservation, |graph| {
+                let replay = graph
+                    .executable
+                    .api
+                    .replay
+                    .expect("validated bound Device graph API");
+                // SAFETY: the receipt owns the executable and all of its
+                // bound calls on the original stream until completion.
+                let status = unsafe { replay(graph.executable.raw.as_ptr()) };
+                check_compute_status(&self.stream.stream.runtime.path, 0, status)
+            })
+            .during(independent)
+            .finish(std::convert::identity)?;
+            self.executable = Some(completed.executable);
+            self.calls = Some(completed.calls);
+        } else {
+            for call in &mut calls {
+                call.context.reset_bound_device_outputs();
             }
-            calls
-        })?);
-        self.completed = true;
-        Ok(())
-    }
-
-    fn replay_captured(&mut self) -> Result<()> {
-        let executable = self
-            .executable
-            .as_ref()
-            .expect("captured fixed Device sequence");
-        let runtime = &self.stream.stream.runtime;
-        let boundary = runtime.device.as_ref().expect("fixed Device runtime");
-        let reservation =
-            DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
-        self.completed = false;
-        let replay = executable
-            .api
-            .replay
-            .expect("validated bound Device graph API");
-        // SAFETY: capture retains the exact stream, executable and bindings.
-        let status = unsafe { replay(executable.raw.as_ptr()) };
-        let launched = check_compute_status(&runtime.path, 0, status);
-        if let Err(fence) = self.stream.stream.flush(0) {
-            let error = match launched {
-                Ok(()) => fence,
-                Err(error) => kernel_error(format!(
-                    "Device graph replay failed: {error}; fencing it also failed: {fence}"
-                )),
-            };
-            return Err(reservation.quarantine((self.executable.take(), self.calls.take()), error));
-        }
-        if let Err(error) = launched {
-            self.executable.take();
-            self.calls.take();
-            return Err(error);
+            self.calls = Some(
+                PendingCalls::submit(calls, reservation)
+                    .during(independent)
+                    .finish(|calls| {
+                        for call in &calls {
+                            call.record_completion();
+                        }
+                        calls
+                    })?,
+            );
         }
         self.completed = true;
         Ok(())
@@ -1266,28 +1284,53 @@ impl<C: AsRef<[BoundCall]>> PendingCalls<C> {
     where
         C: AsMut<[BoundCall]>,
     {
+        Self::launch(calls, reservation, |calls| {
+            let sequence = calls.as_ref().len() > 1;
+            calls
+                .as_mut()
+                .iter_mut()
+                .enumerate()
+                .try_for_each(|(index, call)| {
+                    call.compute().map_err(|error| {
+                        if sequence {
+                            kernel_error(format!(
+                                "Device dispatch sequence call {index} failed: {error}"
+                            ))
+                        } else {
+                            error
+                        }
+                    })
+                })
+        })
+    }
+
+    fn launch(
+        calls: C,
+        reservation: DispatchReservation<'_>,
+        launch: impl FnOnce(&mut C) -> Result<()>,
+    ) -> Self {
         let mut pending = Self {
             submitted: Some((calls, Ok(()))),
         };
         reservation.leave_pending();
         let (calls, result) = pending.submitted.as_mut().expect("pending Device calls");
-        let sequence = calls.as_ref().len() > 1;
-        *result = calls
-            .as_mut()
-            .iter_mut()
-            .enumerate()
-            .try_for_each(|(index, call)| {
-                call.compute().map_err(|error| {
-                    if sequence {
-                        kernel_error(format!(
-                            "Device dispatch sequence call {index} failed: {error}"
-                        ))
-                    } else {
-                        error
-                    }
-                })
-            });
+        *result = launch(calls);
         pending
+    }
+
+    fn during(self, independent: impl FnOnce()) -> Self {
+        if matches!(self.submitted, Some((_, Ok(())))) {
+            // A panicking Host consumer must not strand a healthy stream.
+            // Finish without publication, retaining owners on an unknown fence.
+            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(independent))
+            {
+                if let Err(error) = self.finish(drop) {
+                    eprintln!("Device fence failed while unwinding independent Host work: {error}");
+                }
+                std::panic::resume_unwind(panic);
+            }
+        }
+        self
     }
 
     fn finish<T>(mut self, publish: impl FnOnce(C) -> T) -> Result<T> {
