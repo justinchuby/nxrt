@@ -4697,6 +4697,188 @@ fn ordered_executor_uses_explicit_fallback_for_an_unsplittable_sequence_graph() 
 }
 
 #[test]
+fn ordered_session_uses_compiled_host_offers_after_whole_provider_declines() {
+    use std::sync::atomic::AtomicBool;
+
+    use nxrt_ep_api::{
+        GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, HostRegionSearch,
+        TensorBodyOutputStorage, TensorBodyRequest,
+    };
+
+    struct SubsetCompiler {
+        native: nxrt_executor::NativeGraphCompiler,
+        op: &'static str,
+        compiled: Arc<AtomicUsize>,
+        fail_compile: Arc<AtomicBool>,
+    }
+
+    impl GraphKernelCompiler for SubsetCompiler {
+        fn claim_graph(&self, _: &Graph, _: &dyn ExecutionProvider) -> EpResult<Vec<NodeId>> {
+            Ok(Vec::new())
+        }
+
+        fn claim_host_regions(
+            &self,
+            graph: &Graph,
+            leaf: &dyn ExecutionProvider,
+            retained: &[&[NodeId]],
+            storage: TensorBodyOutputStorage,
+            scope: GraphKernelScope,
+            search: HostRegionSearch,
+        ) -> EpResult<Vec<SourceRegionClaim>> {
+            let blocked: Vec<_> = graph
+                .nodes()
+                .iter()
+                .filter(|(id, node)| {
+                    node.op_type != self.op && !retained.iter().any(|region| region.contains(id))
+                })
+                .map(|(id, _)| [id])
+                .collect();
+            let retained: Vec<_> = retained
+                .iter()
+                .copied()
+                .chain(blocked.iter().map(|one| one.as_slice()))
+                .collect();
+            self.native
+                .claim_host_regions(graph, leaf, &retained, storage, scope, search)
+        }
+
+        fn compile_host_region(
+            &self,
+            request: TensorBodyRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+            context: &nxrt_ir::graph_rewrite::PassContext,
+        ) -> EpResult<Box<dyn Kernel>> {
+            assert!(
+                request
+                    .nodes
+                    .iter()
+                    .all(|&id| request.graph.node(id).op_type == self.op)
+            );
+            self.compiled.fetch_add(1, Ordering::SeqCst);
+            if self.fail_compile.load(Ordering::SeqCst) {
+                return Err(nxrt_ep_api::EpError::KernelFailed(
+                    "fixture accepted a region but its compiler failed".into(),
+                ));
+            }
+            self.native.compile_host_region(request, leaf, context)
+        }
+
+        fn compile(
+            &self,
+            request: GraphKernelRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+            shapes: &[Vec<usize>],
+            opset: u64,
+        ) -> EpResult<Box<dyn Kernel>> {
+            self.native.compile(request, leaf, shapes, opset)
+        }
+    }
+
+    let graph = primitive_add_relu_graph();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let compiles = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+    let fail_compile = Arc::new(AtomicBool::new(false));
+    let provider = |op, count: &Arc<AtomicUsize>| {
+        Arc::new(
+            CpuExecutionProvider::initialized_with_resources(Default::default())
+                .unwrap()
+                .with_host_region_compiler(Arc::new(SubsetCompiler {
+                    native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                    op,
+                    compiled: count.clone(),
+                    fail_compile: if op == "Relu" {
+                        fail_compile.clone()
+                    } else {
+                        Arc::new(AtomicBool::new(false))
+                    },
+                })),
+        )
+    };
+    let order = crate::ExecutionProviderOrder::new(provider("Add", &compiles[0]))
+        .then(provider("Relu", &compiles[1]));
+    let build = |hetero_enabled| {
+        crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            order.clone(),
+            false,
+            hetero_enabled,
+            None,
+            None,
+            &limits,
+        )
+    };
+    assert!(matches!(
+        build(false),
+        Err(SessionError::OrderedProviderDeclined { .. })
+    ));
+    let whole = crate::session_build::build_ordered_with_mode(
+        graph.clone(),
+        weights.clone(),
+        order
+            .clone()
+            .then(crate::session_build::auto_detect_cpu_ep().unwrap()),
+        false,
+        true,
+        None,
+        None,
+        &limits,
+    )
+    .unwrap();
+    assert!(matches!(
+        whole,
+        crate::session_plan::SessionPlan::Selected(_)
+    ));
+    assert!(
+        compiles
+            .iter()
+            .all(|count| count.load(Ordering::SeqCst) == 0)
+    );
+    let mut plan = build(true).unwrap();
+    let crate::session_plan::SessionPlan::Mixed { execution, .. } = &plan else {
+        panic!("ordered Host offers should form a complete compiled mix");
+    };
+    assert_eq!(execution.plan.partitions.len(), 2);
+    for (index, partition) in execution.plan.partitions.iter().enumerate() {
+        assert_eq!(partition.ep, EpId(index as u32));
+        assert!(matches!(
+            partition.execution,
+            PartitionExecution::CompiledHost(_)
+        ));
+    }
+    assert!(
+        compiles
+            .iter()
+            .all(|count| count.load(Ordering::SeqCst) == 1)
+    );
+    let x = Tensor::from_f32(&[4], &[-5., 4., -12., 30.]).unwrap();
+    assert_eq!(
+        plan.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [0., 1., 0., 10.]
+    );
+    fail_compile.store(true, Ordering::SeqCst);
+    let error = build(true)
+        .err()
+        .expect("an accepted Compile failure is terminal");
+    assert!(
+        error
+            .to_string()
+            .contains("fixture accepted a region but its compiler failed")
+    );
+    assert!(
+        compiles
+            .iter()
+            .all(|count| count.load(Ordering::SeqCst) == 2)
+    );
+    assert_eq!(
+        plan.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [0., 1., 0., 10.]
+    );
+}
+
+#[test]
 fn ordered_executor_splits_across_explicit_providers_and_cpu_only_when_enabled() {
     use crate::ExecutionProviderOrder;
 
