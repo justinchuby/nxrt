@@ -159,6 +159,27 @@ pub struct EncoderLayerDefinition {
 }
 
 #[derive(Clone, Debug)]
+pub enum EncoderLayer {
+    Attention(Box<EncoderLayerDefinition>),
+    Fourier(Box<FourierEncoderLayer>),
+}
+
+impl From<EncoderLayerDefinition> for EncoderLayer {
+    fn from(layer: EncoderLayerDefinition) -> Self {
+        Self::Attention(Box::new(layer))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FourierEncoderLayer {
+    pub mix_norm: NormSpec,
+    pub up: LinearWeights,
+    pub down: LinearWeights,
+    pub activation: Activation,
+    pub output_norm: NormSpec,
+}
+
+#[derive(Clone, Debug)]
 pub struct PerLayerEmbedInput {
     pub model_proj: LinearWeights,
     pub proj_norm: NormSpec,
@@ -315,7 +336,7 @@ pub struct EncoderDefinition {
     pub embedding_norm: Option<NormSpec>,
     pub norm_placement: EncoderNormPlacement,
     pub per_layer_input: Option<PerLayerEmbedInput>,
-    pub layers: Vec<EncoderLayerDefinition>,
+    pub layers: Vec<EncoderLayer>,
     pub final_norm: Option<NormSpec>,
     pub head: EncoderHead,
     pub pooling: EncoderPooling,
@@ -456,6 +477,37 @@ impl NonCausalEncoder {
         let x = self.make_linear(&transform.dense)?.forward(op, x)?;
         let x = transform.activation.forward(op, x)?;
         self.apply_norm(op, &transform.norm, x)
+    }
+
+    fn fourier_layer(
+        &self,
+        op: &mut OpBuilder<'_>,
+        layer: &FourierEncoderLayer,
+        x: &Value,
+    ) -> Result<Value> {
+        let complex = op.onnx("Unsqueeze", &[x.into(), Input::Ints(&[-1])], &[])?;
+        let hidden_freq = op.onnx(
+            "DFT",
+            &[(&complex).into(), Input::Missing, Input::I64(2)],
+            &[],
+        )?;
+        let mixed = op.onnx(
+            "DFT",
+            &[(&hidden_freq).into(), Input::Missing, Input::I64(1)],
+            &[],
+        )?;
+        let real = op.onnx(
+            "Gather",
+            &[(&mixed).into(), Input::I64(0)],
+            &[("axis", Attribute::Int(-1))],
+        )?;
+        let residual = op.add(x, &real)?;
+        let x = self.apply_norm(op, &layer.mix_norm, residual)?;
+        let up = self.make_linear(&layer.up)?.forward(op, x.clone())?;
+        let activated = layer.activation.forward(op, up)?;
+        let down = self.make_linear(&layer.down)?.forward(op, activated)?;
+        let residual = op.add(&x, &down)?;
+        self.apply_norm(op, &layer.output_norm, residual)
     }
 
     fn masked_language_logits(
@@ -849,6 +901,10 @@ impl NonCausalEncoder {
 
         for (i, layer) in self.def.layers.iter().enumerate() {
             x = graph.ops().with_scope(format!("encoder/layers/{i}"), |lscope| {
+                let layer = match layer {
+                    EncoderLayer::Attention(layer) => layer,
+                    EncoderLayer::Fourier(layer) => return self.fourier_layer(lscope, layer, &x),
+                };
                 // 1. Attention sublayer
                 let residual_attn = x.clone();
                 let attn_in = match self.def.norm_placement {

@@ -1,6 +1,6 @@
 use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
-    absolute::{AbsoluteEncoder, LayerRoles, hidden_states_head},
+    absolute::{AbsoluteEncoder, LayerLayout, LayerRoles, hidden_states_head},
     checkpoint_head,
     classification::{ClassifierRoles, span_prediction, task_labels, token_classifier},
     masked_lm::MaskedLmRoles,
@@ -139,7 +139,6 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
             hidden,
             intermediate: config.hidden_dim,
             layers: config.n_layers,
-            heads: config.n_heads,
             vocab,
             positions: config.max_position_embeddings,
             context: config.max_position_embeddings,
@@ -151,16 +150,19 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
             .definition(
                 source,
                 dtype,
-                &LayerRoles {
-                    root: "transformer.layer",
-                    query: "attention.q_lin",
-                    key: "attention.k_lin",
-                    value: "attention.v_lin",
-                    attention_output: "attention.out_lin",
-                    attention_norm: "sa_layer_norm",
-                    ffn_up: "ffn.lin1",
-                    ffn_down: "ffn.lin2",
-                    ffn_norm: "output_layer_norm",
+                LayerLayout::Attention {
+                    heads: config.n_heads,
+                    roles: &LayerRoles {
+                        root: "transformer.layer",
+                        query: "attention.q_lin",
+                        key: "attention.k_lin",
+                        value: "attention.v_lin",
+                        attention_output: "attention.out_lin",
+                        attention_norm: "sa_layer_norm",
+                        ffn_up: "ffn.lin1",
+                        ffn_down: "ffn.lin2",
+                        ffn_norm: "output_layer_norm",
+                    },
                 },
                 |roles, _, embedding| {
                     if task == EncoderTask::MaskedLanguage {
