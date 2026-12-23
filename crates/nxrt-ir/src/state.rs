@@ -4,6 +4,7 @@
 use crate::{Attribute, DataType, Dim, Graph, Node, NodeId, TypeProto, ValueId, onnx::type_proto};
 use std::collections::{HashMap, HashSet};
 mod plan;
+mod projection;
 mod recognize;
 pub use plan::{Binding, KvPlan};
 pub use recognize::{KvFeedback, recognize_kv};

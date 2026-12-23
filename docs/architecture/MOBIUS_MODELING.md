@@ -453,11 +453,12 @@ The shared dense decoder now has four explicit optional typed normalization slot
 ## Sharing a package across execution profiles
 
 Resolve the semantic variant first. A portable graph and its experimental
-state graph can point at one external range. They still require independent
+state graph can share the same external ranges. They still require independent
 graph validation. The [state operators](STATE_OPERATORS.md) example tests
 handoff after dropping the producer and reopening the two variants from a
-single package. The loader test checks the same backing ID, offset, length
-and dtype. A provider can still make its own packed copy.
+single package. The loader test runs two steps with a value projection and
+an output bias. It checks identical backing IDs, offsets, lengths and dtypes
+for each parameter across variants after deleting the original checkpoint. A provider can still make its own packed copy.
 
 Applications may serialize an array of `onnx_model_package::PreparedArtifact`
 as `executor_info.nxrt.prepared_v1`. Use `ModelPackage::select_index` and

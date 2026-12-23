@@ -850,6 +850,36 @@ impl GraphBuilder {
         })))
     }
 
+    /// Declare a Boolean visibility input [B, 1, U, L] for this exact read.
+    /// For a successor L includes the appended rows. The caller supplies
+    /// visibility, including the past offset for a causal chunk.
+    pub fn kv_visibility_input(
+        &mut self,
+        name: &str,
+        query: &Value,
+        state: &KvCache,
+    ) -> Result<Value> {
+        let state = state.declared()?;
+        self.check_edge(&state.edge)?;
+        let key = &state.edge.values[0];
+        let op = self.ops();
+        op.validate_kv_query(query, key)?;
+        let q = rank4(&op, query, "KV query")?;
+        let k = rank4(&op, key, "KV key")?;
+        self.inferred_input(
+            name,
+            TypeInfo::new(
+                DataType::Bool,
+                vec![
+                    q.shape[0].clone(),
+                    nxrt_shape_inference::DimExpr::constant(1),
+                    q.shape[2].clone(),
+                    k.shape[2].clone(),
+                ],
+            ),
+        )
+    }
+
     pub fn kv_output(&mut self, input: &KvCache, next: &KvCache) -> Result<()> {
         self.bind(&input.declared()?.edge, &next.declared()?.edge)
     }

@@ -6,6 +6,7 @@ use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{num::NonZeroU64, sync::Arc};
 
 mod conformance;
+mod projection;
 mod versions;
 
 fn builder() -> GraphBuilder {

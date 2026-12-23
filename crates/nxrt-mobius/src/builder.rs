@@ -269,6 +269,17 @@ impl GraphBuilder {
         self.graph.add_input(v.id);
         Ok(v)
     }
+    /// Bind an input whose shape is derived from existing graph-local facts.
+    /// Lower compound dimensions together with their producers at finish.
+    pub(crate) fn inferred_input(&mut self, name: &str, facts: TypeInfo) -> Result<Value> {
+        self.vacant(name)?;
+        let id = self.graph.create_named_value(name, facts.dtype, vec![]);
+        self.graph.mark_value_shape_unknown(id);
+        self.names.insert(name.into());
+        self.facts.insert(id, NodeIo::typed(facts));
+        self.graph.add_input(id);
+        Ok(self.handle(id))
+    }
     pub fn output(&mut self, name: &str, value: &Value) -> Result<()> {
         let id = self.check(value)?;
         self.vacant(name)?;

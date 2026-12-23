@@ -87,11 +87,51 @@ may consume a version. Concrete shapes must agree with all declared symbols.
 |`KVAttention(Q,S,mask?) → Y`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional contiguous host Boolean [B,1,U,L] with at least one visible key per row. Y [B,Hq,U,Dv].|Attention on complete K,V, default scaling and precision, is_causal=0|
 |`KVExport(S') → K',V'`|Lossless projection of the successor. Public and internal tensor readers retain their SSA values.|Use both Concat results|
 
-Q, step K/V and optional mask are graph inputs in this initial profile. Positive
-batch, head counts, widths and query length are required. Internal projections,
-indexed overwrites, causal offsets, quantized caches, recurrent tuples, windows
-and RNG have their own semantics. Keep using their standard tensor paths.
+Batch, head counts, widths and query length must be positive. Past K/V
+and optional masks are public inputs. Indexed overwrites, quantized caches,
+recurrent tuples, windows and RNG retain their standard tensor paths.
 See [Mobius modeling](MOBIUS_MODELING.md) for the broader authoring API.
+
+### Attention inside a model
+
+Q, step K and step V may each come from a public tensor or a proven internal
+projection. In the latter case, the model can accept hidden vectors and
+retain its original external weight mappings.
+
+```text
+hidden [B,T,I] ─── Gemm-29 ─── optional Add ─── [B,T,H*D]
+                         immutable weights             │
+                                          Reshape [0,0,H,D]
+                                                       │
+                                        Transpose [0,2,1,3]
+                                                       │
+                                           Q, K or V [B,H,T,D]
+```
+
+The source of each projection is a rank-three FP32 input with fixed feature
+width. The recognizer checks both stored matrix orientations, an optional
+vector bias, the immutable split vector, axis order and symbolic identity.
+Batch and row count therefore come from the actual hidden input. The
+runtime can reject an oversized append before running Gemm. A change to
+the permutation or an overridable split vector invalidates the proof even
+if the graph retains the original shape annotations. The standard path
+remains available on recognition miss. An explicit graph must pass admission.
+
+```rust
+let next = g.ops().kv_append(&past, &k, &v)?;
+let mask = g.kv_visibility_input("visible", &q, &next)?;
+let y = g.ops().kv_attention(&q, &next, Some(&mask))?;
+g.output("context", &y)?;
+g.kv_output(&past, &next)?;
+```
+
+The mask input inherits its length from the selected version. For example,
+after appending T rows to P cached rows, the mask ends in P+T. For causal
+self-attention supply true at key j when j ≤ P+i for query i. The
+[executable example](../../crates/nxrt-mobius/src/state/tests/projection.rs)
+uses two batches, multiple query heads and different K/V widths. The page
+adapter only claims closed regions with direct row inputs. An enclosing
+model must execute its projections.
 
 ## Stochastic workloads
 

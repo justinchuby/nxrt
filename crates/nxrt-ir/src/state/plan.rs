@@ -10,10 +10,22 @@ pub struct KvPlan {
 
 #[derive(Debug)]
 struct Port {
-    name: String,
-    dtype: DataType,
     shape: [Dim; 4],
-    input: bool,
+    source: Source,
+}
+
+#[derive(Debug)]
+enum Source {
+    Feed(String, DataType),
+    Projected(projection::Projection),
+    Produced,
+}
+
+#[derive(Clone, Copy)]
+enum Role {
+    Input,
+    Row,
+    Output,
 }
 
 /// A borrowed tensor binding. Only a Boolean visibility mask needs host data.
@@ -41,47 +53,43 @@ impl KvPlan {
                 return Err(error(format!("ambiguous graph input {name:?}")));
             }
         }
-        let mut add = |id: ValueId, dtype: DataType, input: bool| -> Result<(), String> {
+        let mut add = |id: ValueId, dtype: DataType, role: Role| -> Result<(), String> {
             let v = g
                 .try_value(id)
                 .ok_or_else(|| error(format!("unknown KV operand {id:?}")))?;
-            if v.tensor_dtype() != Some(dtype)
-                || input != v.is_graph_input()
-                || g.is_initializer(id)
-            {
+            if v.tensor_dtype() != Some(dtype) || g.is_initializer(id) {
                 return Err(error(format!(
-                    "{id:?} expected a {dtype:?} {} tensor",
-                    if input { "caller-supplied" } else { "produced" }
+                    "{id:?} requires a {dtype:?} tensor with no initializer"
                 )));
             }
             let shape = v
                 .tensor_shape()
                 .and_then(|s| s.as_slice().try_into().ok())
                 .ok_or_else(|| error(format!("{id:?} requires known rank 4")))?;
-            ports.insert(
-                id,
-                Port {
-                    name: v.name.clone().unwrap_or_default(),
-                    shape,
-                    dtype,
-                    input,
-                },
-            );
+            let source = match (role,v.is_graph_input()) {
+                (Role::Input | Role::Row, true) => Source::Feed(v.name.clone().ok_or_else(||error(format!("unnamed operand {id:?}")))?,dtype),
+                (Role::Output,false) => Source::Produced,
+                (Role::Row,false) => Source::Projected(projection::prove(g,id,shape).ok_or_else(||error(format!(
+                    "{id:?} needs a graph input or a proven FP32 Gemm projection with head split and transpose"
+                )))?),
+                _ => return Err(error(format!("{id:?} has the wrong graph boundary for its KV role"))),
+            };
+            ports.insert(id, Port { shape, source });
             Ok(())
         };
         for &op in &ops {
             match op {
                 KvOp::Import { pair, .. } => {
                     for id in pair {
-                        add(id, DataType::Float32, true)?;
+                        add(id, DataType::Float32, Role::Input)?;
                     }
                 }
                 KvOp::Append { step, next, .. } => {
                     for id in step {
-                        add(id, DataType::Float32, true)?;
+                        add(id, DataType::Float32, Role::Row)?;
                     }
                     for id in next {
-                        add(id, DataType::Float32, false)?;
+                        add(id, DataType::Float32, Role::Output)?;
                     }
                 }
                 KvOp::Attention {
@@ -90,11 +98,11 @@ impl KvPlan {
                     output,
                     ..
                 } => {
-                    add(query, DataType::Float32, true)?;
+                    add(query, DataType::Float32, Role::Row)?;
                     if let Some(mask) = mask {
-                        add(mask, DataType::Bool, true)?;
+                        add(mask, DataType::Bool, Role::Input)?;
                     }
-                    add(output, DataType::Float32, false)?;
+                    add(output, DataType::Float32, Role::Output)?;
                 }
             }
         }
@@ -120,33 +128,52 @@ impl KvPlan {
         let mut masks = HashMap::new();
         for (&id, p) in &self.ports {
             let mut shape = p.shape.map(Dim::as_static);
-            if bound && p.input {
-                let feed = inputs(&p.name)
-                    .ok_or_else(|| error(format!("missing binding for {:?}", p.name)))?;
-                if feed.dtype != p.dtype || feed.shape.len() != 4 {
+            if bound {
+                let (name, dtype, declared) = match &p.source {
+                    Source::Feed(name, dtype) => (name, *dtype, p.shape.as_slice()),
+                    Source::Projected(proj) => {
+                        (&proj.input, DataType::Float32, proj.shape.as_slice())
+                    }
+                    Source::Produced => {
+                        facts.insert(id, shape);
+                        continue;
+                    }
+                };
+                let feed =
+                    inputs(name).ok_or_else(|| error(format!("missing binding for {name:?}")))?;
+                if feed.dtype != dtype || feed.shape.len() != declared.len() {
                     return Err(error(format!(
-                        "{:?} requires rank-4 {:?}, got {:?} {:?}",
-                        p.name, p.dtype, feed.dtype, feed.shape
+                        "{name:?} requires rank-{} {dtype:?}, got {:?} {:?}",
+                        declared.len(),
+                        feed.dtype,
+                        feed.shape
                     )));
                 }
-                for (i, &extent) in feed.shape.iter().enumerate() {
-                    let matches = match p.shape[i] {
+                for (i, (&dim, &extent)) in declared.iter().zip(feed.shape).enumerate() {
+                    let matches = match dim {
                         Dim::Static(n) => n == extent,
                         Dim::Symbolic(s) => *symbols.entry(s).or_insert(extent) == extent,
                     };
                     if !matches {
                         return Err(error(format!(
-                            "binding {:?} axis {i} violates declared dimension {:?}, got {extent}",
-                            p.name, p.shape[i]
+                            "binding {name:?} axis {i} violates declared dimension {dim:?}, got {extent}"
                         )));
                     }
-                    shape[i] = Some(extent);
                 }
-                if p.dtype == DataType::Bool {
+                // A projection must have exactly the source B and T
+                // symbols and static H and D. Resolve only proven axes.
+                shape = p.shape.map(|dim| match dim {
+                    Dim::Static(n) => Some(n),
+                    Dim::Symbolic(s) => symbols.get(&s).copied(),
+                });
+                if shape.contains(&None) {
+                    return Err(error(format!("unresolved KV geometry from {name:?}")));
+                }
+                if dtype == DataType::Bool {
                     masks.insert(
                         id,
                         feed.mask.ok_or_else(|| {
-                            error(format!("mask {:?} needs readable Boolean data", p.name))
+                            error(format!("mask {name:?} needs readable Boolean data"))
                         })?,
                     );
                 }
