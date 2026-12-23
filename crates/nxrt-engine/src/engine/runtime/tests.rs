@@ -542,9 +542,11 @@ fn disposable_resident_turn_quarantines_an_unknown_fence() -> anyhow::Result<()>
     let error = engine
         .generate(disposable_request(vec![7], false))
         .unwrap_err();
+    let retry = format!("{error:#}");
     assert!(
-        format!("{error:#}").contains("plan is quarantined"),
-        "{error:#}"
+        retry.contains("previous submission has no completion receipt")
+            && retry.contains("Restart the process before retrying"),
+        "{retry}"
     );
     assert!(engine.native_sessions.is_empty());
     assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 0);
