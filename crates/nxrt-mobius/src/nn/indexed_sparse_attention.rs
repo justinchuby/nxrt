@@ -167,9 +167,16 @@ impl Module for IndexedSparseAttention {
 }
 
 impl IndexedSparseAttention {
-    pub(crate) fn all_groups_visible(&self, context: usize) -> bool {
+    /// Complete groups consume the selection budget. The unfinished tail
+    /// is always visible, including when the budget is smaller than one group.
+    pub(crate) fn all_visible_limit(&self) -> usize {
         let group = self.indexer.group_size();
-        context / group <= self.config.token_budget / group
+        let budget = self.config.token_budget;
+        (budget - budget % group).saturating_add(group - 1)
+    }
+
+    pub(crate) fn all_groups_visible(&self, context: usize) -> bool {
+        context <= self.all_visible_limit()
     }
 
     pub(crate) fn fixed_causal_mask(

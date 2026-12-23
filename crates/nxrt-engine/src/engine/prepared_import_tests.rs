@@ -5395,6 +5395,8 @@ fn fixed_capacity_dense_grows_without_replay() -> anyhow::Result<()> {
             Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
         let mut grow = prepared.open_fixed_capacity_host_decoder(nz(4))?;
         let mut full = prepared.open_fixed_capacity_host_decoder(nz(16))?;
+        assert_eq!(grow.capacity_limit(), 16);
+        assert_eq!(full.capacity_limit(), 16);
         drop(prepared);
         assert_eq!(grow.pending_capacity(), None);
         grow.prepare_growth(nz(8))?;
