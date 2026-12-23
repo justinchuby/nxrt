@@ -450,6 +450,36 @@ scoped results. Historical test counts do not transfer to later code.
 
 The shared dense decoder now has four explicit optional typed normalization slots, so OLMo2 can declare absent pre-norms and real branch post-norms without a second decoder loop. Full-projection Q/K RMS and StableLM per-head centered LayerNorm are separate typed semantics. Original NeoX, StableLM, Qwen2MoE and OLMo2 source frontends have scoped Native/NumPy/HF evidence; [Engine acceptance](../validation/2026-12-06-dense-engine/) additionally executes their original sources through preparation, canonical metadata validation and Native lifecycle with explicit test tokenizers. These authored F32 cases do not establish full checkpoints, production tokenizers, quantized-family or GPU parity.
 
+## Authoring native KV
+
+A model that appends rows and reads a full history can name its dependency
+directly. In this [example](../../crates/nxrt-mobius/examples/state_kv.rs),
+`q`, `k` and `v` are ordinary rank-four FP32 graph values.
+
+```rust
+let past = g.kv_state_input("history")?;
+let next = past.append(&mut g.ops(), &k, &v)?;
+let y = next.attention(&mut g.ops(), &q, None)?;
+g.output("context", &y)?;
+g.kv_state_output("next", &next)?;
+let graph = g.finish()?;
+```
+
+`KvState` is an immutable SSA handle scoped to one builder. Cloning it
+keeps the same identity. Append twice to `past` for siblings, or append
+to `next` for a chain. A read of `past` never sees either write. For
+cross-attention, read the input directly and return only the context.
+A Boolean visibility mask can be supplied as a graph input. Use
+`finish_component()` when retaining parameter bindings. Neither finish
+path invents a state group, selects a successor or allocates a cache.
+
+The graph uses `opaque(pkg.nxrt.state, KVCache)` at its boundary. Both
+finish paths validate all state operations together. Binding a concrete
+history and checking its capacity are runtime responsibilities. Indexed
+updates and specialized model paths that require explicit K,V operands
+continue to use tensor graphs. The example derives its ordinary ONNX
+reference with `lower_kv` and retains only one authored forward.
+
 ## Sharing a package across execution profiles
 
 Use `finish_component()` for current portable builders. For a native

@@ -1,5 +1,8 @@
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 //! Value-oriented modeling, with task-only named ports and source parameters.
+mod kv_state;
+pub use kv_state::KvState;
+
 use crate::{
     MobiusError, Result,
     component::TensorBinding,
@@ -460,6 +463,9 @@ impl GraphBuilder {
                 "constructed graph is invalid: {e:?}; correct the task ports or operator contracts"
             ))
         })?;
+        if self.graph.opset_import(nxrt_ir::state::DOMAIN).is_some() {
+            nxrt_ir::state::validate_kv_schema(&self.graph).map_err(invalid)?;
+        }
         Ok(self.graph)
     }
 }
@@ -1061,6 +1067,12 @@ impl OpBuilder<'_> {
         attributes: &[(&str, Attribute)],
         omit_first: bool,
     ) -> Result<Vec<Value>> {
+        if operator.domain == nxrt_ir::state::DOMAIN {
+            return Err(invalid(format!(
+                "{}::{} requires typed state edges, use KvState methods",
+                operator.domain, operator.name
+            )));
+        }
         if matches!(operator.domain, "" | AI_ONNX_DOMAIN) {
             if operator.version != ONNX_OPSET {
                 return Err(invalid(format!(

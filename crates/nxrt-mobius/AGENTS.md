@@ -21,4 +21,4 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## KV storage boundary
 
-Emit a single logical Float32 K/V graph for each native decoder topology. Declare key and value roles, shapes, update modes and bounds, including local windows. Keep physical cache choices, scaling and storage casts out of builders. Preserve explicitly authored external ONNX types.
+Use KvState and opaque graph ports for native full-history FP32 append and read. Declare tensor roles and shapes for explicit tensor contracts such as indexed banks. Keep request capacity and publication out of native graph values. Keep physical cache choices, scaling and storage casts out of builders. Preserve explicitly authored external ONNX types.
