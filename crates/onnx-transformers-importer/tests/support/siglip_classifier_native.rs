@@ -147,6 +147,14 @@ fn reference(w: &Weights, pixels: &[f32]) -> Vec<f32> {
 }
 
 pub(super) fn reference_probe(w: &Weights, tokens: &[Vec<f32>]) -> Vec<f32> {
+    reference_probe_with_mask(w, tokens, &vec![1; tokens.len()])
+}
+
+pub(super) fn reference_probe_with_mask(
+    w: &Weights,
+    tokens: &[Vec<f32>],
+    keep: &[i64],
+) -> Vec<f32> {
     let matrix = &w["vision_model.head.attention.in_proj_weight"].values;
     let bias = &w["vision_model.head.attention.in_proj_bias"].values;
     let projection = |x: &[f32], block: usize| {
@@ -172,7 +180,11 @@ pub(super) fn reference_probe(w: &Weights, tokens: &[Vec<f32>]) -> Vec<f32> {
         let span = start..start + width;
         let scores: Vec<_> = keys
             .iter()
-            .map(|key| {
+            .zip(keep)
+            .map(|(key, &keep)| {
+                if keep == 0 {
+                    return f32::NEG_INFINITY;
+                }
                 span.clone().map(|lane| q[lane] * key[lane]).sum::<f32>() / (width as f32).sqrt()
             })
             .collect();

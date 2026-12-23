@@ -4,7 +4,7 @@ pub(crate) mod bert;
 pub(crate) mod bert_generation;
 mod classification;
 pub(crate) mod clip_text;
-mod contrastive_text;
+pub(crate) mod contrastive_stack;
 pub(crate) mod convbert;
 pub(crate) mod deberta;
 pub(crate) mod distilbert;

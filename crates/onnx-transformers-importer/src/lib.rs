@@ -74,6 +74,7 @@ pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint
 pub use vision::clip_vision::{ImportedClipVision, import_clip_vision_checkpoint};
 pub use vision::qwen2_vl_tower::{ImportedQwen2VlTower, import_qwen2_vl_tower_checkpoint};
 pub use vision::siglip_vision::{ImportedSiglipVision, import_siglip_vision_checkpoint};
+pub use vision::siglip2_vision::{ImportedSiglip2Vision, import_siglip2_vision_checkpoint};
 pub use vision::{
     ImageFeatureLayout, ImportedImageClassifier, ImportedImageFeatures,
     import_image_classification_checkpoint, import_image_feature_checkpoint,
