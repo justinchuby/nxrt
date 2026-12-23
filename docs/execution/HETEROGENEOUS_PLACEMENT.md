@@ -186,7 +186,10 @@ priority cover does not trigger work queries for lower-priority alternatives.
 Unpinned Host graphs can also use this comparison when explicit placement
 supplies a cost model and requests `optimization=none`. The complete cover
 must have a calibrated estimate, not just a lower bound; otherwise the
-existing planner remains in charge.
+existing planner remains in charge. For a graph with private control-flow bodies,
+the comparison requires an exact whole offer from every eligible owner instead
+of independent node offers. It compares the declared whole programs without cuts
+or transfers, even when mixed placement is disabled.
 Assignments with EPContext cache or export configuration keep their existing
 placement and export path.
 Compiled EPContext artifacts are restored on the primary and do not participate

@@ -4217,7 +4217,7 @@ fn fixed_host_assignments_keep_control_flow_private() {
 }
 
 #[test]
-fn controlled_host_competition_does_not_query_control_flow_without_a_fixed_owner() {
+fn controlled_host_competition_skips_implicit_or_split_private_body_comparisons() {
     let graph = fixed_private_if_graph();
     let candidate = || {
         let mut provider = AcceleratorEp::new(vec![]);
@@ -4231,18 +4231,21 @@ fn controlled_host_competition_does_not_query_control_flow_without_a_fixed_owner
     let split = PlacementControl::new()
         .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(0))
         .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(1));
-    for control in [PlacementControl::new(), split] {
-        let Err(error) = crate::InferenceSession::builder()
+    for (control, compare) in [(PlacementControl::new(), false), (split, true)] {
+        let builder = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights())
             .execution_providers(
                 crate::ExecutionProviderOrder::new(first.clone()).then(second.clone()),
             )
             .option("optimization", "none")
-            .placement_control(control)
-            .placement_cost_model(PlacementCostModel::new())
-            .build()
-        else {
-            panic!("without a fixed owner the legacy planner must still reject unsupported leaves");
+            .placement_control(control);
+        let builder = if compare {
+            builder.placement_cost_model(PlacementCostModel::new())
+        } else {
+            builder
+        };
+        let Err(error) = builder.build() else {
+            panic!("implicit and split comparisons must still reject unsupported leaves");
         };
         assert!(matches!(error, SessionError::UnsupportedOp { .. }));
     }
@@ -4371,6 +4374,94 @@ fn private_control_flow_resource_admission_compares_only_exact_whole_offers() {
     ));
     assert_eq!(denied.host_work_queries.load(Ordering::Relaxed), 1);
     assert!(denied.compiled_host_claims.lock().unwrap().is_empty());
+}
+
+#[test]
+fn controlled_host_placement_prices_only_complete_private_body_programs() {
+    let graph = fixed_private_if_graph();
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let members: Vec<_> = view.nodes().collect();
+    let whole = SourceRegionClaim::from_membership(&view, &members, |_| true);
+    let partial = SourceRegionClaim::from_membership(&view, &members[..1], |n| n == members[0]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let mut profile = DeviceProfile::new("calibrated Host");
+    profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+    let hardware = EpHardwareProfile::from_device_profile(profile)
+        .with_dispatch_overhead(Duration::from_micros(7));
+
+    for (second_is_whole, first_bytes, second_bytes, winner) in [
+        (true, Some(100), Some(20), Some((EpId(1), 27))),
+        (true, Some(10), Some(20), Some((EpId(0), 17))),
+        (true, Some(100), None, Some((EpId(0), 107))),
+        (false, Some(100), Some(20), None),
+        (true, None, Some(20), None),
+    ] {
+        let provider = |offer, bytes: Option<u64>| {
+            let mut provider = AcceleratorEp::new(vec![]);
+            provider.device = DeviceId::cpu();
+            provider.host_model_paths = Some(ModelPathLog::default());
+            provider.host_offers = Some(vec![offer]);
+            provider.host_required_work = bytes.map(|bytes| {
+                Arc::from([KernelStructure::from_bytes(bytes)
+                    .with_flops(0)
+                    .with_launch_count(0)])
+            });
+            Arc::new(provider)
+        };
+        let first = provider(whole.clone(), first_bytes);
+        let second = provider(
+            if second_is_whole {
+                whole.clone()
+            } else {
+                partial.clone()
+            },
+            second_bytes,
+        );
+        let planner = PlacementPlanner::new(vec![
+            EpCandidate::new(EpId(0), first.clone(), hardware.clone()),
+            EpCandidate::new(EpId(1), second.clone(), hardware.clone()),
+        ]);
+        let plan = planner.plan_for_session(
+            &graph,
+            Some(&weights),
+            &limits,
+            Some(crate::placement::DeclaredHostPlanning {
+                model_path: None,
+                preparation: crate::PreparationOptions::DISABLED,
+                weights: &weights,
+                compare_unpinned_covers: true,
+            }),
+        );
+        if let Some((ep, micros)) = winner {
+            let plan = plan.expect("comparable closed programs do not need source leaf kernels");
+            let [region] = plan.heterogeneous.partitions.as_slice() else {
+                panic!("private control-flow bodies belong to one region");
+            };
+            assert_eq!(region.ep, ep);
+            assert!(matches!(
+                region.execution,
+                PartitionExecution::CompiledHost(_)
+            ));
+            assert!(plan.heterogeneous.transfers.is_empty());
+            assert_eq!(
+                plan.total_estimated_time,
+                Some(Duration::from_micros(micros))
+            );
+            assert_eq!(first.host_work_queries.load(Ordering::Relaxed), 1);
+            assert_eq!(second.host_work_queries.load(Ordering::Relaxed), 1);
+        } else {
+            assert!(matches!(plan, Err(SessionError::UnsupportedOp { .. })));
+            assert_eq!(
+                first.host_work_queries.load(Ordering::Relaxed),
+                usize::from(second_is_whole)
+            );
+            assert_eq!(second.host_work_queries.load(Ordering::Relaxed), 0);
+        }
+        assert!(first.compiled_host_claims.lock().unwrap().is_empty());
+        assert!(second.compiled_host_claims.lock().unwrap().is_empty());
+    }
 }
 
 #[test]
