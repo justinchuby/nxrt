@@ -199,7 +199,12 @@ not the order in which the claimed nodes encounter their inputs and outputs.
 Source-region discovery uses the same geometry, ownership, and boundary proof
 without calling Compile. Given already retained source regions, the provider
 can offer complete strict Device claims for the remaining closed components
-in the original graph's IDs. These offers still need a runner that can borrow
+in the original graph's IDs. `strict_device_region_offers` binds each offer to
+that provider, its verified graph projection, and the original initializer
+resolver. Compiling a selected offer validates that same complete region
+again and never substitutes another offer or provider. The resulting kernel
+supports the existing resident invocation path; ordinary mixed sessions still
+need a runner that can borrow
 the caller's Device buffers and stream before they can execute in a mixed
 session.
 Referenced provider-owned initializers stay in the Compile projection, not in
