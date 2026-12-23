@@ -77,6 +77,7 @@ struct AcceleratorEp {
     exclusive_host: bool,
     compiled_host_claims: Mutex<Vec<SourceRegionClaim>>,
     compiled_host_folding_only: Mutex<Vec<bool>>,
+    compiled_host_required_only: Mutex<Vec<bool>>,
     return_host_artifact: bool,
     graph_claims: Vec<&'static str>,
     claim_only: Vec<&'static str>,
@@ -110,6 +111,7 @@ impl AcceleratorEp {
             exclusive_host: false,
             compiled_host_claims: Mutex::default(),
             compiled_host_folding_only: Mutex::default(),
+            compiled_host_required_only: Mutex::default(),
             return_host_artifact: false,
             graph_claims: Vec::new(),
             claim_only: Vec::new(),
@@ -393,6 +395,10 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
             .lock()
             .unwrap()
             .push(context.folding_only());
+        self.compiled_host_required_only
+            .lock()
+            .unwrap()
+            .push(context.required_only());
         self.host_model_paths
             .as_ref()
             .unwrap()
@@ -3587,6 +3593,9 @@ fn session_builder_executes_a_compiled_host_cover_with_caller_policy_and_metadat
     let mut add = AcceleratorEp::new(vec!["Add"]);
     add.device = DeviceId::cpu();
     add.host_model_paths = Some(ModelPathLog::default());
+    add.host_lowered_work = Some(Arc::from([KernelStructure::from_bytes(8)
+        .with_flops(0)
+        .with_launch_count(0)]));
     add.return_host_artifact = true;
     let add = Arc::new(add);
     let cpu = crate::session_build::auto_detect_cpu_ep().unwrap();
@@ -3606,6 +3615,10 @@ fn session_builder_executes_a_compiled_host_cover_with_caller_policy_and_metadat
         },
     };
     let mut model = PlacementCostModel::new();
+    let mut profile = DeviceProfile::new("compiled Host fixture");
+    profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+    profile.compute_throughput.set(DataType::Float32, 1.0e6);
+    model.set_device_profile(DeviceKey::cpu(), profile);
     model.set_transfer_profile(
         DeviceKey::cpu(),
         DeviceKey::cpu(),
@@ -3627,10 +3640,16 @@ fn session_builder_executes_a_compiled_host_cover_with_caller_policy_and_metadat
                     .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(1)),
             )
     };
-    let Err(error) = builder().build() else {
-        panic!("modeled Host work must reject optional rewrites");
+    let Err(error) = builder()
+        .runtime_policy(crate::SessionRuntimePolicy::default().with_require_cuda(true))
+        .build()
+    else {
+        panic!("compiled Host placement must reject a strict CUDA policy");
     };
-    assert!(error.to_string().contains("optimization=none"), "{error}");
+    assert!(
+        error.to_string().contains("disable require_cuda"),
+        "{error}"
+    );
     assert!(
         add.host_model_paths
             .as_ref()
@@ -3655,36 +3674,106 @@ fn session_builder_executes_a_compiled_host_cover_with_caller_policy_and_metadat
         assert!(add.compiled_host_claims.lock().unwrap().is_empty());
     }
 
-    let result = builder().option("optimization", "none").build();
     if !crate::session_build::hetero_placement_env_enabled(true) {
-        let Err(error) = result else {
+        let Err(error) = builder().build() else {
             panic!("disabled mixed placement must not split");
         };
         assert!(error.to_string().contains("NXRT_HETERO=0"), "{error}");
         assert!(add.compiled_host_claims.lock().unwrap().is_empty());
         return;
     }
-    let mut session = result.unwrap();
-    let plan = session.heterogeneous_plan().unwrap();
-    assert_eq!(plan.node_placement[&nodes[0]], EpId(0));
-    assert_eq!(plan.node_placement[&nodes[1]], EpId(1));
-    assert!(session.placement_plan().is_none());
-    assert_eq!(
-        session.model_metadata().producer_name,
-        "compiled host builder fixture"
-    );
-    let cost = session.lowered_cover_cost().unwrap();
-    assert_eq!(cost.regions.len(), 2);
-    assert_eq!(
-        cost.transfers,
-        [Some(PlacementCost::estimate(Duration::from_micros(21), 16))]
-    );
     let x = Tensor::from_f32(&[4], &[2., 2., -15., 25.]).unwrap();
+    for level in ["none", "basic", "all"] {
+        let mut session = builder().option("optimization", level).build().unwrap();
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.node_placement[&nodes[0]], EpId(0));
+        assert_eq!(plan.node_placement[&nodes[1]], EpId(1));
+        assert!(session.placement_plan().is_none());
+        assert_eq!(
+            session.model_metadata().producer_name,
+            "compiled host builder fixture"
+        );
+        let cost = session.lowered_cover_cost().unwrap();
+        assert_eq!(cost.regions.len(), 2);
+        assert!(
+            cost.regions
+                .iter()
+                .all(|cost| cost.is_some() == (level == "none"))
+        );
+        assert_eq!(
+            cost.transfers,
+            [Some(PlacementCost::estimate(Duration::from_micros(21), 16))]
+        );
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [3., 0., 0., 5.]
+        );
+    }
     assert_eq!(
-        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
-        [3., 0., 0., 5.]
+        *add.compiled_host_folding_only.lock().unwrap(),
+        [false, true, false]
     );
-    assert_eq!(add.compiled_host_claims.lock().unwrap().len(), 1);
+    assert_eq!(
+        *add.compiled_host_required_only.lock().unwrap(),
+        [true, false, false]
+    );
+    assert!(
+        add.compiled_host_claims
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|claim| claim.lowered_work.is_some()),
+        "the provider's offer stays intact even when its estimate is not used",
+    );
+}
+
+#[test]
+fn strict_host_cover_conversion_uses_a_complete_cover_not_excluded_leaf_probes() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 11);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let expanded = graph.create_named_value("expanded", DataType::Float32, static_shape([1, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut unsqueeze = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
+    unsqueeze
+        .attributes
+        .insert("axes".into(), nxrt_ir::Attribute::Ints(vec![0]));
+    graph.insert_node(unsqueeze);
+    graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(expanded)], vec![y]));
+
+    let mut excluded = AcceleratorEp::new(Vec::new());
+    excluded.exclusive_host = true;
+    excluded.must_not_probe.push("Unsqueeze");
+    let paths = ModelPathLog::default();
+    excluded.host_model_paths = Some(paths.clone());
+    let cpu = crate::session_build::auto_detect_cpu_ep().unwrap();
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, weights())
+        .execution_providers(crate::ExecutionProviderOrder::new(Arc::new(excluded)).then(cpu))
+        .placement_control(PlacementControl::new().exclude_ep(EpId(0)))
+        .compiled_host_placement(|_| Ok(true))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    let source = session.graph();
+    let converted = source
+        .nodes()
+        .values()
+        .find(|node| node.op_type == "Unsqueeze")
+        .unwrap();
+    assert_eq!(source.effective_opset(converted), Some(29));
+    assert_eq!(converted.inputs().len(), 2);
+    assert!(paths.lock().unwrap().is_empty());
+    assert_eq!(
+        session.heterogeneous_plan().unwrap().partitions[0].ep,
+        EpId(1)
+    );
+    let x = Tensor::from_f32(&[2], &[-1., 3.]).unwrap();
+    let outputs = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(outputs[0].shape, [1, 2]);
+    assert_eq!(outputs[0].to_vec_f32(), [0., 3.]);
 }
 
 #[test]
@@ -4230,6 +4319,7 @@ fn host_cover_search_backtracks_without_splitting_an_unschedulable_offer() {
         candidates,
         offers,
         limits: OnnxLoadLimits::default(),
+        preparation: crate::PreparationOptions::DISABLED,
     };
     let mut admitted = 0;
     let plan = snapshot

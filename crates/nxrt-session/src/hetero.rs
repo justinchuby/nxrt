@@ -252,6 +252,8 @@ pub struct HeterogeneousPlan {
     // The absolute source model path seen during Host capability discovery.
     host_model_path: Option<PathBuf>,
     host_offer_weights: Option<Weak<WeightStore>>,
+    // Keep pricing and compilation on the same rewrite policy.
+    pub(crate) host_preparation: Option<crate::PreparationOptions>,
     shared_host_boundaries: Box<[(EpId, EpId)]>,
 }
 
@@ -1412,6 +1414,7 @@ pub struct HostRegionOffers {
     candidates: Vec<EpCandidate>,
     offers: Vec<HostRegionOffer>,
     limits: OnnxLoadLimits,
+    preparation: crate::PreparationOptions,
 }
 
 struct RankedHostCover {
@@ -1468,7 +1471,7 @@ impl SelectedHostCover {
 
     /// Compile the selected offers once into a reusable Native session.
     /// The caller has already admitted the cover's resources. The compiled
-    /// regions keep their original source ports and use required rewrites only.
+    /// regions keep their original source ports and discovery's rewrite policy.
     /// The session uses the graph's I/O metadata and default runtime settings;
     /// model-container metadata is not part of an offer snapshot.
     /// Use `InferenceSession::run` or `run_host_inputs`. Persistent bindings and
@@ -1549,9 +1552,29 @@ impl HostRegionOffers {
         graph: &Graph,
         weights: Arc<WeightStore>,
         model_path: Option<&Path>,
+        candidates: Vec<EpCandidate>,
+        limits: &OnnxLoadLimits,
+        control: PlacementControl,
+    ) -> Result<Self> {
+        Self::query_for_preparation(
+            graph,
+            weights,
+            model_path,
+            candidates,
+            limits,
+            control,
+            crate::PreparationOptions::DISABLED,
+        )
+    }
+
+    pub(super) fn query_for_preparation(
+        graph: &Graph,
+        weights: Arc<WeightStore>,
+        model_path: Option<&Path>,
         mut candidates: Vec<EpCandidate>,
         limits: &OnnxLoadLimits,
         control: PlacementControl,
+        preparation: crate::PreparationOptions,
     ) -> Result<Self> {
         validate_host_offer_path(model_path)?;
         let providers: Vec<_> = candidates
@@ -1647,7 +1670,9 @@ impl HostRegionOffers {
                 }
             }
             for mut claim in claims {
-                if claim.lowered_work.is_none() {
+                if preparation.level == crate::OptimizationLevel::None
+                    && claim.lowered_work.is_none()
+                {
                     claim.lowered_work = compiler.required_host_work(&source, &claim)?;
                 }
                 offers.push(HostRegionOffer {
@@ -1663,6 +1688,7 @@ impl HostRegionOffers {
             candidates,
             offers,
             limits: *limits,
+            preparation,
         })
     }
 
@@ -1723,8 +1749,9 @@ impl HostRegionOffers {
                 }
                 continue;
             }
-            let candidate =
+            let mut candidate =
                 finalize_host_cover(&self.source, candidate, provider).map_err(context)?;
+            candidate.host_preparation = Some(self.preparation);
             self.consider_cover(&planner, &mut best, candidate)
                 .map_err(context)?;
         }
@@ -1887,9 +1914,11 @@ impl HostRegionOffers {
     }
 
     fn finalize_cover(&self, regions: Vec<Partition>) -> Result<HeterogeneousPlan> {
-        plan_host_cover(Arc::clone(&self.source), regions, |ep| {
+        let mut plan = plan_host_cover(Arc::clone(&self.source), regions, |ep| {
             self.candidate_provider(ep)
-        })
+        })?;
+        plan.host_preparation = Some(self.preparation);
+        Ok(plan)
     }
 
     fn candidate_provider(&self, ep: EpId) -> Option<&Arc<dyn ExecutionProvider>> {
@@ -2551,6 +2580,7 @@ fn plan_selected_regions(
         legalized_graph: retain_source.then_some(planned_graph),
         host_model_path: None,
         host_offer_weights: None,
+        host_preparation: None,
         shared_host_boundaries: Box::default(),
     })
 }
@@ -3775,6 +3805,7 @@ impl HeterogeneousExecutor {
         shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
         legacy_host_fallback: Option<&Arc<dyn ExecutionProvider>>,
     ) -> Result<Self> {
+        let preparation = plan.host_preparation.unwrap_or(preparation);
         let execution_resources = execution_resources
             .as_ref()
             .map(|resources| {

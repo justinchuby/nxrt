@@ -348,8 +348,11 @@ some kernels inspect physical operand counts.
 
 The host validates source structure before placement. Versioned checks run
 after automatic conversion and before folding. An ordered raw candidate may
-decline BF16 TopK-23 while a later candidate can safely upgrade it. An explicit
-strict conversion still runs against the configured order before placement.
+decline BF16 TopK-23 while a later candidate can safely upgrade it. Ordinary
+placement checks explicit strict conversion against the configured order
+before placement. Opt-in compiled Host placement proves provider coverage
+by selecting a complete cover of the converted source instead of probing
+changed nodes individually.
 Export suppresses automatic upgrades even in mixed partitions. The host
 optimization level caps portable passes. Provider-specific compilation,
 required boundary handling and state legalization keep their own contracts.
