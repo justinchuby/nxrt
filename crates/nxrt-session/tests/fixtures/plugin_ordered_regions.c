@@ -78,13 +78,20 @@ static OrtStatus *configured(const void *memory, const char *name,
     return NULL;
 }
 
+// Deliberately permissive. The runtime must still verify the actual body.
+static uint8_t retain_fixture(const uint8_t *data, size_t bytes, uint64_t opset) {
+    return data && bytes && opset == 1 ? 14 : 0;
+}
+
 int32_t nxrt_ep_query_extensions_v1(NxrtEpExtensionsV1 *out, char *error, size_t capacity) {
     if (out->struct_size != sizeof(*out) || out->version != NXRT_EP_EXTENSIONS_VERSION)
         return -1;
     // This image uses immutable ComputeInfos across independent compiles.
     out->probe_device_memory = probe;
     out->create_configured_factory = configured;
-    out->capabilities = NXRT_EP_EXT_CAP_PROBE_DEVICE_MEMORY_V1 |
+    out->retain_model_function = retain_fixture;
+    out->capabilities = NXRT_EP_EXT_CAP_RETAIN_MODEL_FUNCTION_V1 |
+                        NXRT_EP_EXT_CAP_PROBE_DEVICE_MEMORY_V1 |
                         NXRT_EP_EXT_CAP_CREATE_CONFIGURED_FACTORY_V1 |
                         NXRT_EP_EXT_CAP_INDEPENDENT_COMPUTE_INFOS_V1 |
                         NXRT_EP_EXT_CAP_ORDERED_DEVICE_COMPUTE_V1 |

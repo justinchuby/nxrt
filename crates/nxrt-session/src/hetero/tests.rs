@@ -8500,6 +8500,122 @@ fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn strict_device_verifies_retained_functions_before_compiling_a_source_region() {
+    use crate::plugin_interop::PluginOutputDisposition;
+    use nxrt_ir::{dequantize_packed::Format, gguf_functions};
+    let graph = |tamper: bool| {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        g.set_opset_import(gguf_functions::DOMAIN, gguf_functions::VERSION as u64);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([1, 32]));
+        let w = g.create_named_value("packed", DataType::Uint8, static_shape([34]));
+        let y = g.create_named_value("y", DataType::Float32, static_shape([1, 1]));
+        g.add_input(x);
+        g.add_output(y);
+        let mut bytes = vec![0, 0x3c];
+        bytes.extend([2; 32]);
+        g.set_initializer(
+            w,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Uint8,
+                vec![34],
+                bytes,
+            ))),
+        );
+        let f = gguf_functions::packed_mul_mat(Format::Q8_0, 1, 32).unwrap();
+        let mut node = Node::new(NodeId(0), &f.name, vec![Some(x), Some(w)], vec![y]);
+        node.set_domain(&f.domain);
+        node.overload.clone_from(&f.overload);
+        node.version = Some(gguf_functions::VERSION);
+        let id = g.insert_node(node);
+        let mut body = f.clone();
+        if tamper {
+            body.node.last_mut().unwrap().output[0] = "product".into();
+            body.node.push(onnx::NodeProto {
+                op_type: "Identity".into(),
+                input: vec!["product".into()],
+                output: vec!["Y".into()],
+                ..Default::default()
+            });
+        }
+        let mut function =
+            nxrt_loader::build_model_function(&body, Some(12), Arc::from([])).unwrap();
+        function.declaration = f;
+        g.model_functions.insert(function.key(), function);
+        (g, id)
+    };
+    // The base image has the same capability and Compile callbacks but
+    // no retention hook. A loader-verified tag must not grant permission.
+    let (_dir, path) = crate::plugin_provider::domain_tests::device_fixture("no-retention");
+    let (provider, _, stats) = deferred_region_provider(path, "ordered");
+    let (mut source, id) = graph(false);
+    source.refresh_model_function_specializations();
+    assert!(source.node(id).verified_function_specialization().is_some());
+    let error = crate::InferenceSession::builder()
+        .model_graph(source, Default::default())
+        .execution_provider(provider)
+        .build()
+        .err()
+        .expect("missing retention hook");
+    assert!(
+        error
+            .to_string()
+            .contains("verified canonical packed operation"),
+        "{error}"
+    );
+    assert_eq!(stats()[3], 0);
+    for profile in ["ordered", "symbolic"] {
+        let label = format!("retained-projection-{profile}");
+        let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+            &label,
+            "plugin_ordered_regions.c",
+        );
+        let (provider, _, stats) = deferred_region_provider(path, profile);
+        let build = |g| {
+            crate::InferenceSession::builder()
+                .model_graph(g, Default::default())
+                .execution_provider(provider.clone())
+                .build()
+        };
+        let error = build(graph(true).0)
+            .err()
+            .expect("mismatched function body");
+        assert!(
+            error
+                .to_string()
+                .contains("verified canonical packed operation"),
+            "{error}"
+        );
+        assert_eq!(stats()[3], 0);
+        let (g, id) = graph(false);
+        let mut session = build(g).unwrap();
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.partitions.len(), 1);
+        assert_eq!(plan.partitions[0].nodes, [id]);
+        assert!(plan.transfers.is_empty());
+        assert_eq!(session.inputs().len(), 1);
+        let source = provider.resident_program_source(&session).unwrap();
+        assert_eq!(source.initializers().len(), 1);
+        assert_eq!(source.node(id).op_type, gguf_functions::PACKED_MUL_MAT);
+        assert!(!source.node(id).has_runtime_artifact());
+        let invocation = session
+            .prepare_resident_invocation(&[PluginOutputDisposition::Host])
+            .unwrap();
+        assert_eq!(invocation.requires_extents(), profile == "symbolic");
+        let mut lane = session.execution_lane();
+        for value in [1., -2.] {
+            let x = Tensor::from_f32(&[1, 32], &[value; 32]).unwrap();
+            assert_eq!(
+                lane.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+                [64. * value]
+            );
+        }
+        assert_eq!(&stats()[1..], &[256, 8, 1]);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn ordinary_symbolic_device_binds_current_rows_before_upload() {
     use nxrt_memory_api::Tier;
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(

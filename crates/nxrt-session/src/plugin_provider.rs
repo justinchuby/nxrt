@@ -2119,31 +2119,55 @@ fn changed_plugin_verification(
 }
 
 fn verified_plugin_projection<'graph>(
-    graph: Cow<'graph, Graph>,
+    mut graph: Cow<'graph, Graph>,
     matcher: Option<&PluginFunctionMatcher>,
 ) -> Cow<'graph, Graph> {
-    if let Some(matcher) = matcher
-        && has_model_function_catalog(&graph)
-    {
-        let mut projection = graph.as_ref().clone();
-        attach_model_function_specializations(&graph, &graph, &mut projection, matcher);
-        Cow::Owned(projection)
-    } else {
-        graph
+    if !has_model_function_catalog(&graph) {
+        return graph;
     }
+    // Strict Device regions have no child graphs. Reuse the source when
+    // its tags agree with the pinned image, including for large catalogs.
+    if graph.subgraphs().is_empty() {
+        for (id, tag) in plugin_tag_changes(&graph, &graph, matcher) {
+            graph
+                .to_mut()
+                .node_mut(id)
+                .set_verified_function_specialization(tag);
+        }
+        return graph;
+    }
+    let mut projection = graph.as_ref().clone();
+    attach_model_function_specializations(&graph, &graph, &mut projection, matcher);
+    Cow::Owned(projection)
+}
+
+fn plugin_tag_changes(
+    graph: &Graph,
+    catalog: &Graph,
+    matcher: Option<&PluginFunctionMatcher>,
+) -> Vec<(NodeId, Option<std::num::NonZeroU8>)> {
+    // A tag stamped at ingress is not the pinned plugin's authorization.
+    // A missing matcher clears any retained tags on the private projection.
+    graph
+        .nodes()
+        .iter()
+        .filter_map(|(id, node)| {
+            let tag = verified_model_function(graph, catalog, id, matcher)
+                .filter(|&tag| tag > 1)
+                .and_then(std::num::NonZeroU8::new);
+            (tag != node.verified_function_specialization()).then_some((id, tag))
+        })
+        .collect()
 }
 
 fn attach_model_function_specializations(
     graph: &Graph,
     inherited: &Graph,
     projection: &mut Graph,
-    matcher: &PluginFunctionMatcher,
+    matcher: Option<&PluginFunctionMatcher>,
 ) {
     let catalog = model_function_catalog(graph, inherited);
-    for id in graph.nodes().keys() {
-        let tag = verified_model_function(graph, catalog, id, Some(matcher))
-            .filter(|&tag| tag > 1)
-            .and_then(std::num::NonZeroU8::new);
+    for (id, tag) in plugin_tag_changes(graph, catalog, matcher) {
         projection
             .node_mut(id)
             .set_verified_function_specialization(tag);

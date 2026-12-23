@@ -3,7 +3,6 @@
 use std::{path::PathBuf, sync::Arc};
 
 use nxrt_ep_api::DeviceGraphExecutable;
-use nxrt_ep_api::abi::PluginPartitionArtifact;
 use nxrt_ep_api::device_recording::FixedReplayStorage;
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{DataType, DeviceType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
@@ -1558,17 +1557,8 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
 
     let mut session = build(false, false, false, false)?;
     assert!(session.execution_provider_fallback_report().is_none());
-    assert_eq!(session.graph().num_nodes(), 1);
-    let artifact = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("strict configured partition");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-    let projected = artifact.shape_graph();
+    assert_whole_cuda(&session);
+    let projected = session.graph();
     assert_eq!(
         projected.inputs().len(),
         1,
@@ -1602,17 +1592,8 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
     );
     let mut decoder = build(true, false, false, false)?;
     assert!(decoder.execution_provider_fallback_report().is_none());
-    assert_eq!(decoder.graph().num_nodes(), 1);
-    let artifact = decoder
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("configured CUDA decoder partition");
-    let projected = artifact.shape_graph();
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert_whole_cuda(&decoder);
+    let projected = decoder.graph();
     assert_eq!(
         projected.inputs().len(),
         1,
