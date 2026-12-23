@@ -404,7 +404,7 @@ fn try_build(
     if !(hetero_enabled || managed_strings) {
         return Ok(None);
     }
-    if !managed_strings {
+    if !managed_strings && !discover_host {
         match crate::hetero::validate_execution_subset(graph) {
             Ok(()) => {}
             Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => {

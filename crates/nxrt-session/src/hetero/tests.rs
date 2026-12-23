@@ -3394,6 +3394,120 @@ fn compiled_host_split_passes_the_source_path_and_optimization_limit() {
 }
 
 #[test]
+fn compiled_host_cover_keeps_data_dependent_shapes_inside_the_offer() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let count = graph.intern_symbol("nonzero_count");
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+    let coords = graph.create_named_value(
+        "coords",
+        DataType::Int64,
+        vec![nxrt_ir::Dim::Static(1), nxrt_ir::Dim::Symbolic(count)],
+    );
+    let dimensions = graph.create_named_value("dimensions", DataType::Int64, static_shape([2]));
+    let y = graph.create_named_value("y", DataType::Int64, static_shape([2]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let nonzero = graph.insert_node(Node::new(NodeId(0), "NonZero", vec![Some(x)], vec![coords]));
+    let shape = graph.insert_node(Node::new(
+        NodeId(0),
+        "Shape",
+        vec![Some(coords)],
+        vec![dimensions],
+    ));
+    let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(dimensions)], vec![y]));
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let providers = [EpId(0), EpId(1)].map(|ep| ProviderPlacement {
+        ep,
+        provider: linked_compile_only_cpu(&weights, limits),
+    });
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let mut seeds = SourceRegionClaim::query_with_retained_regions(
+        providers[0].provider.as_ref(),
+        &graph,
+        &resolver,
+        None,
+        &[&[neg]],
+    )
+    .unwrap();
+    assert_eq!(seeds.len(), 1);
+    let seed = seeds.pop().unwrap();
+    assert_eq!(seed.node_ids, [nonzero, shape]);
+    let plan = plan_with_selected_host_regions(
+        &graph,
+        &providers,
+        vec![(EpId(0), seed)],
+        &weights,
+        None,
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(plan.partitions.len(), 2);
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(plan.transfers[0].value, dimensions);
+    let mut executor =
+        HeterogeneousExecutor::build(plan, &graph, &weights, &providers, None, &limits).unwrap();
+    for (input, expected) in [([1., 0., 3., 0.], [-1_i64, -2]), ([1.; 4], [-1, -4])] {
+        let x = Tensor::from_f32(&[4], &input).unwrap();
+        let outputs = executor.run(&[("x", &x)]).unwrap();
+        assert_eq!(
+            outputs[0].as_bytes(),
+            expected.map(i64::to_ne_bytes).concat(),
+        );
+    }
+
+    let plan_split = |graph: &Graph, members: [&[NodeId]; 2]| {
+        let cache = source_view_cache(graph).unwrap();
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let claims = members
+            .into_iter()
+            .zip(&providers)
+            .map(|(nodes, slot)| {
+                let nodes: Vec<_> = nodes
+                    .iter()
+                    .map(|&id| view.node_index(id).unwrap())
+                    .collect();
+                let claim =
+                    SourceRegionClaim::from_membership(&view, &nodes, |node| nodes.contains(&node));
+                (slot.ep, claim)
+            })
+            .collect();
+        plan_with_selected_host_regions(graph, &providers, claims, &weights, None, &limits)
+    };
+    // The same coordinates need a fixed shape if the cover exposes them.
+    let error = plan_split(&graph, [&[nonzero], &[shape, neg]]).unwrap_err();
+    assert!(error.to_string().contains("(coords)"), "{error}");
+    assert!(error.to_string().contains("fixed shapes"), "{error}");
+
+    let other_coords = graph.create_named_value(
+        "other_coords",
+        DataType::Int64,
+        vec![nxrt_ir::Dim::Static(1), nxrt_ir::Dim::Symbolic(count)],
+    );
+    let other_output = graph.create_named_value("other_output", DataType::Int64, static_shape([2]));
+    let other_nonzero = graph.insert_node(Node::new(
+        NodeId(0),
+        "NonZero",
+        vec![Some(x)],
+        vec![other_coords],
+    ));
+    let other_shape = graph.insert_node(Node::new(
+        NodeId(0),
+        "Shape",
+        vec![Some(other_coords)],
+        vec![other_output],
+    ));
+    graph.add_output(other_output);
+    let error = plan_split(
+        &graph,
+        [&[nonzero, shape, neg], &[other_nonzero, other_shape]],
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("spans Host regions"), "{error}");
+}
+
+#[test]
 fn shared_host_boundary_requires_the_same_fallback_instance_at_build() {
     let cpu = cpu_slot(1);
     let mut host = AcceleratorEp::new(vec!["Add"]);
