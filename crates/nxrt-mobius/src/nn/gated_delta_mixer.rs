@@ -58,6 +58,7 @@ pub struct GatedDeltaMixer {
     convolution: CausalDepthwiseConv,
     core: GatedDeltaCore,
     decay: Parameter,
+    decay_encoding: DecayEncoding,
     dt_bias: Parameter,
     norm: Parameter,
     output: Linear,
@@ -65,6 +66,13 @@ pub struct GatedDeltaMixer {
     value_width: usize,
     conv_width: usize,
 }
+
+#[derive(Clone, Copy)]
+enum DecayEncoding {
+    Effective,
+    LogMagnitude,
+}
+
 pub struct GatedDeltaMixerInputs {
     pub hidden: Value,
     /// Raw convolution inputs in declared stored channel order [B,C,K-1].
@@ -184,6 +192,7 @@ impl GatedDeltaMixer {
             convolution,
             core,
             decay: weights.decay,
+            decay_encoding: DecayEncoding::Effective,
             dt_bias: weights.dt_bias,
             norm: weights.norm,
             output,
@@ -194,6 +203,10 @@ impl GatedDeltaMixer {
     }
     pub fn convolution_history_width(&self) -> usize {
         self.convolution.history_width()
+    }
+
+    pub(crate) fn use_log_decay_parameter(&mut self) {
+        self.decay_encoding = DecayEncoding::LogMagnitude;
     }
 
     /// Declare this mixer's feedback, with names in convolution-history then matrix order.
@@ -489,7 +502,14 @@ impl GatedDeltaMixer {
         let dt = read_parameter(op, &self.dt_bias, DataType::Float32)?;
         let a = op.add(&a, &dt)?;
         let step = op.unary("Softplus", &a)?;
-        let effective_decay = read_parameter(op, &self.decay, DataType::Float32)?;
+        let decay_parameter = read_parameter(op, &self.decay, DataType::Float32)?;
+        let effective_decay = match self.decay_encoding {
+            DecayEncoding::Effective => decay_parameter,
+            DecayEncoding::LogMagnitude => {
+                let magnitude = op.onnx("Exp", &[(&decay_parameter).into()], &[])?;
+                op.onnx("Neg", &[(&magnitude).into()], &[])?
+            }
+        };
         let decay = op.mul(&step, &effective_decay)?;
         let decay = self.order(op, &decay, 1, stored, grouped)?;
         let (decay, beta) = if let Some(vp) = valid_prefix {
