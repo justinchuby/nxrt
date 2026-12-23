@@ -123,7 +123,7 @@ fn recording_never_grows_an_unprepared_workspace_but_accepts_a_fitting_owner() {
     executor
         .prepare_run_storage(&external, &resolved, None)
         .unwrap();
-    let value = executor.input_index["input"];
+    let value = executor.input_ports.index["input"];
     ep.cpu
         .copy_from_host(input.as_bytes(), executor.buffers.get_mut(&value).unwrap())
         .unwrap();

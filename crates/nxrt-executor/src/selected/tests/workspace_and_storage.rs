@@ -73,7 +73,7 @@ fn dropping_an_executor_with_a_parked_input_buffer_leaks_nothing() {
         &Default::default(),
     )
     .unwrap();
-    let vid = executor.input_index["input"];
+    let vid = executor.input_ports.index["input"];
 
     let tensor = Tensor::from_f32(&[64], &vec![1.0f32; 64]).unwrap();
     executor.run(&[("input", &tensor)]).unwrap();
@@ -4442,7 +4442,7 @@ fn nested_kernel_unwind_restores_parent_and_child_input_loans() {
     );
     let nested = &child.compiled[0].exec;
     assert!(nested.parked_input_buffers.is_empty());
-    assert!(!nested.buffers[&nested.input_index["input"]].is_borrowed());
+    assert!(!nested.buffers[&nested.input_ports.index["input"]].is_borrowed());
     assert!(nested.parent_workspace_policy.is_none());
     assert!(matches!(
         nested.workspace_completion,

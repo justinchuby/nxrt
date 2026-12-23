@@ -84,22 +84,96 @@ impl RunInput for RegionFeed<'_> {
     }
 }
 
-pub(super) fn index_inputs(graph: &Graph) -> (HashMap<String, ValueId>, Vec<ValueId>) {
-    let mut input_index = HashMap::new();
-    let mut required_inputs = Vec::new();
-    for &vid in graph.inputs() {
-        if graph.is_constant_initializer(vid) {
-            continue;
+/// Immutable names and obligations of one final graph. Direct executors
+/// keep this inline. Routed contexts share it through the region program.
+pub(super) struct InputPorts {
+    pub(super) index: HashMap<String, ValueId>,
+    required: Vec<ValueId>,
+}
+
+impl InputPorts {
+    pub(super) fn new(graph: &Graph) -> Self {
+        let mut index = HashMap::new();
+        let mut required = Vec::new();
+        for &id in graph.inputs() {
+            if graph.is_constant_initializer(id) {
+                continue;
+            }
+            if !graph.is_initializer(id) {
+                required.push(id);
+            }
+            if let Some(name) = &graph.value(id).name {
+                index.insert(name.clone(), id);
+            }
         }
-        if !graph.is_initializer(vid) {
-            required_inputs.push(vid);
-        }
-        if let Some(name) = &graph.value(vid).name {
-            input_index.insert(name.clone(), vid);
-        }
+        Self { index, required }
     }
 
-    (input_index, required_inputs)
+    pub(super) fn arguments(&self) -> SuppliedHostInputs {
+        SuppliedHostInputs::with_capacity(self.required.len())
+    }
+
+    /// Collect positions and dimensions before checking duplicate owners.
+    /// A selected executor can still contribute physical bindings and
+    /// omitted defaults before the ownership check.
+    pub(super) fn collect<'a, I: RunInput>(
+        &self,
+        graph: &Graph,
+        supplied: &mut SuppliedHostInputs,
+        inputs: &[(&str, I)],
+        metadata: impl Fn(ValueId) -> (DataType, Option<&'a Shape>),
+    ) -> Result<HashMap<SymbolId, usize>> {
+        let mut symbols = HashMap::new();
+        for (argument, &(name, ref tensor)) in inputs.iter().enumerate() {
+            let &id = self
+                .index
+                .get(name)
+                .ok_or_else(|| RuntimeError::InputNotFound { name: name.into() })?;
+            if super::ml_maps::is_map(graph.value(id)) {
+                return Err(RuntimeError::SequenceOp {
+                    op: "<graph input>".into(),
+                    reason: format!(
+                        "input '{name}' is a map, not a tensor; bind it via run_outputs_with_maps"
+                    ),
+                });
+            }
+            require_contiguous(name, tensor)?;
+            let (dtype, shape) = metadata(id);
+            validate_dtype(name, dtype, tensor.dtype())?;
+            if let Some(shape) = shape {
+                bind_dimensions(graph, name, shape, tensor.shape(), &mut symbols)?;
+            }
+            supplied.record(id, argument);
+        }
+        supplied.finish();
+        Ok(symbols)
+    }
+
+    pub(super) fn require_all(
+        &self,
+        supplied: &mut SuppliedHostInputs,
+        external: impl Fn(ValueId) -> bool,
+        missing: impl Fn(ValueId) -> RuntimeError,
+    ) -> Result<()> {
+        for &id in &self.required {
+            if !supplied.contains(id) && !external(id) {
+                supplied.clear();
+                return Err(missing(id));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn validate_dtype(name: &str, expected: DataType, got: DataType) -> Result<()> {
+    if expected != got {
+        return Err(RuntimeError::DtypeMismatch {
+            name: name.into(),
+            expected: format!("{expected:?}"),
+            got: format!("{got:?}"),
+        });
+    }
+    Ok(())
 }
 
 pub(super) fn require_contiguous(name: &str, tensor: &impl RunInput) -> Result<()> {
@@ -164,55 +238,36 @@ pub(super) fn bind_dimensions(
     Ok(())
 }
 
-/// Input ports of a tensor-only region plan. A bind retains only positions,
-/// never a tensor or pointer. The caller passes the same argument slice to
-/// each region and binds again before dispatching a new invocation.
-pub struct TensorInputPlan<G = Arc<Graph>> {
-    graph: G,
-    index: HashMap<String, ValueId>,
-    required: Vec<ValueId>,
-    supplied: SuppliedHostInputs,
+/// Read-only source ports for all execution contexts of a region program.
+pub struct TensorInputPlan {
+    graph: Arc<Graph>,
+    ports: InputPorts,
 }
 
 impl TensorInputPlan {
     pub fn new(graph: &Arc<Graph>) -> Self {
-        Self::from_graph(Arc::clone(graph))
-    }
-}
-
-impl<G: std::ops::Deref<Target = Graph>> TensorInputPlan<G> {
-    /// Index either a borrowed final graph or a shared region graph.
-    pub fn from_graph(graph: G) -> Self {
-        let (index, required) = index_inputs(&graph);
-        let supplied = SuppliedHostInputs::with_capacity(index.len());
         Self {
-            graph,
-            index,
-            required,
-            supplied,
+            graph: graph.clone(),
+            ports: InputPorts::new(graph),
         }
     }
 
-    /// Validate all arguments against the graph and the already admitted
-    /// external ports before the first region can touch a caller's outputs.
-    pub fn bind(
-        &mut self,
-        inputs: RegionInputs<'_>,
-        external: impl Fn(ValueId) -> bool,
-    ) -> Result<()> {
-        self.bind_extents(inputs, external).map(|_| ())
+    /// Allocate the reusable argument positions for one execution context.
+    pub fn arguments(&self) -> SuppliedHostInputs {
+        self.ports.arguments()
     }
 
-    /// Return the exact symbol bindings validated for this call. Replays
-    /// must resolve their geometry from these feeds, never the last call.
+    /// Validate a complete invocation. A rejected bind leaves no current
+    /// argument positions and cannot invalidate another context's feeds.
     pub fn bind_extents(
-        &mut self,
+        &self,
+        supplied: &mut SuppliedHostInputs,
         inputs: RegionInputs<'_>,
         external: impl Fn(ValueId) -> bool,
     ) -> Result<HashMap<SymbolId, usize>> {
-        self.supplied.clear();
+        supplied.clear();
         let result = match inputs {
-            RegionInputs::Tensors(values) => self.bind_inputs(values, external),
+            RegionInputs::Tensors(values) => self.bind_inputs(supplied, values, external),
             RegionInputs::Host(values) | RegionInputs::ScopedHost(values) => {
                 for (name, view) in values {
                     view.try_as_bytes().map_err(|error| {
@@ -221,58 +276,42 @@ impl<G: std::ops::Deref<Target = Graph>> TensorInputPlan<G> {
                         ))
                     })?;
                 }
-                self.bind_inputs(values, external)
+                self.bind_inputs(supplied, values, external)
             }
         };
         if result.is_err() {
-            self.supplied.clear();
+            supplied.clear();
         }
         result
     }
 
     fn bind_inputs<I: RunInput>(
-        &mut self,
+        &self,
+        supplied: &mut SuppliedHostInputs,
         inputs: &[(&str, I)],
         external: impl Fn(ValueId) -> bool,
     ) -> Result<HashMap<SymbolId, usize>> {
         let graph = &self.graph;
-        let mut symbols = HashMap::new();
-        for (argument, &(name, ref tensor)) in inputs.iter().enumerate() {
-            let &id = self
-                .index
-                .get(name)
-                .ok_or_else(|| RuntimeError::InputNotFound { name: name.into() })?;
+        let symbols = self.ports.collect(graph, supplied, inputs, |id| {
             let port = graph.value(id);
-            require_contiguous(name, tensor)?;
-            if tensor.dtype() != port.dtype() {
-                return Err(RuntimeError::DtypeMismatch {
-                    name: name.into(),
-                    expected: format!("{:?}", port.dtype()),
-                    got: format!("{:?}", tensor.dtype()),
-                });
-            }
-            if let Some(shape) = port.tensor_shape() {
-                bind_dimensions(graph, name, shape, tensor.shape(), &mut symbols)?;
-            }
-            self.supplied.record(id, argument);
-        }
-        self.supplied.finish();
-        self.supplied.validate(inputs, &external)?;
-        for &value in &self.required {
-            if !self.supplied.contains(value) && !external(value) {
-                let name = graph.value(value).name.as_deref().unwrap_or("<unnamed>");
-                return Err(RuntimeError::Internal(format!(
-                    "missing required graph input '{name}' (value #{}); supply one matching tensor for this invocation",
-                    value.0
-                )));
-            }
-        }
+            (port.dtype(), port.tensor_shape())
+        })?;
+        supplied.validate(inputs, &external)?;
+        self.ports.require_all(supplied, external, |value| {
+            let name = graph.value(value).name.as_deref().unwrap_or("<unnamed>");
+            RuntimeError::Internal(format!(
+                "missing required graph input '{name}' (value #{}); supply one matching tensor for this invocation",
+                value.0
+            ))
+        })?;
         Ok(symbols)
     }
+}
 
+impl SuppliedHostInputs {
     /// Resolve a supplied port against this invocation's original slice.
     pub fn feed<'a>(&self, value: ValueId, inputs: RegionInputs<'a>) -> Option<RegionFeed<'a>> {
-        let index = self.supplied.argument(value)?;
+        let index = self.argument(value)?;
         Some(match inputs {
             RegionInputs::Tensors(values) => RegionFeed::Tensor(values.get(index)?.1),
             RegionInputs::Host(values) | RegionInputs::ScopedHost(values) => {
@@ -285,7 +324,7 @@ impl<G: std::ops::Deref<Target = Graph>> TensorInputPlan<G> {
 /// Entries are sorted and unique after validation, or empty after rejection.
 /// Original argument positions preserve error precedence without reordering the
 /// caller's inputs. Clearing this Copy-only Vec does not scan historical capacity.
-pub(super) struct SuppliedHostInputs {
+pub struct SuppliedHostInputs {
     entries: Vec<(ValueId, usize)>,
 }
 impl SuppliedHostInputs {
@@ -366,28 +405,50 @@ mod tests {
         let a = graph.create_named_value("a", DataType::Float32, vec![dim]);
         let b = graph.create_named_value("b", DataType::Float32, vec![dim]);
         graph.set_inputs(vec![a, b]);
-        let mut plan = TensorInputPlan::new(&Arc::new(graph));
-        let storage = plan.supplied.entries.as_ptr();
+        let plan = TensorInputPlan::new(&Arc::new(graph));
+        let mut arguments = plan.arguments();
+        let mut sibling = plan.arguments();
+        let storage = arguments.entries.as_ptr();
         let x = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
         let y = Tensor::from_f32(&[1], &[3.]).unwrap();
-        plan.bind(RegionInputs::Tensors(&[("b", &x), ("a", &x)]), |_| false)
+        plan.bind_extents(
+            &mut arguments,
+            RegionInputs::Tensors(&[("b", &x), ("a", &x)]),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(arguments.argument(a), Some(1));
+        assert_eq!(arguments.argument(b), Some(0));
+        let other = [("a", &y), ("b", &y)];
+        let extents = plan
+            .bind_extents(&mut sibling, RegionInputs::Tensors(&other), |_| false)
             .unwrap();
-        assert_eq!(plan.supplied.argument(a), Some(1));
-        assert_eq!(plan.supplied.argument(b), Some(0));
+        assert_eq!(extents.values().copied().collect::<Vec<_>>(), [1]);
+        assert_eq!(sibling.argument(a), Some(0));
+        assert_eq!(arguments.argument(a), Some(1));
         for feeds in [
             [("a", &x), ("b", &y)],
             [("b", &y), ("b", &y)],
             [("a", &x), ("typo", &x)],
         ] {
-            assert!(plan.bind(RegionInputs::Tensors(&feeds), |_| false).is_err());
-            assert_eq!(plan.supplied.argument(a), None);
-            assert_eq!(plan.supplied.argument(b), None);
+            assert!(
+                plan.bind_extents(&mut arguments, RegionInputs::Tensors(&feeds), |_| false)
+                    .is_err()
+            );
+            assert_eq!(arguments.argument(a), None);
+            assert_eq!(arguments.argument(b), None);
+            assert_eq!(sibling.argument(a), Some(0));
+            assert_eq!(sibling.argument(b), Some(1));
         }
-        plan.bind(RegionInputs::Tensors(&[("a", &y), ("b", &y)]), |_| false)
-            .unwrap();
-        assert_eq!(plan.supplied.argument(a), Some(0));
-        assert_eq!(plan.supplied.argument(b), Some(1));
-        assert_eq!(plan.supplied.entries.as_ptr(), storage);
+        plan.bind_extents(
+            &mut arguments,
+            RegionInputs::Tensors(&[("a", &y), ("b", &y)]),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(arguments.argument(a), Some(0));
+        assert_eq!(arguments.argument(b), Some(1));
+        assert_eq!(arguments.entries.as_ptr(), storage);
     }
 
     fn index() -> HashMap<String, ValueId> {

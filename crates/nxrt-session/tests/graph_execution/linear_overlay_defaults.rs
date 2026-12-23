@@ -654,6 +654,14 @@ fn duplicate_default_sources_refuse_and_do_not_leak_into_the_next_run() {
         error.contains("parameter") && error.contains("more than once"),
         "{error}"
     );
+    let error = session
+        .prepare_with_device_bindings(&[("parameter", &input), ("parameter", &input)], &mut [])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("parameter") && error.contains("more than once"),
+        "{error}"
+    );
     let mut binding = session
         .allocate_device_binding(
             "parameter",
@@ -665,6 +673,14 @@ fn duplicate_default_sources_refuse_and_do_not_leak_into_the_next_run() {
         .unwrap();
     binding.write_bytes(0, &floats(&[6., 7.])).unwrap();
     let error = session
+        .prepare_with_device_bindings(&[("parameter", &input)], std::slice::from_mut(&mut binding))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("parameter") && error.contains("both"),
+        "{error}"
+    );
+    let error = session
         .run_with_device_bindings(&[("parameter", &input)], std::slice::from_mut(&mut binding))
         .unwrap_err()
         .to_string();
@@ -672,6 +688,11 @@ fn duplicate_default_sources_refuse_and_do_not_leak_into_the_next_run() {
         error.contains("parameter") && error.contains("both"),
         "{error}"
     );
+    session
+        .prepare_with_device_bindings(&[], &mut [])
+        .unwrap()
+        .require_complete()
+        .unwrap();
     assert_eq!(
         session.run(&[]).unwrap()[0].try_as_slice_f32().unwrap(),
         [4., 9.]

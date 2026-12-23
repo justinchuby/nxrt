@@ -7,9 +7,8 @@ mod provider_graph;
 pub use provider_graph::{FallbackAuthorizer, FallbackRequest, bind_execution_resources};
 
 struct NameIndexes {
-    input_index: HashMap<String, ValueId>,
+    input_ports: super::input_presence::InputPorts,
     output_index: HashMap<String, ValueId>,
-    required_inputs: Vec<ValueId>,
     name_index: HashMap<String, ValueId>,
 }
 
@@ -1249,13 +1248,11 @@ impl Executor {
 
         // 4) name → value id and the set of caller-required inputs.
         let NameIndexes {
-            input_index,
+            input_ports,
             output_index,
-            required_inputs,
             name_index,
         } = Self::build_name_indexes(&graph);
-        let supplied_host_inputs =
-            super::input_presence::SuppliedHostInputs::with_capacity(required_inputs.len());
+        let supplied_host_inputs = input_ports.arguments();
         let overridable_inputs: super::initializer_defaults::OverridableInputs =
             graph.overridable_initializer_inputs().collect();
         let buffer_candidate_ids: Vec<ValueId> = value_shapes
@@ -1272,7 +1269,7 @@ impl Executor {
             sequence_values.contains(&id) || map_values.contains(&id)
         });
         let input_binding_shape_policies =
-            Self::build_input_binding_shape_policies(&graph, &plan, &input_index);
+            Self::build_input_binding_shape_policies(&graph, &plan, &input_ports.index);
         let mut immutable_mmap_provenance = FastMap::default();
         for (&vid, weight) in graph.initializers() {
             if is_immutable_initializer(&graph, vid)
@@ -1357,10 +1354,9 @@ impl Executor {
                 .iter()
                 .any(|entry| entry.workspace_planning == nxrt_ep_api::WorkspacePlanning::Metadata),
             plan,
-            input_index,
+            input_ports,
             output_index,
             supplied_host_inputs,
-            required_inputs,
             overridable_inputs,
             has_symbols,
             cache: KernelCache::with_node_states(node_run_states),
@@ -2089,13 +2085,9 @@ impl Executor {
         Ok(plan)
     }
 
-    /// required_inputs, name_index)`: the caller-input name map and the set of
-    /// caller-required inputs (graph inputs that are not pre-filled
-    /// initializers), plus the full name → value id map over every named value
-    /// (used to resolve a nested subgraph's outer-scope captures by name).
+    /// Index graph ports and every named value that a nested subgraph can capture.
     fn build_name_indexes(graph: &Graph) -> NameIndexes {
-        let (input_index, required_inputs) = super::input_presence::index_inputs(graph);
-
+        let input_ports = super::input_presence::InputPorts::new(graph);
         let mut output_index = HashMap::with_capacity(graph.outputs().len());
         for &vid in graph.outputs() {
             if let Some(name) = &graph.value(vid).name {
@@ -2111,9 +2103,8 @@ impl Executor {
         }
 
         NameIndexes {
-            input_index,
+            input_ports,
             output_index,
-            required_inputs,
             name_index,
         }
     }
@@ -3117,7 +3108,7 @@ impl Executor {
     }
 
     fn binding_input_shape_policy(&self, input_name: &str, binds_output: bool) -> (bool, bool) {
-        let Some(&input) = self.input_index.get(input_name) else {
+        let Some(&input) = self.input_ports.index.get(input_name) else {
             return (false, false);
         };
         let policy = self
