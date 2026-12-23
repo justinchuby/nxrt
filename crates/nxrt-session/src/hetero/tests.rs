@@ -3787,6 +3787,7 @@ fn fixed_host_assignments_keep_control_flow_private() {
     let slots = crate::ExecutionProviderOrder::new(Arc::new(AcceleratorEp::new(vec![])))
         .then(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()));
     let order = graph.topological_order().unwrap();
+    let all_nodes = || crate::RegionSelector::Nodes(order.iter().copied().collect());
     for (policy, control) in [
         (
             "exclusive",
@@ -3794,9 +3795,28 @@ fn fixed_host_assignments_keep_control_flow_private() {
         ),
         (
             "pinned",
-            PlacementControl::new().pin_region(
-                crate::RegionSelector::Nodes(order.iter().copied().collect()),
-                EpId(1),
+            PlacementControl::new().pin_region(all_nodes(), EpId(1)),
+        ),
+        (
+            "phase pin overrides base pin",
+            PlacementControl::new()
+                .pin_region(all_nodes(), EpId(0))
+                .phase_override(
+                    crate::PhaseKind::General,
+                    crate::PhasePlacementOverride {
+                        pinned_regions: vec![(all_nodes(), EpId(1))],
+                        ..Default::default()
+                    },
+                ),
+        ),
+        (
+            "phase exclusion",
+            PlacementControl::new().phase_override(
+                crate::PhaseKind::General,
+                crate::PhasePlacementOverride {
+                    excluded_eps: [EpId(0)].into(),
+                    ..Default::default()
+                },
             ),
         ),
         ("excluded", PlacementControl::new().exclude_ep(EpId(0))),
@@ -3841,6 +3861,42 @@ fn fixed_host_assignments_keep_control_flow_private() {
             }
         }
         assert_eq!(retained_output.unwrap().to_vec_f32(), [0., 3., 0., 8.]);
+    }
+}
+
+#[test]
+fn controlled_host_competition_does_not_query_control_flow_without_a_fixed_owner() {
+    let graph = fixed_private_if_graph();
+    let candidate = || {
+        let mut provider = AcceleratorEp::new(vec![]);
+        provider.device = DeviceId::cpu();
+        provider.host_model_paths = Some(ModelPathLog::default());
+        Arc::new(provider)
+    };
+    let first = candidate();
+    let second = candidate();
+    let Err(error) = crate::InferenceSession::builder()
+        .model_graph(graph, weights())
+        .execution_providers(crate::ExecutionProviderOrder::new(first.clone()).then(second.clone()))
+        .option("optimization", "none")
+        .placement_control(PlacementControl::new())
+        .placement_cost_model(PlacementCostModel::new())
+        .build()
+    else {
+        panic!("without a fixed owner the legacy planner must still reject unsupported leaves");
+    };
+    assert!(matches!(error, SessionError::UnsupportedOp { .. }));
+    for provider in [first, second] {
+        assert!(
+            provider
+                .host_model_paths
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(provider.compiled_host_claims.lock().unwrap().is_empty());
     }
 }
 

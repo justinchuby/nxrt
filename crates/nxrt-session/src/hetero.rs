@@ -1931,6 +1931,8 @@ impl HostRegionOffers {
     /// its own compiling fork on the original execution context; the snapshot
     /// retains that fork for pricing and compilation. An optional model path
     /// must be absolute so discovery and compilation resolve the same artifacts.
+    /// Graphs with private control-flow bodies return only exact whole-graph
+    /// offers, with no residual queries.
     pub fn query(
         graph: &Graph,
         weights: Arc<WeightStore>,
@@ -1952,8 +1954,9 @@ impl HostRegionOffers {
     /// placement controls. Excluded providers are not queried, and an offer
     /// that disagrees with a pin cannot become a retained cut. A compatible
     /// residual of such an offer may still be discovered.
-    /// Graphs with private control-flow bodies admit only exact whole-graph
-    /// offers, so any pins must agree on one provider.
+    /// Pins select top-level source nodes, not nodes inside private bodies.
+    /// For graphs with private control-flow bodies, all selected pins must
+    /// agree on one provider because offers cover the whole graph.
     ///
     /// Use the same controls when comparing the resulting covers. Discovery
     /// does not authorize or compile any cover. It rejects memory ceilings
