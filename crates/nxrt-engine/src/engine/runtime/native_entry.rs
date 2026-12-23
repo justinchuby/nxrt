@@ -633,25 +633,25 @@ impl Engine {
         reject_native_request_speculation(&options)?;
         self.apply_eos_defaults(&mut options)?;
         let supplied = self.tokenize_owned_prompt(request.prompt)?;
-        let prompt_tokens = match target {
-            NativeSessionTarget::Conversation(id) => normalize_session_prompt(
-                &self
-                    .native_sessions
-                    .get(&id)
-                    .with_context(|| format!("session {id} not found"))?
-                    .tokens,
-                supplied,
-                options.session_prompt_mode,
-            )?,
-            NativeSessionTarget::CachedRequest(_) | NativeSessionTarget::DisposableResident(_) => {
-                supplied
-            }
+        let previous_len = match target {
+            NativeSessionTarget::Conversation(id) => self
+                .native_sessions
+                .get(&id)
+                .with_context(|| format!("session {id} not found"))?
+                .tokens
+                .len(),
+            _ => 0,
         };
-        if prompt_tokens.is_empty() {
+        let prompt_len = sessions::session_prompt_len(
+            previous_len,
+            supplied.len(),
+            options.session_prompt_mode,
+        )?;
+        if prompt_len == 0 {
             anyhow::bail!("prompt must contain at least one token");
         }
         options.max_context = self.max_context_for_request(&options);
-        self.apply_generation_context_limit(prompt_tokens.len(), &mut options)?;
+        self.apply_generation_context_limit(prompt_len, &mut options)?;
         let chain = self
             .build_governed_processor_chain(
                 &mut options,
@@ -660,6 +660,26 @@ impl Engine {
                 &tool_call_policy,
             )?
             .with_channel_delivery(crate::text_publication::ChannelDelivery::CommitOnly);
+        // Keep the committed logical length unchanged through cancellation
+        // and all fallible output preparation, even on the exclusive path.
+        let append = if previous_len == 0 || options.session_prompt_mode == SessionPromptMode::Full
+        {
+            None
+        } else {
+            let state = self.native_sessions.get_mut(&session_id).context(
+                "Native session disappeared before prompt preparation, reopen the conversation",
+            )?;
+            Some(crate::generation_payload::history::HistoryPrompt::stage(
+                &mut state.tokens,
+                chain.allocation_scope(),
+                &supplied,
+                options.max_context,
+            )?)
+        };
+        let prompt_tokens = match &append {
+            Some(history) => history.tokens(),
+            None => supplied.as_slice(),
+        };
         let mut tool_observer =
             self.tool_call_observer(&tool_call_policy, &options, chain.text_execution())?;
         let speculation = tool_observer
@@ -718,7 +738,7 @@ impl Engine {
                 kind,
                 width,
                 identity,
-                &prompt_tokens,
+                prompt_tokens,
                 chain.allocation_scope().clone(),
             )?),
             Some((NativeSpeculationKind::GgufMtp, width)) => {
@@ -794,9 +814,9 @@ impl Engine {
             && (options.cold_start
                 || (force_fresh_prefill && matches!(target, NativeSessionTarget::Conversation(_))));
         let admitted_turn = if admit_needs_reset {
-            NativeDecoderTurnParticipant::admit_reset(self, target, &prompt_tokens)
+            NativeDecoderTurnParticipant::admit_reset(self, target, prompt_tokens)
         } else {
-            NativeDecoderTurnParticipant::admit(self, target, &prompt_tokens)
+            NativeDecoderTurnParticipant::admit(self, target, prompt_tokens)
         };
         let mut turn = match admitted_turn {
             Ok(turn) => turn,
@@ -818,7 +838,7 @@ impl Engine {
                 .context("native decoder session is unavailable")?;
             native.prepare_request_conditioning().and_then(|()| {
                 native
-                    .prepare_generation_workspace_preserving_state(&prompt_tokens)
+                    .prepare_generation_workspace_preserving_state(prompt_tokens)
                     .map(crate::native_decode::accept_eager_workspace_preparation)
             })
         };
@@ -866,13 +886,13 @@ impl Engine {
                 self.prepare_native_session_prompt(
                     target,
                     identity,
-                    &prompt_tokens,
+                    prompt_tokens,
                     &options,
                     control,
                 )?
             };
             if matches!(target, NativeSessionTarget::Conversation(_)) && speculation.is_none() {
-                turn.retain_exact_cpu_baseline(self, &prompt_tokens, &mut prepared.prefix)?;
+                turn.retain_exact_cpu_baseline(self, prompt_tokens, &mut prepared.prefix)?;
             }
             pending_semantic_snapshot = prepared.semantic_snapshot;
 
@@ -961,7 +981,7 @@ impl Engine {
                     };
                     let out = driver
                         .generate_prepared(
-                            &prompt_tokens,
+                            prompt_tokens,
                             prepared.prefix,
                             &options,
                             &chain,
@@ -1004,7 +1024,7 @@ impl Engine {
                 } else {
                     native
                         .generate_incremental_with_callback_and_staged_observer(
-                            &prompt_tokens,
+                            prompt_tokens,
                             prepared.prefix,
                             &options,
                             &chain,
@@ -1032,10 +1052,19 @@ impl Engine {
             }
             let history = if disposable {
                 crate::TokenIds::default()
+            } else if let Some(history) = append {
+                let state = self.native_sessions.get_mut(&session_id).context(
+                    "Native append lost its session before publication, reopen the conversation",
+                )?;
+                history.finish(
+                    &mut state.tokens,
+                    chain.allocation_scope(),
+                    &result.token_ids,
+                )?
             } else {
                 self.admit_native_token_history(
                     chain.allocation_scope().clone(),
-                    &prompt_tokens,
+                    &supplied,
                     &result.token_ids,
                 )?
             };

@@ -496,6 +496,8 @@ pub(super) fn normalize_session_prompt(
     let mut full = Vec::new();
     full.try_reserve(size)
         .context("cannot allocate appended session prompt; shorten the session or prompt")?;
+    #[cfg(test)]
+    crate::generation_payload::history::record_writes(size);
     full.extend_from_slice(previous);
     full.extend(supplied);
     Ok(full)

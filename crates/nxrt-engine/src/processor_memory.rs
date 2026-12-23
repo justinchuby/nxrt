@@ -506,6 +506,15 @@ impl<T: ProcessorElement> Drop for PendingProcessorArray<T> {
     }
 }
 impl<T: ProcessorElement> ProcessorArray<T> {
+    pub(crate) fn history_storage_mut(
+        &mut self,
+        scope: &ProcessorAllocationScope,
+    ) -> Option<&mut [T]> {
+        (matches!(self.role, ProcessorAllocationRole::History)
+            && (self.scope.same_scope(scope) || self.scope.shares_host_funding(scope)))
+        .then(|| self.as_mut_slice())
+    }
+
     /// Ask the original Host provider to retire this backing at its final drop.
     /// Reference storage already releases its backing and grant on drop.
     pub(crate) fn require_backing_release(&self) {

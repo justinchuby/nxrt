@@ -511,6 +511,11 @@ fn is_supported_kv_dtype(dtype: DataType) -> bool {
 }
 
 pub(crate) fn common_prefix_len(left: &[TokenId], right: &[TokenId]) -> usize {
+    // Simultaneously borrowed views at the same address necessarily share
+    // the shorter span. The longer view can include a provisional append.
+    if left.as_ptr() == right.as_ptr() {
+        return left.len().min(right.len());
+    }
     left.iter()
         .zip(right.iter())
         .take_while(|(left, right)| left == right)
