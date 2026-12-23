@@ -698,7 +698,7 @@ pub(super) fn build_whole_candidate(
 
 fn automatic_host_fallback(
     graph: &Graph,
-    ep: &dyn ExecutionProvider,
+    ep: &Arc<dyn ExecutionProvider>,
     environment: &SessionBuildEnvironment,
 ) -> Option<Arc<dyn ExecutionProvider>> {
     let selected = &environment.selected;
@@ -710,7 +710,7 @@ fn automatic_host_fallback(
         return None;
     }
     let fallback = ep.host_region_compiler()?.automatic_host_fallback()?;
-    if fallback.host_region_compiler().is_some()
+    if Arc::ptr_eq(ep, &fallback)
         || selected
             .fallback_ep
             .as_ref()
@@ -747,7 +747,7 @@ fn try_build(
     if require_cuda {
         return Ok(None);
     }
-    let host_fallback = automatic_host_fallback(graph, ep.as_ref(), environment);
+    let host_fallback = automatic_host_fallback(graph, ep, environment);
     let discover_host = host_fallback.is_some();
     if ep.device_type() == DeviceType::Cpu && !discover_host {
         return Ok(None);
@@ -756,15 +756,21 @@ fn try_build(
     if !(hetero_enabled || managed_strings) {
         return Ok(None);
     }
-    if !managed_strings && !discover_host {
-        match crate::hetero::validate_execution_subset(graph) {
-            Ok(()) => {}
-            Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => {
-                environment.placement_mode.hetero_enabled = false;
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
+    let legacy_source_is_eligible = |mode: &mut BuildPlacement| {
+        if managed_strings {
+            return Ok(true);
         }
+        match crate::hetero::validate_execution_subset(graph) {
+            Ok(()) => Ok(true),
+            Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => {
+                mode.hetero_enabled = false;
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    };
+    if !discover_host && !legacy_source_is_eligible(&mut environment.placement_mode)? {
+        return Ok(None);
     }
 
     let cpu = match host_fallback {
@@ -773,6 +779,12 @@ fn try_build(
             cpu
         }
         None => resolve_cpu_fallback(environment.selected.fallback_ep.as_ref())?,
+    };
+    let installed_host_compiler = discover_host && cpu.host_region_compiler().is_some();
+    let original_resources = if installed_host_compiler {
+        environment.selected.execution_resources.clone()
+    } else {
+        None
     };
     if discover_host && environment.selected.execution_resources.is_some() {
         environment.selected.execution_resources = crate::executor::bind_execution_resources(
@@ -792,7 +804,7 @@ fn try_build(
             provider: Arc::clone(&cpu),
         },
     ];
-    let plan = if discover_host {
+    if discover_host {
         let discover = |providers: &mut [ProviderPlacement],
                         prepare: Option<&PrepareHostFallback<'_>>| {
             crate::hetero::plan_automatic_host_split(
@@ -825,9 +837,45 @@ fn try_build(
             result
         };
         match result {
+            Ok(AutomaticHostCover::Split(plan)) => {
+                let session = build_host_candidate(
+                    plan,
+                    graph,
+                    weights,
+                    &providers,
+                    Some(&cpu),
+                    log_growing_symbols,
+                    environment.placement_mode.preparation,
+                    &environment.selected,
+                )?;
+                if session.is_none() {
+                    environment.placement_mode.hetero_enabled = false;
+                }
+                return Ok(session);
+            }
+            decline @ (Ok(
+                AutomaticHostCover::NoRetainedRegion | AutomaticHostCover::Whole(None),
+            )
+            | Err(
+                SessionError::UnsupportedOp { .. }
+                | SessionError::HeterogeneousExecutionUnsupported { .. },
+            )) if installed_host_compiler => {
+                // Before installed compilers could opt into Host discovery,
+                // these sessions could still use the ordinary leaf classifier.
+                // Preserve that compatibility path, not a second compilation probe.
+                if ep.device_type() == DeviceType::Cpu
+                    || !legacy_source_is_eligible(&mut environment.placement_mode)?
+                {
+                    return Ok(None);
+                }
+                if let Err(error) = decline {
+                    tracing::trace!(%error, "checking legacy placement after the installed Host compiler declined");
+                }
+                environment.selected.execution_resources = original_resources;
+            }
             Ok(AutomaticHostCover::NoRetainedRegion) => {
                 environment.placement_mode.unclaimed_host_discovery = true;
-                Ok(None)
+                return Ok(None);
             }
             Ok(AutomaticHostCover::Whole(Some(offer))) => {
                 return build_whole_host_with_offer(
@@ -840,22 +888,25 @@ fn try_build(
                 )
                 .map(Some);
             }
-            other => other.map(AutomaticHostCover::into_split),
+            Ok(AutomaticHostCover::Whole(None))
+            | Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => return Ok(None),
+            Err(SessionError::UnsupportedOp { .. }) if !managed_strings => {
+                environment.placement_mode.hetero_enabled = false;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
         }
-    } else {
+    }
+    let plan =
         crate::hetero::classify_placement(graph, &providers, limits).map(
             |selection| match selection {
                 PlacementDecision::Heterogeneous(plan) => Some(*plan),
                 PlacementDecision::SingleProvider(_) => None,
             },
-        )
-    };
+        );
     let plan = match plan {
         Ok(Some(plan)) => plan,
         Ok(None) => return Ok(None),
-        Err(SessionError::HeterogeneousExecutionUnsupported { .. }) if discover_host => {
-            return Ok(None);
-        }
         // Source leaf discovery cannot rule out whole-graph preparation.
         Err(SessionError::UnsupportedOp { .. }) if !managed_strings => {
             environment.placement_mode.hetero_enabled = false;
@@ -863,22 +914,6 @@ fn try_build(
         }
         Err(error) => return Err(error),
     };
-    if discover_host {
-        let session = build_host_candidate(
-            plan,
-            graph,
-            weights,
-            &providers,
-            Some(&cpu),
-            log_growing_symbols,
-            environment.placement_mode.preparation,
-            &environment.selected,
-        )?;
-        if session.is_none() {
-            environment.placement_mode.hetero_enabled = false;
-        }
-        return Ok(session);
-    }
     match build(
         plan,
         graph,

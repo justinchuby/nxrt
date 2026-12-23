@@ -326,9 +326,11 @@ takes precedence. The ordinary attempt uses a private graph copy and shares
 the original weights. A clean coverage or provider admission decline can then
 use the retained offer without rediscovery; kernel build and rollback errors
 are not retried.
-Eligible linked CPU fallback regions are compiled through a facade over
-the same CPU allocation context. If discovery cannot form a complete compiled
-cover, the prior leaf-based split can still be selected before any Compile.
+Eligible CPU fallback regions reuse the configured provider's installed
+compiler or a compiling facade over the same allocation context. The
+compiler must honor the session's source initializer resolver and resources.
+If discovery cannot form a complete compiled cover, the prior leaf-based
+split can still be selected before any Compile.
 A mixed session reports the original graph, not its private compiled regions.
 These plans have the same direct-binding and capture restrictions as
 other mixed sessions; set `NXRT_HETERO=0` when single-provider execution is needed.
