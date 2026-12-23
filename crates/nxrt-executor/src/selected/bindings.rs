@@ -2000,9 +2000,9 @@ impl Executor {
     ) -> Result<DeviceGraphCaptureResult> {
         if optional_ops::graph_uses_optional_ops(&self.graph) {
             return Ok(DeviceGraphCaptureResult::NotCapturable(
-                CaptureDeclineReport::one(CaptureDecline::graph(
-                    "Optional operators use host orchestration and may alias run-scoped payload storage; run this graph eagerly",
-                )),
+                CaptureDeclineReport::graph(
+                    "Optional operators use host orchestration and may alias run-scoped payload storage. Run this graph eagerly",
+                ),
             ));
         }
         if self.cap().device_graph_token.is_some() {
@@ -2211,18 +2211,26 @@ impl Executor {
         }
     }
 
-    pub fn reset_device_graph(&mut self) -> Result<bool> {
+    /// Finish any outstanding validation owned by this region. Returns
+    /// true if this call synchronized the provider. An idle region or an
+    /// already validated binding read needs no additional synchronization.
+    pub fn finish_pending_device_validation(&mut self) -> Result<bool> {
         // Only upgrade a clean completed receipt here. If an earlier output read
         // already observed a failed receipt, leave `AwaitingValidation` intact so
         // `finish_device_validation_boundary()` below consumes and clears the
         // failed boundary while still surfacing the error.
         let _ = self.refresh_awaiting_workspace_completion();
-        let token = self.cap().device_graph_token;
         let has_pending_validation = self.pending_device_validation.is_some()
             || self.workspace_completion == WorkspaceCompletion::AwaitingValidation;
         if has_pending_validation {
             self.finish_device_validation_boundary()?;
-        } else {
+        }
+        Ok(has_pending_validation)
+    }
+
+    pub fn reset_device_graph(&mut self) -> Result<bool> {
+        let token = self.cap().device_graph_token;
+        if !self.finish_pending_device_validation()? {
             self.ep.sync()?;
         }
         let reset = match token {

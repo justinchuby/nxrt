@@ -4709,6 +4709,30 @@ impl RegionRouting {
         Ok(allocator)
     }
 
+    // Routed recordings belong to an exclusive execution lane. A session
+    // boundary cannot retire those recordings or assume a dropped lane
+    // proved completion. Check the runtime even for a single opaque call.
+    pub(crate) fn finish_graph_boundary(&mut self, native: &mut [Executor]) -> Result<()> {
+        self.transfers.settle()?;
+        for region in native {
+            region.finish_pending_device_validation()?;
+        }
+        for part in &self.partitions {
+            if let PartitionRunner::Device(call) = &part.runner {
+                call.invocation.ensure_not_quarantined()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn capture_decline(&self) -> crate::CaptureDeclineReport {
+        crate::CaptureDeclineReport::graph(if self.first_device.is_some() {
+            "Device regions require a retained execution_lane for replay. Run with current feeds and bindings on the lane or run eagerly"
+        } else {
+            "Routed Native regions require per-call binding and publication. Run this plan eagerly with the same bindings"
+        })
+    }
+
     pub(crate) fn warmup_boundaries(&mut self) -> Result<()> {
         self.transfers.settle()?;
         self.shared.warmup()

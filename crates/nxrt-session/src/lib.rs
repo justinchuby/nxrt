@@ -3824,8 +3824,10 @@ impl InferenceSession {
 
     /// Execute once while recording the kernel launches into a device graph.
     ///
-    /// `NotCapturable` means the mandatory all-kernel audit rejected the run
-    /// before stream capture began, so callers may safely retry eagerly.
+    /// `NotCapturable` declines this step before execution, so callers may retry
+    /// eagerly with the same inputs and bindings. Routed plans decline here
+    /// because their Device recordings belong to [Self::execution_lane].
+    /// Errors, including unresolved prior submissions, grant no retry.
     pub fn try_capture_with_device_bindings(
         &mut self,
         inputs: &[(&str, &Tensor)],
@@ -3844,7 +3846,8 @@ impl InferenceSession {
     }
 
     /// Invalidate the installed device graph before reset, rewind, shape change,
-    /// or binding destruction.
+    /// or binding destruction. Routed plans check outstanding completion
+    /// and return `false` because no session-owned graph was installed.
     pub fn reset_device_graph(&mut self) -> Result<bool> {
         self.exec.reset_device_graph()
     }
