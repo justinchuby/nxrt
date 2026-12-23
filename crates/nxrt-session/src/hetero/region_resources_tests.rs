@@ -347,7 +347,7 @@ fn host_resources_survive_compiled_cpu_split_and_reject_rebinding() {
     assert_eq!(calls, [0; 3]);
     let (resources, identity) = envelope(&domain);
     let mut plan = build(graph.clone(), Some(resources.clone())).unwrap();
-    let crate::session_plan::SessionPlan::Mixed { execution, .. } = &plan else {
+    let Some(execution) = plan.routing() else {
         panic!("prepared plugin and CPU regions must share the source plan");
     };
     assert_eq!(execution.compiled_host_partition_count(), 2);

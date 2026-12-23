@@ -94,13 +94,12 @@ pub(crate) fn build_selected_host_cover(
         .as_ref()
         .map(|_| crate::HostTensorAllocator::new(Arc::clone(&owner)))
         .transpose()?;
-    let mut execution = crate::hetero::HeterogeneousExecutor::build(
-        plan, graph, weights, providers, resources, limits,
-    )?;
-    if let Some(allocator) = allocator {
-        execution.set_host_output_allocator(allocator);
+    let mut execution =
+        SessionPlan::build(plan, graph, weights, providers, &owner, resources, limits)?;
+    if let (Some((routes, _)), Some(allocator)) = (execution.routed_mut(), allocator) {
+        routes.set_host_output_allocator(allocator);
     }
-    SessionPlan::mixed(execution, &owner)
+    Ok(execution)
 }
 
 pub(super) fn try_compile_host_root(
@@ -473,7 +472,7 @@ fn build_ordered_with_policy(
     };
     if additional.is_empty() || require_cuda {
         if let Some(exec) = probe_host_root(&graph, primary.as_ref())? {
-            return Ok(SessionPlan::Selected(exec));
+            return Ok(SessionPlan::direct(exec));
         }
         return mixed::build_with_placement(
             graph,
@@ -505,7 +504,7 @@ fn build_ordered_with_policy(
     let mut primary_decline = None;
     for (index, ep) in std::iter::once(&primary).chain(&additional).enumerate() {
         if let Some(exec) = probe_host_root(&graph, ep.as_ref())? {
-            return Ok(SessionPlan::Selected(exec));
+            return Ok(SessionPlan::direct(exec));
         }
         match mixed::build_whole_candidate(
             graph.clone(),
@@ -619,7 +618,7 @@ fn build_ordered_with_policy(
             whole(Selection::Automatic),
             selected,
         )
-        .map(SessionPlan::Selected)
+        .map(SessionPlan::direct)
     } else if let Some(cpu) = selected.fallback_ep.take() {
         mixed::build_with_placement(
             graph,
