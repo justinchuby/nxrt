@@ -61,6 +61,8 @@ struct AcceleratorEp {
     probes: Option<ProbeLog>,
     host_model_paths: Option<ModelPathLog>,
     host_buffer_fallback: Option<Arc<dyn ExecutionProvider>>,
+    host_root_probes: Option<Arc<AtomicUsize>>,
+    host_root_failure: Option<&'static str>,
     host_lowered_work: Option<Arc<[KernelStructure]>>,
     compiled_host_claims: Mutex<Vec<SourceRegionClaim>>,
     compiled_host_folding_only: Mutex<Vec<bool>>,
@@ -83,6 +85,8 @@ impl AcceleratorEp {
             probes: None,
             host_model_paths: None,
             host_buffer_fallback: None,
+            host_root_probes: None,
+            host_root_failure: None,
             host_lowered_work: None,
             compiled_host_claims: Mutex::default(),
             compiled_host_folding_only: Mutex::default(),
@@ -109,6 +113,29 @@ impl AcceleratorEp {
 }
 
 impl ExecutionProvider for AcceleratorEp {
+    fn try_compile_host_root(
+        &self,
+        graph: &Graph,
+        compiler: &dyn nxrt_ep_api::GraphKernelCompiler,
+        context: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> nxrt_ep_api::HostRootBuildResult {
+        let Some(probes) = &self.host_root_probes else {
+            return Ok(None);
+        };
+        probes.fetch_add(1, Ordering::Relaxed);
+        if !graph
+            .nodes()
+            .values()
+            .all(|node| self.allowed.contains(&node.op_type.as_str()))
+        {
+            return Ok(None);
+        }
+        if let Some(reason) = self.host_root_failure {
+            return Err(nxrt_ep_api::EpError::KernelFailed(reason.into()).into());
+        }
+        self.inner.try_compile_host_root(graph, compiler, context)
+    }
+
     fn host_region_compiler(&self) -> Option<&dyn nxrt_ep_api::HostRegionCompiler> {
         self.host_model_paths
             .as_ref()
@@ -1004,6 +1031,49 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
         "{error}"
     );
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn selected_host_root_uses_provider_offer_without_concrete_type_dispatch() {
+    let graph = build_chain(&["Relu"]);
+    let probes = Arc::new(AtomicUsize::new(0));
+    let mut wrapped = AcceleratorEp::new(vec!["Relu"]);
+    wrapped.device = DeviceId::cpu();
+    wrapped.host_root_probes = Some(probes.clone());
+    let wrapped = Arc::new(wrapped);
+    let builder = || crate::InferenceSession::builder().model_graph(graph.clone(), weights());
+    let mut single = builder()
+        .execution_provider(wrapped.clone())
+        .build()
+        .unwrap();
+    assert!(single.exec.adopted_native_host_program());
+    assert_eq!(probes.load(Ordering::Relaxed), 1);
+    let mut ordered = builder()
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(wrapped).then(accel_slot(1, vec!["Relu"]).provider),
+        )
+        .build()
+        .unwrap();
+    assert!(!ordered.exec.adopted_native_host_program());
+    assert_eq!(probes.load(Ordering::Relaxed), 1);
+
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    for session in [&mut single, &mut ordered] {
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [0., 2., 0., 4.]
+        );
+    }
+
+    let mut failing = AcceleratorEp::new(vec!["Relu"]);
+    failing.device = DeviceId::cpu();
+    failing.host_root_probes = Some(probes.clone());
+    failing.host_root_failure = Some("test root compilation failed");
+    let Err(error) = builder().execution_provider(Arc::new(failing)).build() else {
+        panic!("a failed Host root compilation must not retry ordinary execution");
+    };
+    assert!(error.to_string().contains("test root compilation failed"));
+    assert_eq!(probes.load(Ordering::Relaxed), 2);
 }
 
 #[test]
@@ -2172,7 +2242,7 @@ fn linked_cpu_keeps_tensor_sequences_and_optionals_private() {
     graph.add_output(unwrapped);
     let cpu = crate::session_build::auto_detect_cpu_ep().unwrap();
     let declines_root = |graph: &Graph| {
-        crate::session_build::try_compile_cpu_program(
+        crate::session_build::try_compile_host_root(
             graph,
             &weights,
             &crate::ExecutionProviderOrder::new(cpu.clone()),

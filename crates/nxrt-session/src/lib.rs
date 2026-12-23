@@ -891,7 +891,7 @@ struct PreparationOptions {
 }
 
 struct SessionExecutionConfig {
-    try_root_cpu_program: bool,
+    try_host_root: bool,
     preparation: PreparationOptions,
     load_limits: nxrt_loader::OnnxLoadLimits,
     runtime_policy: SessionRuntimePolicy,
@@ -1506,11 +1506,7 @@ impl SessionBuilder {
     )> {
         let (level, ep_context_config, opset_conversion) = Self::parse_options(&self.options)?;
 
-        let prefer_compiled_cpu = matches!(
-            &self.execution_policy,
-            ExecutionPolicy::Auto(DevicePreference::Auto | DevicePreference::Cpu)
-                | ExecutionPolicy::Explicit(_)
-        ) && level == OptimizationLevel::All
+        let prefer_compiled_host_root = level == OptimizationLevel::All
             && opset_conversion == OpsetConversionPolicy::Auto
             && !ep_context_config.enable
             && !self.runtime_policy.require_cuda
@@ -1832,7 +1828,7 @@ impl SessionBuilder {
             ep_context_config,
             model_metadata,
             SessionExecutionConfig {
-                try_root_cpu_program: prefer_compiled_cpu,
+                try_host_root: prefer_compiled_host_root,
                 preparation: PreparationOptions {
                     level,
                     conversion: opset_conversion,
@@ -2688,7 +2684,7 @@ impl InferenceSession {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
-                try_root_cpu_program: true,
+                try_host_root: true,
                 preparation: PreparationOptions::default(),
                 load_limits: nxrt_loader::OnnxLoadLimits::default(),
                 runtime_policy: SessionRuntimePolicy::default(),
@@ -2748,7 +2744,7 @@ impl InferenceSession {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
-                try_root_cpu_program: fallback.is_none(),
+                try_host_root: fallback.is_none(),
                 preparation: PreparationOptions::default(),
                 load_limits: nxrt_loader::OnnxLoadLimits::default(),
                 runtime_policy: SessionRuntimePolicy::default(),
@@ -2791,7 +2787,7 @@ impl InferenceSession {
         execution: SessionExecutionConfig,
     ) -> Result<Self> {
         let SessionExecutionConfig {
-            try_root_cpu_program,
+            try_host_root,
             preparation,
             load_limits,
             runtime_policy,
@@ -2867,8 +2863,8 @@ impl InferenceSession {
 
         let exec = {
             let mut span = trace_span("session.executor_build", "session");
-            let compiled = if try_root_cpu_program {
-                crate::session_build::try_compile_cpu_program(
+            let compiled = if try_host_root {
+                crate::session_build::try_compile_host_root(
                     &graph,
                     &weights,
                     &providers,
@@ -4055,7 +4051,7 @@ mod device_binding_tests {
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
-                try_root_cpu_program: false,
+                try_host_root: false,
                 fallback_provider: None,
                 execution_resources: None,
                 shared_weights: None,
@@ -4145,7 +4141,7 @@ mod device_binding_tests {
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
-                try_root_cpu_program: false,
+                try_host_root: false,
                 fallback_provider: None,
                 execution_resources: None,
                 shared_weights: None,
@@ -4265,7 +4261,7 @@ mod device_binding_tests {
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
-                try_root_cpu_program: false,
+                try_host_root: false,
                 fallback_provider: None,
                 execution_resources: None,
                 shared_weights: None,
@@ -4434,7 +4430,7 @@ mod device_binding_tests {
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
-                try_root_cpu_program: false,
+                try_host_root: false,
                 fallback_provider: None,
                 execution_resources: None,
                 shared_weights: None,

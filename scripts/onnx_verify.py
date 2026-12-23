@@ -14,7 +14,9 @@ def prefix_commit(graph, states):
 
     states contains pairs of the actual input and output values for each cache.
     Call after activation casts so history includes exactly the values consumed
-    by the convolution. The caller supplies 0 <= rejected < verified token count.
+    by the convolution. For fixed-size state, publish the trace in place of
+    the final state. Attention still publishes its growing cache directly.
+    The caller supplies 0 <= rejected < verified token count.
     """
     commit = ir.Graph([], [], nodes=[], opset_imports={"": OPSET}, name="prefix_commit")
     gb = GraphBuilder(commit)
@@ -22,11 +24,17 @@ def prefix_commit(graph, states):
     rejected = gb.input("rejected", dtype=ir.DataType.INT64, shape=[1])
     step = None
 
-    def expose(value, port, dtype, shape):
+    def expose(value, present, dtype, shape):
+        port = "trace." + present.name
         value.name = port
         value.type = ir.TensorType(dtype)
         value.shape = ir.Shape(shape)
-        graph.outputs.append(value)
+        # The trace contains every legal boundary, including full acceptance.
+        # Leave required operator outputs and any internal users intact.
+        if present in graph.outputs:
+            graph.outputs[graph.outputs.index(present)] = value
+        else:
+            graph.outputs.append(value)
         return gb.input(port, dtype=dtype, shape=shape)
 
     for past, present in states:
@@ -45,7 +53,7 @@ def prefix_commit(graph, states):
             if len(shape) != 4 or len(node.outputs) != 2 or len(node.inputs) < 4 or node.inputs[3] is not past:
                 raise ValueError(f"Expected a single recurrent state pair for {present.name}")
             node.resize_outputs(3)
-            trace = expose(node.outputs[2], "trace." + present.name, raw.dtype,
+            trace = expose(node.outputs[2], present, raw.dtype,
                            [shape[0], "sequence", *shape[1:]])
             if step is None:
                 step = op.Squeeze(op.Sub([-1], rejected), [0])
@@ -63,7 +71,7 @@ def prefix_commit(graph, states):
                 raise ValueError(f"Expected {past.name} as convolution history for {present.name}")
             joined = ir.node("Concat", [history, node.inputs[0]], {"axis": 2})
             graph.append(joined)
-            trace = expose(joined.outputs[0], "trace." + present.name, raw.dtype,
+            trace = expose(joined.outputs[0], present, raw.dtype,
                            [*shape[:2], "history_and_sequence"])
             end = op.Sub(op.Shape(trace, start=2, end=3), rejected)
             selected = op.Slice(trace, op.Sub(end, [shape[2]]), end, [2])
