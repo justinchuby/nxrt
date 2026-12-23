@@ -4920,8 +4920,9 @@ mod tests {
             let mut wrong = memory_info::identity(info).unwrap().0;
             wrong.id += 1;
             assert!(registered.resolve(Some(wrong)).is_none());
+            let lifetime = memory_info::lifetime(info);
             drop(registered);
-            assert!(memory_info::identity(info).is_none());
+            assert!(lifetime.upgrade().is_none());
         }
     }
 
@@ -5221,8 +5222,9 @@ mod tests {
         assert_eq!(registration.resolve(Some(actual)), Some(copied));
         actual.alignment = 32;
         assert!(registration.resolve(Some(actual)).is_none());
+        let lifetime = memory_info::lifetime(copied);
         drop(registration);
-        assert!(memory_info::identity(copied).is_none());
+        assert!(lifetime.upgrade().is_none());
         assert!(memory_info::identity(info).is_some());
         unsafe { memory_info::release(info) };
     }
@@ -5273,14 +5275,16 @@ mod tests {
             })
         });
         assert_ne!(copies[0], copies[1]);
+        let lifetimes = copies.map(memory_info::lifetime);
         unsafe { release_ep_device(handles[0]) };
-        assert!(memory_info::identity(copies[0]).is_none());
+        assert!(lifetimes[0].upgrade().is_none());
+        assert!(lifetimes[1].upgrade().is_some());
         assert_eq!(
             memory_info::identity(copies[1]),
             memory_info::identity(info)
         );
         drop(DISCOVERY.with_borrow_mut(Option::take));
-        assert!(memory_info::identity(copies[1]).is_none());
+        assert!(lifetimes[1].upgrade().is_none());
         assert!(memory_info::identity(info).is_some());
         unsafe { memory_info::release(info) };
     }

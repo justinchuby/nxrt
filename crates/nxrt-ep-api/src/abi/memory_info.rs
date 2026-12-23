@@ -28,6 +28,8 @@ struct MemoryInfo {
 }
 
 struct OwnedMemoryInfo {
+    #[cfg(test)]
+    lifetime: std::sync::Arc<()>,
     device: MemoryDevice,
     name: CString,
     allocator: ort::OrtAllocatorType,
@@ -48,6 +50,14 @@ static HOST: MemoryInfo = MemoryInfo {
 fn descriptors() -> &'static Mutex<HashMap<usize, Box<OwnedMemoryInfo>>> {
     static DESCRIPTORS: OnceLock<Mutex<HashMap<usize, Box<OwnedMemoryInfo>>>> = OnceLock::new();
     DESCRIPTORS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// An address may already name another test's descriptor after release.
+// Watch this instance without retaining its allocation or its address.
+#[cfg(test)]
+pub(super) fn lifetime(info: *const ort::OrtMemoryInfo) -> std::sync::Weak<()> {
+    let table = descriptors().lock().unwrap_or_else(|e| e.into_inner());
+    std::sync::Arc::downgrade(&table[&(info as usize)].lifetime)
 }
 
 pub(super) fn host_cpu_memory_info() -> *const ort::OrtMemoryInfo {
@@ -86,6 +96,8 @@ pub(super) struct RegisteredMemoryInfo(*mut ort::OrtMemoryInfo);
 impl RegisteredMemoryInfo {
     pub(super) fn copy_from(info: *const ort::OrtMemoryInfo) -> Option<Self> {
         let copy = inspect(info, |device, name, allocator| OwnedMemoryInfo {
+            #[cfg(test)]
+            lifetime: Default::default(),
             device,
             name: name.to_owned(),
             allocator,
@@ -156,6 +168,8 @@ pub(super) unsafe extern "C" fn create(
     }
 
     let info = insert_descriptor(OwnedMemoryInfo {
+        #[cfg(test)]
+        lifetime: Default::default(),
         device: MemoryDevice {
             kind,
             memory_type,
