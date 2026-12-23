@@ -172,6 +172,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
         .with_encoder(roberta::prepare_prelayernorm, true),
     FamilyRegistration::new("roformer").with_encoder(roformer::prepare, true),
     segformer::REGISTRATION,
+    waveform::SEW,
     siglip::REGISTRATION,
     siglip_text::REGISTRATION,
     siglip_vision::REGISTRATION,

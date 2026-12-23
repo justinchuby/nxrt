@@ -14,12 +14,12 @@ use nxrt_mobius::{
     models::waveform_transformer_encoder::{
         AffineNorm, EncoderNormalization, FrameOutput, GatedRelativePosition, Ports, PositionConv,
         PositionConvLayer, PositionEmbedding, RelativeGate, StemConv, StemNorm, TdnnLayer,
-        TransformerLayer, WaveformTransformerEncoder, XVectorHead,
+        TemporalSqueeze, TransformerLayer, WaveformTransformerEncoder, XVectorHead,
     },
     nn::Activation,
 };
 use serde::{Deserialize, de::IgnoredAny};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
 pub use nxrt_mobius::models::waveform_transformer_encoder::{
     WaveformGeometry, XVectorSampleRequirements,
@@ -43,6 +43,9 @@ pub(crate) const UNISPEECH: crate::family_registry::FamilyRegistration =
 pub(crate) const UNISPEECH_SAT: crate::family_registry::FamilyRegistration =
     crate::family_registry::FamilyRegistration::new(UNISPEECH_SAT_PROFILE.key)
         .with_explicit_component("import_unispeech_sat_checkpoint");
+pub(crate) const SEW: crate::family_registry::FamilyRegistration =
+    crate::family_registry::FamilyRegistration::new(SEW_PROFILE.key)
+        .with_explicit_component("import_sew_checkpoint");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaveformMask {
@@ -59,7 +62,7 @@ pub enum WaveformMask {
 /// `geometry.minimum_samples(batch)`. Mask mode selects the graph input schema.
 ///
 /// Output `last_hidden_state` is Float32 `[batch, frames, hidden_size]`.
-/// All supported feature profiles except HuBERT also return normalized
+/// All supported feature profiles except HuBERT and SEW also return normalized
 /// `extract_features` before projection.
 /// Outputs have `geometry.frames(samples)` frames, including padded queries.
 pub struct ImportedWaveformFeatures {
@@ -156,6 +159,18 @@ pub fn import_unispeech_sat_checkpoint(
     mask: WaveformMask,
 ) -> Result<ImportedWaveformFeatures> {
     import_features(directory, admission, options, mask, &UNISPEECH_SAT_PROFILE)
+}
+
+/// Import original Float32 `SEWModel` features at the restored stem frame rate.
+/// The waveform width must fit at least one complete squeeze window as reported
+/// by `geometry.minimum_samples(batch)`.
+pub fn import_sew_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    mask: WaveformMask,
+) -> Result<ImportedWaveformFeatures> {
+    import_features(directory, admission, options, mask, &SEW_PROFILE)
 }
 
 /// Import raw Float32 frame `logits` for adapter-free waveform CTC models.
@@ -376,6 +391,7 @@ struct Family {
     extracted: bool,
     optional_feature_norm: bool,
     always_spec_embedding: bool,
+    squeezed: bool,
 }
 
 impl Family {
@@ -399,12 +415,13 @@ impl Family {
             extracted: true,
             optional_feature_norm: false,
             always_spec_embedding: false,
+            squeezed: false,
         }
     }
 
     fn for_type(model_type: &str) -> Result<&'static Self> {
         [&WAV2VEC2_PROFILE, &HUBERT_PROFILE, &DATA2VEC_AUDIO_PROFILE, &WAVLM_PROFILE,
-            &UNISPEECH_PROFILE, &UNISPEECH_SAT_PROFILE]
+            &UNISPEECH_PROFILE, &UNISPEECH_SAT_PROFILE, &SEW_PROFILE]
             .into_iter().find(|f| f.key == model_type).with_context(|| {
                 format!("waveform model_type {model_type:?} is unsupported; supply a documented waveform checkpoint")
             })
@@ -479,6 +496,19 @@ static UNISPEECH_SAT_PROFILE: Family = Family {
     )
 };
 
+static SEW_PROFILE: Family = Family {
+    extracted: false,
+    squeezed: true,
+    ..Family::standard(
+        "sew",
+        "sew.",
+        "SEWModel",
+        "SEWForCTC",
+        "SEWForSequenceClassification",
+        None,
+    )
+};
+
 #[derive(Clone, Copy)]
 enum Task {
     Features(&'static Family),
@@ -528,6 +558,7 @@ struct Config {
     feat_extract_norm: Option<String>,
     feat_extract_activation: Option<String>,
     feat_proj_layer_norm: Option<bool>,
+    squeeze_factor: Option<usize>,
     conv_pos_batch_norm: Option<bool>,
     conv_dim: Option<Vec<usize>>,
     conv_stride: Option<Vec<usize>>,
@@ -653,6 +684,8 @@ struct Config {
     _eos_token_id: Option<IgnoredAny>,
     #[serde(rename = "tokenizer_class")]
     _tokenizer_class: Option<IgnoredAny>,
+    #[serde(rename = "feature_extractor_type")]
+    _feature_extractor_type: Option<IgnoredAny>,
     id2label: Option<BTreeMap<usize, String>>,
     label2id: Option<BTreeMap<String, usize>>,
     #[serde(rename = "problem_type")]
@@ -775,9 +808,40 @@ fn prepare(
     let xvector = matches!(task, Task::XVector)
         .then(|| XVectorLayout::from_config(&c, class))
         .transpose()?;
-    let conv_dim = c.conv_dim.unwrap_or_else(|| vec![512; 7]);
-    let conv_stride = c.conv_stride.unwrap_or_else(|| vec![5, 2, 2, 2, 2, 2, 2]);
-    let conv_kernel = c.conv_kernel.unwrap_or_else(|| vec![10, 3, 3, 3, 3, 2, 2]);
+    let squeeze = if family.squeezed {
+        let value = c.squeeze_factor.unwrap_or(2);
+        ensure!(
+            c.do_stable_layer_norm != Some(true),
+            "{class} uses post-residual encoder normalization; remove do_stable_layer_norm"
+        );
+        Some(
+            NonZeroUsize::new(value)
+                .filter(|n| i64::try_from(n.get()).is_ok())
+                .with_context(|| {
+                    format!("{class} squeeze_factor={value} must be positive and fit ONNX Int64")
+                })?,
+        )
+    } else {
+        ensure!(
+            c.squeeze_factor.is_none(),
+            "{class} does not use temporal squeeze; remove the incompatible squeeze_factor setting"
+        );
+        None
+    };
+    let (dims, strides, kernels): (&[usize], &[usize], &[usize]) = if family.squeezed {
+        (
+            &[
+                64, 128, 128, 128, 128, 256, 256, 256, 256, 512, 512, 512, 512,
+            ],
+            &[5, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1],
+            &[10, 3, 1, 3, 1, 3, 1, 3, 1, 2, 1, 2, 1],
+        )
+    } else {
+        (&[512; 7], &[5, 2, 2, 2, 2, 2, 2], &[10, 3, 3, 3, 3, 2, 2])
+    };
+    let conv_dim = c.conv_dim.unwrap_or_else(|| dims.to_vec());
+    let conv_stride = c.conv_stride.unwrap_or_else(|| strides.to_vec());
+    let conv_kernel = c.conv_kernel.unwrap_or_else(|| kernels.to_vec());
     let conv_bias = c.conv_bias.unwrap_or(false);
     let (pos_kernel, pos_layers) = if stacked_positions {
         let layers = c.num_conv_pos_embeddings.unwrap_or(5);
@@ -927,20 +991,32 @@ fn prepare(
         }
         let feature_norm = feature_layer_norm
             .then(|| {
-                norm(
-                    &mut roles,
-                    &format!("{prefix}feature_projection.layer_norm"),
-                    channels,
-                    epsilon,
-                )
+                let path = if family.squeezed {
+                    "layer_norm"
+                } else {
+                    "feature_projection.layer_norm"
+                };
+                norm(&mut roles, &format!("{prefix}{path}"), channels, epsilon)
             })
             .transpose()?;
-        let feature_projection = roles.linear(
-            &format!("{prefix}feature_projection.projection"),
-            hidden,
-            channels,
-            true,
-        )?;
+        let feature_projection = (!family.squeezed || hidden != channels)
+            .then(|| {
+                let path = if family.squeezed {
+                    "feature_projection"
+                } else {
+                    "feature_projection.projection"
+                };
+                roles.linear(&format!("{prefix}{path}"), hidden, channels, true)
+            })
+            .transpose()?;
+        let squeeze = squeeze.map(|factor| {
+            let width = hidden.checked_mul(factor.get()).filter(|&n| i64::try_from(n).is_ok())
+                .with_context(|| format!("{class} hidden_size={hidden} times squeeze_factor={factor} exceeds ONNX Int64 channels"))?;
+            Ok::<_, anyhow::Error>(TemporalSqueeze {
+                factor,
+                upsample: roles.linear(&format!("{prefix}encoder.upsample.projection"), width, hidden, true)?,
+            })
+        }).transpose()?;
         let position_root = format!("{prefix}encoder.pos_conv_embed");
         let position = if let Some(depth) = pos_layers {
             let layers = (0..depth)
@@ -1095,6 +1171,7 @@ fn prepare(
                 feature_norm,
                 feature_projection,
                 position,
+                squeeze,
                 relative_position,
                 normalization,
                 heads,
