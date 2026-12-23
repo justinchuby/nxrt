@@ -344,6 +344,15 @@ the copy path. Caller inputs and initializers retain their original owners.
   before enqueue. Certified single calls follow the same path. Other calls
   retain per-call scratch budgets and fences. The `session.device_sequence`
   trace records the number of certified calls in `calls`. Ordinary `run` stays eager.
+- After a successful ordered submission or steady fixed-sequence replay,
+  the calling thread runs the next consecutive CPU regions whose inputs
+  are external or already local. The plan stops at the first import,
+  transfer or new Device submission. It never moves a later region ahead
+  of a blocked one. The `session.independent_cpu_regions` span records the
+  planned count in `regions`. A CPU error still drains the stream. A partial
+  submission skips CPU work and fences all submitted calls. If completion
+  is unknown, the runtime retains buffers and any captured executable.
+  Cold capture and recapture keep their preparation fences.
 - Call `InferenceSession::heterogeneous_plan` to inspect mixed placement.
   Explicit and automatic placement share `InferenceSession::execution_lane`.
   A lane borrows the session exclusively and retains the Device stream across

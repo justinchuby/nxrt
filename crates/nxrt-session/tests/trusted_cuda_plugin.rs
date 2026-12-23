@@ -2204,6 +2204,63 @@ fn check_mixed_capture_host_consumer(
     Ok(())
 }
 
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn mixed_cuda_independent_host_runs_before_eager_and_replay_fences()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, a, b, c] = ["x", "a", "b", "c"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![c, b, a]);
+    let device = [("Sigmoid", a), ("Relu", b)]
+        .map(|(op, out)| [graph.insert_node(Node::new(NodeId(0), op, vec![Some(x)], vec![out]))]);
+    let cpu = graph.insert_node(Node::new(NodeId(0), "Softplus", vec![Some(x)], vec![c]));
+    let cuts = [device[0].as_slice(), device[1].as_slice()];
+    let mut session = build_mixed_capture_fixture(&graph, &device, cpu, Some(&cuts))?;
+    let (trace, events) = nxrt_tracer::TraceContext::in_memory();
+    trace.set_enabled(true);
+    let _span = trace.span("test.independent_host", "test");
+    let mut lane = session.execution_lane();
+    for (step, input) in [[-1f32, 2.], [3., -2.], [-4., 5.]].into_iter().enumerate() {
+        if step == 1 {
+            lane.enable_fixed_sequence_capture()?;
+        }
+        let tensor = Tensor::from_f32(&[2], &input)?;
+        let outputs = lane.run(&[("x", &tensor)])?;
+        assert_eq!(outputs.len(), 3);
+        let expected = [
+            input.map(|v| v.exp().ln_1p()),
+            input.map(|v| v.max(0.)),
+            input.map(|v| 1. / (1. + (-v).exp())),
+        ];
+        for (output, expected) in outputs.iter().zip(expected) {
+            for (got, want) in output.to_vec_f32().into_iter().zip(expected) {
+                assert!((got - want).abs() <= 2e-6);
+            }
+        }
+    }
+    assert_eq!(lane.captured_device_sequence_count(), 1);
+    // One eager submission and one steady replay. Preparation is fenced.
+    let spans = events.events();
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|e| e.name == "session.independent_cpu_regions")
+            .count(),
+        2
+    );
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|e| e.name == "session.device_sequence_replay")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
 fn build_mixed_capture_fixture(
     graph: &Graph,
     device_regions: &[[NodeId; 1]],
