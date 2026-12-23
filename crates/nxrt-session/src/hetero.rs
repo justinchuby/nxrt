@@ -3718,10 +3718,22 @@ fn plan_outputs(graph: &Graph, parts: &[PartitionExecutor]) -> Result<Box<[Outpu
         .collect()
 }
 
+/// Source independence alone does not let us advance a mutable stream
+/// before a Device failure is known. Query the compiled region's existing
+/// inventory once at planning time. An unknown inventory keeps its fence.
+fn has_stateless_inventory(executor: &mut Executor) -> bool {
+    let mut empty = true;
+    let inventory = executor.visit_node_execution_states(&mut |_, _| {
+        empty = false;
+        Ok(())
+    });
+    inventory.is_ok() && empty
+}
+
 /// Record every legal submission start, including suffixes needed when a
 /// stream declines a call in the middle. Never extend a Device lifetime past
 /// its scheduled release or move an upload before its original boundary.
-fn plan_device_submissions(parts: &mut [PartitionExecutor]) {
+fn plan_device_submissions(parts: &mut [PartitionExecutor], native: &mut [Executor]) {
     for next in (1..parts.len()).rev() {
         let (before, after) = parts.split_at_mut(next);
         let current = &mut before[next - 1];
@@ -3734,6 +3746,9 @@ fn plan_device_submissions(parts: &mut [PartitionExecutor]) {
         call.independent_cpu = after
             .iter()
             .take_while(|part| {
+                let PartitionRunner::Native(index) = part.runner else {
+                    return false;
+                };
                 matches!(
                     part.partition.execution,
                     PartitionExecution::CompiledHost(_)
@@ -3742,6 +3757,7 @@ fn plan_device_submissions(parts: &mut [PartitionExecutor]) {
                         input.owner == part.partition.ep
                             && matches!(input.source, InputSource::External | InputSource::Resident)
                     })
+                    && has_stateless_inventory(&mut native[index.0])
             })
             .count();
         if let PartitionRunner::Device(next_call) = &following.runner
@@ -4197,7 +4213,7 @@ impl SessionPlan {
         let outputs = plan_outputs(&graph, &partition_executors)?;
         plan_releases(&outputs, &mut partition_executors);
         if device_disposition == Some(PluginOutputDisposition::Resident) {
-            plan_device_submissions(&mut partition_executors);
+            plan_device_submissions(&mut partition_executors, &mut native);
         }
         let shared = SharedBoundaries::plan(&graph, &plan, &provider_by_ep)?;
         let routes = RegionRouting {
@@ -4874,18 +4890,19 @@ impl RegionRouting {
             Some(cache) => cache.region_scratch.entry(index).or_default(),
             None => &mut cold,
         };
-        let completed = resolved
-            .prepare_budgeted_dispatch(
-                stream,
-                &inputs,
-                &mut outputs,
-                loans,
-                self.device_scratch_bytes,
-            )?
-            .run()?;
+        let mut dispatch = resolved.prepare_budgeted_dispatch(
+            stream,
+            &inputs,
+            &mut outputs,
+            loans,
+            self.device_scratch_bytes,
+        )?;
+        // Only this call can be in flight. Its fence still allows the same
+        // independent Host prefix as an ordered sequence or fixed replay.
         self.last_transfer_count += transfers;
+        let completed = dispatch.run_during(|| run.advance(self, index + 1))?;
         *loans = completed.scratch;
-        Self::publish_device_outputs(part, completed.outputs, run.residents)?;
+        Self::publish_device_outputs(&self.partitions[index], completed.outputs, run.residents)?;
         Ok(1)
     }
 

@@ -1579,7 +1579,15 @@ impl PreparedBudgetedDispatch {
     /// Run once and explicitly fence. The returned loans are those actually
     /// requested at this geometry, not a certificate for other inputs or runs.
     pub fn run(&mut self) -> Result<CompletedDeviceDispatch> {
-        self.0.enqueue()?.finish_with_scratch()
+        self.run_during(|| {})
+    }
+
+    /// Run independent Host work after successful Compute and before Flush.
+    /// The stream remains exclusively reserved and owns all requested scratch
+    /// until completion. A failed submission skips the callback. Unwinding
+    /// still drains the stream or quarantines the pending owners.
+    pub fn run_during(&mut self, independent: impl FnOnce()) -> Result<CompletedDeviceDispatch> {
+        self.0.enqueue()?.finish_during(independent)
     }
 }
 
@@ -1594,7 +1602,13 @@ impl PendingDeviceDispatch {
     /// Loans remain exclusive and can be bound again, without allocating new
     /// backing, after the fence proves completion.
     pub fn finish_with_scratch(self) -> Result<CompletedDeviceDispatch> {
-        self.pending.finish(|[call]| call.publish())
+        self.finish_during(|| {})
+    }
+
+    fn finish_during(self, independent: impl FnOnce()) -> Result<CompletedDeviceDispatch> {
+        self.pending
+            .during(independent)
+            .finish(|[call]| call.publish())
     }
 }
 

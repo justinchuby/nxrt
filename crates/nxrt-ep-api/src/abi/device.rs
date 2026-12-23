@@ -3551,6 +3551,38 @@ mod tests {
                 .to_string();
             assert!(error.contains("3-byte budget"), "{error}");
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
+            // The Host callback runs with all Device owners still live.
+            // Even a panic must fence before dropping the output and scratch.
+            let mut interrupted = invocation
+                .prepare_budgeted_dispatch(
+                    &stream,
+                    &[&first],
+                    &mut vec![stream.allocate(4).unwrap()],
+                    &mut Vec::new(),
+                    4,
+                    None,
+                )
+                .unwrap();
+            let flushes = FLUSHES.load(Relaxed);
+            let frees = DEVICE_FREES.load(Relaxed);
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                interrupted
+                    .run_during(|| {
+                        assert_eq!(FLUSHES.load(Relaxed), flushes);
+                        assert_eq!(DEVICE_FREES.load(Relaxed), frees);
+                        let error = stream.allocate(4).err().unwrap().to_string();
+                        assert!(error.contains("PendingDispatch"), "{error}");
+                        panic!("independent Host work failed");
+                    })
+                    .unwrap();
+            }))
+            .unwrap_err();
+            assert_eq!(
+                panic.downcast_ref::<&str>(),
+                Some(&"independent Host work failed")
+            );
+            assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
+            assert_eq!(DEVICE_FREES.load(Relaxed), frees + 2);
             let mut output = vec![stream.allocate(4).unwrap()];
             let allocations = DEVICE_ALLOCS.load(Relaxed);
             let mut warm = invocation
