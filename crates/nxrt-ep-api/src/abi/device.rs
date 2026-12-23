@@ -3685,6 +3685,50 @@ mod tests {
             let rejected = stream.prepare_fixed_sequence(&mut calls).err().unwrap();
             assert!(rejected.to_string().contains("does not certify"));
             CERTIFIED_STREAM.with(|expected| expected.set(LAST_STREAM.with(Cell::get)));
+            {
+                let linked = |call| {
+                    invocation
+                        .prepare_sequence_dispatch(
+                            &stream,
+                            &[DeviceDispatchInput::EarlierOutput { call, output: 0 }],
+                            &mut vec![stream.allocate(4).unwrap()],
+                            &mut vec![],
+                            None,
+                        )
+                        .unwrap()
+                };
+                let computes = COMPUTES.load(Relaxed);
+                let flushes = FLUSHES.load(Relaxed);
+                let mut invalid = [prepare(&seed, vec![]), linked(0), linked(2)];
+                let error = stream.run_certified_dispatches(&mut invalid).err().unwrap();
+                assert!(error.to_string().contains("strictly earlier producer"));
+                assert_eq!(COMPUTES.load(Relaxed), computes);
+                assert_eq!(FLUSHES.load(Relaxed), flushes);
+
+                // Fan out the first output to a non-adjacent consumer.
+                let mut sequence = [prepare(&seed, vec![]), linked(0), linked(1), linked(0)];
+                let allocations = DEVICE_ALLOCS.load(Relaxed);
+                let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+                let completed = stream.run_certified_dispatches(&mut sequence).unwrap();
+                assert_eq!(COMPUTES.load(Relaxed), computes + 4);
+                assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
+                assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
+                assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies);
+                assert_eq!(completed.len(), 4);
+                for (call, expected) in completed.iter().zip([8_u32, 9, 10, 9]) {
+                    assert_eq!(
+                        stream.readback(&call.outputs[0]).unwrap(),
+                        expected.to_ne_bytes()
+                    );
+                }
+
+                let mut single = [prepare(&seed, vec![])];
+                let result = stream.run_certified_dispatches(&mut single).unwrap();
+                assert_eq!(
+                    stream.readback(&result[0].outputs[0]).unwrap(),
+                    8_u32.to_ne_bytes()
+                );
+            }
             let mut scratch_bound = [prepare(&seed, vec![stream.allocate(4).unwrap()])];
             let rejected = stream
                 .prepare_fixed_sequence(&mut scratch_bound)

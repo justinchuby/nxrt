@@ -4660,7 +4660,32 @@ fn fan_out_boundary_transfer_is_deduplicated() {
 }
 
 #[test]
-fn paired_dispatch_needs_resident_inputs_and_no_early_device_release() {
+fn device_ports_forward_only_same_owner_outputs_in_the_submitted_prefix() {
+    let mut graph = Graph::new();
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+    let a = graph.create_named_value("a", DataType::Float32, static_shape([2]));
+    let b = graph.create_named_value("b", DataType::Float32, static_shape([3]));
+    let c = graph.create_named_value("c", DataType::Float32, static_shape([2]));
+    let ep = EpId(1);
+    let mut produced = HashMap::new();
+    let first = DevicePorts::plan(&graph, 5, ep, &[x], &[a, b], &mut produced).unwrap();
+    let next = DevicePorts::plan(&graph, 6, ep, &[b], &[c], &mut produced).unwrap();
+    let last = DevicePorts::plan(&graph, 7, ep, &[a, c], &[], &mut produced).unwrap();
+    let other = DevicePorts::plan(&graph, 8, EpId(2), &[a], &[], &mut produced).unwrap();
+    assert_eq!(&*first.output_bytes, &[8, 12]);
+    assert_eq!(first.forwarded(0, 5), None);
+    assert_eq!(next.forwarded(0, 5), Some((0, 1)));
+    assert_eq!(last.forwarded(0, 5), Some((0, 0)));
+    assert_eq!(last.forwarded(1, 5), Some((1, 0)));
+    // A shorter submission must bind earlier results as residents.
+    assert_eq!(last.forwarded(0, 6), None);
+    assert_eq!(last.forwarded(1, 6), Some((0, 0)));
+    assert_eq!(last.forwarded(1, 7), None);
+    assert_eq!(other.forwarded(0, 5), None);
+}
+
+#[test]
+fn ordered_dispatch_needs_resident_inputs_and_no_early_device_release() {
     let device = EpId(1);
     let mut input = RegionInput {
         name: "x".into(),
