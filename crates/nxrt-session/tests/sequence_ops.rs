@@ -904,9 +904,13 @@ fn sequence_construct_graph_output_succeeds() {
         &[],
         &[],
     );
-    g.add_output(seq);
+    g.set_outputs(vec![seq, a, seq]);
     let mut s = InferenceSession::from_graph(g).expect("build");
+    let error = s.run(&[]).unwrap_err().to_string();
+    assert!(error.contains("run_outputs"), "{error}");
     let mut outputs = s.run_outputs(&[]).expect("run");
+    assert_eq!(outputs[1].as_tensor().unwrap().to_vec_f32(), [1., 2.]);
+    assert_eq!(outputs[2].as_sequence().unwrap().length(), 2);
     let sequence = outputs.remove(0).into_sequence().expect("sequence output");
     assert_eq!(sequence.length(), 2);
     assert_eq!(

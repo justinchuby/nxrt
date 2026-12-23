@@ -5289,7 +5289,7 @@ fn repeated_string_results_match_across_whole_and_mixed_plans() {
     let mut whole = crate::InferenceSession::from_graph(graph.clone()).unwrap();
     let providers = [accel_slot(0, vec!["Neg"]), cpu_slot(1)];
     let limits = OnnxLoadLimits::default();
-    let mut mixed = HeterogeneousExecutor::build(
+    let mixed = HeterogeneousExecutor::build(
         plan(&graph, &providers, &limits).unwrap(),
         &graph,
         &weights(),
@@ -5298,6 +5298,7 @@ fn repeated_string_results_match_across_whole_and_mixed_plans() {
         &limits,
     )
     .unwrap();
+    let mut mixed = crate::session_plan::SessionPlan::mixed(mixed, &providers[1].provider).unwrap();
     for (value, word) in [(3., "a"), (-2., "b")] {
         let x = Tensor::from_f32(&[4], &[value; 4]).unwrap();
         let strings = Tensor::from_strings(vec![4], vec![word.to_owned(); 4]).unwrap();
@@ -5305,6 +5306,7 @@ fn repeated_string_results_match_across_whole_and_mixed_plans() {
         for outputs in [
             whole.run_outputs(&feeds).unwrap(),
             mixed.run_outputs(&feeds).unwrap(),
+            mixed.run_outputs_with_maps(&feeds, &[]).unwrap(),
         ] {
             assert_eq!(outputs[3].as_tensor().unwrap().to_vec_f32(), [-value; 4]);
             assert_eq!(
@@ -5471,6 +5473,23 @@ fn repeated_map_results_keep_typed_rows_after_a_later_run() {
         .insert("classlabels_int64s".into(), Attribute::Ints(vec![1, 0]));
     graph.insert_node(zip);
     let mut session = crate::InferenceSession::from_graph(graph).unwrap();
+    let x = Tensor::from_f32(&[1, 2], &[5., 6.]).unwrap();
+    let feeds = [("scores", &x)];
+    let before = session.cache_stats();
+    let error = session.run(&feeds).unwrap_err().to_string();
+    assert!(
+        error.contains("maps") && error.contains("run_outputs"),
+        "{error}"
+    );
+    let crate::DeviceGraphCaptureResult::NotCapturable(report) = session
+        .try_capture_with_device_bindings(&feeds, &mut [])
+        .unwrap()
+    else {
+        panic!("a map output must decline capture before recording");
+    };
+    assert!(report.to_string().contains("maps"), "{report}");
+    let after = session.cache_stats();
+    assert_eq!((before.hits, before.misses), (after.hits, after.misses));
     let mut run = |values: [f32; 2]| {
         let x = Tensor::from_f32(&[1, 2], &values).unwrap();
         session.run_outputs(&[("scores", &x)]).unwrap()

@@ -52,7 +52,7 @@ pub use nxrt_executor::ProviderPlacement;
 use nxrt_executor::{contains_model_function_calls, expand_model_function_nodes};
 use nxrt_executor::{
     legalize_for_placement,
-    selected::{OutputPositions, RegionFeed, RegionInputs, TensorInputPlan},
+    selected::{OutputPositions, RegionFeed, RegionInputs, RegionOutputs, TensorInputPlan},
 };
 use nxrt_ir::{
     DataType, Graph, GraphViewCache, Node, NodeId, TensorLayout, ValueId, WeightRef,
@@ -3287,46 +3287,11 @@ enum OutputSlot {
     Repeat(usize),
 }
 
-/// Publish directly into the caller's result type, retaining the graph's
-/// original indices even for externally bound and repeated outputs.
-enum Publication<'a> {
-    Tensors(&'a mut Vec<Tensor>),
-    Values(&'a mut Vec<crate::SessionOutput>),
-    Bound(&'a mut HostBindings, &'a mut crate::DeviceBindingOutputs),
-}
-
-impl Publication<'_> {
-    fn region(&mut self, index: usize) -> Option<&mut RegionBindings> {
-        match self {
-            Self::Bound(plan, _) => plan.regions.get_mut(&index),
-            _ => None,
-        }
-    }
-
-    fn push(&mut self, tensor: Tensor) {
-        match self {
-            Self::Tensors(outputs) => outputs.push(tensor),
-            Self::Values(outputs) => outputs.push(crate::SessionOutput::Tensor(tensor)),
-            Self::Bound(_, outputs) => outputs.push(Some(tensor)),
-        }
-    }
-
-    fn repeat(&mut self, first: usize) -> Result<()> {
-        let tensor = match self {
-            Self::Tensors(outputs) => &outputs[first],
-            Self::Values(outputs) => outputs[first]
-                .as_tensor()
-                .expect("mixed plans publish tensors"),
-            Self::Bound(_, outputs) => {
-                let duplicate = outputs[first].as_ref().map(Tensor::try_clone).transpose()?;
-                outputs.push(duplicate);
-                return Ok(());
-            }
-        };
-        let copy = tensor.try_clone()?;
-        self.push(copy);
-        Ok(())
-    }
+/// Binding routes are local to the cover. Output representation and
+/// repeated-slot ownership are shared with a single Native region.
+struct Publication<'a> {
+    bindings: Option<&'a mut HostBindings>,
+    outputs: RegionOutputs<'a>,
 }
 
 fn plan_outputs(graph: &Graph, parts: &[PartitionExecutor]) -> Result<Box<[OutputSlot]>> {
@@ -3357,7 +3322,8 @@ fn plan_outputs(graph: &Graph, parts: &[PartitionExecutor]) -> Result<Box<[Outpu
             }
         }
     }
-    let positions = OutputPositions::new(graph);
+    // The cover admits only tensor boundary values.
+    let positions = OutputPositions::new(graph, |_| false);
     graph
         .outputs()
         .iter()
@@ -4810,32 +4776,30 @@ impl HeterogeneousExecutor {
     }
 
     pub(crate) fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
-        self.run_inputs(RegionInputs::Tensors(inputs), None)
+        RegionOutputs::tensors(self.outputs.len(), "run", |outputs| {
+            self.execute_inputs(RegionInputs::Tensors(inputs), None, outputs)
+        })
     }
 
-    pub(crate) fn run_inputs(
+    pub(crate) fn execute_inputs(
         &mut self,
         inputs: RegionInputs<'_>,
         lane: Option<&mut DeviceLane>,
-    ) -> Result<Vec<Tensor>> {
+        outputs: RegionOutputs<'_>,
+    ) -> Result<()> {
         if matches!(inputs, RegionInputs::ScopedHost(_)) {
             self.require_host_schedule()?;
         }
         let extents = self.inputs.bind_extents(inputs, |_| false)?;
-        let mut outputs = Vec::with_capacity(self.outputs.len());
-        self.dispatch(inputs, &extents, lane, Publication::Tensors(&mut outputs))?;
-        Ok(outputs)
-    }
-
-    pub(crate) fn run_outputs(
-        &mut self,
-        inputs: &[(&str, &Tensor)],
-    ) -> Result<Vec<crate::SessionOutput>> {
-        let inputs = RegionInputs::Tensors(inputs);
-        let extents = self.inputs.bind_extents(inputs, |_| false)?;
-        let mut outputs = Vec::with_capacity(self.outputs.len());
-        self.dispatch(inputs, &extents, None, Publication::Values(&mut outputs))?;
-        Ok(outputs)
+        self.dispatch(
+            inputs,
+            &extents,
+            lane,
+            Publication {
+                bindings: None,
+                outputs,
+            },
+        )
     }
 
     fn dispatch(
@@ -4933,10 +4897,7 @@ impl HeterogeneousExecutor {
                         extents,
                         inputs,
                         residents: &mut residents,
-                        bound: match &publication {
-                            Publication::Bound(bindings, _) => Some(bindings),
-                            _ => None,
-                        },
+                        bound: publication.bindings.as_deref(),
                         cpu: Ok(0),
                     };
                     let device = self.run_device_regions(start, &mut run, lane);
@@ -4948,7 +4909,10 @@ impl HeterogeneousExecutor {
                         inputs,
                         &mut residents,
                         Some(lane),
-                        publication.region(start),
+                        publication
+                            .bindings
+                            .as_deref_mut()
+                            .and_then(|plan| plan.regions.get_mut(&start)),
                     )?;
                     (1, 0)
                 }
@@ -4983,7 +4947,7 @@ impl HeterogeneousExecutor {
         for &slot in &self.outputs {
             let tensor = match slot {
                 OutputSlot::Repeat(index) => {
-                    publication.repeat(index)?;
+                    publication.outputs.repeat(index)?;
                     continue;
                 }
                 OutputSlot::Forward(value) => {
@@ -5019,10 +4983,12 @@ impl HeterogeneousExecutor {
                     }
                 }
                 OutputSlot::Resident(value, ep) => {
-                    if let Publication::Bound(plan, outputs) = &mut publication
-                        && plan.bound.contains(&value)
+                    if publication
+                        .bindings
+                        .as_ref()
+                        .is_some_and(|plan| plan.bound.contains(&value))
                     {
-                        outputs.push(None);
+                        publication.outputs.push_bound()?;
                         continue;
                     }
                     let resident = residents.remove(&(value, ep)).ok_or_else(|| {
@@ -5059,7 +5025,7 @@ impl HeterogeneousExecutor {
                     }
                 }
             };
-            publication.push(tensor);
+            publication.outputs.push_tensor(tensor)?;
         }
         for (_key, resident) in residents {
             resident.release(lane.workspace.as_deref_mut())?;
