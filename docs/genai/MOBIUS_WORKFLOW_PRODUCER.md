@@ -265,6 +265,12 @@ decoder.decode(&[2, 4])?;
 decoder.grow()?;  // 16 slots, 5 committed
 ```
 
+Use `decoder.capacity_limit()` to cap a proposed bucket before preparing it.
+It returns the smaller of the prepared context ceiling and the producer's
+fixed attention bound. It does not reserve memory or prove that a particular
+destination passes graph and state checks. The active allocation stays at
+`decoder.capacity()` until a successful `grow()`.
+
 `prepare_growth` synchronously builds one larger destination. It retains the
 original admitted mappings, Host memory authority, arithmetic policy and
 declared K/V storage across transitions. Key and value may have different
@@ -327,10 +333,17 @@ back and can immediately start another sequence. This leaves zero-tail
 optimizations restricted to eligible zero-initialized buffers.
 
 The producer qualifies all-visible pairs from one admitted weight source.
-In particular, it rejects Qwen4 2051→2052 because the smaller graph never
-produced the sparse indexer's pooled history or raw tail. Only the exclusive owner
-can prepare a transition. Callers cannot attach a transfer plan to
-arbitrary graphs or import a checkpoint from another owner. Adapters,
+For indexed attention, each layer can see `floor(budget / group_size)`
+complete groups plus up to `group_size - 1` unfinished tokens. The tightest
+layer bounds the graph. The synthetic Qwen4 fixture uses a budget of 2048
+and groups of four. It can grow to 2051. At 2052 the next complete group
+requires sparse selection. The active graph omitted the indexer's pooled
+history and raw tail, so the decoder rejects that request before building
+a destination. To cross that boundary, use a decoder that retains the
+index from the start or replay the prefix with the required state.
+
+Only the exclusive owner can prepare a transition. Callers cannot attach a
+transfer plan to arbitrary graphs or import a checkpoint from another owner. Adapters,
 conditioned inputs, semantic node state and proposers are outside this
 contract.
 
@@ -342,7 +355,7 @@ Run the exact ignored test under the shared host lock and the local task
 queue, holding both across model load and execution:
 
 ```sh
-cargo test --offline -p nxrt-engine --no-default-features \
+cargo test --offline -p nxrt-engine \
   --lib \
   native_decode::fixed_capacity_import::real_qwen4_fixed_capacity_import_8_to_16_logical_prefix \
   -- --exact --ignored --nocapture

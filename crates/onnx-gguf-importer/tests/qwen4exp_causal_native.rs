@@ -139,8 +139,11 @@ fn run_with_qsa_profiles(
         max_nodes: options.max_nodes,
         max_inline_bytes: options.max_inline_bytes,
     };
-    let built = gguf::resolve(&admitted_group, options, None)
-        .unwrap()
+    let resolved = gguf::resolve(&admitted_group, options, None).unwrap();
+    // The same four-token budget and two-token groups apply on both
+    // sides of the profile switch, independent of the requested bucket.
+    assert_eq!(resolved.fixed_attention_capacity_limit(), 5);
+    let built = resolved
         .build_with_qsa_profiles(
             options.sequence_source,
             limits,

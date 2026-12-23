@@ -1,4 +1,5 @@
 use super::*;
+use nxrt_ir::TensorData;
 use nxrt_ir::{Attribute, NodeId, static_shape};
 
 fn weight<T: bytemuck::Pod>(
@@ -376,7 +377,7 @@ fn upgraded_spectrum_reads_the_converted_axis_instead_of_guessing() {
     let (id, dft) = g.nodes().iter().find(|(_, n)| n.op_type == "DFT").unwrap();
     assert!(dft.attr("axis").is_none());
     let axis = input(dft, 2).unwrap();
-    assert_eq!(ints(&g, axis).unwrap(), [-2]);
+    assert_eq!(ints(&Source::from(&g), axis).unwrap(), [-2]);
     assert_eq!(build(&g).unwrap().outputs[0].shape(), [1, 4, 3]);
     g.node_mut(id)
         .attributes_mut()
@@ -449,7 +450,7 @@ fn packed_head_slices_preserve_order_and_reject_escaping_rank_five_outputs() {
             g.add_output(y);
             let n = producer(&g, y, "Squeeze").unwrap();
             assert!(
-                matches!(Region::detect(&g,n).unwrap(),Some(Region::ProjectionSlice{index:i,..}) if i==index)
+                matches!(Region::detect(&Source::from(&g),n).unwrap(),Some(Region::ProjectionSlice{index:i,..}) if i==index)
             );
         }
         let p = build(&g).unwrap();
@@ -715,7 +716,7 @@ fn unit_vector_fusion_requires_same_source_and_exact_l2_geometry() {
         g.add_output(y);
         assert_eq!(
             matches!(
-                Region::detect(&g, producer(&g, y, "Div").unwrap()).unwrap(),
+                Region::detect(&Source::from(&g), producer(&g, y, "Div").unwrap()).unwrap(),
                 Some(Region::UnitVector(_))
             ),
             valid
@@ -841,7 +842,7 @@ fn grouped_view_preserves_spatial_dimension_and_checks_affine() {
     let y = op(&mut g, "Reshape", &[norm, restore], &[1, 8, 128, 128], &[]);
     g.add_output(y);
     assert!(matches!(
-        Region::detect(&g, producer(&g, y, "Reshape").unwrap()).unwrap(),
+        Region::detect(&Source::from(&g), producer(&g, y, "Reshape").unwrap()).unwrap(),
         Some(Region::GroupView { groups: 4, .. })
     ));
     build(&g).unwrap();
@@ -918,7 +919,7 @@ fn transpose_channels_keeps_shared_views_and_checks_permutation() {
     let tr = producer(&g, t, "Transpose").unwrap();
     let view = input(tr, 0).unwrap();
     assert!(matches!(
-        Region::detect(&g, tr).unwrap(),
+        Region::detect(&Source::from(&g), tr).unwrap(),
         Some(Region::TransposeChannels(_))
     ));
     g.add_output(view);
@@ -1003,7 +1004,7 @@ fn tile_only_private_last_axis_attention() {
         if expose {
             g.add_output(p);
         }
-        let r = Region::detect(&g, producer(&g, y, "MatMul").unwrap()).unwrap();
+        let r = Region::detect(&Source::from(&g), producer(&g, y, "MatMul").unwrap()).unwrap();
         assert_eq!(
             matches!(r,Some(Region::QueryTiles{inputs,tile}) if inputs==[q,k,v] && tile<rows && rows.div_ceil(tile)<=64),
             tiled
@@ -2326,10 +2327,12 @@ fn plugin_precision_requires_opt_in_and_preserves_boundary_slots() {
     for materialize in [false, true] {
         assert!(
             crate::AneExecutionProvider::default()
-                .partition_plan(&g, materialize)
+                .partition_plan(&g, &Default::default(), materialize)
                 .is_err()
         );
-        let (plan, dtype) = provider.partition_plan(&g, materialize).unwrap();
+        let (plan, dtype) = provider
+            .partition_plan(&g, &Default::default(), materialize)
+            .unwrap();
         assert_eq!(dtype, DataType::Float32);
         assert_eq!(plan.inputs.len(), 1);
         assert_eq!(plan.inputs.values().next().unwrap().0, 1);
@@ -2337,5 +2340,50 @@ fn plugin_precision_requires_opt_in_and_preserves_boundary_slots() {
     // An overridable shape that still feeds a node cannot be frozen.
     let z = op(&mut g, "Reshape", &[y, replaced], &[1, 16], &[]);
     g.set_outputs(vec![z]);
-    assert!(provider.partition_plan(&g, false).is_err());
+    assert!(
+        provider
+            .partition_plan(&g, &Default::default(), false)
+            .is_err()
+    );
+}
+
+#[test]
+fn borrowed_filters_keep_their_callback_lifetime_and_original_slots() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = [16, 16, 1, 1];
+    let f = DataType::Float32;
+    let w = g.create_value(f, static_shape(shape));
+    let x = g.create_value(f, static_shape([1, 16, 2, 2]));
+    g.set_initializer(
+        w,
+        WeightRef::Unresolved {
+            dtype: f,
+            dims: shape.to_vec(),
+        },
+    );
+    g.set_inputs(vec![w, x]);
+    let y = op(&mut g, "Conv", &[x, w], &[1, 16, 2, 2], &[]);
+    g.set_outputs(vec![y]);
+    assert!(plan(&g).is_err());
+    let compiled = {
+        let data = vec![0.125f32; 256];
+        let bytes = bytemuck::cast_slice(&data);
+        assert!(borrowed_plan(&g, &HashMap::from([(w, &bytes[..1023])])).is_err());
+        let weights = HashMap::from([(w, bytes)]);
+        let source = Source {
+            graph: &g,
+            weights: Some(&weights),
+        };
+        // A caller-overridable graph input remains a runtime input until
+        // the adapter certifies it as a constant on the private graph.
+        assert!(constant(&source, w, f).is_err());
+        borrowed_plan(&g, &weights).unwrap()
+    };
+    assert_eq!(compiled.inputs.len(), 1);
+    assert_eq!(compiled.inputs.values().next().unwrap().0, 1);
+    assert_eq!(compiled.outputs[0].shape(), [1, 16, 2, 2]);
+    assert_eq!(g.inputs(), [w, x]);
+    assert!(!g.is_constant_initializer(w));
+    assert!(plan(&g).is_err());
 }

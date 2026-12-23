@@ -4,7 +4,7 @@ use super::*;
 // Pack from the original typed byte range into MIL output rows. The only
 // reordered buffer is the final FP16 constant, even for BF16 checkpoints.
 pub(super) fn projection_constant(
-    g: &Graph,
+    g: &Source,
     b: &Builder,
     id: ValueId,
     shape: &[usize],
@@ -12,7 +12,7 @@ pub(super) fn projection_constant(
 ) -> Result<Tensor> {
     let dtype = g.value(id).dtype();
     let shape = if shape.is_empty() { &[1][..] } else { shape };
-    let data = &constant(g, id, dtype)?.data;
+    let data = constant(g, id, dtype)?.data;
     let count = nxrt_ir::checked_numel(shape).ok_or("projection constant size overflow")?;
     if count.checked_mul(dtype.byte_size()) != Some(data.len()) || (transpose && shape.len() != 2) {
         return Err(format!("projection constant {id:?} cannot be packed as {shape:?}").into());
@@ -61,7 +61,7 @@ pub(super) fn projection_constant(
     }
 }
 
-pub(super) fn gemm(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
+pub(super) fn gemm(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
     let nd = g
         .effective_opset(n)
         .is_some_and(|v| v >= nxrt_ir::gemm::ND_GEMM_OPSET);

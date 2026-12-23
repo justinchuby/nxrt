@@ -2,7 +2,7 @@
 //! are admitted only where the lowering preserves their semantics.
 use super::*;
 
-pub(super) fn supported_opset(g: &Graph, n: &Node) -> bool {
+pub(super) fn supported_opset(g: &Source, n: &Node) -> bool {
     match g.effective_opset(n) {
         // Opset 18 introduced the axes-input reduction signatures used by
         // the compiler. Each lowering checks its own operands and revisions,
@@ -19,7 +19,7 @@ pub(super) fn supported_opset(g: &Graph, n: &Node) -> bool {
     }
 }
 
-pub(super) fn batch_norm(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
+pub(super) fn batch_norm(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
     let [_, channels, ..] = x.shape()[..] else {
         return Err("BatchNormalization requires a channel axis after batch".into());
     };
@@ -75,7 +75,7 @@ pub(super) fn batch_norm(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result
 /// Admit only mappings that MIL can represent exactly. A rounded output
 /// extent alone does not recover the coordinate scale in the source graph.
 pub(super) fn resize(
-    g: &Graph,
+    g: &Source,
     b: &Builder,
     n: &Node,
     x: &Tensor,
@@ -185,7 +185,7 @@ pub(super) fn resize(
     }
 }
 
-pub(super) fn instance_norm(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
+pub(super) fn instance_norm(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
     if n.inputs().len() != 3 || n.attributes.keys().any(|k| k != "epsilon") {
         return Err("InstanceNormalization expects data, scale, bias and optional epsilon".into());
     }
@@ -225,7 +225,7 @@ pub(super) fn instance_norm(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Res
 // A wide strided transposed convolution can exceed the ANE compiler's
 // filter budget even when the output fits. Limit each output channel to
 // 16 KiB of FP16 coefficients per partial sum. Keep ordinary layers intact.
-pub(super) fn transpose_tile(g: &Graph, n: &Node) -> Result<Option<usize>> {
+pub(super) fn transpose_tile(g: &Source, n: &Node) -> Result<Option<usize>> {
     if !(2..=3).contains(&n.inputs().len())
         || !lower::static_convolution(g, n)
         || n.attr("group").is_some_and(|a| a.as_int() != Some(1))
@@ -246,7 +246,7 @@ pub(super) fn transpose_tile(g: &Graph, n: &Node) -> Result<Option<usize>> {
 // Embed only the coefficients for this input slice, directly from IOHW
 // or OHWI storage. Accumulate on device and include the bias exactly once.
 pub(super) fn tiled_conv_transpose(
-    g: &Graph,
+    g: &Source,
     b: &Builder,
     n: &Node,
     x: &Tensor,
@@ -305,7 +305,7 @@ pub(super) fn tiled_conv_transpose(
 
 // Native asymmetric ConvTranspose can corrupt odd output columns. Compute
 // each phase as one output channel, then interleave without zero-stuffing x.
-pub(super) fn width_upsample(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
+pub(super) fn width_upsample(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
     let view = input(n, 1)?;
     let [ic, oc, h, w] = dims(g, view)?[..] else {
         return Err("expected IOHW filter".into());
@@ -437,7 +437,7 @@ pub(super) fn bands(
 // Project all frames once. Each band of the kernel contributes at a
 // different frame offset. Crop the bands before reducing them so no
 // zero-inserted signal or full uncropped waveform needs to be stored.
-pub(super) fn overlap_add(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
+pub(super) fn overlap_add(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
     let signal = input(n, 0)?;
     let conv = producer(g, signal, "ConvTranspose")?;
     let filter = input(conv, 1)?;

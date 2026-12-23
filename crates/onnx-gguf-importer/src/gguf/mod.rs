@@ -609,6 +609,23 @@ impl ResolvedDecoder {
         }
     }
 
+    /// Source-level upper bound for a fixed attention graph,
+    /// independent of the current bucket. Zero rules out this profile.
+    /// A positive bound still requires topology and build limit checks.
+    pub fn fixed_attention_capacity_limit(&self) -> usize {
+        if self.decision_config().is_some() {
+            return 0;
+        }
+        match &self.model {
+            ResolvedKind::Hybrid { module, .. } => self
+                .source_context()
+                .min(module.fixed_qsa_limit().unwrap_or(0)),
+            ResolvedKind::Lfm3(module) => module.fixed_attention_capacity_limit(),
+            ResolvedKind::Dense(module) => module.source_context(),
+            _ => 0,
+        }
+    }
+
     /// Ordered source blocks whose input/residual taps can be exported.
     pub fn speculative_trunk_layers(&self, hybrid_verify: bool) -> Option<usize> {
         match &self.model {
@@ -916,13 +933,14 @@ impl ResolvedDecoder {
         }
         // The fixed profile must preserve the whole causal prefix. Never
         // silently switch to a sparse index or an append-only graph.
-        if let ResolvedKind::Hybrid { module, .. } = &self.model {
+        if matches!(&self.model, ResolvedKind::Hybrid { .. }) {
             let context = self.context_limit.map_or(self.source_context(), |limit| {
                 self.source_context().min(limit.get())
             });
-            if !module.fixed_qsa_eligible(context) {
+            let limit = self.fixed_attention_capacity_limit();
+            if !(1..=limit).contains(&context) {
                 return Err(MobiusError::InvalidArgument(format!(
-                    "fixed full attention at capacity {context} cannot supply the sparse indexer's pooled history or raw tail. Choose a capacity with all groups visible or use the standard decoder"
+                    "fixed full attention at capacity {context} cannot supply the sparse indexer's pooled history or raw tail. Choose a capacity at most {limit} or use the standard decoder"
                 )));
             }
             if context > limits.max_inline_bytes / std::mem::size_of::<i64>() {

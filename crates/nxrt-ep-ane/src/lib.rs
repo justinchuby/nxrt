@@ -86,13 +86,34 @@ impl ExecutionProvider for AneExecutionProvider {
             node.op_type
         )))
     }
-    fn admits_whole_partition(&self, g: &Graph) -> bool {
-        current_opset(g).is_ok_and(|g| self.partition_plan(&g, false).is_ok()) && probe().is_ok()
+    fn borrow_partition_initializers(&self, g: &Graph) -> bool {
+        // Decline symbolic boundaries before requesting host payloads.
+        self.allow_fp16_compute
+            && !g.outputs().is_empty()
+            && g.inputs()
+                .iter()
+                .chain(g.outputs())
+                .all(|&v| nxrt_ir::as_static_shape(g.value(v).shape()).is_some())
+            && g.outputs()
+                .iter()
+                .all(|&v| g.value(v).dtype() == DataType::Float32)
     }
-    fn compile_claimed_partition(&self, g: &Graph) -> Result<Option<Box<dyn Kernel>>> {
+    fn admits_whole_partition(
+        &self,
+        g: &Graph,
+        weights: &nxrt_ep_api::provider::PartitionWeights<'_>,
+    ) -> bool {
+        current_opset(g).is_ok_and(|g| self.partition_plan(&g, weights, false).is_ok())
+            && probe().is_ok()
+    }
+    fn compile_claimed_partition(
+        &self,
+        g: &Graph,
+        weights: &nxrt_ep_api::provider::PartitionWeights<'_>,
+    ) -> Result<Option<Box<dyn Kernel>>> {
         probe()?;
         let g = &*current_opset(g)?;
-        let (plan, dtype) = self.partition_plan(g, true)?;
+        let (plan, dtype) = self.partition_plan(g, weights, true)?;
         Ok(Some(Box::new(compile(g, &plan, dtype)?)))
     }
     fn allocate(&self, _: usize, _: usize) -> Result<DeviceBuffer> {
@@ -113,25 +134,14 @@ impl ExecutionProvider for AneExecutionProvider {
 }
 
 impl AneExecutionProvider {
-    fn partition_plan(&self, g: &Graph, materialize: bool) -> Result<(lower::Plan, DataType)> {
-        if self.allow_fp16_compute
-            && !g.outputs().is_empty()
-            && g.outputs()
-                .iter()
-                .all(|&v| g.value(v).dtype() == DataType::Float32)
-        {
-            // The plugin needs concrete output geometry before dispatch. Only
-            // direct callers can agree to specialize a symbolic batch to one.
-            if g.inputs()
-                .iter()
-                .chain(g.outputs())
-                .any(|&v| nxrt_ir::as_static_shape(g.value(v).shape()).is_none())
-            {
-                return Err(error(
-                    "bind static FP32 plugin input and output dimensions before placement",
-                ));
-            }
-            Ok((specialize::plan(g)?, DataType::Float32))
+    fn partition_plan(
+        &self,
+        g: &Graph,
+        weights: &nxrt_ep_api::provider::PartitionWeights<'_>,
+        materialize: bool,
+    ) -> Result<(lower::Plan, DataType)> {
+        if self.borrow_partition_initializers(g) {
+            Ok((specialize::borrowed_plan(g, weights)?, DataType::Float32))
         } else {
             Ok((lower::plan(g, materialize)?, DataType::Float16))
         }

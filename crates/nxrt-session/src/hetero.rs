@@ -4071,47 +4071,77 @@ impl HeterogeneousExecutor {
             return 0;
         }
 
-        // The lane retains writable Device outputs. Only already planned
-        // Device-to-Host edges of public outputs may leave a fixed sequence.
-        let mut publishable: HashSet<_> = self.graph.outputs().iter().copied().collect();
-        for part in &self.partitions {
+        // Every Device reader of a retained output must be inside the actual
+        // recording. A planned Host realization may outlive that recording.
+        let mut output_ends: HashMap<_, _> = self
+            .graph
+            .outputs()
+            .iter()
+            .map(|&value| (value, Some(0)))
+            .collect();
+        for (index, part) in self.partitions.iter().enumerate() {
             for input in &part.input_feeds {
-                if !matches!(part.runner, PartitionRunner::Native(_))
-                    || input.owner == front.partition.ep
-                    || !self.providers[&input.owner]
-                        .device_id()
-                        .is_host_accessible()
-                {
-                    publishable.remove(&input.value);
+                let Some(end) = output_ends.get_mut(&input.value) else {
+                    continue;
+                };
+                match part.runner {
+                    PartitionRunner::Device(_)
+                        if input.owner == front.partition.ep
+                            && matches!(input.source, InputSource::Resident) =>
+                    {
+                        *end = end.map(|prior| prior.max(index + 1));
+                    }
+                    PartitionRunner::Native(_)
+                        if input.owner != front.partition.ep
+                            && self.providers[&input.owner]
+                                .device_id()
+                                .is_host_accessible() => {}
+                    _ => *end = None,
                 }
             }
         }
-        let count = self.partitions[first..first + call.max_calls]
+        let mut count = 0;
+        let mut required_end = first;
+        for (offset, part) in self.partitions[first..first + call.max_calls]
             .iter()
-            .take_while(|part| {
-                let PartitionRunner::Device(call) = &part.runner else {
-                    return false;
-                };
-                call.invocation.supports_ordered_dispatch_on(stream)
-                    && part
-                        .output_values
-                        .iter()
-                        .all(|value| publishable.contains(value))
-                    && part.input_feeds.iter().all(|input| {
-                        ingress
+            .enumerate()
+        {
+            let PartitionRunner::Device(call) = &part.runner else {
+                break;
+            };
+            if !call.invocation.supports_ordered_dispatch_on(stream)
+                || !part.input_feeds.iter().enumerate().all(|(slot, input)| {
+                    call.ports
+                        .forwarded(slot, first)
+                        .is_some_and(|(producer, _)| producer < offset)
+                        || ingress
                             .iter()
                             .any(|first| first.value == input.value && first.owner == input.owner)
-                    })
-            })
-            .count();
-        if count < 2
-            || !ingress.iter().all(|input| {
-                self.partitions[first + count - 1]
-                    .release_after
-                    .contains(&(input.value, input.owner))
-            })
-        {
-            return 0;
+                })
+            {
+                break;
+            }
+            let Some(end) = part
+                .output_values
+                .iter()
+                .try_fold(required_end, |end, value| {
+                    output_ends
+                        .get(value)
+                        .copied()
+                        .flatten()
+                        .map(|reader| end.max(reader))
+                })
+            else {
+                break;
+            };
+            required_end = end;
+            if required_end <= first + offset + 1
+                && ingress
+                    .iter()
+                    .all(|input| part.release_after.contains(&(input.value, input.owner)))
+            {
+                count = offset + 1;
+            }
         }
         count
     }

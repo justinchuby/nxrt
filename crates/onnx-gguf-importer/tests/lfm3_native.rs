@@ -693,6 +693,7 @@ fn explicit_fixed_kv_rejects_capacity_where_a_preference_can_fall_back() {
         max_nodes: 100_000,
         max_inline_bytes: 16 * 1024 * 1024,
     };
+    assert_eq!(resolved.fixed_attention_capacity_limit(), 131_072);
     let error = resolved.build_fixed_attention(limits, None).err().unwrap();
     assert!(error.to_string().contains("131073"), "{error}");
     let preferred = resolved

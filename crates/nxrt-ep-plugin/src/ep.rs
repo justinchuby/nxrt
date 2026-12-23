@@ -671,14 +671,27 @@ fn ep_get_capability_inner(
         }
     } else if exported.host_accessible {
         match exported.ep.with(|ep| {
-            crate::compile_optimizer::rewritten_whole_graph_claim(
-                ir_graph,
-                reader.initializer_metadata(),
-                reader.constant_initializer_names(),
-                ep,
-                &exported.registry_entries,
-                exclusions,
-            )
+            // SAFETY: this reader belongs to the current GetCapability graph.
+            let enabled = ep.borrow_partition_initializers(ir_graph);
+            unsafe {
+                reader.with_partition_weights(
+                    crate::status::host_api(),
+                    graph,
+                    enabled,
+                    |weights| {
+                        crate::compile_optimizer::rewritten_whole_graph_claim(
+                            ir_graph,
+                            weights,
+                            reader.initializer_metadata(),
+                            reader.constant_initializer_names(),
+                            ep,
+                            &exported.registry_entries,
+                            exclusions,
+                        )
+                    },
+                )
+            }
+            .unwrap_or(Ok(None))
         }) {
             Ok(claim) => claim,
             Err(reason) => {
@@ -1634,7 +1647,18 @@ fn ep_compile_inner(
                     source,
                     reader.initializer_metadata(),
                 );
-                ep.compile_claimed_partition(graph.as_ref())
+                let enabled =
+                    exported.host_accessible && ep.borrow_partition_initializers(graph.as_ref());
+                // SAFETY: graph_ptr remains live throughout this Compile call.
+                unsafe {
+                    reader.with_partition_weights(
+                        crate::status::host_api(),
+                        graph_ptr,
+                        enabled,
+                        |weights| ep.compile_claimed_partition(graph.as_ref(), weights),
+                    )
+                }
+                .map_err(nxrt_ep_api::EpError::KernelFailed)?
             });
             match prepared {
                 Ok(Some(mut kernel)) => {

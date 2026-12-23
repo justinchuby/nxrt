@@ -144,7 +144,8 @@ fn generated_attention_blocks() -> Result<(), Box<dyn std::error::Error>> {
                 let kernel = if dtype == DataType::Float32 {
                     ep.compile_fp32_with_fp16_compute(&g)?
                 } else {
-                    ep.compile_claimed_partition(&g)?.unwrap()
+                    ep.compile_claimed_partition(&g, &Default::default())?
+                        .unwrap()
                 };
                 let narrow = values
                     .each_ref()

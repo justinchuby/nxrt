@@ -484,20 +484,25 @@ fn fp32_ports_require_session_opt_in() -> Result<(), Box<dyn std::error::Error>>
     use nxrt_ep_api::abi::PluginSessionOptions;
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
-    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 1, 4, 4]));
-    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 1, 4, 4]));
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 16, 1, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 16, 1, 1]));
     graph.add_input(x);
     graph.add_output(y);
-    let w = graph.create_named_value("filter", DataType::Float32, static_shape([1, 1, 1, 1]));
+    let w = graph.create_named_value("filter", DataType::Float32, static_shape([16, 16, 1, 1]));
+    // A 1 KiB filter exceeds the adapter's small literal metadata budget.
+    let mut filter = vec![0f32; 16 * 16];
+    for i in 0..16 {
+        filter[17 * i] = -1.;
+    }
     graph.set_initializer(
         w,
         WeightRef::Inline(Arc::new(TensorData::from_raw(
             DataType::Float32,
-            vec![1, 1, 1, 1],
-            (-1f32).to_le_bytes().to_vec(),
+            vec![16, 16, 1, 1],
+            bytemuck::cast_slice(&filter).to_vec(),
         ))),
     );
-    let z = graph.create_named_value("z", DataType::Float32, static_shape([1, 1, 4, 4]));
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([1, 16, 1, 1]));
     graph.insert_node(Node::new(
         NodeId(0),
         "Conv",
@@ -532,7 +537,7 @@ fn fp32_ports_require_session_opt_in() -> Result<(), Box<dyn std::error::Error>>
     assert_eq!(session.graph().num_nodes(), 1);
     assert!(session.graph().nodes().values().all(is_plugin_fused_node));
     let data = std::array::from_fn::<_, 16, _>(|i| i as f32 / 2. - 4.);
-    let input = Tensor::from_f32(&[1, 1, 4, 4], &data)?;
+    let input = Tensor::from_f32(&[1, 16, 1, 1], &data)?;
     let result = session.run(&[("x", &input)])?;
     assert_eq!(result[0].dtype, DataType::Float32);
     for (actual, x) in result[0].to_vec_f32().into_iter().zip(data) {
