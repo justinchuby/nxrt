@@ -127,11 +127,15 @@ fallback. If an ordered list includes a discrete device and legacy discovery
 finds only the implicit completion CPU, the Host providers can still offer a
 complete cover in their original slots. This does not replace a whole
 fallback or a caller resource scope. Managed-string splits for a CUDA primary
-still use the existing CUDA/host placement path. Control-flow
-and sequence graphs cannot split; they use the existing CUDA-to-CPU fallback
-or an explicitly configured CPU fallback for other primaries. Only a
-capability decline advances provider selection; other provider build errors
-and runtime errors are not retried on another provider. An exclusive Host
+still use the existing CUDA/host placement path. Control-flow and sequence
+graphs cannot split. If ordinary ordered whole probes decline, a provider can
+still offer one exact Host region owning the complete control-flow graph
+and its private bodies, with fixed addressable ports. This stays eligible
+with mixed placement disabled. It leaves the existing CUDA and configured
+fallbacks, caller resource scopes, shared weights, and single-opset exports
+unchanged. Only a capability decline advances provider selection; other
+provider build errors and runtime errors are not retried on another provider.
+An exclusive Host
 candidate with incomplete coverage is a decline, not a compilation failure.
 A strict Device candidate that wins an ordered probe keeps its original
 provider slot and registered hardware ordinal. A governed candidate with

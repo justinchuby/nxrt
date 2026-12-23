@@ -628,7 +628,13 @@ fn build_ordered_with_policy(
         );
     }
     let graph = Arc::new(graph);
-    if split_eligible && !hetero_enabled {
+    let primary_has_legacy_whole_fallback = primary.device_type() == DeviceType::Cuda;
+    let can_recover_cover = !primary_has_legacy_whole_fallback
+        && selected.fallback_ep.is_none()
+        && selected.execution_resources.is_none();
+    // Private bodies prohibit cuts, not an exact whole Host offer. Keep
+    // the existing whole-probe priority and do not replace a fallback.
+    if (split_eligible && !hetero_enabled) || (can_recover_cover && !graph.subgraphs().is_empty()) {
         for (index, provider) in std::iter::once(&primary).chain(&additional).enumerate() {
             let ep = EpId(index as u32);
             if let Some(exec) = mixed::try_build_homogeneous_host_cover(
@@ -645,7 +651,6 @@ fn build_ordered_with_policy(
             }
         }
     }
-    let primary_has_legacy_whole_fallback = primary.device_type() == DeviceType::Cuda;
     let mut use_configured_whole_fallback = false;
     if split_eligible && hetero_enabled {
         let cpu = resolve_cpu_fallback(selected.fallback_ep.as_ref())?;
@@ -675,9 +680,7 @@ fn build_ordered_with_policy(
         }
         let discovery = crate::hetero::classify_ordered_mixed_placement(&graph, &slots, limits);
         if compiled_host_eligible
-            && !primary_has_legacy_whole_fallback
-            && selected.fallback_ep.is_none()
-            && selected.execution_resources.is_none()
+            && can_recover_cover
             && matches!(
                 &discovery,
                 Ok(PlacementDecision::SingleProvider(ep))

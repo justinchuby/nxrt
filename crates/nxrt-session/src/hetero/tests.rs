@@ -3919,6 +3919,166 @@ fn fixed_private_if_graph() -> Graph {
 }
 
 #[test]
+fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline() {
+    use nxrt_ep_api::{
+        GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, HostRegionSearch,
+        TensorBodyOutputStorage, TensorBodyRequest,
+    };
+
+    struct CallerBoundCompiler(nxrt_executor::NativeGraphCompiler);
+
+    impl GraphKernelCompiler for CallerBoundCompiler {
+        fn claim_graph(&self, _: &Graph, _: &dyn ExecutionProvider) -> EpResult<Vec<NodeId>> {
+            Ok(Vec::new())
+        }
+
+        fn claim_host_regions(
+            &self,
+            graph: &Graph,
+            leaf: &dyn ExecutionProvider,
+            retained: &[&[NodeId]],
+            storage: TensorBodyOutputStorage,
+            scope: GraphKernelScope,
+            search: HostRegionSearch,
+        ) -> EpResult<Vec<SourceRegionClaim>> {
+            if scope != GraphKernelScope::Unscoped {
+                return Ok(Vec::new());
+            }
+            self.0
+                .claim_host_regions(graph, leaf, retained, storage, scope, search)
+        }
+
+        fn compile_host_region(
+            &self,
+            request: TensorBodyRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+            context: &nxrt_ir::graph_rewrite::PassContext,
+        ) -> EpResult<Box<dyn Kernel>> {
+            self.0.compile_host_region(request, leaf, context)
+        }
+
+        fn compile(
+            &self,
+            request: GraphKernelRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+            shapes: &[Vec<usize>],
+            opset: u64,
+        ) -> EpResult<Box<dyn Kernel>> {
+            self.0.compile(request, leaf, shapes, opset)
+        }
+    }
+
+    let graph = fixed_private_if_graph();
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let members: Vec<_> = view.nodes().collect();
+    let nodes = graph.topological_order().unwrap();
+    let partial = SourceRegionClaim::from_membership(&view, &members[..1], |n| n == members[0]);
+    let whole = SourceRegionClaim::from_membership(&view, &members, |_| true);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(CallerBoundCompiler(
+                nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+            ))),
+    );
+    let input = Tensor::from_f32(&[4], &[1., -2., 3., -4.]).unwrap();
+
+    for (hetero_enabled, fallback, fail_compile, partial_only) in [
+        (false, None, false, false),
+        (true, None, false, false),
+        (true, Some(cpu_slot(2).provider), false, false),
+        (true, None, true, false),
+        (true, None, false, true),
+    ] {
+        let queries = ModelPathLog::default();
+        let mut first = AcceleratorEp::new(vec![]);
+        first.host_model_paths = Some(queries.clone());
+        first.host_offers = Some(vec![if fail_compile {
+            whole.clone()
+        } else {
+            partial.clone()
+        }]);
+        let first = Arc::new(first);
+        let secondary: Arc<dyn ExecutionProvider> = if partial_only {
+            Arc::new(AcceleratorEp::new(vec![]))
+        } else {
+            cpu.clone()
+        };
+        let built = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            crate::ExecutionProviderOrder::new(first.clone()).then(secondary),
+            false,
+            hetero_enabled,
+            fallback.clone(),
+            None,
+            &limits,
+        );
+        if fail_compile {
+            let error = built
+                .err()
+                .expect("an accepted whole Host Compile is terminal");
+            assert!(
+                error.to_string().contains("recorded model source path"),
+                "{error}"
+            );
+            assert_eq!(
+                first.compiled_host_claims.lock().unwrap().as_slice(),
+                std::slice::from_ref(&whole)
+            );
+            continue;
+        }
+
+        assert!(first.compiled_host_claims.lock().unwrap().is_empty());
+        if partial_only {
+            let error = built
+                .err()
+                .expect("private bodies require an exact whole offer");
+            assert!(
+                matches!(&error, SessionError::OrderedProviderDeclined { reason }
+                if reason.contains("ai.onnx::Relu")),
+                "{error}"
+            );
+            assert_eq!(queries.lock().unwrap().len(), 1);
+            continue;
+        }
+        let mut session = built.expect("an exact Host offer can own both private branches");
+        if let Some(fallback) = &fallback {
+            assert!(queries.lock().unwrap().is_empty());
+            assert!(Arc::ptr_eq(session.allocation_provider(), fallback));
+        } else {
+            assert_eq!(queries.lock().unwrap().len(), 1);
+            let routing = session.routing().expect("bind the admitted Host region");
+            let [region] = routing.program.plan.partitions.as_slice() else {
+                panic!("private bodies must stay in one Host region");
+            };
+            assert_eq!(region.ep, EpId(1));
+            assert_eq!(region.nodes, nodes);
+            assert!(matches!(
+                region.execution,
+                PartitionExecution::CompiledHost(_)
+            ));
+            let source = routing.program.plan.legalized_graph.as_deref().unwrap();
+            assert_eq!(source.opset_import(""), Some(11));
+            assert_eq!(source.subgraphs().len(), 2);
+        }
+        for (then, expected) in [(1, [1., 0., 3., 0.]), (0, [-1., 0., -3., 0.])] {
+            let condition = Tensor::from_raw(DataType::Bool, vec![], &[then]).unwrap();
+            assert_eq!(
+                session
+                    .run(&[("x", &input), ("condition", &condition)])
+                    .unwrap()[0]
+                    .to_vec_f32(),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
 fn fixed_host_assignments_keep_control_flow_private() {
     let graph = fixed_private_if_graph();
     let weights = weights();
