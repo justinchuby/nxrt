@@ -788,3 +788,55 @@ fn narrow_linear_attention_output_does_not_round_the_recurrence_or_cut() {
     assert_eq!(resumed[1].to_vec_f32(), [1024.5, 1024.75]);
     assert_eq!(resumed[2].as_bytes(), steps[2].as_bytes());
 }
+
+#[test]
+fn philox_distributions_advance_whole_blocks_and_abort_keeps_the_parent() {
+    let mut g = builder();
+    let stream = g.rng_input("stream", "rng", "next").unwrap();
+    let (uniform, second) = g.ops().rng_uniform_block(&stream).unwrap();
+    let (normal, third) = g.ops().rng_normal_block(&second).unwrap();
+    // Unused samples must not cause the live successor to lose one advance.
+    let (_, end) = g.ops().rng_uniform_block(&third).unwrap();
+    g.output("uniform", &uniform).unwrap();
+    g.output("normal", &normal).unwrap();
+    g.rng_output(&stream, &end).unwrap();
+    let graph = g.finish_component().unwrap().into_parts().0;
+    let mut s = InferenceSession::builder()
+        .model_graph(graph, Arc::new(WeightStore::new()))
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap();
+    let seed = Tensor::from_raw(DataType::Uint32, vec![6], &[0; 24]).unwrap();
+    let candidate = s.run(&[("rng", &seed)]).unwrap();
+    // Reject the candidate instead of passing its successor. An unrelated
+    // invalid request in the same session cannot advance the stream either.
+    assert!(s.run(&[]).is_err());
+    let retry = s.run(&[("rng", &seed)]).unwrap();
+    for (a, b) in candidate.iter().zip(&retry) {
+        assert_eq!(a.as_bytes(), b.as_bytes());
+    }
+    let first = [0x6627e8d5_u32, 0xe169c58d, 0xbc57ac4c, 0x9b00dbd8];
+    assert_eq!(
+        retry[0].to_vec_f32(),
+        first.map(|x| ((x >> 8) as f32) / 16_777_216.)
+    );
+    let second = [0xf8e4cca4_u32, 0x5cb200db, 0xb1a574eb, 0x097eff67];
+    let units = second.map(|x| (f64::from(x >> 9) + 0.5) / 8_388_608.);
+    let samples = retry[1].to_vec_f32();
+    assert_eq!(samples.len(), 4);
+    for (pair, uv) in samples.chunks_exact(2).zip(units.chunks_exact(2)) {
+        let r = (-2.0 * uv[0].ln()).sqrt();
+        let (sin, cos) = (std::f64::consts::TAU * uv[1]).sin_cos();
+        for (&actual, expected) in pair.iter().zip([r * cos, r * sin]) {
+            assert!(
+                (f64::from(actual) - expected).abs() < 2e-6,
+                "{actual} vs {expected}"
+            );
+        }
+    }
+    assert_eq!(
+        retry[2].as_bytes(),
+        [3_u32, 0, 0, 0, 0, 0].map(u32::to_le_bytes).concat()
+    );
+    assert_eq!(seed.as_bytes(), [0; 24]);
+}

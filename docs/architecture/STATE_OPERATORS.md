@@ -85,6 +85,31 @@ indexed overwrites, causal offsets, quantized caches, recurrent tuples, windows
 and RNG have their own semantics. Keep using their standard tensor paths.
 See [Mobius modeling](MOBIUS_MODELING.md) for the broader authoring API.
 
+## Stochastic workloads
+
+A diffusion denoiser can stage a new latent and a new RNG tensor together.
+Publish both after an accepted step. On rejection, keep both inputs. The
+next session can replay them without sharing any generator object.
+
+Mobius uses standard opset 29 for Philox4x32-10. The caller supplies six
+UINT32 words in low/high pairs for the block counter, stream label and seed.
+The root has counter and label zero. Splitting by unique nonzero logical
+labels starts independent counters and leaves the parent unchanged. Reusing
+a label with the same seed replays that stream. Counter arithmetic wraps
+at 2^64 blocks, so retire a stream before reusing an exhausted counter.
+
+|Method|Four output lanes per block|
+|---|---|
+|`rng_draw_block`|Raw UINT32 in Random123 order|
+|`rng_uniform_block`|Top 24 bits divided by 2^24, exact FP32 in [0,1)|
+|`rng_normal_block`|Map the top 23 bits to open bin midpoints. Apply Box-Muller to pairs (0,1) and (2,3), cosine then sine per pair.|
+
+Each method consumes one full block even if the output is sliced or unused.
+There are no residual lanes or rejection draws. To request zero elements,
+carry the input forward without a draw. Normal samples use FP32 transcendental
+operations with provider-dependent rounding. The stream itself is exact.
+The caller chooses how to couple a separate sampler stream to model state.
+
 ## Reproduce the checks
 
 ```sh

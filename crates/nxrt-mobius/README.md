@@ -28,7 +28,7 @@ and its successor once, then use `finish_component` to retain the feedback
 contract alongside the actual ONNX inputs and outputs. The portable profiles
 include growing and indexed KV, read-only encoder KV, LinearAttention with
 optional per-step matrices, chronological causal convolution history, forward
-RNN/GRU/LSTM carries, raw caller-owned Philox blocks, and single-stream audio
+RNN/GRU/LSTM carries, caller-owned Philox blocks with optional FP32 uniform and normal transforms, and single-stream audio
 framing. Fixed KV write offsets control `TensorScatter`, while separately
 declared valid lengths control which keys attention reads. Standard sequential
 gated-delta layers bind the causal-convolution history and grouped Float32
