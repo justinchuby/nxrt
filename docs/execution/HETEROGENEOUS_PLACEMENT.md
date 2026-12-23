@@ -9,9 +9,17 @@
 ## What exists today
 
 `nxrt-session::hetero` plans a mixed-provider graph and executes its
-topologically ordered convex partitions through one ordinary child `Executor`
-per partition. The existing `HeterogeneousPlan` remains the authority for node
-assignment, partition boundaries, and cross-provider transfers.
+topologically ordered convex partitions. Each partition owns a Native
+`Executor` or an opaque Device invocation. `HeterogeneousPlan` determines
+node assignment, partition boundaries, and cross-provider transfers.
+
+The session owns a distinct identity and keeps the original allocation
+provider for session-level grants. It reads the legalized graph and canonical
+weights from the mixed plan. No empty CPU graph is compiled. Native statistics
+and workspace diagnostics come from real regions. Their local value IDs are
+private, so the primary-buffer visitor does not report them as source values.
+Operations requiring one persistent binding or capture owner reject a mixed
+plan before dispatch.
 
 Standalone Rust callers can configure initialized native EPs with
 `SessionBuilder::execution_providers(ExecutionProviderOrder::new(primary).then(secondary))`

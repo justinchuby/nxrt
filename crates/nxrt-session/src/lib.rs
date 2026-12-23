@@ -1844,7 +1844,7 @@ impl SessionBuilder {
         for ports in &parameter_inputs {
             for (original, compiled) in ports.compiled_packed_sources(session.graph())? {
                 original_weights
-                    .validate_shared_backing(original, session.exec.core().weights(), compiled)
+                    .validate_shared_backing(original, session.exec.weights(), compiled)
                     .map_err(|source| SessionError::ParameterBaseOwner {
                         parameter: ports.parameter().name().to_owned(),
                         source,
@@ -2426,39 +2426,38 @@ pub struct BlockQuantizedMoeTrafficSnapshot {
 /// # }
 /// ```
 pub struct BlockQuantizedMoeTrafficObserver<'a> {
-    session: &'a mut InferenceSession,
+    exec: &'a mut executor::Executor,
+    inputs: &'a [IoMeta],
     phase: BlockQuantizedMoeTrafficPhase,
     request_id: u32,
     active: bool,
 }
 
+fn validate_warmup_shapes(inputs: &[IoMeta], shapes: &[WarmupShape]) -> Result<()> {
+    for ws in shapes {
+        if !inputs.iter().any(|m| m.name == ws.input_name) {
+            return Err(SessionError::InputNotFound {
+                name: ws.input_name.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 impl BlockQuantizedMoeTrafficObserver<'_> {
     pub fn reset_phase(&mut self, phase: BlockQuantizedMoeTrafficPhase) -> Result<()> {
-        self.session
-            .exec
-            .core_mut()
-            .finish_device_validation_boundary()?;
-        self.session
-            .exec
-            .core_mut()
-            .reset_block_quantized_moe_traffic()?;
+        self.exec.finish_device_validation_boundary()?;
+        self.exec.reset_block_quantized_moe_traffic()?;
         self.phase = phase;
         Ok(())
     }
 
     pub fn snapshot(&mut self) -> Result<BlockQuantizedMoeTrafficSnapshot> {
-        self.session
-            .exec
-            .core_mut()
-            .finish_device_validation_boundary()?;
+        self.exec.finish_device_validation_boundary()?;
         Ok(BlockQuantizedMoeTrafficSnapshot {
             phase: self.phase,
             request_id: self.request_id,
-            traffic: self
-                .session
-                .exec
-                .core()
-                .snapshot_block_quantized_moe_traffic()?,
+            traffic: self.exec.snapshot_block_quantized_moe_traffic()?,
         })
     }
 
@@ -2467,11 +2466,12 @@ impl BlockQuantizedMoeTrafficObserver<'_> {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<WorkspacePreparationReport> {
-        self.session.prepare_with_device_bindings(inputs, bindings)
+        Ok(self.exec.prepare_with_device_bindings(inputs, bindings)?)
     }
 
     pub fn warmup(&mut self, shapes: &[WarmupShape]) -> Result<()> {
-        self.session.warmup(shapes)
+        validate_warmup_shapes(self.inputs, shapes)?;
+        Ok(self.exec.warmup()?)
     }
 
     pub fn run_with_device_bindings(
@@ -2479,7 +2479,7 @@ impl BlockQuantizedMoeTrafficObserver<'_> {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
-        self.session.exec.run_with_device_bindings(inputs, bindings)
+        Ok(self.exec.run_with_device_bindings(inputs, bindings)?)
     }
 
     pub fn try_capture_with_device_bindings(
@@ -2487,17 +2487,17 @@ impl BlockQuantizedMoeTrafficObserver<'_> {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceGraphCaptureResult> {
-        self.session
+        Ok(self
             .exec
-            .try_capture_with_device_bindings(inputs, bindings)
+            .try_capture_with_device_bindings(inputs, bindings)?)
     }
 
     pub fn replay_device_graph(&mut self, bindings: &mut [DeviceIoBinding]) -> Result<bool> {
-        self.session.exec.replay_device_graph(bindings)
+        Ok(self.exec.replay_device_graph(bindings)?)
     }
 
     pub fn reset_device_graph(&mut self) -> Result<bool> {
-        self.session.exec.reset_device_graph()
+        Ok(self.exec.reset_device_graph()?)
     }
 
     pub fn finish(mut self) -> Result<()> {
@@ -2505,16 +2505,8 @@ impl BlockQuantizedMoeTrafficObserver<'_> {
     }
 
     fn cleanup(&mut self) -> Result<()> {
-        let validation = self
-            .session
-            .exec
-            .core_mut()
-            .finish_device_validation_boundary();
-        let disarm = self
-            .session
-            .exec
-            .core_mut()
-            .disarm_block_quantized_moe_traffic();
+        let validation = self.exec.finish_device_validation_boundary();
+        let disarm = self.exec.disarm_block_quantized_moe_traffic();
         if disarm.is_ok() {
             self.active = false;
         }
@@ -2620,13 +2612,10 @@ impl InferenceSession {
                 reason: "initial node state requires explicit sibling provenance; implement a complete logical-node inventory before resetting this session".into(),
             });
         }
-        self.exec.require_selected(|| SessionError::UnsupportedExecutionState {
+        let exec = self.exec.require_selected(|| SessionError::UnsupportedExecutionState {
             reason: "initial heterogeneous state requires explicit provider-state transfer participants before capture or restore".into(),
         })?;
-        Ok(self
-            .exec
-            .core()
-            .visit_initial_node_execution_states(&mut visitor)?)
+        Ok(exec.visit_initial_node_execution_states(&mut visitor)?)
     }
     /// Borrow every semantic node-state codec under exclusive session access.
     /// The visitor admits and supplies its own payload/undo storage; this method
@@ -2644,19 +2633,16 @@ impl InferenceSession {
                 reason: "node execution-state access requires explicit sibling provenance; disable inline/verify executors or supply a complete shared logical-node inventory before capture or restore".into(),
             });
         }
-        self.exec.require_selected(|| SessionError::UnsupportedExecutionState {
+        let exec = self.exec.require_selected_mut(|| SessionError::UnsupportedExecutionState {
             reason: "heterogeneous state requires explicit provider-state transfer participants before capture or restore".into(),
         })?;
-        Ok(self
-            .exec
-            .core_mut()
-            .visit_node_execution_states(&mut visitor)?)
+        Ok(exec.visit_node_execution_states(&mut visitor)?)
     }
     /// Original canonical initializer owners, independent of optimized graph
     /// liveness. Sharing this store retains existing mapping grants and inline
     /// payloads; it does not admit additional payload allocations.
     pub fn initializer_store(&self) -> &std::sync::Arc<nxrt_loader::WeightStore> {
-        self.exec.core().weights()
+        self.exec.weights()
     }
 
     /// Primary entry point: load a model with auto device detection.
@@ -2903,7 +2889,7 @@ impl InferenceSession {
             exec
         };
         Ok(Self {
-            // A mixed result uses a Host scaffold, not a CUDA-only executor.
+            // Mixed placement permits Host regions even when the primary device is CUDA.
             runtime_policy: runtime_policy
                 .with_require_cuda(runtime_policy.require_cuda && !exec.is_mixed()),
             sibling_storage,
@@ -2961,14 +2947,18 @@ impl InferenceSession {
     }
 
     /// Visit directly managed resident/shared primary-executor handles without
-    /// allocating a collection. This is not a complete arena/kernel/provider or
+    /// allocating a collection. Mixed plans have no primary executor and report
+    /// no handles here. This is not a complete arena/kernel/provider or
     /// sibling-executor inventory. Borrowed/unmanaged handles are omitted; do
     /// not infer an allocation's absence or residency solely from this view.
     pub fn visit_primary_managed_buffers<'a>(
         &'a self,
         mut visitor: impl FnMut(SessionBufferAllocation<'a>),
     ) {
-        self.exec.core().visit_primary_managed_buffers(&mut visitor);
+        // Region-local ValueIds cannot be reported as source graph values.
+        if let Some(exec) = self.exec.single() {
+            exec.visit_primary_managed_buffers(&mut visitor);
+        }
     }
 
     /// Run inference with named inputs, returning the graph outputs in order.
@@ -3006,12 +2996,10 @@ impl InferenceSession {
         &self,
         funding: &nxrt_ep_api::resources::ResourceFunding,
     ) -> Result<()> {
-        self.exec
-            .require_selected(|| executor::synchronous_host_arena_error().into())?;
-        Ok(self
+        let exec = self
             .exec
-            .core()
-            .validate_temporary_host_arena_funding(funding)?)
+            .require_selected(|| executor::synchronous_host_arena_error().into())?;
+        Ok(exec.validate_temporary_host_arena_funding(funding)?)
     }
     /// Prepare a bounded synchronous Host storage transaction. Unlike scoped
     /// input loans, this preserves the original activation containers by move.
@@ -3021,18 +3009,19 @@ impl InferenceSession {
         funding: &nxrt_ep_api::resources::ResourceFunding,
         maximum_runs: usize,
     ) -> Result<HostArenaTicket> {
-        self.exec
-            .require_selected(|| executor::synchronous_host_arena_error().into())?;
-        Ok(self
+        let exec = self
             .exec
-            .core_mut()
-            .begin_temporary_host_arena(funding, maximum_runs)?)
+            .require_selected_mut(|| executor::synchronous_host_arena_error().into())?;
+        Ok(exec.begin_temporary_host_arena(funding, maximum_runs)?)
     }
     /// Retire transaction-issued backing and restore original live storage.
     /// Unborrowed idle blocks may be reissued and physically released. A failed
     /// provider cleanup permanently invalidates reuse and retains real ownership.
     pub fn finish_temporary_host_arena(&mut self, ticket: HostArenaTicket) -> Result<()> {
-        Ok(self.exec.core_mut().finish_temporary_host_arena(ticket)?)
+        Ok(self
+            .exec
+            .require_selected_mut(|| executor::synchronous_host_arena_error().into())?
+            .finish_temporary_host_arena(ticket)?)
     }
     pub fn run_in_temporary_host_arena(
         &mut self,
@@ -3041,7 +3030,7 @@ impl InferenceSession {
     ) -> Result<Vec<Tensor>> {
         Ok(self
             .exec
-            .core_mut()
+            .require_selected_mut(|| executor::synchronous_host_arena_error().into())?
             .run_in_temporary_host_arena(ticket, inputs)?)
     }
     pub fn run_in_temporary_host_arena_with_device_bindings(
@@ -3052,12 +3041,15 @@ impl InferenceSession {
     ) -> Result<DeviceBindingOutputs> {
         Ok(self
             .exec
-            .core_mut()
+            .require_selected_mut(|| executor::synchronous_host_arena_error().into())?
             .run_in_temporary_host_arena_with_bindings(ticket, inputs, bindings)?)
     }
     /// Reject semantic writes while storage retirement is unresolved.
     pub fn ensure_original_host_arena(&self) -> Result<()> {
-        Ok(self.exec.core().ensure_original_host_arena()?)
+        for exec in self.exec.native_regions() {
+            exec.ensure_original_host_arena()?;
+        }
+        Ok(())
     }
 
     /// Attach the shared runtime trace context. When enabled, the executor opens
@@ -3087,7 +3079,12 @@ impl InferenceSession {
     /// run proves the memo actually engaged on the real (persistent-KV-binding)
     /// path; the coordinator's on-model A/B reads this to reject a vacuous pass.
     pub fn decode_memo_counts(&self) -> (u64, u64, u64, u64) {
-        self.exec.core().decode_memo_counts()
+        self.exec
+            .native_regions()
+            .map(|exec| exec.decode_memo_counts())
+            .fold((0, 0, 0, 0), |(a, b, c, d), (w, x, y, z)| {
+                (a + w, b + x, c + y, d + z)
+            })
     }
 
     /// F5 Stage 2 view-plan activity counters `(views_reused, dispatch_elided)`
@@ -3096,10 +3093,14 @@ impl InferenceSession {
     /// fired on the real path (not a vacuous pass); an on-model A/B reads this
     /// alongside [`Self::decode_memo_counts`].
     pub fn decode_view_plan_counts(&self) -> (u64, u64) {
-        self.exec.core().decode_view_plan_counts()
+        self.exec
+            .native_regions()
+            .map(|exec| exec.decode_view_plan_counts())
+            .fold((0, 0), |(a, b), (x, y)| (a + x, b + y))
     }
 
-    /// Most recent activation-memory planner measurement.
+    /// Most recent activation-memory planner measurement. Mixed plans have
+    /// independent region lifetimes and no whole-plan measurement.
     ///
     /// Populated only by measured top-level eager runs, after concrete shapes
     /// and zero-copy view aliases are known. Stage-2 replay and nested runs skip
@@ -3108,7 +3109,7 @@ impl InferenceSession {
     /// executor's exact current allocation behavior (in-place aliases and
     /// sequences can allocate less).
     pub fn activation_memory_plan_stats(&self) -> Option<ActivationMemoryPlanStats> {
-        self.exec.core().activation_memory_plan_stats()
+        self.exec.single()?.activation_memory_plan_stats()
     }
 
     /// How many times the single-trip `Scan` inline dual-path
@@ -3118,7 +3119,10 @@ impl InferenceSession {
     /// flag-on/flag-off A/B reads this alongside the token stream to prove the
     /// dual-path is both engaged and byte-exact.
     pub fn scan_inline_single_trip_count(&self) -> u64 {
-        self.exec.core().scan_inline_single_trip_count()
+        self.exec
+            .native_regions()
+            .map(|exec| exec.scan_inline_single_trip_count())
+            .sum()
     }
 
     /// Run with persistent device allocations supplying graph inputs and,
@@ -3181,17 +3185,18 @@ impl InferenceSession {
         &mut self,
         config: BlockQuantizedMoeTrafficConfig,
     ) -> Result<BlockQuantizedMoeTrafficObserver<'_>> {
-        let armed = self
+        let exec = self
             .exec
-            .core_mut()
-            .arm_block_quantized_moe_traffic(config.request_id)?;
+            .require_persistent_mut("BlockQuantizedMoE traffic observation")?;
+        let armed = exec.arm_block_quantized_moe_traffic(config.request_id)?;
         if armed == 0 {
             return Err(SessionError::Internal(
                 "session has no prepared BlockQuantizedMoE kernel to observe".into(),
             ));
         }
         Ok(BlockQuantizedMoeTrafficObserver {
-            session: self,
+            exec,
+            inputs: &self.inputs,
             phase: BlockQuantizedMoeTrafficPhase::Load,
             request_id: config.request_id,
             active: true,
@@ -3206,12 +3211,10 @@ impl InferenceSession {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<WorkspacePreparationReport> {
-        self.exec
-            .require_persistent("workspace preparation with persistent device bindings")?;
-        Ok(self
+        let exec = self
             .exec
-            .core_mut()
-            .prepare_with_device_bindings(inputs, bindings)?)
+            .require_persistent_mut("workspace preparation with persistent device bindings")?;
+        Ok(exec.prepare_with_device_bindings(inputs, bindings)?)
     }
 
     pub fn prepare_mapped_growth(
@@ -3219,16 +3222,19 @@ impl InferenceSession {
         bytes: u64,
         role: nxrt_memory_api::MemoryRole,
     ) -> Result<Option<nxrt_memory_governor::MappedGrowthGrant>> {
-        Ok(self.exec.core().prepare_mapped_growth(bytes, role)?)
+        Ok(self
+            .exec
+            .memory_owner()
+            .prepare_mapped_growth(bytes, role)?)
     }
 
     pub fn release_mapped_growth(&self, bytes: u64, role: nxrt_memory_api::MemoryRole) {
-        self.exec.core().release_mapped_growth(bytes, role);
+        self.exec.memory_owner().release_mapped_growth(bytes, role);
     }
 
     /// Locations of graph nodes that declare owned kernel workspace.
     pub fn workspace_node_locations(&self) -> &[String] {
-        self.exec.core().workspace_node_locations()
+        self.exec.workspace_node_locations()
     }
 
     /// Lazily build the decode-specialized inlined-body sibling executor
@@ -3243,10 +3249,10 @@ impl InferenceSession {
     /// session itself reads no env and takes no user knob — the graph property
     /// (an inlineable single-trip recurrent `Scan`) is the only gate.
     pub fn enable_decode_inline(&mut self) -> Result<bool> {
-        self.exec.require_persistent("decode-inline sibling")?;
+        let selected = self.exec.require_persistent("decode-inline sibling")?;
         if self.decode_inline_exec.is_none() {
             self.decode_inline_exec = session_build::build_decode_inline_sibling(
-                &self.exec,
+                selected,
                 self.runtime_policy,
                 self.sibling_storage.as_ref(),
             )?;
@@ -3361,7 +3367,8 @@ impl InferenceSession {
     pub fn decode_inline_captured_graph_segment_count(&self) -> usize {
         self.decode_inline_exec
             .as_deref()
-            .map(|plan| plan.core().captured_segment_count())
+            .and_then(|plan| plan.single())
+            .map(|exec| exec.captured_segment_count())
             .unwrap_or(0)
     }
 
@@ -3372,7 +3379,8 @@ impl InferenceSession {
     pub fn decode_inline_capture_segmentation(&self) -> &[CaptureDecline] {
         self.decode_inline_exec
             .as_deref()
-            .map(|plan| plan.core().capture_segmentation())
+            .and_then(|plan| plan.single())
+            .map(|exec| exec.capture_segmentation())
             .unwrap_or(&[])
     }
 
@@ -3386,10 +3394,10 @@ impl InferenceSession {
     /// admits the attention nodes, mirroring the main executor. The main/prefill
     /// executor is left byte-identical.
     pub fn enable_verify_sibling(&mut self) -> Result<bool> {
-        self.exec.require_persistent("verify sibling")?;
+        let selected = self.exec.require_persistent("verify sibling")?;
         if self.verify_exec.is_none() {
             let mut sibling = session_build::build_verify_sibling(
-                &self.exec,
+                selected,
                 self.runtime_policy,
                 self.sibling_storage.as_ref(),
             )?;
@@ -3471,7 +3479,8 @@ impl InferenceSession {
     pub fn verify_sibling_captured_graph_segment_count(&self) -> usize {
         self.verify_exec
             .as_deref()
-            .map(|plan| plan.core().captured_segment_count())
+            .and_then(|plan| plan.single())
+            .map(|exec| exec.captured_segment_count())
             .unwrap_or(0)
     }
 
@@ -3484,9 +3493,10 @@ impl InferenceSession {
         physical_shape: Vec<usize>,
         logical_shape: Vec<usize>,
     ) -> Result<DeviceIoBinding> {
-        self.exec
+        let exec = self
+            .exec
             .require_persistent("persistent device-binding allocation")?;
-        Ok(self.exec.core().allocate_device_binding(
+        Ok(exec.allocate_device_binding(
             input_name.into(),
             output_name.map(Into::into),
             dtype,
@@ -3506,9 +3516,10 @@ impl InferenceSession {
         physical_shape: Vec<usize>,
         logical_shape: Vec<usize>,
     ) -> Result<DeviceIoBinding> {
-        self.exec
+        let exec = self
+            .exec
             .require_persistent("fixed-stride persistent device-binding allocation")?;
-        Ok(self.exec.core().allocate_device_binding_fixed_strides(
+        Ok(exec.allocate_device_binding_fixed_strides(
             input_name.into(),
             output_name.into(),
             dtype,
@@ -3535,9 +3546,10 @@ impl InferenceSession {
         allocation_bytes: usize,
         committed_ranges: Vec<std::ops::Range<usize>>,
     ) -> Result<DeviceIoBinding> {
-        self.exec
+        let exec = self
+            .exec
             .require_persistent("persistent committed device-binding allocation")?;
-        Ok(self.exec.core().allocate_device_binding_committed(
+        Ok(exec.allocate_device_binding_committed(
             input_name.into(),
             output_name.map(Into::into),
             dtype,
@@ -3572,10 +3584,11 @@ impl InferenceSession {
         &self,
         spec: crate::tensor::ExternalMemorySpec,
     ) -> Result<DeviceIoBinding> {
-        self.exec
+        let exec = self
+            .exec
             .require_persistent("persistent external-memory device binding")?;
         // SAFETY: delegated to this function's contract.
-        unsafe { Ok(self.exec.core().device_binding_from_external_memory(spec)?) }
+        unsafe { Ok(exec.device_binding_from_external_memory(spec)?) }
     }
 
     /// Allocate a persistent buffer for a graph output without also binding it
@@ -3587,9 +3600,10 @@ impl InferenceSession {
         physical_shape: Vec<usize>,
         logical_shape: Vec<usize>,
     ) -> Result<DeviceIoBinding> {
-        self.exec
+        let exec = self
+            .exec
             .require_persistent("persistent output device-binding allocation")?;
-        Ok(self.exec.core().allocate_device_output_binding(
+        Ok(exec.allocate_device_output_binding(
             output_name.into(),
             dtype,
             physical_shape,
@@ -3626,7 +3640,9 @@ impl InferenceSession {
 
     /// Which captured-graph slot the main executor currently drives.
     pub fn main_exec_graph_slot(&self) -> DeviceGraphSlot {
-        self.exec.core().graph_slot()
+        self.exec
+            .single()
+            .map_or(DeviceGraphSlot::Primary, |exec| exec.graph_slot())
     }
 
     /// Route the **main** executor's CUDA-graph capture/replay/reset to the given
@@ -3643,12 +3659,17 @@ impl InferenceSession {
     /// greedy byte-identical: all main-exec graph calls then route to the same
     /// single slot they always did.
     pub fn set_main_exec_graph_slot(&mut self, slot: DeviceGraphSlot) -> Result<()> {
-        Ok(self.exec.core_mut().set_graph_slot(slot)?)
+        Ok(self
+            .exec
+            .require_persistent_mut("device-graph slot selection")?
+            .set_graph_slot(slot)?)
     }
 
     /// Whether the main executor's workspace lane is pinned across runs.
     pub fn main_exec_workspace_lane_pinned(&self) -> bool {
-        self.exec.core().workspace_lane_pinned()
+        self.exec
+            .single()
+            .is_some_and(|exec| exec.workspace_lane_pinned())
     }
 
     /// Pin (or unpin) both **main** executor workspace lifetime peaks across runs.
@@ -3658,7 +3679,9 @@ impl InferenceSession {
     /// Inert by default; leaving it unpinned keeps every non-verify path
     /// byte-identical.
     pub fn set_main_exec_pin_workspace_lane(&mut self, pin: bool) {
-        self.exec.core_mut().set_pin_workspace_lane(pin);
+        if let session_plan::SessionPlan::Selected(exec) = &mut self.exec {
+            exec.set_pin_workspace_lane(pin);
+        }
     }
 
     /// Pin the fixed-capacity KV sequence-axis symbols CONSTANT so CUDA-graph
@@ -3688,7 +3711,9 @@ impl InferenceSession {
     /// `1` for a whole-subgraph capture; `>= 2` when the CUDA EP claimed the
     /// subgraph but split it into segments around non-capturable seam nodes.
     pub fn captured_graph_segment_count(&self) -> usize {
-        self.exec.core().captured_segment_count()
+        self.exec
+            .single()
+            .map_or(0, |exec| exec.captured_segment_count())
     }
 
     /// Structured, transparent segment boundaries from the most recent capture:
@@ -3696,7 +3721,9 @@ impl InferenceSession {
     /// segments (with its structural seam kind and `CaptureSupport` decline reason).
     /// Empty for a whole-subgraph capture.
     pub fn capture_segmentation(&self) -> &[CaptureDecline] {
-        self.exec.core().capture_segmentation()
+        self.exec
+            .single()
+            .map_or(&[], |exec| exec.capture_segmentation())
     }
 
     /// Read (without clearing) any latching device capture-safety error recorded
@@ -3704,17 +3731,25 @@ impl InferenceSession {
     /// poll this at the per-step logits sync to fail before consuming a token
     /// produced from an out-of-range captured replay.
     pub fn check_device_capture_error(&self) -> Result<u32> {
-        Ok(self.exec.core().check_device_capture_error()?)
+        // Only a capture owner can have recorded a replay error. Polling
+        // unrelated regions here would synchronize each provider.
+        match self.exec.single() {
+            Some(exec) => Ok(exec.check_device_capture_error()?),
+            None => Ok(0),
+        }
     }
 
     pub fn device_allocation_counts(&self) -> Option<DeviceAllocationCounts> {
-        self.exec.core().device_allocation_counts()
+        self.exec
+            .memory_owner()
+            .device_allocation_counts()
+            .map(|(allocations, frees)| DeviceAllocationCounts { allocations, frees })
     }
 
     pub fn raw_device_allocation_site_stats(
         &self,
     ) -> Vec<nxrt_ep_api::RawDeviceAllocationSiteStats> {
-        self.exec.core().raw_device_allocation_site_stats()
+        self.exec.memory_owner().raw_device_allocation_site_stats()
     }
 
     /// Place any long-lived device memory this session's provider holds under
@@ -3730,7 +3765,7 @@ impl InferenceSession {
     /// not need to know whether it is holding a native session or an ONNX
     /// Runtime one -- both reach the same `DeviceAllocator` seam.
     pub fn commits_on_demand(&self) -> bool {
-        self.exec.core().commits_on_demand()
+        self.exec.memory_owner().commits_on_demand()
     }
 
     pub fn adopt_memory_governor(
@@ -3741,7 +3776,7 @@ impl InferenceSession {
     ) -> Result<u64> {
         Ok(self
             .exec
-            .core()
+            .memory_owner()
             .adopt_memory_governor(governor, tier, holder)?)
     }
 
@@ -3759,19 +3794,26 @@ impl InferenceSession {
     }
 
     pub fn set_weight_residency_budget(&self, budget_bytes: u64) -> Result<Option<u64>> {
-        Ok(self.exec.core().set_weight_residency_budget(budget_bytes)?)
+        Ok(self
+            .exec
+            .memory_owner()
+            .set_weight_residency_budget(budget_bytes)?)
     }
 
     pub fn max_lazy_weight_working_set_bytes(&self) -> u64 {
-        self.exec.core().max_lazy_weight_working_set_bytes()
+        self.exec
+            .native_regions()
+            .map(|exec| exec.max_lazy_weight_working_set_bytes())
+            .max()
+            .unwrap_or(0)
     }
 
     /// Construct owned host tensors through this session's allocation domain.
     /// Returned tensors retain their provider and allocation owners independently
     /// of the session lifetime. No implicit cross-device transfer is performed.
     pub fn host_tensor_allocator(&self) -> Result<HostTensorAllocator> {
-        self.exec.require_selected(|| SessionError::Internal("host tensor allocation requires an explicit single host provider; mixed-provider sessions must select their host allocation owner explicitly".into()))?;
-        Ok(self.exec.core().host_tensor_allocator()?)
+        let exec = self.exec.require_selected(|| SessionError::Internal("host tensor allocation requires an explicit single host provider; mixed-provider sessions must select their host allocation owner explicitly".into()))?;
+        Ok(exec.host_tensor_allocator()?)
     }
 
     pub fn device_id(&self) -> nxrt_ir::DeviceId {
@@ -3782,7 +3824,7 @@ impl InferenceSession {
     /// entirely to CPU. For mixed placement, use
     /// [`Self::heterogeneous_placement_report`] instead.
     pub fn execution_provider_fallback_report(&self) -> Option<&ExecutionProviderFallbackReport> {
-        self.exec.core().execution_provider_fallback_report()
+        self.exec.single()?.execution_provider_fallback_report()
     }
 
     /// Per-provider node counts and cross-provider transfer count for an
@@ -3795,7 +3837,7 @@ impl InferenceSession {
     /// rather than through an EP kernel, if any. Host-side tensor transfers
     /// are not graph operations.
     pub fn host_graph_op(&self) -> Option<&nxrt_ir::Node> {
-        self.exec.core().host_graph_op()
+        self.exec.single()?.host_graph_op()
     }
 
     /// Input metadata.
@@ -3829,13 +3871,7 @@ impl InferenceSession {
     /// cache, so this repopulates it for the plan; `shapes` are validated to
     /// name real inputs.
     pub fn warmup(&mut self, shapes: &[WarmupShape]) -> Result<()> {
-        for ws in shapes {
-            if !self.inputs.iter().any(|m| m.name == ws.input_name) {
-                return Err(SessionError::InputNotFound {
-                    name: ws.input_name.clone(),
-                });
-            }
-        }
+        validate_warmup_shapes(&self.inputs, shapes)?;
         self.exec.warmup()
     }
 
@@ -3861,7 +3897,7 @@ impl InferenceSession {
     /// Executor ownership identity used by provider lifecycle diagnostics.
     #[doc(hidden)]
     pub fn executor_instance_id(&self) -> nxrt_ep_api::executor_artifacts::ExecutorInstanceId {
-        self.exec.core().instance_id()
+        self.exec.instance_id()
     }
 
     /// Export a `com.microsoft::EPContext` context-cache model for this session
@@ -3898,8 +3934,7 @@ impl InferenceSession {
         if self.ep_context_config.enable {
             nxrt_executor::validate_ep_context_opsets(self.exec.graph())?;
         }
-        let model =
-            EncoderModel::new(self.exec.graph()).with_weights(self.exec.core().weights().as_ref());
+        let model = EncoderModel::new(self.exec.graph()).with_weights(self.exec.weights().as_ref());
         dump_session_ep_context(&model, orig_path, partitions, &self.ep_context_config)
     }
 }

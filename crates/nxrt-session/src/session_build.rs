@@ -882,15 +882,15 @@ fn build_selected_for_session(
 /// The returned sibling runs **eager** (capture is out of scope for PR-2);
 /// letting the inlined body fold into the captured graph is PR-3.
 pub(crate) fn build_decode_inline_sibling(
-    plan: &SessionPlan,
+    selected: &Executor,
     runtime_policy: crate::SessionRuntimePolicy,
     storage: Option<&crate::SiblingStoragePolicy>,
 ) -> Result<Option<crate::sibling_storage::OwnedSibling>> {
-    let scans_before = default_domain_scan_count(plan.graph());
+    let scans_before = default_domain_scan_count(selected.graph());
     if scans_before == 0 {
         return Ok(None);
     }
-    let graph = nxrt_ir::inline_single_trip_scan_bodies(plan.graph());
+    let graph = nxrt_ir::inline_single_trip_scan_bodies(selected.graph());
     // The transform is a structural no-op unless it actually lowered an
     // eligible Scan; if nothing changed there is no decode-inline plan to
     // build (the model is not on the hybrid single-trip Scan path).
@@ -898,7 +898,7 @@ pub(crate) fn build_decode_inline_sibling(
         return Ok(None);
     }
 
-    build_funded_sibling(plan.core(), graph, runtime_policy, storage).map(Some)
+    build_funded_sibling(selected, graph, runtime_policy, storage).map(Some)
 }
 
 /// Build a verify-dedicated sibling executor for native MTP self-speculative
@@ -921,16 +921,17 @@ pub(crate) fn build_decode_inline_sibling(
 /// model with recurrent state (including artifacts whose recurrent `Scan` is
 /// not single-trip-inlineable).
 pub(crate) fn build_verify_sibling(
-    plan: &SessionPlan,
+    selected: &Executor,
     runtime_policy: crate::SessionRuntimePolicy,
     storage: Option<&crate::SiblingStoragePolicy>,
 ) -> Result<crate::sibling_storage::OwnedSibling> {
     let mut sibling =
-        build_funded_sibling(plan.core(), plan.graph().clone(), runtime_policy, storage)?;
-    sibling.core_mut().set_graph_slot(DeviceGraphSlot::Verify)?;
+        build_funded_sibling(selected, selected.graph().clone(), runtime_policy, storage)?;
+    let exec = sibling.require_persistent_mut("verify sibling")?;
+    exec.set_graph_slot(DeviceGraphSlot::Verify)?;
     // Verify replays keep using the StepScoped workspace address captured
     // at M=k+1, even while M=1 decode borrows the provider's shared arena.
-    sibling.core_mut().set_pin_workspace_lane(true);
+    exec.set_pin_workspace_lane(true);
     Ok(sibling)
 }
 

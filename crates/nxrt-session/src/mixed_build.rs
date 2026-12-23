@@ -333,14 +333,7 @@ fn build_exclusive(
     let Some(cover) = cover else {
         return Err(decline);
     };
-    with_scaffold(
-        cover.into_executor(),
-        &weights,
-        cpu,
-        None,
-        mode.log_growing_symbols,
-        &limits,
-    )
+    SessionPlan::mixed(cover.into_executor(), cpu)
 }
 
 fn automatic_host_fallback(
@@ -526,60 +519,11 @@ pub(super) fn build(
         graph,
         weights,
         providers,
-        execution_resources.clone(),
+        execution_resources,
         log_growing_symbols,
         preparation,
         limits,
         shared_weights,
     )?;
-    with_scaffold(
-        heterogeneous,
-        weights,
-        cpu,
-        execution_resources,
-        log_growing_symbols,
-        limits,
-    )
-}
-
-fn with_scaffold(
-    heterogeneous: HeterogeneousExecutor,
-    weights: &Arc<WeightStore>,
-    cpu: &Arc<dyn ExecutionProvider>,
-    execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    log_growing_symbols: bool,
-    limits: &nxrt_loader::OnnxLoadLimits,
-) -> Result<SessionPlan> {
-    // No whole-model CPU kernels, weights or activations in the coordinator.
-    let mut empty = Graph::new();
-    prepare_execution(&mut empty)?;
-    let scaffold = build_selected_for_session(
-        empty,
-        Arc::clone(weights),
-        Arc::clone(cpu),
-        BuildPlacement {
-            preparation: crate::PreparationOptions::DISABLED,
-            require_cuda: false,
-            log_growing_symbols,
-            hetero_enabled: false,
-            ordered_probe: false,
-            preserve_single_opset: false,
-        },
-        BuildEnvironment {
-            load_limits: *limits,
-            fallback_ep: None,
-            node_state_scope: None,
-            execution_resources,
-            model_path: None,
-            shared_weights: None,
-        },
-    )?;
-    eprintln!(
-        "[onnx-genai-info] heterogeneous placement: {}",
-        heterogeneous.placement_report()
-    );
-    Ok(SessionPlan::Mixed {
-        scaffold,
-        execution: Box::new(heterogeneous),
-    })
+    SessionPlan::mixed(heterogeneous, cpu)
 }
