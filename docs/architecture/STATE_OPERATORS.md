@@ -712,7 +712,8 @@ ExperimentalV1                          |
   This recognizes chains of paired Concats, with or without a full Attention
   reader, and noncausal Attention with both past inputs and both present outputs.
   The latter keeps the fused source node while describing the same two logical
-  operations. Causal masking, score outputs and custom scales require separate
+  operations. Paired fixed-bank TensorScatter writes use the
+  [indexed profile](#linear-and-circular-kv-snapshots). Causal masking, score outputs and custom scales require separate
   proofs. A miss leaves ordinary execution available. Names never establish identity.
 - `StateSession::run` checks actual bindings before provider execution. One
   session can service unrelated histories. Passing returned tensors to another
@@ -734,18 +735,19 @@ its opset import and uses in nested graphs or local functions.
 Only internal SSA edges may have `Opaque(pkg.nxrt.state, KVCache)` type.
 All public ports remain tensors. Functions, control flow, unknown operators
 in the experimental domain, additional domains and overloads are outside this
-profile. Every append has one lossless projection. Any number of readers
+profile. Every write has one lossless projection. Any number of readers
 may consume a version. Concrete shapes must agree with all declared symbols.
 
 |Operation|Contract|Standard expansion|
 |---|---|---|
 |`KVImport(K0,V0) → S`|Positive INT64 `capacity`. FP32 inputs [B,H,P,D] and [B,H,P,Dv]. P may be zero.|Pair of input edges|
 |`KVAppend(S,K,V) → S'`|FP32 step tensors with T positive rows. Checked P+T ≤ capacity. B,H,D,Dv agree with the parent.|Two past-first Concat operations on axis 2|
+|`KVUpdate(S,K,V,start) → S'`|Full bank P = capacity, FP32 rows 1 ≤ T ≤ P, contiguous Host Int64 start[B]. Required `mode` is `linear` or `circular`. Preserve all unwritten cells.|Two TensorScatter operations with the same start and mode on axis 2|
 |`KVAttention(Q,S,mask?) → Y`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional contiguous host Boolean [B,1,U,L] with at least one visible key per row. Y [B,Hq,U,Dv].|Attention on complete K,V, default scaling and precision, is_causal=0|
-|`KVExport(S') → K',V'`|Lossless projection of the successor. Public and internal tensor readers retain their SSA values.|Use both Concat results|
+|`KVExport(S') → K',V'`|Lossless projection of the successor. Public and internal tensor readers retain their SSA values.|Use both tensor write results|
 
 Batch, head counts, widths and query length must be positive. Past K/V
-and optional masks are public inputs. Indexed overwrites, quantized caches,
+and any explicit KVAttention masks are public inputs. Quantized caches,
 recurrent tuples, windows and RNG retain their standard tensor paths.
 See [Mobius modeling](MOBIUS_MODELING.md) for the broader authoring API.
 
@@ -808,6 +810,26 @@ Both forms emit two standard [TensorScatter](https://onnx.ai/onnx/operators/onnx
 writes on axis 2. Both return the full physical tensors as replacement
 feedback. The graph carries the address mode. The runtime has no ring
 layout to infer from a group name or a tensor shape.
+
+```text
+KVImport ───┬──────────────────────────► old tensor readers via original pair
+            └─ KVUpdate(K, V, start) ──► KVExport ──► new tensor readers
+                           │                   └───► complete K,V feedback
+                   linear or circular
+```
+
+An experimental export records the update directly. A portable graph
+can obtain the same guarded write plan when both standard TensorScatter
+nodes use sequence axis 2 (also −2 or the default), identical addressing
+and the same start input. The plan checks every offset on every call,
+including identical input shapes. A mode mismatch, different offset
+operand or arbitrary ScatterElements assignment declines recognition.
+Append-only page kernels decline this plan too.
+
+The guard covers the write. Ordinary Attention and its mask construction
+continue to consume the exact old or new physical tensors. The caller
+remains responsible for read origins, valid lengths and visible keys.
+Changing the origin affects the read order even if the bank never changes.
 
 ```rust,ignore
 let bank = g.indexed_kv_input("cache", 0, spec.circular_slots(), StateAliasing::Forbidden)?;
@@ -968,21 +990,21 @@ uv run --no-project --with onnx==1.24.0 python scripts/verify_state_rng.py targe
 
 The Rust suite checks branches, invalid inputs and retries on Native CPU.
 Python adds a control graph using standard Attention's past and
-present ports directly. ONNX checks all six KV graphs structurally and runs
-strict shape inference on the five standard graphs. NXRT owns custom
-schema validation. ONNX ReferenceEvaluator runs all six models using
-local Python operators for the experimental one. It checks five steps against a separate FP64 NumPy
+present ports directly. ONNX checks all ten KV graphs structurally and runs
+strict shape inference on the seven standard graphs. NXRT owns custom
+schema validation. ONNX ReferenceEvaluator runs all ten models using
+local Python operators for the three experimental graphs. It checks five steps against a separate FP64 NumPy
 reference, then verifies explicit capacity rejection. The optional vectors
-directory contains six KV backend-test cases with five datasets each
+directory contains ten KV backend-test cases with five datasets each
 and three Philox cases covering three known blocks, five loop invocations
 and six symbolic tensor draws.
 The Python operators illustrate execution on this fixture. The full version,
 type and binding checks live in NXRT.
 K and V must match exactly. Context uses absolute and relative tolerance 2e-5.
 The [CPU and Metal probe](../validation/state-kv/README.md) records placement,
-latency, memory and transfer counters. Repeated unmasked invocations may reuse
+latency, memory and transfer counters. Invocations without value guards may reuse
 the most recent successful shape, dtype and port-order check. No tensor bytes
-are retained. Mask values are always checked again.
+are retained. Explicit mask values and indexed write offsets are always checked again.
 
 ## Selecting a state program
 

@@ -13,12 +13,43 @@ pub use conv::{ConvChainPlan, ConvChainRegion, ConvRegion, ConvSource};
 pub use fixed_prefix::lower_fixed_attention_prefix;
 pub use plan::{Binding, KvPlan};
 pub use recognize::{KvFeedback, recognize_kv};
-use recognize::{concat, full_attention};
+use recognize::{full_attention, paired_write};
 pub use rows::{BoundKvRows, KvQueryRow, KvRowInputs, KvRowRegion};
 
 pub const DOMAIN: &str = "pkg.nxrt.state";
 pub const VERSION: u64 = 1;
 pub type Pair = [ValueId; 2];
+
+/// Physical addressing of one contiguous per-lane write into a full bank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexedMode {
+    Linear,
+    Circular,
+}
+
+impl IndexedMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::Circular => "circular",
+        }
+    }
+
+    fn parse(attr: Option<&Attribute>) -> Option<Self> {
+        match attr?.as_str()? {
+            "linear" => Some(Self::Linear),
+            "circular" => Some(Self::Circular),
+            _ => None,
+        }
+    }
+}
+
+/// A successor either grows the history or preserves the physical extent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvWrite {
+    Append,
+    Indexed { start: ValueId, mode: IndexedMode },
+}
 
 /// Author-provided provenance, or a proven match on an external tensor graph.
 /// The two members of each pair are always key, then value.
@@ -28,7 +59,8 @@ pub enum KvOp {
         pair: Pair,
         capacity: usize,
     },
-    Append {
+    Update {
+        write: KvWrite,
         past: Pair,
         step: Pair,
         next: Pair,
@@ -87,18 +119,20 @@ fn require_scope(g: &Graph) -> Result<(), String> {
         .map_err(|e| error(format!("invalid source graph {e:?}")))
 }
 
+fn standard_output(n: &Node, value: ValueId) -> bool {
+    n.is_default_domain()
+        && n.overload.is_empty()
+        && !n.has_runtime_artifact()
+        && n.outputs() == [Some(value)]
+}
+
 fn producer(g: &Graph, value: ValueId, op: &str) -> Result<NodeId, String> {
     let id = g
         .try_value(value)
         .and_then(|v| v.producer())
         .ok_or_else(|| error(format!("missing {op} producer for {value:?}")))?;
     let n = g.node(id);
-    if !n.is_default_domain()
-        || n.op_type != op
-        || !n.overload.is_empty()
-        || n.has_runtime_artifact()
-        || n.outputs() != [Some(value)]
-    {
+    if n.op_type != op || !standard_output(n, value) {
         return Err(error(format!(
             "{id:?} must be a single-output standard {op}"
         )));
@@ -153,30 +187,36 @@ pub fn encode_kv(mut g: Graph, ops: &[KvOp]) -> Result<Graph, String> {
                 );
                 g.insert_node(n);
             }
-            KvOp::Append { past, step, next } => {
+            KvOp::Update {
+                write,
+                past,
+                step,
+                next,
+            } => {
                 let parent = get(past)?;
-                let mut nodes = [NodeId(0); 2];
-                for i in 0..2 {
-                    let (id, previous, update) = concat(&g, next[i])?;
-                    if (previous, update) != (past[i], step[i]) {
-                        return Err(error(format!(
-                            "{id:?} does not match the declared past and step"
-                        )));
-                    }
-                    nodes[i] = id;
-                }
-                if nodes[0] == nodes[1] {
-                    return Err(error("aliased K/V producers"));
+                let (nodes, base, rows, kind) = paired_write(&g, next).ok_or_else(|| {
+                    error(format!(
+                        "expected paired Concat or TensorScatter producers for {next:?}"
+                    ))
+                })?;
+                if (base, rows, kind) != (past, step, write) {
+                    return Err(error(format!(
+                        "{nodes:?} do not match the declared past, step and write {write:?}"
+                    )));
                 }
                 let s = version(&mut g);
-                g.replace_node(
-                    nodes[0],
-                    wire(
-                        "KVAppend",
-                        vec![Some(parent), Some(step[0]), Some(step[1])],
-                        vec![s],
-                    ),
-                );
+                let mut inputs = vec![Some(parent), Some(step[0]), Some(step[1])];
+                let node = match write {
+                    KvWrite::Append => wire("KVAppend", inputs, vec![s]),
+                    KvWrite::Indexed { start, mode } => {
+                        inputs.push(Some(start));
+                        let mut n = wire("KVUpdate", inputs, vec![s]);
+                        n.attributes
+                            .insert("mode".into(), Attribute::String(mode.as_str().into()));
+                        n
+                    }
+                };
+                g.replace_node(nodes[0], node);
                 g.replace_node(nodes[1], wire("KVExport", vec![Some(s)], next.to_vec()));
                 versions.insert(next, s);
             }
@@ -213,7 +253,7 @@ pub fn encode_kv(mut g: Graph, ops: &[KvOp]) -> Result<Graph, String> {
 #[derive(Debug)]
 enum Action {
     Import(NodeId, ValueId),
-    Append(NodeId, NodeId, ValueId),
+    Update(NodeId, NodeId, ValueId),
     Read(NodeId),
 }
 
@@ -233,7 +273,8 @@ fn decode(g: &Graph) -> Result<(KvPlan, Vec<Action>), String> {
         if !n.overload.is_empty()
             || n.has_runtime_artifact()
             || n.version.is_some_and(|v| v != 1)
-            || n.attributes.len() != usize::from(n.op_type == "KVImport")
+            || n.attributes.len()
+                != usize::from(matches!(n.op_type.as_str(), "KVImport" | "KVUpdate"))
         {
             return Err(error(format!(
                 "{id:?} {} has an unsupported overload, revision, artifact or attributes",
@@ -288,20 +329,37 @@ fn decode(g: &Graph) -> Result<(KvPlan, Vec<Action>), String> {
                 });
                 actions.push(Action::Import(id, *s));
             }
-            ("KVAppend", [Some(s), Some(k), Some(v)], [Some(next)]) => {
+            (
+                op @ ("KVAppend" | "KVUpdate"),
+                [Some(s), Some(k), Some(v), tail @ ..],
+                [Some(next)],
+            ) => {
+                let write = match (op, tail) {
+                    ("KVAppend", []) => KvWrite::Append,
+                    ("KVUpdate", [Some(start)]) => KvWrite::Indexed {
+                        start: *start,
+                        mode: IndexedMode::parse(n.attr("mode")).ok_or_else(|| {
+                            error(format!("{id:?} KVUpdate requires mode linear or circular"))
+                        })?,
+                    },
+                    _ => {
+                        return Err(error(format!(
+                            "{id:?} {op} requires state, K, V and only KVUpdate takes a start vector"
+                        )));
+                    }
+                };
                 let past = resolve(s)?;
                 let (export, pair) = exports.remove(next).ok_or_else(|| {
-                    error(format!(
-                        "{id:?} KVAppend needs exactly one KVExport projection"
-                    ))
+                    error(format!("{id:?} {op} needs exactly one KVExport projection"))
                 })?;
                 versions.insert(*next, pair);
-                ops.push(KvOp::Append {
+                ops.push(KvOp::Update {
+                    write,
                     past,
                     step: [*k, *v],
                     next: pair,
                 });
-                actions.push(Action::Append(id, export, *next));
+                actions.push(Action::Update(id, export, *next));
             }
             ("KVAttention", [Some(q), Some(s), rest @ ..], [Some(output)]) if rest.len() <= 1 => {
                 ops.push(KvOp::Attention {
@@ -366,19 +424,33 @@ pub fn expand_kv(mut g: Graph) -> Result<(Graph, KvPlan), String> {
                 g.remove_node(id);
                 dead.push(s);
             }
-            (KvOp::Append { past, step, next }, Action::Append(id, export, s)) => {
-                let concat = |i: usize| {
-                    let mut n = Node::new(
-                        NodeId(0),
-                        "Concat",
-                        vec![Some(past[i]), Some(step[i])],
-                        vec![next[i]],
-                    );
+            (
+                KvOp::Update {
+                    write,
+                    past,
+                    step,
+                    next,
+                },
+                Action::Update(id, export, s),
+            ) => {
+                let tensor_write = |i: usize| {
+                    let mut inputs = vec![Some(past[i]), Some(step[i])];
+                    let mut n = match write {
+                        KvWrite::Append => Node::new(NodeId(0), "Concat", inputs, vec![next[i]]),
+                        KvWrite::Indexed { start, mode } => {
+                            inputs.push(Some(start));
+                            let mut n =
+                                Node::new(NodeId(0), "TensorScatter", inputs, vec![next[i]]);
+                            n.attributes
+                                .insert("mode".into(), Attribute::String(mode.as_str().into()));
+                            n
+                        }
+                    };
                     n.attributes.insert("axis".into(), Attribute::Int(2));
                     n
                 };
-                g.replace_node(export, concat(1));
-                g.replace_node(id, concat(0));
+                g.replace_node(export, tensor_write(1));
+                g.replace_node(id, tensor_write(0));
                 dead.push(s);
             }
             (

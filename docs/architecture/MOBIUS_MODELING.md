@@ -460,7 +460,8 @@ conversion preserves public ports, roles and parameter IDs. A portable-only
 export still uses `finish_component()` directly.
 
 `ComponentArtifact::kv_feedback()` resolves the final input/output IDs and
-per-layer capacities from bounded append declarations. It pairs Key and
+per-layer capacities from bounded append declarations or the fixed
+sequence extent of indexed replacement banks. It pairs Key and
 Value by role within a layer, independent of declaration order. Assembly
 and expansion check these bindings against the experimental graph. A
 mismatched writer or bound must be corrected at the source. The returned
