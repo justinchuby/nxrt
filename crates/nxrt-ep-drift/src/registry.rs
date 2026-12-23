@@ -9,6 +9,7 @@ use nxrt_ir::Graph;
 /// A successful graph lookup carries the validated arguments into preparation.
 /// Both callbacks resolve against their current graph, including after rewrites.
 pub(super) enum GraphOp<'a> {
+    Indexed(&'a attention::indexed::Plan),
     Prefix(&'a Graph),
     Standalone,
     PrivateMatMul,
@@ -33,6 +34,9 @@ impl<'a> GraphOp<'a> {
         opset: u64,
         supports_whole_graph: impl FnOnce() -> bool,
     ) -> Option<Self> {
+        if let Some(plan) = attention::indexed::Plan::resolve(graph, node) {
+            return Some(Self::Indexed(plan));
+        }
         if let Some(body) = drift::graph::prefix::body(graph, node) {
             return Some(Self::Prefix(body));
         }
@@ -97,6 +101,7 @@ impl<'a> GraphOp<'a> {
         let backend = &provider.backend;
         let (graph, node) = (request.graph, request.node);
         match self {
+            Self::Indexed(plan) => plan.prepare(Arc::clone(backend)),
             Self::Prefix(body) => {
                 provider.prepare_graph(body, request.execution_resources, request.scope)
             }
