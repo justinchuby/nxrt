@@ -440,16 +440,20 @@ the copy path. Caller inputs and initializers retain their original owners.
 - Retained lanes automatically reuse fixed bindings when one eligible
   certified eager batch already contains all Device work. This doesn't
   lengthen the eager submission or allocate a second set of ports.
+  The first successful run warms those bindings. The next valid run attempts
+  graph capture once; a clean backend decline keeps prepared eager dispatch.
+  The recording call runs a fenced warmup before recording and defers
+  independent Host work. Later replays can overlap that work again.
   Other plans keep liveness-scheduled eager dispatch. A one-shot session run
   doesn't retain these bindings. Use `disable_fixed_sequences` on a lane to
   force ordinary eager dispatch. An externally bound run also ends automatic
   reuse on that lane, rather than rebuilding fixed storage between bound runs.
-- A Device lane can opt into `enable_fixed_sequence_reuse` to retain fixed
-  bindings and submit an ordered sequence with one fence, without recording
-  a graph, including eligible cuts that cross an earlier eager release.
-  `enable_fixed_sequence_capture` additionally schedules an initial
-  recording for eligible sequences, preserving any already prepared
-  bindings. Both use a nonempty prefix of a liveness-safe
+- `enable_fixed_sequence_reuse` cancels a pending default recording and
+  keeps fixed eager execution, including eligible cuts that cross an earlier
+  eager release. It does not retire already captured graphs.
+  `enable_fixed_sequence_capture` also schedules an initial recording for
+  eligible sequences that have not tried recording, preserving any already
+  prepared bindings. Both use a nonempty prefix of a liveness-safe
   ordered sequence.
   A single compiled call can represent the entire graph. It must pass the
   same stream, scratch and lifetime checks as a longer sequence.
@@ -468,8 +472,8 @@ the copy path. Caller inputs and initializers retain their original owners.
   which also serve public output publication.
   The lane refills inputs in place, owns private Device storage, and releases
   captures on drop. Ineligible sequences
-  keep their ordinary placement. When capture is enabled, the first eligible
-  run warms the sequence and attempts recording. A clean recording decline
+  keep their ordinary placement. Explicit capture can warm and attempt
+  recording on the first eligible run. A clean recording decline
   publishes the completed warmup once. Later calls refill the same buffers
   and submit the certified sequence with one fence. Only successful captures count toward
   `captured_device_sequence_count`. A failed submission, recording or replay

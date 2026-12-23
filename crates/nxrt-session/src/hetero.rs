@@ -701,8 +701,9 @@ pub struct SessionExecutionLane<'a> {
 
 impl SessionExecutionLane<'_> {
     /// Keep fixed bindings for eligible ordered Device sequences and dispatch
-    /// them without recording a graph. The lane retains their private backing
-    /// until drop. This does not disable capture if it was already enabled.
+    /// them without automatically recording a graph. This cancels a pending
+    /// default recording. It does not retire a live capture or override an
+    /// explicit `enable_fixed_sequence_capture` request.
     pub fn enable_fixed_sequence_reuse(&mut self) -> Result<()> {
         if self
             .device
@@ -718,9 +719,10 @@ impl SessionExecutionLane<'_> {
     /// Allow capture of eligible ordered sequences with private ingress and
     /// intermediates whose readers are all in the sequence. The plugin must
     /// separately admit ordered dispatch and capture. If it declines capture,
-    /// keep the bindings for ordinary dispatch. The first call schedules
-    /// recording for existing prepared sequences without replacing their
-    /// bindings. Retired captures still require an explicit recapture request.
+    /// keep the bindings for ordinary dispatch. Existing prepared sequences
+    /// that have not tried recording keep their bindings and get an initial
+    /// attempt. Declined and retired captures require an explicit recapture
+    /// request.
     pub fn enable_fixed_sequence_capture(&mut self) -> Result<()> {
         self.enable_fixed_sequences(FixedSequencePolicy::Capture)
     }
@@ -753,12 +755,18 @@ impl SessionExecutionLane<'_> {
                     workspace.ports.clear();
                 }
             }
-            if policy == FixedSequencePolicy::Capture
-                && sequences.policy != FixedSequencePolicy::Capture
-            {
+            if policy != sequences.policy {
                 for entry in sequences.starts.values_mut() {
                     if let FixedSequence::Prepared { recording, .. } = entry {
-                        *recording = Some(FixedRecording::Initial);
+                        match (policy, *recording) {
+                            (FixedSequencePolicy::Capture, FixedRecording::Unrequested) => {
+                                *recording = FixedRecording::Initial;
+                            }
+                            (FixedSequencePolicy::Reuse, FixedRecording::Initial) => {
+                                *recording = FixedRecording::Unrequested;
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -809,7 +817,7 @@ impl SessionExecutionLane<'_> {
             .device
             .fixed_sequences
             .as_ref()
-            .is_some_and(|sequences| sequences.policy == FixedSequencePolicy::Capture);
+            .is_some_and(|sequences| sequences.policy != FixedSequencePolicy::Reuse);
         let Some(FixedSequence::Prepared {
             sequence,
             recording,
@@ -818,10 +826,16 @@ impl SessionExecutionLane<'_> {
         else {
             return Ok(false);
         };
-        if !capture_enabled || sequence.is_captured() || recording.is_some() {
+        if !capture_enabled
+            || sequence.is_captured()
+            || matches!(
+                recording,
+                FixedRecording::Initial | FixedRecording::Recapture
+            )
+        {
             return Ok(false);
         }
-        *recording = Some(FixedRecording::Recapture);
+        *recording = FixedRecording::Recapture;
         Ok(true)
     }
 
@@ -895,7 +909,9 @@ impl crate::InferenceSession {
     /// Borrow this session on the calling thread. Device streams open lazily
     /// after input validation. A certified Device batch can reuse fixed
     /// bindings automatically without extending its eager submission span.
-    /// Capture is opt-in and local to the lane.
+    /// Eligible fixed batches record once on their next run after warming.
+    /// Use `SessionExecutionLane::enable_fixed_sequence_reuse` before
+    /// recording to keep fixed bindings without capture.
     pub fn execution_lane(&mut self) -> SessionExecutionLane<'_> {
         let fixed_sequences = self
             .exec
@@ -3584,16 +3600,32 @@ struct DeviceWorkspace {
 enum FixedSequence {
     Declined,
     Failed,
+    ReleasedAfterAttempt,
     Prepared {
         sequence: nxrt_ep_api::abi::FixedDeviceSequence,
         calls: usize,
-        recording: Option<FixedRecording>,
+        recording: FixedRecording,
     },
 }
 
+#[derive(Clone, Copy)]
 enum FixedRecording {
+    Unrequested,
     Initial,
     Recapture,
+    Attempted,
+}
+
+impl FixedRecording {
+    fn take_attempt(&mut self) -> Option<bool> {
+        let recapture = match self {
+            Self::Initial => false,
+            Self::Recapture => true,
+            Self::Unrequested | Self::Attempted => return None,
+        };
+        *self = Self::Attempted;
+        Some(recapture)
+    }
 }
 
 /// The key is the source value and the provider that owns this realization.
@@ -5107,7 +5139,8 @@ impl RegionRouting {
         let automatic = sequences.policy == FixedSequencePolicy::Automatic;
         let count = match sequences.starts.get_mut(&first) {
             Some(FixedSequence::Declined | FixedSequence::Failed) => return Ok(0),
-            None => {
+            entry @ (None | Some(FixedSequence::ReleasedAfterAttempt)) => {
+                let already_attempted = entry.is_some();
                 let count = if automatic {
                     self.automatic_fixed_sequence_len(first, run, stream)
                 } else {
@@ -5136,7 +5169,7 @@ impl RegionRouting {
                     self.prepare_device_sequence(first, count, &private, stream, workspace)?;
                 let mut sequence = stream.prepare_fixed_sequence(&mut dispatches)?;
                 drop(private);
-                if sequences.policy == FixedSequencePolicy::Capture {
+                if sequences.policy == FixedSequencePolicy::Capture && !already_attempted {
                     Self::run_fixed_capture_attempt(&mut sequence, count, false)?;
                 } else {
                     Self::dispatch_fixed_sequence(&mut sequence, count, || {
@@ -5148,7 +5181,13 @@ impl RegionRouting {
                     FixedSequence::Prepared {
                         sequence,
                         calls: count,
-                        recording: None,
+                        recording: match (sequences.policy, already_attempted) {
+                            (FixedSequencePolicy::Automatic, false) => FixedRecording::Initial,
+                            (FixedSequencePolicy::Reuse, false) => FixedRecording::Unrequested,
+                            (FixedSequencePolicy::Capture, _) | (_, true) => {
+                                FixedRecording::Attempted
+                            }
+                        },
                     },
                 );
                 count
@@ -5167,12 +5206,8 @@ impl RegionRouting {
                 })?;
                     sequence.refill_input(0, slot, tensor.host_bytes()?)?;
                 }
-                if let Some(recording) = recording.take() {
-                    Self::run_fixed_capture_attempt(
-                        sequence,
-                        *calls,
-                        matches!(recording, FixedRecording::Recapture),
-                    )?;
+                if let Some(recapture) = recording.take_attempt() {
+                    Self::run_fixed_capture_attempt(sequence, *calls, recapture)?;
                 } else {
                     Self::dispatch_fixed_sequence(sequence, *calls, || {
                         run.advance(self, first + *calls);
@@ -5401,9 +5436,17 @@ impl RegionRouting {
             if let Some(sequences) = &mut lane.fixed_sequences
                 && sequences.policy == FixedSequencePolicy::Automatic
             {
-                sequences
-                    .starts
-                    .retain(|_, entry| !matches!(entry, FixedSequence::Prepared { .. }));
+                sequences.starts.retain(|_, entry| match entry {
+                    FixedSequence::Prepared {
+                        recording: FixedRecording::Attempted,
+                        ..
+                    } => {
+                        *entry = FixedSequence::ReleasedAfterAttempt;
+                        true
+                    }
+                    FixedSequence::Prepared { .. } => false,
+                    _ => true,
+                });
             }
         }
         result

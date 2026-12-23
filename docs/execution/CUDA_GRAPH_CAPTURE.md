@@ -249,8 +249,13 @@ The eight balanced samples per arm time synchronous calls through output
 publication and drop, not individual GPU kernels. A final repeat exposes
 drift. The paired warm recapture/no-record runs time the whole invocation
 following retirement, not recording alone. Report the ledger's retained
-Device bytes separately from driver overhead or peak memory. This probe does
-not justify enabling capture by default for a model.
+Device bytes separately from driver overhead or peak memory. The default
+retained lane tries capture once after warming a single certified eager
+batch that covers all Device work. This probe does not justify extending
+that default to larger cuts or generalizing the timings to models.
+Use `SessionExecutionLane::enable_fixed_sequence_reuse()` before recording
+to keep these bindings without capture. Lane policy is separate from the
+decoder-level setting above.
 
 On one NVIDIA H200 (driver 580.196.07, CUDA 13.5.79), the release
 probe on runtime revision `282954ddf` gave the following synchronous

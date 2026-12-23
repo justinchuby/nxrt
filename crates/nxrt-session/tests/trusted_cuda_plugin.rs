@@ -2240,15 +2240,16 @@ fn mixed_cuda_independent_host_runs_before_eager_and_replay_fences()
                 && entry.args.as_ref().unwrap()["calls"].as_u64() == Some(2)
         }));
         let retained = ledger.used(nxrt_memory_api::Tier::Device);
-        lane.enable_fixed_sequence_capture()?;
-        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), retained);
-        assert_eq!(lane.captured_device_sequence_count(), 0);
         assert!(
             !lane.request_fixed_sequence_recapture(0)?,
             "initial recording is already scheduled"
         );
-        assert_eq!(lane.run(&[("x", &input)])?[1].to_vec_f32(), [0., 2.]);
+        let changed = Tensor::from_f32(&[2], &[3., -2.])?;
+        assert_eq!(lane.run(&[("x", &changed)])?[1].to_vec_f32(), [3., 0.]);
         assert_eq!(lane.captured_device_sequence_count(), 1);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), retained);
+        lane.enable_fixed_sequence_capture()?;
+        assert_eq!(lane.run(&[("x", &input)])?[1].to_vec_f32(), [0., 2.]);
     }
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), baseline);
     let (trace, events) = nxrt_tracer::TraceContext::in_memory();
