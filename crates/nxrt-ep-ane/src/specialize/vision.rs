@@ -426,3 +426,127 @@ pub(super) fn width_upsample(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Re
         [batch, oc, rows, expanded - left - right],
     )?)
 }
+
+// A band contributes a contiguous rectangle of the projected frames to
+// the output. Padding aligns it with the crop, including partial hops.
+#[derive(Debug)]
+pub(super) struct Band {
+    pub origin: [usize; 2],
+    pub size: [usize; 2],
+    pub padding: [usize; 4],
+}
+
+pub(super) fn bands(
+    frames: usize,
+    kernel: usize,
+    hop: usize,
+    start: usize,
+    rows: usize,
+) -> Result<Vec<Band>> {
+    let first = start.div_ceil(hop);
+    let left = first * hop - start;
+    let bands = (left + kernel).div_ceil(hop);
+    if bands > 32 {
+        return Err("overlap-add exceeds 32 simultaneous frame contributions".into());
+    }
+    let mut result = Vec::with_capacity(bands);
+    for band in 0..bands {
+        let top = band.saturating_sub(first);
+        let src = first.saturating_sub(band);
+        if top >= rows || src >= frames {
+            continue;
+        }
+        let count = (frames - src).min(rows - top);
+        let col = (band * hop).saturating_sub(left);
+        let pad = left.saturating_sub(band * hop);
+        let width = (kernel - col).min(hop - pad);
+        result.push(Band {
+            origin: [src, col],
+            size: [count, width],
+            padding: [top, rows - top - count, pad, hop - pad - width],
+        });
+    }
+    Ok(result)
+}
+
+// Project all frames once. Each band of the kernel contributes at a
+// different frame offset. Crop the bands before reducing them so no
+// zero-inserted signal or full uncropped waveform needs to be stored.
+pub(super) fn overlap_add(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
+    let signal = input(n, 0)?;
+    let conv = producer(g, signal, "ConvTranspose")?;
+    let filter = input(conv, 1)?;
+    let [ic, 1, kernel] = dims(g, filter)?[..] else {
+        return Err("overlap-add expects a single output channel".into());
+    };
+    let [batch, c, frames] = x.shape()[..] else {
+        return Err("overlap-add expects NCW input".into());
+    };
+    let d = lower::convolution_descriptor(conv, true, [ic, 1, 1, kernel])?;
+    let hop = d.strides[1];
+    let length = (frames - 1)
+        .checked_mul(hop)
+        .and_then(|v| v.checked_add(kernel))
+        .ok_or("overlap-add length overflow")?;
+    if c != ic
+        || d.groups != 1
+        || d.dilations != [1, 1]
+        || d.padding != [0; 4]
+        || dims(g, signal)? != [batch, 1, length]
+        || n.inputs().len() != 4
+        || !n.attributes.is_empty()
+    {
+        return Err(
+            "expected unpadded NCW ConvTranspose with unit dilation and static Slice".into(),
+        );
+    }
+    let param = |slot| -> Result<usize> {
+        let v = input(n, slot)?;
+        if dims(g, v)? != [1] {
+            return Err("expected single Slice index".into());
+        }
+        Ok(usize::try_from(ints(g, v)?[0])?)
+    };
+    let start = param(1)?;
+    let end = param(2)?;
+    if param(3)? != 2 || end > length || end <= start || !(end - start).is_multiple_of(hop) {
+        return Err("overlap-add needs a whole number of hops cropped along time".into());
+    }
+    let rows = (end - start) / hop;
+    let bands = bands(frames, kernel, hop, start, rows)?;
+    if frames
+        .checked_mul(kernel)
+        .and_then(|n| n.checked_mul(batch))
+        .is_none_or(|n| n > isize::MAX as usize / 4)
+    {
+        return Err("projected overlap-add frames exceed tensor size limits".into());
+    }
+    let projected = project(
+        b,
+        &b.transpose(x, [0, 2, 1])?,
+        floats(g, filter)?,
+        kernel,
+        0,
+        kernel,
+    )?;
+    let projected = b.reshape(&projected, [batch, 1, frames, kernel])?;
+    let mut sum = None;
+    for Band {
+        origin: [src, col],
+        size: [count, width],
+        padding,
+    } in bands
+    {
+        let part = b.slice(&projected, [0, 0, src, col], [batch, 1, count, width])?;
+        let part = if padding == [0; 4] {
+            part
+        } else {
+            b.pad(&part, padding, ane::PadFillMode::Constant, 0.)?
+        };
+        sum = Some(match sum {
+            None => part,
+            Some(prev) => b.addition(&prev, &part)?,
+        });
+    }
+    sum.ok_or_else(|| "empty overlap-add crop".into())
+}

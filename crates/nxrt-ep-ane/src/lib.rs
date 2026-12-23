@@ -172,7 +172,7 @@ fn bind_partition(
             resident: None,
         });
     }
-    let outputs = plan
+    let outputs: Vec<_> = plan
         .outputs
         .iter()
         .map(|&t| {
@@ -186,6 +186,14 @@ fn bind_partition(
         dtype,
         program,
         feeds,
+        output_shapes: if dtype == DataType::Float32 {
+            g.outputs()
+                .iter()
+                .map(|&id| specialize::dims(g, id))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            outputs.iter().map(|v| v.shape().to_vec()).collect()
+        },
         outputs,
         arity: g.inputs().len(),
     })
@@ -207,6 +215,7 @@ struct Partition {
     program: ane::Executable,
     feeds: Vec<Feed>,
     outputs: Vec<ane::TensorData>,
+    output_shapes: Vec<Vec<usize>>,
     arity: usize,
 }
 impl Kernel for Partition {
@@ -261,14 +270,11 @@ impl Partition {
                 outputs.len()
             )));
         }
-        for (out, buffer) in outputs.iter().zip(&self.outputs) {
-            if out.is_absent() || out.dtype != self.dtype || out.shape != buffer.shape() {
+        for (out, shape) in outputs.iter().zip(&self.output_shapes) {
+            if out.is_absent() || out.dtype != self.dtype || out.shape != shape.as_slice() {
                 return Err(error(format!(
                     "expected {:?} output {:?}, got {:?} {:?}",
-                    self.dtype,
-                    buffer.shape(),
-                    out.dtype,
-                    out.shape
+                    self.dtype, shape, out.dtype, out.shape
                 )));
             }
             host::validate_host_output("ANE", out)?;
