@@ -2727,7 +2727,7 @@ impl NativeDecodeSession {
             .map(|tensor| (tensor.to_vec_f32(), tensor.shape.clone()))
     }
 
-    #[cfg(all(test, target_os = "macos", feature = "staged-kv-tail-test-probe"))]
+    #[cfg(test)]
     pub(crate) fn host_state_bytes_for_test(&self, name: &str) -> anyhow::Result<&[u8]> {
         Ok(self
             .past

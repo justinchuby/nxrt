@@ -5245,3 +5245,119 @@ fn bare_gguf_mixed_kv_replays_native_and_connector_snapshots() {
         assert_eq!(next(session), expected);
     }
 }
+
+#[test]
+fn fixed_prefix_handoff_keeps_admitted_weights_and_continues_after_source_drop()
+-> anyhow::Result<()> {
+    use crate::native_decode::NativeDecodeSession;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("fixed.gguf");
+    std::fs::write(
+        &path,
+        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
+    )?;
+    let mut policy = config();
+    policy.gguf_import.fixed_attention = true;
+    policy.context_limit = std::num::NonZeroUsize::new(16);
+    let prepared =
+        Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
+    let names = prepared
+        .inference_metadata()
+        .unwrap()
+        .decoder_io()
+        .unwrap()
+        .state_groups
+        .iter()
+        .flat_map(|group| &group.ports)
+        .map(|p| p.input.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(names.len(), 6);
+    let open = || prepared.open_host_staged_decoder(&[], Ok);
+    let mut source = open()?;
+    let mut target = open()?;
+    let mut oracle = open()?;
+    drop(prepared);
+    let weights = |d: &NativeDecodeSession| {
+        let session = d.inference_session();
+        session
+            .graph()
+            .initializers()
+            .iter()
+            .filter_map(|(&id, w)| {
+                let key = session.initializer_store().external_mapping_key(w)?;
+                Some((session.graph().value(id).name.clone().unwrap(), key))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let shared = weights(&source);
+    assert!(!shared.is_empty());
+    assert_eq!(shared, weights(&target));
+    let slots = |d: &NativeDecodeSession| {
+        names
+            .iter()
+            .map(|name| {
+                let bytes = d.host_state_bytes_for_test(name).unwrap();
+                assert!(!bytes.is_empty());
+                (bytes.as_ptr(), bytes.len())
+            })
+            .collect::<Vec<_>>()
+    };
+    let check_history =
+        |d: &NativeDecodeSession, reference: &NativeDecodeSession| -> anyhow::Result<()> {
+            for name in &names {
+                assert_eq!(
+                    d.host_state_bytes_for_test(name)?,
+                    reference.host_state_bytes_for_test(name)?,
+                    "{name}"
+                );
+            }
+            Ok(())
+        };
+
+    // The source must remain usable after a refused move.
+    let prompt = [0, 1, 3];
+    assert_eq!(source.decode(&prompt, 0)?, oracle.decode(&prompt, 0)?);
+    target.decode(&[5], 0)?;
+    let live = slots(&source);
+    let occupied = slots(&target);
+    assert!(
+        source
+            .transfer_fixed_prefix_to(&mut target)
+            .unwrap_err()
+            .to_string()
+            .contains("reset destination")
+    );
+    check_history(&source, &oracle)?;
+    assert_eq!(live, slots(&source));
+    assert_eq!(occupied, slots(&target));
+    assert_eq!(source.decode(&[2], 3)?, oracle.decode(&[2], 3)?);
+    target.reset()?;
+    let live = slots(&source);
+    let seed = slots(&target);
+    assert!(live.iter().zip(&seed).all(|(a, b)| a.0 != b.0));
+    source.transfer_fixed_prefix_to(&mut target)?;
+    assert_eq!(slots(&target), live);
+    assert_eq!(slots(&source), seed);
+    assert_eq!((source.current_len(), target.current_len()), (0, 4));
+    for refused in [source.decode(&[4], 4), target.decode(&[4], 0)] {
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("past length mismatch")
+        );
+    }
+    source.reset()?;
+    source.decode(&[6], 0)?;
+    drop(source);
+    check_history(&target, &oracle)?;
+    assert_eq!(weights(&target), shared);
+    for (i, token) in [4, 5, 6, 1].into_iter().enumerate() {
+        assert_eq!(
+            target.decode(&[token], 4 + i)?,
+            oracle.decode(&[token], 4 + i)?
+        );
+        check_history(&target, &oracle)?;
+    }
+    Ok(())
+}
