@@ -77,6 +77,54 @@ completion. The [tests](../../crates/nxrt-session/src/state/publication/tests.rs
 model this boundary with delayed callbacks, slot reuse and an independent
 reader. They also compare 4,096 operations against a deep-copy oracle.
 
+### Passing tensor state between sibling sessions
+
+Use [explicit Host feedback](../../crates/nxrt-session/src/state/feedback.rs)
+when two programs agree on what a set of tensors means but name their ports
+differently. The application issues one spec per compatible model, state
+semantics and isolation scope. Both builders must use the same
+`weight_sharing_group(&group)`. Sharing weights alone grants no access to a
+request. Only a ticket for a matching spec authorizes a step.
+
+```rust
+let spec = TensorStateSpec::new(&group, vec![TensorSlot {
+    name: "history".into(),
+    dtype: DataType::Float32,
+    shape: vec![StateExtent::Fixed(32)],
+}])?;
+let mut a = first.bind_state(&spec, &[GraphStateBinding {
+    slot: "history", input: "past", output: "tail",
+}])?;
+let mut b = second.bind_state(&spec, &[GraphStateBinding {
+    slot: "history", input: "window", output: "updated",
+}])?;
+let head = spec.start(vec![("history", initial)])?;
+let step = a.run(head.reserve(&head.version()?)?, &[("frame", &frame)])?;
+drop(a);
+let next = b.run(head.reserve(step.state.version())?, &[("signal", &signal)])?;
+let history = next.state.get().get("history").unwrap();
+```
+
+Bind every slot once. The caller assigns semantic roles to local ports.
+A guarded graph additionally checks complete K,V feedback against its source
+append chains, then rechecks capacity and visibility as usual. Declare
+multiple slots for coupled values such as a latent and its momentum, or
+a sample ring and its write cursor. The session borrows the pinned inputs,
+moves owned Host outputs into one successor and returns other outputs in
+graph order. A returned pin always names that exact commit. Keep a pin to
+branch or restore, or only its version to avoid retaining old data.
+
+`run_with_decision` exposes the complete validated output list to a
+synchronous decision before publication. Return `Abort` to discard all
+outputs. The callback may race cancellation, so defer external effects
+until a successful receipt. Use explicit RNG feedback where rollback is
+required. Binding refuses implicit node state and incomplete inventories.
+
+This reference path replaces full tensors. It can copy borrowed output
+storage and materialize the entire present cache. It gives no guarantee of
+bounded device scratch or page reuse. See the [Native CPU examples](../../crates/nxrt-session/src/state/feedback/tests.rs)
+for cancellation, flush, branch isolation and cross-session attention.
+
 ## Which state belongs in the model?
 
 Each transition consumes an explicit input and produces a candidate. A
