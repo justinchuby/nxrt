@@ -2193,19 +2193,15 @@ fn strict_symbolic_rocm_routes_rms_norm_with_resident_initializers()
     )?);
     let session = builder().execution_provider(provider.clone()).build()?;
     assert!(session.execution_provider_fallback_report().is_none());
-    assert_eq!(session.graph().nodes().len(), 1);
-    let node = session.graph().nodes().values().next().unwrap();
-    assert_eq!(node.op_type, PLUGIN_FUSED_OP);
+    let source = provider.resident_program_source(&session)?;
     assert_eq!(
-        node.inputs().len(),
+        source.inputs().len(),
         1,
         "both scales must be initializer-owned"
     );
-    let artifact = node.runtime_artifact::<PluginPartitionArtifact>().unwrap();
-    assert_eq!(artifact.shape_graph().nodes().len(), 2);
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-    let invoke =
-        provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host])?;
+    assert_eq!(source.nodes().len(), 2);
+    let invoke = session.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
+    assert_eq!(invoke.kernel().registered_device_ordinal(), Some(0));
     for (b, s) in [(2, 3), (2, 1), (1, 7)] {
         let values = (0..b * s * width)
             .map(|i| {

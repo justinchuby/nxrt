@@ -546,6 +546,80 @@ pub struct PreparedDeviceInvocation {
     host_slots: Box<[usize]>,
 }
 
+/// One checked input/output geometry borrowed from a prepared resident call.
+/// All uploads and dispatches through this handle use the same symbol binding.
+pub struct ResolvedDeviceInvocation<'a> {
+    shared: &'a Arc<PluginKernelShared>,
+    partition: std::borrow::Cow<'a, super::device::Partition>,
+}
+
+impl ResolvedDeviceInvocation<'_> {
+    /// Exact output loan sizes in compiled port order.
+    pub fn output_bytes(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
+        self.partition.output_bytes()
+    }
+
+    /// Seed an input, reusing a supplied exact backing or allocating on a miss.
+    /// Empty symbolic seeds reserve a token without copying any bytes.
+    pub fn upload_input(
+        &self,
+        slot: usize,
+        bytes: &[u8],
+        loan: &mut Option<super::PluginDeviceAllocation>,
+    ) -> Result<super::PluginDeviceTensor> {
+        let storage = if loan.is_some() {
+            super::device::ResidentUploadStorage::Caller(loan)
+        } else {
+            super::device::ResidentUploadStorage::Allocate
+        };
+        super::device::upload_resident_input(self.shared, &self.partition, slot, bytes, storage)
+    }
+
+    /// Prepare one fenced invocation with dynamic scratch outside capture.
+    /// Supply exclusive loans from an earlier completed run, or an empty Vec.
+    /// Every request is rechecked against the current byte limit. Only the
+    /// matching prefix is reused. A changed suffix is allocated on demand.
+    /// Preparation takes the output and scratch loans only after admission.
+    pub fn prepare_budgeted_dispatch(
+        &self,
+        stream: &super::PluginDeviceStream,
+        inputs: &[&super::PluginDeviceTensor],
+        outputs: &mut Vec<super::PluginDeviceAllocation>,
+        scratch: &mut Vec<super::PluginDeviceAllocation>,
+        scratch_byte_limit: usize,
+    ) -> Result<super::PreparedBudgetedDispatch> {
+        self.prepare(
+            stream,
+            inputs
+                .iter()
+                .map(|&input| super::DeviceDispatchInput::Resident(input)),
+            outputs,
+            super::device::DispatchWorkspace::Budgeted {
+                loans: scratch,
+                byte_limit: scratch_byte_limit,
+            },
+        )
+        .map(super::PreparedBudgetedDispatch::new)
+    }
+
+    fn prepare<'a>(
+        &self,
+        stream: &super::PluginDeviceStream,
+        inputs: impl ExactSizeIterator<Item = super::DeviceDispatchInput<'a>>,
+        outputs: &mut Vec<super::PluginDeviceAllocation>,
+        workspace: super::device::DispatchWorkspace<'_>,
+    ) -> Result<super::PreparedDeviceDispatch> {
+        super::device::prepare_dispatch(
+            self.shared,
+            &self.partition,
+            stream,
+            inputs,
+            outputs,
+            workspace,
+        )
+    }
+}
+
 impl PreparedDeviceInvocation {
     /// Borrow the exact compiled region for independent bindings or a new
     /// output policy without reselecting the provider or recompiling.
@@ -631,19 +705,13 @@ impl PreparedDeviceInvocation {
         scratch_byte_limit: usize,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
     ) -> Result<super::PreparedBudgetedDispatch> {
-        self.prepare_dispatch_with_workspace(
+        self.resolve_resident(extents)?.prepare_budgeted_dispatch(
             stream,
-            inputs
-                .iter()
-                .map(|&input| super::DeviceDispatchInput::Resident(input)),
+            inputs,
             outputs,
-            super::device::DispatchWorkspace::Budgeted {
-                loans: scratch,
-                byte_limit: scratch_byte_limit,
-            },
-            extents,
+            scratch,
+            scratch_byte_limit,
         )
-        .map(super::PreparedBudgetedDispatch::new)
     }
 
     fn prepare_dispatch_with_workspace<'a>(
@@ -654,18 +722,36 @@ impl PreparedDeviceInvocation {
         workspace: super::device::DispatchWorkspace<'_>,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
     ) -> Result<super::PreparedDeviceDispatch> {
+        self.resolve_resident(extents)?
+            .prepare(stream, inputs, outputs, workspace)
+    }
+
+    /// Whether each invocation requires a complete explicit boundary binding.
+    pub fn requires_extents(&self) -> bool {
+        matches!(
+            self.kernel.shared.device_contract,
+            Some(super::device::DeviceContract::Explicit(_))
+        )
+    }
+
+    /// Resolve every port before allocating or uploading any input. A static
+    /// invocation borrows the compiled geometry without copying its shapes.
+    pub fn resolve_resident(
+        &self,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<ResolvedDeviceInvocation<'_>> {
         if !self.host_slots.is_empty() {
             return Err(super::device::kernel_error(
                 "bound dispatch requires resident output dispositions; request explicit readback after finishing the dispatch",
             ));
         }
         let shared = &self.kernel.shared;
-        let contract = shared
+        let partition = shared
             .device_contract
             .as_ref()
-            .expect("prepared Device invocation");
-        let partition = contract.invocation_partition(extents)?;
-        super::device::prepare_dispatch(shared, &partition, stream, inputs, outputs, workspace)
+            .expect("prepared Device invocation")
+            .invocation_partition(extents)?;
+        Ok(ResolvedDeviceInvocation { shared, partition })
     }
 
     /// Prepare an explicitly certified one-entry paired recurrent recorder.
@@ -801,7 +887,7 @@ impl PreparedDeviceInvocation {
         )
     }
 
-    /// Upload one nonempty input once and retain it on this invocation's
+    /// Upload one input once and retain it on this invocation's
     /// Device allocator. Rebind the returned tensor with
     /// [`super::PluginDeviceInput::Resident`] to avoid uploading it on each run.
     pub fn upload_input(
@@ -837,7 +923,7 @@ impl PreparedDeviceInvocation {
         super::device::upload_filled_input(shared, &contract, slot, fill)
     }
 
-    /// Synchronously upload a nonempty input into exact caller-owned Device
+    /// Synchronously upload an input into exact caller-owned Device
     /// backing without allocating a new Device buffer. Validation or busy
     /// rejection keeps the loan. Once a transfer starts, a failed completion
     /// quarantines the backing instead of making it writable again.

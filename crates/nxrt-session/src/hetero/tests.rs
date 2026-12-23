@@ -5114,11 +5114,10 @@ fn device_ports_forward_only_same_owner_outputs_in_the_submitted_prefix() {
     let c = graph.create_named_value("c", DataType::Float32, static_shape([2]));
     let ep = EpId(1);
     let mut produced = HashMap::new();
-    let first = DevicePorts::plan(&graph, 5, ep, &[x], &[a, b], &mut produced).unwrap();
-    let next = DevicePorts::plan(&graph, 6, ep, &[b], &[c], &mut produced).unwrap();
-    let last = DevicePorts::plan(&graph, 7, ep, &[a, c], &[], &mut produced).unwrap();
-    let other = DevicePorts::plan(&graph, 8, EpId(2), &[a], &[], &mut produced).unwrap();
-    assert_eq!(&*first.output_bytes, &[8, 12]);
+    let first = DevicePorts::plan(5, ep, &[x], &[a, b], &mut produced);
+    let next = DevicePorts::plan(6, ep, &[b], &[c], &mut produced);
+    let last = DevicePorts::plan(7, ep, &[a, c], &[], &mut produced);
+    let other = DevicePorts::plan(8, EpId(2), &[a], &[], &mut produced);
     assert_eq!(first.forwarded(0, 5), None);
     assert_eq!(next.forwarded(0, 5), Some((0, 1)));
     assert_eq!(last.forwarded(0, 5), Some((0, 0)));
@@ -8232,12 +8231,23 @@ fn deferred_region_provider(
     let spec = unsafe {
         StrictDevicePluginSpec::new(
             path,
-            Some(profile.into()),
+            Some(
+                if profile == "symbolic" {
+                    "ordered"
+                } else {
+                    profile
+                }
+                .into(),
+            ),
             "fixture",
             DeviceType::Custom(42),
             Default::default(),
             PluginDeviceFactory::Governed(memory),
-            PluginDeviceGeometry::Static,
+            if profile == "symbolic" {
+                PluginDeviceGeometry::Symbolic
+            } else {
+                PluginDeviceGeometry::Static
+            },
         )
     }
     .unwrap();
@@ -8486,6 +8496,60 @@ fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
             );
         }
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordinary_symbolic_device_binds_current_rows_before_upload() {
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "ordinary-symbolic",
+        "plugin_ordered_regions.c",
+    );
+    let (provider, ledger, stats) = deferred_region_provider(path, "symbolic");
+    let (mut graph, writer) = deferred_device_graph();
+    let rows = nxrt_ir::Dim::Symbolic(graph.intern_symbol("rows"));
+    for id in [graph.inputs()[0], graph.outputs()[0]] {
+        graph.value_mut(id).set_shape(vec![rows]);
+    }
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(provider)
+        .build()
+        .unwrap();
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(plan.partitions.len(), 1);
+    assert_eq!(plan.partitions[0].nodes, [writer]);
+    assert!(plan.transfers.is_empty());
+    let mut lane = session.execution_lane();
+    lane.enable_fixed_sequence_capture().unwrap();
+    let before = stats();
+    let mut previous = None;
+    for (i, n) in [2, 2, 1, 1, 3].into_iter().enumerate() {
+        let mut data = vec![i as f32 + 2.; n];
+        let x = Tensor::from_f32(&[n], &data).unwrap();
+        let y = lane.run(&[("x", &x)]).unwrap();
+        data[0] += 1.;
+        assert_eq!(&y[0].shape[..], &[n]);
+        assert_eq!(y[0].to_vec_f32(), data);
+        assert_eq!(lane.captured_device_sequence_count(), 0);
+        let allocations = stats()[0];
+        if let Some((last, count)) = previous
+            && last == n
+        {
+            assert_eq!(allocations, count);
+        }
+        previous = Some((n, allocations));
+    }
+    let after = stats();
+    assert_eq!((after[1] - before[1], after[2] - before[2]), (36, 36));
+    assert_eq!(after[3], 1);
+    // A zero-size output cannot be published. Resolve it before uploading.
+    let x = Tensor::from_f32(&[0], &[]).unwrap();
+    assert!(lane.run(&[("x", &x)]).is_err());
+    assert_eq!(stats(), after);
+    drop(lane);
+    assert_eq!(ledger.used(Tier::Device), 0);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

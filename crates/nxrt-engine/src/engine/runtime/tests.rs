@@ -306,11 +306,9 @@ fn check_resident_named_turn(growing: bool) -> anyhow::Result<()> {
     let mut engine = tiny_native_cold_engine()?;
     let (_directory, decoder) =
         crate::native_decode::resident::fixture_decoder(engine.governor(), growing)?;
-    if !growing {
+    {
         let session = decoder.inference_session();
-        let plan = session
-            .heterogeneous_plan()
-            .expect("one static decoder region");
+        let plan = session.heterogeneous_plan().expect("one decoder region");
         assert_eq!(plan.partitions.len(), 1);
         assert_eq!(
             plan.partitions[0].device,
@@ -355,15 +353,7 @@ fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
     )?);
     let session = engine.native_session.as_ref().unwrap().inference_session();
     assert!(session.execution_provider_fallback_report().is_none());
-    assert_eq!(
-        session
-            .graph()
-            .nodes()
-            .values()
-            .map(|node| node.op_type.as_str())
-            .collect::<Vec<_>>(),
-        ["NativePluginFused"]
-    );
+    assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 1);
     exercise_resident_named_turn(&mut engine, true)?;
     assert!(
         authority.used_bytes() >= 5 * size_of::<f32>() as u64,
@@ -701,10 +691,7 @@ pub(super) fn authored_fixed_resident_engines()
     let host = Engine::from_dir(path, config(crate::NativeDecodeDevice::Cpu))?;
     let session = engine.native_session.as_ref().unwrap().inference_session();
     assert!(session.execution_provider_fallback_report().is_none());
-    assert_eq!(
-        session.graph().nodes().values().next().unwrap().op_type,
-        "NativePluginFused",
-    );
+    assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 1);
     Ok((directory, engine, host))
 }
 
@@ -1293,10 +1280,7 @@ fn check_cuda_symbolic_prefill(indexed: bool, hidden: bool, masked: bool) -> any
     let mut host = Engine::from_dir(package.path(), config(crate::NativeDecodeDevice::Cpu))?;
     let compiled = cuda.native_session.as_ref().unwrap().inference_session();
     assert!(compiled.execution_provider_fallback_report().is_none());
-    assert_eq!(
-        compiled.graph().nodes().values().next().unwrap().op_type,
-        "NativePluginFused"
-    );
+    assert_eq!(compiled.heterogeneous_plan().unwrap().partitions.len(), 1);
     if hidden {
         let expected = host.embed(&[2, 1, 3])?;
         assert_eq!(expected, [if masked { 6. } else { 3. }]);

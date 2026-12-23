@@ -3,9 +3,8 @@
 use std::{collections::HashMap, sync::Arc};
 
 use nxrt_ep_api::abi::{
-    PLUGIN_FUSED_OP, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
-    PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition, PluginPartitionArtifact,
-    PluginSessionOptions, StrictDevicePluginSpec,
+    PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, PluginDeviceInput,
+    PluginDeviceOutput, PluginOutputDisposition, PluginSessionOptions, StrictDevicePluginSpec,
 };
 use nxrt_ir::{
     Attribute, DataType, DeviceType, Dim, Graph, Node, NodeId, SymbolId, TensorData, ValueId,
@@ -988,7 +987,10 @@ fn symbolic_rocm_retained_flash_uses_distinct_typed_scratch_for_two_masks()
         .execution_provider(provider.clone())
         .build()?;
     assert!(gpu.execution_provider_fallback_report().is_none());
-    assert_eq!(gpu.graph().num_nodes(), 1);
+    assert_eq!(
+        provider.resident_program_source(&gpu)?.num_nodes(),
+        graph.num_nodes()
+    );
     let invocation =
         provider.prepare_resident_invocation(&gpu, &[PluginOutputDisposition::Host; 12])?;
     let ceiling = HashMap::from_iter(
@@ -1311,7 +1313,10 @@ fn symbolic_rocm_retained_q4_k_token_rows_feed_masked_flash()
     let gpu = build(graph.clone())
         .execution_provider(provider.clone())
         .build()?;
-    assert_eq!(gpu.graph().num_nodes(), 1);
+    assert_eq!(
+        provider.resident_program_source(&gpu)?.num_nodes(),
+        graph.num_nodes()
+    );
     assert!(gpu.execution_provider_fallback_report().is_none());
     let invocation =
         provider.prepare_resident_invocation(&gpu, &[PluginOutputDisposition::Host; 6])?;
@@ -1684,7 +1689,10 @@ fn run_retained_logical_gather(project_logits: bool) -> Result<(), Box<dyn std::
         .execution_provider(provider.clone())
         .build()?;
     assert!(gpu.execution_provider_fallback_report().is_none());
-    assert_eq!(gpu.graph().num_nodes(), 1);
+    assert_eq!(
+        provider.resident_program_source(&gpu)?.num_nodes(),
+        graph.num_nodes()
+    );
     let dispositions = vec![PluginOutputDisposition::Host; 7 + usize::from(project_logits)];
     let invocation = provider.prepare_resident_invocation(&gpu, &dispositions)?;
     let ceilings = HashMap::from([(hidden_seq, 4), (past, 4), (present, 5)]);
@@ -1831,11 +1839,11 @@ fn run_retained_logical_gather(project_logits: bool) -> Result<(), Box<dyn std::
             assert_eq!(value.to_bits(), selected[lane % 64].to_f32().to_bits());
         }
         for (branch, state) in cache.iter_mut().enumerate() {
-            for kind in 0..2 {
+            for (kind, entry) in state.iter_mut().enumerate() {
                 let slot = 3 * branch + kind + 1;
                 let raw = actual[slot].as_deref().unwrap();
                 assert_eq!(raw, expected[slot].as_bytes());
-                state[kind] = Tensor::from_raw(DataType::Float16, vec![1, 1, p + 1, 64], raw)?;
+                *entry = Tensor::from_raw(DataType::Float16, vec![1, 1, p + 1, 64], raw)?;
             }
         }
     }
@@ -2597,8 +2605,8 @@ fn run_masked_flash_with_growing_cache(
             .build()?;
         assert!(gpu.execution_provider_fallback_report().is_none());
         assert_eq!(
-            gpu.graph().num_nodes(),
-            1,
+            provider.resident_program_source(&gpu)?.num_nodes(),
+            graph.num_nodes(),
             "the entire source is one strict Device partition"
         );
         let branches = if shared { 2 } else { 1 };
@@ -3134,19 +3142,9 @@ fn symbolic_rocm_fp16_cache_attention_matches_explicit_casts()
         let explicit = build(original)?;
         for session in [&fused, &explicit] {
             assert!(session.execution_provider_fallback_report().is_none());
-            assert_eq!(session.graph().num_nodes(), 1);
+            assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 1);
             assert_eq!(session.outputs()[1].name, "half_present_k");
             assert_eq!(session.outputs()[2].name, "half_present_v");
-        }
-        fn artifact(session: &InferenceSession) -> &PluginPartitionArtifact {
-            session
-                .graph()
-                .nodes()
-                .values()
-                .next()
-                .unwrap()
-                .runtime_artifact::<PluginPartitionArtifact>()
-                .unwrap()
         }
         fn slots(graph: &Graph, ports: &[ValueId], names: &[&str]) -> Vec<usize> {
             let slots = ports
@@ -3164,10 +3162,8 @@ fn symbolic_rocm_fp16_cache_attention_matches_explicit_casts()
             assert!(sorted.into_iter().eq(0..names.len()));
             slots
         }
-        let fused = artifact(&fused);
-        let explicit = artifact(&explicit);
-        let fused_graph = fused.shape_graph();
-        let explicit_graph = explicit.shape_graph();
+        let fused_graph = provider.resident_program_source(&fused)?;
+        let explicit_graph = provider.resident_program_source(&explicit)?;
         let input_names = ["q", "k", "v", "half_past_k", "half_past_v"];
         let fused_slots = slots(fused_graph, fused_graph.inputs(), &input_names);
         let explicit_slots = slots(explicit_graph, explicit_graph.inputs(), &input_names);
@@ -3190,9 +3186,7 @@ fn symbolic_rocm_fp16_cache_attention_matches_explicit_casts()
             named.sort_unstable_by_key(|&(slot, _)| slot);
             named.into_iter().map(|(_, output)| output).collect()
         }
-        let read = fused
-            .kernel()
-            .prepare_device_invocation(&[PluginOutputDisposition::Host; 3])?;
+        let read = fused.prepare_resident_invocation(&[PluginOutputDisposition::Host; 3])?;
         let dispositions = fused_outputs
             .iter()
             .map(|&slot| {
@@ -3203,10 +3197,8 @@ fn symbolic_rocm_fp16_cache_attention_matches_explicit_casts()
                 }
             })
             .collect::<Vec<_>>();
-        let chain = fused.kernel().prepare_device_invocation(&dispositions)?;
-        let control = explicit
-            .kernel()
-            .prepare_device_invocation(&[PluginOutputDisposition::Host; 4])?;
+        let chain = fused.prepare_resident_invocation(&dispositions)?;
+        let control = explicit.prepare_resident_invocation(&[PluginOutputDisposition::Host; 4])?;
         let mut resident = None;
         let mut history = [Vec::new(), Vec::new()];
         for (p, s, edge) in [(0, 3, false), (3, 1, false), (0, 1, true), (1, 1, true)] {
@@ -3327,11 +3319,12 @@ fn symbolic_rocm_attention_reuses_present_kv_across_prefill_and_decode()
         let provider = Arc::new(PluginExecutionProvider::new(spec.clone(), cpu_provider)?);
         let session = builder().execution_provider(provider.clone()).build()?;
         assert!(session.execution_provider_fallback_report().is_none());
-        let node = session.graph().nodes().values().next().unwrap();
-        assert_eq!(node.op_type, PLUGIN_FUSED_OP);
-        let artifact = node.runtime_artifact::<PluginPartitionArtifact>().unwrap();
-        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-        let source = artifact.shape_graph().nodes().values().next().unwrap();
+        let source = provider
+            .resident_program_source(&session)?
+            .nodes()
+            .values()
+            .next()
+            .unwrap();
         assert!(source.inputs()[3].is_none());
         let execution = provider.prepare_resident_invocation(
             &session,
@@ -3341,6 +3334,7 @@ fn symbolic_rocm_attention_reuses_present_kv_across_prefill_and_decode()
                 PluginOutputDisposition::Resident,
             ],
         )?;
+        assert_eq!(execution.kernel().registered_device_ordinal(), Some(0));
         let readback =
             provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host; 3])?;
         let mut pk = Tensor::zeros(DataType::Float32, vec![batch, kh, 0, kd])?;

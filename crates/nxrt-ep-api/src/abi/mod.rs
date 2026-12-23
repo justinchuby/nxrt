@@ -136,7 +136,7 @@ pub use partition_artifact::{
 pub use partition_artifact::{
     plugin_staged_caller_sized_kv_tail_rows_for_test, plugin_uses_kernel_sized_outputs_for_test,
 };
-pub use runtime::{PluginCompiledKernel, PreparedDeviceInvocation};
+pub use runtime::{PluginCompiledKernel, PreparedDeviceInvocation, ResolvedDeviceInvocation};
 use runtime::{PluginKernelShared, PluginRuntime};
 
 /// Optional plugin ABI extension for model-local function candidacy before inlining.
