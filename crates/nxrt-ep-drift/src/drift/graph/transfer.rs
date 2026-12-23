@@ -20,7 +20,49 @@ pub(super) struct HostCopy {
     pub(super) bytes: usize,
     pub(super) src_stride: usize,
     pub(super) dst_stride: usize,
+    pub(super) prefix: Prefix,
     pub(super) tail: Option<Tail>,
+}
+
+pub(super) enum Prefix {
+    Copy,
+    // Write the dense present while validating the padded device buffer.
+    Mirror {
+        output: *mut u8,
+        stride: usize,
+        populated: usize,
+    },
+    // The dense prefix is complete. Append only the newly computed tail.
+    Published,
+}
+
+// SAFETY: output must be writable for src.len() bytes and disjoint from
+// both slices. The destination is initialized device-shared storage.
+unsafe fn mirror_row(dst: &mut [u8], src: &[u8], output: *mut u8, populated: usize) -> usize {
+    // Fold bytewise differences into the same pass as the mandatory
+    // dense output write. Addresses can be reused across resets or forks,
+    // and float equality would lose signed zeros and NaN payloads.
+    let words = populated / 8;
+    let mut diff = 0u64;
+    let (a, _) = src[..populated].as_chunks::<8>();
+    let (b, _) = dst[..populated].as_chunks::<8>();
+    for (j, (&x, &y)) in a.iter().zip(b).enumerate() {
+        // SAFETY: each chunk covers eight bytes within the supplied row.
+        unsafe { output.cast::<[u8; 8]>().add(j).write(x) };
+        diff |= u64::from_ne_bytes(x) ^ u64::from_ne_bytes(y);
+    }
+    let checked = words * 8;
+    // SAFETY: disjoint suffix within the same output row.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            src.as_ptr().add(checked),
+            output.add(checked),
+            src.len() - checked,
+        )
+    };
+    let start = if diff == 0 { checked } else { 0 };
+    dst[start..].copy_from_slice(&src[start..]);
+    src.len() - start
 }
 
 impl HostCopy {
@@ -33,7 +75,23 @@ impl HostCopy {
             // SAFETY: the caller checked both row layouts and the delta extent.
             unsafe {
                 let dst = self.dst.add(i * self.dst_stride);
-                std::ptr::copy_nonoverlapping(self.src.add(i * self.src_stride), dst, self.bytes);
+                let src = self.src.add(i * self.src_stride);
+                match self.prefix {
+                    Prefix::Copy => std::ptr::copy_nonoverlapping(src, dst, self.bytes),
+                    Prefix::Published => (),
+                    Prefix::Mirror {
+                        output,
+                        stride,
+                        populated,
+                    } => {
+                        mirror_row(
+                            std::slice::from_raw_parts_mut(dst, self.bytes),
+                            std::slice::from_raw_parts(src, self.bytes),
+                            output.add(i * stride),
+                            populated,
+                        );
+                    }
+                }
                 if let Some(tail) = self.tail {
                     let n = self.dst_stride - self.bytes;
                     let end = dst.add(self.bytes);
@@ -68,6 +126,7 @@ fn independent_transfers(copies: &[HostCopy]) -> bool {
     (2..=MAX_CHECKED_PORTS).contains(&copies.len())
         && copies
             .iter()
+            .filter(|r| !matches!(r.prefix, Prefix::Published))
             .map(|r| (r.bytes * r.rows) as u64)
             .sum::<u64>()
             >= MIN_PARALLEL_BYTES as u64
@@ -108,8 +167,10 @@ fn row_range(rows: usize, parts: usize, part: usize) -> std::ops::Range<usize> {
 }
 
 // SAFETY: source and destination rows and optional tails must have their
-// declared extents and stay live until return. All reads must be disjoint
-// from all writes. Overlapping destinations preserve submission order.
+// declared extents and stay live until return. For Mirror the
+// destination must be initialized, populated <= bytes, and each mirrored
+// output row must be writable and disjoint from every other read or write.
+// All reads must be disjoint from all writes. Overlapping destinations preserve submission order.
 pub(super) unsafe fn copy_host(copies: &mut [HostCopy]) {
     #[cfg(target_vendor = "apple")]
     if independent_transfers(copies) {
@@ -168,6 +229,7 @@ pub(super) fn stage_weight(dst: &mut [u8], src: &[u8]) {
                 bytes: d.len(),
                 src_stride: d.len(),
                 dst_stride: d.len(),
+                prefix: Prefix::Copy,
                 tail: None,
             })
             .collect();
@@ -206,6 +268,7 @@ fn large_ports_share_a_bounded_partition_count_and_cover_each_row_once() {
         bytes: 2 << 20,
         src_stride: 2 << 20,
         dst_stride: (2 << 20) + 4,
+        prefix: Prefix::Copy,
         tail: None,
     };
     let mut copies = [descriptor(2), descriptor(5)];
@@ -227,6 +290,12 @@ fn history_transfers_preserve_padding_and_append_per_head() {
         let stride = width + 12;
         let input: Vec<_> = (0..4 * width).map(|i| (i % 251) as u8).collect();
         let mut padded = vec![0xff; 4 * stride];
+        // One unchanged row and one substituted row per port. Exercise
+        // both the serial and partitioned paths with an uncached suffix.
+        for row in [0, 2] {
+            padded[row * stride..row * stride + width / 2]
+                .copy_from_slice(&input[row * width..row * width + width / 2]);
+        }
         let mut output = vec![0; 4 * (width + 4)];
         let tail = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let mut copies = Vec::new();
@@ -241,6 +310,7 @@ fn history_transfers_preserve_padding_and_append_per_head() {
                 bytes: width,
                 src_stride: width,
                 dst_stride: stride,
+                prefix: Prefix::Copy,
                 tail: None,
             });
         }
@@ -252,7 +322,17 @@ fn history_transfers_preserve_padding_and_append_per_head() {
         copies[0].dst_stride = width - 1;
         assert!(!independent_transfers(&copies));
         copies[0].dst_stride = stride;
-        // SAFETY: each pair of rows has its own chunk of padded storage.
+        for (copy, chunk) in copies
+            .iter_mut()
+            .zip(output.chunks_exact_mut(2 * (width + 4)))
+        {
+            copy.prefix = Prefix::Mirror {
+                output: chunk.as_mut_ptr(),
+                stride: width + 4,
+                populated: width / 2,
+            };
+        }
+        // SAFETY: each pair owns separate padded and dense output rows.
         unsafe { copy_host(&mut copies) };
         copies.clear();
         for ((src, dst), delta) in padded
@@ -267,16 +347,17 @@ fn history_transfers_preserve_padding_and_append_per_head() {
                 bytes: width,
                 src_stride: stride,
                 dst_stride: width + 4,
+                prefix: Prefix::Published,
                 tail: Some(Tail::Contiguous(delta.as_ptr())),
             });
         }
-        assert_eq!(independent_transfers(&copies), width >= 1024 * 1024);
-        assert_eq!(
-            parts_per_port(&copies),
-            if width >= 2 << 20 { 2 } else { 1 }
-        );
+        assert!(!independent_transfers(&copies));
         // SAFETY: four readable rows, each with a separate four-byte delta.
         unsafe { copy_host(&mut copies) };
+        for copy in &mut copies {
+            copy.prefix = Prefix::Copy;
+        }
+        assert_eq!(independent_transfers(&copies), width >= 1024 * 1024);
         // A second transfer beginning inside the first transfer's final
         // delta must also be treated as an alias.
         copies[1].dst = copies[0].dst.wrapping_add(2 * (width + 4) - 1);
@@ -302,6 +383,7 @@ fn packed_append_interleaves_tokens_directly_into_each_batch_head() {
         bytes: 1,
         src_stride: 1,
         dst_stride: 7,
+        prefix: Prefix::Copy,
         tail: Some(Tail::Packed {
             data: data.as_ptr(),
             heads: 2,
@@ -317,4 +399,36 @@ fn packed_append_interleaves_tokens_directly_into_each_batch_head() {
             25, 28, 29, 32, 33
         ]
     );
+}
+
+#[test]
+fn resident_history_stages_only_growth_and_revalidates_changed_rows() {
+    for element_bytes in [2, 4] {
+        let token = 8 * element_bytes;
+        let mut history = vec![0u8; 11 * token];
+        let mut input = (0..history.len()).map(|i| i as u8).collect::<Vec<_>>();
+        let stage_row = |dst: &mut [u8], src: &[u8], prefix| {
+            let mut output = vec![0xff; src.len()];
+            // SAFETY: freshly allocated output is disjoint and sized to src.
+            let written = unsafe { mirror_row(dst, src, output.as_mut_ptr(), prefix) };
+            assert_eq!(output, src);
+            written
+        };
+        let mut previous = 0;
+        for length in [4, 5, 8, 8, 3, 6, 11] {
+            let end = length * token;
+            let prefix = previous.min(end);
+            assert_eq!(
+                stage_row(&mut history[..end], &input[..end], prefix),
+                end - prefix
+            );
+            assert_eq!(history[..end], input[..end]);
+            previous = end;
+        }
+        // Same pointer, same shape, different prefix (including sign bit).
+        input[token - 1] ^= 0x80;
+        assert_eq!(stage_row(&mut history, &input, previous), previous);
+        assert_eq!(history, input);
+        assert_eq!(stage_row(&mut history, &input, previous), 0);
+    }
 }

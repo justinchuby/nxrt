@@ -665,8 +665,15 @@ via three controls:
   `MTLBinaryArchive` compute-pipeline cache keyed by Metal device, OS build,
   and Metal language version. Stored in a private user-owned `0700` directory
   with `0600` atomic `fsync`-backed writes (capped at `256 MiB` on disk and
-  `4096` newly compiled pipelines per process) to eliminate cold
-  `MTLCompilerService` JIT stalls across restarts.
+  `4096` newly compiled pipelines per process). Drift writes the first
+  compilation batch immediately. Subsequent compilations checkpoint the
+  archive when at least 32 new pipelines have accumulated. Normal process
+  teardown saves the remainder. After an abrupt exit, the next run may
+  recompile pipelines added since the last checkpoint. Loaded archives
+  are read-only. Each process with misses checkpoints a separate archive
+  to avoid reserializing a file-backed Metal object. The per-device cache
+  can look up 32 snapshots per OS and language version. When all slots
+  are occupied, new pipelines still run but are not persisted.
 
 ## Validation scope
 
