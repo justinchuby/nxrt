@@ -165,9 +165,52 @@ pub struct CompletedDeviceDispatch {
 /// outputs remain private because subsequent runs overwrite them in place.
 /// Readback returns an owned Host snapshot after a successful fence.
 pub struct FixedDeviceSequence {
+    executable: Option<FixedGraphExecutable>,
     stream: PluginDeviceStream,
     calls: Option<Vec<BoundCall>>,
     completed: bool,
+}
+
+struct FixedGraphExecutable {
+    raw: std::ptr::NonNull<c_void>,
+    api: super::super::extensions::NxrtBoundDeviceGraphApiV1,
+    _runtime: Arc<PluginRuntime>,
+}
+
+impl Drop for FixedGraphExecutable {
+    fn drop(&mut self) {
+        let release = self.api.release.expect("validated bound Device graph API");
+        // SAFETY: this is the unique handle; the exact factory is pinned.
+        unsafe { release(self.raw.as_ptr()) };
+    }
+}
+
+struct CaptureCalls<'a> {
+    calls: &'a mut [BoundCall],
+    invoked: bool,
+    error: Option<EpError>,
+}
+
+unsafe extern "C" fn record_fixed_calls(raw: *mut c_void) -> u8 {
+    // SAFETY: the backend invokes this synchronously with the host's live context.
+    let capture = unsafe { &mut *raw.cast::<CaptureCalls<'_>>() };
+    if std::mem::replace(&mut capture.invoked, true) {
+        capture.error = Some(kernel_error(
+            "backend invoked the Device recording callback twice",
+        ));
+        return 0;
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        capture.calls.iter_mut().try_for_each(|call| {
+            call.context.reset_bound_device_outputs();
+            call.compute()
+        })
+    }));
+    capture.error = match result {
+        Ok(result) => result.err(),
+        Err(_) => Some(kernel_error("host Device recording callback panicked")),
+    };
+    u8::from(capture.error.is_none())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -393,6 +436,7 @@ impl PluginDeviceStream {
     ) -> Result<FixedDeviceSequence> {
         let (calls, _reservation) = self.admit_dispatches(dispatches, SequenceAdmission::Fixed)?;
         Ok(FixedDeviceSequence {
+            executable: None,
             stream: Self {
                 stream: self.stream.clone(),
                 allocator: self.allocator.clone(),
@@ -537,10 +581,24 @@ impl PluginDeviceStream {
     /// Explicit synchronous readback of a completed allocation from this
     /// runtime. It is not part of dispatch or completion.
     pub fn readback(&self, tensor: &PluginDeviceTensor) -> Result<Vec<u8>> {
-        self.readback_value(&tensor.0)
+        self.with_readback(tensor, <[u8]>::to_vec)
     }
 
-    fn readback_value(&self, value: &HostOrtValue) -> Result<Vec<u8>> {
+    /// Borrow the completed Host staging range directly for the duration of
+    /// `consume`. A failed or pending transfer never exposes its destination.
+    pub fn with_readback<T>(
+        &self,
+        tensor: &PluginDeviceTensor,
+        consume: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T> {
+        self.readback_value(&tensor.0, consume)
+    }
+
+    fn readback_value<T>(
+        &self,
+        value: &HostOrtValue,
+        consume: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T> {
         let runtime = &self.stream.runtime;
         let boundary = runtime.device.as_ref().expect("Device stream");
         let reservation =
@@ -555,22 +613,7 @@ impl PluginDeviceStream {
                 "readback needs a completed tensor from this exact Device runtime; use the tensor's issuing stream",
             ));
         }
-        let dtype = DataType::from_onnx(value.tensor.dtype as _).ok_or_else(|| {
-            kernel_error("resident readback received an unknown tensor dtype; bind an output from a compiled numeric Device port")
-        })?;
-        let shape = value
-            .tensor
-            .dims
-            .as_ref()
-            .expect("resident tensor has concrete dimensions")
-            .iter()
-            .map(|&dim| dim as usize)
-            .collect();
-        let spec = TensorSpec {
-            dtype,
-            shape,
-            len: buffer.len,
-        };
+        let spec = bound_tensor_spec(value, buffer.len)?;
         let mut host = spec.value(HostOrtValueStorage::Staging(HostStaging::new(&spec)?))?;
         let transfer = Transfer::create(runtime)?;
         let action = "explicit Device readback";
@@ -586,16 +629,214 @@ impl PluginDeviceStream {
         let HostOrtValueStorage::Staging(bytes) = host.storage else {
             unreachable!("explicit Host staging");
         };
+        drop(transfer);
+        drop(reservation);
         // SAFETY: the Native Device copy without a stream completes before
         // returning; HostStaging owns this initialized range.
-        Ok(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec())
+        Ok(consume(unsafe {
+            std::slice::from_raw_parts(bytes.ptr(), bytes.len())
+        }))
     }
 }
 
+fn bound_tensor_spec(value: &HostOrtValue, len: usize) -> Result<TensorSpec> {
+    let dtype = DataType::from_onnx(value.tensor.dtype as _).ok_or_else(|| {
+        kernel_error("bound tensor has an unknown dtype; use a compiled numeric Device port")
+    })?;
+    let shape = value
+        .tensor
+        .dims
+        .as_ref()
+        .expect("bound Device tensor has concrete dimensions")
+        .iter()
+        .map(|&dim| dim as usize)
+        .collect();
+    Ok(TensorSpec { dtype, shape, len })
+}
+
 impl FixedDeviceSequence {
+    /// Record a warmed sequence into one backend-owned executable. `false`
+    /// means the plugin did not admit capture and the ordinary plan is intact.
+    /// On success, subsequent `run` calls replay this exact executable.
+    pub fn capture(&mut self) -> Result<bool> {
+        if self.executable.is_some() || !self.completed {
+            return Err(kernel_error(
+                "capture requires a successfully warmed, uncaptured fixed Device sequence; run it before recording",
+            ));
+        }
+        let runtime = &self.stream.stream.runtime;
+        let Some(query) = runtime.lib.extensions().query_bound_device_graph_api else {
+            return Ok(false);
+        };
+        let boundary = runtime.device.as_ref().expect("fixed Device runtime");
+        let reservation =
+            DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
+        let mut api = super::super::extensions::NxrtBoundDeviceGraphApiV1::default();
+        let size = api.struct_size;
+        // SAFETY: the pinned image populates the initialized table.
+        if unsafe { query(&mut api) } != 0
+            || api.version != super::super::extensions::EP_EXTENSIONS_VERSION
+            || api.struct_size != size
+            || api.replay.is_none()
+            || api.release.is_none()
+        {
+            return Err(kernel_error(
+                "plugin advertised an incompatible bound Device graph table; update the plugin before capturing",
+            ));
+        }
+        let record = api.record.ok_or_else(|| {
+            kernel_error(
+                "bound Device graph table omits record; update the plugin before capturing",
+            )
+        })?;
+        let get_handle =
+            unsafe { (*self.stream.stream.raw).GetHandle }.expect("validated Device stream");
+        // SAFETY: the framework owns the live stream and its callback table.
+        let native_stream = unsafe { get_handle(self.stream.stream.raw) };
+        if native_stream.is_null() {
+            return Ok(false);
+        }
+        let calls = self.calls.as_mut().expect("warmed fixed Device sequence");
+        let infos: Vec<_> = calls
+            .iter()
+            .map(|call| call.state.shared.info.cast_const())
+            .collect();
+        let mut capture = CaptureCalls {
+            calls,
+            invoked: false,
+            error: None,
+        };
+        let mut raw = ptr::null_mut();
+        // SAFETY: the exact factory and stream are live. All compile infos,
+        // backing and callback state are retained within this synchronous call.
+        let status = unsafe {
+            record(
+                runtime.factory,
+                native_stream.addr(),
+                infos.as_ptr(),
+                infos.len(),
+                ptr::from_mut(&mut capture).cast(),
+                record_fixed_calls,
+                &mut raw,
+            )
+        };
+        let executable = std::ptr::NonNull::new(raw).map(|raw| FixedGraphExecutable {
+            raw,
+            api,
+            _runtime: runtime.clone(),
+        });
+        let result = check_compute_status(&runtime.path, 0, status);
+        match (result, capture.invoked, capture.error, executable) {
+            (Ok(()), false, None, None) => Ok(false),
+            (Ok(()), true, None, Some(executable)) => {
+                self.completed = false;
+                if let Err(error) = self.stream.stream.flush(0) {
+                    return Err(reservation.quarantine((executable, self.calls.take()), error));
+                }
+                self.executable = Some(executable);
+                Ok(true)
+            }
+            (result, _, callback_error, executable) => {
+                self.completed = false;
+                let error = match (result, callback_error) {
+                    (Err(backend), Some(callback)) => kernel_error(format!(
+                        "Device recording failed: {callback}; backend: {backend}"
+                    )),
+                    (Err(error), _) | (_, Some(error)) => error,
+                    _ => kernel_error(
+                        "plugin returned inconsistent Device capture results; recreate the runtime",
+                    ),
+                };
+                Err(reservation.quarantine((executable, self.calls.take()), error))
+            }
+        }
+    }
+
+    /// Synchronously refill a resident input without changing its address or
+    /// geometry. Drop every other owner of the input first. If multiple calls
+    /// in this sequence read that same allocation, they all see the new data.
+    /// Forwarded inputs cannot be refilled. A successful refill invalidates the
+    /// previous outputs; an unproven transfer quarantines the sequence.
+    pub fn refill_input(&mut self, call: usize, input: usize, bytes: &[u8]) -> Result<()> {
+        let calls = self.calls.as_ref().ok_or_else(|| {
+            kernel_error("fixed Device sequence no longer owns its prepared calls; prepare a new sequence before refilling")
+        })?;
+        let bound = calls.get(call).ok_or_else(|| {
+            kernel_error(format!("fixed Device sequence has no call {call}; select a prepared call and its resident input"))
+        })?;
+        if bound.forwarded.iter().any(|link| link.input == input) {
+            return Err(kernel_error(format!(
+                "fixed Device sequence call {call} input {input} is forwarded; refill the producer's resident inputs instead",
+            )));
+        }
+        let value = bound
+            .context
+            .device_inputs()
+            .get(input)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| {
+                kernel_error(format!(
+                    "fixed Device sequence call {call} has no input {input}; select one of its prepared resident inputs"
+                ))
+            })?;
+        let HostOrtValueStorage::Resident(buffer) = &value.storage else {
+            unreachable!("fixed sequence input owns resident backing")
+        };
+        let local_readers = calls
+            .iter()
+            .flat_map(|call| call.context.device_inputs())
+            .flatten()
+            .filter(|value| {
+                matches!(&value.storage, HostOrtValueStorage::Resident(other) if Rc::ptr_eq(other, buffer))
+            })
+            .count();
+        if Rc::strong_count(buffer) != local_readers {
+            return Err(kernel_error(format!(
+                "fixed Device sequence call {call} input {input} is still owned outside the sequence; drop the original resident tensor and finish or drop other prepared readers before refilling",
+            )));
+        }
+        let spec = bound_tensor_spec(value, buffer.len)?;
+        if bytes.is_empty() || bytes.len() != spec.len {
+            return Err(kernel_error(format!(
+                "fixed Device sequence call {call} input {input} ({:?} {:?}) requires {} nonempty native-endian bytes, got {}; supply the complete input",
+                spec.dtype,
+                spec.shape,
+                spec.len,
+                bytes.len(),
+            )));
+        }
+        let runtime = &self.stream.stream.runtime;
+        let boundary = runtime.device.as_ref().expect("Device stream");
+        let reservation =
+            DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
+        let action = "fixed Device input refill";
+        let (source, transfer) = stage_resident_upload(runtime, &spec, bytes, action)?;
+        // Every reader belongs to the idle sequence. Only this temporary
+        // destination grants write access while the reservation blocks dispatch.
+        let mut destination = spec.value(HostOrtValueStorage::BoundDeviceOutput(buffer.clone()))?;
+        let index = bound.state.shared.index;
+        self.completed = false;
+        if let Err(error) = transfer.copy(index, action, &source, &mut destination) {
+            return Err(reservation.quarantine(
+                (
+                    self.executable.take(),
+                    self.calls.take(),
+                    source,
+                    destination,
+                    transfer,
+                ),
+                error,
+            ));
+        }
+        Ok(())
+    }
+
     /// Run in order on the retained stream and fence once. A submitted
     /// failure invalidates the sequence, including any previous outputs.
     pub fn run(&mut self) -> Result<()> {
+        if self.executable.is_some() {
+            return self.replay_captured();
+        }
         if self.calls.is_none() {
             return Err(kernel_error(
                 "fixed Device sequence no longer owns its prepared calls; prepare a new sequence before running again",
@@ -625,9 +866,55 @@ impl FixedDeviceSequence {
         Ok(())
     }
 
+    fn replay_captured(&mut self) -> Result<()> {
+        let executable = self
+            .executable
+            .as_ref()
+            .expect("captured fixed Device sequence");
+        let runtime = &self.stream.stream.runtime;
+        let boundary = runtime.device.as_ref().expect("fixed Device runtime");
+        let reservation =
+            DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
+        self.completed = false;
+        let replay = executable
+            .api
+            .replay
+            .expect("validated bound Device graph API");
+        // SAFETY: capture retains the exact stream, executable and bindings.
+        let status = unsafe { replay(executable.raw.as_ptr()) };
+        let launched = check_compute_status(&runtime.path, 0, status);
+        if let Err(fence) = self.stream.stream.flush(0) {
+            let error = match launched {
+                Ok(()) => fence,
+                Err(error) => kernel_error(format!(
+                    "Device graph replay failed: {error}; fencing it also failed: {fence}"
+                )),
+            };
+            return Err(reservation.quarantine((self.executable.take(), self.calls.take()), error));
+        }
+        if let Err(error) = launched {
+            self.executable.take();
+            self.calls.take();
+            return Err(error);
+        }
+        self.completed = true;
+        Ok(())
+    }
+
     /// Read an owned snapshot of one output after a successful run. No
     /// reference to the writable backing escapes the sequence.
     pub fn readback(&self, call: usize, output: usize) -> Result<Vec<u8>> {
+        self.with_readback(call, output, <[u8]>::to_vec)
+    }
+
+    /// Borrow a Host snapshot after completion. Only the transfer destination
+    /// is visible to the callback. The writable Device allocation stays private.
+    pub fn with_readback<T>(
+        &self,
+        call: usize,
+        output: usize,
+        consume: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T> {
         if !self.completed {
             return Err(kernel_error(
                 "fixed Device sequence has no successfully fenced outputs; complete a run before reading it",
@@ -643,7 +930,7 @@ impl FixedDeviceSequence {
                     "fixed Device sequence has no output {output} for call {call}; select a prepared call and its bound output slot"
                 ))
             })?;
-        self.stream.readback_value(value)
+        self.stream.readback_value(value, consume)
     }
 }
 

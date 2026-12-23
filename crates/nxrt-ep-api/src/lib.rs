@@ -71,6 +71,7 @@ pub mod slice;
 pub mod sources;
 pub mod standard_activation;
 pub mod standard_math;
+pub mod state_region;
 pub mod tensor;
 pub use host_tensor_ref::HostTensorRef;
 pub mod weight;

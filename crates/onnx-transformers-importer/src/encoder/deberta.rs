@@ -11,10 +11,10 @@ use nxrt_mobius::{
     models::{
         dense::{NormalizationKind, QkvWeights},
         encoder::{
-            DisentangledPosition, EmbeddingProjectionOrder, EncoderActivation, EncoderDefinition,
-            EncoderEmbeddingProjection, EncoderFfn, EncoderLayerDefinition, EncoderNormPlacement,
-            EncoderPooling, EncoderPosEncoding, EncoderPositions, EncoderQkNorm,
-            FirstLayerConvolution, NormSpec, RelativeProjection,
+            DisentangledPosition, DisentangledScale, EmbeddingProjectionOrder, EncoderActivation,
+            EncoderDefinition, EncoderEmbeddingProjection, EncoderFfn, EncoderLayerDefinition,
+            EncoderNormPlacement, EncoderPooling, EncoderPosEncoding, EncoderPositions,
+            EncoderQkNorm, FirstLayerConvolution, NormSpec, RelativeProjection,
         },
     },
     nn::Activation,
@@ -51,6 +51,7 @@ struct Config {
     pos_att_type: Option<PositionTerms>,
     norm_rel_ebd: Option<String>,
     share_att_key: Option<bool>,
+    talking_head: Option<bool>,
     conv_kernel_size: Option<usize>,
     conv_groups: Option<usize>,
     conv_act: Option<String>,
@@ -87,6 +88,8 @@ struct Config {
     _cls_dropout: Option<IgnoredAny>,
     #[serde(rename = "problem_type")]
     _problem_type: Option<IgnoredAny>,
+    #[serde(rename = "tokenizer_class")]
+    _tokenizer_class: Option<IgnoredAny>,
 }
 
 const MLM: MaskedLmRoles = MaskedLmRoles {
@@ -107,6 +110,12 @@ struct Geometry {
     norm_relative: bool,
     epsilon: f32,
     activation: Activation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Original,
+    V2,
 }
 
 fn activation(name: &str, field: &str) -> Result<Activation> {
@@ -240,13 +249,47 @@ fn geometry(c: &Config) -> Result<Geometry> {
     })
 }
 
-pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
-    let c: Config = serde_json::from_slice(bytes)
-        .context("read DeBERTa-v2/v3 config.json; supply the original data-only config")?;
-    let head = checkpoint_head(c.architectures.as_deref(), "DebertaV2")?;
-    task.validate_checkpoint(head, "DeBERTa-v2/v3")?;
+pub(crate) fn prepare_original(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
+    prepare(bytes, task, Family::Original)
+}
+
+pub(crate) fn prepare_v2(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
+    prepare(bytes, task, Family::V2)
+}
+
+fn prepare(bytes: &[u8], task: EncoderTask, family: Family) -> Result<PreparedEncoder> {
+    let (name, class, arch) = match family {
+        Family::Original => ("DeBERTa", "Deberta", "deberta"),
+        Family::V2 => ("DeBERTa-v2/v3", "DebertaV2", "deberta-v2"),
+    };
+    let c: Config = serde_json::from_slice(bytes).with_context(|| {
+        format!("read {name} config.json; supply the original data-only config")
+    })?;
+    let head = checkpoint_head(c.architectures.as_deref(), class)?;
+    task.validate_checkpoint(head, name)?;
     let labels = task_labels(head, c.num_labels, c.id2label.as_ref(), c.label2id.as_ref())?;
     let g = geometry(&c)?;
+    ensure!(
+        !c.talking_head.unwrap_or(false),
+        "{name} talking-head projections are unsupported; use a checkpoint without talking_head"
+    );
+    let grouped_width = if family == Family::Original {
+        ensure!(
+            g.buckets.is_none()
+                && !g.norm_relative
+                && g.convolution.is_none()
+                && !c.share_att_key.unwrap_or(false),
+            "original DeBERTa requires linear relative offsets and separate position projections; remove v2-only bucket, normalization, convolution or shared-key settings"
+        );
+        Some(
+            c.hidden_size
+                .checked_mul(3)
+                .filter(|&n| i64::try_from(n).is_ok())
+                .context("DeBERTa head-interleaved QKV width exceeds ONNX Int64")?,
+        )
+    } else {
+        None
+    };
     let classifier = ClassifierRoles {
         transform: "pooler.dense",
         output: "classifier",
@@ -372,40 +415,66 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                     )?))
                 }
             };
+            let (position_key, position_query, scale) = match family {
+                Family::Original => (
+                    ("attention.self.pos_proj", false),
+                    ("attention.self.pos_q_proj", true),
+                    DisentangledScale::QueriesAndPositionQueries,
+                ),
+                Family::V2 => (
+                    ("attention.self.pos_key_proj", true),
+                    ("attention.self.pos_query_proj", false),
+                    DisentangledScale::KeysAndRelativeScores,
+                ),
+            };
             let content_to_position = g
                 .c2p
-                .then(|| relative("attention.self.pos_key_proj", true))
+                .then(|| relative(position_key.0, position_key.1))
                 .transpose()?;
             let position_to_content = g
                 .p2c
-                .then(|| relative("attention.self.pos_query_proj", false))
+                .then(|| relative(position_query.0, position_query.1))
                 .transpose()?;
+            let qkv = if let Some(width) = grouped_width {
+                QkvWeights::Grouped {
+                    projection: roles.linear(
+                        &path("attention.self.in_proj"),
+                        width,
+                        hidden,
+                        false,
+                    )?,
+                    groups: heads,
+                    widths: [head_width; 3],
+                    output_biases: [
+                        Some(roles.take(&path("attention.self.q_bias"), &[hidden])?),
+                        None,
+                        Some(roles.take(&path("attention.self.v_bias"), &[hidden])?),
+                    ],
+                }
+            } else {
+                QkvWeights::Separate {
+                    query: roles.linear(
+                        &path("attention.self.query_proj"),
+                        hidden,
+                        hidden,
+                        true,
+                    )?,
+                    key: roles.linear(&path("attention.self.key_proj"), hidden, hidden, true)?,
+                    value: roles.linear(
+                        &path("attention.self.value_proj"),
+                        hidden,
+                        hidden,
+                        true,
+                    )?,
+                }
+            };
             layers.push(
                 EncoderLayerDefinition {
                     heads,
                     kv_heads: heads,
                     head_width,
                     attention_scale,
-                    qkv: QkvWeights::Separate {
-                        query: roles.linear(
-                            &path("attention.self.query_proj"),
-                            hidden,
-                            hidden,
-                            true,
-                        )?,
-                        key: roles.linear(
-                            &path("attention.self.key_proj"),
-                            hidden,
-                            hidden,
-                            true,
-                        )?,
-                        value: roles.linear(
-                            &path("attention.self.value_proj"),
-                            hidden,
-                            hidden,
-                            true,
-                        )?,
-                    },
+                    qkv,
                     qk_norm: EncoderQkNorm::None,
                     attn_out: roles.linear(
                         &path("attention.output.dense"),
@@ -418,6 +487,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                         norm: relative_norm.clone(),
                         max_distance: g.max_distance,
                         buckets: g.buckets,
+                        scale,
                         content_to_position,
                         position_to_content,
                     })),
@@ -501,7 +571,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         }
         Ok((
             EncoderDefinition {
-                arch: "deberta-v2".into(),
+                arch: arch.into(),
                 hidden,
                 context: c.max_position_embeddings,
                 input_vocab: c.vocab_size,

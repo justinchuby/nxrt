@@ -63,6 +63,8 @@ pub const CAP_INDEPENDENT_COMPUTE_INFOS_V1: u64 = 1 << 14;
 pub const CAP_PROBE_DEVICE_MEMORY_V1: u64 = 1 << 15;
 /// Query ordered dispatch for one compiled Device call and native stream.
 pub const CAP_ORDERED_DEVICE_COMPUTE_V1: u64 = 1 << 16;
+/// Record a warmed prebound Device sequence into an owning graph handle.
+pub const CAP_BOUND_DEVICE_GRAPH_V1: u64 = 1 << 17;
 
 /// Mask of the initial 7 V1 capabilities present in the base prefix of
 /// [`NxrtEpExtensionsV1`] (up to `query_unload_readiness`).
@@ -92,7 +94,8 @@ pub const CAP_KNOWN_MASK: u64 = CAP_V1_BASE_MASK
     | CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1
     | CAP_INDEPENDENT_COMPUTE_INFOS_V1
     | CAP_PROBE_DEVICE_MEMORY_V1
-    | CAP_ORDERED_DEVICE_COMPUTE_V1;
+    | CAP_ORDERED_DEVICE_COMPUTE_V1
+    | CAP_BOUND_DEVICE_GRAPH_V1;
 
 /// Return the largest complete V1 prefix byte size (`<= struct_size`) that ends
 /// cleanly on a whole callback-slot boundary (never splitting a function pointer).
@@ -115,6 +118,7 @@ pub const fn negotiated_v1_size(struct_size: u32) -> u32 {
         std::mem::offset_of!(NxrtEpExtensionsV1, independent_compute_infos) as u32 + ptr_size,
         std::mem::offset_of!(NxrtEpExtensionsV1, probe_device_memory) as u32 + ptr_size,
         std::mem::offset_of!(NxrtEpExtensionsV1, ordered_device_compute) as u32 + ptr_size,
+        std::mem::offset_of!(NxrtEpExtensionsV1, query_bound_device_graph_api) as u32 + ptr_size,
     ];
     let mut best = EP_EXTENSIONS_V1_BASE_SIZE;
     let mut i = 0;
@@ -182,6 +186,11 @@ pub const fn allowed_v1_capabilities_for_size(struct_size: u32) -> u64 {
         >= std::mem::offset_of!(NxrtEpExtensionsV1, ordered_device_compute) as u32 + ptr_size
     {
         mask |= CAP_ORDERED_DEVICE_COMPUTE_V1;
+    }
+    if struct_size
+        >= std::mem::offset_of!(NxrtEpExtensionsV1, query_bound_device_graph_api) as u32 + ptr_size
+    {
+        mask |= CAP_BOUND_DEVICE_GRAPH_V1;
     }
     mask
 }
@@ -564,6 +573,52 @@ pub type QueryEpExtensionsV1 = unsafe extern "C" fn(
 pub type OrderedDeviceComputeV1 =
     unsafe extern "C" fn(*const nxrt_api::OrtNodeComputeInfo, usize) -> u8;
 
+/// Host callback that records the supplied prebound calls without fencing.
+/// Return 1 on success. The plugin borrows the callback and context only
+/// during `record`.
+pub type RecordBoundDeviceCallsV1 = unsafe extern "C" fn(*mut c_void) -> u8;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NxrtBoundDeviceGraphApiV1 {
+    pub struct_size: u32,
+    pub version: u32,
+    /// Validate every live compile result and native stream before invoking
+    /// `record_calls` exactly once. A null status and null handle decline
+    /// without recording. Other failures leave no published handle.
+    pub record: Option<
+        unsafe extern "C" fn(
+            factory: *mut ort::OrtEpFactory,
+            native_stream: usize,
+            infos: *const *const ort::OrtNodeComputeInfo,
+            count: usize,
+            context: *mut c_void,
+            record_calls: RecordBoundDeviceCallsV1,
+            executable_out: *mut *mut c_void,
+        ) -> *mut ort::OrtStatus,
+    >,
+    /// Submit on the capture stream. The host fences before making results
+    /// visible or changing the captured bindings.
+    pub replay: Option<unsafe extern "C" fn(executable: *const c_void) -> *mut ort::OrtStatus>,
+    /// Consume the unique handle after the host has proved completion.
+    pub release: Option<unsafe extern "C" fn(executable: *mut c_void)>,
+}
+
+impl Default for NxrtBoundDeviceGraphApiV1 {
+    fn default() -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>() as u32,
+            version: EP_EXTENSIONS_VERSION,
+            record: None,
+            replay: None,
+            release: None,
+        }
+    }
+}
+
+pub type QueryBoundDeviceGraphApiV1 =
+    unsafe extern "C" fn(out: *mut NxrtBoundDeviceGraphApiV1) -> i32;
+
 /// Size- and version-negotiated extension table layered on top of ORT's EP ABI.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -600,6 +655,8 @@ pub struct NxrtEpExtensionsV1 {
     /// Keep the callback outside the previous table's possible trailing padding.
     pub reserved_ordered_device_compute: MaybeUninit<u32>,
     pub ordered_device_compute: Option<OrderedDeviceComputeV1>,
+    pub reserved_bound_device_graph: MaybeUninit<u32>,
+    pub query_bound_device_graph_api: Option<QueryBoundDeviceGraphApiV1>,
 }
 
 const _: () = {
@@ -618,6 +675,12 @@ const _: () = {
         + std::mem::size_of::<Option<ProbeDeviceMemoryV1>>();
     assert!(
         std::mem::offset_of!(NxrtEpExtensionsV1, ordered_device_compute)
+            >= previous_end.next_multiple_of(alignment)
+    );
+    let previous_end = std::mem::offset_of!(NxrtEpExtensionsV1, ordered_device_compute)
+        + std::mem::size_of::<Option<OrderedDeviceComputeV1>>();
+    assert!(
+        std::mem::offset_of!(NxrtEpExtensionsV1, query_bound_device_graph_api)
             >= previous_end.next_multiple_of(alignment)
     );
 };
@@ -649,6 +712,8 @@ impl Default for NxrtEpExtensionsV1 {
             probe_device_memory: None,
             reserved_ordered_device_compute: MaybeUninit::new(0),
             ordered_device_compute: None,
+            reserved_bound_device_graph: MaybeUninit::new(0),
+            query_bound_device_graph_api: None,
         }
     }
 }
@@ -674,6 +739,7 @@ pub struct ResolvedPluginExtensions {
     pub independent_compute_infos: Option<extern "C" fn() -> u8>,
     pub probe_device_memory: Option<ProbeDeviceMemoryV1>,
     pub ordered_device_compute: Option<OrderedDeviceComputeV1>,
+    pub query_bound_device_graph_api: Option<QueryBoundDeviceGraphApiV1>,
 }
 
 /// Write a NUL-terminated UTF-8 diagnostic into a caller-supplied C buffer.
@@ -949,6 +1015,13 @@ pub fn validate_extensions_table(
             CAP_ORDERED_DEVICE_COMPUTE_V1,
             "ordered_device_compute",
             table.ordered_device_compute,
+        )?,
+        query_bound_device_graph_api: require_slot(
+            path,
+            caps,
+            CAP_BOUND_DEVICE_GRAPH_V1,
+            "query_bound_device_graph_api",
+            table.query_bound_device_graph_api,
         )?,
     })
 }
@@ -1231,6 +1304,10 @@ mod tests {
         u8::from(!info.is_null() && stream != 0)
     }
 
+    unsafe extern "C" fn dummy_bound_graph(_: *mut NxrtBoundDeviceGraphApiV1) -> i32 {
+        -1
+    }
+
     #[test]
     fn full_table_validates_all_capabilities_and_unload_readiness() {
         let table = NxrtEpExtensionsV1 {
@@ -1252,6 +1329,7 @@ mod tests {
             independent_compute_infos: Some(certified_independent),
             probe_device_memory: Some(probe_memory),
             ordered_device_compute: Some(ordered_compute),
+            query_bound_device_graph_api: Some(dummy_bound_graph),
             ..NxrtEpExtensionsV1::default()
         };
         let resolved = validate_extensions_table(Path::new("full.so"), &table).unwrap();
@@ -1271,6 +1349,7 @@ mod tests {
         assert!(resolved.retain_configured_model_function.is_some());
         assert_eq!(resolved.independent_compute_infos.unwrap()(), 1);
         assert!(resolved.ordered_device_compute.is_some());
+        assert!(resolved.query_bound_device_graph_api.is_some());
         let live = unsafe { resolved.query_unload_readiness(Path::new("full.so")) }.unwrap();
         assert_eq!(live, Some(3));
     }
@@ -1499,6 +1578,41 @@ mod tests {
                 .to_string()
                 .contains("ordered_device_compute")
         );
+    }
+
+    #[test]
+    fn bound_device_graph_requires_its_complete_tail() {
+        let path = Path::new("capture.so");
+        let table = NxrtEpExtensionsV1 {
+            capabilities: CAP_BOUND_DEVICE_GRAPH_V1,
+            query_bound_device_graph_api: Some(dummy_bound_graph),
+            ..Default::default()
+        };
+        let previous_end = std::mem::offset_of!(NxrtEpExtensionsV1, ordered_device_compute)
+            + std::mem::size_of::<Option<OrderedDeviceComputeV1>>();
+        let previous_size =
+            previous_end.next_multiple_of(std::mem::align_of::<NxrtEpExtensionsV1>()) as u32;
+        let mut previous_host = NxrtEpExtensionsV1 {
+            struct_size: previous_size,
+            ..Default::default()
+        };
+        // SAFETY: the previous prefix is within this initialized writable buffer.
+        assert_eq!(
+            unsafe { respond_extensions_v1(&mut previous_host, std::ptr::null_mut(), 0, table) },
+            0
+        );
+        assert_eq!(previous_host.capabilities, 0);
+        assert!(
+            validate_extensions_table(path, &previous_host)
+                .unwrap()
+                .query_bound_device_graph_api
+                .is_none()
+        );
+        let truncated = NxrtEpExtensionsV1 {
+            struct_size: previous_size,
+            ..table
+        };
+        assert!(validate_extensions_table(path, &truncated).is_err());
     }
 
     #[test]

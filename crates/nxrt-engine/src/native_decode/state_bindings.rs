@@ -1537,7 +1537,7 @@ pub(super) mod fixed_slot_tests {
                 "HostAliasFailureFixture",
                 "cpu",
                 Default::default(),
-                nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+                nxrt_session::plugin_interop::PluginPlacement::Exclusive,
             )?,
             cpu,
         )?);

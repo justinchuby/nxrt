@@ -255,7 +255,7 @@ fn packed_expert_projection() -> anyhow::Result<()> {
             "ml_drift",
             "metal",
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         cpu.clone(),
     )?);
@@ -733,7 +733,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
             "ml_drift",
             "metal",
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         cpu.clone(),
     )?);
@@ -1183,7 +1183,7 @@ fn packed_matrix_decode_tiles() -> anyhow::Result<()> {
             "ml_drift",
             "metal",
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?);
@@ -8846,7 +8846,7 @@ fn check_matrix_cpu_fallback(
             "ml_drift",
             device,
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+            nxrt_session::plugin_interop::PluginPlacement::AllowCpuFallback,
         )?,
         cpu,
     )?);
@@ -9166,7 +9166,7 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
     let mut strict = InferenceSession::builder()
         .model_bytes(model(DataType::Float32, false)?)
         .execution_provider(Arc::new(provider(
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?))
         .build()
         .context("build retained FP32 SumToShape ONNX model")?;
@@ -9189,7 +9189,7 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
     let mut spoofed = InferenceSession::builder()
         .model_bytes(model(DataType::Float32, true)?)
         .execution_provider(Arc::new(provider(
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?))
         .build()
         .context("build ONNX function with reserved name and different body")?;
@@ -9211,7 +9211,7 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
     let mut reflected = InferenceSession::builder()
         .model_graph(graph, weights)
         .execution_provider(Arc::new(provider(
-            nxrt_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+            nxrt_session::plugin_interop::PluginPlacement::AllowCpuFallback,
         )?))
         .build()
         .context("build reflected function with a changed executable body")?;
@@ -9243,7 +9243,7 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
         }],
         ..Default::default()
     });
-    let plugin = provider(nxrt_session::plugin_interop::HostPluginPlacement::Exclusive)?;
+    let plugin = provider(nxrt_session::plugin_interop::PluginPlacement::Exclusive)?;
     let guard_observed = std::cell::Cell::new(false);
     let (inlined, _) = nxrt_loader::load_model_bytes_with_weights_filtered(
         &shadowed.encode_to_vec(),
@@ -9419,7 +9419,7 @@ fn check_verified_onnax_attention_model_bytes(
             "ml_drift",
             device,
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         cpu,
     )?);
@@ -9606,7 +9606,7 @@ fn check_verified_onnax_causal_dv(path: &std::path::Path, device: &str) -> anyho
             "ml_drift",
             device,
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?);
@@ -9733,7 +9733,7 @@ fn check_verified_onnax_centered_pullback(
             "ml_drift",
             device,
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?);
@@ -9866,7 +9866,7 @@ fn check_verified_onnax_masked_implicit(
             "ml_drift",
             device,
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?);
@@ -10046,7 +10046,7 @@ fn check_verified_onnax_opset_range(path: &std::path::Path, device: &str) -> any
             "ml_drift",
             device,
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?);
@@ -11850,7 +11850,7 @@ fn check_top_k_payloads(path: &std::path::Path, device: &str) -> anyhow::Result<
             "ml_drift",
             device,
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?);
@@ -19491,7 +19491,7 @@ fn strict_signal_windows() -> anyhow::Result<()> {
             "ml_drift",
             &device,
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         cpu,
     )?);
@@ -20449,7 +20449,7 @@ fn strict_numeric_cast() -> anyhow::Result<()> {
             "ml_drift",
             &device,
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         cpu.clone(),
     )?);
@@ -23069,7 +23069,7 @@ fn strict_provider_with_cpu(
             "ml_drift",
             device,
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         cpu,
     )?))
@@ -25457,7 +25457,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
             "ml_drift",
             "metal",
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?;
@@ -25705,7 +25705,7 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
             "ml_drift",
             "metal",
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?);

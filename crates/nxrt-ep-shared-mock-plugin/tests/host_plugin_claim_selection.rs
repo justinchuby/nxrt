@@ -1,4 +1,4 @@
-use nxrt_ep_api::abi::{HostPluginPlacement, NativePluginSpec, is_plugin_fused_node};
+use nxrt_ep_api::abi::{NativePluginSpec, PluginPlacement, is_plugin_fused_node};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{DataType, Graph, Node, NodeId, static_shape};
 use nxrt_session::{InferenceSession, PluginExecutionProvider, Tensor};
@@ -54,7 +54,7 @@ fn cost_declined_host_regions_do_not_compile() -> Result<(), Box<dyn std::error:
             "nxrt_shared_mock_ep",
             "cpu",
             Default::default(),
-            HostPluginPlacement::AllowCpuFallback,
+            PluginPlacement::AllowCpuFallback,
         )?;
         let provider =
             PluginExecutionProvider::new(spec, cpu.clone())?.with_fusion_min_net_score(cutoff);

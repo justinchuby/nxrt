@@ -2828,8 +2828,7 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
     let mut changed_plan = selected.clone();
     changed_plan.legalized_graph = Some(Arc::new(revision));
     let error = execute(&changed_plan, &graph, &weights, &providers, &[], &limits)
-        .err()
-        .expect("a modified plan must not compile a discovered offer on another graph");
+        .expect_err("a modified plan must not compile a discovered offer on another graph");
     assert!(error.to_string().contains("discovery source"));
     let replaced_weights = Arc::new(WeightStore::new());
     let error = execute(
@@ -2840,16 +2839,14 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
         &[],
         &limits,
     )
-    .err()
-    .expect("an unrelated store must not be used to compile a discovered offer");
+    .expect_err("an unrelated store must not be used to compile a discovered offer");
     assert!(
         error
             .to_string()
             .contains("initializer store from discovery")
     );
     let error = execute(&selected, &graph, &weights, &providers, &[], &limits)
-        .err()
-        .expect("the fixture must stop at the first winning region's compile");
+        .expect_err("the fixture must stop at the first winning region's compile");
     assert!(error.to_string().contains("recorded model source path"));
     assert_eq!(
         *add.compiled_host_claims.lock().unwrap(),
@@ -3230,8 +3227,7 @@ fn selected_host_offers_keep_their_lowered_work_after_topological_ordering() {
         &[],
         &Default::default(),
     )
-    .err()
-    .expect("reject the replacement before compiling the first partition");
+    .expect_err("reject the replacement before compiling the first partition");
     assert!(error.to_string().contains("offering provider"));
 
     let plan =
@@ -3285,8 +3281,7 @@ fn compiled_host_partition_passes_the_original_offer_to_compile() {
         &[],
         &limits,
     )
-    .err()
-    .expect("a modified partition must not reach compilation");
+    .expect_err("a modified partition must not reach compilation");
     assert!(
         error
             .to_string()
@@ -3295,8 +3290,7 @@ fn compiled_host_partition_passes_the_original_offer_to_compile() {
     assert!(host.compiled_host_claims.lock().unwrap().is_empty());
 
     let error = execute(&plan, &graph, &weights, &[slot], &[], &limits)
-        .err()
-        .expect("the fixture must stop at compilation");
+        .expect_err("the fixture must stop at compilation");
     assert!(error.to_string().contains("recorded model source path"));
     assert_eq!(*host.compiled_host_claims.lock().unwrap(), [claim]);
 }
@@ -4473,17 +4467,105 @@ fn fan_out_boundary_transfer_is_deduplicated() {
     assert_eq!(y_to_cpu[0].from, mlx);
     assert_eq!(plan.transfers.iter().filter(|t| t.value == x).count(), 0);
 
-    let x_val = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
-    let out = execute(
-        &plan,
+    let mut missing_transfer = plan.clone();
+    missing_transfer.transfers.clear();
+    let mut missing_owner = plan.clone();
+    missing_owner
+        .node_placement
+        .remove(&graph.value(y).producer().unwrap());
+    for (invalid, problem) in [
+        (missing_transfer, "missing planned transfer"),
+        (missing_owner, "has no selected provider"),
+    ] {
+        let error = HeterogeneousExecutor::build(
+            invalid,
+            &graph,
+            &weights(),
+            &providers,
+            None,
+            &OnnxLoadLimits::default(),
+        )
+        .err()
+        .expect("invalid boundary rejected at preparation");
+        assert!(error.to_string().contains(problem), "{error}");
+    }
+    let mut executor = HeterogeneousExecutor::build(
+        plan,
         &graph,
         &weights(),
         &providers,
-        &[("x", &x_val)],
+        None,
         &OnnxLoadLimits::default(),
     )
     .unwrap();
-    assert_byte_identical(&out, &reference(&graph, &[("x", &x_val)]));
+    assert_eq!(executor.partitions[1].release_after, [(y, EpId(0))]);
+    assert_eq!(executor.partitions[2].release_after, [(y, EpId(1))]);
+    for data in [[-1., 2., -3., 4.], [7., -5., 3., 0.]] {
+        let x_val = Tensor::from_f32(&[4], &data).unwrap();
+        let out = executor.run(&[("x", &x_val)]).unwrap();
+        assert_byte_identical(&out, &reference(&graph, &[("x", &x_val)]));
+        assert_eq!(executor.last_transfer_count(), 1);
+        for owner in [EpId(0), EpId(1)] {
+            assert_eq!(executor.last_release_count(y, owner), 1);
+        }
+    }
+}
+
+#[test]
+fn paired_dispatch_needs_resident_inputs_and_no_early_device_release() {
+    let device = EpId(1);
+    let mut input = RegionInput {
+        name: "x".into(),
+        owner: device,
+        value: ValueId(0),
+        source: InputSource::Resident,
+    };
+    let check = |input: &RegionInput, releases: &[(ValueId, EpId)]| {
+        can_share_fence(device, releases, std::slice::from_ref(input))
+    };
+    assert!(check(&input, &[]));
+    assert!(check(&input, &[(ValueId(1), EpId(0))]));
+    assert!(!check(&input, &[(ValueId(1), device)]));
+    input.source = InputSource::External;
+    assert!(!check(&input, &[]));
+    input.source = InputSource::Resident;
+    input.owner = EpId(0);
+    assert!(!check(&input, &[]));
+}
+
+#[test]
+fn returned_boundary_survives_its_last_consumer_and_failed_invocations() {
+    let mut graph = build_chain(&["Relu", "Abs"]);
+    let y = graph
+        .values()
+        .iter()
+        .find_map(|(id, value)| (value.name.as_deref() == Some("t0")).then_some(id))
+        .unwrap();
+    graph.add_output(y);
+    let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
+    let limits = OnnxLoadLimits::default();
+    let plan = plan(&graph, &providers, &limits).unwrap();
+    let mut executor =
+        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits).unwrap();
+    assert!(
+        executor
+            .partitions
+            .iter()
+            .all(|part| part.release_after.iter().all(|&(id, _)| id != y))
+    );
+    for data in [[-1., 2., -3., 4.], [7., -5., 3., 0.]] {
+        let missing = executor.run(&[]).unwrap_err();
+        assert!(
+            missing.to_string().contains("missing required"),
+            "{missing}"
+        );
+        let x = Tensor::from_f32(&[4], &data).unwrap();
+        let feeds = [("x", &x)];
+        assert_byte_identical(&executor.run(&feeds).unwrap(), &reference(&graph, &feeds));
+        for owner in [EpId(0), EpId(1)] {
+            assert_eq!(executor.last_release_count(y, owner), 1);
+        }
+    }
 }
 
 #[test]
@@ -5497,12 +5579,23 @@ fn default_executor_opt_in_uses_mixed_plan_instead_of_whole_cpu_fallback() {
     assert!(report.contains("1 node(s) on cpu_ep"), "{report}");
     assert!(report.contains("2 cross-provider transfer(s)"), "{report}");
 
+    executor.warmup().unwrap();
+    let warmed = executor.cache_stats();
+    assert_eq!(
+        warmed.entries, 3,
+        "each Native region owns one cached kernel"
+    );
+    assert_eq!(executor.native_regions_mut().count(), 3);
     let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
     assert_eq!(
         executor.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
         vec![-0.0, -2.0, -0.0, -4.0]
     );
 
+    let ran = executor.cache_stats();
+    assert_eq!(ran.entries, warmed.entries);
+    assert_eq!(ran.misses, warmed.misses);
+    assert!(ran.hits + ran.prebind_hits > warmed.hits + warmed.prebind_hits);
     let binding_error = executor
         .run_with_device_bindings(&[("x", &x)], &mut [])
         .unwrap_err()

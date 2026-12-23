@@ -614,6 +614,13 @@ impl ExportedComputeInfo {
     /// and workspace-bearing kernels are outside this certificate.
     #[doc(hidden)]
     pub fn orders_device_dispatch_on(&self, native_stream: std::num::NonZeroUsize) -> bool {
+        self.direct_device_entry_is_scratch_free()
+            && self.entries[0]
+                .kernel
+                .orders_device_dispatch_on(native_stream)
+    }
+
+    fn direct_device_entry_is_scratch_free(&self) -> bool {
         let [entry] = self.entries.as_slice() else {
             return false;
         };
@@ -630,7 +637,26 @@ impl ExportedComputeInfo {
                 ShapeInference::StaticOutputs(_) | ShapeInference::SameAsInput(_)
             )
             && !entry.kernel.uses_workspace()
-            && entry.kernel.orders_device_dispatch_on(native_stream)
+    }
+
+    pub(crate) fn configure_fixed_device_capture(&mut self, graph: &nxrt_ir::Graph) {
+        if self.direct_device_entry_is_scratch_free()
+            && graph.inputs().iter().chain(graph.outputs()).all(|&id| {
+                graph
+                    .value(id)
+                    .tensor_shape()
+                    .is_some_and(|shape| shape.iter().all(|dim| dim.is_static()))
+            })
+        {
+            self.entries[0].kernel.enable_fixed_device_graph();
+        }
+    }
+
+    /// Check the compiled Device path and exact warmed backend kernel.
+    #[doc(hidden)]
+    pub fn supports_fixed_device_graph_on(&self, native_stream: std::num::NonZeroUsize) -> bool {
+        self.orders_device_dispatch_on(native_stream)
+            && self.entries[0].kernel.supports_fixed_device_graph()
     }
 
     /// Count the entire routed scratch boundary of the aggregate plan.

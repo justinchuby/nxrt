@@ -20,6 +20,7 @@ def verify(path: Path, vectors: Path | None) -> None:
     if vectors:
         target = vectors / "test_philox_block"
         target.mkdir(parents=True, exist_ok=True)
+        # export-precision: synthetic Philox conformance vectors with FP32 samples
         onnx.save(model, target / "model.onnx")
 
     # Random123 Philox4x32-10 zero and all-ones vectors, plus the second

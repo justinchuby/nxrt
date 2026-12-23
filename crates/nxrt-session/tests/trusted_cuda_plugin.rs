@@ -2181,8 +2181,28 @@ fn governed_cuda_certifies_only_the_exact_ordered_compute() -> Result<(), Box<dy
     ];
     let mut fixed = stream.prepare_fixed_sequence(&mut calls)?;
     assert!(fixed.readback(0, 0).is_err());
+    assert!(
+        fixed.capture().is_err(),
+        "capture requires a successful warm run"
+    );
+    assert!(fixed.refill_input(0, 0, &[0; 8]).is_err());
+    drop(input);
     let sigmoid = |x: f32| 1. / (1. + (-x).exp());
-    for _ in 0..2 {
+    for (run, values) in [values, [2., -2.], [0., 4.]].into_iter().enumerate() {
+        if run == 1 {
+            assert!(
+                fixed.capture()?,
+                "warmed CUDA Sigmoid should record an actual graph"
+            );
+            assert!(
+                fixed.readback(0, 0).is_err(),
+                "recording must not publish replay outputs"
+            );
+        }
+        if run > 0 {
+            fixed.refill_input(0, 0, &values.map(f32::to_ne_bytes).concat())?;
+            assert!(fixed.readback(0, 0).is_err());
+        }
         fixed.run()?;
         let mut expected = values;
         for call in 0..2 {
@@ -2808,8 +2828,12 @@ fn trusted_cuda_plugin_reuses_resident_input() -> Result<(), Box<dyn std::error:
     )?);
     // SAFETY: the runner supplies a trusted image whose CUDA work completes
     // on the invocation stream before Flush returns.
-    let library = unsafe { PluginLibrary::open(&path)?.with_device_execution() }
-        .with_empty_device_enumeration();
+    let library = unsafe {
+        PluginLibrary::open(&path)?.with_device_execution(
+            nxrt_ep_api::abi::PluginDeviceEnumeration::Plugin,
+            nxrt_ep_api::abi::PluginPlacement::Exclusive,
+        )
+    };
     let (_, kernel) = PluginExecutionPlan::compile_tensor_body(
         &relu_graph(4),
         None,

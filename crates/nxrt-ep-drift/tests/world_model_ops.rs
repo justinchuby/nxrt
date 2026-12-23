@@ -19,7 +19,7 @@ fn drift_plugin_provider() -> Option<Arc<dyn ExecutionProvider>> {
             "ml_drift",
             &device,
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )
         .ok()?,
         Arc::new(CpuExecutionProvider::new().ok()?),

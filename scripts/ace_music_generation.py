@@ -172,16 +172,30 @@ def _speech_processor(capacity, tokenizer, bpm, key, lyrics_language, score):
 
 
 def _repetition_factors(
-    op, recent, shape, *, offsets=None, penalty=REPETITION_PENALTY, window=REPETITION_WINDOW,
+    op, recent, shape, *, offsets, penalty=REPETITION_PENALTY, window=REPETITION_WINDOW,
 ):
     """Count occurrences exactly and round each penalty power to FP32 once."""
     table = np.array([penalty ** i for i in range(window + 1)], np.float32)
-    updates = (op.Expand([1], op.Shape(recent)) if offsets is None
-               else op.Where(op.Less(offsets, [0]), [0], [1]))
+    updates = op.Where(op.Less(offsets, [0]), [0], [1])
     counts = op.ScatterElements(
         op.Expand([0], shape), recent, updates, axis=-1, reduction="add",
     )
     return op.Gather(op.Constant(value=ir.tensor(table)), counts)
+
+
+def _history(op, codes, index, window):
+    """Keep the history shape fixed even while the first window fills."""
+    offsets = op.Add(index, list(range(-window, 0)))
+    # Never expose uninitialized suffix IDs to ScatterElements, even at index zero.
+    recent = op.Where(op.Less(offsets, [0]), [0], op.Gather(codes, op.Max(offsets, [0])))
+    return recent, offsets
+
+
+def _history_factors(op, codes, index, width, *, shift=0, penalty=REPETITION_PENALTY, window=REPETITION_WINDOW):
+    recent, offsets = _history(op, codes, index, window)
+    if shift:
+        recent = op.Add(recent, [shift])
+    return _repetition_factors(op, recent, [width], offsets=offsets, penalty=penalty, window=window)
 
 
 def _nucleus(op, scores, factors, *, block=False, k=TOP_K, p=0.95, temperature=1.0):
@@ -230,13 +244,16 @@ def write_verify_policy(out_dir, first_music, *, seed=42, request_draws=False, s
         if stops and not until_stop:
             scores = op.Slice(scores, [len(stops)], [len(stops) + CODE_COUNT], [1])
         rows = op.Shape(scores, start=0, end=1)
-        positions = op.Range(op.Squeeze(index, [0]), op.Squeeze(op.Add(index, rows), [0]), 1)
+        row = op.Range(0, op.Squeeze(rows, [0]), 1)
+        positions = op.Add(index, row)
         draft = op.Sub(proposals, [first_music])
-        # Only earlier proposals may affect each row. Results after the first
-        # rejection are discarded, including their hypothetical history.
-        history = op.Concat(op.Slice(codes, [0], index, [0]), draft, axis=0)
-        offsets = op.Add(op.Unsqueeze(positions, [1]), list(range(-REPETITION_WINDOW, 0)))
-        recent = op.Gather(history, op.Max(offsets, [0]))
+        # Row r reads [r, r + window) from the padded prefix plus draft.
+        # This drops r old codes and includes exactly the first r proposals.
+        prefix, offsets = _history(op, codes, index, REPETITION_WINDOW)
+        history = op.Concat(prefix, draft, axis=0)
+        row = op.Unsqueeze(row, [1])
+        offsets = op.Add(row, offsets)
+        recent = op.Gather(history, op.Add(row, list(range(REPETITION_WINDOW))))
         if until_stop:
             recent = op.Add(recent, [len(stops)])
         factors = _repetition_factors(op, recent, op.Shape(scores), offsets=offsets)
@@ -302,8 +319,7 @@ def proposal_sampler(first_music, width, *, distribution=True):
         scores = op.Reshape(logits, [-1])
         if width != CODE_COUNT:
             scores = op.Slice(scores, [first_music], [first_music + CODE_COUNT], [0])
-        recent = op.Slice(codes, op.Max([0], op.Sub(index, [REPETITION_WINDOW])), index, [0])
-        factors = _repetition_factors(op, recent, [CODE_COUNT])
+        factors = _history_factors(op, codes, index, CODE_COUNT)
         ids, probs, cumulative, cutoff, limit = _nucleus(op, scores, factors)
         selected = _draw_token(op, ids, cumulative, limit, draws, index)
         result = (
@@ -352,9 +368,8 @@ def music_stops(tokenizer, first):
 def _until_stop(first, stops):
     """Score terminal rows too, recording a sentinel outside the local codebook."""
     def sample(op, logits, codes, index, draws):
-        recent = op.Slice(codes, op.Max([0], op.Sub(index, [REPETITION_WINDOW])), index, [0])
         width = CODE_COUNT + len(stops)
-        factors = _repetition_factors(op, op.Add(recent, [len(stops)]), [width])
+        factors = _history_factors(op, codes, index, width, shift=len(stops))
         ids, _, cumulative, _, limit = _nucleus(op, op.Reshape(logits, [-1]), factors)
         selected = _draw_token(op, ids, cumulative, limit, draws, index)
         code = op.Sub(selected, [len(stops)])
@@ -406,8 +421,7 @@ def _text_sampler(width, stop, eos, *, score):
     def build(op, logits, codes, index, draws):
         factors = None
         if score:
-            recent = op.Slice(codes, op.Max([0], op.Sub(index, [ABC_WINDOW])), index, [0])
-            factors = _repetition_factors(op, recent, [width], penalty=ABC_PENALTY, window=ABC_WINDOW)
+            factors = _history_factors(op, codes, index, width, penalty=ABC_PENALTY, window=ABC_WINDOW)
         ids, _, cumulative, _, limit = _nucleus(
             op, op.Reshape(logits, [-1]), factors, k=30, p=0.9,
             temperature=0.7 if score else 1.0,
@@ -601,7 +615,39 @@ def _planned_song(out_dir, root, seed, *, speculative=False):
     return workflow
 
 
-def _lm_capacity(out_dir, *, planning=False):
+def _bind_state_precision(groups, stage, graph):
+    """Derive both ends of each recurrent state contract from the exported graph."""
+    inputs = {v.name: v.type.tensor_type.elem_type for v in graph.input}
+    outputs = {v.name: v.type.tensor_type.elem_type for v in graph.output}
+    names = {onnx.TensorProto.FLOAT: "float32", onnx.TensorProto.FLOAT16: "float16",
+             onnx.TensorProto.BFLOAT16: "bfloat16"}
+    for group in groups.values():
+        templates = group.get("port_templates", {})
+        if group["kind"] != "recurrent" or stage not in templates:
+            continue
+        bound = []
+        for port in templates[stage]:
+            by_type = {}
+            for layer in port["layers"]["indices"]:
+                source = port["input"].format(layer=layer)
+                target = port["output"].format(layer=layer)
+                dtype = inputs.get(source)
+                if dtype not in names or outputs.get(target) != dtype:
+                    raise ValueError(
+                        f"{stage} requires matching floating state ports {source} and {target}. "
+                        "Re-export LM graphs and metadata together."
+                    )
+                by_type.setdefault(names[dtype], []).append(layer)
+            for dtype, indices in by_type.items():
+                item = copy.deepcopy(port)
+                item["layers"]["indices"] = indices
+                item["contract"]["dtype"] = dtype
+                bound.append(item)
+        templates[stage] = bound
+
+
+def _bind_lm_contracts(out_dir, groups, *, planning=False):
+    """Bind recurrent precision and return the shared validated position capacity."""
     lengths = set()
     stages = ["lm_prelude", "lm_recurrent_block", "lm_coda"]
     if planning:
@@ -610,6 +656,7 @@ def _lm_capacity(out_dir, *, planning=False):
         if not (out_dir / f"{stage}.onnx").is_file():
             raise ValueError(f"Missing {stage}.onnx in {out_dir}. Export all requested LM stages with --only lm metadata.")
         model = onnx.load(out_dir / f"{stage}.onnx", load_external_data=False)
+        _bind_state_precision(groups, stage, model.graph)
         tables = {v.name: v for v in model.graph.initializer}
         required = ["rope_cos_cache", "rope_sin_cache"]
         if stage == "lm_prelude":
@@ -693,7 +740,7 @@ def write_package(
         )
     )
     inputs = root["inputs"]
-    capacity = _lm_capacity(out_dir, planning=planning)
+    capacity = _bind_lm_contracts(out_dir, root["serving"]["state_service"]["groups"], planning=planning)
     inputs["package.sequence_capacity"]["default"] = capacity
     program = audio.audio_workflow(steps, group_denoising=group_denoising)
     package["pipeline"]["additional_workflows"] = {"render_audio": program}

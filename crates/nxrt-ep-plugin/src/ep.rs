@@ -2311,6 +2311,12 @@ fn ep_compile_inner(
             }
         };
 
+        if !exported.staged_device_partitions
+            && exported.device_initializer_ownership
+                != crate::factory::DeviceInitializerOwnership::None
+        {
+            info.configure_fixed_device_capture(ir_graph);
+        }
         let info_ptr = Box::into_raw(Box::new(info));
         unsafe { *out_infos.add(i) = info_ptr.cast::<ort::OrtNodeComputeInfo>() };
     }

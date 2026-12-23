@@ -1768,8 +1768,12 @@ fn strict_rocm_rejects_bad_k_quant_projection_and_unimplemented_embeddings()
     let path = discover_amdgpu_plugin_library()?;
     // SAFETY: Load the trusted bundled AMD plugin. This library handle is used
     // only for function candidacy and capability queries, never compilation.
-    let library = unsafe { PluginLibrary::open(&path)?.with_device_execution() }
-        .with_empty_device_enumeration();
+    let library = unsafe {
+        PluginLibrary::open(&path)?.with_device_execution(
+            nxrt_ep_api::abi::PluginDeviceEnumeration::Plugin,
+            nxrt_ep_api::abi::PluginPlacement::Exclusive,
+        )
+    };
     let limits = nxrt_loader::OnnxLoadLimits::default();
     let claim_count = |model: &[u8], expected_tag| -> Result<usize, Box<dyn std::error::Error>> {
         let (graph, store) = nxrt_loader::load_model_ir_bytes_with_weights(model, ".", &limits)?;

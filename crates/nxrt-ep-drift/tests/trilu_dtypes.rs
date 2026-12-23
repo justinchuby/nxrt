@@ -39,7 +39,7 @@ fn provider() -> anyhow::Result<Arc<PluginExecutionProvider>> {
             "ml_drift",
             &device,
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?))

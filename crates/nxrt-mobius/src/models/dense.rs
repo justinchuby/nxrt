@@ -83,6 +83,7 @@ pub enum QkvWeights {
         projection: LinearWeights,
         groups: usize,
         widths: [usize; 3],
+        output_biases: [Option<String>; 3],
     },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -794,7 +795,20 @@ fn source_projection_with(
             projection,
             groups,
             widths,
-        } => Projection3::grouped(affine(projection, used)?, *groups, *widths),
+            output_biases,
+        } => {
+            let projection = affine(projection, used)?;
+            let [query, key, value] = output_biases.each_ref().map(|name| {
+                name.as_ref()
+                    .map(|name| -> Result<_> {
+                        let bias = source_parameter(tensors, name)?;
+                        used.insert(name.clone());
+                        Ok(bias)
+                    })
+                    .transpose()
+            });
+            Projection3::grouped(projection, *groups, *widths, [query?, key?, value?])
+        }
     }
 }
 pub(crate) fn feed_forward(
