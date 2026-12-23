@@ -2300,6 +2300,56 @@ pub(super) fn validate_scatter_control_ports(
     }
 }
 
+// Profiles describe a whole logical tuple. Component port maps are keyed by
+// state cell, so ordering them lexically must never determine tensor roles.
+fn matches_recurrent_profile(
+    profile: &crate::StateGroupProperties,
+    contracts: &[&crate::TensorContract],
+) -> bool {
+    use crate::{StateGroupProperties as Profile, TensorDimension::Fixed};
+    let float = |ty: &crate::TensorContract| {
+        matches!(
+            ty.dtype.as_str(),
+            "float16" | "bfloat16" | "float32" | "float64"
+        )
+    };
+    match (profile, contracts) {
+        (Profile::Philox4x32Ten, [stream]) => {
+            stream.dtype == "uint32" && stream.shape == [Fixed(6)]
+        }
+        (Profile::LinearAttention, [matrix]) => float(matrix) && matrix.shape.len() == 4,
+        (Profile::CausalConv { kernel, dilation }, [history]) => {
+            let width = (kernel.get() - 1)
+                .checked_mul(dilation.get())
+                .and_then(|width| i64::try_from(width).ok());
+            float(history)
+                && history.shape.len() == 3
+                && width.is_some_and(|n| n < i64::MAX && history.shape[2] == Fixed(n))
+        }
+        (Profile::Rnn | Profile::Gru, [hidden]) => float(hidden) && hidden.shape.len() == 3,
+        (Profile::Lstm, [hidden, cell]) => {
+            float(hidden)
+                && hidden.shape.len() == 3
+                && hidden.dtype == cell.dtype
+                && hidden.shape == cell.shape
+        }
+        (Profile::StreamingWindow { width, .. }, [_, _, _, _]) => {
+            contracts
+                .iter()
+                .filter(|c| c.dtype == "int64" && c.shape.is_empty())
+                .count()
+                == 2
+                && contracts
+                    .iter()
+                    .any(|c| c.dtype == "bool" && c.shape.is_empty())
+                && contracts
+                    .iter()
+                    .any(|c| c.dtype == "float32" && c.shape == [Fixed((width.get() - 1) as i64)])
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn validate_state_group_properties(
     group_name: &str,
     group: &crate::schema::StateGroupContract,
@@ -2408,6 +2458,40 @@ pub(super) fn validate_state_group_properties(
                      ({sink_tokens}) >= window_size ({window_size}); sink_tokens must be \
                      strictly smaller than window_size"
                 ));
+            }
+        }
+        (
+            StateKind::Recurrent,
+            Some(
+                profile @ (StateGroupProperties::Philox4x32Ten
+                | StateGroupProperties::StreamingWindow { .. }
+                | StateGroupProperties::LinearAttention
+                | StateGroupProperties::CausalConv { .. }
+                | StateGroupProperties::Rnn
+                | StateGroupProperties::Gru
+                | StateGroupProperties::Lstm),
+            ),
+        ) => {
+            if group.update != Some(StateUpdate::Replace) || group.sequence_axis.is_some() {
+                errors.push(format!("state group '{group_name}' profile {profile:?} requires replacement without a sequence axis"));
+            }
+            if let StateGroupProperties::StreamingWindow { width, hop, .. } = profile
+                && (hop > width || width.get() > i64::MAX as usize / 2)
+            {
+                errors.push(format!("state group '{group_name}' streaming hop {hop} and width {width} require 1 <= hop <= width <= INT64_MAX/2"));
+            }
+            for (component, aliases) in &group.ports {
+                let contracts = aliases
+                    .keys()
+                    .filter_map(|cell| workflow.state.get(cell).map(|state| &state.contract))
+                    .collect::<Vec<_>>();
+                if contracts.len() != aliases.len() {
+                    // The state alias validator reports missing cells with their names.
+                    continue;
+                }
+                if !matches_recurrent_profile(profile, &contracts) {
+                    errors.push(format!("state group '{group_name}' component '{component}' has incompatible tensor contracts for {profile:?}; restore the authored state tuple and dimensions"));
+                }
             }
         }
         (_, Some(StateGroupProperties::Extension { .. })) => {

@@ -129,7 +129,13 @@ impl GraphBuilder {
             )
         };
         let hidden = port(names.input, names.output);
-        let group = replacement(names.group);
+        use nxrt_metadata::StateGroupProperties;
+        let mut group = replacement(names.group);
+        group.properties = Some(match spec.cell {
+            RecurrentCell::Rnn => StateGroupProperties::Rnn,
+            RecurrentCell::Gru => StateGroupProperties::Gru,
+            RecurrentCell::Lstm => StateGroupProperties::Lstm,
+        });
         let edge = match (spec.cell, cell_ports) {
             (RecurrentCell::Lstm, Some((input, output))) => {
                 HiddenEdge::Hc(self.declare(group, [hidden, port(input, output)])?)

@@ -95,12 +95,16 @@ fn resolve(config: &[u8], tensors: CheckpointTensors<'_>) -> Result<DenseDefinit
             },
         );
     }
+    Ok(toy_definition(c, bindings))
+}
+
+fn toy_definition(c: Config, bindings: BTreeMap<String, TensorBinding>) -> DenseDefinition {
     let linear = |name: &str| LinearWeights {
         weight: name.into(),
         bias: None,
         scale: None,
     };
-    Ok(DenseDefinition {
+    DenseDefinition {
         attention_softcap: None,
         final_softcap: None,
         normalization: NormalizationKind::Rms,
@@ -136,7 +140,7 @@ fn resolve(config: &[u8], tensors: CheckpointTensors<'_>) -> Result<DenseDefinit
             },
         }],
         tensors: bindings,
-    })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -372,4 +376,143 @@ fn resolver_refuses_wrong_revision_and_releases_bad_bindings() {
     .err()
     .unwrap();
     assert!(format!("{error:#}").contains("checkpoint mapping permission was revoked"));
+}
+
+/// A caller owns the audio / token fusion, graph IO and feedback. No importer
+/// registration, model-family hook or execution dependency is involved.
+#[test]
+fn compose_audio_conditioned_decoder_with_typed_feedback() -> Result<()> {
+    use nxrt_loader::{KeyedWeightFile, bind_graph_keyed_weights};
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Module, Parameter},
+        models::{dense, embedding::TokenEmbedding},
+    };
+
+    let root = tempfile::tempdir()?;
+    fixture(root.path());
+    let source = root.path().join("model.safetensors");
+    let config: Config = serde_json::from_slice(&fs::read(root.path().join("config.json"))?)?;
+    let bindings = [
+        ("token_table", vec![3, 2]),
+        ("rms_scale", vec![2]),
+        ("ffn_up", vec![2, 2]),
+        ("ffn_down", vec![2, 2]),
+    ]
+    .into_iter()
+    .map(|(name, shape)| {
+        (
+            name.into(),
+            TensorBinding {
+                name: name.into(),
+                storage_dtype: DataType::Float32,
+                storage_shape: shape.clone(),
+                logical_shape: shape,
+                packed_format: None,
+            },
+        )
+    })
+    .collect();
+    let mut definition = toy_definition(config, bindings);
+    let lookup = TokenEmbedding::new(Parameter::new(definition.tensors["token_table"].clone()))?;
+    // The original identity matrix is tied across Q, K, V, output and FFN.
+    let projection = LinearWeights {
+        weight: "ffn_up".into(),
+        bias: None,
+        scale: None,
+    };
+    definition.layers[0].attention =
+        AttentionDefinition::Causal(Box::new(dense::CausalAttentionDefinition {
+            qkv_clip: None,
+            norm: None,
+            post_norm: None,
+            qkv: dense::QkvWeights::Separate {
+                query: projection.clone(),
+                key: projection.clone(),
+                value: projection.clone(),
+            },
+            output: projection,
+            query_key_norm: dense::QueryKeyNorm::None,
+            mask: dense::CausalMaskPolicy::AppendOrder { window: None },
+            query_heads: 1,
+            kv_heads: 1,
+            rotary_width: None,
+            declared_key_width: Some(2),
+            declared_value_width: Some(2),
+        }));
+    let decoder = dense::DenseDecoder::new(dense::resolve(definition, 1, 4)?, 4096)?;
+    let module = decoder.lower(16.try_into()?)?;
+    let mut graph = GraphBuilder::new(LIMITS.graph);
+    let tokens = graph.symbol("tokens")?;
+    let past = graph.symbol("past")?;
+    let ids = graph.input("tokens", DataType::Int64, vec![1.into(), tokens])?;
+    let audio = graph.input(
+        "audio_features",
+        DataType::Float32,
+        vec![1.into(), tokens, 2.into()],
+    )?;
+    let positions = graph.input("positions", DataType::Int64, vec![1.into(), tokens])?;
+    let mut caches = Vec::new();
+    for spec in module.cache_specs(1.into()) {
+        let (layer, geometry) = spec?;
+        caches.push(graph.kv_input(&format!("attention.{layer}"), layer, geometry, past)?);
+    }
+    let words = lookup.forward(&mut graph.ops(), ids)?;
+    let embeddings = graph.ops().add(&words, &audio)?;
+    let result = module.forward(
+        &mut graph.ops(),
+        dense::DenseInputs {
+            embeddings,
+            positions,
+            caches: caches.clone(),
+            position_history: None,
+        },
+    )?;
+    graph.output("logits", &result.logits)?;
+    assert_eq!(caches.len(), result.caches.len());
+    for (input, next) in caches.iter().zip(&result.caches) {
+        graph.kv_output(input, next)?;
+    }
+
+    let owner = Arc::new(Admission::default());
+    let (component, weights) = graph.finish_component()?.bind_weights(|graph| {
+        bind_graph_keyed_weights(
+            graph,
+            &[KeyedWeightFile::safetensors(&source)],
+            Some(owner.clone()),
+            &Default::default(),
+        )
+        .context("bind audio-conditioned model to the original checkpoint")
+    })?;
+    let model = ModelAssembly::new("audio_decoder", component, weights).finish()?;
+    let entry = model.single().unwrap();
+    let groups = entry.component().state_groups();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].ports.len(), 2);
+    let graph = entry.component().graph();
+    let package = PathBuf::from(std::env::var_os("MOBIUS_CONFORMANCE_ARTIFACTS").unwrap())
+        .join("audio-decoder");
+    fs::create_dir(&package)?;
+    let locations = graph
+        .initializers()
+        .values()
+        .filter_map(|weight| entry.weights().external_backing_location(weight))
+        .map(|(path, _, _)| (path, "weights.safetensors".into()))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(locations.len(), 1);
+    fs::copy(&source, package.join("weights.safetensors"))?;
+    assert_eq!(
+        fs::read(&source)?,
+        fs::read(package.join("weights.safetensors"))?
+    );
+    fs::write(
+        package.join("model.onnx"),
+        encode_model_with_external_data(
+            &Model::new(graph).with_weights(entry.weights()),
+            &locations,
+        )?,
+    )?;
+    drop(model);
+    assert_eq!(owner.0.load(Ordering::SeqCst), 0);
+    root.close()?;
+    Ok(())
 }

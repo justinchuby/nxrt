@@ -64,8 +64,14 @@ impl GraphBuilder {
                 Some(initial),
             )
         };
+        let mut group = replacement(names.group);
+        group.properties = Some(nxrt_metadata::StateGroupProperties::StreamingWindow {
+            width: spec.width,
+            hop: spec.hop,
+            zero_pad: matches!(spec.tail, WindowTail::ZeroPad),
+        });
         let edge = self.declare(
-            replacement(names.group),
+            group,
             [
                 port(
                     "overlap",

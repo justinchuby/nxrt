@@ -190,7 +190,25 @@ impl<W: InitializerResolver> ModelAssembly<W> {
                 .transpose()?;
             if let Some(pipeline) = metadata.as_ref().and_then(|meta| meta.pipeline.as_ref()) {
                 for (id, entry) in entries {
-                    entry.component.reconcile_workflow(id, &pipeline.workflow)?;
+                    entry.component.reconcile_roles(id, &pipeline.workflow)?;
+                }
+                for (program, workflow) in std::iter::once(("workflow", &pipeline.workflow)).chain(
+                    pipeline
+                        .additional_workflows
+                        .iter()
+                        .map(|(name, wf)| (name.as_str(), wf)),
+                ) {
+                    let invoked = workflow.invoked_components();
+                    for &(id, entry) in entries {
+                        if invoked.contains(id) {
+                            entry
+                                .component
+                                .reconcile_state(id, workflow)
+                                .map_err(|err| {
+                                    invalid(format_args!("workflow {program:?}: {err}"))
+                                })?;
+                        }
+                    }
                 }
             } else if entries.len() > 1 {
                 return Err(invalid(

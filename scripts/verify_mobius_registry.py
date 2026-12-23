@@ -34,10 +34,12 @@ SUITES = {
     }),
     "checkpoint": ("public", {
         "independent_checkpoint_convention_keeps_original_weight_owner",
+        "compose_audio_conditioned_decoder_with_typed_feedback",
         "resolver_refuses_wrong_revision_and_releases_bad_bindings",
     }),
     "native": ("portable", {
         "native_cpu_reopens_checkpoint_with_only_packaged_external_weights",
+        "reopen_audio_conditioned_decoder_and_replay_cache",
         "native_cpu_reopens_portable_onnx_without_author_or_importers",
     }),
 }
