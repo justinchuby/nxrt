@@ -1,4 +1,4 @@
-//! Causal EnCodec decoding at Transformers 7c10499824af65dad91c0f7e0122ab6282d5994c.
+//! EnCodec chunk coding at Transformers 7c10499824af65dad91c0f7e0122ab6282d5994c.
 
 use crate::{
     CONFIG, ComponentArtifact, ImportOptions, Roles, bind_component, config::declared_dtype,
@@ -9,9 +9,12 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::models::encodec::{
-    CodecAlignment, CodecConvolution, CodecConvolutionPolicy, CodecLstm, CodecPadding,
-    CodecResidual, CodecUpsample, CodecWeights, EncodecDecoder,
+use nxrt_mobius::{
+    builder::Parameter,
+    models::encodec::{
+        CodecAlignment, CodecConvolution, CodecConvolutionPolicy, CodecDownsample, CodecLstm,
+        CodecPadding, CodecResidual, CodecUpsample, CodecWeights, EncodecDecoder, EncodecEncoder,
+    },
 };
 use serde::{Deserialize, de::IgnoredAny};
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
@@ -31,6 +34,62 @@ pub struct ImportedEncodecDecoder {
     pub requires_audio_scale: bool,
 }
 
+pub struct EncodecChunking {
+    pub samples: usize,
+    pub stride: usize,
+}
+
+pub struct ImportedEncodecEncoder {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub codebooks: NonZeroUsize,
+    pub codebook_size: usize,
+    pub hop_length: usize,
+    pub sampling_rate: u32,
+    pub audio_channels: usize,
+    pub returns_audio_scale: bool,
+    pub chunking: Option<EncodecChunking>,
+}
+
+/// Import a one-chunk EnCodec encoder. Supply Float32 `input_values` as
+/// `[batch, audio_channels, samples]`, with padded samples already zeroed.
+/// Select a checkpoint-supported bandwidth in kb/s, or omit it to use the
+/// first configured bandwidth. `audio_codes` has shape
+/// `[batch, codebooks, ceil(samples / hop_length)]`; scaled profiles also
+/// return `audio_scale` `[batch, 1]`. The caller schedules audio chunks.
+pub fn import_encodec_encoder_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    bandwidth: Option<f64>,
+) -> Result<ImportedEncodecEncoder> {
+    let config = read_config(directory, options)?;
+    let profile = config.validate(Selection::Bandwidth(bandwidth))?;
+    let chunking = config.chunking()?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let graph = profile
+        .bind_encoder(&source)?
+        .build(options.graph_limits)
+        .context("build the standard ONNX EnCodec chunk encoder; check original codec geometry")?;
+    let (artifact, weights) = bind_component(
+        "encodec_encoder",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedEncodecEncoder {
+        graph: artifact.into_parts().0,
+        weights,
+        codebooks: profile.codebooks,
+        codebook_size: config.codebook_size,
+        hop_length: profile.hop_length,
+        sampling_rate: config.sampling_rate,
+        audio_channels: config.audio_channels,
+        returns_audio_scale: config.normalize,
+        chunking,
+    })
+}
+
 /// Import one chunk's EnCodec decode graph.
 /// `audio_codes` is Int64 `[batch, codebooks, frames]` with nonempty frames and
 /// code IDs in `0..codebook_size`. `audio_values` is Float32
@@ -45,23 +104,11 @@ pub fn import_encodec_decoder_checkpoint(
     options: ImportOptions,
     codebooks: NonZeroUsize,
 ) -> Result<ImportedEncodecDecoder> {
-    ensure!(
-        options.context_limit.is_none(),
-        "EnCodec decoding does not take a text context_limit; supply the code chunk"
-    );
-    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    let identity = checkpoint_identity(&bytes)?;
-    ensure!(
-        identity.model_type == "encodec",
-        "EnCodec decoder requires model_type=\"encodec\", got {:?}",
-        identity.model_type
-    );
-    let config: Config = serde_json::from_slice(&bytes)
-        .context("read EnCodec config.json; supply the original codec config")?;
-    let profile = config.validate(codebooks)?;
+    let config = read_config(directory, options)?;
+    let profile = config.validate(Selection::Prefix(codebooks))?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let graph = profile
-        .bind(&source)?
+        .bind_decoder(&source)?
         .build(options.graph_limits)
         .context("build the standard ONNX EnCodec chunk decoder; check original codec geometry")?;
     let (artifact, weights) = bind_component(
@@ -80,6 +127,22 @@ pub fn import_encodec_decoder_checkpoint(
         audio_channels: config.audio_channels,
         requires_audio_scale: config.normalize,
     })
+}
+
+fn read_config(directory: &Path, options: ImportOptions) -> Result<Config> {
+    ensure!(
+        options.context_limit.is_none(),
+        "EnCodec does not take a text context_limit; supply the audio or code chunk"
+    );
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let identity = checkpoint_identity(&bytes)?;
+    ensure!(
+        identity.model_type == "encodec",
+        "EnCodec requires model_type=\"encodec\", got {:?}",
+        identity.model_type
+    );
+    serde_json::from_slice(&bytes)
+        .context("read EnCodec config.json; supply the original codec config")
 }
 
 #[derive(Deserialize)]
@@ -111,10 +174,8 @@ struct Config {
     codebook_size: usize,
     codebook_dim: Option<usize>,
     use_conv_shortcut: bool,
-    #[serde(rename = "chunk_length_s")]
-    _chunk_length_s: Option<IgnoredAny>,
-    #[serde(rename = "overlap")]
-    _overlap: Option<IgnoredAny>,
+    chunk_length_s: Option<f64>,
+    overlap: Option<f64>,
     #[serde(rename = "_name_or_path")]
     _name_or_path: Option<IgnoredAny>,
     #[serde(rename = "transformers_version")]
@@ -149,8 +210,8 @@ impl Default for Config {
             codebook_size: 1024,
             codebook_dim: None,
             use_conv_shortcut: true,
-            _chunk_length_s: None,
-            _overlap: None,
+            chunk_length_s: None,
+            overlap: None,
             _name_or_path: None,
             _transformers_version: None,
         }
@@ -159,7 +220,7 @@ impl Default for Config {
 
 struct Profile<'a> {
     config: &'a Config,
-    codebooks: usize,
+    codebooks: NonZeroUsize,
     stored_codebooks: usize,
     hop_length: usize,
     initial_channels: usize,
@@ -174,8 +235,32 @@ enum Normalization {
     TimeGroup,
 }
 
+enum Selection {
+    Prefix(NonZeroUsize),
+    Bandwidth(Option<f64>),
+}
+
 impl Config {
-    fn validate(&self, codebooks: NonZeroUsize) -> Result<Profile<'_>> {
+    fn chunking(&self) -> Result<Option<EncodecChunking>> {
+        let Some(seconds) = self.chunk_length_s else {
+            return Ok(None);
+        };
+        let samples = (seconds * f64::from(self.sampling_rate)).trunc();
+        let overlap = self.overlap.unwrap_or(0.);
+        ensure!(
+            samples >= 1.
+                && samples < i64::MAX as f64
+                && samples < usize::MAX as f64
+                && (0. ..1.).contains(&overlap),
+            "EnCodec requires a positive representable chunk_length_s and overlap in [0, 1); got {seconds} seconds and overlap {overlap}"
+        );
+        Ok(Some(EncodecChunking {
+            samples: samples as usize,
+            stride: ((1. - overlap) * samples).max(1.) as usize,
+        }))
+    }
+
+    fn validate(&self, selection: Selection) -> Result<Profile<'_>> {
         ensure!(
             self.architectures
                 .as_deref()
@@ -277,11 +362,33 @@ impl Config {
             self.target_bandwidths
         );
         let max_bandwidth = self.target_bandwidths[self.target_bandwidths.len() - 1];
-        let stored = (1000. * max_bandwidth
-            / (frame_rate as f64 * self.codebook_size.ilog2() as f64))
-            .floor();
+        let bits_per_frame = frame_rate as f64 * self.codebook_size.ilog2() as f64;
+        let count = |bandwidth: f64| (1000. * bandwidth / bits_per_frame).floor();
+        let stored = count(max_bandwidth);
         ensure!(
-            (1. ..=512.).contains(&stored) && codebooks.get() as f64 <= stored,
+            (1. ..=512.).contains(&stored),
+            "EnCodec maximum bandwidth {max_bandwidth} declares {stored} codebooks; select a valid original checkpoint"
+        );
+        let codebooks = match selection {
+            Selection::Prefix(codebooks) => codebooks,
+            Selection::Bandwidth(requested) => {
+                let bandwidth = requested.unwrap_or(self.target_bandwidths[0]);
+                ensure!(
+                    self.target_bandwidths.contains(&bandwidth),
+                    "EnCodec bandwidth {bandwidth} kb/s is unsupported; select one of {:?}",
+                    self.target_bandwidths
+                );
+                let selected = count(bandwidth).max(1.);
+                ensure!(
+                    selected <= stored,
+                    "EnCodec bandwidth {bandwidth} requires {selected} codebooks but the config declares {stored}"
+                );
+                NonZeroUsize::new(selected as usize)
+                    .context("EnCodec selected an empty codebook prefix")?
+            }
+        };
+        ensure!(
+            codebooks.get() as f64 <= stored,
             "EnCodec requested {codebooks} codebooks; the config bandlimit {max_bandwidth} declares {stored}; select a valid original codebook prefix"
         );
         let dilations = (0..self.num_residual_layers)
@@ -303,7 +410,7 @@ impl Config {
             .collect::<Result<_>>()?;
         Ok(Profile {
             config: self,
-            codebooks: codebooks.get(),
+            codebooks,
             stored_codebooks: stored as usize,
             hop_length,
             initial_channels,
@@ -315,42 +422,43 @@ impl Config {
 }
 
 impl Profile<'_> {
-    fn bind(&self, source: &AdmittedSafeTensors) -> Result<EncodecDecoder> {
+    fn roles(source: &AdmittedSafeTensors) -> Result<Roles<'_>> {
         ensure!(
             source.tensors().count() <= 16_384,
             "EnCodec checkpoint exceeds the 16384-tensor limit; supply a smaller original codec"
         );
-        let c = self.config;
-        let mut roles = Roles {
+        Ok(Roles {
             source: source.tensors().collect(),
             bindings: Default::default(),
             dtype: FLOAT,
-        };
-        let codebooks = (0..self.codebooks)
+        })
+    }
+
+    fn bind_codebooks(&self, roles: &mut Roles<'_>) -> Result<Vec<Parameter>> {
+        (0..self.codebooks.get())
             .map(|i| {
                 roles.take_parameter(
                     &format!("quantizer.layers.{i}.codebook.embed"),
-                    &[c.codebook_size, c.hidden_size],
+                    &[self.config.codebook_size, self.config.hidden_size],
                 )
             })
-            .collect::<Result<_>>()?;
-        let mut channels = self.initial_channels;
-        let input = convolution(
-            &mut roles,
-            "decoder.layers.0",
-            [channels, c.hidden_size, c.kernel_size],
-            channels,
-            self.normalization,
-        )?;
+            .collect()
+    }
+
+    fn bind_recurrent(
+        &self,
+        roles: &mut Roles<'_>,
+        prefix: &str,
+        channels: usize,
+    ) -> Result<Vec<CodecLstm>> {
         let gates = channels
             .checked_mul(4)
             .filter(|&n| i64::try_from(n).is_ok())
             .context(
-                "EnCodec recurrent gate width exceeds Int64; restore the original decoder filters",
+                "EnCodec recurrent gate width exceeds Int64; restore the original codec filters",
             )?;
-        let recurrent = (0..c.num_lstm_layers)
+        (0..self.config.num_lstm_layers)
             .map(|i| {
-                let prefix = "decoder.layers.1.lstm";
                 Ok(CodecLstm {
                     input_weight: roles
                         .take_parameter(&format!("{prefix}.weight_ih_l{i}"), &[gates, channels])?,
@@ -362,7 +470,128 @@ impl Profile<'_> {
                         .take_parameter(&format!("{prefix}.bias_hh_l{i}"), &[gates])?,
                 })
             })
-            .collect::<Result<_>>()?;
+            .collect()
+    }
+
+    fn bind_residuals(
+        &self,
+        roles: &mut Roles<'_>,
+        prefix: &str,
+        layer: &mut usize,
+        channels: usize,
+    ) -> Result<Vec<CodecResidual>> {
+        let c = self.config;
+        self.dilations
+            .iter()
+            .map(|&dilation| {
+                let stem = format!("{prefix}.{}", *layer);
+                *layer += 1;
+                let bottleneck = channels / c.compress;
+                Ok(CodecResidual {
+                    dilated: convolution(
+                        roles,
+                        &format!("{stem}.block.1"),
+                        [bottleneck, channels, c.residual_kernel_size],
+                        bottleneck,
+                        self.normalization,
+                    )?,
+                    pointwise: convolution(
+                        roles,
+                        &format!("{stem}.block.3"),
+                        [channels, bottleneck, 1],
+                        channels,
+                        self.normalization,
+                    )?,
+                    shortcut: c
+                        .use_conv_shortcut
+                        .then(|| {
+                            convolution(
+                                roles,
+                                &format!("{stem}.shortcut"),
+                                [channels, channels, 1],
+                                channels,
+                                self.normalization,
+                            )
+                        })
+                        .transpose()?,
+                    dilation,
+                })
+            })
+            .collect()
+    }
+
+    fn bind_encoder(&self, source: &AdmittedSafeTensors) -> Result<EncodecEncoder> {
+        let c = self.config;
+        let mut roles = Self::roles(source)?;
+        let codebooks = self.bind_codebooks(&mut roles)?;
+        let mut channels = c.num_filters;
+        let input = convolution(
+            &mut roles,
+            "encoder.layers.0",
+            [channels, c.audio_channels, c.kernel_size],
+            channels,
+            self.normalization,
+        )?;
+        let mut layer = 1;
+        let mut downsample = Vec::new();
+        for &stride in c.upsampling_ratios.iter().rev() {
+            let residuals =
+                self.bind_residuals(&mut roles, "encoder.layers", &mut layer, channels)?;
+            layer += 1; // ELU before the strided convolution.
+            let out = channels * 2;
+            let convolution = convolution(
+                &mut roles,
+                &format!("encoder.layers.{layer}"),
+                [out, channels, 2 * stride],
+                out,
+                self.normalization,
+            )?;
+            downsample.push(CodecDownsample {
+                convolution,
+                stride,
+                residuals,
+            });
+            channels = out;
+            layer += 1;
+        }
+        let recurrent = self.bind_recurrent(
+            &mut roles,
+            &format!("encoder.layers.{layer}.lstm"),
+            channels,
+        )?;
+        let output = convolution(
+            &mut roles,
+            &format!("encoder.layers.{}", layer + 2),
+            [c.hidden_size, channels, c.last_kernel_size],
+            c.hidden_size,
+            self.normalization,
+        )?;
+        self.verify_roles(&roles, "decoder.", "encoder")?;
+        Ok(EncodecEncoder {
+            audio_channels: c.audio_channels,
+            input,
+            downsample,
+            recurrent,
+            output,
+            codebooks,
+            convolution_policy: self.convolution_policy,
+            audio_scale: c.normalize,
+        })
+    }
+
+    fn bind_decoder(&self, source: &AdmittedSafeTensors) -> Result<EncodecDecoder> {
+        let c = self.config;
+        let mut roles = Self::roles(source)?;
+        let codebooks = self.bind_codebooks(&mut roles)?;
+        let mut channels = self.initial_channels;
+        let input = convolution(
+            &mut roles,
+            "decoder.layers.0",
+            [channels, c.hidden_size, c.kernel_size],
+            channels,
+            self.normalization,
+        )?;
+        let recurrent = self.bind_recurrent(&mut roles, "decoder.layers.1.lstm", channels)?;
         let mut layer = 2;
         let mut upsample = Vec::new();
         for &stride in &c.upsampling_ratios {
@@ -376,41 +605,7 @@ impl Profile<'_> {
                 self.normalization,
             )?;
             layer += 1;
-            let mut residuals = Vec::new();
-            for &dilation in &self.dilations {
-                let stem = format!("decoder.layers.{layer}");
-                let bottleneck = out / c.compress;
-                residuals.push(CodecResidual {
-                    dilated: convolution(
-                        &mut roles,
-                        &format!("{stem}.block.1"),
-                        [bottleneck, out, c.residual_kernel_size],
-                        bottleneck,
-                        self.normalization,
-                    )?,
-                    pointwise: convolution(
-                        &mut roles,
-                        &format!("{stem}.block.3"),
-                        [out, bottleneck, 1],
-                        out,
-                        self.normalization,
-                    )?,
-                    shortcut: c
-                        .use_conv_shortcut
-                        .then(|| {
-                            convolution(
-                                &mut roles,
-                                &format!("{stem}.shortcut"),
-                                [out, out, 1],
-                                out,
-                                self.normalization,
-                            )
-                        })
-                        .transpose()?,
-                    dilation,
-                });
-                layer += 1;
-            }
+            let residuals = self.bind_residuals(&mut roles, "decoder.layers", &mut layer, out)?;
             upsample.push(CodecUpsample {
                 convolution: up,
                 stride,
@@ -429,11 +624,7 @@ impl Profile<'_> {
             c.audio_channels,
             self.normalization,
         )?;
-        if let Some(key) = roles.source.keys().find(|key| !self.unused(key)) {
-            anyhow::bail!(
-                "unexpected EnCodec decoder tensor {key:?}; restore the original checkpoint normalization layout"
-            );
-        }
+        self.verify_roles(&roles, "encoder.", "decoder")?;
         Ok(EncodecDecoder {
             codebooks,
             input,
@@ -445,10 +636,20 @@ impl Profile<'_> {
         })
     }
 
-    fn unused(&self, name: &str) -> bool {
-        if name.starts_with("encoder.") {
-            return true;
+    fn verify_roles(&self, roles: &Roles<'_>, unused_prefix: &str, component: &str) -> Result<()> {
+        if let Some(key) = roles
+            .source
+            .keys()
+            .find(|key| !key.starts_with(unused_prefix) && !self.unused_quantizer_role(key))
+        {
+            anyhow::bail!(
+                "unexpected EnCodec {component} tensor {key:?}; restore the original checkpoint normalization layout"
+            );
         }
+        Ok(())
+    }
+
+    fn unused_quantizer_role(&self, name: &str) -> bool {
         let Some((index, role)) = name
             .strip_prefix("quantizer.layers.")
             .and_then(|s| s.split_once(".codebook."))
@@ -460,7 +661,7 @@ impl Profile<'_> {
         };
         index < self.stored_codebooks
             && (matches!(role, "inited" | "cluster_size" | "embed_avg")
-                || (index >= self.codebooks && role == "embed"))
+                || (index >= self.codebooks.get() && role == "embed"))
     }
 }
 

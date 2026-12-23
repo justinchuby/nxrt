@@ -1,5 +1,7 @@
 //! Per-chunk residual codebook decode and SEANet synthesis.
 
+mod encoder;
+
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, OpBuilder, Parameter, Value},
@@ -7,6 +9,7 @@ use crate::{
     models::absolute_seq2seq::{dimension, unsqueeze},
     nn::read_parameter,
 };
+pub use encoder::{CodecDownsample, EncodecEncoder};
 use nxrt_ir::{Attribute, DataType, Graph};
 
 const FLOAT: DataType = DataType::Float32;
@@ -161,13 +164,7 @@ impl EncodecDecoder {
         let (x, mut channels) =
             self.input
                 .forward(&mut op, &x, width, 1, self.convolution_policy)?;
-        let initial = op.transpose(&x, &[2, 0, 1])?;
-        let mut x = initial.clone();
-        for (i, layer) in self.recurrent.iter().enumerate() {
-            x = op.with_scope(format!("lstm/{i}"), |op| layer.forward(op, &x, channels))?;
-        }
-        let x = op.add(&x, &initial)?;
-        let mut x = op.transpose(&x, &[1, 2, 0])?;
+        let mut x = recurrent_stack(&mut op, &x, channels, &self.recurrent)?;
         for (i, stage) in self.upsample.iter().enumerate() {
             (x, channels) = op.with_scope(format!("upsample/{i}"), |op| {
                 stage.forward(op, &x, channels, self.convolution_policy)
@@ -255,25 +252,54 @@ impl CodecConvolution {
         dilation: usize,
         policy: CodecConvolutionPolicy,
     ) -> Result<(Value, usize)> {
+        self.strided(op, x, channels, dilation, 1, policy)
+    }
+
+    fn strided(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: &Value,
+        channels: usize,
+        dilation: usize,
+        stride: usize,
+        policy: CodecConvolutionPolicy,
+    ) -> Result<(Value, usize)> {
         let (weight, bias, out, kernel) = self.weights(op, false, channels)?;
         let total = (kernel - 1)
             .checked_mul(dilation)
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_sub(stride))
             .filter(|&n| {
-                dilation > 0
+                dilation > 0 && stride > 0 && i64::try_from(stride).is_ok()
                     && i64::try_from(dilation).is_ok()
-                    && n.checked_add(1).is_some_and(|v| i64::try_from(v).is_ok())
+                    && n.checked_add(stride).is_some_and(|v| i64::try_from(v).is_ok())
             })
             .ok_or_else(|| {
-                invalid("convolution effective kernel exceeds Int64 or has zero dilation")
+                invalid("convolution effective kernel must fit Int64 and cover positive stride and dilation")
             })? as i64;
         let right = match policy.alignment {
             CodecAlignment::Causal => 0,
             CodecAlignment::Centered => total / 2,
         };
         let left = total - right;
-        let (x, pads) = match policy.padding {
-            CodecPadding::Reflect if total > 0 => (reflect_pad(op, x, left, right)?, [0, 0]),
-            _ => (x.clone(), [left, right]),
+        let (x, pads) = if stride > 1 {
+            let length = dimension(op, x, 2)?;
+            let stride = stride as i64;
+            let remainder = op.onnx("Mod", &[(&length).into(), Input::I64(stride)], &[])?;
+            let gap = op.onnx("Sub", &[Input::I64(stride), (&remainder).into()], &[])?;
+            let extra = op.onnx("Mod", &[(&gap).into(), Input::I64(stride)], &[])?;
+            (
+                pad_chunk(op, x, &length, left, right, Some(&extra), policy.padding)?,
+                [0, 0],
+            )
+        } else if matches!(policy.padding, CodecPadding::Reflect) && total > 0 {
+            let length = dimension(op, x, 2)?;
+            (
+                pad_chunk(op, x, &length, left, right, None, policy.padding)?,
+                [0, 0],
+            )
+        } else {
+            (x.clone(), [left, right])
         };
         let y = conv(
             op,
@@ -281,7 +307,7 @@ impl CodecConvolution {
             &weight,
             Some(&bias),
             ConvGeometry {
-                strides: &[1],
+                strides: &[stride as i64],
                 dilations: &[dilation as i64],
                 pads_begin: &pads[..1],
                 pads_end: &pads[1..],
@@ -292,15 +318,41 @@ impl CodecConvolution {
     }
 }
 
-fn reflect_pad(op: &mut OpBuilder<'_>, x: &Value, left: i64, right: i64) -> Result<Value> {
-    let length = dimension(op, x, 2)?;
-    // The source extends short chunks on the right so reflect is defined,
-    // then removes the temporary extension before the convolution.
-    let needed = op.onnx(
-        "Sub",
-        &[Input::I64(left.max(right) + 1), (&length).into()],
+fn pad_chunk(
+    op: &mut OpBuilder<'_>,
+    x: &Value,
+    length: &Value,
+    left: i64,
+    right: i64,
+    trailing: Option<&Value>,
+    padding: CodecPadding,
+) -> Result<Value> {
+    let right = op.onnx(
+        "Add",
+        &[
+            Input::I64(right),
+            trailing.map_or(Input::I64(0), Input::Value),
+        ],
         &[],
     )?;
+    let right_axis = unsqueeze(op, &right, &[0])?;
+    let pads = op.onnx(
+        "Concat",
+        &[Input::Ints(&[left]), (&right_axis).into()],
+        &[("axis", Attribute::Int(0))],
+    )?;
+    if matches!(padding, CodecPadding::Constant) {
+        return op.onnx(
+            "Pad",
+            &[x.into(), (&pads).into(), Input::Missing, Input::Ints(&[2])],
+            &[],
+        );
+    }
+    // The source extends short chunks on the right so reflect is defined,
+    // then removes the temporary extension before the convolution.
+    let largest = op.onnx("Max", &[Input::I64(left), (&right).into()], &[])?;
+    let extent = op.onnx("Add", &[(&largest).into(), Input::I64(1)], &[])?;
+    let needed = op.sub(&extent, length)?;
     let extra = op.onnx("Max", &[(&needed).into(), Input::I64(0)], &[])?;
     let extra = unsqueeze(op, &extra, &[0])?;
     let extra_pads = op.onnx(
@@ -322,13 +374,14 @@ fn reflect_pad(op: &mut OpBuilder<'_>, x: &Value, left: i64, right: i64) -> Resu
         "Pad",
         &[
             (&padded).into(),
-            Input::Ints(&[left, right]),
+            (&pads).into(),
             Input::Missing,
             Input::Ints(&[2]),
         ],
         &[("mode", Attribute::String(b"reflect".to_vec()))],
     )?;
-    let end = op.onnx("Add", &[(&length).into(), Input::I64(left + right)], &[])?;
+    let end = op.onnx("Add", &[length.into(), Input::I64(left)], &[])?;
+    let end = op.add(&end, &right)?;
     let end = unsqueeze(op, &end, &[0])?;
     op.onnx(
         "Slice",
@@ -340,6 +393,21 @@ fn reflect_pad(op: &mut OpBuilder<'_>, x: &Value, left: i64, right: i64) -> Resu
         ],
         &[],
     )
+}
+
+fn recurrent_stack(
+    op: &mut OpBuilder<'_>,
+    frames: &Value,
+    channels: usize,
+    layers: &[CodecLstm],
+) -> Result<Value> {
+    let initial = op.transpose(frames, &[2, 0, 1])?;
+    let mut x = initial.clone();
+    for (i, layer) in layers.iter().enumerate() {
+        x = op.with_scope(format!("lstm/{i}"), |op| layer.forward(op, &x, channels))?;
+    }
+    let x = op.add(&x, &initial)?;
+    op.transpose(&x, &[1, 2, 0])
 }
 
 impl CodecLstm {
@@ -447,29 +515,38 @@ impl CodecUpsample {
             }
         }
         for block in &self.residuals {
-            let hidden = op.unary("Elu", &x)?;
-            let (hidden, bottleneck) =
-                block
-                    .dilated
-                    .forward(op, &hidden, out, block.dilation, policy)?;
-            let hidden = op.unary("Elu", &hidden)?;
-            let (hidden, width) = block
-                .pointwise
-                .forward(op, &hidden, bottleneck, 1, policy)?;
-            if width != out {
-                return Err(invalid(
-                    "residual pointwise convolution must restore the stage width",
-                ));
-            }
-            if let Some(shortcut) = &block.shortcut {
-                let (residual, width) = shortcut.forward(op, &x, out, 1, policy)?;
-                if width != out {
-                    return Err(invalid("learned shortcut must preserve stage width"));
-                }
-                x = residual;
-            }
-            x = op.add(&x, &hidden)?;
+            x = block.forward(op, x, out, policy)?;
         }
         Ok((x, out))
+    }
+}
+
+impl CodecResidual {
+    fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        mut x: Value,
+        channels: usize,
+        policy: CodecConvolutionPolicy,
+    ) -> Result<Value> {
+        let hidden = op.unary("Elu", &x)?;
+        let (hidden, bottleneck) =
+            self.dilated
+                .forward(op, &hidden, channels, self.dilation, policy)?;
+        let hidden = op.unary("Elu", &hidden)?;
+        let (hidden, width) = self.pointwise.forward(op, &hidden, bottleneck, 1, policy)?;
+        if width != channels {
+            return Err(invalid(
+                "residual pointwise convolution must restore the stage width",
+            ));
+        }
+        if let Some(shortcut) = &self.shortcut {
+            let (residual, width) = shortcut.forward(op, &x, channels, 1, policy)?;
+            if width != channels {
+                return Err(invalid("learned shortcut must preserve stage width"));
+            }
+            x = residual;
+        }
+        op.add(&x, &hidden)
     }
 }
