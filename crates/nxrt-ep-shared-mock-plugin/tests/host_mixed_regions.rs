@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use nxrt_ep_api::abi::{HostPluginPlacement, LegacyOrtEp, NativePluginSpec, is_plugin_fused_node};
+use nxrt_ep_api::abi::{LegacyOrtEp, NativePluginSpec, PluginPlacement, is_plugin_fused_node};
 use nxrt_ep_api::{EpConfig, EpId, SourceRegionClaim};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::graph_rewrite::{OptimizerError, PassContext};
@@ -47,7 +47,7 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
         "nxrt_shared_mock_ep",
         "cpu",
         Default::default(),
-        HostPluginPlacement::Exclusive,
+        PluginPlacement::Exclusive,
     )?;
     let plugin = Arc::new(PluginExecutionProvider::new(spec, cpu.clone())?);
     let mut graph = Graph::new();
@@ -310,7 +310,7 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
         "nxrt_shared_mock_ep",
         "cpu",
         Default::default(),
-        HostPluginPlacement::AllowCpuFallback,
+        PluginPlacement::AllowCpuFallback,
     )?;
     let plugin = Arc::new(PluginExecutionProvider::new(
         spec,
@@ -361,7 +361,7 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
         "nxrt_shared_mock_ep",
         "cpu",
         Default::default(),
-        HostPluginPlacement::AllowCpuFallback,
+        PluginPlacement::AllowCpuFallback,
     )?;
     let provider = Arc::new(PluginExecutionProvider::new(
         spec,

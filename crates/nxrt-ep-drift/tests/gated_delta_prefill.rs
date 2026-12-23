@@ -70,7 +70,7 @@ fn benchmark() -> anyhow::Result<()> {
             "ml_drift",
             "metal",
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?);

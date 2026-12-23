@@ -638,7 +638,7 @@ fn mlx_staged_kv_tail_through_native() {
                     "mlx_staged_tail_fixture",
                     "mlx",
                     Default::default(),
-                    crate::plugin_interop::HostPluginPlacement::Exclusive,
+                    crate::plugin_interop::PluginPlacement::Exclusive,
                 )
                 .unwrap(),
                 cpu.clone(),

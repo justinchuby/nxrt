@@ -429,7 +429,7 @@ fn funded_mlx_compiled_quantized_projection_uses_current_runtime_weights() {
                     "mlx_runtime_quant",
                     "mlx",
                     Default::default(),
-                    crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+                    crate::plugin_interop::PluginPlacement::AllowCpuFallback,
                 )
                 .unwrap(),
                 cpu.clone(),
@@ -635,7 +635,7 @@ fn mlx_compiled_retraces_release_each_step_while_plan_remains_live() {
             "mlx_retirement",
             "mlx",
             Default::default(),
-            crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+            crate::plugin_interop::PluginPlacement::AllowCpuFallback,
         )
         .unwrap(),
         cpu.clone(),
@@ -842,7 +842,7 @@ fn check_mlx_immutable_source_import(compiled: bool) {
             "mlx_retirement",
             "mlx",
             Default::default(),
-            crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+            crate::plugin_interop::PluginPlacement::AllowCpuFallback,
         )
         .unwrap(),
         cpu.clone(),
@@ -1097,7 +1097,7 @@ fn mlx_eager_f64_certified_source_keeps_cpu_dtype_and_original_funding() {
             "mlx_retirement",
             "mlx",
             Default::default(),
-            crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+            crate::plugin_interop::PluginPlacement::AllowCpuFallback,
         )
         .unwrap(),
         cpu.clone(),
@@ -1327,7 +1327,7 @@ fn mlx_shared_initializer_reuses_scope_without_crossing_funding_domains() {
             "mlx_shared_a",
             "mlx",
             Default::default(),
-            crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+            crate::plugin_interop::PluginPlacement::AllowCpuFallback,
         )
         .unwrap(),
         cpu_a.clone(),
@@ -1340,7 +1340,7 @@ fn mlx_shared_initializer_reuses_scope_without_crossing_funding_domains() {
             "mlx_shared_b",
             "mlx",
             Default::default(),
-            crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+            crate::plugin_interop::PluginPlacement::AllowCpuFallback,
         )
         .unwrap(),
         cpu_b.clone(),
@@ -1549,7 +1549,7 @@ fn mlx_fixed_mapped_initializer_import_retains_original_owner_across_retraces() 
             "mlx_fixed_source_owner",
             "mlx",
             Default::default(),
-            crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+            crate::plugin_interop::PluginPlacement::AllowCpuFallback,
         )
         .unwrap(),
         cpu.clone(),

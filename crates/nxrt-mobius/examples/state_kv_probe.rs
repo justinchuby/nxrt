@@ -5,7 +5,7 @@ mod handoff;
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_session::{
     DevicePreference, InferenceSession, PluginExecutionProvider, Tensor,
-    plugin_interop::{HostPluginPlacement, NativePluginSpec, is_plugin_fused_node},
+    plugin_interop::{NativePluginSpec, PluginPlacement, is_plugin_fused_node},
 };
 use std::{error::Error, path::PathBuf, sync::Arc, time::Instant};
 
@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "ml_drift",
             "metal",
             Default::default(),
-            HostPluginPlacement::Exclusive,
+            PluginPlacement::Exclusive,
         )?;
         b.execution_provider(Arc::new(PluginExecutionProvider::new(
             spec,

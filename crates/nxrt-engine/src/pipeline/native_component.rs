@@ -2058,7 +2058,7 @@ fn load_native_component(
     );
     if let NativeDecodeDevice::TrustedDevicePlugin(plugin) = device {
         anyhow::ensure!(
-            !plugin.spec().profile().uses_symbolic_geometry(),
+            !plugin.spec().contract().uses_symbolic_geometry(),
             "trusted Device workflow component '{component}' requires Strict Device with Static geometry; use symbolic geometry only for an authored buffered decoder"
         );
     }

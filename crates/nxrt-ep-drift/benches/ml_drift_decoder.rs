@@ -190,9 +190,9 @@ fn run_stage(
                 device_label,
                 Default::default(),
                 if require_full_ep {
-                    nxrt_session::plugin_interop::HostPluginPlacement::Exclusive
+                    nxrt_session::plugin_interop::PluginPlacement::Exclusive
                 } else {
-                    nxrt_session::plugin_interop::HostPluginPlacement::AllowCpuFallback
+                    nxrt_session::plugin_interop::PluginPlacement::AllowCpuFallback
                 },
             )?,
             host,

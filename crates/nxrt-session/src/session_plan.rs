@@ -3,8 +3,8 @@ use crate::executor::{
 };
 use crate::hetero::HeterogeneousExecutor;
 use crate::{
-    DeviceBindingOutputs, DeviceGraphCaptureResult, DeviceIoBinding, HostTensorRef, Result,
-    SessionError, SessionOutput, Tensor,
+    CacheStats, ControlFlowStats, DeviceBindingOutputs, DeviceGraphCaptureResult, DeviceIoBinding,
+    HostTensorRef, Result, SessionError, SessionOutput, Tensor,
 };
 
 pub(crate) enum SessionPlan {
@@ -92,11 +92,61 @@ impl SessionPlan {
         }
     }
 
-    pub(crate) fn set_trace_context(&mut self, trace: nxrt_tracer::TraceContext) {
-        if let Self::Mixed { execution, .. } = self {
-            execution.set_trace_context(trace.clone());
+    // A selected executor contributes exactly one Native region. Mixed
+    // plans contribute their real executors, excluding the empty coordinator.
+    // Opaque dispatches have private caches and no Native kernel counters.
+    fn native_regions(&self) -> impl Iterator<Item = &Executor> {
+        let (one, many) = match self {
+            Self::Selected(exec) => (Some(exec), None),
+            Self::Mixed { execution, .. } => (None, Some(execution)),
+        };
+        one.into_iter()
+            .chain(many.into_iter().flat_map(|plan| plan.native_regions()))
+    }
+
+    pub(crate) fn native_regions_mut(&mut self) -> impl Iterator<Item = &mut Executor> {
+        let (one, many) = match self {
+            Self::Selected(exec) => (Some(exec), None),
+            Self::Mixed { execution, .. } => (None, Some(execution)),
+        };
+        one.into_iter()
+            .chain(many.into_iter().flat_map(|plan| plan.native_regions_mut()))
+    }
+
+    pub(crate) fn warmup(&mut self) -> Result<()> {
+        for region in self.native_regions_mut() {
+            region.warmup()?;
         }
-        self.core_mut().set_trace_context(trace);
+        Ok(())
+    }
+
+    pub(crate) fn cache_stats(&self) -> CacheStats {
+        let mut total = CacheStats::default();
+        for region in self.native_regions() {
+            let stats = region.cache_stats();
+            total.entries += stats.entries;
+            total.hits += stats.hits;
+            total.misses += stats.misses;
+            total.prebind_hits += stats.prebind_hits;
+            total.evictions += stats.evictions;
+        }
+        total
+    }
+
+    pub(crate) fn control_flow_stats(&self) -> ControlFlowStats {
+        let mut total = ControlFlowStats::default();
+        for region in self.native_regions() {
+            let stats = region.control_flow_stats();
+            total.subgraph_builds += stats.subgraph_builds;
+            total.subgraph_runs += stats.subgraph_runs;
+        }
+        total
+    }
+
+    pub(crate) fn set_trace_context(&mut self, trace: nxrt_tracer::TraceContext) {
+        for region in self.native_regions_mut() {
+            region.set_trace_context(trace.clone());
+        }
     }
 
     pub(crate) fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {

@@ -581,10 +581,24 @@ impl PluginDeviceStream {
     /// Explicit synchronous readback of a completed allocation from this
     /// runtime. It is not part of dispatch or completion.
     pub fn readback(&self, tensor: &PluginDeviceTensor) -> Result<Vec<u8>> {
-        self.readback_value(&tensor.0)
+        self.with_readback(tensor, <[u8]>::to_vec)
     }
 
-    fn readback_value(&self, value: &HostOrtValue) -> Result<Vec<u8>> {
+    /// Borrow the completed Host staging range directly for the duration of
+    /// `consume`. A failed or pending transfer never exposes its destination.
+    pub fn with_readback<T>(
+        &self,
+        tensor: &PluginDeviceTensor,
+        consume: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T> {
+        self.readback_value(&tensor.0, consume)
+    }
+
+    fn readback_value<T>(
+        &self,
+        value: &HostOrtValue,
+        consume: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T> {
         let runtime = &self.stream.runtime;
         let boundary = runtime.device.as_ref().expect("Device stream");
         let reservation =
@@ -615,9 +629,13 @@ impl PluginDeviceStream {
         let HostOrtValueStorage::Staging(bytes) = host.storage else {
             unreachable!("explicit Host staging");
         };
+        drop(transfer);
+        drop(reservation);
         // SAFETY: the Native Device copy without a stream completes before
         // returning; HostStaging owns this initialized range.
-        Ok(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec())
+        Ok(consume(unsafe {
+            std::slice::from_raw_parts(bytes.ptr(), bytes.len())
+        }))
     }
 }
 
@@ -910,6 +928,17 @@ impl FixedDeviceSequence {
     /// Read an owned snapshot of one output after a successful run. No
     /// reference to the writable backing escapes the sequence.
     pub fn readback(&self, call: usize, output: usize) -> Result<Vec<u8>> {
+        self.with_readback(call, output, <[u8]>::to_vec)
+    }
+
+    /// Borrow a Host snapshot after completion. Only the transfer destination
+    /// is visible to the callback. The writable Device allocation stays private.
+    pub fn with_readback<T>(
+        &self,
+        call: usize,
+        output: usize,
+        consume: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T> {
         if !self.completed {
             return Err(kernel_error(
                 "fixed Device sequence has no successfully fenced outputs; complete a run before reading it",
@@ -925,7 +954,7 @@ impl FixedDeviceSequence {
                     "fixed Device sequence has no output {output} for call {call}; select a prepared call and its bound output slot"
                 ))
             })?;
-        self.stream.readback_value(value)
+        self.stream.readback_value(value, consume)
     }
 }
 

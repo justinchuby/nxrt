@@ -318,7 +318,7 @@ fn strict_metal(
             "ml_drift",
             "metal",
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         cpu,
     )?))
@@ -10100,7 +10100,7 @@ fn gguf_local_mul_mat_declined_metal() -> anyhow::Result<()> {
             "ml_drift",
             "metal",
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+            nxrt_session::plugin_interop::PluginPlacement::AllowCpuFallback,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?;

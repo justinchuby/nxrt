@@ -1,7 +1,5 @@
 use nxrt_ep_cpu::CpuExecutionProvider;
-use nxrt_ir::{
-    Attribute, DataType, Dim, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
-};
+use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
 use nxrt_loader::{Model, WeightStore, encode_model_proto};
 use nxrt_session::{InferenceSession, PluginExecutionProvider, Tensor};
 use prost::Message as _;
@@ -587,7 +585,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "webgpu",
             "webgpu",
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?;

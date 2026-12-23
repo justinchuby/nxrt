@@ -1464,7 +1464,7 @@ fn whole_graph_control_flow_executes_through_native_plugin_session() {
             "nxrt_shared_mock_ep",
             "cpu",
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+            nxrt_session::plugin_interop::PluginPlacement::AllowCpuFallback,
         )
         .unwrap(),
         std::sync::Arc::new(

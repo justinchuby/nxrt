@@ -171,16 +171,28 @@ partially executed request.
 
 ## Ownership and transfer semantics
 
-Each raw numeric boundary value has one authoritative provider-owned `DeviceBuffer`.
-Destination realizations are allocated through the destination EP and its
-existing governor, only for planned cross-provider edges, and released by that
-owner after the last consuming partition.
+Whole and mixed plans use the same input-name indexing, dense-layout checks,
+dimension checks and duplicate detection. A mixed run validates the full
+tensor boundary before opening an automatic Device stream or running a region.
+Only argument positions survive in reusable scratch. Each call resolves the
+current tensors again, including any input returned directly as an output.
 
-- H2D and D2D use `copy_async`, then `wait_fence` before the consumer.
-- D2H is the documented synchronous edge:
-  `copy_to_host` writes directly into a governed CPU `DeviceBuffer`.
-- There is no intermediate host `Vec` and no whole-session synchronization.
-- Realizations are deduplicated by `(value, destination EP)`.
+Once the regions are ordered, preparation resolves each input to the
+caller's current input, a resident value, or a planned transfer. Only the
+first consumer on a destination requests a copy. A shared Host edge keeps
+the producer's allocation and owner.
+
+Each invocation stores values by source value and owning EP. The plan
+records the last consumer of each realization independently. When a region
+completes, the owner can release a source even if a copy still has readers.
+Graph outputs and their Host mirrors stay live through publication.
+
+- Native numeric boundaries use provider-owned `DeviceBuffer` storage.
+  H2D and D2D copies wait on a fence before use. D2H copies write into
+  the destination Host buffer.
+- Compiled Device ports use opaque plugin tensors. A Host consumer needs a
+  completed readback. Publication can reuse this Host copy.
+- Managed strings stay in Host tensors and never use raw byte transfers.
 - Adjacent Device regions may run as a pair with one bridge fence if both
   compiled calls certify the exact stream. The second call must not need
   early staging, and no Device input of the first may need to be reclaimed
@@ -196,7 +208,10 @@ owner after the last consuming partition.
   EP's storage.
 
 `InferenceSession::heterogeneous_placement_report()` exposes assigned node
-counts by EP and planned cross-provider transfer counts.
+counts by EP and planned cross-provider transfer counts. Session warmup,
+trace configuration and intermediate release policy reach each Native
+executor in the plan. Cache and control-flow counters sum those executors.
+They exclude the private caches of opaque Device dispatches.
 
 ## Correctness invariants
 

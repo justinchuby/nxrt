@@ -337,7 +337,7 @@ fn drift_provider() -> Option<Arc<dyn nxrt_ep_api::ExecutionProvider>> {
                 "ml_drift",
                 "metal",
                 Default::default(),
-                nxrt_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+                nxrt_session::plugin_interop::PluginPlacement::AllowCpuFallback,
             )
             .unwrap(),
             cpu,

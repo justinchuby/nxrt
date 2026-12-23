@@ -331,6 +331,10 @@ head-interleaved Q/K/V rows, separate Q and V biases, and query-side attention
 scaling. The original Q/K/V matrix remains mapped without repacking.
 Talking-head projections are not supported.
 
+`BertGenerationEncoder` SafeTensors are supported for bidirectional features.
+The encoder uses sequence-order learned positions and has no token-type input.
+`BertGenerationDecoder` and paired encoder-decoder checkpoints are not supported.
+
 XLM-RoBERTa-XL and RoBERTa-PreLayerNorm normalize before attention and
 feed-forward branches and after the last encoder layer. RoBERTa-PreLayerNorm
 also preserves its original embedding LayerNorm.
