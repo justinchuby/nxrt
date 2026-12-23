@@ -20,6 +20,7 @@ pub mod eagle3;
 pub mod embedding;
 pub mod encodec;
 pub mod encoder;
+pub mod feature_transformer;
 mod fixed_attention;
 pub mod grid_rotary_vision;
 pub mod grouped_bottleneck_vision;
@@ -36,6 +37,7 @@ pub mod sigmoid_vision_classifier;
 pub mod spatial_conv;
 pub mod spatial_fold_projection;
 pub mod spatial_reduction_vision;
+pub mod spectrogram_patches;
 pub mod squeeze_excited_mbconv;
 
 pub mod decoder;

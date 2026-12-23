@@ -650,6 +650,16 @@ column, channel order and returns `projected_features` as
 dtype. The vision tower, image-token splicing, and text decoder are not
 part of this component.
 
+## Audio spectrogram transformer
+
+`import_ast_checkpoint` imports AST features or raw audio classification
+logits from original SafeTensors. Pass preprocessed `input_values`
+`[batch, frames, mel_bins]` at the checkpoint's fixed spectrogram geometry.
+When requested, `attention_mask` has shape `[batch, patches + 2]`, including
+the CLS and distillation tokens, with one/zero key visibility. The feature
+graph returns the full sequence and pooled prefix features. Preprocessing
+and class selection are external.
+
 ## Audio codecs
 
 `import_dac_decoder_checkpoint` imports the DAC waveform decoder from dense
