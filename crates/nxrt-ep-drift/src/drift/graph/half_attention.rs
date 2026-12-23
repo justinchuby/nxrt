@@ -44,13 +44,15 @@ pub(super) fn admits(g: &Graph, node: &Node) -> bool {
 }
 
 // Short queries leave only a handful of SIMD groups busy. Partition
-// long key axes until each group has at least 32 positions or the grid
-// already supplies 2048 groups. Cap scratch at 2048 * (256 + 2) floats.
-fn key_splits(rows: i32, keys: i32, vd: i32) -> i32 {
+// long key axes more finely for causal appends: groups must mask the
+// capacity gap and enforce the per-query end of the new block. Keep the
+// same scratch bound of 2048 * (256 + 2) floats across both paths.
+fn key_splits(rows: i32, keys: i32, vd: i32, causal_append: bool) -> i32 {
     if keys < 256 || vd > 256 {
         return 1;
     }
-    (2048 / rows).clamp(1, 128).min(keys / 32)
+    let (min_keys, max_groups) = if causal_append { (16, 256) } else { (32, 128) };
+    (2048 / rows).clamp(1, max_groups).min(keys / min_keys)
 }
 
 pub(super) fn emit(
@@ -256,7 +258,7 @@ pub(super) fn emit(
         _ => return Err(fail()),
     };
     let splits = if parallel && (flags & 1 == 0 || history_len > 0) && window <= 0 {
-        key_splits(rows, history_len + keys, vd)
+        key_splits(rows, history_len + keys, vd, flags & 1 != 0)
     } else {
         1
     };
@@ -452,14 +454,17 @@ mod tests {
 
     #[test]
     fn split_keys_bound_work_and_scratch() {
-        assert_eq!(key_splits(16, 4096, 256), 128);
-        assert_eq!(key_splits(16, 255, 256), 1);
-        assert_eq!(key_splits(16, 4096, 257), 1);
-        assert_eq!(key_splits(2048, 4096, 256), 1);
-        for rows in [1, 7, 128, 512, 1025, 2048] {
-            for keys in [256, 257, 513, 4096, 24576] {
-                let chunks = key_splits(rows, keys, 128);
-                assert!(rows * chunks <= 2048 && keys / chunks >= 32);
+        assert_eq!(key_splits(8, 4096, 256, false), 128);
+        assert_eq!(key_splits(8, 4096, 256, true), 256);
+        for (causal, minimum) in [(true, 16), (false, 32)] {
+            assert_eq!(key_splits(16, 255, 256, causal), 1);
+            assert_eq!(key_splits(16, 4096, 257, causal), 1);
+            assert_eq!(key_splits(2048, 4096, 256, causal), 1);
+            for rows in [1, 7, 16, 128, 512, 1025, 2048] {
+                for keys in [256, 257, 513, 4096, 24576] {
+                    let chunks = key_splits(rows, keys, 128, causal);
+                    assert!(rows * chunks <= 2048 && keys / chunks >= minimum);
+                }
             }
         }
     }
