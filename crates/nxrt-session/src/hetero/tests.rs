@@ -1789,6 +1789,10 @@ fn automatic_file_cpu_preserves_portable_random_state() {
         session.run(&[("x", &input)]).unwrap()
     };
     let initial = capture(&mut adopted);
+    assert!(!has_stateless_inventory(adopted.exec.single_mut().unwrap()));
+    assert!(!has_stateless_inventory(
+        ordinary.exec.single_mut().unwrap()
+    ));
     assert_eq!(initial, capture(&mut ordinary));
     assert_byte_identical(&run(&mut adopted, 2), &run(&mut ordinary, 2));
     let advanced = capture(&mut ordinary);
@@ -2291,6 +2295,7 @@ fn selected_linked_cpu_random_streams_belong_to_one_executor() {
             .values()
             .all(Node::requires_runtime_artifact)
     );
+    assert!(!has_stateless_inventory(first.exec.single_mut().unwrap()));
     let error = first
         .visit_initial_node_execution_states(|_, _| {
             panic!("a freshly compiled private stream has no portable inventory")
@@ -10940,13 +10945,25 @@ fn mixed_lane_reclaims_direct_outputs_only_after_readback() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn mixed_device_plan_routes_only_terminal_host_writers() {
+    check_terminal_host_writers("ordered");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn budgeted_mixed_device_plan_routes_only_terminal_host_writers() {
+    check_terminal_host_writers("dynamic");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_terminal_host_writers(profile: &str) {
     use crate::ExternalTensorBinding;
     use nxrt_memory_api::Tier;
+    let label = format!("bound-regions-{profile}");
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
-        "bound-regions",
+        &label,
         "plugin_ordered_regions.c",
     );
-    let (mut session, ledger, stats) = deferred_region_session(path, "ordered", false);
+    let (mut session, ledger, stats) = deferred_region_session(path, profile, false);
     let a = Tensor::from_f32(&[1], &[4.]).unwrap();
     let idx = Tensor::from_i64(&[1], &[0]).unwrap();
     let x = Tensor::from_f32(&[1], &[2.]).unwrap();
@@ -11087,13 +11104,25 @@ fn mixed_lane_reuses_fenced_scratch_and_rechecks_each_request() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn ordered_device_fence_follows_independent_cpu_and_precedes_dependent_cpu() {
+    check_device_fence("ordered");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn budgeted_device_fence_follows_independent_cpu_and_precedes_dependent_cpu() {
+    check_device_fence("dynamic");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_device_fence(profile: &str) {
     use nxrt_memory_api::Tier;
+    let label = format!("ordered-regions-{profile}");
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
-        "ordered-regions",
+        &label,
         "plugin_ordered_regions.c",
     );
     let address = crate::plugin_provider::domain_tests::readback_address(&path);
-    let (mut session, ledger, stats) = deferred_region_session(path, "ordered", true);
+    let (mut session, ledger, stats) = deferred_region_session(path, profile, true);
     let routes = session.exec.routing().unwrap();
     let native_ids: Vec<_> = routes
         .partitions
@@ -11123,7 +11152,8 @@ fn ordered_device_fence_follows_independent_cpu_and_precedes_dependent_cpu() {
         })
     };
     assert_eq!(run(2., 0).unwrap(), [7., 3., 4.]);
-    assert_eq!(ledger.used(Tier::Device), 8);
+    let live_bytes = if profile == "dynamic" { 16 } else { 8 };
+    assert_eq!(ledger.used(Tier::Device), live_bytes);
     let before = stats();
     assert_eq!(run(3., 0).unwrap(), [8., 4., 4.]);
     assert_eq!(stats()[0], before[0]);
@@ -11140,13 +11170,15 @@ fn ordered_device_fence_follows_independent_cpu_and_precedes_dependent_cpu() {
     assert_eq!(run(8., 0).unwrap(), [13., 9., 4.]);
     // Both errors prove Gather ran before the failing fence. Nothing is
     // published and the unfenced buffers remain charged after teardown.
+    let before_failed_fence = stats();
     let error = run(-2., 1).unwrap_err().to_string();
     assert!(
         error.contains("fixture replay fence failed") && error.contains("out of"),
         "{error}"
     );
+    assert_eq!(stats()[2], before_failed_fence[2], "no failed readback");
     let retained = ledger.used(Tier::Device);
-    assert!(retained >= 8);
+    assert!(retained >= live_bytes);
     assert!(run(1., 0).is_err());
     drop(lane);
     drop(session);
