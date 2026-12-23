@@ -185,8 +185,8 @@ impl HeterogeneousExecutor {
             }));
         }
         let returned = self.execute_bound_plan(
-            CoverInputs::Tensors(inputs),
-            &mut DeviceCoverLane::default(),
+            RegionInputs::Tensors(inputs),
+            &mut DeviceLane::default(),
             Some(&mut plan),
         )?;
         let mut outputs: DeviceBindingOutputs = (0..self.outputs.len()).map(|_| None).collect();
