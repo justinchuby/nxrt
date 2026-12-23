@@ -748,6 +748,12 @@ fn specialized_gguf_node(op: &Node) -> Option<(Node, u64)> {
 }
 
 impl ExecutionProvider for CpuExecutionProvider {
+    fn kv_row_compiler(
+        &self,
+    ) -> Option<&dyn nxrt_ep_api::state_region::StateCompiler<nxrt_ir::state::KvRowRegion>> {
+        self.standalone.then_some(self)
+    }
+
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }

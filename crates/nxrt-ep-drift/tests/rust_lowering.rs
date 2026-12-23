@@ -24,7 +24,7 @@ fn rejects_stale_region_backend() -> anyhow::Result<()> {
             "ml_drift",
             &device,
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?;

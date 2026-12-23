@@ -6,9 +6,11 @@ use std::collections::{HashMap, HashSet};
 mod plan;
 mod projection;
 mod recognize;
+mod rows;
 pub use plan::{Binding, KvPlan};
 pub use recognize::{KvFeedback, recognize_kv};
 use recognize::{concat, full_attention};
+pub use rows::{BoundKvRows, KvRowRegion};
 
 pub const DOMAIN: &str = "pkg.nxrt.state";
 pub const VERSION: u64 = 1;

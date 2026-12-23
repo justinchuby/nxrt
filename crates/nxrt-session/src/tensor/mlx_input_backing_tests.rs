@@ -204,7 +204,7 @@ fn check(compiled: bool) {
                 "registered_input_fixture",
                 "mlx",
                 Default::default(),
-                crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+                crate::plugin_interop::PluginPlacement::AllowCpuFallback,
             )
             .unwrap(),
             cpu.clone(),
@@ -397,7 +397,7 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
                 "mlx_scatter_fixture",
                 "metal",
                 Default::default(),
-                crate::plugin_interop::HostPluginPlacement::Exclusive,
+                crate::plugin_interop::PluginPlacement::Exclusive,
             )
             .unwrap(),
             cpu.clone(),
@@ -598,7 +598,7 @@ fn mlx_linear_tensor_scatter_publishes_only_the_aliased_interval() {
                 "mlx_tensor_scatter_fixture",
                 "metal",
                 Default::default(),
-                crate::plugin_interop::HostPluginPlacement::Exclusive,
+                crate::plugin_interop::PluginPlacement::Exclusive,
             )
             .unwrap(),
             cpu,
@@ -815,7 +815,7 @@ fn completion_gate(mode: u32, scoped: bool) {
                     "completion_gate_fixture",
                     "mlx",
                     Default::default(),
-                    crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+                    crate::plugin_interop::PluginPlacement::AllowCpuFallback,
                 )
                 .unwrap(),
                 cpu.clone(),

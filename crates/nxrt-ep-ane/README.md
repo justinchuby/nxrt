@@ -39,7 +39,7 @@ NXRT_ANE_PLUGIN="$PWD/target/release/libnxrt_ep_ane.dylib" \
 ```
 
 Register the dylib with `NativePluginSpec::host`, registration, provider and
-device label `ane`, and `HostPluginPlacement::Exclusive`. The
+device label `ane`, and `PluginPlacement::Exclusive`. The
 [Native session test](tests/transformer.rs) shows the full call sequence.
 The CPU provider supplies host resources and runs a separate reference session.
 The test requires exactly one fused plugin node. `NXRT_ANE_PLUGIN` is a test

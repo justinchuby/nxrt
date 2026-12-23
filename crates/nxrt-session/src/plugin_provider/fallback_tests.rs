@@ -154,7 +154,7 @@ impl ExecutionProvider for Fallback {
 }
 fn provider(
     cpu: Arc<Fallback>,
-    placement: crate::plugin_interop::HostPluginPlacement,
+    placement: crate::plugin_interop::PluginPlacement,
 ) -> PluginExecutionProvider {
     PluginExecutionProvider::new(
         crate::plugin_interop::NativePluginSpec::host(
@@ -241,7 +241,7 @@ fn fallback_graph_claim_preserves_original_boundary_and_executor_scope() {
     let cpu = Fallback::new(vec![id]);
     let wrapper = provider(
         cpu.clone(),
-        crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+        crate::plugin_interop::PluginPlacement::AllowCpuFallback,
     );
     assert_eq!(wrapper.claim_graph(&graph).unwrap(), [id]);
     assert!(matches!(
@@ -302,7 +302,7 @@ fn fallback_graph_claim_rejects_duplicates_missing_and_plugin_owned_nodes() {
     let cpu = Fallback::new(vec![id, id]);
     let wrapper = provider(
         cpu.clone(),
-        crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+        crate::plugin_interop::PluginPlacement::AllowCpuFallback,
     );
     assert!(
         wrapper
@@ -336,7 +336,7 @@ fn fallback_passes_run_once_on_each_side_of_plugin_partition() {
     let cpu = Fallback::new(vec![]);
     let wrapper = provider(
         cpu.clone(),
-        crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+        crate::plugin_interop::PluginPlacement::AllowCpuFallback,
     );
     assert!(wrapper.partition_preparation_passes().is_empty());
     let passes = wrapper.custom_passes();
@@ -349,7 +349,7 @@ fn fallback_passes_run_once_on_each_side_of_plugin_partition() {
         pass.run(&mut graph, &PassContext::new()).unwrap();
     }
     assert_eq!(*cpu.phases.lock().unwrap(), ["prepare", "compute"]);
-    let strict = provider(cpu, crate::plugin_interop::HostPluginPlacement::Exclusive);
+    let strict = provider(cpu, crate::plugin_interop::PluginPlacement::Exclusive);
     assert_eq!(
         strict
             .custom_passes()
@@ -366,7 +366,7 @@ fn strict_plugin_never_claims_or_compiles_fallback_graph_nodes() {
     let cpu = Fallback::new(vec![id]);
     let wrapper = provider(
         cpu.clone(),
-        crate::plugin_interop::HostPluginPlacement::Exclusive,
+        crate::plugin_interop::PluginPlacement::Exclusive,
     );
     assert!(wrapper.claim_graph(&graph).unwrap().is_empty());
     let node = graph.node(id);

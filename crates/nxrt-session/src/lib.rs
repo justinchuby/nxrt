@@ -97,13 +97,13 @@ pub mod plugin_interop {
     pub mod cuda;
     pub use crate::plugin_provider::{ExternalDeviceInvocation, StrictDeviceRegionOffer};
     pub use nxrt_ep_api::abi::{
-        CompletedDeviceDispatch, HostPluginPlacement, NativePluginProfile, NativePluginSpec,
-        PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceEnumeration,
-        PluginDeviceFactory, PluginDeviceGeometry, PluginDeviceInput, PluginDeviceOutput,
-        PluginDeviceStream, PluginDeviceTensor, PluginHardwareDevice, PluginOutputDisposition,
-        PreparedDeviceDispatch, PreparedDeviceInvocation, PreparedDeviceWarmup,
-        StrictDevicePluginSpec, is_plugin_fused_node, plugin_host_kv_tail_rows,
-        plugin_host_retained_kv_tail_rows, plugin_shape_graph, plugin_supports_host_alias,
+        CompletedDeviceDispatch, NativePluginSpec, PendingDeviceDispatch, PluginContract,
+        PluginDeviceAllocation, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+        PluginDeviceInput, PluginDeviceOutput, PluginDeviceStream, PluginDeviceTensor,
+        PluginHardwareDevice, PluginOutputDisposition, PluginPlacement, PreparedDeviceDispatch,
+        PreparedDeviceInvocation, PreparedDeviceWarmup, StrictDevicePluginSpec,
+        is_plugin_fused_node, plugin_host_kv_tail_rows, plugin_host_retained_kv_tail_rows,
+        plugin_shape_graph, plugin_supports_host_alias,
     };
     #[cfg(feature = "staged-kv-tail-test-probe")]
     pub use nxrt_ep_api::abi::{
@@ -177,6 +177,17 @@ mod error {
     pub enum SessionError {
         #[error(transparent)]
         StateConflict(#[from] crate::state::StateConflict),
+
+        #[error(
+            "state profile {profile} failed during {phase} on {provider}: {source}. Discard this attempt and check the provider and binding before retrying"
+        )]
+        StateProvider {
+            profile: &'static str,
+            phase: &'static str,
+            provider: String,
+            #[source]
+            source: nxrt_ep_api::EpError,
+        },
         #[error("Host cover alternative #{index}: {source}")]
         HostCoverAlternative {
             index: usize,
@@ -1705,7 +1716,6 @@ impl SessionBuilder {
                 plugin.library().ok(),
                 plugin.spec().registration(),
                 plugin.spec().device_type(),
-                plugin.spec().profile(),
             );
             let make_manifest_profile =
                 |target_path: &Path| -> Result<Option<(PathBuf, String, EpContextProfileEntry)>> {
@@ -2888,9 +2898,7 @@ impl InferenceSession {
                 )?
             };
             if let Some(span) = span.as_mut() {
-                span.set_args(
-                    Args::new().with("cache_entries", exec.core().cache_stats().entries as u64),
-                );
+                span.set_args(Args::new().with("cache_entries", exec.cache_stats().entries as u64));
             }
             exec
         };
@@ -3745,7 +3753,9 @@ impl InferenceSession {
     /// never capture -- a prompt-phase vision encoder is the motivating case,
     /// where holding all 2545 intermediates at once cost ~20x the live set.
     pub fn set_release_dead_values(&mut self, enabled: bool) {
-        self.exec.core_mut().set_release_dead_values(enabled);
+        for region in self.exec.native_regions_mut() {
+            region.set_release_dead_values(enabled);
+        }
     }
 
     pub fn set_weight_residency_budget(&self, budget_bytes: u64) -> Result<Option<u64>> {
@@ -3805,13 +3815,13 @@ impl InferenceSession {
 
     /// Kernel-cache statistics; useful to observe warmup/run reuse.
     pub fn cache_stats(&self) -> CacheStats {
-        self.exec.core().cache_stats()
+        self.exec.cache_stats()
     }
 
     /// Control-flow subgraph build/run statistics. A Loop or Scan body with a
     /// stable input-shape signature should build once and run many times.
     pub fn control_flow_stats(&self) -> ControlFlowStats {
-        self.exec.core().control_flow_stats()
+        self.exec.control_flow_stats()
     }
 
     /// Pre-compile kernels for common shapes to avoid first-inference latency.
@@ -3826,7 +3836,7 @@ impl InferenceSession {
                 });
             }
         }
-        Ok(self.exec.core_mut().warmup()?)
+        self.exec.warmup()
     }
 
     /// The EPContext dump configuration parsed from the `ep.context_*` session
