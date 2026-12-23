@@ -385,7 +385,9 @@ pub struct Executor {
     pub(super) scratch_output_shapes: Vec<Vec<usize>>,
     pub(super) scratch_output_strides: Vec<SmallVec<[i64; 6]>>,
     pub(super) scratch_materialized_inputs: Vec<Option<(Vec<u8>, Vec<i64>)>>,
-    /// Persistent run metadata reused by device-bound eager execution.
+    /// Mixed logical and capacity inputs can share sequence symbols.
+    pub(super) scratch_logical_symbols: FastSet<SymbolId>,
+    /// Port metadata reused across reservation, execution and graph replay.
     pub(super) scratch_external_bindings: ExternalBindings<'static>,
     pub(super) scratch_resolved_shapes: FastMap<ValueId, Vec<usize>>,
     /// Non-immutable-initializer, non-container value traversal order prepared
@@ -2031,9 +2033,7 @@ impl<'input> ExternalBindings<'input> {
     pub(super) fn into_scratch(mut self) -> ExternalBindings<'static> {
         for value in self.inputs.values_mut().chain(self.outputs.values_mut()) {
             value.backing_source = None;
-            if self.lifetime == RunBindingLifetime::Scoped {
-                value.ptr = 0;
-            }
+            value.ptr = 0;
         }
         ExternalBindings {
             lifetime: self.lifetime,
@@ -2047,6 +2047,13 @@ impl<'input> ExternalBindings<'input> {
             map_inputs: &[],
             parent_sources: None,
         }
+    }
+
+    /// Drop slots not claimed by either device ports or scoped Host inputs.
+    /// Lexical captures use their own inventory and can have no source.
+    pub(super) fn finish_input_ports(&mut self) {
+        self.inputs
+            .retain(|_, value| value.backing_source.is_some());
     }
 
     pub(super) fn supplies(&self, id: ValueId) -> bool {
