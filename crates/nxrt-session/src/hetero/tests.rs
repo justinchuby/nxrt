@@ -74,6 +74,7 @@ struct AcceleratorEp {
     host_root_rewrite_limits: Mutex<Vec<(bool, bool)>>,
     host_root_failure: Option<&'static str>,
     host_root_drop_resources: bool,
+    host_root_input_graph: Option<Arc<Graph>>,
     reject_initializer_defaults: bool,
     host_compiler_forks: Option<Arc<AtomicUsize>>,
     host_lowered_work: Option<Arc<[KernelStructure]>>,
@@ -110,6 +111,7 @@ impl AcceleratorEp {
             host_root_rewrite_limits: Mutex::default(),
             host_root_failure: None,
             host_root_drop_resources: false,
+            host_root_input_graph: None,
             reject_initializer_defaults: false,
             host_compiler_forks: None,
             host_lowered_work: None,
@@ -195,7 +197,7 @@ impl ExecutionProvider for AcceleratorEp {
             return Err(nxrt_ep_api::EpError::KernelFailed(reason.into()).into());
         }
         self.inner.try_compile_host_root(
-            graph,
+            self.host_root_input_graph.as_deref().unwrap_or(graph),
             compiler,
             context,
             execution_resources.filter(|_| !self.host_root_drop_resources),
@@ -1314,6 +1316,41 @@ fn private_host_root_retains_the_exact_prepared_resource_envelope() {
         ),
         "{error}"
     );
+}
+
+#[test]
+fn private_host_root_cannot_drop_or_detach_declared_varying_axes() {
+    let graph = build_chain(&["Relu"]);
+    for (rename, expected) in [
+        (false, "lost declared varying boundary extents"),
+        (true, "changed ordered input ports"),
+    ] {
+        let mut compiled_source = graph.clone();
+        if rename {
+            compiled_source.declare_varying_boundary_extent("x", 0);
+            compiled_source
+                .value_mut(graph.inputs()[0])
+                .set_name(Some("renamed".into()));
+        }
+        let mut provider = AcceleratorEp::new(vec!["Relu"]);
+        provider.device = DeviceId::cpu();
+        provider.host_root_probes = Some(Arc::new(AtomicUsize::new(0)));
+        provider.host_root_input_graph = Some(Arc::new(compiled_source));
+        let error = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights())
+            .execution_provider(Arc::new(provider))
+            .varying_boundary_extent("x", 0)
+            .build()
+            .err()
+            .expect("an accepted Host root must keep declared axes even when currently static");
+        assert!(
+            matches!(
+                error,
+                SessionError::Internal(ref reason) if reason.contains(expected)
+            ),
+            "{error}"
+        );
+    }
 }
 
 #[test]

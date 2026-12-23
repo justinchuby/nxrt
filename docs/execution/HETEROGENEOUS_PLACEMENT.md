@@ -55,6 +55,8 @@ Eligible roots can borrow prepared execution resources. The adopted executor
 must retain the same envelope, including its validated initializer mappings.
 Fixed dimension overrides are applied to the source before the root compiler
 sees it. Runtime inputs must match the resulting fixed input dimensions.
+Adopted roots retain caller-declared varying boundary axes, resolved against
+the final graph after shape inference.
 A root decline keeps that candidate's existing coverage check; an accepted
 root that fails compilation is terminal. If no whole-provider probe wins,
 ordered placement can also accept a single closed Host offer covering the
