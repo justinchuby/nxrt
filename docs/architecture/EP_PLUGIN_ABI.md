@@ -253,6 +253,17 @@ Referenced provider-owned initializers stay in the Compile projection, not in
 the invocation input list. Unused initializers are not projected or uploaded.
 The plugin still routes its internal kernel slots.
 
+Ordinary single-provider Native sessions use this search for governed static
+Device registrations explicitly certified with
+`PluginExecutionProvider::with_mixed_device_placement`. The certification
+includes a per-region scratch allowance, not permission to fall back to an
+all-CPU graph. Without a complete mixed cover, ordinary strict selection still
+applies. The Host regions share the plugin's configured CPU context; a separate
+caller fallback or advanced resource configuration keeps the original path.
+Heterogeneous placement must be enabled. Ordinary `run` opens its thread-local
+Device stream before any region executes; explicit execution lanes may retain a
+stream across calls. Neither path authorizes mixed device-graph capture.
+
 Strict Device shape planning can specialize `Reshape` and input-based
 `Squeeze`/`Unsqueeze` using bounded immutable owned rank-1 `Int64` operands in
 both capability discovery and compilation. The kernel still receives its original initializer binding;
