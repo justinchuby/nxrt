@@ -7,7 +7,7 @@ pub enum ImageLayout {
     Nhwc,
 }
 
-/// Image resizing strategy selected by §35 metadata.
+/// Image resizing strategy selected by model metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeMode {
     ShortestEdgeCenterCrop,
@@ -18,17 +18,19 @@ pub enum ResizeMode {
     PatchBudget,
 }
 
-/// Resize interpolation selected by §35 metadata.
+/// Resize interpolation selected by model metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Interpolation {
     Bicubic,
     /// Pillow a=-0.5 antialiased uint8 separable 22-bit resampling.
     PillowBicubic,
+    /// Pillow a=3 antialiased uint8 separable 22-bit Lanczos resampling.
+    PillowLanczos,
     Bilinear,
     Lanczos3,
 }
 
-/// Image tiling strategy selected by §35 metadata.
+/// Image tiling strategy selected by model metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TilingMode {
     None,
@@ -106,7 +108,7 @@ pub struct ImageTilingConfig {
     pub thumbnail_position: ThumbnailPosition,
 }
 
-/// Pixel normalization selected by §35 metadata.
+/// Pixel normalization selected by model metadata.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Normalization {
     ZeroToOne,

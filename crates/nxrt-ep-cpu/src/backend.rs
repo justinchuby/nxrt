@@ -1,4 +1,4 @@
-//! CPU GEMM backend selection (`docs/architecture/ORT2.md` §25.2 "CPU Backend Strategy").
+//! CPU GEMM backend selection.
 //!
 //! The hot f32 GEMM behind [`crate::kernels::matmul`] can be serviced by more
 //! than one implementation. [`CpuBackend`] names the family of backends from
@@ -19,7 +19,7 @@
 //! is resolved separately by [`CpuBackend::from_env`] during cold preparation.
 //! Nothing above the [`nxrt_ep_api::Kernel`] trait observes which backend ran — the choice is an internal perf detail.
 
-/// The CPU GEMM backend family, per `docs/architecture/ORT2.md` §25.2.
+/// The CPU GEMM backend family.
 ///
 /// Selection is done by [`CpuBackend::detect`]; callers should not hardcode
 /// a variant so that the same binary adapts to the host it runs on.
@@ -143,7 +143,7 @@ pub fn has_simd_x86() -> bool {
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline]
 pub(crate) fn detected_simd_x86() -> bool {
-    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    crate::isa::avx2_fma()
 }
 
 /// The test-only override that forces [`has_simd_x86`] to report `false` so the

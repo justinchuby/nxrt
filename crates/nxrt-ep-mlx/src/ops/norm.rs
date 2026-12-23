@@ -17,8 +17,8 @@
 use super::reduction::normalize_axes;
 use crate::engine::{MlxError, NodeDesc, Src, TranslationContext, dim_i32, mlx_dtype_from_onnx};
 use crate::registry::{
-    ClaimResult, CompileShapeSafety, K_ANY_OPSET, NodeView, OpRegistration, OpRegistry,
-    is_mlx_cpu_float, is_mlx_float,
+    ClaimResult, CompileShapeSafety, NodeView, OpRegistration, OpRegistry, is_mlx_cpu_float,
+    is_mlx_float,
 };
 use crate::sys::mlx;
 use crate::sys::ort;
@@ -490,8 +490,7 @@ fn group_norm_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxEr
             "GroupNormalization num_groups {groups} must be positive and divide channel count {c}"
         ));
     }
-    let per_channel = n.since_version >= 21;
-    let affine_size = if per_channel { c } else { groups };
+    let affine_size = c;
     for affine in [scale, bias] {
         if ctx.shape_of(affine) != [affine_size] {
             return Err(format!(
@@ -509,12 +508,10 @@ fn group_norm_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxEr
         })?
     };
     let input_dtype = ctx.dtype_of(x);
-    let stash_dtype = if per_channel {
+    let stash_dtype = {
         crate::engine::mlx_dtype_from_onnx(
             n.ints.get("stash_type").copied().unwrap_or(1) as ort::ONNXTensorElementDataType
         )
-    } else {
-        input_dtype
     };
     let compute = ctx.astype(x, stash_dtype)?;
     let grp = ctx.reshape(compute, &[shape[0], groups, per_group])?;
@@ -529,17 +526,11 @@ fn group_norm_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxEr
     let stddev = sqrt(ctx, var_eps)?;
     let normed = divide(ctx, centered, stddev)?;
     let normed = ctx.astype(normed, input_dtype)?;
-    let (normed, sb, bb) = if per_channel {
+    let (normed, sb, bb) = {
         (
             ctx.reshape(normed, &shape)?,
             channel_broadcast(ctx, scale, rank, c)?,
             channel_broadcast(ctx, bias, rank, c)?,
-        )
-    } else {
-        (
-            normed,
-            ctx.reshape(scale, &[1, groups, 1])?,
-            ctx.reshape(bias, &[1, groups, 1])?,
         )
     };
     let scaled = mul(ctx, normed, sb)?;
@@ -596,27 +587,10 @@ fn lp_norm_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError
 
 /// Legacy and modern BN modes share graph-valued population statistics and affine arithmetic.
 fn batch_norm_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
-    let shape = normalization_shape(ctx, n, if n.since_version >= 9 { 1 } else { 2 })?;
+    let shape = normalization_shape(ctx, n, 1)?;
     let rank = shape.len();
-    if n.since_version == 1 && rank != 4 {
-        return Err("BatchNormalization1: input must have rank four".into());
-    }
-    let spatial = n.since_version >= 9 || n.ints.get("spatial").copied().unwrap_or(1) != 0;
-    let training = if n.since_version < 7 {
-        if n.ints.get("is_test").copied().unwrap_or(0) == 0 {
-            return Err("BatchNormalization1/6: in-place training is unsupported".into());
-        }
-        false
-    } else if n.since_version < 14 {
-        n.outputs.len() > 1
-    } else {
-        n.ints.get("training_mode").copied().unwrap_or(0) != 0
-    };
-    let parameter_shape = if spatial {
-        vec![if rank == 1 { 1 } else { shape[1] }]
-    } else {
-        shape[1..].to_vec()
-    };
+    let training = { n.ints.get("training_mode").copied().unwrap_or(0) != 0 };
+    let parameter_shape = { vec![if rank == 1 { 1 } else { shape[1] }] };
     for input in &n.inputs[1..5] {
         let actual = ctx.tensor_shape(input)?;
         if actual
@@ -655,12 +629,8 @@ fn batch_norm_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxEr
         unreachable!("five required BatchNormalization inputs were validated");
     };
     let mut broadcast_shape = vec![1; rank];
-    if spatial {
-        if rank > 1 {
-            broadcast_shape[1] = shape[1];
-        }
-    } else {
-        broadcast_shape[1..].copy_from_slice(&shape[1..]);
+    if rank > 1 {
+        broadcast_shape[1] = shape[1];
     }
     let (centered, mean, variance) = if training {
         if shape.contains(&0) {
@@ -677,8 +647,7 @@ fn batch_norm_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxEr
             (x, nan, nan)
         } else {
             let axes: Vec<i32> = (0..rank as i32)
-                .filter(|&axis| !spatial || rank == 1 || axis != 1)
-                .filter(|&axis| spatial || axis == 0)
+                .filter(|&axis| rank == 1 || axis != 1)
                 .collect();
             let mean = norm_mean_axes(ctx, x, &axes, compute_dtype)?;
             let centered = sub(ctx, x, mean)?;
@@ -1132,11 +1101,7 @@ fn group_norm_claim(node: &NodeView) -> ClaimResult {
         groups > 0 && groups <= i64::from(i32::MAX) && (c < 0 || c % groups == 0),
         "num_groups must be positive and divide channel count {c} (got {groups})"
     );
-    let affine_size = if node.since_version() >= 21 {
-        c
-    } else {
-        groups
-    };
+    let affine_size = { c };
     for (name, affine) in [("scale", scale), ("bias", bias)] {
         require!(
             affine.shape.len() == 1
@@ -1145,12 +1110,10 @@ fn group_norm_claim(node: &NodeView) -> ClaimResult {
             affine.shape
         );
     }
-    if node.since_version() >= 21 {
-        require!(
-            matches!(node.int_attr("stash_type", 1), 1 | 10 | 11 | 16),
-            "stash_type must be float32, float16, float64, or bfloat16"
-        );
-    }
+    require!(
+        matches!(node.int_attr("stash_type", 1), 1 | 10 | 11 | 16),
+        "stash_type must be float32, float16, float64, or bfloat16"
+    );
     Ok(())
 }
 
@@ -1197,23 +1160,8 @@ fn batch_norm_claim(node: &NodeView) -> ClaimResult {
         node.num_inputs(),
         node.num_outputs()
     );
-    let version = node.since_version();
-    let spatial = version >= 9 || node.int_attr("spatial", 1) != 0;
-    if version < 9 {
-        require!(
-            matches!(node.int_attr("spatial", 1), 0 | 1),
-            "spatial must be zero or one"
-        );
-    }
-    let training = if version < 7 {
-        require!(
-            node.int_attr("is_test", 0) != 0,
-            "legacy training requires in-place running-statistic semantics"
-        );
-        false
-    } else if version < 14 {
-        node.num_outputs() > 1
-    } else {
+
+    let training = {
         let training = node.int_attr("training_mode", 0);
         require!(
             matches!(training, 0 | 1),
@@ -1221,13 +1169,7 @@ fn batch_norm_claim(node: &NodeView) -> ClaimResult {
         );
         training == 1
     };
-    let outputs = if !training {
-        1
-    } else if version < 14 {
-        5
-    } else {
-        3
-    };
+    let outputs = if !training { 1 } else { 3 };
     require!(
         node.num_outputs() == outputs,
         "this BatchNormalization mode expects {outputs} output slots"
@@ -1245,12 +1187,8 @@ fn batch_norm_claim(node: &NodeView) -> ClaimResult {
     let rank_known = node.input_rank_known(0) == Some(true);
     if rank_known {
         require!(
-            if version == 1 {
-                x.shape.len() == 4
-            } else {
-                x.shape.len() >= if version >= 9 { 1 } else { 2 }
-            },
-            "invalid input rank {} for BatchNormalization version {version}",
+            { !x.shape.is_empty() },
+            "invalid input rank {} for BatchNormalization",
             x.shape.len()
         );
     }
@@ -1269,13 +1207,11 @@ fn batch_norm_claim(node: &NodeView) -> ClaimResult {
         };
         let dtype = if i < 3 { scale_type } else { statistics_type };
         require!(
-            is_mlx_cpu_float(info.dtype)
-                && info.dtype == dtype
-                && (version >= 15 || i >= 3 && version >= 14 || info.dtype == x.dtype),
+            is_mlx_cpu_float(info.dtype) && info.dtype == dtype,
             "input {i} violates the versioned affine/statistic dtype groups"
         );
         if node.input_rank_known(i) == Some(true) {
-            let expected = if spatial {
+            let expected = {
                 Some(vec![if rank_known && x.shape.len() > 1 {
                     x.shape[1]
                 } else if rank_known {
@@ -1283,10 +1219,6 @@ fn batch_norm_claim(node: &NodeView) -> ClaimResult {
                 } else {
                     -1
                 }])
-            } else if rank_known {
-                Some(x.shape[1..].to_vec())
-            } else {
-                None
             };
             if let Some(expected) = expected {
                 require!(
@@ -1400,12 +1332,9 @@ fn spatial_norm_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
 
 // ---- registration ------------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 fn shape_keyed(
     registry: &mut OpRegistry,
-    domain: &'static str,
     op_type: &'static str,
-    min_opset: i32,
     handler: crate::registry::OpHandler,
     claim: crate::registry::ClaimPredicate,
     reason: &'static str,
@@ -1413,10 +1342,8 @@ fn shape_keyed(
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain,
+            domain: crate::registry::OpDomain::Onnx,
             op_type,
-            min_opset,
-            max_opset: K_ANY_OPSET,
             handler,
             claim,
         },
@@ -1467,21 +1394,12 @@ fn mean_variance_normalization_op(
     let x = ctx.astype(x, working_dtype)?;
     let mean = mean_axes(ctx, x, &axes)?;
     let centered = ctx.sub(x, mean)?;
-    let variance = if n.since_version >= 29 {
+    let variance = {
         let squared = ctx.mul(centered, centered)?;
         mean_axes(ctx, squared, &axes)?
-    } else {
-        let squared = ctx.mul(x, x)?;
-        let mean_sq = mean_axes(ctx, squared, &axes)?;
-        let mean_squared = ctx.mul(mean, mean)?;
-        ctx.sub(mean_sq, mean_squared)?
     };
     let std = ctx.emit(|res, s| unsafe { mlx::mlx_sqrt(res, variance, s) })?;
-    let scalar = ctx.scalar_f32(if n.since_version >= 29 {
-        n.floats.get("epsilon").copied().unwrap_or(1e-9)
-    } else {
-        1e-9
-    });
+    let scalar = ctx.scalar_f32({ n.floats.get("epsilon").copied().unwrap_or(1e-9) });
     let epsilon = ctx.astype(scalar, working_dtype)?;
     let denom = ctx.add(std, epsilon)?;
     let out = ctx.binary(mlx::mlx_divide, centered, denom)?;
@@ -1506,10 +1424,6 @@ fn mean_variance_normalization_claim(node: &NodeView) -> ClaimResult {
         "input/output must share one float dtype, got {} -> {}",
         crate::registry::ort_dtype_name(x.dtype),
         crate::registry::ort_dtype_name(y.dtype)
-    );
-    require!(
-        node.since_version() >= 13 || x.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
-        "bfloat16 requires MeanVarianceNormalization opset 13"
     );
     require!(
         x.shape.iter().all(|&dim| dim <= i32::MAX as i64),
@@ -1549,10 +1463,8 @@ pub fn register_norm(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "MeanVarianceNormalization",
-            min_opset: 9,
-            max_opset: K_ANY_OPSET,
             handler: mean_variance_normalization_op,
             claim: mean_variance_normalization_claim,
         },
@@ -1561,10 +1473,8 @@ pub fn register_norm(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "InstanceNormalization",
-            min_opset: 1,
-            max_opset: K_ANY_OPSET,
             handler: instance_norm_op,
             claim: instance_norm_claim,
         },
@@ -1574,10 +1484,8 @@ pub fn register_norm(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "RMSNormalization",
-            min_opset: 23,
-            max_opset: K_ANY_OPSET,
             handler: rms_norm_op,
             claim: rms_norm_claim,
         },
@@ -1587,10 +1495,8 @@ pub fn register_norm(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "LayerNormalization",
-            min_opset: 17,
-            max_opset: K_ANY_OPSET,
             handler: layer_norm_op,
             claim: layer_norm_claim,
         },
@@ -1598,9 +1504,7 @@ pub fn register_norm(registry: &mut OpRegistry) {
     );
     shape_keyed(
         registry,
-        "",
         "GroupNormalization",
-        18,
         group_norm_op,
         group_norm_claim,
         "conservatively shape-keyed: group reshape depends on concrete batch, channel, and spatial extents",
@@ -1608,10 +1512,8 @@ pub fn register_norm(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "LpNormalization",
-            min_opset: 1,
-            max_opset: K_ANY_OPSET,
             handler: lp_norm_op,
             claim: lp_norm_claim,
         },
@@ -1620,10 +1522,8 @@ pub fn register_norm(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type: "BatchNormalization",
-            min_opset: 1,
-            max_opset: K_ANY_OPSET,
             handler: batch_norm_op,
             claim: batch_norm_claim,
         },
@@ -1631,9 +1531,7 @@ pub fn register_norm(registry: &mut OpRegistry) {
     );
     shape_keyed(
         registry,
-        "",
         "LRN",
-        K_ANY_OPSET,
         lrn_op,
         lrn_claim,
         "emits MLX Pad and Slice, which lack Primitive::output_shapes in MLX 0.32.2",
@@ -1643,10 +1541,8 @@ pub fn register_norm(registry: &mut OpRegistry) {
         registry.register_shape_classified(
             OpRegistration {
                 semantic_state: crate::registry::SemanticState::Stateless,
-                domain,
+                domain: crate::registry::OpDomain::named(domain),
                 op_type: "SimplifiedLayerNormalization",
-                min_opset: 1,
-                max_opset: K_ANY_OPSET,
                 handler: simplified_layer_norm_op,
                 claim: simplified_layer_norm_claim,
             },
@@ -1656,10 +1552,8 @@ pub fn register_norm(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "com.microsoft",
+            domain: crate::registry::OpDomain::Since("com.microsoft", 1),
             op_type: "SkipLayerNormalization",
-            min_opset: 1,
-            max_opset: K_ANY_OPSET,
             handler: skip_layer_norm_op,
             claim: skip_layer_norm_claim,
         },
@@ -1668,10 +1562,8 @@ pub fn register_norm(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "com.microsoft",
+            domain: crate::registry::OpDomain::Since("com.microsoft", 1),
             op_type: "SkipSimplifiedLayerNormalization",
-            min_opset: 1,
-            max_opset: K_ANY_OPSET,
             handler: skip_rms_norm_op,
             claim: skip_rms_norm_claim,
         },
@@ -1701,7 +1593,7 @@ mod schema_contract_tests {
                 &crate::resources::OperationResources::UNMANAGED,
             );
             bind_float(&mut ctx, "x", &[2], &[10000., 10002.]);
-            let mut mvn = node("MeanVarianceNormalization", &["x"], 29);
+            let mut mvn = node("MeanVarianceNormalization", &["x"]);
             mvn.int_arrays.insert("axes".into(), vec![0]);
             mvn.floats.insert("epsilon".into(), 0.5);
             crate::registry::translate(&mut ctx, &mvn).unwrap();

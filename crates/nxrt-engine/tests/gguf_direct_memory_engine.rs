@@ -20,7 +20,7 @@ use std::{
 mod oracle {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/gguf_decoder_oracle.rs"
+        "/../onnx-gguf-importer/tests/support/gguf_decoder_oracle.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -576,6 +576,16 @@ fn one_prepared_raw_gguf_builds_independent_native_owners_and_cancelled_turn_ret
         Engine::prepare_model_source(&path, &config, None, ModelLoadControl::uncancelled())?;
     let mut primary = Engine::from_prepared(Arc::clone(&prepared), config.clone())?;
     let mut other = Engine::from_prepared(Arc::clone(&prepared), config)?;
+    assert_eq!(
+        primary
+            .metadata()
+            .model
+            .as_ref()
+            .context("loaded dense GGUF must declare model capabilities")?
+            .target_verification,
+        nxrt_metadata::TargetVerification::PrefixEquivalent,
+        "append-order dense targets declare batch verification even without a drafter"
+    );
     // Real public consumers retain one prepared capability. Private backing-ID
     // witnesses belong to Engine unit tests; identical output is NOT such proof.
     drop(prepared);
@@ -1173,7 +1183,7 @@ fn qwen3moe_prepared_native_owners_cancel_after_forward_and_retry_without_public
 mod qwen4_fixture {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/qwen4exp_fixture.rs"
+        "/../onnx-gguf-importer/tests/support/qwen4exp_fixture.rs"
     ));
 }
 
@@ -1478,7 +1488,7 @@ fn starcoder2_prepared_native_owners_cancel_after_forward_and_retry_without_publ
 mod qwen4_mixed_fixture {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/qwen4exp_mixed_fixture.rs"
+        "/../onnx-gguf-importer/tests/support/qwen4exp_mixed_fixture.rs"
     ));
 }
 

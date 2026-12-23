@@ -140,6 +140,68 @@ fn if_graph() -> (Graph, NodeId) {
 }
 
 #[test]
+fn whole_host_compilation_preserves_private_leaf_and_default_boundaries() {
+    use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
+
+    let weights = Arc::new(WeightStore::new());
+    let cpu = provider(weights.clone());
+    let compiler = Arc::new(NativeGraphCompiler::new(weights, Default::default()));
+    let context = nxrt_ir::graph_rewrite::PassContext::new();
+    let mut graph = Graph::new();
+    graph.ir_version = Some(8);
+    graph.set_opset_import("", 29);
+    let default = graph.create_named_value("default", DataType::Float32, static_shape([1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
+    graph.add_input(default);
+    graph.add_output(y);
+    graph.set_initializer(
+        default,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![1],
+            3_f32.to_le_bytes().to_vec(),
+        ))),
+    );
+    let node = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(default)], vec![y]));
+    let program = compiler
+        .compile_root_host_program(
+            TensorBodyRequest {
+                initializer_resolver: None,
+                execution_resources: None,
+                output_storage: TensorBodyOutputStorage::KernelOwned,
+                scope: GraphKernelScope::Unscoped,
+                graph: &graph,
+                nodes: &[node],
+                inputs: graph.inputs(),
+                outputs: graph.outputs(),
+            },
+            cpu.fork_for_native_execution().unwrap(),
+            &context,
+        )
+        .unwrap();
+    let mut executor = Executor::adopt_native_host_program(program.unwrap()).unwrap();
+    assert!(executor.graph.is_initializer(default));
+    assert_eq!(executor.run(&[]).unwrap()[0].to_vec_f32(), [-3.]);
+    let replacement = Tensor::from_f32(&[1], &[9.]).unwrap();
+    assert_eq!(
+        executor.run(&[("default", &replacement)]).unwrap()[0].to_vec_f32(),
+        [-9.]
+    );
+    assert_eq!(executor.run(&[]).unwrap()[0].to_vec_f32(), [-3.]);
+
+    let facade = CpuExecutionProvider::initialized_with_resources(Default::default())
+        .unwrap()
+        .with_host_region_compiler(compiler.clone());
+    let Err(error) = facade.compile_whole_host_program(&graph, compiler.as_ref(), &context) else {
+        panic!("a compile-only provider must not lend its leaf to a caller-supplied compiler");
+    };
+    assert!(
+        error.to_string().contains("keeps its leaf context private"),
+        "{error}"
+    );
+}
+
+#[test]
 fn native_compiler_executes_arbitrary_if_bodies_and_rebinds_dynamic_inputs() {
     let weights = Arc::new(WeightStore::new());
     let ep = provider(weights.clone());
@@ -270,11 +332,33 @@ fn loop_scan_graph(op: &str) -> (Graph, NodeId) {
 
 #[test]
 fn native_compiler_executes_loop_and_scan_with_the_same_leaf_and_weight_store() {
+    use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
+
     for op in ["Loop", "Scan"] {
         let weights = Arc::new(WeightStore::new());
         let ep = provider(weights.clone());
         let (graph, node) = loop_scan_graph(op);
-        let kernel = compile(&graph, node, &ep);
+        let inputs: Vec<_> = graph
+            .node(node)
+            .input_values()
+            .chain(graph.captured_inputs_by_node()[&node].iter().copied())
+            .collect();
+        let selected = NativeGraphCompiler::new(weights.clone(), Default::default())
+            .compile_host_region(
+                TensorBodyRequest {
+                    initializer_resolver: None,
+                    execution_resources: None,
+                    output_storage: TensorBodyOutputStorage::KernelOwned,
+                    scope: GraphKernelScope::Unscoped,
+                    graph: &graph,
+                    nodes: &[node],
+                    inputs: &inputs,
+                    outputs: graph.outputs(),
+                },
+                ep.fork_for_native_execution().unwrap(),
+                &nxrt_ir::graph_rewrite::PassContext::new(),
+            )
+            .unwrap();
         let bank = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
         let count = Tensor::from_raw(DataType::Int64, vec![], &3i64.to_le_bytes()).unwrap();
         let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
@@ -298,33 +382,479 @@ fn native_compiler_executes_loop_and_scan_with_the_same_leaf_and_weight_store() 
         } else {
             vec![1., 2., 1., 2., 1., 2.]
         };
-        for _ in 0..2 {
-            assert_eq!(
-                floats(
-                    &kernel
-                        .execute_kernel_sized(
-                            &views,
-                            &[true],
-                            nxrt_ep_api::resources::KernelExecutionContext::new(None, None)
-                        )
-                        .unwrap()
-                ),
-                expected,
-                "{op}"
-            );
-        }
-        let native = kernel
-            .as_ref()
-            .as_any()
-            .downcast_ref::<NativeGraphKernel<Executor>>()
-            .unwrap();
-        let executor = native.inspect_execution().unwrap();
-        assert_eq!(executor.control_flow_stats().subgraph_runs, 6);
-        for child in executor.subgraph_execs.values() {
-            assert!(Arc::ptr_eq(&executor.ep, &child.ep));
-            assert!(Arc::ptr_eq(&weights, &child.weights));
+        for kernel in [compile(&graph, node, &ep), selected] {
+            for _ in 0..2 {
+                assert_eq!(
+                    floats(
+                        &kernel
+                            .execute_kernel_sized(
+                                &views,
+                                &[true],
+                                nxrt_ep_api::resources::KernelExecutionContext::new(None, None)
+                            )
+                            .unwrap()
+                    ),
+                    expected,
+                    "{op}"
+                );
+            }
+            let native = kernel
+                .as_ref()
+                .as_any()
+                .downcast_ref::<NativeGraphKernel<Executor>>()
+                .unwrap();
+            let executor = native.inspect_execution().unwrap();
+            assert_eq!(executor.control_flow_stats().subgraph_runs, 6);
+            for child in executor.subgraph_execs.values() {
+                assert!(Arc::ptr_eq(&executor.ep, &child.ep));
+                assert!(Arc::ptr_eq(&weights, &child.weights));
+            }
         }
     }
+}
+
+#[test]
+fn selected_host_loop_checks_actual_scan_extent_before_publication() {
+    use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
+
+    let weights = Arc::new(WeightStore::new());
+    let cpu = provider(weights.clone());
+    let (mut graph, node) = loop_scan_graph("Loop");
+    graph.set_opset_import("", 29);
+    let body = graph
+        .subgraph_mut(node, &nxrt_ir::GraphAttribute::single("body"))
+        .unwrap();
+    let carried = body.outputs()[1];
+    let emitted = body.create_named_value("emitted", DataType::Float32, static_shape([2]));
+    body.insert_node(Node::new(
+        NodeId(0),
+        "Identity",
+        vec![Some(carried)],
+        vec![emitted],
+    ));
+    body.add_output(emitted);
+    let carry = graph.outputs()[0];
+    let scan = graph.create_named_value("scan", DataType::Float32, static_shape([3, 2]));
+    let updated = graph
+        .node(node)
+        .clone()
+        .with_outputs(vec![Some(carry), Some(scan)]);
+    graph.replace_node(node, updated);
+    graph.add_output(scan);
+    let inputs: Vec<_> = graph
+        .inputs()
+        .iter()
+        .copied()
+        .chain(graph.initializers().keys().copied())
+        .collect();
+    let kernel = NativeGraphCompiler::new(weights, Default::default())
+        .compile_host_region(
+            TensorBodyRequest {
+                initializer_resolver: None,
+                execution_resources: None,
+                output_storage: TensorBodyOutputStorage::KernelOwned,
+                scope: GraphKernelScope::Unscoped,
+                graph: &graph,
+                nodes: &[node],
+                inputs: &inputs,
+                outputs: graph.outputs(),
+            },
+            cpu.fork_for_native_execution().unwrap(),
+            &nxrt_ir::graph_rewrite::PassContext::new(),
+        )
+        .unwrap();
+    let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    let carry = Tensor::from_f32(&[2], &[0., 0.]).unwrap();
+    let bank = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
+    for trips in [3_i64, 1, 3] {
+        let count = Tensor::from_raw(DataType::Int64, vec![], &trips.to_le_bytes()).unwrap();
+        let result = kernel.execute_kernel_sized(
+            &[
+                view(&count, &[]),
+                view(&condition, &[]),
+                view(&carry, &[1]),
+                view(&bank, &[1]),
+            ],
+            &[true, true],
+            nxrt_ep_api::resources::KernelExecutionContext::new(None, None),
+        );
+        if trips == 3 {
+            assert_eq!(result.unwrap()[1].as_ref().unwrap().shape, [3, 2]);
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("output slot 1 shape [1, 2]"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn complete_flat_string_offer_is_not_a_tensor_region_offer() {
+    use nxrt_ep_api::{GraphKernelCompiler, HostRegionSearch, TensorBodyOutputStorage};
+
+    let weights = Arc::new(WeightStore::new());
+    let cpu = provider(weights.clone());
+    let leaf = cpu.fork_for_native_execution().unwrap();
+    let compiler = NativeGraphCompiler::new(weights, Default::default());
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 20);
+    let x = graph.create_named_value("x", DataType::String, static_shape([2]));
+    let z = graph.create_named_value("z", DataType::String, static_shape([2]));
+    graph.add_input(x);
+    graph.add_output(z);
+    let node = graph.insert_node(Node::new(
+        NodeId(0),
+        "StringConcat",
+        vec![Some(x), Some(x)],
+        vec![z],
+    ));
+    let claim = |graph: &Graph, search| {
+        compiler
+            .claim_host_regions(
+                graph,
+                leaf.as_ref(),
+                &[],
+                TensorBodyOutputStorage::KernelOwned,
+                GraphKernelScope::Unscoped,
+                search,
+            )
+            .unwrap()
+    };
+    let offers = claim(&graph, HostRegionSearch::CompleteGraph);
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].node_ids, [node]);
+    assert!(claim(&graph, HostRegionSearch::Cover).is_empty());
+    graph.remove_output(0);
+    assert!(claim(&graph, HostRegionSearch::CompleteGraph).is_empty());
+}
+
+#[test]
+fn complete_unscoped_random_offer_can_only_build_a_root_program() {
+    use nxrt_ep_api::executor_artifacts::{
+        ExecutorArtifactGeneration, ExecutorArtifactProviderId, ExecutorInstanceId,
+    };
+    use nxrt_ep_api::{GraphKernelCompiler, HostRegionSearch, TensorBodyOutputStorage};
+
+    let weights = Arc::new(WeightStore::new());
+    let cpu = provider(weights.clone());
+    let leaf = cpu.fork_for_native_execution().unwrap();
+    let compiler = NativeGraphCompiler::new(weights, Default::default());
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let sample = graph.create_named_value("sample", DataType::Float32, static_shape([2]));
+    let mut random = Node::new(NodeId(0), "RandomUniform", vec![], vec![sample]);
+    random
+        .attributes
+        .insert("shape".into(), Attribute::Ints(vec![2]));
+    random
+        .attributes
+        .insert("seed".into(), Attribute::Float(42.0));
+    let node = graph.insert_node(random);
+    graph.add_output(sample);
+    let scope = GraphKernelScope::Unscoped;
+    let storage = TensorBodyOutputStorage::KernelOwned;
+    for (scope, storage) in [
+        (scope, TensorBodyOutputStorage::CallerProvided),
+        (
+            GraphKernelScope::Executor {
+                provider: ExecutorArtifactProviderId::from_raw(1),
+                executor: ExecutorInstanceId::from_raw(1),
+                generation: ExecutorArtifactGeneration::from_raw(1),
+            },
+            storage,
+        ),
+    ] {
+        assert!(
+            compiler
+                .claim_host_regions(
+                    &graph,
+                    leaf.as_ref(),
+                    &[],
+                    storage,
+                    scope,
+                    HostRegionSearch::CompleteGraph,
+                )
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let offers = compiler
+        .claim_host_regions(
+            &graph,
+            leaf.as_ref(),
+            &[],
+            storage,
+            scope,
+            HostRegionSearch::CompleteGraph,
+        )
+        .unwrap();
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].node_ids, [node]);
+    let request = TensorBodyRequest {
+        initializer_resolver: None,
+        execution_resources: None,
+        output_storage: storage,
+        scope,
+        graph: &graph,
+        nodes: &offers[0].node_ids,
+        inputs: &offers[0].input_values,
+        outputs: &offers[0].output_values,
+    };
+    let context = nxrt_ir::graph_rewrite::PassContext::new();
+    let Err(error) = compiler.compile_host_region(request, leaf.clone(), &context) else {
+        panic!("root discovery must not grant an unscoped region permission to own RNG state");
+    };
+    assert!(
+        error.to_string().contains("stateful random stream"),
+        "{error}"
+    );
+    let program = compiler
+        .compile_root_host_program(request, leaf, &context)
+        .unwrap()
+        .unwrap();
+    let mut executor = Executor::adopt_native_host_program(program).unwrap();
+    assert_eq!(executor.run(&[]).unwrap()[0].shape, [2]);
+}
+
+#[test]
+fn selected_host_regions_decline_stateful_nested_bodies() {
+    use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
+
+    let weights = Arc::new(WeightStore::new());
+    let cpu = provider(weights.clone());
+    let (mut graph, node) = if_graph();
+    let independent = graph
+        .nodes()
+        .values()
+        .find(|other| other.id() != node)
+        .unwrap()
+        .output_values()
+        .next()
+        .unwrap();
+    graph.add_output(independent);
+    let compiler = NativeGraphCompiler::new(weights, Default::default());
+    let leaf = cpu.fork_for_native_execution().unwrap();
+    let offer = |graph: &Graph, scope| {
+        compiler
+            .claim_host_regions(
+                graph,
+                leaf.as_ref(),
+                &[],
+                TensorBodyOutputStorage::KernelOwned,
+                scope,
+                nxrt_ep_api::HostRegionSearch::Cover,
+            )
+            .unwrap()
+    };
+    assert!(
+        offer(&graph, GraphKernelScope::Unscoped)
+            .iter()
+            .any(|offer| offer.node_ids.contains(&node))
+    );
+    let body = graph
+        .subgraph_mut(node, &nxrt_ir::GraphAttribute::single("then_branch"))
+        .unwrap();
+    let last = body.value(body.outputs()[0]).producer().unwrap();
+    body.node_mut(last).set_op_type("RandomUniformLike");
+    let sample = graph.create_named_value("sample", DataType::Float32, static_shape([2]));
+    graph.add_output(sample);
+    let top_level_random = graph.insert_node(Node::new(
+        NodeId(0),
+        "RandomUniformLike",
+        vec![Some(graph.inputs()[0])],
+        vec![sample],
+    ));
+    let offers = offer(&graph, GraphKernelScope::Unscoped);
+    assert!(!offers.is_empty(), "the independent Relu remains eligible");
+    assert!(offers.iter().all(|offer| {
+        !offer.node_ids.contains(&node) && !offer.node_ids.contains(&top_level_random)
+    }));
+
+    use nxrt_ep_api::executor_artifacts::{
+        ExecutorArtifactGeneration, ExecutorArtifactProviderId, ExecutorInstanceId,
+    };
+    let scoped = offer(
+        &graph,
+        GraphKernelScope::Executor {
+            provider: ExecutorArtifactProviderId::from_raw(1),
+            executor: ExecutorInstanceId::from_raw(1),
+            generation: ExecutorArtifactGeneration::from_raw(1),
+        },
+    );
+    assert!(
+        scoped
+            .iter()
+            .any(|offer| offer.node_ids.contains(&top_level_random))
+    );
+    assert!(scoped.iter().all(|offer| !offer.node_ids.contains(&node)));
+}
+
+#[test]
+fn selected_host_regions_decline_internal_optional_with_invalid_arity() {
+    use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
+
+    let weights = Arc::new(WeightStore::new());
+    let cpu = provider(weights.clone());
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, present, y] = ["x", "present", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Bool, static_shape([])));
+    graph.add_input(x);
+    graph.add_output(y);
+    let malformed = graph.insert_node(Node::new(
+        NodeId(0),
+        "OptionalHasElement",
+        vec![Some(x), Some(x)],
+        vec![present],
+    ));
+    graph.insert_node(Node::new(NodeId(0), "Not", vec![Some(present)], vec![y]));
+    let compiler = NativeGraphCompiler::new(weights, Default::default());
+    let leaf = cpu.fork_for_native_execution().unwrap();
+    let offers = compiler
+        .claim_host_regions(
+            &graph,
+            leaf.as_ref(),
+            &[],
+            TensorBodyOutputStorage::KernelOwned,
+            GraphKernelScope::Unscoped,
+            nxrt_ep_api::HostRegionSearch::Cover,
+        )
+        .unwrap();
+    assert!(
+        offers
+            .iter()
+            .all(|offer| !offer.node_ids.contains(&malformed))
+    );
+}
+
+#[test]
+fn selected_host_regions_decline_malformed_or_string_sequence_temporaries() {
+    use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
+
+    let weights = Arc::new(WeightStore::new());
+    let cpu = provider(weights.clone());
+    let compiler = NativeGraphCompiler::new(weights, Default::default());
+    for (malformed, expected) in [
+        (true, "one named output"),
+        (false, "string tensor elements"),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let seq = graph.create_named_value("temporary", DataType::Undefined, vec![]);
+        let result = graph.create_named_value("result", DataType::Int64, static_shape([]));
+        graph.add_output(result);
+        let mut empty = Node::new(NodeId(0), "SequenceEmpty", vec![], vec![seq]);
+        let nodes = if malformed {
+            let empty = graph.insert_node(empty);
+            let malformed = graph.insert_node(
+                Node::new(NodeId(0), "SequenceLength", vec![Some(seq)], vec![])
+                    .with_outputs(vec![None]),
+            );
+            let len = graph.insert_node(Node::new(
+                NodeId(0),
+                "SequenceLength",
+                vec![Some(seq)],
+                vec![result],
+            ));
+            vec![empty, malformed, len]
+        } else {
+            empty.attributes.insert(
+                "dtype".into(),
+                Attribute::Int(i64::from(DataType::String.to_onnx())),
+            );
+            let empty = graph.insert_node(empty);
+            let len = graph.insert_node(Node::new(
+                NodeId(0),
+                "SequenceLength",
+                vec![Some(seq)],
+                vec![result],
+            ));
+            vec![empty, len]
+        };
+        let Err(error) = compiler.compile_host_region(
+            TensorBodyRequest {
+                initializer_resolver: None,
+                execution_resources: None,
+                output_storage: TensorBodyOutputStorage::KernelOwned,
+                scope: GraphKernelScope::Unscoped,
+                graph: &graph,
+                nodes: &nodes,
+                inputs: &[],
+                outputs: graph.outputs(),
+            },
+            cpu.fork_for_native_execution().unwrap(),
+            &nxrt_ir::graph_rewrite::PassContext::new(),
+        ) else {
+            panic!("managed body must fail its tensor and signature admission checks");
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn selected_host_regions_decline_packed_child_captures() {
+    use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
+
+    let weights = Arc::new(WeightStore::new());
+    let cpu = provider(weights.clone());
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    let x = graph.create_named_value("x", DataType::Uint8, static_shape([2]));
+    let packed = graph.create_named_value("packed", DataType::Uint4, static_shape([2]));
+    let y = graph.create_named_value("y", DataType::Uint8, static_shape([2]));
+    graph.set_inputs(vec![condition, x]);
+    graph.add_output(y);
+    let cast = |input, output, dtype: DataType| {
+        let mut node = Node::new(NodeId(0), "Cast", vec![Some(input)], vec![output]);
+        node.attributes
+            .insert("to".into(), Attribute::Int(i64::from(dtype.to_onnx())));
+        node
+    };
+    let pack = graph.insert_node(cast(x, packed, DataType::Uint4));
+    let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(condition)], vec![y]));
+    for branch in ["then_branch", "else_branch"] {
+        let mut body = Graph::new();
+        let capture = body.create_named_value("packed", DataType::Uint4, static_shape([2]));
+        let result = body.create_named_value("result", DataType::Uint8, static_shape([2]));
+        body.insert_node(cast(capture, result, DataType::Uint8));
+        body.add_output(result);
+        graph.set_subgraph(owner, branch, body);
+    }
+
+    let compiler = NativeGraphCompiler::new(weights, Default::default());
+    let leaf = cpu.fork_for_native_execution().unwrap();
+    let offers = compiler
+        .claim_host_regions(
+            &graph,
+            leaf.as_ref(),
+            &[],
+            TensorBodyOutputStorage::KernelOwned,
+            GraphKernelScope::Unscoped,
+            nxrt_ep_api::HostRegionSearch::Cover,
+        )
+        .unwrap();
+    assert!(offers.iter().all(|offer| !offer.node_ids.contains(&owner)));
+    let Err(error) = compiler.compile_host_region(
+        TensorBodyRequest {
+            initializer_resolver: None,
+            execution_resources: None,
+            output_storage: TensorBodyOutputStorage::KernelOwned,
+            scope: GraphKernelScope::Unscoped,
+            graph: &graph,
+            nodes: &[pack, owner],
+            inputs: graph.inputs(),
+            outputs: graph.outputs(),
+        },
+        leaf,
+        &nxrt_ir::graph_rewrite::PassContext::new(),
+    ) else {
+        panic!("a packed capture cannot become a byte-addressable child input");
+    };
+    let error = error.to_string();
+    assert!(
+        error.contains("captures") && error.contains("packed") && error.contains("Uint4"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -963,23 +1493,33 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
     }
     let weights = Arc::new(WeightStore::new());
     let ep = provider(weights.clone());
-    let rejection = match ep.get_tensor_body_kernel(TensorBodyRequest {
+    let nodes = [down, first, activation];
+    let input_ports = [down_weight, x, first_weight];
+    let output_ports = [y];
+    let request = |graph, output_storage| TensorBodyRequest {
         initializer_resolver: None,
         execution_resources: None,
-        output_storage: nxrt_ep_api::TensorBodyOutputStorage::CallerProvided,
+        output_storage,
         scope: GraphKernelScope::Unscoped,
-        graph: &graph,
-        nodes: &[down, first, activation],
-        inputs: &[down_weight, x, first_weight],
-        outputs: &[y],
-    }) {
-        Ok(_) => panic!("owned-output Executor must reject borrowed destination requirement"),
-        Err(error) => error.to_string(),
+        graph,
+        nodes: &nodes,
+        inputs: &input_ports,
+        outputs: &output_ports,
     };
-    assert!(
-        rejection.contains("cannot execute into caller-provided storage"),
-        "{rejection}"
-    );
+    let caller_provided = nxrt_ep_api::TensorBodyOutputStorage::CallerProvided;
+    let borrowed = ep
+        .get_tensor_body_kernel(request(&graph, caller_provided))
+        .unwrap();
+    assert!(!borrowed.has_kernel_sized_outputs());
+    let mut dynamic = graph.clone();
+    let symbol = dynamic.intern_symbol("runtime_rows");
+    dynamic
+        .value_mut(y)
+        .set_shape(vec![Dim::Symbolic(symbol), Dim::Static(2)]);
+    let Err(error) = ep.get_tensor_body_kernel(request(&dynamic, caller_provided)) else {
+        panic!("borrowed output compilation must decline an unbound extent");
+    };
+    assert!(error.to_string().contains("has no fixed Host shape"));
     // Reorder runtime slots independently from source node operands.
     let expert = ep
         .get_tensor_body_kernel(TensorBodyRequest {
@@ -1069,7 +1609,48 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
             actual.iter().map(|x| (-x).to_bits()).collect::<Vec<_>>(),
             expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
         );
+        let inputs = [
+            view(&down_tensor, &[2, 1]),
+            view(&input, &[2, 1]),
+            view(&first_tensor, &[3, 1]),
+        ];
+        let mut destination = [f32::NAN; 6];
+        let wrong_shape = TensorMut::new(
+            nxrt_ep_api::DevicePtrMut(destination.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[4],
+            &[1],
+            nxrt_ir::DeviceId::cpu(),
+        );
+        let error = borrowed.execute(&inputs, &mut [wrong_shape]).unwrap_err();
+        assert!(error.to_string().contains("matching declared"));
+        assert!(destination.iter().all(|value| value.is_nan()));
+        let output = TensorMut::new(
+            nxrt_ep_api::DevicePtrMut(destination.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[2, 2],
+            &[2, 1],
+            nxrt_ir::DeviceId::cpu(),
+        )
+        .with_byte_offset(size_of::<f32>());
+        borrowed.execute(&inputs, &mut [output]).unwrap();
+        assert!(destination[0].is_nan() && destination[5].is_nan());
+        assert_eq!(&destination[1..5], &actual);
     }
+    let kernel = borrowed
+        .as_ref()
+        .as_any()
+        .downcast_ref::<NativeGraphKernel<Executor>>()
+        .unwrap();
+    let executor = kernel.inspect_execution().unwrap();
+    assert!(!executor.buffers.contains_key(&y));
+    assert!(
+        executor
+            .scratch_external_bindings
+            .outputs
+            .values()
+            .all(|binding| binding.ptr == 0)
+    );
 }
 
 #[test]
@@ -1141,6 +1722,306 @@ fn tensor_body_compilation_rejects_invalid_regions_and_missing_compilers() {
         unsupported.contains("no compiler") && unsupported.contains("GraphKernelCompiler"),
         "{unsupported}"
     );
+}
+
+#[test]
+fn borrowed_tensor_body_declines_outputs_without_a_direct_write_contract() {
+    let cpu = provider(Arc::new(WeightStore::new()));
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let input = graph.create_named_value("input", DataType::Float32, static_shape([2]));
+    graph.add_input(input);
+    let constant = graph.create_named_value("constant", DataType::Float32, static_shape([2]));
+    graph.set_initializer(
+        constant,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![2],
+            [1f32, 2.].into_iter().flat_map(f32::to_le_bytes).collect(),
+        ))),
+    );
+    let sum = graph.create_named_value("sum", DataType::Float32, static_shape([2]));
+    let add = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(input), Some(constant)],
+        vec![sum],
+    ));
+    graph.add_output(sum);
+    fn decline(
+        cpu: &CpuExecutionProvider,
+        graph: &Graph,
+        nodes: &[NodeId],
+        inputs: &[ValueId],
+        outputs: &[ValueId],
+    ) -> String {
+        let Err(error) = cpu.get_tensor_body_kernel(TensorBodyRequest {
+            initializer_resolver: None,
+            execution_resources: None,
+            output_storage: nxrt_ep_api::TensorBodyOutputStorage::CallerProvided,
+            scope: GraphKernelScope::Unscoped,
+            graph,
+            nodes,
+            inputs,
+            outputs,
+        }) else {
+            panic!("the body does not prove a direct write to every caller output");
+        };
+        error.to_string()
+    }
+    for forwarded in [input, constant] {
+        let error = decline(&cpu, &graph, &[add], &[input], &[forwarded, sum]);
+        assert!(error.contains("no producing node"), "{error}");
+    }
+
+    let mut empty = Graph::new();
+    empty.set_opset_import("", 29);
+    let x = empty.create_named_value("x", DataType::Float32, static_shape([0]));
+    let y = empty.create_named_value("y", DataType::Float32, static_shape([0]));
+    empty.add_input(x);
+    empty.add_output(y);
+    let neg = empty.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![y]));
+    let error = decline(&cpu, &empty, &[neg], &[x], &[y]);
+    assert!(error.contains("nonempty, addressable"), "{error}");
+
+    let (conditional, node) = if_graph();
+    let error = decline(
+        &cpu,
+        &conditional,
+        &[node],
+        &conditional.inputs()[1..],
+        conditional.outputs(),
+    );
+    assert!(
+        error.contains("not a straight-line tensor program"),
+        "{error}"
+    );
+}
+
+#[test]
+fn selected_host_body_declines_packed_kernel_owned_outputs() {
+    use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
+
+    let cpu = provider(Arc::new(WeightStore::new()));
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let rows = graph.intern_symbol("rows");
+    let shape = vec![Dim::Symbolic(rows)];
+    let x = graph.create_named_value("x", DataType::Float32, shape.clone());
+    let y = graph.create_named_value("y", DataType::Uint4, shape);
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![y]);
+    cast.attributes.insert(
+        "to".into(),
+        Attribute::Int(i64::from(DataType::Uint4.to_onnx())),
+    );
+    let node = graph.insert_node(cast);
+    let Err(error) = NativeGraphCompiler::default().compile_host_region(
+        TensorBodyRequest {
+            initializer_resolver: None,
+            execution_resources: None,
+            output_storage: TensorBodyOutputStorage::KernelOwned,
+            scope: GraphKernelScope::Unscoped,
+            graph: &graph,
+            nodes: &[node],
+            inputs: &[x],
+            outputs: &[y],
+        },
+        cpu.fork_for_native_execution().unwrap(),
+        &nxrt_ir::graph_rewrite::PassContext::new().with_required_only(),
+    ) else {
+        panic!("packed output must decline before a kernel-owned body is compiled");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("kernel-owned Host outputs must be byte-addressable")
+    );
+}
+
+#[test]
+fn selected_host_body_preserves_optimization_levels_and_folded_outputs() {
+    use nxrt_ep_api::{DeviceId, GraphKernelCompiler, TensorBodyOutputStorage};
+    use nxrt_ir::graph_rewrite::PassContext;
+
+    let cpu = provider(Arc::new(WeightStore::new()));
+    let compiler = NativeGraphCompiler::default();
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Int64, static_shape([2]));
+    let extent = graph.create_named_value("extent", DataType::Int64, static_shape([1]));
+    let sum = graph.create_named_value("sum", DataType::Int64, static_shape([2]));
+    graph.add_input(x);
+    graph.add_output(extent);
+    graph.add_output(sum);
+    let nodes = [
+        graph.insert_node(Node::new(NodeId(0), "Shape", vec![Some(x)], vec![extent])),
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(x), Some(extent)],
+            vec![sum],
+        )),
+    ];
+    let output = |ptr: *mut i64, shape| {
+        TensorMut::new(
+            nxrt_ep_api::DevicePtrMut(ptr.cast()),
+            DataType::Int64,
+            shape,
+            &[1],
+            DeviceId::cpu(),
+        )
+    };
+
+    for (context, expect_fold) in [
+        (PassContext::new().with_required_only(), false),
+        (PassContext::new().with_folding_only(), true),
+        (PassContext::new(), true),
+    ] {
+        let kernel = compiler
+            .compile_host_region(
+                TensorBodyRequest {
+                    initializer_resolver: None,
+                    execution_resources: None,
+                    output_storage: TensorBodyOutputStorage::CallerProvided,
+                    scope: GraphKernelScope::Unscoped,
+                    graph: &graph,
+                    nodes: &nodes,
+                    inputs: &[x],
+                    outputs: &[extent, sum],
+                },
+                cpu.fork_for_native_execution().unwrap(),
+                &context,
+            )
+            .unwrap();
+        {
+            let compiled = kernel
+                .as_ref()
+                .as_any()
+                .downcast_ref::<NativeGraphKernel<Executor>>()
+                .unwrap()
+                .inspect_execution()
+                .unwrap();
+            assert_eq!(compiled.graph.is_constant_initializer(extent), expect_fold);
+        }
+        for data in [[0_i64, 1], [-1, 0]] {
+            let mut first = [i64::MIN];
+            let mut second = [i64::MIN; 2];
+            let input = TensorView::new(
+                DevicePtr(data.as_ptr().cast()),
+                DataType::Int64,
+                &[2],
+                &[1],
+                DeviceId::cpu(),
+            );
+            kernel
+                .execute(
+                    &[input],
+                    &mut [
+                        output(first.as_mut_ptr(), &[1]),
+                        output(second.as_mut_ptr(), &[2]),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(first, [2]);
+            assert_eq!(second, data.map(|value| value + 2));
+        }
+    }
+}
+
+#[test]
+fn borrowed_tensor_body_materializes_views_and_refuses_overlapping_ports() {
+    let cpu = provider(Arc::new(WeightStore::new()));
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 3]));
+    let neg = graph.create_named_value("neg", DataType::Float32, static_shape([2, 3]));
+    let transposed =
+        graph.create_named_value("transposed", DataType::Float32, static_shape([3, 2]));
+    graph.add_input(x);
+    graph.set_outputs(vec![transposed, neg]);
+    let nodes = [
+        graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![neg])),
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Transpose",
+            vec![Some(neg)],
+            vec![transposed],
+        )),
+    ];
+    let kernel = cpu
+        .get_tensor_body_kernel(TensorBodyRequest {
+            initializer_resolver: None,
+            execution_resources: None,
+            output_storage: nxrt_ep_api::TensorBodyOutputStorage::CallerProvided,
+            scope: GraphKernelScope::Unscoped,
+            graph: &graph,
+            nodes: &nodes,
+            inputs: &[x],
+            outputs: &[transposed, neg],
+        })
+        .unwrap();
+    let output = |ptr: *mut f32, transposed| {
+        let (shape, strides) = if transposed {
+            (&[3, 2], &[2, 1])
+        } else {
+            (&[2, 3], &[3, 1])
+        };
+        TensorMut::new(
+            nxrt_ep_api::DevicePtrMut(ptr.cast()),
+            DataType::Float32,
+            shape,
+            strides,
+            nxrt_ir::DeviceId::cpu(),
+        )
+    };
+    let mut source = [1f32, 2., 3., 4., 5., 6., f32::NAN];
+    let input_ptr = source.as_mut_ptr();
+    let input = TensorView::new(
+        DevicePtr(input_ptr.cast()),
+        DataType::Float32,
+        &[2, 3],
+        &[3, 1],
+        nxrt_ir::DeviceId::cpu(),
+    );
+    let mut second = [f32::NAN; 6];
+    let error = kernel
+        .execute(
+            std::slice::from_ref(&input),
+            &mut [
+                output(input_ptr.wrapping_add(1), true),
+                output(second.as_mut_ptr(), false),
+            ],
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("overlaps input 'x'"));
+    assert_eq!(&source[..6], &[1., 2., 3., 4., 5., 6.]);
+    assert!(source[6].is_nan() && second.iter().all(|value| value.is_nan()));
+
+    let mut overlapping = [f32::NAN; 7];
+    let ptr = overlapping.as_mut_ptr();
+    let error = kernel
+        .execute(
+            std::slice::from_ref(&input),
+            &mut [output(ptr, true), output(ptr.wrapping_add(1), false)],
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("overlaps another output"));
+    assert!(overlapping.iter().all(|value| value.is_nan()));
+
+    let mut first = [f32::NAN; 6];
+    kernel
+        .execute(
+            &[input],
+            &mut [
+                output(first.as_mut_ptr(), true),
+                output(second.as_mut_ptr(), false),
+            ],
+        )
+        .unwrap();
+    assert_eq!(first, [-1., -4., -2., -5., -3., -6.]);
+    assert_eq!(second, [-1., -2., -3., -4., -5., -6.]);
 }
 
 #[test]
@@ -1385,7 +2266,7 @@ fn mlx_plugin_receives_cold_session_options() {
     let frozen = nxrt_ir::FrozenGraph::build(plugin_config_test_graph()).unwrap();
     let view = frozen.view();
     let claims = nxrt_ep_api::abi::OrtGraphView::new(&view)
-        .query_plugin_capabilities(&library, None, None)
+        .query_plugin_capabilities(&library, None, None, None, None)
         .unwrap();
     assert_eq!(claims.len(), 1);
     assert_eq!(claims[0].node_ids, [NodeId(0)]);
@@ -1407,7 +2288,7 @@ fn mlx_plugin_rejects_invalid_cold_configuration() {
     let frozen = nxrt_ir::FrozenGraph::build(graph.clone()).unwrap();
     let view = frozen.view();
     let error = OrtGraphView::new(&view)
-        .query_plugin_capabilities(&library, None, None)
+        .query_plugin_capabilities(&library, None, None, None, None)
         .unwrap_err();
     let message = error.to_string();
     assert!(

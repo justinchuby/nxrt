@@ -56,7 +56,7 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
   independent test fixtures.
 - `com.microsoft` is an ingress-only legacy compatibility domain (aside from
   `com.microsoft::EPContext` as the ONNX Runtime precompiled-context
-  interchange container). Importers (`onnx-torch-importer`, `nxrt-mobius`)
+  interchange container). Importers (`onnx-torch-importer`, `onnx-gguf-importer`)
   and device-independent optimizers must not emit `com.microsoft` nodes or add/extend
   `com.microsoft` schemas. Before EP handoff, `nxrt-optimizer` lowers
   eligible `com.microsoft` operators to standard `ai.onnx` (opset 17–29) or
@@ -119,10 +119,6 @@ type identities and packaged source evidence must remain inspectable.
 
 ## Components not wired into the normal product path
 
-- `nxrt-cpuinfo` is a standalone native-library wrapper with no inbound
-  workspace dependency. CPU kernels currently use their own lightweight ISA or
-  topology detection. Keeping the library does not mean it controls dispatch;
-  adding it to the CPU EP would add CMake/bindgen/submodule build requirements.
 - `nxrt-comm` provides a communicator abstraction, in-process oracle and
   ordering/ownership conformance. This is not evidence that distributed model
   execution is integrated.
@@ -174,7 +170,9 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-metadata`](../../crates/nxrt-metadata/Cargo.toml) | Metadata parsing and validation for generative ONNX models |
 | [`nxrt-minijinja`](../../crates/nxrt-minijinja/Cargo.toml) | a powerful template engine for Rust with minimal dependencies |
 | [`nxrt-minijinja-contrib`](../../crates/nxrt-minijinja-contrib/Cargo.toml) | Extra utilities for MiniJinja |
-| [`nxrt-mobius`](../../crates/nxrt-mobius/Cargo.toml) | Typed model graph construction and input frontends for Native GenAI inference |
+| [`nxrt-mobius`](../../crates/nxrt-mobius/Cargo.toml) | Source-neutral typed ONNX model graph construction |
+| [`onnx-gguf-importer`](../../crates/onnx-gguf-importer/Cargo.toml) | GGUF source roles, companion pairing, and lowering through Mobius |
+| [`onnx-transformers-importer`](../../crates/onnx-transformers-importer/Cargo.toml) | Local Transformers config and SafeTensors roles lowered through Mobius; no Hub or custom model code |
 | [`nxrt-model-io`](../../crates/nxrt-model-io/Cargo.toml) | Backend-neutral model text and workflow I/O contracts |
 | [`nxrt-ort`](../../crates/nxrt-ort/Cargo.toml) | Safe Rust APIs for generative model inference with ONNX Runtime |
 | [`nxrt-api`](../../crates/nxrt-api/Cargo.toml) | Pure Rust plugin wire types and layout checks |
@@ -194,7 +192,6 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-capi`](../../crates/nxrt-capi/Cargo.toml) | C ABI for the ORT 2.0 runtime: a libonnxruntime.so drop-in surface (skeleton) |
 | [`nxrt-comm`](../../crates/nxrt-comm/Cargo.toml) | Runtime communicator, in-process collective oracle, ordering sequencer, and buffer leases |
 | [`nxrt-cost-model`](../../crates/nxrt-cost-model/Cargo.toml) | Placement cost model for the ORT 2.0 runtime (docs/architecture/ORT2.md §6): machine-specific device/transfer rate profiles that combine with EP-reported kernel structure to estimate cost. Calibrated from hardware probes, serializable for offline planning. |
-| [`nxrt-cpuinfo`](../../crates/nxrt-cpuinfo/Cargo.toml) | CPU hardware detection via pytorch/cpuinfo FFI bindings |
 | [`nxrt-cuda-memory`](../../crates/nxrt-cuda-memory/Cargo.toml) | CUDA device memory for the ORT 2.0 runtime: allocators, virtual memory, and governor accounting, separate from operator implementations |
 | [`nxrt-dlpack`](../../crates/nxrt-dlpack/Cargo.toml) | DLPack v1.0 C-ABI structs and a memory-owning DLManagedTensor exporter |
 | [`nxrt-eager`](../../crates/nxrt-eager/Cargo.toml) | Eager (single-op) execution engine for the ORT 2.0 runtime: dispatch individual ONNX ops to EP kernels without building a graph (docs/execution/EAGER.md) |

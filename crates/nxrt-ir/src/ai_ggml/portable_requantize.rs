@@ -112,24 +112,7 @@ pub fn expand(graph: &mut Graph, node: &Node) -> Option<Node> {
         } else {
             encode_block(&mut body, format, block, invalid)?
         };
-        // An out-of-range Gather is the portable assertion for an input
-        // that the GGML encoder cannot encode. Zero is the success byte.
-        let invalid = body.cast(invalid, Int64);
-        let invalid = body.reshape(invalid, &[-1], Int64);
-        let valid = body.vector(&[0]);
-        let invalid = body.op(
-            "Concat",
-            &[invalid, valid],
-            Int64,
-            [("axis", Attribute::Int(0))],
-        );
-        let invalid = body.reduce("ReduceMax", invalid, &[0], Int64, false);
-        let zeros = inline_constant(body.0, Uint8, vec![1], vec![0]);
-        let checked = body.binary("Gather", zeros, invalid, Uint8);
-        let encoded = body.cast(encoded, Int32);
-        let checked = body.cast(checked, Int32);
-        let checked = body.binary("Add", encoded, checked, Int32);
-        body.cast(checked, Uint8)
+        assert_encodable(&mut body, encoded, invalid)
     };
     let dims = body.vector(&[-1]);
     let mut result = Node::new(
@@ -142,7 +125,28 @@ pub fn expand(graph: &mut Graph, node: &Node) -> Option<Node> {
     Some(result)
 }
 
-fn encode_block(
+/// An out-of-range Gather is the portable assertion for an input that the
+/// GGML encoder cannot encode. Zero is the success byte.
+pub(super) fn assert_encodable(body: &mut Body<'_>, encoded: ValueId, invalid: ValueId) -> ValueId {
+    let invalid = body.cast(invalid, Int64);
+    let invalid = body.reshape(invalid, &[-1], Int64);
+    let valid = body.vector(&[0]);
+    let invalid = body.op(
+        "Concat",
+        &[invalid, valid],
+        Int64,
+        [("axis", Attribute::Int(0))],
+    );
+    let invalid = body.reduce("ReduceMax", invalid, &[0], Int64, false);
+    let zeros = inline_constant(body.0, Uint8, vec![1], vec![0]);
+    let checked = body.binary("Gather", zeros, invalid, Uint8);
+    let encoded = body.cast(encoded, Int32);
+    let checked = body.cast(checked, Int32);
+    let checked = body.binary("Add", encoded, checked, Int32);
+    body.cast(checked, Uint8)
+}
+
+pub(super) fn encode_block(
     body: &mut Body<'_>,
     format: Format,
     block: ValueId,
@@ -298,7 +302,7 @@ fn float_vector(body: &mut Body<'_>, values: &[f32]) -> ValueId {
     )
 }
 
-fn nonfinite(body: &mut Body<'_>, value: ValueId) -> ValueId {
+pub(super) fn nonfinite(body: &mut Body<'_>, value: ValueId) -> ValueId {
     let nan = body.unary("IsNaN", value, Bool);
     let inf = body.unary("IsInf", value, Bool);
     body.binary("Or", nan, inf, Bool)
@@ -308,7 +312,7 @@ fn byte(body: &mut Body<'_>, value: u8) -> ValueId {
     inline_constant(body.0, Uint8, vec![], vec![value])
 }
 
-fn bit_cast(body: &mut Body<'_>, input: ValueId, dtype: DataType) -> ValueId {
+pub(super) fn bit_cast(body: &mut Body<'_>, input: ValueId, dtype: DataType) -> ValueId {
     body.op(
         "BitCast",
         &[input],

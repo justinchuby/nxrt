@@ -2,12 +2,15 @@
 //! standard ONNX ops (`CausalDepthwiseConv` + opset-29 `LinearAttention`
 //! with `update_rule="gated"` and inverse GQA).
 use super::{
-    CausalDepthwiseConv, Linear, ShortConvActivation, ShortConvInputs, compute_dtype, invalid,
+    CausalDepthwiseConv, Linear, ShortConvActivation, compute_dtype, invalid,
+    mamba::{MambaFeedback, MambaMixer, RawMambaFeedback},
     read_parameter, split_last,
 };
+use crate::state::{LinearAttentionInputs, LinearAttentionOptions, LinearAttentionUpdate};
 use crate::{
     Result,
     builder::{Input, Module, OpBuilder, Parameter, Value},
+    functional::rms_norm,
 };
 use nxrt_ir::{Attribute, DataType};
 
@@ -197,14 +200,7 @@ impl Mamba2Mixer {
             scale = op.reshape_to(&scale, &[self.config.d_inner as i64])?;
         }
         if self.config.n_groups == 1 {
-            return op.onnx(
-                "RMSNormalization",
-                &[Input::Value(&input), Input::Value(&scale)],
-                &[
-                    ("axis", Attribute::Int(-1)),
-                    ("epsilon", Attribute::Float(self.config.epsilon)),
-                ],
-            );
+            return rms_norm(op, &input, &scale, -1, self.config.epsilon);
         }
         let group_size = (self.config.d_inner / self.config.n_groups) as i64;
         let grouped = op.reshape_to(&input, &[0, 0, self.config.n_groups as i64, group_size])?;
@@ -232,12 +228,35 @@ impl Module for Mamba2Mixer {
     type Outputs = Mamba2MixerOutputs;
 
     fn forward(&self, op: &mut OpBuilder<'_>, input: Self::Inputs) -> Result<Self::Outputs> {
-        op.type_info(&input.hidden)?;
+        let (output, convolution_history, recurrent_state) = self.forward_with_raw(
+            op,
+            input.hidden,
+            RawMambaFeedback {
+                convolution: input.convolution_history,
+                recurrent: input.recurrent_state,
+            },
+        )?;
+        Ok(Mamba2MixerOutputs {
+            output,
+            convolution_history,
+            recurrent_state,
+        })
+    }
+}
+
+impl MambaMixer for Mamba2Mixer {
+    fn forward_step<F: MambaFeedback>(
+        &self,
+        op: &mut OpBuilder<'_>,
+        hidden: Value,
+        state: &F,
+    ) -> Result<(Value, F::History, F::Matrix)> {
+        op.type_info(&hidden)?;
         let cfg = self.config;
         let bc_width = cfg.n_groups * cfg.d_state;
         let conv_channels = cfg.d_inner + 2 * bc_width;
 
-        let projected = self.in_proj.forward(op, input.hidden)?;
+        let projected = self.in_proj.forward(op, hidden)?;
         let mut parts =
             split_last(op, &projected, &[cfg.d_inner, conv_channels, cfg.n_heads])?.into_iter();
         let z = parts
@@ -251,14 +270,8 @@ impl Module for Mamba2Mixer {
             .ok_or_else(|| invalid("Mamba-2 split missing dt branch"))?;
 
         let xbc_t = op.transpose(&xbc, &[0, 2, 1])?;
-        let conv_out = self.conv.forward(
-            op,
-            ShortConvInputs {
-                input: xbc_t,
-                past: input.convolution_history,
-            },
-        )?;
-        let xbc_conv = op.transpose(&conv_out.output, &[0, 2, 1])?;
+        let (conv, history) = state.convolve(op, &self.conv, xbc_t)?;
+        let xbc_conv = op.transpose(&conv, &[0, 2, 1])?;
         let mut xbc_parts =
             split_last(op, &xbc_conv, &[cfg.d_inner, bc_width, bc_width])?.into_iter();
         let x = xbc_parts
@@ -289,35 +302,16 @@ impl Module for Mamba2Mixer {
         let x_dt_4d = op.mul(&x_4d, &dt_4d)?;
         let x_dt = op.reshape_to(&x_dt_4d, &[0, 0, cfg.d_inner as i64])?;
 
-        let mut la_outputs = op
-            .onnx_multi(
-                "LinearAttention",
-                2,
-                &[
-                    Input::Value(&c_proj),
-                    Input::Value(&b_proj),
-                    Input::Value(&x_dt),
-                    input
-                        .recurrent_state
-                        .as_ref()
-                        .map_or(Input::Missing, Input::Value),
-                    Input::Value(&decay),
-                ],
-                &[
-                    ("q_num_heads", Attribute::Int(cfg.n_groups as i64)),
-                    ("kv_num_heads", Attribute::Int(cfg.n_groups as i64)),
-                    ("v_num_heads", Attribute::Int(cfg.n_heads as i64)),
-                    ("scale", Attribute::Float(1.0)),
-                    ("update_rule", Attribute::String(b"gated".to_vec())),
-                ],
-            )?
-            .into_iter();
-        let y_ssm = la_outputs
-            .next()
-            .ok_or_else(|| invalid("Mamba-2 LinearAttention missing output"))?;
-        let present_state = la_outputs
-            .next()
-            .ok_or_else(|| invalid("Mamba-2 LinearAttention missing present_state"))?;
+        let (y_ssm, present_state) = state.recur(
+            op,
+            LinearAttentionInputs {
+                query: &c_proj,
+                key: &b_proj,
+                value: &x_dt,
+                update: LinearAttentionUpdate::Gated { log_decay: &decay },
+            },
+            LinearAttentionOptions::grouped(cfg.n_groups, cfg.n_heads)?,
+        )?;
 
         let mut y = if let Some(d_param) = &self.d_skip {
             let mut d_skip = read_parameter(op, d_param, cfg.dtype)?;
@@ -349,10 +343,6 @@ impl Module for Mamba2Mixer {
         }
 
         let output = self.out_proj.forward(op, y)?;
-        Ok(Mamba2MixerOutputs {
-            output,
-            convolution_history: conv_out.present,
-            recurrent_state: present_state,
-        })
+        Ok((output, history, present_state))
     }
 }

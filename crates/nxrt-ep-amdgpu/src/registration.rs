@@ -4,11 +4,12 @@ use std::sync::{Arc, Mutex};
 
 use crate::AmdGpuExecutionProvider;
 use nxrt_ep_api::ExecutionProvider;
-use nxrt_ep_api::abi::GovernedDeviceV1;
 use nxrt_ep_api::abi::extensions::{
-    CAP_CREATE_CONFIGURED_FACTORY_V1, CAP_RETAIN_MODEL_FUNCTION_V1, NxrtEpExtensionsV1,
-    respond_extensions_v1,
+    CAP_CREATE_CONFIGURED_FACTORY_V1, CAP_INDEPENDENT_COMPUTE_INFOS_V1, CAP_PROBE_DEVICE_MEMORY_V1,
+    CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1, CAP_RETAIN_MODEL_FUNCTION_V1, DeviceMemoryInfo,
+    NxrtEpExtensionsV1, respond_extensions_v1, write_c_error,
 };
+use nxrt_ep_api::abi::{ForeignDeviceGovernor, GovernedDeviceV1};
 use nxrt_ep_plugin::device::DeviceSupport;
 use nxrt_ep_plugin::factory::{self, ExportedFactory};
 use nxrt_ep_plugin::nxrt_api as ort;
@@ -18,6 +19,21 @@ static BOUND_HOST: Mutex<Option<usize>> = Mutex::new(None);
 const AMDGPU_PROVIDER_NAME: &str = "amdgpu_ep";
 const AMDGPU_ORDINAL_OPTION: &str = "amdgpu.device_ordinal";
 const MASKED_FLASH_GRAPH: &[u8] = b"amdgpu.masked_flash_graph";
+
+fn library_directory() -> nxrt_ep_api::Result<std::path::PathBuf> {
+    #[cfg(feature = "bundle-runtime")]
+    {
+        nxrt_ep_plugin::pin::plugin_directory()
+            .map(|dir| dir.join("rocm/lib"))
+            .ok_or_else(|| {
+                nxrt_ep_api::EpError::KernelFailed(
+                    "register the absolute AMD GPU plugin path with its rocm/lib runtime".into(),
+                )
+            })
+    }
+    #[cfg(not(feature = "bundle-runtime"))]
+    Ok("/opt/rocm/lib".into())
+}
 
 unsafe fn query_api(api_base: *const ort::OrtApiBase, version: u32) -> *const ort::OrtApi {
     if api_base.is_null() {
@@ -45,6 +61,7 @@ unsafe fn create_factory(
     out: *mut *mut ort::OrtEpFactory,
     ordinal: u32,
     masked_flash_graph: Option<bool>,
+    governor: Option<ForeignDeviceGovernor>,
 ) -> *mut ort::OrtStatus {
     let api = unsafe { query_api(api_base, ort::ORT_API_VERSION) };
     if api.is_null() {
@@ -69,20 +86,10 @@ unsafe fn create_factory(
             )
         };
     }
-    #[cfg(feature = "bundle-runtime")]
-    let library_dir = match nxrt_ep_plugin::pin::plugin_directory() {
-        Some(dir) => dir.join("rocm/lib"),
-        None => {
-            return unsafe {
-                status(
-                    api_base,
-                    "Register the absolute AMD GPU plugin path with its rocm/lib runtime",
-                )
-            };
-        }
+    let library_dir = match library_directory() {
+        Ok(path) => path,
+        Err(error) => return unsafe { status(api_base, &error.to_string()) },
     };
-    #[cfg(not(feature = "bundle-runtime"))]
-    let library_dir = std::path::PathBuf::from("/opt/rocm/lib");
     let provider = match AmdGpuExecutionProvider::load(&library_dir, ordinal) {
         Ok(provider) => provider,
         Err(error) => return unsafe { status(api_base, &error.to_string()) },
@@ -92,6 +99,15 @@ unsafe fn create_factory(
         // factory may request this profile; its host owns the bindings and
         // quarantines them on unconfirmed completion.
         unsafe { provider.with_masked_flash_graph(aggregate) }
+    } else {
+        provider
+    };
+    let is_governed = governor.is_some();
+    let provider = if let Some(governor) = governor {
+        match provider.with_governed_memory(governor) {
+            Ok(provider) => provider,
+            Err(error) => return unsafe { status(api_base, &error.to_string()) },
+        }
     } else {
         provider
     };
@@ -122,8 +138,14 @@ unsafe fn create_factory(
         unsafe {
             let factory = &mut *(*out).cast::<ExportedFactory>();
             factory.bound_hardware_vendor = Some(c"AMD");
-            factory.device_initializer_ownership = factory::DeviceInitializerOwnership::Provider;
-            factory.device_initializer_rewrites = true;
+            if is_governed {
+                factory.device_initializer_ownership =
+                    factory::DeviceInitializerOwnership::Governed;
+            } else {
+                factory.device_initializer_ownership =
+                    factory::DeviceInitializerOwnership::Provider;
+                factory.device_initializer_rewrites = true;
+            }
         }
         *bound = Some(api.addr());
     }
@@ -150,7 +172,7 @@ pub unsafe extern "C" fn CreateEpFactories(
             );
         }
         *out = ptr::null_mut();
-        let result = create_factory(api_base, out, 0, None);
+        let result = create_factory(api_base, out, 0, None, None);
         if result.is_null() && !(*out).is_null() {
             *count = 1;
         }
@@ -188,63 +210,34 @@ unsafe extern "C" fn create_configured(
             );
         }
         *out = ptr::null_mut();
-        if !governed.is_null() {
-            return status(
-                api_base,
-                "AMD GPU plugin does not implement governed device allocations; select the standard device factory",
-            );
-        }
-        let mut ordinal = None;
-        let mut masked_flash_graph = None;
-        if count > 2 || (count != 0 && (keys.is_null() || values.is_null())) {
-            return status(
-                api_base,
-                "AMD GPU configured factory accepts amdgpu.device_ordinal and amdgpu.masked_flash_graph=1 or aggregate",
-            );
-        }
-        for i in 0..count {
-            let (key, value) = (*keys.add(i), *values.add(i));
-            if key.is_null() || value.is_null() {
-                return status(
-                    api_base,
-                    "AMD GPU configured factory needs a nonnull option name and value",
-                );
-            }
-            match CStr::from_ptr(key).to_bytes() {
-                key if key == AMDGPU_ORDINAL_OPTION.as_bytes() && ordinal.is_none() => {
-                    let Some(n) = CStr::from_ptr(value)
-                        .to_str()
-                        .ok()
-                        .and_then(|s| s.parse::<u32>().ok())
-                    else {
+        match parse_factory_options(keys, values, count) {
+            Ok((ordinal, masked_flash_graph)) => {
+                let governor = if governed.is_null() {
+                    None
+                } else {
+                    let Some(governor) = ForeignDeviceGovernor::retain(governed) else {
                         return status(
                             api_base,
-                            "amdgpu.device_ordinal must be a nonnegative visible HIP GPU ordinal",
+                            "AMD GPU governed factory needs a live host memory governor",
                         );
                     };
-                    ordinal = Some(n);
-                }
-                MASKED_FLASH_GRAPH if masked_flash_graph.is_none() => {
-                    match CStr::from_ptr(value).to_bytes() {
-                        b"1" => masked_flash_graph = Some(false),
-                        b"aggregate" => masked_flash_graph = Some(true),
-                        _ => {
-                            return status(
-                                api_base,
-                                "amdgpu.masked_flash_graph requires 1 for region graphs or aggregate for a shared-mask partition",
-                            );
-                        }
+                    if masked_flash_graph.is_some()
+                        || ordinal.is_some_and(|ordinal| ordinal != governor.ordinal())
+                    {
+                        return status(
+                            api_base,
+                            "AMD GPU governed factory requires the host-authorized ordinal and cannot select masked Flash recording; remove the conflicting factory options",
+                        );
                     }
-                }
-                _ => {
-                    return status(
-                        api_base,
-                        "AMD GPU configured factory accepts amdgpu.device_ordinal and amdgpu.masked_flash_graph (1 or aggregate) once each",
-                    );
-                }
+                    Some(governor)
+                };
+                let ordinal = ordinal
+                    .or_else(|| governor.as_ref().map(ForeignDeviceGovernor::ordinal))
+                    .unwrap_or(0);
+                create_factory(api_base, out, ordinal, masked_flash_graph, governor)
             }
+            Err(reason) => status(api_base, reason),
         }
-        create_factory(api_base, out, ordinal.unwrap_or(0), masked_flash_graph)
     });
     result.unwrap_or_else(|_| unsafe {
         status(
@@ -252,6 +245,61 @@ unsafe extern "C" fn create_configured(
             "AMD GPU configured factory creation panicked; no factory registered",
         )
     })
+}
+
+/// # Safety
+/// Nonnull arrays must have `count` live pointers to NUL-terminated strings.
+unsafe fn parse_factory_options(
+    keys: *const *const c_char,
+    values: *const *const c_char,
+    count: usize,
+) -> Result<(Option<u32>, Option<bool>), &'static str> {
+    let mut ordinal = None;
+    let mut masked_flash_graph = None;
+    if count > 2 || (count != 0 && (keys.is_null() || values.is_null())) {
+        return Err(
+            "AMD GPU configured factory accepts amdgpu.device_ordinal and amdgpu.masked_flash_graph=1 or aggregate",
+        );
+    }
+    for i in 0..count {
+        // SAFETY: the configured-call ABI owns and borrows these arrays.
+        let (key, value) = unsafe { (*keys.add(i), *values.add(i)) };
+        if key.is_null() || value.is_null() {
+            return Err("AMD GPU configured factory needs a nonnull option name and value");
+        }
+        // SAFETY: each nonnull caller string is live and terminated during this call.
+        let (key, value) = unsafe { (CStr::from_ptr(key), CStr::from_ptr(value)) };
+        match key.to_bytes() {
+            key if key == AMDGPU_ORDINAL_OPTION.as_bytes() && ordinal.is_none() => {
+                ordinal = Some(
+                    value
+                        .to_str()
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .ok_or(
+                            "amdgpu.device_ordinal must be a nonnegative visible HIP GPU ordinal",
+                        )?,
+                );
+            }
+            MASKED_FLASH_GRAPH if masked_flash_graph.is_none() => {
+                masked_flash_graph = Some(match value.to_bytes() {
+                    b"1" => false,
+                    b"aggregate" => true,
+                    _ => {
+                        return Err(
+                            "amdgpu.masked_flash_graph requires 1 for region graphs or aggregate for a shared-mask partition",
+                        );
+                    }
+                });
+            }
+            _ => {
+                return Err(
+                    "AMD GPU configured factory accepts amdgpu.device_ordinal and amdgpu.masked_flash_graph (1 or aggregate) once each",
+                );
+            }
+        }
+    }
+    Ok((ordinal, masked_flash_graph))
 }
 
 unsafe extern "C" fn retain_model_function(function: *const u8, len: usize, opset: u64) -> u8 {
@@ -262,6 +310,29 @@ unsafe extern "C" fn retain_model_function(function: *const u8, len: usize, opse
         // SAFETY: Host supplies exactly `len` readable bytes for this call.
         let bytes = unsafe { std::slice::from_raw_parts(function, len) };
         crate::classify_packed_function(bytes, opset)
+    })
+    .unwrap_or(0)
+}
+
+unsafe extern "C" fn retain_configured_model_function(
+    function: *const u8,
+    len: usize,
+    opset: u64,
+    keys: *const *const c_char,
+    values: *const *const c_char,
+    count: usize,
+) -> u8 {
+    if function.is_null() || len == 0 || len > 16 * 1024 {
+        return 0;
+    }
+    std::panic::catch_unwind(|| {
+        // SAFETY: borrow only the canonical pre-factory pairs and function bytes.
+        let Ok((_, masked_flash_graph)) = (unsafe { parse_factory_options(keys, values, count) })
+        else {
+            return 0;
+        };
+        let bytes = unsafe { std::slice::from_raw_parts(function, len) };
+        crate::classify_packed_function_for_factory(bytes, opset, masked_flash_graph == Some(true))
     })
     .unwrap_or(0)
 }
@@ -279,11 +350,58 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
             error,
             capacity,
             NxrtEpExtensionsV1 {
-                capabilities: CAP_CREATE_CONFIGURED_FACTORY_V1 | CAP_RETAIN_MODEL_FUNCTION_V1,
+                capabilities: CAP_CREATE_CONFIGURED_FACTORY_V1
+                    | CAP_INDEPENDENT_COMPUTE_INFOS_V1
+                    | CAP_PROBE_DEVICE_MEMORY_V1
+                    | CAP_RETAIN_MODEL_FUNCTION_V1
+                    | CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1,
                 create_configured_factory: Some(create_configured),
                 retain_model_function: Some(retain_model_function),
+                retain_configured_model_function: Some(retain_configured_model_function),
+                independent_compute_infos: Some(independent_compute_infos),
+                probe_device_memory: Some(probe_device_memory),
                 ..NxrtEpExtensionsV1::default()
             },
         )
+    }
+}
+
+extern "C" fn independent_compute_infos() -> u8 {
+    // The Native adapter allocates and releases each Compile batch separately.
+    1
+}
+
+unsafe extern "C" fn probe_device_memory(
+    ordinal: u32,
+    out: *mut DeviceMemoryInfo,
+    error: *mut c_char,
+    capacity: usize,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        unsafe { write_c_error(error, capacity, "pass an aligned DeviceMemoryInfo output") };
+        return -1;
+    }
+    match std::panic::catch_unwind(|| {
+        crate::hip::probe_device_memory(&library_directory()?.join("libamdhip64.so"), ordinal)
+    }) {
+        Ok(Ok(info)) => {
+            // SAFETY: The host provides an aligned writable output for this call.
+            unsafe { out.write(info) };
+            0
+        }
+        Ok(Err(reason)) => {
+            unsafe { write_c_error(error, capacity, &reason.to_string()) };
+            -1
+        }
+        Err(_) => {
+            unsafe {
+                write_c_error(
+                    error,
+                    capacity,
+                    "AMD GPU memory probe panicked; check the ROCm runtime installation",
+                )
+            };
+            -1
+        }
     }
 }

@@ -6,7 +6,7 @@ use crate::{
 };
 use nxrt_ir::DataType;
 #[derive(Clone)]
-enum SharedBranch {
+pub(crate) enum SharedBranch {
     Gated(GatedMlp),
     Plain(Mlp),
 }
@@ -53,15 +53,15 @@ impl SharedBranch {
 /// The shared MLP is not an additional selected expert and is not normalized
 /// by the routing probabilities. Its scalar gate is learned per token.
 #[derive(Clone)]
-pub struct RoutedWithShared {
-    routed: RoutedMlp,
+pub struct RoutedWithShared<R = RoutedMlp> {
+    routed: R,
     shared: SharedBranch,
     shared_gate: Option<SharedGate>,
     hidden: usize,
     sum_scale: f32,
 }
 #[derive(Clone)]
-enum SharedGate {
+pub(crate) enum SharedGate {
     Matrix(Linear),
     Vector(Parameter),
 }
@@ -75,16 +75,8 @@ impl RoutedWithShared {
         shared_gate: Linear,
         dtype: DataType,
     ) -> Result<Self> {
-        if shared_gate.dtype != dtype
-            || shared_gate.input_width() != routed.hidden_width()
-            || shared_gate.output_width() != 1
-            || shared_gate.bias.is_some()
-        {
-            return Err(invalid(
-                "shared matrix gate must be bias-free original [1,hidden] in declared compute dtype",
-            ));
-        }
         Self::with_gate(
+            routed.hidden_width(),
             routed,
             SharedBranch::Gated(shared),
             Some(SharedGate::Matrix(shared_gate)),
@@ -99,13 +91,8 @@ impl RoutedWithShared {
         gate: Parameter,
         dtype: DataType,
     ) -> Result<Self> {
-        gate.validate_geometry()?;
-        if gate.binding().logical_shape != [routed.hidden_width()] {
-            return Err(invalid(
-                "shared vector gate must retain actual original [hidden] geometry",
-            ));
-        }
         Self::with_gate(
+            routed.hidden_width(),
             routed,
             SharedBranch::Gated(shared),
             Some(SharedGate::Vector(gate)),
@@ -113,11 +100,16 @@ impl RoutedWithShared {
         )
     }
     pub(crate) fn ungated(routed: RoutedMlp, shared: GatedMlp, dtype: DataType) -> Result<Self> {
-        Self::with_gate(routed, SharedBranch::Gated(shared), None, dtype)
+        Self::with_gate(
+            routed.hidden_width(),
+            routed,
+            SharedBranch::Gated(shared),
+            None,
+            dtype,
+        )
     }
-    pub(crate) fn ungated_plain(routed: RoutedMlp, shared: Mlp, dtype: DataType) -> Result<Self> {
-        Self::with_gate(routed, SharedBranch::Plain(shared), None, dtype)
-    }
+}
+impl<R> RoutedWithShared<R> {
     pub fn hidden_width(&self) -> usize {
         self.hidden
     }
@@ -128,13 +120,34 @@ impl RoutedWithShared {
         self.sum_scale = scale;
         Ok(self)
     }
-    fn with_gate(
-        routed: RoutedMlp,
+    pub(crate) fn with_gate(
+        hidden: usize,
+        routed: R,
         shared: SharedBranch,
         shared_gate: Option<SharedGate>,
         dtype: DataType,
     ) -> Result<Self> {
-        let hidden = routed.hidden_width();
+        match &shared_gate {
+            Some(SharedGate::Matrix(gate))
+                if gate.dtype != dtype
+                    || gate.input_width() != hidden
+                    || gate.output_width() != 1
+                    || gate.bias.is_some() =>
+            {
+                return Err(invalid(
+                    "shared matrix gate must be bias-free original [1,hidden] in declared compute dtype",
+                ));
+            }
+            Some(SharedGate::Vector(gate)) => {
+                gate.validate_geometry()?;
+                if gate.binding().logical_shape != [hidden] {
+                    return Err(invalid(
+                        "shared vector gate must retain actual original [hidden] geometry",
+                    ));
+                }
+            }
+            _ => {}
+        }
         if dtype != DataType::Float32 || !shared.is_f32() {
             return Err(invalid(format!(
                 "routed-with-shared requires explicitly F32 routed, shared gate/up/down and scalar-gate computation: declared {dtype:?}, {}; preserve source storage and deliberately choose F32 before composing",
@@ -155,7 +168,7 @@ impl RoutedWithShared {
         })
     }
 }
-impl Module for RoutedWithShared {
+impl<R: Module<Inputs = Value, Outputs = Value>> Module for RoutedWithShared<R> {
     type Inputs = Value;
     type Outputs = Value;
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {

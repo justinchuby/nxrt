@@ -1,10 +1,17 @@
 //! Lowering for convolution and normalization ATen ops
 //! (ported from `torch-onnx/_torchlib/ops/normalization.py` and `nn.py`).
 
+use std::borrow::Cow;
+
 use nxrt_ir::{Attribute, DataType, ValueId};
+use nxrt_mobius::{
+    builder::Operator,
+    functional::{self, ConvGeometry, ConvOps, RmsNormOps},
+};
+use nxrt_shape_inference::DimExpr;
 
 use super::{DispatchOutcome, LoweringCtx};
-use crate::builder::default_eps_for_dtype;
+use crate::builder::{IrBuilder, default_eps_for_dtype};
 use crate::error::Result;
 
 pub fn supports(target: &str) -> bool {
@@ -184,15 +191,14 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
                     ctx.builder.constant_of_shape(s, 1.0, run_dt)?
                 }
             };
-            let out = ctx.builder.emit1(
-                "RMSNormalization",
-                vec![Some(x_run), Some(scale)],
-                run_dt,
-                vec![
-                    ("axis", Attribute::Int(axis)),
-                    ("epsilon", Attribute::Float(eps_f64 as f32)),
-                ],
-            );
+            let out = functional::rms_norm(
+                &mut TorchRmsNorm(ctx.builder),
+                &x_run,
+                &scale,
+                axis,
+                eps_f64 as f32,
+            )
+            .map_err(|error| ctx.err(error.to_string()))?;
             Ok(vec![ctx.builder.cast(out, dt)])
         }
         "aten.group_norm.default" => {
@@ -431,10 +437,23 @@ fn emit_conv(
         .rank(weight)
         .ok_or_else(|| ctx.err("convolution requires known weight rank"))?;
     let spatial = w_rank.saturating_sub(2);
-    let in_rank = ctx.builder.rank(input);
-    let unbatched = in_rank == Some(spatial + 1);
-    let x = if unbatched {
-        ctx.builder.unsqueeze(input, &[0])
+    let unbatched_shape = ctx
+        .builder
+        .known_shape(input)
+        .filter(|shape| shape.len() == spatial + 1);
+    let unbatched = unbatched_shape.is_some();
+    let x = if let Some(shape) = unbatched_shape {
+        let batched_shape = (!transposed).then(|| {
+            std::iter::once(nxrt_ir::Dim::Static(1))
+                .chain(shape.iter().copied())
+                .collect()
+        });
+        let x = ctx.builder.unsqueeze(input, &[0]);
+        if let Some(shape) = batched_shape {
+            ctx.builder
+                .set_value_meta(x, ctx.builder.dtype(input), shape);
+        }
+        x
     } else {
         input
     };
@@ -442,35 +461,80 @@ fn emit_conv(
     let strides = expand_spatial(stride, spatial, 1);
     let dilations = expand_spatial(dilation, spatial, 1);
     let pad_half = expand_spatial(padding, spatial, 0);
-    let mut pads = Vec::with_capacity(spatial * 2);
-    pads.extend_from_slice(&pad_half);
-    pads.extend_from_slice(&pad_half);
-
-    let mut attrs = vec![
-        ("strides", Attribute::Ints(strides)),
-        ("pads", Attribute::Ints(pads)),
-        ("dilations", Attribute::Ints(dilations)),
-        ("group", Attribute::Int(groups)),
-    ];
-    if transposed && !output_padding.is_empty() {
-        attrs.push((
-            "output_padding",
-            Attribute::Ints(expand_spatial(output_padding, spatial, 0)),
-        ));
-    }
-
     let dt = ctx.builder.dtype(x);
-    let mut inputs = vec![Some(x), Some(weight)];
-    if let Some(b) = bias {
-        inputs.push(Some(ctx.builder.cast(b, dt)));
-    }
-    let op_type = if transposed { "ConvTranspose" } else { "Conv" };
-    let mut out = ctx.builder.emit1(op_type, inputs, dt, attrs);
+    let bias = bias.map(|b| ctx.builder.cast(b, dt));
+    let mut out = if transposed {
+        let mut attrs = vec![
+            ("strides", Attribute::Ints(strides)),
+            ("pads", Attribute::Ints([pad_half.as_slice(); 2].concat())),
+            ("dilations", Attribute::Ints(dilations)),
+            ("group", Attribute::Int(groups)),
+        ];
+        if !output_padding.is_empty() {
+            attrs.push((
+                "output_padding",
+                Attribute::Ints(expand_spatial(output_padding, spatial, 0)),
+            ));
+        }
+        let inputs = [x, weight].into_iter().chain(bias).map(Some).collect();
+        ctx.builder.emit1("ConvTranspose", inputs, dt, attrs)
+    } else {
+        functional::conv(
+            ctx.builder,
+            &x,
+            &weight,
+            bias.as_ref(),
+            ConvGeometry {
+                strides: &strides,
+                dilations: &dilations,
+                pads_begin: &pad_half,
+                pads_end: &pad_half,
+                groups,
+            },
+        )
+        .map_err(|error| ctx.err(error.to_string()))?
+    };
     if unbatched {
         let zero = ctx.builder.const_i64_vec(&[0]);
         out = ctx.builder.squeeze(out, Some(zero));
     }
     Ok(out)
+}
+
+impl ConvOps for IrBuilder<'_> {
+    type Value = ValueId;
+
+    fn conv_shape(&self, value: &ValueId) -> nxrt_mobius::Result<Option<Cow<'_, [DimExpr]>>> {
+        self.graph.try_value(*value).ok_or_else(|| {
+            nxrt_mobius::MobiusError::InvalidArgument(format!(
+                "Conv value {value:?} is not bound in the current graph; resolve it in the active source scope"
+            ))
+        })?;
+        Ok(self
+            .known_shape(*value)
+            .map(|shape| Cow::Owned(shape.iter().copied().map(DimExpr::from).collect())))
+    }
+
+    fn emit_conv(
+        &mut self,
+        input: &ValueId,
+        weight: &ValueId,
+        bias: Option<&ValueId>,
+        operator: Operator<'_>,
+        attributes: &[(&str, Attribute)],
+    ) -> nxrt_mobius::Result<ValueId> {
+        let inputs = [*input, *weight]
+            .into_iter()
+            .chain(bias.copied())
+            .map(Some)
+            .collect();
+        Ok(self.emit1(
+            operator.name,
+            inputs,
+            self.dtype(*input),
+            attributes.to_vec(),
+        ))
+    }
 }
 
 fn expand_spatial(vals: &[i64], spatial: usize, default: i64) -> Vec<i64> {
@@ -480,6 +544,39 @@ fn expand_spatial(vals: &[i64], spatial: usize, default: i64) -> Vec<i64> {
         vec![vals[0]; spatial]
     } else {
         vals.to_vec()
+    }
+}
+
+struct TorchRmsNorm<'a, 'g>(&'a mut IrBuilder<'g>);
+
+impl RmsNormOps for TorchRmsNorm<'_, '_> {
+    type Value = ValueId;
+
+    fn rms_norm_shape(&self, value: &ValueId) -> nxrt_mobius::Result<Option<Cow<'_, [DimExpr]>>> {
+        self.0.graph.try_value(*value).ok_or_else(|| {
+            nxrt_mobius::MobiusError::InvalidArgument(format!(
+                "RMSNormalization value {value:?} is not bound in the current graph; resolve it in the active source scope"
+            ))
+        })?;
+        Ok(self
+            .0
+            .known_shape(*value)
+            .map(|shape| Cow::Owned(shape.iter().copied().map(DimExpr::from).collect())))
+    }
+
+    fn emit_rms_norm(
+        &mut self,
+        input: &ValueId,
+        scale: &ValueId,
+        operator: Operator<'_>,
+        attributes: &[(&str, Attribute)],
+    ) -> nxrt_mobius::Result<ValueId> {
+        Ok(self.0.emit1(
+            operator.name,
+            vec![Some(*input), Some(*scale)],
+            self.0.dtype(*scale),
+            attributes.to_vec(),
+        ))
     }
 }
 
@@ -519,23 +616,24 @@ fn emit_layer_norm(
             ctx.builder.constant_of_shape(s, 1.0, run_dt)?
         }
     };
-    let mut inputs = vec![Some(x_run), Some(scale)];
-    if let Some(b) = bias {
-        inputs.push(Some(ctx.builder.cast(b, run_dt)));
-    }
-    let out_dtypes = if need_stats {
-        vec![run_dt, DataType::Float32, DataType::Float32]
-    } else {
-        vec![run_dt]
-    };
-    let outs = ctx.builder.emit(
-        "LayerNormalization",
-        inputs,
-        &out_dtypes,
-        vec![
-            ("axis", Attribute::Int(axis)),
-            ("epsilon", Attribute::Float(eps as f32)),
-        ],
+    let bias = bias.map(|b| ctx.builder.cast(b, run_dt));
+    let outs = functional::layer_norm(
+        x_run,
+        scale,
+        bias,
+        axis,
+        eps as f32,
+        need_stats,
+        |operator, inputs, attributes, statistics| {
+            let mut out_dtypes = vec![run_dt];
+            out_dtypes.extend_from_slice(statistics);
+            ctx.builder.emit(
+                operator.name,
+                inputs.into_iter().take_while(Option::is_some).collect(),
+                &out_dtypes,
+                attributes.into(),
+            )
+        },
     );
     let y_dt = fx_output_dtype(ctx, 0).unwrap_or(dt);
     let y = ctx.builder.cast(outs[0], y_dt);

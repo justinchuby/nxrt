@@ -2403,6 +2403,10 @@ impl NativeDecodeSession {
         requested: Option<&str>,
     ) -> anyhow::Result<(Vec<usize>, Vec<f32>, String)> {
         anyhow::ensure!(
+            !self.has_retained_amd_plan(),
+            "retained AMD supports named buffered text only; load a Host decoder to extract embeddings"
+        );
+        anyhow::ensure!(
             self.cuda.is_none(),
             "native embedding extraction requires host-accessible outputs; select the native CPU device for this operation"
         );
@@ -3520,27 +3524,11 @@ impl NativeDecodeSession {
         } else {
             drop(owned);
         }
-        let next_mtp_hidden_rows = mtp_hidden_tensor
-            .as_ref()
-            .map(|t| super::verify_traces::extract_prefix_rows_f32(t, valid_rows))
-            .transpose()?;
-        let next_mtp_hidden = if let Some((rows, ref data)) = next_mtp_hidden_rows
-            && rows > 0
-            && data.len() % rows == 0
-        {
-            let width = data.len() / rows;
-            let row_start = (rows - 1) * width;
-            Some(data[row_start..row_start + width].to_vec())
-        } else {
-            mtp_hidden_tensor
-                .as_ref()
-                .map(|t| super::verify_traces::extract_row_f32(t, valid_rows - 1))
-                .transpose()?
-        };
-        let next_tap_features = tap_features_tensor
-            .as_ref()
-            .map(|t| super::verify_traces::extract_prefix_rows_f32(t, valid_rows))
-            .transpose()?;
+        let auxiliary = ProposerRows::extract(
+            mtp_hidden_tensor.as_ref(),
+            tap_features_tensor.as_ref(),
+            valid_rows,
+        )?;
         let next_verify_traces = if capture_verify_traces
             && (!verify_gdn_trajectories.is_empty()
                 || !verify_gdn_conv_ins.is_empty()
@@ -3566,15 +3554,7 @@ impl NativeDecodeSession {
         };
         self.last_conditioning = conditioning;
         self.last_verify_traces = next_verify_traces;
-        if let Some(h) = next_mtp_hidden {
-            self.last_mtp_hidden = Some(h);
-        }
-        if let Some(rows) = next_mtp_hidden_rows {
-            self.last_mtp_hidden_rows = Some(rows);
-        }
-        if let Some(t) = next_tap_features {
-            self.last_tap_features = Some(t);
-        }
+        auxiliary.commit(self);
         self.current_len = committed_len;
         if contiguous_append {
             self.kv_dirty_rows = self.kv_dirty_rows.max(total_len);
@@ -3736,7 +3716,7 @@ impl NativeDecodeSession {
                 // Route this single-token decode step to the decode-specialized
                 // inlined-body sibling exec (eager), binding the identical
                 // persistent KV/state buffers so recurrent-state continuity is
-                // preserved across the prefill→decode boundary (design §3).
+                // preserved across the prefill→decode boundary.
                 nxrt_ep_cpu::with_decode_pool_scope(uses_decode_pool, || {
                     match &scoped_inputs {
                         Some(inputs) => self
@@ -3800,6 +3780,8 @@ impl NativeDecodeSession {
         }
         let mut logits = None;
         let mut hidden = std::collections::BTreeMap::new();
+        let mut mtp_hidden_tensor: Option<Tensor> = None;
+        let mut tap_features_tensor: Option<Tensor> = None;
         let has_unbound_past = !unbound_kv_inputs.is_empty();
         let mut next_past = if has_unbound_past {
             Some(PendingPastMap::new(
@@ -3837,6 +3819,17 @@ impl NativeDecodeSession {
             };
             if metadata.name == self.logits {
                 logits = Some(tensor);
+            } else if metadata.name == super::verify_traces::MTP_HIDDEN_OUTPUT
+                || metadata.name == super::verify_traces::HIDDEN_TAP_FEATURES_OUTPUT
+            {
+                if self.conditioning_outputs.contains(&metadata.name) {
+                    hidden.insert(metadata.name.clone(), tensor.try_clone()?);
+                }
+                if metadata.name == super::verify_traces::MTP_HIDDEN_OUTPUT {
+                    mtp_hidden_tensor = Some(tensor);
+                } else {
+                    tap_features_tensor = Some(tensor);
+                }
             } else if self.conditioning_outputs.contains(&metadata.name) {
                 hidden.insert(metadata.name.clone(), tensor);
             } else if let Some(past) = self.present_to_past.get(&metadata.name) {
@@ -3875,6 +3868,11 @@ impl NativeDecodeSession {
         }
         let (result, conditioning) =
             self.prepare_cpu_logits_and_hidden_with_selection(logits, hidden, selection, purpose)?;
+        let auxiliary = ProposerRows::extract(
+            mtp_hidden_tensor.as_ref(),
+            tap_features_tensor.as_ref(),
+            sequence_rows,
+        )?;
         drop(fetch_span);
         drop(scoped_inputs);
         drop(bindings);
@@ -3898,8 +3896,61 @@ impl NativeDecodeSession {
             self.past = past;
         }
         self.last_conditioning = conditioning;
+        auxiliary.commit(self);
         self.current_len = total_len;
         Ok(result)
+    }
+}
+
+/// Committed-prefix rows that speculative proposers read after a target
+/// forward. Both the copying and the in-place KV paths publish them.
+struct ProposerRows {
+    mtp_hidden_rows: Option<(usize, Vec<f32>)>,
+    mtp_hidden: Option<Vec<f32>>,
+    tap_features: Option<(usize, Vec<f32>)>,
+}
+
+impl ProposerRows {
+    fn extract(
+        mtp_hidden: Option<&Tensor>,
+        tap_features: Option<&Tensor>,
+        valid_rows: usize,
+    ) -> anyhow::Result<Self> {
+        let mtp_hidden_rows = mtp_hidden
+            .map(|t| super::verify_traces::extract_prefix_rows_f32(t, valid_rows))
+            .transpose()?;
+        let last_mtp_hidden = if let Some((rows, ref data)) = mtp_hidden_rows
+            && rows > 0
+            && data.len() % rows == 0
+        {
+            let width = data.len() / rows;
+            let row_start = (rows - 1) * width;
+            Some(data[row_start..row_start + width].to_vec())
+        } else {
+            mtp_hidden
+                .map(|t| super::verify_traces::extract_row_f32(t, valid_rows - 1))
+                .transpose()?
+        };
+        let tap_features = tap_features
+            .map(|t| super::verify_traces::extract_prefix_rows_f32(t, valid_rows))
+            .transpose()?;
+        Ok(Self {
+            mtp_hidden_rows,
+            mtp_hidden: last_mtp_hidden,
+            tap_features,
+        })
+    }
+
+    fn commit(self, session: &mut NativeDecodeSession) {
+        if let Some(h) = self.mtp_hidden {
+            session.last_mtp_hidden = Some(h);
+        }
+        if let Some(rows) = self.mtp_hidden_rows {
+            session.last_mtp_hidden_rows = Some(rows);
+        }
+        if let Some(t) = self.tap_features {
+            session.last_tap_features = Some(t);
+        }
     }
 }
 

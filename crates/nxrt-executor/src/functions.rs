@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use nxrt_ep_api::{EpId, ExecutionProvider};
+use nxrt_ep_api::{EpId, ExecutionProvider, KernelMatch};
 use nxrt_ir::{Graph, ModelFunction, ModelFunctionKey, Node, NodeId, ValueId, WeightRef};
 use nxrt_loader::{OnnxLoadLimits, function_inline::IrFunctionExpansionBudget};
 
@@ -28,7 +28,7 @@ pub use nxrt_ep_api::capability::{
 /// Assign every node to the highest-priority provider that supports it.
 ///
 /// Returns an error naming the first node no provider can run, so placement
-/// fails before any execution (design invariant §6.7).
+/// fails before any execution.
 pub fn assign_nodes(
     graph: &Graph,
     providers: &[ProviderPlacement],
@@ -42,33 +42,30 @@ pub fn assign_nodes(
             placement.insert(node_id, provider.ep);
             continue;
         }
-        let opset = graph.effective_opset(node).unwrap_or(u64::MAX);
-        let matches = providers
-            .iter()
-            .map(|slot| (slot, node_capability(graph, node, slot.provider.as_ref())))
-            .collect::<Vec<_>>();
-        let chosen = matches
-            .iter()
-            .find(|(_, capability)| capability.is_supported());
+        let mut declines = Vec::new();
+        let chosen = providers.iter().find(|slot| {
+            match node_capability(graph, node, slot.provider.as_ref()) {
+                KernelMatch::Supported { .. } => true,
+                KernelMatch::Unsupported { reason } => {
+                    declines.push((slot.provider.name(), reason));
+                    false
+                }
+            }
+        });
         match chosen {
-            Some((slot, _)) => {
+            Some(slot) => {
                 placement.insert(node_id, slot.ep);
             }
             None => {
-                let providers = matches
+                let opset = graph.effective_opset(node).unwrap_or(u64::MAX);
+                let providers = declines
                     .iter()
-                    .map(|(slot, _)| slot.provider.name())
+                    .map(|(name, _)| *name)
                     .collect::<Vec<_>>()
                     .join(", ");
-                let reason = matches
+                let reason = declines
                     .iter()
-                    .map(|(slot, capability)| {
-                        format!(
-                            "{}: {}",
-                            slot.provider.name(),
-                            capability.reason().unwrap_or("supported")
-                        )
-                    })
+                    .map(|(name, reason)| format!("{name}: {reason}"))
                     .collect::<Vec<_>>()
                     .join("; ");
                 return Err(

@@ -9,10 +9,7 @@ use crate::schema::{WorkflowSpec, WorkflowStep};
 /// is still unsafe to speculate unless it also declares clonable or rewindable
 /// speculation safety.
 pub(super) fn validate_effect_declarations(workflow: &WorkflowSpec, errors: &mut Vec<String>) {
-    let mut invoked = BTreeSet::new();
-    for step in &workflow.steps {
-        collect_invoked_components(step, &mut invoked);
-    }
+    let invoked = workflow.invoked_components();
     for (name, component) in workflow
         .components
         .iter()

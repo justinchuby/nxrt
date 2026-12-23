@@ -405,11 +405,45 @@ pub struct SubmittedChat {
     pub projection: ChatProjection,
     pub initial_gate: ChannelGate,
     pub registration: Registration,
-    /// Positions charged against the attention window, including carried history.
-    pub prompt_tokens: usize,
-    /// Actual prefill work, excluding reused positions.
-    pub prefilled_tokens: usize,
+    pub usage: ChatPromptUsage,
     pub placement: Option<SessionPlacement>,
+}
+
+/// Ordinary Chat usage is known before dispatch. The explicit audio and
+/// projected media workers supply their physical count only from the completed
+/// stateless turn.
+#[derive(Clone, Copy)]
+pub enum ChatPromptUsage {
+    Prepared { attended: usize, prefilled: usize },
+    StatelessMedia,
+}
+
+impl ChatPromptUsage {
+    pub fn prepared(self) -> Option<(usize, usize)> {
+        match self {
+            Self::Prepared {
+                attended,
+                prefilled,
+            } => Some((attended, prefilled)),
+            Self::StatelessMedia => None,
+        }
+    }
+
+    pub fn completed(self, result: &nxrt_engine::GenerateResult) -> anyhow::Result<(usize, usize)> {
+        use anyhow::Context as _;
+
+        if let Some(counts) = self.prepared() {
+            return Ok(counts);
+        }
+        let timings = result.timings.as_ref().context(
+            "completed stateless media turn did not report its physical prompt count; inspect the Native media worker"
+        )?;
+        anyhow::ensure!(
+            timings.cached_prompt_tokens == 0 && result.retained_cache_tokens == 0,
+            "stateless media turn unexpectedly published cached positions; inspect the Native media worker"
+        );
+        Ok((timings.prompt_tokens, timings.prompt_tokens))
+    }
 }
 
 /// Apply the model's prompt and media contracts, admit the context and
@@ -429,18 +463,62 @@ pub async fn submit_chat(
     prompt::validate_slot_selection(request, handle)?;
     let worker = prompt::selected_slot(request)?;
     let budget = request.output_budget(config.max_output_tokens);
+    let audio_model = handle
+        .prepared_model
+        .as_ref()
+        .filter(|model| model.has_windowed_audio_worker() && !request.input_audio().is_empty());
+    if audio_model.is_some()
+        && (request.stream
+            || delivery != GenerationDelivery::Buffered
+            || client_session_id.is_some()
+            || worker.is_some())
+    {
+        return Err(InputError::invalid_request(
+            "single-window CPU audio chat is buffered and stateless; set stream=false and omit session and slot selection"
+        ).into());
+    }
+    let media_model = handle.prepared_model.as_ref().and_then(|model| {
+        model
+            .projected_media_capabilities()
+            .map(|capabilities| (model, capabilities))
+    });
+    if !request.video_urls().is_empty()
+        && !media_model.is_some_and(|(_, capabilities)| capabilities.video)
+    {
+        return Err(InputError::invalid_request(
+            "video input requires a model whose mmproj declares video projection; remove the input_video/video_url parts or load a decoder with a video-capable --mmproj"
+        ).into());
+    }
+    let media_model = media_model.map(|(model, _)| model);
+    if media_model.is_some()
+        && (request.stream
+            || delivery != GenerationDelivery::Buffered
+            || client_session_id.is_some()
+            || worker.is_some())
+    {
+        return Err(InputError::invalid_request(
+            "projected image/video chat is buffered and stateless; set stream=false and omit session and slot selection"
+        ).into());
+    }
+    let stateless_media = audio_model.is_some() || media_model.is_some();
     let PreparedChatInput {
         prepared,
         pipeline_input,
-    } = prompt::prepare_chat_input(
-        request,
-        handle,
-        config,
-        client_session_id.is_some(),
-        budget,
-        prompt::reserved_output_tokens(request, config.max_output_tokens),
-    )
-    .await?;
+    } = if let Some(model) = audio_model {
+        prompt::prepare_windowed_audio_chat_input(request, handle, config, model, budget)?
+    } else if let Some(model) = media_model {
+        prompt::prepare_projected_media_chat_input(request, handle, config, model, budget).await?
+    } else {
+        prompt::prepare_chat_input(
+            request,
+            handle,
+            config,
+            client_session_id.is_some(),
+            budget,
+            prompt::reserved_output_tokens(request, config.max_output_tokens),
+        )
+        .await?
+    };
     // The lease covers the carry read and the subsequent submission. Opening a
     // fresh session is delayed until every fallible input check has succeeded.
     let lease = lease_bound_session(handle, &runtime.sessions, client_session_id)?;
@@ -449,10 +527,19 @@ pub async fn submit_chat(
         history.checked_add(prepared.prompt_tokens)
         .ok_or_else(|| Error::Invalid("prompt plus carried session tokens overflowed, shorten the input or start a fresh session".into()))
     };
-    let prompt_tokens = count(carry.attended)?;
-    let prefilled_tokens = count(carry.reprefilled)?;
-    let budget =
-        prompt::admit_output_budget(request, prompt_tokens, budget, handle.model_max_context)?;
+    let (usage, budget) = if stateless_media {
+        (ChatPromptUsage::StatelessMedia, budget)
+    } else {
+        let attended = count(carry.attended)?;
+        let prefilled = count(carry.reprefilled)?;
+        (
+            ChatPromptUsage::Prepared {
+                attended,
+                prefilled,
+            },
+            prompt::admit_output_budget(request, attended, budget, handle.model_max_context)?,
+        )
+    };
     let projection = ChatProjection::new(handle, &prepared, request, config.output_buffer_bytes)?;
     let initial_gate = projection
         .start()
@@ -488,8 +575,7 @@ pub async fn submit_chat(
         projection,
         initial_gate,
         registration,
-        prompt_tokens,
-        prefilled_tokens,
+        usage,
         placement,
     })
 }

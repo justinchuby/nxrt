@@ -12,12 +12,9 @@ use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::DataType;
 use nxrt_loader::{AdmittedGgufGroup, GgufMetadataValue, KeyedWeightFile, OnnxLoadLimits};
 use nxrt_metadata::{SequenceInputKind, TokenizerArtifactFormat};
+use nxrt_mobius::models::decoder::BuiltModel;
 use nxrt_mobius::{
     builder::{Limits, Parameter},
-    gguf::{
-        self, BuildOptions,
-        clip::{self, ImageInterpolation, ResolvedWindowedVision},
-    },
     models::embedding::{EmbeddingAssembler, EmbeddingTask, SequenceAssembly},
 };
 use nxrt_model_io::{
@@ -26,6 +23,11 @@ use nxrt_model_io::{
 };
 use nxrt_preprocess::image::{Interpolation, MAX_IMAGE_PIXELS, Normalization, PlannedEncodedImage};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use onnx_gguf_importer as gguf;
+use onnx_gguf_importer::{
+    BuildOptions,
+    clip::{self, ImageInterpolation, ResolvedWindowedVision},
+};
 use std::{
     borrow::Cow,
     num::{NonZeroU64, NonZeroUsize},
@@ -445,8 +447,13 @@ impl WindowedImageSession {
             limits,
         )?;
         let weights = decoder.keyed_files();
-        let embeddings = cpu_session(embedding.graph, weights.clone(), &cpu, options.load_limits)
-            .context("load the windowed image embedding splice")?;
+        let embeddings = cpu_session(
+            embedding.into_parts().0,
+            weights.clone(),
+            &cpu,
+            options.load_limits,
+        )
+        .context("load the windowed image embedding splice")?;
         let decoder = cpu_session(built.graph, weights, &cpu, options.load_limits)
             .context("load the windowed image decoder")?;
         Ok(Self {
@@ -486,7 +493,7 @@ impl WindowedImagePreparation {
         vision: ResolvedWindowedVision,
         delimiters: ImagePromptTokens,
         options: WindowedImageOptions,
-        built: &gguf::BuiltModel,
+        built: &BuiltModel,
     ) -> anyhow::Result<(Self, Vec<CachePort>)> {
         ensure!(
             [delimiters.start, delimiters.placeholder, delimiters.end]
@@ -500,70 +507,7 @@ impl WindowedImagePreparation {
         );
         let budget = NonZeroUsize::new(built.max_sequence_length)
             .context("windowed image decoder must declare a positive physical context")?;
-        let abi = &built.decoder;
-        let (Some(kv_inputs), Some(kv_outputs)) = (&abi.kv_inputs, &abi.kv_outputs) else {
-            anyhow::bail!("windowed image decoder must declare original append key/value ports");
-        };
-        ensure!(
-            !kv_inputs.is_empty() && kv_inputs.len() == kv_outputs.len(),
-            "windowed decoder requires paired original past and present K/V ports"
-        );
-        let info = built.graph_info()?;
-        let mut cache = Vec::new();
-        let mut kv_bytes_per_row = 0usize;
-        for (input, output) in kv_inputs.iter().zip(kv_outputs) {
-            let port = info
-                .inputs
-                .iter()
-                .find(|port| &port.name == input)
-                .with_context(|| {
-                    format!("windowed decoder declares missing past port {input:?}")
-                })?;
-            let [None | Some(1), Some(heads), None, Some(width)] = port.dimensions.as_slice()
-            else {
-                anyhow::bail!(
-                    "windowed decoder past {input:?} must have actual [batch, heads, rows, width] dimensions, got {:?}",
-                    port.dimensions
-                );
-            };
-            ensure!(
-                *heads > 0 && *width > 0 && port.dtype == "float32",
-                "windowed decoder past {input:?} requires positive Float32 head geometry"
-            );
-            let (output, present) = info
-                .outputs
-                .iter()
-                .enumerate()
-                .find(|(_, port)| &port.name == output)
-                .with_context(|| {
-                    format!("windowed decoder declares missing present port {output:?}")
-                })?;
-            ensure!(
-                matches!(present.dimensions.as_slice(),
-                    [None | Some(1), Some(present_heads), None, Some(present_width)]
-                    if present_heads == heads && present_width == width)
-                    && present.dtype == port.dtype,
-                "windowed decoder present {:?} has {} {:?}; expected Float32 [batch=1, {heads}, dynamic rows, {width}] matching {input:?}",
-                present.name,
-                present.dtype,
-                present.dimensions,
-            );
-            kv_bytes_per_row = heads
-                .checked_mul(*width)
-                .and_then(|elements| elements.checked_mul(DataType::Float32.byte_size()))
-                .and_then(|bytes| kv_bytes_per_row.checked_add(bytes))
-                .with_context(|| {
-                    format!(
-                        "windowed decoder Float32 cache binding {input:?} [{heads} heads, {width} width] makes the total bytes for one KV row exceed addressable memory; use a smaller decoder"
-                    )
-                })?;
-            cache.push(CachePort {
-                name: input.clone(),
-                output,
-                heads: *heads,
-                width: *width,
-            });
-        }
+        let (cache, kv_bytes_per_row) = windowed_cache_ports(built)?;
         Ok((
             Self {
                 vision,
@@ -577,6 +521,104 @@ impl WindowedImagePreparation {
             cache,
         ))
     }
+}
+
+pub(super) fn windowed_kv_bytes_per_row(built: &BuiltModel) -> anyhow::Result<usize> {
+    windowed_cache_ports(built).map(|(_, bytes)| bytes)
+}
+
+pub(super) fn windowed_kv_peak(
+    prompt_rows: usize,
+    output_rows: usize,
+    bytes_per_row: usize,
+    retained: u64,
+) -> anyhow::Result<u64> {
+    // The final selected token is not forwarded. A later append holds both
+    // media cache versions plus the prior owner's rollback payload.
+    let final_rows = prompt_rows
+        .checked_add(output_rows.saturating_sub(1))
+        .context("windowed media continuation overflows the physical context")?;
+    i64::try_from(final_rows).context("windowed media continuation exceeds INT64 positions")?;
+    let live_rows = if final_rows == prompt_rows {
+        Some(prompt_rows)
+    } else {
+        final_rows.checked_add(final_rows - 1)
+    };
+    let running = live_rows
+        .and_then(|rows| rows.checked_mul(bytes_per_row))
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .and_then(|bytes| bytes.checked_add(retained))
+        .context(
+            "windowed media KV payload exceeds the addressable Host limit; use a shorter request",
+        )?;
+    let capture = retained.checked_mul(2)
+        .context("windowed media rollback capture exceeds the addressable memory limit; reset the prior sequence")?;
+    Ok(running.max(capture))
+}
+
+fn windowed_cache_ports(built: &BuiltModel) -> anyhow::Result<(Vec<CachePort>, usize)> {
+    let abi = &built.decoder;
+    let (Some(kv_inputs), Some(kv_outputs)) = (&abi.kv_inputs, &abi.kv_outputs) else {
+        anyhow::bail!("windowed media decoder must declare original append key/value ports");
+    };
+    ensure!(
+        !kv_inputs.is_empty() && kv_inputs.len() == kv_outputs.len(),
+        "windowed decoder requires paired original past and present K/V ports"
+    );
+    let info = built.graph_info()?;
+    let mut cache = Vec::new();
+    let mut kv_bytes_per_row = 0usize;
+    for (input, output) in kv_inputs.iter().zip(kv_outputs) {
+        let port = info
+            .inputs
+            .iter()
+            .find(|port| &port.name == input)
+            .with_context(|| format!("windowed decoder declares missing past port {input:?}"))?;
+        let [None | Some(1), Some(heads), None, Some(width)] = port.dimensions.as_slice() else {
+            anyhow::bail!(
+                "windowed decoder past {input:?} must have actual [batch, heads, rows, width] dimensions, got {:?}",
+                port.dimensions
+            );
+        };
+        ensure!(
+            *heads > 0 && *width > 0 && port.dtype == "float32",
+            "windowed decoder past {input:?} requires positive Float32 head geometry"
+        );
+        let (output, present) = info
+            .outputs
+            .iter()
+            .enumerate()
+            .find(|(_, port)| &port.name == output)
+            .with_context(|| {
+                format!("windowed decoder declares missing present port {output:?}")
+            })?;
+        ensure!(
+            matches!(present.dimensions.as_slice(),
+                    [None | Some(1), Some(present_heads), None, Some(present_width)]
+                    if present_heads == heads && present_width == width)
+                && present.dtype == port.dtype,
+            "windowed decoder present {:?} has {} {:?}; expected Float32 [batch=1, {heads}, dynamic rows, {width}] matching {input:?}",
+            present.name,
+            present.dtype,
+            present.dimensions,
+        );
+        kv_bytes_per_row = heads
+                .checked_mul(*width)
+                .and_then(|elements| elements.checked_mul(DataType::Float32.byte_size()))
+                .and_then(|bytes| kv_bytes_per_row.checked_add(bytes))
+                .with_context(|| {
+                    format!(
+                        "windowed decoder Float32 cache binding {input:?} [{heads} heads, {width} width] makes the total bytes for one KV row exceed addressable memory; use a smaller decoder"
+                    )
+                })?;
+        cache.push(CachePort {
+            name: input.clone(),
+            output,
+            heads: *heads,
+            width: *width,
+        });
+    }
+    Ok((cache, kv_bytes_per_row))
 }
 
 impl WindowedImageWorker {
@@ -593,7 +635,7 @@ impl WindowedImageWorker {
         options: WindowedImageOptions,
         kv_tier: nxrt_memory_api::Tier,
         delimiters: ImagePromptTokens,
-        built: &gguf::BuiltModel,
+        built: &BuiltModel,
     ) -> anyhow::Result<Self> {
         let vision = resolve_vision(projector, options.build)?;
         let (preparation, _) = WindowedImagePreparation::new(vision, delimiters, options, built)?;
@@ -690,25 +732,12 @@ impl WindowedImageWorker {
         };
         let admit = |rows| {
             let outputs = output_cap(rows)?;
-            // The final selected token is not forwarded. A later append holds
-            // the preceding media cache while producing its replacement, plus
-            // the prior turn's committed rollback payload throughout.
-            let final_rows = rows + outputs.saturating_sub(1);
-            i64::try_from(final_rows)
-                .context("windowed worker continuation exceeds the INT64 position range")?;
-            let live_rows = if final_rows == rows {
-                Some(rows)
-            } else {
-                final_rows.checked_add(final_rows - 1)
-            };
-            let running = live_rows.and_then(|rows| rows.checked_mul(self.preparation.kv_bytes_per_row))
-                .and_then(|bytes| u64::try_from(bytes).ok())
-                .and_then(|bytes| bytes.checked_add(retained_host_bytes))
-                .context("windowed CPU worker KV payload exceeds the addressable Host limit; use fewer output tokens or a smaller image")?;
-            // Independent turn capture may copy the prior state before reset.
-            let capture = retained_host_bytes.checked_mul(2)
-                .context("windowed CPU worker Host rollback capture exceeds the addressable memory limit; reset the prior sequence")?;
-            let requested = running.max(capture);
+            let requested = windowed_kv_peak(
+                rows,
+                outputs,
+                self.preparation.kv_bytes_per_row,
+                retained_host_bytes,
+            )?;
             let limit = self.preparation.max_peak_kv_bytes;
             if requested > limit.get() as u64 {
                 return Err(WindowedImageKvLimitExceeded {
@@ -1034,9 +1063,13 @@ impl WindowedImagePreparation {
         )?;
         let pixels = Tensor::from_f32(&shape, &pixel_values)?;
         drop(pixel_values);
-        let mut projector =
-            cpu_session(projector.artifact.graph, weights.to_vec(), cpu, load_limits)
-                .context("load the exact-rectangle CPU projector")?;
+        let mut projector = cpu_session(
+            projector.artifact.into_parts().0,
+            weights.to_vec(),
+            cpu,
+            load_limits,
+        )
+        .context("load the exact-rectangle CPU projector")?;
         let features = run_one(
             &mut projector,
             &[("pixel_values", &pixels)],
@@ -1089,7 +1122,7 @@ impl WindowedImagePreparation {
     }
 }
 
-fn cpu_session(
+pub(super) fn cpu_session(
     graph: nxrt_ir::Graph,
     weights: Vec<KeyedWeightFile>,
     cpu: &Arc<CpuExecutionProvider>,
@@ -1117,7 +1150,7 @@ fn output_index(session: &InferenceSession, name: &str) -> anyhow::Result<usize>
         .with_context(|| format!("windowed image task lost required output {name:?}"))
 }
 
-fn run_one(
+pub(super) fn run_one(
     session: &mut InferenceSession,
     inputs: &[(&str, &Tensor)],
     output: &str,

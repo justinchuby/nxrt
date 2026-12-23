@@ -13,10 +13,13 @@ enum NativePipelineCache {
 struct NativePipelineInvocation<'a> {
     request: PipelineGenerateRequest,
     cache: NativePipelineCache,
-    windowed: Option<(
-        usize,
-        crate::multimodal::windowed_image::WindowedTurnFeatures<'a>,
-    )>,
+    windowed: Option<(usize, WindowedInput<'a>)>,
+}
+
+enum WindowedInput<'a> {
+    Image(crate::multimodal::windowed_image::WindowedTurnFeatures<'a>),
+    Audio(crate::multimodal::windowed_audio::AudioTurn<'a>),
+    ProjectedMedia(crate::multimodal::projected_media::ProjectedMediaTurn<'a>),
 }
 
 impl NativePipelineCache {
@@ -391,19 +394,25 @@ impl Engine {
         self.max_context_for_request(options)
     }
 
-    /// One explicit global generation ceiling, checked against actual resolved
-    /// prompt positions before any prefill/forward or mutable turn admission.
+    pub(super) fn retained_amd_context_limit(&self) -> Option<usize> {
+        self.native_session
+            .as_ref()
+            .and_then(|native| native.retained_amd_context_limit())
+    }
+
+    /// Check the Engine or retained backing ceiling against actual prompt
+    /// positions before any forward or mutable turn admission.
     pub(super) fn apply_generation_context_limit(
         &self,
         prompt_positions: usize,
         options: &mut GenerateOptions,
     ) -> anyhow::Result<()> {
-        if self.context_limit.is_none() {
+        if self.context_limit.is_none() && self.retained_amd_context_limit().is_none() {
             return Ok(());
         }
         let maximum = self
             .max_context_for_request(options)
-            .context("configured Engine context ceiling has no effective bound")?;
+            .context("configured Engine or retained backing ceiling has no effective bound")?;
         if prompt_positions >= maximum {
             return Err(crate::ContextLimitError::ExceededPrompt {
                 maximum,
@@ -488,6 +497,194 @@ impl Engine {
             control,
             admission,
             callback,
+        )
+    }
+
+    /// Run one stateless, pretokenized encoded-audio request on an explicitly
+    /// prepared Native CPU worker. Keep the original opener and closer around
+    /// `insertion` and omit the placeholder; feature and position inputs are
+    /// produced by this invocation, not supplied by the caller.
+    pub fn generate_single_window_audio_cpu(
+        &mut self,
+        request: GenerateRequest,
+        encoded: &[u8],
+        insertion: usize,
+        control: Option<crate::GenerationControl>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.generate_single_window_audio_cpu_inner(
+            request,
+            encoded,
+            insertion,
+            control,
+            false,
+            crate::ServingCallbacks::default(),
+        )
+    }
+
+    pub(crate) fn generate_single_window_audio_cpu_inner(
+        &mut self,
+        mut request: GenerateRequest,
+        encoded: &[u8],
+        insertion: usize,
+        control: Option<crate::GenerationControl>,
+        reserve_output: bool,
+        callbacks: crate::ServingCallbacks<'_>,
+    ) -> anyhow::Result<GenerateResult> {
+        use nxrt_memory_governor::MemoryGovernor;
+
+        self.workflow.require_execution_admitted()?;
+        let prepared = self
+            ._prepared_model
+            .clone()
+            .context("missing prepared Native CPU audio model")?;
+        let imported = prepared
+            .import()
+            .context("single-window CPU audio needs original paired GGUF sources")?;
+        let worker = imported.windowed_audio.as_ref()
+            .context("prepare the source with single_window_audio_max_peak_kv_bytes and its original audio config roles")?;
+        request.options.validate()?;
+        self.validate_adapter_request(&request.options)?;
+        anyhow::ensure!(
+            matches!(
+                request.options.speculative_mode,
+                None | Some(SpeculativeMode::None)
+            ) && request.options.num_speculative_tokens.is_none()
+                && request.options.semantic_prefix_len.is_none(),
+            "single-window CPU audio is stateless and cannot use speculation or a retained semantic prefix"
+        );
+        anyhow::ensure!(
+            self.native_active_session.is_none()
+                || self.native_active_session == self.native_default_session,
+            "single-window CPU audio cannot replace an active named decoder owner"
+        );
+        if let Some(control) = &control {
+            control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
+        }
+        let native = self
+            .native_session
+            .as_mut()
+            .context("missing Native CPU audio decoder")?;
+        anyhow::ensure!(
+            native.supports_past_snapshots(),
+            "single-window CPU audio needs a restorable Host-owned decoder"
+        );
+        let retained = native.past_snapshot_bytes()?;
+        let (prompt_rows, audio) = worker.plan(
+            &mut request,
+            encoded,
+            insertion,
+            &imported.tokenizer,
+            crate::multimodal::windowed_audio::AudioRequestLimits {
+                retained_host_bytes: retained,
+                host_headroom: self
+                    .governor
+                    .memory()
+                    .available(nxrt_memory_api::Tier::Host),
+                reserve_output,
+            },
+        )?;
+        self.generate_native_cold_with_callback_with_bound_adapters(
+            request.clone(),
+            ToolCallPolicy::Disabled,
+            control.as_ref(),
+            callbacks.admitted,
+            callbacks.token,
+            Some(NativePipelineInvocation {
+                request: PipelineGenerateRequest::new(request),
+                cache: NativePipelineCache::StatelessMediaHost,
+                windowed: Some((prompt_rows, WindowedInput::Audio(audio))),
+            }),
+        )
+    }
+
+    /// Run one stateless request whose prompt came from
+    /// [`crate::PreparedModel::prepare_media_chat_prompt`]. `media` supplies
+    /// encoded images and videos in the prompt's typed-slot order; the
+    /// declared CPU projector expands each slot to its exact feature rows.
+    pub fn generate_projected_media_cpu(
+        &mut self,
+        request: GenerateRequest,
+        media: &[crate::multimodal::projected_media::EncodedMedia],
+        control: Option<crate::GenerationControl>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.generate_projected_media_cpu_inner(
+            request,
+            media,
+            control,
+            false,
+            crate::ServingCallbacks::default(),
+        )
+    }
+
+    /// [`Self::generate_projected_media_cpu`] with token streaming.
+    pub fn generate_projected_media_cpu_with_callback(
+        &mut self,
+        request: GenerateRequest,
+        media: &[crate::multimodal::projected_media::EncodedMedia],
+        callback: &mut GenerateTokenCallback<'_>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.generate_projected_media_cpu_inner(
+            request,
+            media,
+            None,
+            false,
+            crate::ServingCallbacks {
+                admitted: None,
+                token: Some(callback),
+                stream: None,
+            },
+        )
+    }
+
+    pub(crate) fn generate_projected_media_cpu_inner(
+        &mut self,
+        mut request: GenerateRequest,
+        media: &[crate::multimodal::projected_media::EncodedMedia],
+        control: Option<crate::GenerationControl>,
+        reserve_output: bool,
+        callbacks: crate::ServingCallbacks<'_>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.workflow.require_execution_admitted()?;
+        let prepared = self._prepared_model.clone().context(
+            "projected media generation has no prepared model; load the decoder with its mmproj",
+        )?;
+        let imported = prepared
+            .import()
+            .context("projected media needs the original paired GGUF sources")?;
+        let worker = imported.projected_media.as_ref().context(
+            "projected media requires a decoder loaded with an mmproj that declares per-input image and video projection",
+        )?;
+        request.options.validate()?;
+        self.validate_adapter_request(&request.options)?;
+        anyhow::ensure!(
+            matches!(
+                request.options.speculative_mode,
+                None | Some(SpeculativeMode::None)
+            ) && request.options.num_speculative_tokens.is_none()
+                && request.options.semantic_prefix_len.is_none(),
+            "projected media turns are stateless and cannot use speculation or a retained semantic prefix; disable speculative_mode and omit semantic_prefix_len"
+        );
+        anyhow::ensure!(
+            self.native_active_session.is_none()
+                || self.native_active_session == self.native_default_session,
+            "projected media cannot replace an active named decoder owner; close the named session first"
+        );
+        if let Some(control) = &control {
+            control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
+        }
+        let (prompt_rows, turn) =
+            worker.plan(&mut request, media, &imported.tokenizer, reserve_output)?;
+        self.generate_native_cold_with_callback_with_bound_adapters(
+            request.clone(),
+            ToolCallPolicy::Disabled,
+            control.as_ref(),
+            callbacks.admitted,
+            callbacks.token,
+            Some(NativePipelineInvocation {
+                request: PipelineGenerateRequest::new(request),
+                cache: NativePipelineCache::StatelessMediaHost,
+                windowed: Some((prompt_rows, WindowedInput::ProjectedMedia(turn))),
+            }),
         )
     }
 
@@ -640,7 +837,7 @@ impl Engine {
             Some(NativePipelineInvocation {
                 request,
                 cache,
-                windowed: Some((prompt_rows, features)),
+                windowed: Some((prompt_rows, WindowedInput::Image(features))),
             }),
         )
     }
@@ -896,29 +1093,53 @@ impl Engine {
             // Both the scheduler slot and the original owner's undo are held.
             // The projector uses its own session and cannot mutate the decoder.
             let project = (|| {
-                if planned.has_image()
-                    && let Some(control) = control
-                {
-                    control.check(crate::GenerationBoundary::BeforeImageProjection)?;
-                }
                 let request = pipeline_request
                     .as_mut()
                     .context("windowed worker lost its bound workflow request")?;
-                let worker = self
-                    ._prepared_model
-                    .as_ref()
-                    .and_then(|prepared| prepared.import())
-                    .and_then(|imported| imported.windowed_image.as_ref())
-                    .context("windowed CPU worker lost its prepared projector")?;
-                let features = worker.project(planned, || {
+                let cpu = || {
                     let resources = self
                         .governor
                         .managed_cpu_memory_resources(Default::default())?;
                     Ok(Arc::new(
                         nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)?,
                     ))
-                })?;
-                request.inputs.insert("image.features".into(), features);
+                };
+                match planned {
+                    WindowedInput::Image(image) => {
+                        if image.has_image()
+                            && let Some(control) = control
+                        {
+                            control.check(crate::GenerationBoundary::BeforeImageProjection)?;
+                        }
+                        let worker = self
+                            ._prepared_model
+                            .as_ref()
+                            .and_then(|prepared| prepared.import())
+                            .and_then(|imported| imported.windowed_image.as_ref())
+                            .context("windowed CPU worker lost its prepared projector")?;
+                        request
+                            .inputs
+                            .insert("image.features".into(), worker.project(image, cpu)?);
+                    }
+                    WindowedInput::ProjectedMedia(turn) => {
+                        if turn.has_media()
+                            && let Some(control) = control
+                        {
+                            control.check(crate::GenerationBoundary::BeforeImageProjection)?;
+                        }
+                        turn.project(&cpu()?, request)?;
+                    }
+                    WindowedInput::Audio(audio) => {
+                        if let Some(control) = control {
+                            control.check(crate::GenerationBoundary::BeforeAudioProjection)?;
+                        }
+                        let output = audio.project(&cpu()?)?;
+                        if let Some(control) = control {
+                            control.check(crate::GenerationBoundary::AfterAudioProjection)?;
+                        }
+                        audio.bind(output, request)?;
+                    }
+                }
                 Ok::<_, anyhow::Error>(())
             })();
             if let Err(error) = project {
@@ -926,7 +1147,7 @@ impl Engine {
                 return match turn.abort_before_execution() {
                     Ok(()) => Err(error),
                     Err(abort) => Err(error.context(format!(
-                        "discard the unstarted windowed CPU turn: {abort:#}"
+                        "discard the unstarted windowed media turn: {abort:#}"
                     ))),
                 };
             }
@@ -1240,7 +1461,7 @@ impl Engine {
                 }
                 if matches!(cache, NativePipelineCache::StatelessMediaHost) {
                     engine.reset_session(retained).context(
-                        "stateless image generation committed but its non-reusable Native state could not be retired; reload the worker",
+                        "stateless media generation committed but its non-reusable Native state could not be retired; reload the worker",
                     )?;
                 }
                 Ok(())
@@ -1875,6 +2096,17 @@ impl Engine {
         request: GenerateRequest,
         sampler: Box<dyn Sampler>,
     ) -> anyhow::Result<GenerateResult> {
+        anyhow::ensure!(
+            !self
+                .native_session
+                .as_ref()
+                .is_some_and(|native| native.has_retained_amd_plan()),
+            "retained AMD generation requires a named buffered session; use generate_in_session_with_sampler"
+        );
+        anyhow::ensure!(
+            !self.uses_configured_cuda_gguf(),
+            "explicit Native CUDA bare GGUF requires a named buffered session; use generate_in_session_with_sampler or prepare the source on Native CPU"
+        );
         let session_id = self.create_session()?;
         let result = self.generate_in_session_with_sampler(session_id, request, sampler);
         let close_result = self.close_session(session_id);
@@ -1890,6 +2122,12 @@ impl Engine {
     /// reported separately by generation timings and verification statistics.
     pub fn resolved_speculative_mode(&self) -> &SpeculativeMode {
         &self.speculative_mode
+    }
+
+    pub(crate) fn uses_configured_cuda_gguf(&self) -> bool {
+        self._prepared_model
+            .as_ref()
+            .is_some_and(|model| model.is_configured_cuda_gguf())
     }
 
     #[cfg(test)]

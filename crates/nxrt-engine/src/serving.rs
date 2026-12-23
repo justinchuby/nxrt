@@ -11,6 +11,18 @@ use crate::{
 pub enum GenerationMedia {
     Tensors(crate::multimodal::MultimodalInput),
     WindowedCpu(Box<crate::multimodal::windowed_image::PreparedWindowedChatImage>),
+    WindowedCpuAudio {
+        prompt: Box<crate::multimodal::windowed_audio::PreparedWindowedChatAudio>,
+        encoded: Vec<u8>,
+        reserve_output: bool,
+    },
+    /// Typed images and videos for the declared CPU media projector, in the
+    /// prompt's slot order.
+    ProjectedCpu {
+        prompt: Box<crate::multimodal::projected_media::PreparedMediaChatPrompt>,
+        media: Vec<crate::multimodal::projected_media::EncodedMedia>,
+        reserve_output: bool,
+    },
 }
 
 /// One turn on the engine that owns the optional session. Move the control
@@ -74,6 +86,67 @@ impl Engine {
             control,
         } = turn;
         match media {
+            Some(GenerationMedia::WindowedCpuAudio {
+                prompt,
+                encoded,
+                reserve_output,
+            }) => {
+                anyhow::ensure!(
+                    session_id.is_none() && stream.is_none() && !tool_call_policy.observes_output(),
+                    "single-window CPU audio generation is buffered, stateless and has no tool execution contract; remove streaming, session and tool options"
+                );
+                anyhow::ensure!(
+                    self._prepared_model
+                        .as_ref()
+                        .is_some_and(|model| std::sync::Arc::ptr_eq(model, &prompt.model)),
+                    "prepared audio prompt belongs to a different loaded model; render the prompt with this worker's original template"
+                );
+                self.generate_single_window_audio_cpu_inner(
+                    GenerateRequest {
+                        prompt: crate::GeneratePrompt::TokenIds(prompt.tokens),
+                        options: request.options,
+                    },
+                    &encoded,
+                    prompt.insertion,
+                    Some(control),
+                    reserve_output,
+                    ServingCallbacks {
+                        admitted,
+                        token,
+                        stream: None,
+                    },
+                )
+            }
+            Some(GenerationMedia::ProjectedCpu {
+                prompt,
+                media,
+                reserve_output,
+            }) => {
+                anyhow::ensure!(
+                    session_id.is_none() && stream.is_none() && !tool_call_policy.observes_output(),
+                    "projected media generation is buffered, stateless and has no tool execution contract; remove streaming, session and tool options"
+                );
+                anyhow::ensure!(
+                    self._prepared_model
+                        .as_ref()
+                        .is_some_and(|model| std::sync::Arc::ptr_eq(model, &prompt.model)),
+                    "prepared media prompt belongs to a different loaded model; render the prompt with this model's original template"
+                );
+                self.generate_projected_media_cpu_inner(
+                    GenerateRequest {
+                        prompt: crate::GeneratePrompt::TokenIds(prompt.tokens),
+                        options: request.options,
+                    },
+                    &media,
+                    Some(control),
+                    reserve_output,
+                    ServingCallbacks {
+                        admitted,
+                        token,
+                        stream: None,
+                    },
+                )
+            }
             Some(GenerationMedia::WindowedCpu(image)) => {
                 anyhow::ensure!(
                     session_id.is_none() && !tool_call_policy.observes_output(),

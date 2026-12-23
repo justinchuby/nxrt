@@ -17,8 +17,7 @@
 //! **This proves ABI wiring, single-shared-instance ownership, and
 //! fail-closed classification logic. It proves nothing about real CUDA
 //! correctness, performance, or device-memory behavior.** Real-GPU
-//! validation remains a separate, hardware-gated task — see
-//! `docs/CUDA_EP_STATUS.md` and issue #768.
+//! validation remains a separate, hardware-gated task — see issue #768.
 //!
 //! # What this proves
 //!

@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 mod paired_oracle {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/gguf_decoder_oracle.rs"
+        "/../onnx-gguf-importer/tests/support/gguf_decoder_oracle.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -58,7 +58,7 @@ async fn hub_download_cache_load_auto_mmproj_executes_native_image_chat_and_expl
     let decoder = paired_oracle::Fixture::new(4, vec![4, 4]).bare_container();
     let projector = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf"
+        "/../onnx-gguf-importer/tests/fixtures/clip_mlp_legacy_f32.gguf"
     ))
     .to_vec();
     // Tags select repository artifacts; actual stored tensors stay F32 and are
@@ -260,7 +260,7 @@ async fn hub_download_cache_load_auto_mmproj_executes_native_image_chat_and_expl
 mod split_qwen4_fixture {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/qwen4exp_fixture.rs"
+        "/../onnx-gguf-importer/tests/support/qwen4exp_fixture.rs"
     ));
 }
 #[tokio::test]
@@ -300,7 +300,7 @@ async fn hub_split_metadata_zero_missing_member_retry_loads_native_qwen4_text_bu
         "mmproj-F16.gguf".into(),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../nxrt-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf"
+            "/../onnx-gguf-importer/tests/fixtures/clip_mlp_legacy_f32.gguf"
         ))
         .to_vec(),
     );

@@ -56,6 +56,8 @@ impl<T> ParkedViewVec<T> {
 pub(crate) struct SlotCaptureState {
     /// Exact provider installation token for this executor/slot.
     pub(super) device_graph_token: Option<DeviceGraphToken>,
+    /// Direct replay of a sealed installation; the token remains its retirement key.
+    pub(super) device_graph_executable: Option<Arc<dyn nxrt_ep_api::DeviceGraphExecutable>>,
     /// Exact provider-artifact requirement captured with this graph.
     pub(super) provider_artifact_requirement: Option<CapturedProviderArtifactRequirement>,
     /// Binding signature (I/O name + dtype + physical shape + device ptr) the
@@ -118,6 +120,7 @@ pub(super) struct InputBindingShapePolicy {
 /// The compiled, runnable graph: buffers + plan + kernel cache. Owned by the
 /// public [`InferenceSession`](crate::InferenceSession).
 pub struct Executor {
+    pub(super) adopted_host_program: bool,
     pub(super) load_limits: nxrt_loader::OnnxLoadLimits,
     pub(super) log_growing_symbols: bool,
     pub(super) temporary_host_arena: Option<super::host_arena::HostArenaOwner>,
@@ -311,7 +314,7 @@ pub struct Executor {
     /// set transiently by [`Self::run_plan_segmented`] so the capture retry loop
     /// can quarantine its op-type. `None` outside a failed capture pass.
     pub(super) last_capture_failed_node: Option<NodeId>,
-    /// Run-scoped zero-copy **view** metadata (§5.4). A value id present here is
+    /// Run-scoped zero-copy **view** metadata. A value id present here is
     /// a strided view aliasing another value's buffer (a layout/movement-op
     /// output such as `Slice`) rather than an owner in [`Self::buffers`]. Built
     /// during the run loop and cleared at the start of every run.
@@ -1928,9 +1931,9 @@ impl ExternalValue {
     }
 
     pub(super) fn writable_buffer(&self) -> Result<DeviceBuffer> {
-        // SAFETY: `prepare_external_bindings` obtains this pointer from a live
-        // `DeviceIoBinding` exclusively borrowed for the run. The binding owns
-        // the allocation, outlives this alias, and is not otherwise accessed
+        // SAFETY: the run keeps an exclusive output loan, either from a
+        // DeviceIoBinding or from a synchronous scoped Host tensor view.
+        // Its allocation outlives this alias and is not otherwise accessed
         // until execution returns.
         unsafe {
             DeviceBuffer::from_borrowed_mut_parts(
@@ -1977,6 +1980,9 @@ pub(super) struct ExternalBindings<'input> {
     pub(super) map_inputs: &'input [(ValueId, &'input nxrt_tensor::map_sequence::MapValue)],
     pub(super) parent_sources: Option<&'input ExternalBindings<'input>>,
     pub(super) lifetime: RunBindingLifetime,
+    /// Granted only after scoped Host output preflight proves every loan is
+    /// disjoint from all inputs and other outputs.
+    pub(super) disjoint_host_outputs: bool,
     pub(super) inputs: FastMap<ValueId, ExternalValue>,
     pub(super) outputs: FastMap<ValueId, ExternalValue>,
     pub(super) compact_tail_full_shapes: HashMap<ValueId, [usize; 4]>,
@@ -2010,6 +2016,7 @@ impl<'input> ExternalBindings<'input> {
         }
         ExternalBindings {
             lifetime: self.lifetime,
+            disjoint_host_outputs: false,
             inputs: self.inputs,
             outputs: self.outputs,
             compact_tail_full_shapes: Default::default(),

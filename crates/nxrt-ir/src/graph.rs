@@ -1,5 +1,5 @@
 //! The mutable graph model: node/value arenas, edge-consistent mutation,
-//! topological ordering, and validation (see `docs/architecture/ORT2.md` §3.3 and §3.5).
+//! topological ordering, and validation.
 
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
@@ -618,7 +618,7 @@ impl Graph {
     }
 
     /// Intern a symbolic dimension by protobuf dim-param name: repeated names
-    /// resolve to the same [`SymbolId`] (graph-construction invariant §3.5.4).
+    /// resolve to the same [`SymbolId`] (a graph-construction invariant).
     pub fn intern_symbol(&mut self, name: &str) -> SymbolId {
         if let Some(id) = self.symbol_names.get(name) {
             return *id;
@@ -971,7 +971,7 @@ impl Graph {
     /// All nodes that lie on a path between `inputs` and `outputs`.
     ///
     /// Walks backwards from `outputs` via producer edges, stopping at any value
-    /// in `inputs`. Used to extract subgraphs for EP capability claims (§3.4).
+    /// in `inputs`. Used to extract subgraphs for EP capability claims.
     pub fn nodes_between(&self, inputs: &[ValueId], outputs: &[ValueId]) -> Vec<NodeId> {
         let boundary: HashSet<ValueId> = inputs.iter().copied().collect();
         let mut nodes = Vec::new();
@@ -1195,6 +1195,14 @@ impl Graph {
     /// Remove a node, disconnecting its edges. Output values left with no
     /// consumers (and not graph I/O or initializers) are deleted.
     pub fn remove_node(&mut self, id: NodeId) {
+        self.remove_node_preserving_ports(id, None);
+    }
+
+    fn remove_node_preserving_ports(
+        &mut self,
+        id: NodeId,
+        replacement_ports: Option<&HashSet<ValueId>>,
+    ) {
         if !self.nodes.contains(id) {
             return;
         }
@@ -1205,7 +1213,9 @@ impl Graph {
         // happens to reuse its arena slot.
         self.subgraphs.retain(|(owner, _), _| *owner != id);
         for v in outputs {
-            self.gc_value_if_orphan(v);
+            if !replacement_ports.is_some_and(|ports| ports.contains(&v)) {
+                self.gc_value_if_orphan(v);
+            }
         }
     }
 
@@ -1223,12 +1233,11 @@ impl Graph {
     /// Replace disjoint node groups with one node each while updating shared
     /// producer/consumer metadata in a batch.
     ///
-    /// Each group is semantically equivalent to calling [`Graph::remove_node`]
-    /// for its IDs in slice order and then [`Graph::insert_node`] for the
-    /// replacement. In particular, replacement IDs and orphan-value collection
-    /// match that sequential operation. `graph_outputs` is retained for API
-    /// compatibility and checked against the per-value membership invariant in
-    /// debug builds.
+    /// Remove each group's nodes in slice order and then insert its replacement.
+    /// Preserve all replacement ports across the batch, including lexical
+    /// captures that become positional inputs to a later replacement. Other
+    /// orphan-value collection matches sequential removal. `graph_outputs`
+    /// must match the declared outputs.
     pub fn replace_node_groups(
         &mut self,
         groups: Vec<(Vec<NodeId>, Node)>,
@@ -1256,10 +1265,14 @@ impl Graph {
             }
         }
 
+        let replacement_ports = groups
+            .iter()
+            .flat_map(|(_, node)| node.input_values().chain(node.output_values()))
+            .collect();
         let mut inserted = Vec::with_capacity(groups.len());
         for (node_ids, replacement) in groups {
             for id in node_ids {
-                self.remove_node(id);
+                self.remove_node_preserving_ports(id, Some(&replacement_ports));
             }
             inserted.push(self.insert_node(replacement));
         }
@@ -1611,7 +1624,7 @@ impl Graph {
 
     // === Validation ===
 
-    /// Verify structural invariants (§3.3). Returns every defect found.
+    /// Verify structural invariants. Returns every defect found.
     pub fn validate(&self) -> Result<(), Vec<GraphError>> {
         let mut errors = Vec::new();
         let graph_inputs: HashSet<_> = self.inputs.iter().copied().collect();
@@ -2606,6 +2619,48 @@ mod tests {
         let next_sequential = sequential.create_value(DataType::Float32, static_shape([1]));
         let next_batched = batched.create_value(DataType::Float32, static_shape([1]));
         assert_eq!(next_batched, next_sequential);
+    }
+
+    #[test]
+    fn replace_node_groups_preserves_ports_used_by_later_replacements() {
+        let mut graph = Graph::new();
+        let input = graph.create_named_value("input", DataType::Float32, static_shape([1]));
+        let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+        let capture = graph.create_named_value("capture", DataType::Float32, static_shape([1]));
+        let output = graph.create_named_value("output", DataType::Float32, static_shape([1]));
+        graph.add_input(input);
+        graph.add_input(condition);
+        graph.add_output(output);
+        let producer = graph.insert_node(Node::new(
+            NodeId(0),
+            "Relu",
+            vec![Some(condition)],
+            vec![capture],
+        ));
+        let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(input)], vec![output]));
+        let mut body = Graph::new();
+        let captured = body.create_named_value("capture", DataType::Float32, static_shape([1]));
+        body.add_output(captured);
+        graph.set_subgraph(owner, "then_branch", body);
+        assert_eq!(graph.captured_inputs_by_node()[&owner], [capture]);
+        assert!(graph.value(capture).consumers().is_empty());
+
+        let nodes = graph.replace_node_groups(
+            vec![
+                (
+                    vec![producer],
+                    Node::new(NodeId(0), "Relu", vec![Some(input)], vec![capture]),
+                ),
+                (
+                    vec![owner],
+                    Node::new(NodeId(0), "Neg", vec![Some(capture)], vec![output]),
+                ),
+            ],
+            &HashSet::from([output]),
+        );
+        graph.validate().unwrap();
+        assert_eq!(graph.value(capture).producer(), Some(nodes[0]));
+        assert_eq!(graph.value(capture).consumers().nodes(), [nodes[1]]);
     }
 
     #[test]

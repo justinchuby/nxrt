@@ -10,19 +10,18 @@
 
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Input, Limits, Module, Parameter, Value},
-    gguf::qwen4exp_facts::Qwen4ExpDefinition,
+    builder::{GraphBuilder, Input, Limits, Module, Parameter},
+    component::TensorBinding,
     models::{
         decoder::{BuiltModel, TaskOptions},
-        hybrid::{HybridLayer, IndexedState},
-        state_ports::{PortMode, group, port},
+        hybrid::HybridLayer,
+        hybrid_causal::{HybridTaskGeometry, IndexedBinding, IndexedCacheProfile},
     },
     nn::{GroupedRmsNorm, Linear, StreamMixer, read_parameter_rows},
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
 use nxrt_metadata::{
-    DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing, StatePortRole,
-    StateUpdate,
+    DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing, StateUpdate,
 };
 use std::collections::BTreeSet;
 
@@ -51,7 +50,19 @@ impl HybridMtpBlock {
         output: Linear,
     ) -> Result<Self> {
         let g = layer.geometry();
-        if eh_proj.input_width() != 2 * g.hidden() || eh_proj.output_width() != g.hidden() {
+        if !layer.is_indexed() {
+            return Err(invalid("MTP requires an indexed-attention layer"));
+        }
+        embedding.validate_geometry()?;
+        if !matches!(embedding.binding().logical_shape.as_slice(), [vocab, hidden] if *vocab > 0 && *hidden == g.hidden())
+        {
+            return Err(invalid(
+                "MTP embedding must be a nonempty [vocabulary, hidden] table matching the layer",
+            ));
+        }
+        if g.hidden().checked_mul(2) != Some(eh_proj.input_width())
+            || eh_proj.output_width() != g.hidden()
+        {
             return Err(invalid(
                 "MTP eh_proj must map [2*hidden] -> [hidden] per stream",
             ));
@@ -81,17 +92,19 @@ pub struct HybridMtpTask;
 
 impl HybridMtpTask {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build(
+    pub fn build(
         self,
-        facts: &Qwen4ExpDefinition,
+        g: &HybridTaskGeometry,
         block: &HybridMtpBlock,
+        source_bindings: Vec<TensorBinding>,
         task: TaskOptions,
         limits: Limits,
         logits_indices_input: Option<&str>,
         prefer_fixed_qsa: bool,
         prefer_fixed_sparse_qsa: bool,
     ) -> Result<BuiltModel> {
-        let g = facts.geometry();
+        g.validate()?;
+        block.layer.validate_task_geometry(g)?;
         let context = task.effective_context(g.context);
         let fixed_qsa = prefer_fixed_qsa
             && block.fixed_qsa_eligible(context)
@@ -124,149 +137,34 @@ impl HybridMtpTask {
             None
         };
 
-        let mut groups = Vec::new();
-        let mut first_key = None;
-        let state = if fixed_kv {
-            let capacity =
-                i64::try_from(context).map_err(|_| invalid("fixed KV capacity exceeds INT64"))?;
-            let (key, mut k) = port(
-                &mut graph,
-                0,
-                "fixed_key",
-                &[1, g.kv_heads as i64, capacity, g.key_width as i64],
-                DataType::Float32,
-                PortMode::Fixed(0),
-            )?;
-            let (value, mut v) = port(
-                &mut graph,
-                0,
-                "fixed_value",
-                &[1, g.kv_heads as i64, capacity, g.value_width as i64],
-                DataType::Float32,
-                PortMode::Fixed(0),
-            )?;
-            k.role = Some(StatePortRole::Key);
-            v.role = Some(StatePortRole::Value);
-            let mut cache = group("mtp.0.fixed_kv".into(), vec![k, v], false);
-            cache.kind = nxrt_metadata::StateKind::FullAttention;
-            cache.layout = "head_major_bnsh".into();
-            cache.aliasing = nxrt_metadata::StateAliasing::Permitted;
-            groups.push(cache);
-            if fixed_sparse_qsa {
-                let pool_cap = i64::try_from(context.div_ceil(g.compression))
-                    .map_err(|_| invalid("fixed pooled key capacity exceeds INT64"))?;
-                let (pooled_keys, p) = port(
-                    &mut graph,
-                    0,
-                    "pooled",
-                    &[1, pool_cap, g.index_width as i64],
-                    DataType::Float32,
-                    PortMode::Fixed(0),
-                )?;
-                groups.push(group("mtp.0.pooled".into(), vec![p], false));
-                let (tail, t) = port(
-                    &mut graph,
-                    0,
-                    "tail",
-                    &[
-                        1,
-                        g.compression as i64,
-                        (g.index_width + 2 * g.rope_width) as i64,
-                    ],
-                    DataType::Float32,
-                    PortMode::Fixed(0),
-                )?;
-                groups.push(group("mtp.0.tail".into(), vec![t], false));
-                IndexedState {
-                    key,
-                    value,
-                    pooled_keys,
-                    tail,
-                }
-            } else {
-                // Dense all-groups-visible QSA (ctx <= top_k * compression = 8192):
-                // pooled/tail are not needed; supply tiny zero dummies that are
-                // dead-code-eliminated by IndexedMixer::forward's all_visible path.
-                let mut op = graph.ops();
-                let pooled_keys = crate::nn::zeros(
-                    &mut op,
-                    Input::Ints(&[1, 1, g.index_width as i64]),
-                    DataType::Float32,
-                )?;
-                let tail = crate::nn::zeros(
-                    &mut op,
-                    Input::Ints(&[
-                        1,
-                        g.compression as i64,
-                        (g.index_width + 2 * g.rope_width) as i64,
-                    ]),
-                    DataType::Float32,
-                )?;
-                IndexedState {
-                    key,
-                    value,
-                    pooled_keys,
-                    tail,
-                }
-            }
+        let profile = if fixed_sparse_qsa {
+            IndexedCacheProfile::FixedSparse
+        } else if fixed_kv {
+            IndexedCacheProfile::FixedDense
         } else {
-            let (key, k) = port(
-                &mut graph,
-                0,
-                "key",
-                &[1, g.kv_heads as i64, 0, g.key_width as i64],
+            IndexedCacheProfile::Append
+        };
+        let binding = IndexedBinding::declare(&mut graph, "mtp.0", 0, g, context, profile)?;
+        let state = binding.state(|| {
+            // Dense all-groups-visible QSA carries no pooled/tail feedback.
+            let mut op = graph.ops();
+            let pooled = crate::nn::zeros(
+                &mut op,
+                Input::Ints(&[1, 1, g.index_width as i64]),
                 DataType::Float32,
-                PortMode::Append {
-                    max: context,
-                    role: StatePortRole::Key,
-                },
             )?;
-            let (value, v) = port(
-                &mut graph,
-                0,
-                "value",
-                &[1, g.kv_heads as i64, 0, g.value_width as i64],
-                DataType::Float32,
-                PortMode::Append {
-                    max: context,
-                    role: StatePortRole::Value,
-                },
-            )?;
-            first_key.get_or_insert_with(|| key.clone());
-            groups.push(group("mtp.0.kv".into(), vec![k, v], true));
-            let (pooled_keys, p) = port(
-                &mut graph,
-                0,
-                "pooled",
-                &[1, 0, g.index_width as i64],
-                DataType::Float32,
-                PortMode::Bounded {
-                    axis: 1,
-                    name: "pooled_groups",
-                    max: context.div_ceil(g.compression),
-                },
-            )?;
-            groups.push(group("mtp.0.pooled".into(), vec![p], false));
-            let (tail, t) = port(
-                &mut graph,
-                0,
-                "tail",
-                &[
+            let tail = crate::nn::zeros(
+                &mut op,
+                Input::Ints(&[
                     1,
                     g.compression as i64,
                     (g.index_width + 2 * g.rope_width) as i64,
-                ],
+                ]),
                 DataType::Float32,
-                PortMode::Fixed(0),
             )?;
-            groups.push(group("mtp.0.tail".into(), vec![t], false));
-            IndexedState {
-                key,
-                value,
-                pooled_keys,
-                tail,
-            }
-        };
+            Ok((pooled, tail))
+        })?;
+        let first_key = (!fixed_kv).then(|| state.cache.operands()[0].clone());
 
         let mut op = graph.ops();
         // RoPE cos/sin from position_ids
@@ -387,29 +285,8 @@ impl HybridMtpTask {
 
         graph.output("logits", &logits)?;
         graph.output("mtp_hidden_state", &next_hc)?;
-        let state_outputs: Vec<(String, Value)> = if fixed_sparse_qsa {
-            vec![
-                ("present_state.0.fixed_key".into(), next_state.key),
-                ("present_state.0.fixed_value".into(), next_state.value),
-                ("present_state.0.pooled".into(), next_state.pooled_keys),
-                ("present_state.0.tail".into(), next_state.tail),
-            ]
-        } else if fixed_qsa {
-            vec![
-                ("present_state.0.fixed_key".into(), next_state.key),
-                ("present_state.0.fixed_value".into(), next_state.value),
-            ]
-        } else {
-            vec![
-                ("present.0.key".into(), next_state.key),
-                ("present.0.value".into(), next_state.value),
-                ("present_state.0.pooled".into(), next_state.pooled_keys),
-                ("present_state.0.tail".into(), next_state.tail),
-            ]
-        };
-        for (name, val) in state_outputs {
-            graph.output(&name, &val)?;
-        }
+        binding.bind(&mut graph, next_state)?;
+        let (graph, mut groups) = graph.finish_component()?.into_parts();
 
         let names = groups
             .iter()
@@ -456,16 +333,12 @@ impl HybridMtpTask {
             ..DecoderAbi::default()
         };
         Ok(BuiltModel {
-            input_embedding: facts.embedding().source().binding().clone(),
+            input_embedding: block.embedding.binding().clone(),
             decoder,
-            graph: graph.finish()?,
-            source_bindings: facts
-                .sources()
-                .values()
-                .map(|s| s.binding().clone())
-                .collect(),
-            input_vocab: g.vocab,
-            output_vocab: g.vocab,
+            graph,
+            source_bindings,
+            input_vocab: block.embedding.binding().logical_shape[0],
+            output_vocab: block.output.output_width(),
             max_sequence_length: context,
         })
     }

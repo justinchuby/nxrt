@@ -13,6 +13,8 @@ use crate::PipelineGenerateRequest;
 
 mod audio;
 pub mod positions;
+pub mod projected_media;
+pub mod windowed_audio;
 pub(crate) mod windowed_embedding;
 pub mod windowed_image;
 

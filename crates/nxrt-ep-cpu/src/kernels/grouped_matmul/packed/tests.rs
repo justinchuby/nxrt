@@ -14,6 +14,7 @@ fn kernel(format: Format, shape: [usize; 3]) -> Packed {
         skip_minus_one: false,
         metadata: Metadata::from_node(&node).unwrap(),
         integer: None,
+        use_unscoped_pool: true,
     }
 }
 fn fixture(format: Format) -> [Owned; 3] {
@@ -792,6 +793,145 @@ fn large_unique_experts_honor_explicit_rayon_budget() {
     }
 }
 
+#[test]
+#[cfg(not(miri))]
+fn grouped_cpu_registries_preserve_pool_ownership() {
+    if std::thread::available_parallelism().is_ok_and(|width| width.get() < 2) {
+        eprintln!("grouped pool ownership needs at least two available CPU lanes");
+        return;
+    }
+    let test = "kernels::grouped_matmul::packed::tests::grouped_pool_policy_child";
+    for mode in [None, Some("0"), Some("1"), Some("auto")] {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", test, "--ignored", "--nocapture"]);
+        command.env("NXRT_CPU_DECODE_THREADS", "2");
+        command.env("NXRT_CPU_TASK_THREADS", "2");
+        command.env("RAYON_NUM_THREADS", "2");
+        command.env_remove(crate::decode_affinity::DECODE_AFFINITY_ENV);
+        if let Some(mode) = mode {
+            command.env(crate::decode_spmd::PERSISTENT_POOL_ENV, mode);
+        } else {
+            command.env_remove(crate::decode_spmd::PERSISTENT_POOL_ENV);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "pool mode {mode:?}:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+#[ignore = "run in an isolated process via grouped_cpu_registries_preserve_pool_ownership"]
+fn grouped_pool_policy_child() {
+    use crate::decode_spmd::{PERSISTENT_POOL_ENV, counters, shutdown_pools};
+    use crate::{CpuBackend, CpuExecutionProvider};
+
+    struct StopPools;
+    impl Drop for StopPools {
+        fn drop(&mut self) {
+            shutdown_pools();
+        }
+    }
+
+    assert!(crate::task_runtime::planning_width() > 1);
+    assert!(rayon::current_num_threads() > 1);
+    let _stop_pools = StopPools;
+    let mode = std::env::var(PERSISTENT_POOL_ENV).ok();
+    let foreign = CpuExecutionProvider::for_ort_plugin_with_backend(CpuBackend::Generic);
+    let native =
+        CpuExecutionProvider::with_resources_and_backend(Default::default(), CpuBackend::Generic);
+    let foreign_opt_in = matches!(mode.as_deref(), Some("1" | "auto"));
+
+    check_grouped_pool_routes(&foreign, foreign_opt_in);
+    if !foreign_opt_in {
+        assert!(
+            counters().is_none(),
+            "foreign kernel built the shared decode pool"
+        );
+    }
+    check_grouped_pool_routes(&native, mode.as_deref() != Some("0"));
+    check_grouped_pool_routes(&foreign, foreign_opt_in);
+
+    if mode.is_none() {
+        crate::kernels::matmul_nbits::with_decode_pool_scope(true, || {
+            check_grouped_pool_routes(&foreign, true);
+        });
+    }
+}
+
+fn check_grouped_pool_routes(provider: &crate::CpuExecutionProvider, expect_spmd: bool) {
+    use nxrt_ep_api::ExecutionProvider;
+
+    const TOKENS: usize = 3;
+    const SELECTIONS: usize = 2;
+    const EXPERTS: usize = TOKENS * SELECTIONS;
+    const N: usize = 67;
+    const K: usize = 512;
+    const { assert!(EXPERTS * N * K >= 64 * 1024) };
+    let (width, block_bytes) = Format::Q8_0.block();
+    let mut packed = vec![4; EXPERTS * N * (K / width) * block_bytes];
+    for block in packed.chunks_exact_mut(block_bytes) {
+        block[..2].copy_from_slice(&half::f16::from_f32(0.25).to_le_bytes());
+    }
+    let bank = Owned::u8(&[packed.len()], &packed);
+    let routes = Owned::i64(&[TOKENS, SELECTIONS], &[5, 0, 3, 1, 4, 2]);
+    for (per_route, staged) in [(false, false), (true, false), (true, true)] {
+        let mut node = Node::new(NodeId(0), PACKED_OP, vec![], vec![]);
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
+        node.attributes.insert(
+            "format".into(),
+            Attribute::String(Format::Q8_0.name().into()),
+        );
+        node.attributes.insert(
+            "shape".into(),
+            Attribute::Ints(vec![EXPERTS as i64, N as i64, K as i64]),
+        );
+        if staged {
+            node.attributes.insert(
+                nxrt_ir::quantized_grouped::SKIP_MINUS_ONE.into(),
+                Attribute::Int(1),
+            );
+        }
+        let shape = if per_route {
+            vec![TOKENS, SELECTIONS, K]
+        } else {
+            vec![TOKENS, K]
+        };
+        let rows = if per_route { EXPERTS } else { TOKENS };
+        let x = Owned::f32(
+            &shape,
+            &(0..rows * K)
+                .map(|i| (i / K + 1) as f32)
+                .collect::<Vec<_>>(),
+        );
+        let kernel = provider.get_kernel(&node, &[], 1).unwrap();
+        let mut output = Owned::f32(&[TOKENS, SELECTIONS, N], &vec![f32::NAN; EXPERTS * N]);
+        let before = crate::decode_spmd::counters().map_or(0, |stats| stats.dispatches);
+        kernel
+            .execute_prepared(
+                &[x.view(), bank.view(), routes.view()],
+                &mut [output.view_mut()],
+            )
+            .unwrap();
+        let after = crate::decode_spmd::counters().map_or(0, |stats| stats.dispatches);
+        assert_eq!(
+            after > before,
+            expect_spmd,
+            "wrong pool for per_route={per_route} staged={staged}"
+        );
+        for (route, row) in output.to_f32().chunks_exact(N).enumerate() {
+            let input_row = if per_route { route } else { route / SELECTIONS };
+            assert!(
+                row.iter()
+                    .all(|&value| value == ((input_row + 1) * K) as f32)
+            );
+        }
+    }
+}
+
 fn check_native_unique_experts(spmd_enabled: bool) {
     assert_eq!(
         std::env::var(crate::decode_spmd::PERSISTENT_POOL_ENV).unwrap(),
@@ -1212,7 +1352,7 @@ fn integer_kernel(
     );
     node.attributes
         .insert("block_layout_version".into(), Attribute::Int(version));
-    Packed::from_node(&node)
+    Packed::from_node(&node, true)
 }
 #[test]
 fn integer_selected_banks_quantize_once_and_match_shared_row_dots_and_float32() {
@@ -1644,7 +1784,7 @@ fn integer_arithmetic_declines_float32_expert_programs() {
     node.attributes
         .insert("block_layout_version".into(), Attribute::Int(2));
     assert!(
-        super::super::PackedFactory
+        super::super::PackedFactory::new(true)
             .expert_program(&nxrt_ir::Graph::default(), &node)
             .unwrap()
             .is_none()

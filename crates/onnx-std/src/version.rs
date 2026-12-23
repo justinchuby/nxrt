@@ -1,4 +1,4 @@
-//! Transactional ONNX opset conversion (ONNX_RS §10).
+//! Transactional ONNX opset conversion.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -284,6 +284,7 @@ pub enum ConvertError {
 pub struct VersionConverter {
     adapters: HashMap<AdapterKey, Box<dyn OpAdapter>>,
     schemas: SchemaRegistry,
+    pub(crate) inline_adapter_literals: bool,
 }
 
 impl VersionConverter {
@@ -314,6 +315,7 @@ impl VersionConverter {
         Self {
             adapters: HashMap::new(),
             schemas: SchemaRegistry::builtins(),
+            inline_adapter_literals: false,
         }
     }
 
@@ -994,6 +996,21 @@ impl VersionConverter {
                         .filter(|id| !before.contains(id))
                         .collect::<Vec<_>>();
                     for id in inserted {
+                        // A required conversion precedes capability discovery, even
+                        // with folding disabled. Bind adapter literals as immutable
+                        // data without touching authored Constant nodes.
+                        let helper = graph.node(id);
+                        if self.inline_adapter_literals
+                            && helper.is_default_domain()
+                            && helper.op_type == "Constant"
+                            && let Some(Attribute::Tensor(data)) = helper.attr("value")
+                            && let [Some(output)] = helper.outputs()
+                        {
+                            let data = data.clone();
+                            graph.set_initializer(*output, nxrt_ir::WeightRef::Inline(data.into()));
+                            graph.remove_node(id);
+                            continue;
+                        }
                         if selected.matches(graph.node(id).domain()) {
                             self.convert_node(
                                 graph,

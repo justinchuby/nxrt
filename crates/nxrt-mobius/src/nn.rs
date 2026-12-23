@@ -2,6 +2,7 @@
 use crate::{
     MobiusError, Result,
     builder::{Input, Module, OpBuilder, Parameter, Value},
+    functional::{self, WeightOrientation},
 };
 use nxrt_ir::{Attribute, DataType};
 
@@ -88,7 +89,7 @@ fn unpacked_parameter_view(
     binding: &crate::component::TensorBinding,
     raw: Value,
 ) -> Result<Value> {
-    if !binding.has_redundant_storage_axes() {
+    if binding.storage_shape == binding.logical_shape {
         return Ok(raw);
     }
     let dimensions = binding
@@ -112,61 +113,52 @@ pub(crate) fn read_parameter_rows(
     indices: &Value,
     dtype: DataType,
 ) -> Result<Value> {
-    compute_dtype(dtype)?;
-    parameter.validate_geometry()?;
-    let binding = parameter.binding();
-    // Packed blocks need DequantizePacked -> Gather for selected-row fusion.
-    // Plain fixed-width elements can be gathered before arithmetic conversion.
-    let table = if binding.packed_format.is_some() {
-        read_parameter(op, parameter, dtype)?
-    } else {
-        let raw = op.parameter(parameter)?;
-        unpacked_parameter_view(op, binding, raw)?
-    };
-    let rows = op.onnx(
-        "Gather",
-        &[(&table).into(), indices.into()],
-        &[("axis", Attribute::Int(0))],
-    )?;
-    if binding.packed_format.is_none() && binding.storage_dtype != dtype {
-        op.cast(&rows, dtype)
-    } else {
-        Ok(rows)
-    }
+    lookup_rows(op, parameter, indices, dtype, false)
 }
 
 /// Collapse leading table axes as row-major views before selected-row lookup.
-/// Original parameter geometry remains unchanged at the source boundary.
 pub(crate) fn read_flattened_parameter_rows(
     op: &mut OpBuilder<'_>,
     parameter: &Parameter,
     indices: &Value,
     dtype: DataType,
 ) -> Result<Value> {
+    lookup_rows(op, parameter, indices, dtype, true)
+}
+
+fn lookup_rows(
+    op: &mut OpBuilder<'_>,
+    parameter: &Parameter,
+    indices: &Value,
+    dtype: DataType,
+    flatten: bool,
+) -> Result<Value> {
     compute_dtype(dtype)?;
-    let rank = parameter.binding().logical_shape.len();
-    if rank < 2 {
+    parameter.validate_geometry()?;
+    let binding = parameter.binding();
+    let rank = binding.logical_shape.len();
+    if flatten && rank < 2 {
         return Err(invalid(
             "flattened row lookup needs a table of rank at least two",
         ));
     }
-    let raw = if parameter.binding().packed_format.is_some() {
+    // Packed blocks need DequantizePacked before lookup. Fixed-width storage
+    // keeps its original precision until after selection in both table views.
+    let mut table = if binding.packed_format.is_some() {
         read_parameter(op, parameter, dtype)?
     } else {
-        parameter.validate_geometry()?;
-        op.parameter(parameter)?
+        let raw = op.parameter(parameter)?;
+        unpacked_parameter_view(op, binding, raw)?
     };
-    let table = op.onnx(
-        "Flatten",
-        &[(&raw).into()],
-        &[("axis", Attribute::Int(rank as i64 - 1))],
-    )?;
-    let rows = op.onnx(
-        "Gather",
-        &[(&table).into(), indices.into()],
-        &[("axis", Attribute::Int(0))],
-    )?;
-    if parameter.binding().packed_format.is_none() && parameter.binding().storage_dtype != dtype {
+    if flatten {
+        table = op.onnx(
+            "Flatten",
+            &[(&table).into()],
+            &[("axis", Attribute::Int(rank as i64 - 1))],
+        )?;
+    }
+    let rows = functional::embedding(op, &table, indices)?;
+    if binding.packed_format.is_none() && binding.storage_dtype != dtype {
         op.cast(&rows, dtype)
     } else {
         Ok(rows)
@@ -176,12 +168,23 @@ pub(crate) fn read_flattened_parameter_rows(
 #[derive(Clone)]
 pub struct Linear {
     bounds: Option<Box<[Parameter; 4]>>,
+    output_scale: Option<Parameter>,
     weight: Parameter,
     bias: Option<Parameter>,
     dtype: DataType,
+    orientation: WeightOrientation,
 }
 impl Linear {
     pub fn new(weight: Parameter, bias: Option<Parameter>, dtype: DataType) -> Result<Self> {
+        Self::with_orientation(weight, bias, dtype, WeightOrientation::OutputInput)
+    }
+
+    pub(crate) fn with_orientation(
+        weight: Parameter,
+        bias: Option<Parameter>,
+        dtype: DataType,
+        orientation: WeightOrientation,
+    ) -> Result<Self> {
         compute_dtype(dtype)?;
         weight.validate_geometry()?;
         if let Some(bias) = &bias {
@@ -190,27 +193,51 @@ impl Linear {
         let shape = &weight.binding().logical_shape;
         if shape.len() != 2 || shape.contains(&0) {
             return Err(invalid(format!(
-                "linear weight {:?} has actual logical shape {shape:?}; expected positive [output,input] dimensions; correct the original projection geometry",
-                weight.binding().name
+                "linear weight {:?} has actual logical shape {shape:?}; expected positive rank-two dimensions in {orientation:?} order; correct the original projection geometry",
+                weight.binding().name,
             )));
         }
+        if orientation == WeightOrientation::InputOutput && weight.binding().packed_format.is_some()
+        {
+            return Err(invalid(format!(
+                "linear weight {:?} cannot use input-major axes with packed storage; supply an unpacked original matrix",
+                weight.binding().name,
+            )));
+        }
+        let output = shape[Self::output_axis(orientation)];
         if let Some(bias) = &bias
-            && bias.binding().logical_shape != [shape[0]]
+            && bias.binding().logical_shape != [output]
         {
             return Err(invalid(format!(
                 "linear weight {:?} has actual logical shape {shape:?}, but bias {:?} has actual logical shape {:?}; expected one bias value per projection output feature, shape [{}]; supply the original bias matching this weight's output width",
                 weight.binding().name,
                 bias.binding().name,
                 bias.binding().logical_shape,
-                shape[0]
+                output
             )));
         }
         Ok(Self {
             bounds: None,
+            output_scale: None,
             weight,
             bias,
             dtype,
+            orientation,
         })
+    }
+    /// Multiply the projection output by a single-element tensor before the bias.
+    pub(crate) fn with_output_scale(mut self, scale: Parameter) -> Result<Self> {
+        scale.validate_geometry()?;
+        let shape = &scale.binding().logical_shape;
+        if shape.iter().product::<usize>() != 1 {
+            return Err(invalid(format!(
+                "linear weight {:?} has output scale {:?} with actual logical shape {shape:?}; expected a single Float32 value; supply the original per-tensor scale",
+                self.weight.binding().name,
+                scale.binding().name
+            )));
+        }
+        self.output_scale = Some(scale);
+        Ok(self)
     }
     /// Apply scalar bounds before and after a projection in compute dtype.
     pub(crate) fn with_bounds(mut self, bounds: [Parameter; 4]) -> Self {
@@ -233,10 +260,16 @@ impl Linear {
         op.onnx("Clip", &[(&x).into(), (&lo).into(), (&hi).into()], &[])
     }
     pub fn input_width(&self) -> usize {
-        self.weight.binding().logical_shape[1]
+        self.weight.binding().logical_shape[1 - Self::output_axis(self.orientation)]
     }
     pub fn output_width(&self) -> usize {
-        self.weight.binding().logical_shape[0]
+        self.weight.binding().logical_shape[Self::output_axis(self.orientation)]
+    }
+    fn output_axis(orientation: WeightOrientation) -> usize {
+        match orientation {
+            WeightOrientation::OutputInput => 0,
+            WeightOrientation::InputOutput => 1,
+        }
     }
 }
 impl Module for Linear {
@@ -249,11 +282,23 @@ impl Module for Linear {
             None => input,
         };
         let weight = read_parameter(op, &self.weight, self.dtype)?;
-        let mut output = op.matmul_transposed_rhs(&input, &weight)?;
-        if let Some(bias) = &self.bias {
-            let bias = read_parameter(op, bias, self.dtype)?;
-            output = op.add(&output, &bias)?;
-        }
+        let bias = self
+            .bias
+            .as_ref()
+            .map(|bias| read_parameter(op, bias, self.dtype))
+            .transpose()?;
+        let output = match &self.output_scale {
+            None => functional::linear(op, &input, &weight, bias.as_ref(), self.orientation)?,
+            Some(scale) => {
+                let projection = functional::linear(op, &input, &weight, None, self.orientation)?;
+                let scale = read_parameter(op, scale, self.dtype)?;
+                let scaled = op.mul(&projection, &scale)?;
+                match &bias {
+                    Some(bias) => op.add(&scaled, bias)?,
+                    None => scaled,
+                }
+            }
+        };
         match self.bounds.as_deref() {
             Some([_, _, lo, hi]) => self.clip(op, output, lo, hi),
             None => Ok(output),
@@ -323,24 +368,14 @@ impl Module for Activation {
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         op.type_info(&input)?;
         match self {
-            Self::Silu => op.unary("Swish", &input),
+            Self::Silu => functional::silu(op, &input),
             Self::Relu => op.unary("Relu", &input),
             Self::ReluSquared => {
                 let activated = op.unary("Relu", &input)?;
                 op.mul(&activated, &activated)
             }
-            Self::GeluErf | Self::GeluTanh => op.onnx(
-                "Gelu",
-                &[Input::Value(&input)],
-                &[(
-                    "approximate",
-                    Attribute::String(if *self == Self::GeluTanh {
-                        b"tanh".to_vec()
-                    } else {
-                        b"none".to_vec()
-                    }),
-                )],
-            ),
+            Self::GeluErf => functional::gelu(op, &input, functional::GeluApproximation::Erf),
+            Self::GeluTanh => functional::gelu(op, &input, functional::GeluApproximation::Tanh),
             Self::QuickGelu => op.onnx(
                 "Swish",
                 &[Input::Value(&input)],
@@ -364,6 +399,7 @@ pub(crate) fn tanh_bounded_relu_squared(
 #[derive(Clone)]
 pub struct RmsNorm {
     scale: Parameter,
+    scale_offset: f32,
     epsilon: f32,
     dtype: DataType,
 }
@@ -378,22 +414,26 @@ impl RmsNorm {
         }
         Ok(Self {
             scale,
+            scale_offset: 0.,
             epsilon,
             dtype,
         })
+    }
+
+    pub(crate) fn with_scale_offset(mut self, offset: f32) -> Result<Self> {
+        if !offset.is_finite() {
+            return Err(invalid(
+                "RMS scale offset must be finite; restore the source normalization rule",
+            ));
+        }
+        self.scale_offset = offset;
+        Ok(self)
     }
 }
 /// Last-axis RMS normalization for FP32 activations without a learned scale.
 /// A shared scalar broadcasts across the feature axis regardless of head width.
 pub(crate) fn unit_rms_norm(op: &mut OpBuilder<'_>, input: &Value, epsilon: f32) -> Result<Value> {
-    op.onnx(
-        "RMSNormalization",
-        &[input.into(), Input::F32(1.)],
-        &[
-            ("axis", Attribute::Int(-1)),
-            ("epsilon", Attribute::Float(epsilon)),
-        ],
-    )
+    functional::unit_rms_norm(op, input, epsilon)
 }
 
 impl Module for RmsNorm {
@@ -402,14 +442,23 @@ impl Module for RmsNorm {
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         op.type_info(&input)?;
         let scale = read_parameter(op, &self.scale, self.dtype)?;
-        op.onnx(
-            "RMSNormalization",
-            &[Input::Value(&input), Input::Value(&scale)],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(self.epsilon)),
-            ],
-        )
+        let scale = if self.scale_offset == 0. {
+            scale
+        } else if self.dtype == DataType::Float32 {
+            op.onnx(
+                "Add",
+                &[Input::Value(&scale), Input::F32(self.scale_offset)],
+                &[],
+            )?
+        } else {
+            let offset = op.onnx(
+                "Cast",
+                &[Input::F32(self.scale_offset)],
+                &[("to", Attribute::Int(i64::from(self.dtype.to_onnx())))],
+            )?;
+            op.add(&scale, &offset)?
+        };
+        functional::rms_norm(op, &input, &scale, -1, self.epsilon)
     }
 }
 
@@ -417,6 +466,7 @@ impl Module for RmsNorm {
 pub struct LayerNorm {
     // None is genuine non-affine normalization; a bias cannot exist alone.
     affine: Option<(Parameter, Option<Parameter>)>,
+    storage_scale_offset: Option<f32>,
     epsilon: f32,
     dtype: DataType,
 }
@@ -452,10 +502,34 @@ impl LayerNorm {
         }
         Ok(Self {
             affine: Some((scale, bias)),
+            storage_scale_offset: None,
             epsilon,
             dtype,
         })
     }
+    pub(crate) fn with_storage_scale_offset(mut self, offset: f32) -> Result<Self> {
+        let Some((scale, _)) = &self.affine else {
+            return Err(invalid(
+                "LayerNorm scale offset requires an original affine scale",
+            ));
+        };
+        let binding = scale.binding();
+        if !offset.is_finite()
+            || binding.packed_format.is_some()
+            || !matches!(
+                binding.storage_dtype,
+                DataType::Float32 | DataType::Float16 | DataType::BFloat16
+            )
+        {
+            return Err(invalid(format!(
+                "LayerNorm scale {:?} needs a finite offset and unpacked floating storage; restore the original scale and offset",
+                binding.name,
+            )));
+        }
+        self.storage_scale_offset = Some(offset);
+        Ok(self)
+    }
+
     pub fn without_affine(epsilon: f32, dtype: DataType) -> Result<Self> {
         compute_dtype(dtype)?;
         if !epsilon.is_finite() || epsilon <= 0. {
@@ -465,6 +539,7 @@ impl LayerNorm {
         }
         Ok(Self {
             affine: None,
+            storage_scale_offset: None,
             epsilon,
             dtype,
         })
@@ -498,29 +573,14 @@ fn unit_layer_normalize(
         )));
     }
     if dtype == DataType::Float32 {
-        op.onnx(
-            "LayerNormalization",
-            &[Input::Value(&input), Input::F32(1.)],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(epsilon)),
-            ],
-        )
-    } else {
-        let unit = op.onnx(
-            "Cast",
-            &[Input::F32(1.)],
-            &[("to", Attribute::Int(dtype.to_onnx() as i64))],
-        )?;
-        op.onnx(
-            "LayerNormalization",
-            &[Input::Value(&input), Input::Value(&unit)],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(epsilon)),
-            ],
-        )
+        return functional::layer_norm_last_axis(op, &input, Input::F32(1.), None, epsilon);
     }
+    let unit = op.onnx(
+        "Cast",
+        &[Input::F32(1.)],
+        &[("to", Attribute::Int(dtype.to_onnx() as i64))],
+    )?;
+    functional::layer_norm_last_axis(op, &input, (&unit).into(), None, epsilon)
 }
 impl Module for LayerNorm {
     type Inputs = Value;
@@ -530,23 +590,28 @@ impl Module for LayerNorm {
             return unit_layer_normalize(op, input, self.epsilon, self.dtype);
         };
         validate_layer_norm_input(op, &input, self.dtype)?;
-        let scale = read_parameter(op, scale, self.dtype)?;
+        let scale = if let Some(offset) = self.storage_scale_offset {
+            let storage = scale.binding().storage_dtype;
+            let stored = read_parameter(op, scale, storage)?;
+            let effective = if storage == DataType::Float32 {
+                op.onnx("Add", &[(&stored).into(), Input::F32(offset)], &[])?
+            } else {
+                let offset = op.onnx(
+                    "Cast",
+                    &[Input::F32(offset)],
+                    &[("to", Attribute::Int(i64::from(storage.to_onnx())))],
+                )?;
+                op.add(&stored, &offset)?
+            };
+            op.cast(&effective, self.dtype)?
+        } else {
+            read_parameter(op, scale, self.dtype)?
+        };
         let bias = bias
             .as_ref()
             .map(|b| read_parameter(op, b, self.dtype))
             .transpose()?;
-        op.onnx(
-            "LayerNormalization",
-            &[
-                Input::Value(&input),
-                Input::Value(&scale),
-                bias.as_ref().map_or(Input::Missing, Input::Value),
-            ],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(self.epsilon)),
-            ],
-        )
+        functional::layer_norm_last_axis(op, &input, (&scale).into(), bias.as_ref(), self.epsilon)
     }
 }
 
@@ -660,10 +725,10 @@ impl Module for Mlp {
     }
 }
 
-/// Scalar parameter source for xIELU `alpha_p` / `alpha_n`: either an explicit
+/// Scalar coefficient for xIELU: either an original
 /// tensor parameter or a scalar float stored in GGUF layer metadata (`llama.cpp`).
 #[derive(Clone)]
-pub enum XIeluAlpha {
+pub enum XIeluScalar {
     Parameter(Parameter),
     Scalar(f32),
 }
@@ -673,20 +738,20 @@ pub enum XIeluAlpha {
 pub struct XIeluMlp {
     up: Linear,
     down: Linear,
-    alpha_p: XIeluAlpha,
-    alpha_n: XIeluAlpha,
-    beta: f32,
-    eps: f32,
+    alpha_p: XIeluScalar,
+    alpha_n: XIeluScalar,
+    beta: XIeluScalar,
+    eps: XIeluScalar,
     dtype: DataType,
 }
 impl XIeluMlp {
     pub fn new(
         up: Linear,
         down: Linear,
-        alpha_p: XIeluAlpha,
-        alpha_n: XIeluAlpha,
-        beta: f32,
-        eps: f32,
+        alpha_p: XIeluScalar,
+        alpha_n: XIeluScalar,
+        beta: XIeluScalar,
+        eps: XIeluScalar,
         dtype: DataType,
     ) -> Result<Self> {
         compute_dtype(dtype)?;
@@ -695,28 +760,30 @@ impl XIeluMlp {
                 "xIELU MLP intermediate projection geometry does not match",
             ));
         }
-        let validate_alpha = |alpha: &XIeluAlpha| -> Result<()> {
-            match alpha {
-                XIeluAlpha::Parameter(p) => {
+        for (role, value) in [
+            ("alpha_p", &alpha_p),
+            ("alpha_n", &alpha_n),
+            ("beta", &beta),
+            ("eps", &eps),
+        ] {
+            match value {
+                XIeluScalar::Parameter(p) => {
                     p.validate_geometry()?;
                     let s = p.binding().logical_shape.as_slice();
                     if !(s.is_empty() || s == [1]) {
-                        return Err(invalid("xIELU requires scalar alpha_p/alpha_n parameters"));
+                        return Err(invalid(format!(
+                            "xIELU {role} requires a scalar or [1] tensor; restore the original coefficient"
+                        )));
                     }
-                    Ok(())
                 }
-                XIeluAlpha::Scalar(v) => {
+                XIeluScalar::Scalar(v) => {
                     if !v.is_finite() {
-                        return Err(invalid("xIELU scalar alpha_p/alpha_n must be finite"));
+                        return Err(invalid(format!(
+                            "xIELU {role} must be finite; restore the original coefficient"
+                        )));
                     }
-                    Ok(())
                 }
             }
-        };
-        validate_alpha(&alpha_p)?;
-        validate_alpha(&alpha_n)?;
-        if !beta.is_finite() || !eps.is_finite() {
-            return Err(invalid("xIELU requires finite beta and eps"));
         }
         Ok(Self {
             up,
@@ -735,23 +802,28 @@ impl Module for XIeluMlp {
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         op.type_info(&input)?;
         let x = self.up.forward(op, input)?;
-        let read_alpha = |op: &mut OpBuilder<'_>, alpha: &XIeluAlpha| -> Result<Value> {
-            match alpha {
-                XIeluAlpha::Parameter(p) => {
-                    let raw = read_parameter(op, p, self.dtype)?;
-                    op.unary("Softplus", &raw)
-                }
-                XIeluAlpha::Scalar(v) => op.onnx("Softplus", &[Input::F32(*v)], &[]),
+        let read_scalar = |op: &mut OpBuilder<'_>, value: &XIeluScalar| -> Result<Value> {
+            match value {
+                XIeluScalar::Parameter(p) => read_parameter(op, p, self.dtype),
+                XIeluScalar::Scalar(v) => op.constant(&nxrt_ir::TensorData::from_raw(
+                    DataType::Float32,
+                    vec![],
+                    v.to_le_bytes().to_vec(),
+                )),
             }
         };
-        let ap = read_alpha(op, &self.alpha_p)?;
-        let an_sp = read_alpha(op, &self.alpha_n)?;
-        let an = op.onnx("Add", &[Input::Value(&an_sp), Input::F32(self.beta)], &[])?;
-        let beta_x = op.onnx("Mul", &[Input::Value(&x), Input::F32(self.beta)], &[])?;
+        let ap = read_scalar(op, &self.alpha_p)?;
+        let ap = op.unary("Softplus", &ap)?;
+        let an = read_scalar(op, &self.alpha_n)?;
+        let an = op.unary("Softplus", &an)?;
+        let beta = read_scalar(op, &self.beta)?;
+        let eps = read_scalar(op, &self.eps)?;
+        let an = op.add(&an, &beta)?;
+        let beta_x = op.mul(&x, &beta)?;
         let x_sq = op.mul(&x, &x)?;
         let ap_x2 = op.mul(&ap, &x_sq)?;
         let pos = op.add(&ap_x2, &beta_x)?;
-        let clamped = op.onnx("Min", &[Input::Value(&x), Input::F32(self.eps)], &[])?;
+        let clamped = op.onnx("Min", &[Input::Value(&x), Input::Value(&eps)], &[])?;
         let exp_m1 = op.unary("Expm1", &clamped)?;
         let an_exp = op.mul(&an, &exp_m1)?;
         let an_x = op.mul(&an, &x)?;
@@ -768,13 +840,17 @@ impl Module for XIeluMlp {
 }
 
 mod routed;
-pub(crate) use routed::{
+mod split_routed;
+pub use routed::{
     ExpertActivation, ExpertGroupRouting, ExpertGroupScoring, ExpertWeightPlacement, RouterScore,
 };
 pub use routed::{
     ExpertGateUp, ExpertLinear, GateUpValues, RoutedMlp, Routing, SelectedNormalization,
 };
+pub(crate) use split_routed::{SplitExpert, SplitRoutedMlp};
 
+mod mamba;
+pub(crate) use mamba::{MambaMixer, RawMambaFeedback};
 mod mamba1;
 pub use mamba1::{
     Mamba1Mixer, Mamba1MixerConfig, Mamba1MixerInputs, Mamba1MixerOutputs, Mamba1MixerWeights,
@@ -827,6 +903,7 @@ pub use compression_groups::{
 };
 
 mod pooled_key_indexer;
+pub(crate) use pooled_key_indexer::IndexerStepInputs;
 pub use pooled_key_indexer::{
     IndexProjectionWeights, PooledKeyIndexer, PooledKeyIndexerConfig, PooledKeyIndexerInputs,
     PooledKeyIndexerOutputs, PooledKeyIndexerWeights,
@@ -834,6 +911,7 @@ pub use pooled_key_indexer::{
 
 mod routed_shared;
 pub use routed_shared::RoutedWithShared;
+pub(crate) use routed_shared::{SharedBranch, SharedGate};
 
 mod compression_boundaries;
 pub use compression_boundaries::{
@@ -842,8 +920,8 @@ pub use compression_boundaries::{
 mod indexed_sparse_attention;
 pub(crate) mod sparse_mask;
 pub use indexed_sparse_attention::{
-    IndexedSparseAttention, IndexedSparseAttentionConfig, IndexedSparseAttentionInputs,
-    IndexedSparseAttentionOutputs,
+    IndexedAttentionCache, IndexedSparseAttention, IndexedSparseAttentionConfig,
+    IndexedSparseAttentionInputs, IndexedSparseAttentionOutputs,
 };
 
 mod attention_window;
@@ -867,3 +945,38 @@ mod linear_distance_bias;
 pub use linear_distance_bias::{
     LinearDistanceBias, PositionBiasInputs, PositionCausalMask, PositionMaskValue,
 };
+
+#[test]
+fn flattened_lookup_uses_logical_rank_and_retains_storage() -> Result<()> {
+    use crate::{
+        builder::{GraphBuilder, Limits},
+        component::TensorBinding,
+    };
+    let mut graph = GraphBuilder::new(Limits {
+        max_nodes: 8,
+        max_inline_bytes: 256,
+    });
+    let indices = graph.input("indices", DataType::Int64, vec![1.into()])?;
+    let parameter = Parameter::new(TensorBinding {
+        name: "table".into(),
+        storage_dtype: DataType::Float16,
+        storage_shape: vec![6, 4],
+        logical_shape: vec![2, 3, 4],
+        packed_format: None,
+    });
+    let rows =
+        read_flattened_parameter_rows(&mut graph.ops(), &parameter, &indices, DataType::Float32)?;
+    graph.output("rows", &rows)?;
+    let graph = graph.finish()?;
+    assert_eq!(
+        graph.value(graph.outputs()[0]).shape(),
+        &[1.into(), 4.into()]
+    );
+    let table = graph
+        .initializers()
+        .values()
+        .find(|w| w.dtype() == DataType::Float16)
+        .unwrap();
+    assert_eq!(table.dims(), [6, 4]);
+    Ok(())
+}

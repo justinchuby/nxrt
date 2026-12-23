@@ -1,5 +1,5 @@
 //! `Gemm`: general matrix multiply `Y = alpha * A' * B' + beta * C` for floating
-//! point tensors (`docs/architecture/ORT2.md` §4.4).
+//! point tensors.
 //!
 //! Before opset 29, both operands are matrices. From opset 29, A preserves
 //! its leading axes, and transA swaps its last two axes (if present).

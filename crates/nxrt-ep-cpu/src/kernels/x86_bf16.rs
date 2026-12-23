@@ -38,9 +38,7 @@ pub(crate) use workspace::{BoundPlan, Plan};
 #[cfg(target_arch = "x86_64")]
 #[inline]
 pub(crate) fn native_available() -> bool {
-    std::arch::is_x86_feature_detected!("avx512bf16")
-        && std::arch::is_x86_feature_detected!("avx512bw")
-        && std::arch::is_x86_feature_detected!("avx512f")
+    crate::isa::avx512_bf16()
 }
 
 #[cfg(not(target_arch = "x86_64"))]

@@ -6,8 +6,8 @@ use std::f64::consts::PI;
 
 use crate::engine::{MlxError, NodeDesc, TensorRef, TranslationContext, mlx_dtype_from_onnx};
 use crate::registry::{
-    ClaimPredicate, ClaimResult, K_ANY_OPSET, NodeView, OpHandler, OpRegistration, OpRegistry,
-    is_float64, is_mlx_float, is_mlx_numeric,
+    ClaimPredicate, ClaimResult, NodeView, OpHandler, OpRegistration, OpRegistry, is_float64,
+    is_mlx_float, is_mlx_numeric,
 };
 use crate::sys::mlx;
 use crate::sys::ort;
@@ -115,14 +115,12 @@ fn stack_real_imag(
 // ---- DFT ----------------------------------------------------------------------------------------
 
 fn dft_axis(ctx: &TranslationContext, n: &NodeDesc, rank: i32) -> Result<i32, MlxError> {
-    let mut axis: i64 = if n.since_version >= 20 {
+    let mut axis: i64 = {
         if present(n, 2) {
             read_scalar_int(ctx, &n.inputs[2])?
         } else {
             -2
         }
-    } else {
-        *n.ints.get("axis").unwrap_or(&1)
     };
     if axis < 0 {
         axis += rank as i64;
@@ -285,7 +283,6 @@ fn dft_claim(node: &NodeView) -> ClaimResult {
         last < 0 || last == 1 || last == 2,
         "input trailing real/imag dimension must be 1 or 2, got {last}"
     );
-    let since = node.since_version();
     let inverse = node.int_attr("inverse", 0);
     let onesided = node.int_attr("onesided", 0);
     require!(
@@ -296,7 +293,7 @@ fn dft_claim(node: &NodeView) -> ClaimResult {
         onesided == 0 || last < 0 || last == if inverse == 1 { 2 } else { 1 },
         "onesided requires real forward or complex inverse input"
     );
-    let mut axis: i64 = if since >= 20 {
+    let mut axis: i64 = {
         if node.input_present(2) {
             require!(
                 scalar_int(node, 2)
@@ -318,8 +315,6 @@ fn dft_claim(node: &NodeView) -> ClaimResult {
         } else {
             -2
         }
-    } else {
-        node.int_attr("axis", 1)
     };
     if axis < 0 {
         axis += rank as i64;
@@ -788,10 +783,8 @@ fn shape_keyed(
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type,
-            min_opset: 17,
-            max_opset: K_ANY_OPSET,
             handler,
             claim,
         },

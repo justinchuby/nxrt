@@ -395,6 +395,24 @@ impl Kernel for HalfWeightMatMul {
                     return Ok(());
                 }
             }
+            #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
+            if rows_count >= 2 {
+                // SAFETY: `x.is_contiguous()` and `Rows::new` (no scratch)
+                // validated `x` holds `rows_count * depth` aligned Host `f32`s.
+                let x_flat = unsafe {
+                    std::slice::from_raw_parts(x.data_ptr::<f32>(), rows_count * self.depth)
+                };
+                super::half_gemv::gemm_half_nk_rows_uninit(
+                    format,
+                    x_flat,
+                    w_bits,
+                    direct_out,
+                    rows_count,
+                    self.depth,
+                    self.width,
+                );
+                return Ok(());
+            }
             for (row, out) in direct_out.chunks_exact_mut(self.width).enumerate() {
                 let activation = x_rows.get(row, &mut [])?;
                 #[cfg(all(target_arch = "aarch64", not(miri)))]
@@ -746,8 +764,10 @@ unsafe fn dot_4rows_f16_neon(a: *const f32, w_base: *const u16, k: usize, out: *
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 #[inline]
 fn use_neon_half_aarch64(format: HalfFormat) -> bool {
-    std::arch::is_aarch64_feature_detected!("neon")
-        && (format == HalfFormat::Bf16 || std::arch::is_aarch64_feature_detected!("fp16"))
+    match format {
+        HalfFormat::F16 => crate::isa::neon_fp16(),
+        HalfFormat::Bf16 => std::arch::is_aarch64_feature_detected!("neon"),
+    }
 }
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]

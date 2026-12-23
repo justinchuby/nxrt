@@ -13,6 +13,7 @@ nxrt-loader = { workspace = true }
 nxrt-shape-inference = { workspace = true }
 nxrt-optimizer = { workspace = true }
 nxrt-metadata = { workspace = true }
+nxrt-mobius = { workspace = true }
 half = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

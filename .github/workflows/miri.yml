@@ -139,6 +139,14 @@ jobs:
             env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked \
               -p nxrt-ep-api --lib -- \
               --exact tensor::host_broadcast::tests::expand_overlap_snapshots_source_before_writing
+          run_miri "nxrt-ep-api Host broadcast uninit fill" \
+            env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked \
+              -p nxrt-ep-api --lib -- \
+              --exact tensor::host_broadcast::tests::trailing_broadcast_writes_uninit_dense_and_strided_outputs
+          run_miri "nxrt-ep-api Host strided concat runs" \
+            env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked \
+              -p nxrt-ep-api --lib -- \
+              --exact tensor::host_concat::tests::strided_inputs_copy_dense_runs_and_match_reference
           run_miri "nxrt-ep-cpu Host tiling copy" \
             env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked \
               -p nxrt-ep-cpu --lib -- \
@@ -147,6 +155,11 @@ jobs:
             env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked \
               -p nxrt-ep-cpu --lib -- \
               --exact kernels::transpose::tests::an_aliasing_output_falls_back_and_stays_correct
+          run_miri "nxrt-ep-cpu in-place unary staging" \
+            env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked \
+              -p nxrt-ep-cpu --lib -- \
+              --exact kernels::simd_activations::host_pool_split::staged_in_place_writer_matches_out_of_place \
+              kernels::activations::tests::contiguous_f32_fast_path_declines_every_unsafe_layout
           run_miri "nxrt-ep-api Host shape-only overlap" \
             env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked \
               -p nxrt-ep-api --lib -- \

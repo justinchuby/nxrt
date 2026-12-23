@@ -1,4 +1,4 @@
-//! ORT graph ABI bridge for legacy plugin EPs (§3.4, §4.5).
+//! ORT graph ABI bridge for legacy plugin EPs.
 //!
 //! Projects our IR through the small ONNX Runtime C graph API subset that a
 //! plugin EP uses during capability discovery. The bridge deliberately owns the
@@ -19,7 +19,7 @@ use std::sync::{
 };
 
 use nxrt_api as ort;
-use nxrt_ir::{Graph, GraphView, NodeId, NodeIndex, ValueId, ValueIndex};
+use nxrt_ir::{Graph, GraphView, Node, NodeId, NodeIndex, ValueId};
 
 use crate::error::{EpError, Result};
 use crate::kernel::{Kernel, KernelMatch};
@@ -48,7 +48,9 @@ pub use native_spec::{
     PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
 };
 pub use session_options::PluginSessionOptions;
-pub use session_options::{NATIVE_COMPILE_ONLY, STAGED_DEVICE_PARTITIONS};
+pub use session_options::{
+    DEVICE_REGION_PROPOSALS_ONLY, NATIVE_COMPILE_ONLY, STAGED_DEVICE_PARTITIONS,
+};
 
 /// Native-only factory export. On failure return a host status and leave the
 /// output null; on success return one factory with a `ReleaseEpFactory` export.
@@ -74,10 +76,14 @@ pub mod shared_tensor;
 mod weights;
 
 #[doc(hidden)]
-pub use device::PreparedDeviceReplay;
 pub use device::{
-    PluginDeviceInput, PluginDeviceOutput, PluginDeviceTensor, PluginHardwareDevice,
-    PluginOutputDisposition,
+    AuthoredRecurrentReplace, DeviceReplayTurnOwner, OwnedPreparedDeviceReplayTurn,
+    PreparedDeviceReplay, PreparedDeviceReplayTurn, RecurrentReplaceRole,
+};
+pub use device::{
+    CompletedDeviceDispatch, PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceInput,
+    PluginDeviceOutput, PluginDeviceStream, PluginDeviceTensor, PluginHardwareDevice,
+    PluginOutputDisposition, PreparedDeviceDispatch, PreparedDeviceWarmup,
 };
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 
@@ -440,6 +446,26 @@ pub struct SubgraphClaim {
     pub meta_def: Option<String>,
 }
 
+impl From<SubgraphClaim> for crate::SourceRegionClaim {
+    fn from(claim: SubgraphClaim) -> Self {
+        Self {
+            node_ids: claim.node_ids,
+            input_values: claim.input_values,
+            output_values: claim.output_values,
+            lowered_work: None,
+        }
+    }
+}
+
+/// Offers from the native leaf compatibility adapter.
+pub enum NativeLeafRegionOffers {
+    /// Every source node is available and admitted. A homogeneous caller can
+    /// keep the entire graph without building a convex partition schedule.
+    WholeGraph,
+    /// Closed regions formed from the available, admitted nodes.
+    Partial(Vec<crate::SourceRegionClaim>),
+}
+
 /// Result of asking an ORT plugin EP factory whether a cached `EPContext`
 /// compatibility string is still valid for the current hardware/driver/SDK.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -490,7 +516,6 @@ pub struct PluginLibrary {
     execution: PluginExecution,
     device_candidate: Option<PluginHardwareDevice>,
     governed_device: Option<GovernedDeviceMemory>,
-    native_compile_only: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -555,7 +580,6 @@ impl PluginLibrary {
             execution: PluginExecution::Host,
             device_candidate: None,
             governed_device: None,
-            native_compile_only: false,
         })
     }
 
@@ -565,6 +589,16 @@ impl PluginLibrary {
         self.image.extensions().capabilities
     }
 
+    /// Whether this image certifies independent ComputeInfo batches for
+    /// governed Device registrations. This does not certify stream support
+    /// or admit a particular region.
+    pub fn supports_independent_compute_infos(&self) -> bool {
+        self.image
+            .extensions()
+            .independent_compute_infos
+            .is_some_and(|check| check() == 1)
+    }
+
     /// Probe whether device `ordinal` is available when this plugin advertises
     /// [`extensions::CAP_DEVICE_PROBE_V1`].
     #[must_use]
@@ -572,6 +606,16 @@ impl PluginLibrary {
         let probe = self.image.extensions().probe_device_available?;
         // SAFETY: `self.image` retains the dynamic library for the duration of the call.
         Some(unsafe { probe(ordinal) == 1 })
+    }
+
+    /// Query the free and total memory visible to this exact plugin image on
+    /// `ordinal`. `None` means the image did not advertise a memory probe.
+    /// This is a snapshot, not an allocation or reservation.
+    pub fn probe_device_memory(
+        &self,
+        ordinal: u32,
+    ) -> Result<Option<extensions::DeviceMemoryInfo>> {
+        self.image.extensions().device_memory(&self.path, ordinal)
     }
 
     /// Query the plugin's live retained object count when it advertises
@@ -648,6 +692,46 @@ impl PluginLibrary {
     /// while a clone of this library remains live.
     pub unsafe fn retain_model_function(&self) -> Option<RetainModelFunction> {
         self.image.extensions().retain_model_function
+    }
+
+    /// Resolve classification bound to this library's exact pinned factory options.
+    ///
+    /// # Safety
+    /// The caller must have selected the plugin-enumerated standard strict
+    /// symbolic Device profile when opening this library.
+    #[doc(hidden)]
+    pub unsafe fn classify_configured_model_function(
+        &self,
+        function: &[u8],
+        opset: u64,
+    ) -> Option<u8> {
+        let callback = self.image.extensions().retain_configured_model_function?;
+        let (keys, values): (Vec<_>, Vec<_>) = self
+            .session_options
+            .pre_factory
+            .iter()
+            .map(|(key, value)| (key.as_ptr(), value.as_ptr()))
+            .unzip();
+        // SAFETY: the image stays loaded and receives live borrowed bytes and
+        // canonical C strings for the duration of this synchronous call.
+        Some(unsafe {
+            callback(
+                function.as_ptr(),
+                function.len(),
+                opset,
+                keys.as_ptr(),
+                values.as_ptr(),
+                keys.len(),
+            )
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn has_configured_model_function_matcher(&self) -> bool {
+        self.image
+            .extensions()
+            .retain_configured_model_function
+            .is_some()
     }
 
     /// Discover the optional allocator from this already loaded plugin image.
@@ -889,7 +973,274 @@ pub enum PluginClaimRequirement {
     CompleteTensorBody,
 }
 
+/// Strict Device capability discovery separates missing coverage from a
+/// failed plugin operation.
+pub enum StrictDeviceRegionDiscovery {
+    Complete(SubgraphClaim),
+    Declined(EpError),
+}
+
+/// Cold, capability-only probes on one strict Device registration. A raw
+/// proposal still needs complete-claim verification on its isolated source.
+pub struct StrictDeviceProbe {
+    runtime: PluginRuntime,
+    geometry: PluginDeviceGeometry,
+    _thread_local: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl StrictDeviceProbe {
+    pub fn open(
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
+        geometry: PluginDeviceGeometry,
+    ) -> Result<Self> {
+        Self::validate_profile(library)?;
+        Ok(Self {
+            runtime: PluginRuntime::load_from_library(library, registration_name)?,
+            geometry,
+            _thread_local: std::marker::PhantomData,
+        })
+    }
+
+    /// Ask for candidate regions without the normal whole-graph publication
+    /// gate. This query-only registration is never passed to Compile.
+    pub fn source_candidates(
+        graph: &Graph,
+        resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
+    ) -> Result<Vec<SubgraphClaim>> {
+        Self::validate_profile(library)?;
+        let mut probe = Self {
+            runtime: PluginRuntime::load_for_device_proposals(library, registration_name)?,
+            geometry: PluginDeviceGeometry::Static,
+            _thread_local: std::marker::PhantomData,
+        };
+        probe.candidates(graph, resolver, model_path, resource_domain)
+    }
+
+    fn validate_profile(library: &PluginLibrary) -> Result<()> {
+        if library.execution != PluginExecution::StrictDevice {
+            return Err(device::kernel_error(
+                "strict Device discovery requires a strict Device plugin registration; select that profile before requesting a closed Device offer",
+            ));
+        }
+        Ok(())
+    }
+
+    fn support(
+        &mut self,
+        graph: &Graph,
+        resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
+    ) -> Result<HostSupportInfo> {
+        let host =
+            HostGraph::new_with_model_path(graph, resource_domain.cloned(), resolver, model_path)
+                .map_err(|reason| EpError::EpLoadFailed {
+                path: self.runtime.path.clone(),
+                reason,
+            })?;
+        let mut support = query_plugin_support(&self.runtime, &host)?;
+        support.exclude_runtime_artifacts(graph)?;
+        Ok(support)
+    }
+
+    /// Ask for source proposals without treating them as executable regions.
+    fn candidates(
+        &mut self,
+        graph: &Graph,
+        resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
+    ) -> Result<Vec<SubgraphClaim>> {
+        Ok(self
+            .support(graph, resolver, model_path, resource_domain)?
+            .into_claims(graph, EpId(0)))
+    }
+
+    /// Prove this complete region can be offered at the configured geometry.
+    pub fn confirm(
+        &mut self,
+        graph: &Graph,
+        resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
+    ) -> Result<StrictDeviceRegionDiscovery> {
+        if let Err(reason) = device::DeviceContract::for_geometry(graph, self.geometry) {
+            return Ok(StrictDeviceRegionDiscovery::Declined(reason));
+        }
+        self.confirm_geometry_checked(graph, resolver, model_path, resource_domain)
+    }
+
+    fn confirm_geometry_checked(
+        &mut self,
+        graph: &Graph,
+        resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
+    ) -> Result<StrictDeviceRegionDiscovery> {
+        let support = self.support(graph, resolver, model_path, resource_domain)?;
+        Ok(match strict_device_claim(graph, support) {
+            Ok(claim) => StrictDeviceRegionDiscovery::Complete(claim),
+            Err(reason) => StrictDeviceRegionDiscovery::Declined(reason),
+        })
+    }
+}
+
+type HostClaimSelector<'a> = dyn FnMut(&[SubgraphClaim], &mut [bool]) + 'a;
+
+/// One unpublished Compile callback. `PluginRuntime` owns its compute infos
+/// and initializer lifetimes until all staged groups are published together.
+#[derive(Default)]
+struct PendingPluginCompilation {
+    claims: Vec<SubgraphClaim>,
+    infos: Vec<*mut ort::OrtNodeComputeInfo>,
+    contexts: Vec<host::HostNodeComputeContext>,
+    input_bindings: Vec<host::CompiledInputBindings>,
+    output_allocations: Vec<Option<Vec<nxrt_ir::DataType>>>,
+    device_contract: Option<device::DeviceContract>,
+    staged_contracts: Vec<device::DeviceContract>,
+    ep_context_nodes: Vec<Option<PluginEpContextNode>>,
+    compatibility_info: Option<String>,
+    resource_domain: Option<crate::resources::ResourceDomain>,
+}
+
+fn query_plugin_support(runtime: &PluginRuntime, graph: &HostGraph<'_>) -> Result<HostSupportInfo> {
+    let mut support = HostSupportInfo::default();
+    // SAFETY: The live EP and graph projection outlive this callback. The
+    // plugin writes its claims only into the support-info object we supply.
+    let status = unsafe {
+        let get_capability = (*runtime.ep).GetCapability.ok_or_else(|| EpError::EpLoadFailed {
+            path: runtime.path.clone(),
+            reason: "OrtEp.GetCapability is null; use a plugin that implements graph capability discovery".into(),
+        })?;
+        get_capability(
+            runtime.ep,
+            graph.as_ort_graph(),
+            ptr::from_mut(&mut support).cast(),
+        )
+    };
+    check_status(&runtime.path, "OrtEp.GetCapability", status)?;
+    Ok(support)
+}
+
+fn strict_device_claim(graph: &Graph, support: HostSupportInfo) -> Result<SubgraphClaim> {
+    if !device::referenced_initializers(graph).is_empty()
+        && !support.owns_initializers_for_complete_claim()
+    {
+        return Err(device::claim_declined(
+            "Device initializers require one complete claim with drop_constant_initializers; select a plugin that owns initializer storage after Compile",
+        ));
+    }
+    let mut claims = support.into_claims(graph, EpId(0));
+    device::canonicalize_complete_claim(graph, &mut claims)?;
+    Ok(claims.remove(0))
+}
+
 impl PluginExecutionPlan {
+    /// Compile selected strict Device regions as independent executables
+    /// sharing one registered runtime, allocator domain, and stream authority.
+    /// Each callback still receives one complete region. No kernel escapes if
+    /// any region is declined or fails to compile.
+    ///
+    /// # Safety
+    /// The plugin must keep earlier compute infos live across subsequent
+    /// GetCapability and Compile callbacks on the same EP, including failed
+    /// calls. Symbolic geometry requires the same
+    /// explicit-extent safety contract as [`Self::compile_with_explicit_device_extents`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn compile_strict_device_regions<G: std::borrow::Borrow<Graph>>(
+        graphs: impl IntoIterator<Item = Result<G>>,
+        initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
+        device_label: impl Into<String>,
+        host_provider: Arc<dyn ExecutionProvider>,
+        geometry: PluginDeviceGeometry,
+        model_path: Option<&Path>,
+    ) -> Result<Vec<PluginCompiledKernel>> {
+        Self::validate_host_provider(host_provider.as_ref())?;
+        if library.execution != PluginExecution::StrictDevice {
+            return Err(device::kernel_error(
+                "selected Device regions need a strict Device plugin registration; staged and Host profiles cannot share this runtime",
+            ));
+        }
+        if library
+            .session_options
+            .get("ep.context_enable")
+            .is_some_and(|value| value != "0")
+        {
+            return Err(device::kernel_error(
+                "selected Device region compilation does not export EPContext; use the whole-model export path",
+            ));
+        }
+        let mut graphs = graphs.into_iter().peekable();
+        if graphs.peek().is_none() {
+            return Ok(Vec::new());
+        }
+        let mut runtime = PluginRuntime::load_for_device_batch(library, registration_name)?;
+        let mut pending = Vec::new();
+        for (index, graph) in graphs.enumerate() {
+            let graph = graph?;
+            let prepared = Self::stage_compile(
+                &mut runtime,
+                graph.borrow(),
+                initializer_resolver,
+                PluginExecution::StrictDevice,
+                host_provider.as_ref(),
+                PluginClaimRequirement::AtLeastOneNode,
+                geometry == PluginDeviceGeometry::Symbolic,
+                model_path,
+                None,
+                index,
+            )
+            .map_err(|error| {
+                device::kernel_error(format!("selected Device region {index}: {error}"))
+            })?;
+            pending.push(prepared);
+        }
+        let runtime = Arc::new(runtime);
+        let label: Arc<str> = Arc::from(device_label.into());
+        pending
+            .into_iter()
+            .enumerate()
+            .map(|(index, prepared)| {
+                let (_, plan) = Self::publish_compile(runtime.clone(), prepared, host_provider.clone(), label.clone(), index)?;
+                plan.kernel(0).ok_or_else(|| {
+                    device::kernel_error(format!("selected Device region {index} did not compile a kernel; correct the plugin's complete-claim implementation"))
+                })
+            })
+            .collect()
+    }
+
+    /// Ask a strict Device plugin if it can compile the entire source region
+    /// at this geometry. The returned ports are the invocation boundary in
+    /// declared order, excluding proven provider-owned initializers.
+    /// A coverage or geometry miss declines without calling `Compile`.
+    pub fn discover_strict_device_claim(
+        graph: &Graph,
+        initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
+        geometry: PluginDeviceGeometry,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
+    ) -> Result<StrictDeviceRegionDiscovery> {
+        StrictDeviceProbe::validate_profile(library)?;
+        if let Err(reason) = device::DeviceContract::for_geometry(graph, geometry) {
+            return Ok(StrictDeviceRegionDiscovery::Declined(reason));
+        }
+        StrictDeviceProbe::open(library, registration_name, geometry)?.confirm_geometry_checked(
+            graph,
+            initializer_resolver,
+            model_path,
+            resource_domain,
+        )
+    }
+
     /// Load `library_path`, run capability discovery, compile the selected fused
     /// groups, and return the claims plus runnable kernels in the same order.
     /// `host_provider` is the caller's configured CPU workspace source for
@@ -963,6 +1314,49 @@ impl PluginExecutionPlan {
             requirement,
             false,
             model_path,
+            None,
+        )?;
+        Ok(PluginGraphCompilation {
+            source: graph,
+            claims,
+            plan,
+        })
+    }
+
+    /// Select from all validated Host offers before output sizing and `Compile`.
+    /// The callback marks accepted indices in an initially false mask. Selected
+    /// offers are compiled in discovery order. Declining every offer yields an
+    /// empty plan; `requirement` still governs discovery when there are no offers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_selected_host_claims<'graph>(
+        graph: &'graph Graph,
+        initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
+        device_label: impl Into<String>,
+        host_provider: Arc<dyn ExecutionProvider>,
+        requirement: PluginClaimRequirement,
+        model_path: Option<&Path>,
+        select: &mut HostClaimSelector<'_>,
+    ) -> Result<PluginGraphCompilation<'graph>> {
+        if library.execution != PluginExecution::Host
+            || requirement == PluginClaimRequirement::CompleteTensorBody
+        {
+            return Err(EpError::KernelFailed(
+                "claim selection requires a Host plugin graph; use the complete-claim API for a tensor body or Device invocation".into(),
+            ));
+        }
+        let (claims, plan) = Self::compile_checked(
+            graph,
+            initializer_resolver,
+            library,
+            registration_name,
+            device_label.into(),
+            host_provider,
+            requirement,
+            false,
+            model_path,
+            Some(select),
         )?;
         Ok(PluginGraphCompilation {
             source: graph,
@@ -1056,6 +1450,7 @@ impl PluginExecutionPlan {
             requirement,
             true,
             model_path,
+            None,
         )?;
         Ok(PluginGraphCompilation {
             source: graph,
@@ -1085,6 +1480,7 @@ impl PluginExecutionPlan {
             PluginClaimRequirement::CompleteTensorBody,
             false,
             None,
+            None,
         )?;
         let kernel = plan.kernel(0).ok_or_else(|| EpError::KernelFailed(
             "complete plugin tensor body has no compiled kernel; rebuild the plugin's compile callbacks".into()
@@ -1103,30 +1499,69 @@ impl PluginExecutionPlan {
         requirement: PluginClaimRequirement,
         explicit_extents: bool,
         model_path: Option<&Path>,
+        select_host_claims: Option<&mut HostClaimSelector<'_>>,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
-        if host_provider.device_type() != nxrt_ir::DeviceType::Cpu {
-            return Err(EpError::KernelFailed(format!(
-                "plugin Host scratch source must be a CPU execution provider, got {:?}; pass this session’s configured Host provider",
-                host_provider.device_id()
-            )));
-        }
-        let device_label: Arc<str> = Arc::from(device_label);
-        let mut support = HostSupportInfo::default();
-        let library_path = &library.path;
+        Self::validate_host_provider(host_provider.as_ref())?;
         if explicit_extents && library.execution != PluginExecution::StrictDevice {
             return Err(device::kernel_error(
                 "explicit extents require strict Device execution; opt in with with_device_execution, not staged Device execution",
             ));
         }
         let mut runtime = PluginRuntime::load_from_library(library, registration_name)?;
-        let device_contract = match (library.execution, explicit_extents) {
-            (PluginExecution::StrictDevice, true) => Some(device::DeviceContract::Explicit(
-                device::PartitionTemplate::new(graph)?,
-            )),
-            (PluginExecution::StrictDevice, false) => Some(device::DeviceContract::Static(
-                device::Partition::new(graph)?,
-            )),
-            _ => None,
+        let pending = Self::stage_compile(
+            &mut runtime,
+            graph,
+            initializer_resolver,
+            library.execution,
+            host_provider.as_ref(),
+            requirement,
+            explicit_extents,
+            model_path,
+            select_host_claims,
+            0,
+        )?;
+        Self::publish_compile(
+            Arc::new(runtime),
+            pending,
+            host_provider,
+            Arc::from(device_label),
+            0,
+        )
+    }
+
+    fn validate_host_provider(host_provider: &dyn ExecutionProvider) -> Result<()> {
+        if host_provider.device_type() != nxrt_ir::DeviceType::Cpu {
+            return Err(EpError::KernelFailed(format!(
+                "plugin Host scratch source must be a CPU execution provider, got {:?}; pass this session’s configured Host provider",
+                host_provider.device_id()
+            )));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_compile(
+        runtime: &mut PluginRuntime,
+        graph: &Graph,
+        initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        execution: PluginExecution,
+        host_provider: &dyn ExecutionProvider,
+        requirement: PluginClaimRequirement,
+        explicit_extents: bool,
+        model_path: Option<&Path>,
+        select_host_claims: Option<&mut HostClaimSelector<'_>>,
+        first_index: usize,
+    ) -> Result<PendingPluginCompilation> {
+        let library_path = &runtime.path;
+        let device_contract = if execution == PluginExecution::StrictDevice {
+            let geometry = if explicit_extents {
+                PluginDeviceGeometry::Symbolic
+            } else {
+                PluginDeviceGeometry::Static
+            };
+            Some(device::DeviceContract::for_geometry(graph, geometry)?)
+        } else {
+            None
         };
         let host = HostGraph::new_with_model_path(
             graph,
@@ -1139,32 +1574,13 @@ impl PluginExecutionPlan {
             reason,
         })?;
 
-        // SAFETY: The EP pointer and graph projection are valid for the duration
-        // of the call. The plugin fills only the support-info object we pass.
-        let status = unsafe {
-            let get_capability = (*runtime.ep).GetCapability.ok_or_else(|| EpError::EpLoadFailed {
-                path: library_path.to_path_buf(),
-                reason: "OrtEp.GetCapability is null; fix by using a plugin EP that implements capability discovery".into(),
-            })?;
-            get_capability(
-                runtime.ep,
-                host.as_ort_graph(),
-                &mut support as *mut HostSupportInfo as *mut ort::OrtEpGraphSupportInfo,
-            )
-        };
-        check_status(library_path, "OrtEp.GetCapability", status)?;
+        let mut support = query_plugin_support(runtime, &host)?;
         support.exclude_runtime_artifacts(graph)?;
-        if device_contract.is_some()
-            && !device::referenced_initializers(graph).is_empty()
-            && !support.owns_initializers_for_complete_claim()
-        {
-            return Err(device::kernel_error(
-                "Device initializers require one complete claim with drop_constant_initializers; select a plugin that owns initializer storage after Compile",
-            ));
-        }
-        let reported = support.into_claims_with_ownership(graph, EpId(0));
-        let mut claims = Vec::with_capacity(reported.len());
-        let staged_contracts = if library.execution == PluginExecution::StagedDevice {
+        let (mut claims, staged_contracts) = if device_contract.is_some() {
+            (vec![strict_device_claim(graph, support)?], Vec::new())
+        } else if execution == PluginExecution::StagedDevice {
+            let reported = support.into_claims_with_ownership(graph, EpId(0));
+            let mut claims = Vec::with_capacity(reported.len());
             let mut contracts = Vec::with_capacity(reported.len());
             for (mut claim, owns_initializers) in reported {
                 if claim.input_values.iter().any(|id| {
@@ -1189,14 +1605,10 @@ impl PluginExecutionPlan {
                 ));
                 claims.push(claim);
             }
-            contracts
+            (claims, contracts)
         } else {
-            claims.extend(reported.into_iter().map(|(claim, _)| claim));
-            Vec::new()
+            (support.into_claims(graph, EpId(0)), Vec::new())
         };
-        if device_contract.is_some() {
-            device::canonicalize_complete_claim(graph, &mut claims)?;
-        }
         if claims.is_empty() {
             if requirement == PluginClaimRequirement::AllowNoNodes
                 || (requirement != PluginClaimRequirement::CompleteTensorBody
@@ -1207,15 +1619,7 @@ impl PluginExecutionPlan {
             {
                 // Existing opaque nodes remain independently owned. There is
                 // no new Compile work, not an authorization to re-wrap them.
-                return Ok((
-                    claims,
-                    Self {
-                        inner: Arc::new(runtime),
-                        kernels: Vec::new(),
-                        ep_context_nodes: Vec::new(),
-                        compatibility_info: None,
-                    },
-                ));
+                return Ok(PendingPluginCompilation::default());
             }
             return Err(EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
@@ -1223,6 +1627,16 @@ impl PluginExecutionPlan {
                     "plugin loaded but GetCapability claimed no nodes; fix by selecting a model/operator set the plugin supports or using a different provider"
                         .into(),
             });
+        }
+
+        if let Some(select) = select_host_claims {
+            let mut selected = vec![false; claims.len()];
+            select(&claims, &mut selected);
+            let mut selected = selected.into_iter();
+            claims.retain(|_| selected.next() == Some(true));
+            if claims.is_empty() {
+                return Ok(PendingPluginCompilation::default());
+            }
         }
 
         if requirement == PluginClaimRequirement::CompleteTensorBody {
@@ -1254,7 +1668,7 @@ impl PluginExecutionPlan {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        if library.execution == PluginExecution::StagedDevice
+        if execution == PluginExecution::StagedDevice
             && output_allocations.iter().any(Option::is_some)
         {
             return Err(device::kernel_error(
@@ -1285,7 +1699,7 @@ impl PluginExecutionPlan {
                 path: library_path.to_path_buf(),
                 reason,
             })?;
-            let bindings = if library.execution == PluginExecution::Host {
+            let bindings = if execution == PluginExecution::Host {
                 if requirement == PluginClaimRequirement::CompleteTensorBody {
                     let (compiled, bindings) = subgraph.bind_complete_claim(graph, claim)?;
                     compile_claim = compiled;
@@ -1300,7 +1714,7 @@ impl PluginExecutionPlan {
             subgraphs.push(subgraph);
 
             fused_nodes.push(
-                HostNode::fused(graph, &compile_claim, index).map_err(|reason| {
+                HostNode::fused(graph, &compile_claim, first_index + index).map_err(|reason| {
                     EpError::EpLoadFailed {
                         path: library_path.to_path_buf(),
                         reason,
@@ -1334,11 +1748,14 @@ impl PluginExecutionPlan {
         for subgraph in &subgraphs {
             subgraph.retain_initializer_owners(&mut runtime.initializer_owners);
         }
-        runtime.compute_infos = infos
+        let owned_infos: Vec<_> = infos
             .iter()
             .copied()
             .filter(|info| !info.is_null())
             .collect();
+        if !owned_infos.is_empty() {
+            runtime.compute_infos.push(owned_infos);
+        }
         // Reclaim any plugin-emitted EPContext OrtNodes before checking status
         // so error paths never leak heap allocations created by ModelEditorApi.
         let captured_ep_context_nodes: Vec<Option<PluginEpContextNode>> = ep_context_nodes
@@ -1377,10 +1794,57 @@ impl PluginExecutionPlan {
         } else {
             None
         };
-        let inner = Arc::new(runtime);
+        Ok(PendingPluginCompilation {
+            claims,
+            infos,
+            contexts: fused_nodes
+                .iter()
+                .map(|node| node.compute_context())
+                .collect(),
+            input_bindings,
+            output_allocations,
+            device_contract,
+            staged_contracts,
+            ep_context_nodes: captured_ep_context_nodes,
+            compatibility_info,
+            resource_domain: host.resource_domain.clone(),
+        })
+    }
+
+    fn publish_compile(
+        inner: Arc<PluginRuntime>,
+        pending: PendingPluginCompilation,
+        host_provider: Arc<dyn ExecutionProvider>,
+        device_label: Arc<str>,
+        first_index: usize,
+    ) -> Result<(Vec<SubgraphClaim>, Self)> {
+        if pending.infos.is_empty() {
+            return Ok((
+                pending.claims,
+                Self {
+                    inner,
+                    kernels: Vec::new(),
+                    ep_context_nodes: Vec::new(),
+                    compatibility_info: None,
+                },
+            ));
+        }
+        let PendingPluginCompilation {
+            claims,
+            infos,
+            contexts,
+            mut input_bindings,
+            mut output_allocations,
+            device_contract,
+            staged_contracts,
+            ep_context_nodes,
+            compatibility_info,
+            resource_domain,
+        } = pending;
+        let library_path = &inner.path;
         let semantic_api = semantic_state::load(inner.lib.as_ref());
         let mut kernels = Vec::with_capacity(infos.len());
-        for (index, info) in infos.into_iter().enumerate() {
+        for (index, (info, context)) in infos.into_iter().zip(contexts).enumerate() {
             // SAFETY: info is this pinned image's live, non-null Compile result.
             let semantic_state = unsafe { semantic_state::query(&semantic_api, info) };
             let contract = staged_contracts.get(index).or(device_contract.as_ref());
@@ -1402,21 +1866,21 @@ impl PluginExecutionPlan {
             kernels.push(Arc::new(PluginKernelShared {
                 runtime: Arc::clone(&inner),
                 host_provider: host_provider.clone(),
-                resource_domain: host.resource_domain.clone(),
+                resource_domain: resource_domain.clone(),
                 scratch_peak: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 input_bindings: std::mem::take(&mut input_bindings[index]),
                 context_scratch: Mutex::new(Vec::new()),
                 info,
                 semantic_state,
                 create_state,
-                compute_context: fused_nodes[index].compute_context(),
+                compute_context: context,
                 compute,
                 release_state: unsafe { (*info).ReleaseState },
                 states: Mutex::new(HashMap::new()),
-                index,
+                index: first_index + index,
                 calls: AtomicU64::new(0),
                 device_label: Arc::clone(&device_label),
-                dynamic_output_dtypes: output_allocations[index].clone(),
+                dynamic_output_dtypes: output_allocations[index].take(),
                 device_contract: contract.cloned(),
             }));
         }
@@ -1425,7 +1889,7 @@ impl PluginExecutionPlan {
             Self {
                 inner,
                 kernels,
-                ep_context_nodes: captured_ep_context_nodes,
+                ep_context_nodes,
                 compatibility_info,
             },
         ))
@@ -1465,6 +1929,81 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         Self { view }
     }
 
+    /// Validate the complete boundary of a source offer without changing its
+    /// ordered ports. The mixed Host executor requires initializer inputs to
+    /// remain in the extraction boundary.
+    pub fn closed_source_ports(&self, claim: &crate::SourceRegionClaim) -> bool {
+        self.check_source_ports(claim, false)
+    }
+
+    /// Require exactly the ports that escape the region. Used when replacing
+    /// a region's nodes may discard internal values that have no outside use.
+    pub fn exact_source_ports(&self, claim: &crate::SourceRegionClaim) -> bool {
+        self.check_source_ports(claim, true)
+    }
+
+    fn check_source_ports(&self, claim: &crate::SourceRegionClaim, exact_outputs: bool) -> bool {
+        if claim.validate_source_ids(self.view.graph()).is_err() {
+            return false;
+        }
+        let Some(nodes) = claim
+            .node_ids
+            .iter()
+            .map(|&id| self.view.node_index(id))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let members: HashSet<_> = nodes.iter().copied().collect();
+        let required = crate::SourceRegionClaim::from_membership(self.view, &nodes, |node| {
+            members.contains(&node)
+        });
+        let inputs: HashSet<_> = claim.input_values.iter().copied().collect();
+        let outputs: HashSet<_> = claim.output_values.iter().copied().collect();
+        inputs.len() == required.input_values.len()
+            && (!exact_outputs || outputs.len() == required.output_values.len())
+            && required
+                .input_values
+                .iter()
+                .all(|input| inputs.contains(input))
+            && required
+                .output_values
+                .iter()
+                .all(|output| outputs.contains(output))
+    }
+
+    /// Check a partial cover by contracting each whole region; uncovered
+    /// source nodes stay singleton vertices until a later offer owns them.
+    pub fn source_regions_are_schedulable<'regions>(
+        &self,
+        regions: impl IntoIterator<Item = &'regions [NodeId]>,
+    ) -> bool {
+        let count = self.view.nodes().len();
+        let mut membership = vec![false; count];
+        let mut partitions = UnionFind::new(count);
+        let mut contracted = false;
+        for region in regions {
+            let Some((first, rest)) = region.split_first() else {
+                return false;
+            };
+            let mut include = |id| {
+                let index = self.view.node_index(id)?.as_usize();
+                (!std::mem::replace(&mut membership[index], true)).then_some(index)
+            };
+            let Some(first) = include(*first) else {
+                return false;
+            };
+            for &id in rest {
+                let Some(index) = include(id) else {
+                    return false;
+                };
+                partitions.union(first, index);
+                contracted = true;
+            }
+        }
+        !contracted || CondensedDag::from_partitions(self.view, partitions).is_some()
+    }
+
     /// Ask a native Rust EP which subgraphs it can handle.
     ///
     /// Supported nodes are fused into deterministic, **convex** partitions.
@@ -1496,32 +2035,165 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         F: FnMut(NodeIndex, bool) -> bool,
     {
         let graph_claims = crate::GraphKernelClaims::query(ep, self.view.graph())?;
-        let supported: Vec<_> = self
-            .view
-            .nodes()
-            .filter(|&node| {
-                let graph_kernel = graph_claims.contains(self.view.node(node).id());
-                if !node_admissible(node, graph_kernel) {
-                    return false;
-                }
-                let opset = self
-                    .view
-                    .graph()
-                    .effective_opset(self.view.node(node))
-                    .unwrap_or(0);
-                graph_kernel || ep.supports_node(self.view, node, opset).is_supported()
-            })
-            .collect();
-        if supported.is_empty() {
-            return Ok(Vec::new());
-        }
+        Ok(self.partition_selected_nodes(|node| {
+            let graph_kernel = graph_claims.contains(self.view.node(node).id());
+            if !node_admissible(node, graph_kernel) {
+                return false;
+            }
+            let opset = self
+                .view
+                .graph()
+                .effective_opset(self.view.node(node))
+                .unwrap_or(0);
+            graph_kernel || ep.supports_node(self.view, node, opset).is_supported()
+        }))
+    }
 
+    /// Adapt native leaf support into closed source offers for the existing
+    /// mixed executor. Keep previously selected regions indivisible and inspect
+    /// only uncovered nodes. Graph-backed claims are not included.
+    pub fn offer_native_leaf_regions<'regions>(
+        &self,
+        ep: &dyn ExecutionProvider,
+        retained: impl IntoIterator<Item = &'regions [NodeId]>,
+        mut host_owned: impl FnMut(&Node) -> bool,
+        mut decline: impl FnMut(NodeId, std::borrow::Cow<'static, str>),
+    ) -> Result<NativeLeafRegionOffers> {
+        let total = self.view.nodes().len();
+        let (covered, retained_dag) = self.retained_source_regions(retained)?;
+        let mut admitted = vec![false; total];
+        let mut count = 0;
+        for index in self.view.nodes() {
+            let node = self.view.node(index);
+            if covered
+                .as_ref()
+                .is_some_and(|covered| covered[index.as_usize()])
+            {
+                continue;
+            }
+            if !host_owned(node)
+                && let crate::KernelMatch::Unsupported { reason } =
+                    crate::capability::node_capability(self.view.graph(), node, ep)
+            {
+                decline(node.id(), reason);
+                continue;
+            }
+            admitted[index.as_usize()] = true;
+            count += 1;
+        }
+        if count == total {
+            return Ok(NativeLeafRegionOffers::WholeGraph);
+        }
+        let offers = if count == 0 {
+            Vec::new()
+        } else if let Some(dag) = retained_dag {
+            self.group_claimed_nodes_with_dag(&admitted, dag)
+        } else {
+            self.group_claimed_nodes(&admitted, UnionFind::new(total))
+        };
+        let covered = offers
+            .iter()
+            .map(|offer| offer.node_ids.len())
+            .sum::<usize>();
+        if covered != count {
+            return Err(EpError::KernelFailed(format!(
+                "provider '{}' admitted {count} source nodes, but native region grouping covered {covered}; validate the source graph before placement",
+                ep.name(),
+            )));
+        }
+        Ok(NativeLeafRegionOffers::Partial(
+            offers.into_iter().map(Into::into).collect(),
+        ))
+    }
+
+    fn retained_source_regions<'regions>(
+        &self,
+        retained: impl IntoIterator<Item = &'regions [NodeId]>,
+    ) -> Result<(Option<Vec<bool>>, Option<CondensedDag>)> {
+        let invalid = |reason: &str| {
+            EpError::KernelFailed(format!(
+                "retained source regions {reason}; select disjoint schedulable regions on the current graph",
+            ))
+        };
+        let total = self.view.nodes().len();
+        let mut covered = None;
+        let mut retained_groups = None;
+        for region in retained {
+            let covered = covered.get_or_insert_with(|| vec![false; total]);
+            let (first, rest) = region
+                .split_first()
+                .ok_or_else(|| invalid("include an empty claim"))?;
+            let mut include = |id| {
+                let index = self
+                    .view
+                    .node_index(id)
+                    .ok_or_else(|| invalid("name an absent source node"))?
+                    .as_usize();
+                if std::mem::replace(&mut covered[index], true) {
+                    return Err(invalid("overlap"));
+                }
+                Ok(index)
+            };
+            let first = include(*first)?;
+            for &id in rest {
+                let partitions = retained_groups.get_or_insert_with(|| UnionFind::new(total));
+                partitions.union(first, include(id)?);
+            }
+        }
+        let dag = retained_groups
+            .map(|partitions| {
+                CondensedDag::from_partitions(self.view, partitions)
+                    .ok_or_else(|| invalid("form a cyclic partition graph"))
+            })
+            .transpose()?;
+        Ok((covered, dag))
+    }
+
+    /// Partition available source nodes around already selected indivisible
+    /// regions. This establishes closure and schedulability, not admission.
+    pub fn partition_remaining_nodes(
+        &self,
+        retained: &[&[NodeId]],
+        mut selected: impl FnMut(NodeIndex) -> bool,
+    ) -> Result<Vec<SubgraphClaim>> {
+        let (covered, dag) = self.retained_source_regions(retained.iter().copied())?;
+        Ok(self.partition_selected_nodes_with_dag(
+            |node| !covered.as_ref().is_some_and(|mask| mask[node.as_usize()]) && selected(node),
+            dag,
+        ))
+    }
+
+    /// Partition an already selected node set into deterministic convex groups.
+    /// This is structural only: it neither queries a provider nor establishes
+    /// that the resulting groups are executable.
+    pub fn partition_selected_nodes(
+        &self,
+        selected: impl FnMut(NodeIndex) -> bool,
+    ) -> Vec<SubgraphClaim> {
+        self.partition_selected_nodes_with_dag(selected, None)
+    }
+
+    fn partition_selected_nodes_with_dag(
+        &self,
+        mut selected: impl FnMut(NodeIndex) -> bool,
+        dag: Option<CondensedDag>,
+    ) -> Vec<SubgraphClaim> {
         let node_count = self.view.nodes().len();
         let mut membership = vec![false; node_count];
-        for node in supported {
-            membership[node.as_usize()] = true;
+        let mut any_selected = false;
+        for node in self.view.nodes() {
+            let found = selected(node);
+            membership[node.as_usize()] = found;
+            any_selected |= found;
         }
-        Ok(self.group_claimed_nodes(&membership, UnionFind::new(node_count)))
+        if !any_selected {
+            return Vec::new();
+        }
+        if let Some(dag) = dag {
+            self.group_claimed_nodes_with_dag(&membership, dag)
+        } else {
+            self.group_claimed_nodes(&membership, UnionFind::new(node_count))
+        }
     }
 
     /// Coalesce already admitted, disjoint claims for the same provider.
@@ -1652,54 +2324,25 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
             .map(|root| {
                 let mut component = components.remove(&root).expect("root has a component");
                 component.sort_unstable();
-                self.claim_for_component(&component)
+                self.claim_for_component(&component, |member| {
+                    let index = member.as_usize();
+                    membership[index] && partitions.find(index) == root
+                })
             })
             .collect()
     }
 
-    fn claim_for_component(&self, nodes: &[NodeIndex]) -> SubgraphClaim {
-        let mut membership = vec![false; self.view.nodes().len()];
-        for &node in nodes {
-            membership[node.as_usize()] = true;
-        }
-        let mut inputs = Vec::<ValueIndex>::new();
-        let mut seen_inputs = HashSet::<ValueIndex>::new();
-        let mut outputs = Vec::<ValueIndex>::new();
-        let mut seen_outputs = HashSet::<ValueIndex>::new();
-        for &node in nodes {
-            for input in self.view.node_dependencies(node) {
-                if self
-                    .view
-                    .producer(input)
-                    .is_none_or(|producer| !membership[producer.as_usize()])
-                    && seen_inputs.insert(input)
-                {
-                    inputs.push(input);
-                }
-            }
-            for &output in self.view.node_outputs(node).iter().flatten() {
-                let crosses_partition = self
-                    .view
-                    .dependent_nodes(output)
-                    .any(|user| !membership[user.as_usize()]);
-                if (crosses_partition || self.view.value(output).is_graph_output())
-                    && seen_outputs.insert(output)
-                {
-                    outputs.push(output);
-                }
-            }
-        }
+    fn claim_for_component(
+        &self,
+        nodes: &[NodeIndex],
+        contains: impl Fn(NodeIndex) -> bool,
+    ) -> SubgraphClaim {
+        let region = crate::SourceRegionClaim::from_membership(self.view, nodes, contains);
         SubgraphClaim {
             ep_id: EpId(0),
-            node_ids: nodes.iter().map(|&node| self.view.node_id(node)).collect(),
-            input_values: inputs
-                .into_iter()
-                .map(|value| self.view.value_id(value))
-                .collect(),
-            output_values: outputs
-                .into_iter()
-                .map(|value| self.view.value_id(value))
-                .collect(),
+            node_ids: region.node_ids,
+            input_values: region.input_values,
+            output_values: region.output_values,
             meta_def: None,
         }
     }
@@ -1709,36 +2352,31 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
     /// The plugin sees this graph as an `OrtGraph` and reports fused node groups
     /// via `OrtEpGraphSupportInfo_AddNodesToFuse`. This does not compile or run
     /// the groups; it is the Stage-1 capability discovery boundary.
+    /// For subsequent compilation use the same source model path, resolver and
+    /// Host resource domain.
     pub fn query_plugin_capabilities(
         &self,
         library: &PluginLibrary,
         registration_name: Option<&CStr>,
         initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
     ) -> Result<Vec<SubgraphClaim>> {
         let graph = self.view.graph();
-        let host = HostGraph::new(graph, None, initializer_resolver).map_err(|reason| {
-            EpError::EpLoadFailed {
-                path: library.path.clone(),
-                reason,
-            }
+        let host = HostGraph::new_with_model_path(
+            graph,
+            resource_domain.cloned(),
+            initializer_resolver,
+            model_path,
+        )
+        .map_err(|reason| EpError::EpLoadFailed {
+            path: library.path.clone(),
+            reason,
         })?;
         // Capability-only and compiled paths use the same configured factory,
         // Host-device arrays and RAII teardown, including callback failures.
         let runtime = PluginRuntime::load_from_library(library, registration_name)?;
-        let mut support = HostSupportInfo::default();
-        let status = unsafe {
-            let get_capability = (*runtime.ep).GetCapability.ok_or_else(|| EpError::EpLoadFailed {
-                path: library.path.clone(),
-                reason: "OrtEp.GetCapability is null; use a plugin that implements graph capability discovery".into(),
-            })?;
-            get_capability(
-                runtime.ep,
-                host.as_ort_graph(),
-                &mut support as *mut HostSupportInfo as *mut ort::OrtEpGraphSupportInfo,
-            )
-        };
-        check_status(&library.path, "OrtEp.GetCapability", status)?;
-        Ok(support.into_claims(graph, EpId(0)))
+        Ok(query_plugin_support(&runtime, &host)?.into_claims(graph, EpId(0)))
     }
 }
 

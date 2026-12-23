@@ -1721,7 +1721,7 @@ impl MatMulNBitsKernel {
                 {
                     if m >= amx::AMX_PREFILL_MIN_M
                         && amx::amx_block_size_supported(self.block_size)
-                        && amx::amx_int8_available()
+                        && crate::isa::amx_int8()
                     {
                         amx::int8_matmul_amx(
                             activations,
@@ -3605,7 +3605,7 @@ where
         return;
     }
     // The flat fan-out. Historically a bare `par_chunks_mut` on whichever Rayon
-    // pool happened to be installed, which is the §26 disease: a decode-shaped
+    // pool happened to be installed, which is the parked-worker wake-up disease: a decode-shaped
     // projection is a few tens of microseconds of work, and a parked Rayon
     // worker takes 67-226 us to reach it. The task runtime dispatches to a
     // resident worker in ~5 us, hands the fan-out to ORT's pool when we are
@@ -4203,14 +4203,10 @@ fn host_dot_kernel_mask() -> u8 {
         {
             if std::arch::is_x86_feature_detected!("avx2") {
                 mask |= DotKernel::Avx2.bit();
-                if std::arch::is_x86_feature_detected!("avxvnni") {
+                if crate::isa::avx_vnni() {
                     mask |= DotKernel::AvxVnni.bit();
                 }
-                if std::arch::is_x86_feature_detected!("avx512f")
-                    && std::arch::is_x86_feature_detected!("avx512bw")
-                    && std::arch::is_x86_feature_detected!("avx512vnni")
-                    && std::arch::is_x86_feature_detected!("avx512vl")
-                {
+                if crate::isa::avx512_vnni() {
                     mask |= DotKernel::Avx512Vnni.bit();
                 }
             }
@@ -4358,17 +4354,10 @@ impl DotKernel {
 fn selected_dot_kernel() -> DotKernel {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vnni")
-            && std::arch::is_x86_feature_detected!("avx512vl")
-        {
+        if crate::isa::avx512_vnni() {
             return DotKernel::Avx512Vnni;
         }
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("avxvnni")
-        {
+        if crate::isa::avx_vnni() {
             return DotKernel::AvxVnni;
         }
         // AVX2 without any VNNI: still far faster than scalar for the int8
@@ -7554,7 +7543,7 @@ fn quantize_activation(
 /// reuse. That is the right trade exactly while the weight stream dominates,
 /// which is decode and the short prefills that follow it; past that the
 /// expanded-`i8` path's packing amortizes and AMX/VNNI blocking becomes
-/// available. Swept in `docs/benchmarks/2026-08-21-int4-packed-nibble-avx2.md`.
+/// available.
 /// Largest `m` the packed-nibble route serves.
 ///
 /// Every `m` up to and including this one was measured a win against the
@@ -7795,13 +7784,12 @@ fn int8_row(
 /// applied in the same block order as the scalar reference, the result is
 /// **bit-identical** to `int8_matmul`'s `DotKernel::Scalar` path.
 ///
-/// Everything is gated on runtime AMX detection ([`amx_int8_available`]) and a
+/// Everything is gated on runtime AMX detection ([`crate::isa::amx_int8`]) and a
 /// worthwhile `M` ([`AMX_PREFILL_MIN_M`]); non-AMX hosts, decode, and other
 /// accuracy levels never reach here and are byte-for-byte unaffected.
 #[cfg(target_arch = "x86_64")]
 mod amx {
     use std::arch::asm;
-    use std::sync::OnceLock;
 
     use rayon::prelude::*;
 
@@ -7813,85 +7801,15 @@ mod amx {
     /// VNNI/scalar prefill path handles `M < AMX_PREFILL_MIN_M`. Tunable.
     pub(super) const AMX_PREFILL_MIN_M: usize = 16;
 
-    /// 64-byte `TILECFG` operand for `ldtilecfg` (palette 1). Only tiles 0..=2
-    /// are used: tmm0 = C (i32 accumulator), tmm1 = A (u8 activations), tmm2 =
-    /// B (i8 weights, VNNI4-packed).
-    #[repr(C, align(64))]
-    struct TileConfig {
-        palette: u8,
-        start_row: u8,
-        reserved: [u8; 14],
-        colsb: [u16; 16],
-        rows: [u8; 16],
-    }
-
-    impl TileConfig {
-        /// Build the config for a `ksub`-wide K sub-tile (`ksub` is the bytes of
-        /// K consumed per `tdpbusd`, `<= 64` and a multiple of 4).
-        fn new(ksub: usize) -> Self {
-            let mut cfg = TileConfig {
-                palette: 1,
-                start_row: 0,
-                reserved: [0; 14],
-                colsb: [0; 16],
-                rows: [0; 16],
-            };
-            // tmm0 = C: 16 rows x 16 i32 columns (64 bytes/row).
-            cfg.rows[0] = 16;
-            cfg.colsb[0] = 64;
-            // tmm1 = A: 16 rows x `ksub` u8 columns.
-            cfg.rows[1] = 16;
-            cfg.colsb[1] = ksub as u16;
-            // tmm2 = B (VNNI4): `ksub/4` rows x 16 columns x 4 bytes = 64 bytes.
-            cfg.rows[2] = (ksub / 4) as u8;
-            cfg.colsb[2] = 64;
-            cfg
-        }
-    }
-
-    /// Request permission to use AMX tile data (`XFEATURE_XTILEDATA`) from the
-    /// Linux kernel via `arch_prctl(ARCH_REQ_XCOMP_PERM, ...)`. Without this the
-    /// first tile instruction `#GP`-faults. The grant is process-wide, so a
-    /// single successful call enables every current and future thread. Returns
-    /// `true` on success (`rax == 0`).
-    fn request_amx_tile_permission() -> bool {
-        const SYS_ARCH_PRCTL: i64 = 158;
-        const ARCH_REQ_XCOMP_PERM: i64 = 0x1023;
-        const XFEATURE_XTILEDATA: i64 = 18;
-        let ret: i64;
-        // SAFETY: a plain `arch_prctl` syscall with constant, valid arguments;
-        // it only toggles this process's AMX permission and clobbers the
-        // syscall-clobbered `rcx`/`r11`.
-        unsafe {
-            asm!(
-                "syscall",
-                inlateout("rax") SYS_ARCH_PRCTL => ret,
-                in("rdi") ARCH_REQ_XCOMP_PERM,
-                in("rsi") XFEATURE_XTILEDATA,
-                out("rcx") _,
-                out("r11") _,
-                options(nostack),
-            );
-        }
-        ret == 0
-    }
-
-    /// Runtime AMX-INT8 capability, detected once and cached.
-    ///
-    /// Requires CPUID leaf 7 sub-leaf 0 `EDX[24]` (AMX-TILE) and `EDX[25]`
-    /// (AMX-INT8) **and** a successful tile-data permission request. The
-    /// unstable `is_x86_feature_detected!("amx-int8")` macro is unavailable on
-    /// stable Rust, so this reads CPUID directly (the same bits it would check).
-    pub(super) fn amx_int8_available() -> bool {
-        static AVAILABLE: OnceLock<bool> = OnceLock::new();
-        *AVAILABLE.get_or_init(|| {
-            // CPUID leaf 7 is present on every x86_64 CPU that reaches this
-            // crate; `__cpuid_count` only reads processor feature flags.
-            let leaf7 = std::arch::x86_64::__cpuid_count(7, 0);
-            let has_amx_tile = (leaf7.edx >> 24) & 1 == 1;
-            let has_amx_int8 = (leaf7.edx >> 25) & 1 == 1;
-            has_amx_tile && has_amx_int8 && request_amx_tile_permission()
-        })
+    /// Tile shapes for a `ksub`-wide K sub-tile (`ksub` is the bytes of K
+    /// consumed per `tdpbusd`, `<= 64` and a multiple of 4): tmm0 = C (16 x 16
+    /// i32), tmm1 = A (16 rows x `ksub` u8), tmm2 = B (VNNI4, `ksub / 4` rows x
+    /// 64 bytes).
+    fn tile_config(ksub: usize) -> crate::amx::TileConfig {
+        crate::amx::TileConfig::new()
+            .tile(0, 16, 64)
+            .tile(1, 16, ksub)
+            .tile(2, ksub / 4, 64)
     }
 
     /// Whether a `block_size` maps cleanly onto AMX K sub-tiles: K per
@@ -8037,10 +7955,12 @@ mod amx {
                     act_scales[row * k_blocks..(row + 1) * k_blocks].copy_from_slice(&s);
                 }
 
-                let cfg = TileConfig::new(ksub);
-                // SAFETY: AMX availability was verified before dispatch; the
-                // config describes only tmm0..=2 with in-range rows/colsb.
-                unsafe { asm!("ldtilecfg [{0}]", in(reg) &cfg, options(nostack, readonly)) };
+                // Workers run this closure without nesting tile users, so the
+                // session is free; dropping it releases the tiles.
+                let mut tiles = crate::amx::TileSession::new().expect(
+                    "AMX was detected before dispatch and no other tile session is live on a MatMulNBits prefill worker; a nested AMX tile user on this thread is a kernel bug",
+                );
+                tiles.configure(ksub as u64, || tile_config(ksub));
 
                 let mut c_buf = [0i32; 16 * 16];
                 for n_tile in 0..n_tiles {
@@ -8081,9 +8001,7 @@ mod amx {
                         }
                     }
                 }
-
-                // SAFETY: releases this thread's tile state after all tile ops.
-                unsafe { asm!("tilerelease", options(nostack)) };
+                drop(tiles);
             },
         );
     }
@@ -8747,11 +8665,7 @@ fn have_avx2() -> bool {
 #[cfg(target_arch = "x86_64")]
 fn have_avx512bw() -> bool {
     static AVX512BW: OnceLock<bool> = OnceLock::new();
-    *AVX512BW.get_or_init(|| {
-        std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-    })
+    *AVX512BW.get_or_init(crate::isa::avx512bw)
 }
 
 const MIN_PARALLEL_DOT_PRODUCTS_PER_TASK: usize = 32 * 1024;
@@ -10158,9 +10072,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn dense_nbits_refusal_keeps_fused_gebp_reachable() {
         let _probe = lock_dispatch_probe();
-        if !std::arch::is_x86_feature_detected!("avx2")
-            || !std::arch::is_x86_feature_detected!("fma")
-        {
+        if !crate::isa::avx2_fma() {
             return;
         }
         let (k, n, block, m) = (96usize, 20usize, 32usize, 3usize);
@@ -12241,10 +12153,8 @@ mod tests {
     /// rotting into a tautology: if int4 acc4 ever becomes as accurate as the
     /// 8-bit route, this test fails and forces the asymmetry above to be
     /// re-documented rather than quietly closed. (A packed-nibble int16 kernel
-    /// does now serve this fixture on AVX2-without-VNNI x86 -- see
-    /// `docs/benchmarks/2026-08-21-int4-packed-nibble-avx2.md`, which supersedes
-    /// the earlier `2026-08-20-int4-nibble-i16-negative.md` rejection -- and the
-    /// band below is unchanged by it. The asymmetry is an `accuracy_level = 4`
+    /// does now serve this fixture on AVX2-without-VNNI x86, and the band below
+    /// is unchanged by it. The asymmetry is an `accuracy_level = 4`
     /// property, not a property of any one kernel: int8 activation quantization
     /// is what costs the accuracy, and every route here makes it.)
     ///
@@ -14981,10 +14891,7 @@ mod tests {
         let scalar = dot_u8_i8(&activation, &weight, DotKernel::Scalar);
         let selected = selected_dot_kernel();
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avxvnni")
-            || (std::arch::is_x86_feature_detected!("avx512vnni")
-                && std::arch::is_x86_feature_detected!("avx512vl"))
-        {
+        if crate::isa::avx_vnni() || crate::isa::avx512_vnni() {
             assert_ne!(
                 selected,
                 DotKernel::Scalar,
@@ -15056,7 +14963,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn int8_matmul_amx_matches_scalar_prefill() {
-        if !amx::amx_int8_available() {
+        if !crate::isa::amx_int8() {
             eprintln!("skipping: AMX-INT8 not available on this host");
             return;
         }
@@ -16679,12 +16586,7 @@ mod tests {
     #[ignore]
     fn int4_unpack_before_after_bench() {
         use std::time::Instant;
-        assert!(
-            std::arch::is_x86_feature_detected!("avx512vnni")
-                && std::arch::is_x86_feature_detected!("avx512vl")
-                && std::arch::is_x86_feature_detected!("avx512bw"),
-            "bench requires avx512vnni/vl/bw",
-        );
+        assert!(crate::isa::avx512_vnni(), "bench requires avx512vnni/vl/bw",);
         let k = 2048usize;
         let n = 2048usize;
         let blocks = k / 32;
@@ -16770,12 +16672,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn int4_dot_row_avx512vnni_matches_scalar() {
-        if !(std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vnni")
-            && std::arch::is_x86_feature_detected!("avx512vl"))
-        {
+        if !crate::isa::avx512_vnni() {
             return;
         }
         // Cover every 4-pair unroll boundary and remainder (pairs % 4 ∈
@@ -16825,12 +16722,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn int4_dot_row_avx512vnni_multiaccumulator_preserves_argmax_vs_scalar() {
-        if !(std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vnni")
-            && std::arch::is_x86_feature_detected!("avx512vl"))
-        {
+        if !crate::isa::avx512_vnni() {
             return;
         }
         for blocks in [6usize, 7, 10, 11, 12, 13, 16, 17, 18] {
@@ -16900,9 +16792,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn int4_dot_row_avxvnni_matches_scalar() {
-        if !(std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("avxvnni"))
-        {
+        if !crate::isa::avx_vnni() {
             return;
         }
         for blocks in [1usize, 2, 3, 4, 5, 8, 9] {
@@ -16956,11 +16846,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn dot_u8_i8_avx512vnni_matches_scalar() {
-        if !(std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512vnni")
-            && std::arch::is_x86_feature_detected!("avx512vl"))
-        {
+        if !crate::isa::avx512_vnni() {
             return;
         }
         for len in [0usize, 1, 7, 31, 32, 33, 63, 64, 65, 96, 129, 200] {

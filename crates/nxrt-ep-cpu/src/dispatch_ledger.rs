@@ -114,9 +114,7 @@ impl Isa {
         {
             if std::arch::is_x86_feature_detected!("avx512f") {
                 Isa::Avx512
-            } else if std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-            {
+            } else if crate::isa::avx2_fma() {
                 Isa::Avx2Fma
             } else {
                 Isa::SseBaseline
@@ -559,9 +557,7 @@ mod tests {
                 }
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 {
-                    if std::arch::is_x86_feature_detected!("avx2")
-                        && std::arch::is_x86_feature_detected!("fma")
-                    {
+                    if crate::isa::avx2_fma() {
                         Isa::Avx2Fma
                     } else {
                         Isa::Scalar

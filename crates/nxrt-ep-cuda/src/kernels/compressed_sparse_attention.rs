@@ -1016,7 +1016,7 @@ extern "C" __global__ void csa_ratio4_sink_attention(
 /// Factory for CUDA CSA device paths plus the portable host-staged oracle.
 pub struct CompressedSparseAttentionFactory {
     pub runtime: Arc<CudaRuntime>,
-    /// Shared §8 telemetry surface owned by the EP; cloned into every CSA kernel.
+    /// Shared telemetry surface owned by the EP; cloned into every CSA kernel.
     pub metrics: Arc<CsaMetrics>,
 }
 
@@ -1154,7 +1154,7 @@ struct CompressedSparseAttentionKernel {
     /// path even for the capturable config, and `capture_support()` reports
     /// `false`. Read once from `NXRT_CSA_FORCE_HOST` at construction.
     force_host: bool,
-    /// Shared §8 telemetry surface (per-layer mode, bytes avoided, cursor
+    /// Shared telemetry surface (per-layer mode, bytes avoided, cursor
     /// lengths, sink mass, host/device bytes). Recorded off the captured hot path.
     metrics: Arc<CsaMetrics>,
     /// Stable per-layer identity for the metrics surface (the node id).
@@ -1989,7 +1989,7 @@ impl CompressedSparseAttentionKernel {
         Ok(())
     }
 
-    /// Record §8 observability for one device-path decode into the shared
+    /// Record observability for one device-path decode into the shared
     /// telemetry surface. Called off the captured hot path only (skipped while a
     /// CUDA graph is capturing): every field is derived from host-side shapes and
     /// the bounded cursor scalars, so recording never issues a device op on the
@@ -2090,7 +2090,7 @@ impl CompressedSparseAttentionKernel {
         self.run_device_index_compression(inputs, outputs, false)?;
         self.run_device_index_scoring(inputs, outputs, false, scratch)?;
         self.run_device_ratio4_attention(inputs, outputs, false, scratch)?;
-        // §8 metrics: record off the captured hot path only. `is_capturing` is a
+        // Metrics: record off the captured hot path only. `is_capturing` is a
         // cheap host query (no sync), so it is capture-safe; during capture we
         // skip recording entirely and the eager warmup pass supplies the sample.
         if !capturing {
@@ -2621,7 +2621,7 @@ impl CompressedSparseAttentionKernel {
             self.run_device_ratio4_attention(inputs, outputs, true, &scratch)?;
         }
 
-        // §8 metrics for the host-staged (diagnostic / non-capturable) path.
+        // Metrics for the host-staged (diagnostic / non-capturable) path.
         // `host_bytes` is the real staging traffic: every input D2H blit plus
         // every output H2D blit. This runs off any captured path (the host-staged
         // path is never capturable), so the record is capture-safe.

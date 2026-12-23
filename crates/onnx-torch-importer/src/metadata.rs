@@ -4,16 +4,16 @@
 use std::collections::BTreeMap;
 
 use half::{bf16, f16};
-use nxrt_ir::{DataType, Dim, Graph, TensorData, WeightRef};
+use nxrt_ir::{DataType, Graph, TensorData, WeightRef};
 use nxrt_metadata::{
     BatchLayout, ComponentImplementation, ComponentPorts, InferenceMetadata, LiteralValue,
-    MetadataBuilder, OutputStage, ScalarValue, SemanticInputRole, SessionLeaseContract,
+    OutputStage, PipelineSpec, ScalarValue, SemanticInputRole, SessionLeaseContract,
     SessionMutationPolicy, ShapeRecurrence, StateAliasing, StateGroupCapabilities,
     StateGroupContract, StateKind, StateManagement, StatePortAccess, StatePortAlias, StatePortRole,
-    StateReleaseBoundary, StateReuse, StateUpdate, TensorContract, TensorDimension,
-    WorkflowComponent, WorkflowEmitMode, WorkflowInput, WorkflowInputSource, WorkflowOutput,
-    WorkflowOutputFamily, WorkflowOutputRole, WorkflowSpec, WorkflowStateCell, WorkflowStateClass,
-    WorkflowStateScope, WorkflowStep,
+    StateReleaseBoundary, StateReuse, StateUpdate, TensorContract, WorkflowComponent,
+    WorkflowEmitMode, WorkflowInput, WorkflowInputSource, WorkflowOutput, WorkflowOutputFamily,
+    WorkflowOutputRole, WorkflowSpec, WorkflowStateCell, WorkflowStateClass, WorkflowStateScope,
+    WorkflowStep,
     schema::{ServingServiceContract, StateServiceContract},
 };
 
@@ -23,10 +23,10 @@ use nxrt_metadata::{
 const MAX_INLINE_NONUNIFORM_STATE_ELEMENTS: usize = 65_536;
 
 use crate::error::{ImportError, Result};
-use crate::signature::{PortDescriptor, ProgramSignature, StatePortPair, sanitize_ident};
+use crate::signature::{ProgramSignature, StatePortPair, sanitize_ident};
 
 /// Explicit per-state metadata overrides supplied via [`crate::ImportOptions::state_hints`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct StateHint {
     /// State service group name (defaults to `"model_state"`).
     pub group: Option<String>,
@@ -50,14 +50,14 @@ pub struct StateHint {
     pub batch_layout: Option<BatchLayout>,
 }
 
-/// Synthesize canonical `InferenceMetadata` and its validated JSON string for an imported graph.
-pub(crate) fn synthesize_inference_metadata(
+/// Translate PT2-specific mutations and defaults into one canonical declaration.
+pub(crate) fn declare_inference_metadata(
     model_name: &str,
     artifact_name: &str,
     graph: &Graph,
     signature: &ProgramSignature,
     state_hints: &BTreeMap<String, StateHint>,
-) -> Result<(InferenceMetadata, String)> {
+) -> Result<InferenceMetadata> {
     let component_name = sanitize_ident(model_name);
     let mut ports_in: BTreeMap<String, TensorContract> = BTreeMap::new();
     let mut ports_out: BTreeMap<String, TensorContract> = BTreeMap::new();
@@ -68,9 +68,24 @@ pub(crate) fn synthesize_inference_metadata(
     let mut invoke_outputs: BTreeMap<String, String> = BTreeMap::new();
     let mut emit_steps: Vec<WorkflowStep> = Vec::new();
 
+    // A rank >= 1 state pair binds a serving state group whose rows are requests. Caller-facing
+    // tensors then share that row axis, so the runtime can associate result rows with requests.
+    let request_rows = signature
+        .state_pairs
+        .iter()
+        .any(|pair| !pair.shape.is_empty());
+    let caller_contract = |value| -> Result<TensorContract> {
+        let contract = port_contract(graph, value, BatchLayout::Shared)?;
+        if request_rows && contract.rank() > 0 {
+            port_contract(graph, value, BatchLayout::RequestAligned { axis: 0 })
+        } else {
+            Ok(contract)
+        }
+    };
+
     // Register caller-facing user inputs.
     for inp in &signature.user_inputs {
-        let contract = port_to_contract(graph, inp, BatchLayout::Shared)?;
+        let contract = caller_contract(inp.value_id)?;
         ports_in.insert(inp.name.clone(), contract.clone());
         let ssa_name = format!("in_{}", sanitize_ident(&inp.name));
         wf_inputs.insert(
@@ -93,7 +108,7 @@ pub(crate) fn synthesize_inference_metadata(
 
     // Register caller-facing user outputs.
     for out in &signature.user_outputs {
-        let contract = port_to_contract(graph, out, BatchLayout::Shared)?;
+        let contract = caller_contract(out.value_id)?;
         ports_out.insert(out.name.clone(), contract.clone());
         let ssa_name = format!("out_{}", sanitize_ident(&out.name));
         invoke_outputs.insert(out.name.clone(), ssa_name.clone());
@@ -120,21 +135,34 @@ pub(crate) fn synthesize_inference_metadata(
     }
 
     // Group stateful I/O pairs into state cells and serving.state_service.groups.
-    struct GroupAccum {
+    #[derive(PartialEq)]
+    struct GroupSettings {
         kind: StateKind,
         aliasing: StateAliasing,
         layout: String,
         sequence_axis: Option<usize>,
         update: Option<StateUpdate>,
+    }
+
+    struct GroupAccum {
+        settings: GroupSettings,
         ports: BTreeMap<String, StatePortAlias>,
     }
 
     let mut groups: BTreeMap<String, GroupAccum> = BTreeMap::new();
 
     for pair in &signature.state_pairs {
-        let hint = state_hints
-            .get(&pair.fqn)
-            .or_else(|| state_hints.get(&pair.input_name));
+        let by_key = state_hints.get(&pair.fqn);
+        let by_port = state_hints.get(&pair.input_name);
+        if let (Some(key), Some(port)) = (by_key, by_port)
+            && key != port
+        {
+            return Err(ImportError::MetadataSynthesis(format!(
+                "PT2 state key {:?} and graph input {:?} have conflicting hints; keep one declaration for the mutation",
+                pair.fqn, pair.input_name
+            )));
+        }
+        let hint = by_key.or(by_port);
 
         let cell_name = format!("state_{}", sanitize_ident(&pair.fqn));
         let init_name = format!("init_{}", sanitize_ident(&pair.fqn));
@@ -151,7 +179,8 @@ pub(crate) fn synthesize_inference_metadata(
                     BatchLayout::Shared
                 });
 
-        let contract = shape_dtype_to_contract(graph, pair.dtype, &pair.shape, batch_layout)?;
+        let contract = port_contract(graph, pair.input_value, batch_layout.clone())?;
+        let successor = port_contract(graph, pair.output_value, batch_layout)?;
 
         let recurrence = hint
             .and_then(|h| h.recurrence.clone())
@@ -168,7 +197,7 @@ pub(crate) fn synthesize_inference_metadata(
         if let Some(existing) = ports_in.get_mut(&pair.input_name) {
             *existing = contract.clone();
         }
-        ports_out.insert(pair.output_name.clone(), contract.clone());
+        ports_out.insert(pair.output_name.clone(), successor);
 
         // Ensure workflow input SSA value exists as the state cell initializer.
         let init_ssa = if !pair.has_initial_tensor {
@@ -211,20 +240,34 @@ pub(crate) fn synthesize_inference_metadata(
             let group_name = hint
                 .and_then(|h| h.group.clone())
                 .unwrap_or_else(|| "model_state".to_string());
-            let entry = groups
-                .entry(group_name.clone())
-                .or_insert_with(|| GroupAccum {
-                    kind: hint.and_then(|h| h.kind).unwrap_or(StateKind::Recurrent),
-                    aliasing: hint
-                        .and_then(|h| h.aliasing)
-                        .unwrap_or(StateAliasing::Forbidden),
-                    layout: hint
-                        .and_then(|h| h.layout.clone())
-                        .unwrap_or_else(|| "contiguous".to_string()),
-                    sequence_axis: hint.and_then(|h| h.sequence_axis),
-                    update: update.clone(),
+            let settings = GroupSettings {
+                kind: hint.and_then(|h| h.kind).unwrap_or(StateKind::Recurrent),
+                aliasing: hint
+                    .and_then(|h| h.aliasing)
+                    .unwrap_or(StateAliasing::Forbidden),
+                layout: hint
+                    .and_then(|h| h.layout.clone())
+                    .unwrap_or_else(|| "contiguous".to_string()),
+                sequence_axis: hint.and_then(|h| h.sequence_axis),
+                update: update.clone(),
+            };
+            let entry = match groups.entry(group_name.clone()) {
+                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(GroupAccum {
+                    settings,
                     ports: BTreeMap::new(),
-                });
+                }),
+                std::collections::btree_map::Entry::Occupied(entry)
+                    if entry.get().settings == settings =>
+                {
+                    entry.into_mut()
+                }
+                _ => {
+                    return Err(ImportError::MetadataSynthesis(format!(
+                        "PT2 mutation {:?} conflicts with group {group_name:?} kind, aliasing, layout, axis or update; use consistent hints or distinct groups",
+                        pair.fqn
+                    )));
+                }
+            };
             entry.ports.insert(
                 cell_name.clone(),
                 StatePortAlias {
@@ -283,13 +326,13 @@ pub(crate) fn synthesize_inference_metadata(
             typed_groups.insert(
                 gname,
                 StateGroupContract {
-                    kind: g.kind,
+                    kind: g.settings.kind,
                     properties: None,
-                    sequence_axis: g.sequence_axis,
-                    layout: g.layout,
+                    sequence_axis: g.settings.sequence_axis,
+                    layout: g.settings.layout,
                     logical_lengths: None,
-                    aliasing: g.aliasing,
-                    update: g.update,
+                    aliasing: g.settings.aliasing,
+                    update: g.settings.update,
                     total_length: None,
                     reuse: StateReuse::default(),
                     capabilities: StateGroupCapabilities::default(),
@@ -356,87 +399,22 @@ pub(crate) fn synthesize_inference_metadata(
         steps,
     };
 
-    let metadata = MetadataBuilder::new()
-        .workflow(workflow)
-        .build()
-        .map_err(|err| {
-            ImportError::MetadataSynthesis(format!(
-                "synthesized InferenceMetadata failed nxrt-metadata normalization: {err}"
-            ))
-        })?;
-    let doc = serde_json::to_value(&metadata).map_err(ser_err)?;
-    let metadata_json = serde_json::to_string_pretty(&doc).map_err(ser_err)?;
-    let parsed = nxrt_metadata::parse_metadata_json(&doc).map_err(|err| {
-        ImportError::MetadataSynthesis(format!(
-            "synthesized InferenceMetadata failed nxrt-metadata validation: {err}"
-        ))
-    })?;
-    Ok((parsed, metadata_json))
+    let mut metadata = InferenceMetadata::default();
+    metadata.schema_version = Some(nxrt_metadata::SCHEMA_VERSION.to_string());
+    metadata.pipeline = Some(PipelineSpec {
+        workflow,
+        additional_workflows: BTreeMap::new(),
+    });
+    Ok(metadata)
 }
 
-fn port_to_contract(
+fn port_contract(
     graph: &Graph,
-    port: &PortDescriptor,
+    port: nxrt_ir::ValueId,
     batch_layout: BatchLayout,
 ) -> Result<TensorContract> {
-    shape_dtype_to_contract(graph, port.dtype, &port.shape, batch_layout)
-}
-
-fn shape_dtype_to_contract(
-    graph: &Graph,
-    dtype: DataType,
-    shape: &[Dim],
-    batch_layout: BatchLayout,
-) -> Result<TensorContract> {
-    let dtype_str = onnx_dtype_to_metadata_str(dtype)?;
-    let dims: Vec<TensorDimension> = shape
-        .iter()
-        .map(|d| match d {
-            Dim::Static(n) => TensorDimension::Fixed(*n as i64),
-            Dim::Symbolic(sym_id) => {
-                let name = graph
-                    .symbol_constraints
-                    .get(sym_id)
-                    .and_then(|c| c.name.clone())
-                    .unwrap_or_else(|| format!("sym_{}", sym_id.0));
-                TensorDimension::Symbol(name)
-            }
-        })
-        .collect();
-    Ok(TensorContract {
-        dtype: dtype_str.to_string(),
-        shape: dims,
-        optional: false,
-        batch_layout,
-        padding: Vec::new(),
-    })
-}
-
-fn onnx_dtype_to_metadata_str(dtype: DataType) -> Result<&'static str> {
-    Ok(match dtype {
-        DataType::Float32 => "float32",
-        DataType::Float16 => "float16",
-        DataType::BFloat16 => "bfloat16",
-        DataType::Float8E4M3FN => "float8_e4m3fn",
-        DataType::Float8E5M2 => "float8_e5m2",
-        DataType::Int64 => "int64",
-        DataType::Int32 => "int32",
-        DataType::Int16 => "int16",
-        DataType::Int8 => "int8",
-        DataType::Uint64 => "uint64",
-        DataType::Uint32 => "uint32",
-        DataType::Uint16 => "uint16",
-        DataType::Uint8 => "uint8",
-        DataType::Bool => "bool",
-        // Float64 is widened to float32 in metadata vocabulary if needed? No — fail explicitly
-        // only when unsupported, per Rule 4.
-        other => {
-            return Err(ImportError::MetadataSynthesis(format!(
-                "dtype {other:?} is not supported in nxrt-metadata TensorContract vocabulary; \
-                 cast state/boundary tensors to float32/float16/bfloat16/int*/uint*/bool before exporting"
-            )));
-        }
-    })
+    nxrt_mobius::assembly::tensor_contract(graph, port, batch_layout)
+        .map_err(|error| ImportError::MetadataSynthesis(error.to_string()))
 }
 
 /// Decode an overridable state initializer [`TensorData`] into a lossless `LiteralValue`.
@@ -596,10 +574,6 @@ fn ensure_scalar_i64_literal(
         externally_suppliable: false,
         prompt_template: None,
     });
-}
-
-fn ser_err(err: serde_json::Error) -> ImportError {
-    ImportError::MetadataSynthesis(format!("failed to serialize InferenceMetadata JSON: {err}"))
 }
 
 /// Inspect whether a stateful model has any state port pairs.

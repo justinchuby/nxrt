@@ -98,7 +98,7 @@ pub struct QMoEKernel {
 /// so claiming and then failing would take a working model and kill it. The
 /// same is true of `use_sparse_mixer=1` and of non-integer `quant_type`.
 /// Declining here is a capability answer, not a performance one; the fix is to
-/// implement the missing paths, tracked in the benchmark doc's §23.6.
+/// implement the missing paths.
 ///
 /// Implemented by running the factory's own attribute parse, so a limit cannot
 /// be added to `create` without appearing here too.

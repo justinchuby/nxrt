@@ -858,6 +858,14 @@ impl ChatCompletionRequest {
             .flat_map(ChatMessageContent::input_audio)
             .collect()
     }
+
+    pub fn video_urls(&self) -> Vec<&str> {
+        self.messages
+            .iter()
+            .filter_map(|message| message.content.as_ref())
+            .flat_map(ChatMessageContent::video_urls)
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -890,7 +898,7 @@ pub enum ChatMessageContent {
 /// Content part `type` values this server understands, quoted in every
 /// rejection so a client learns the accepted set from the error alone.
 const SUPPORTED_CONTENT_PART_TYPES: &str =
-    "\"text\", \"image_url\", \"input_audio\", \"tool_reference\"";
+    "\"text\", \"image_url\", \"input_audio\", \"input_video\", \"video_url\", \"tool_reference\"";
 
 /// OpenAI's chat `content` is either a plain string or an array of typed parts.
 ///
@@ -961,6 +969,12 @@ fn content_part(index: usize, value: serde_json::Value) -> Result<ChatMessageCon
         "input_audio" => {
             "{\"type\": \"input_audio\", \"input_audio\": {\"data\": \"<base64>\", \"format\": \"wav\"}}"
         }
+        "input_video" => {
+            "{\"type\": \"input_video\", \"input_video\": {\"data\": \"data:video/mp4;base64,...\" | \"https://...\"}}"
+        }
+        "video_url" => {
+            "{\"type\": \"video_url\", \"video_url\": {\"url\": \"data:video/mp4;base64,...\" | \"https://...\"}}"
+        }
         "tool_reference" => "{\"type\": \"tool_reference\", \"name\": \"request_function_name\"}",
         other => {
             return Err(format!(
@@ -1020,7 +1034,8 @@ impl ChatMessageContent {
                     }
                     ChatMessageContentPart::ImageUrl { .. } => image_placeholder
                         .map(|text| TemplateContentPart::MediaMarker { text: text.into() }),
-                    ChatMessageContentPart::InputAudio { .. } => None,
+                    ChatMessageContentPart::InputAudio { .. }
+                    | ChatMessageContentPart::VideoUrl { .. } => None,
                 })
                 .collect(),
         ))
@@ -1048,6 +1063,7 @@ impl ChatMessageContent {
                     ChatMessageContentPart::Text { text } => Some(text.as_str()),
                     ChatMessageContentPart::ImageUrl { .. } => image_placeholder,
                     ChatMessageContentPart::InputAudio { .. }
+                    | ChatMessageContentPart::VideoUrl { .. }
                     | ChatMessageContentPart::ToolReference { .. } => None,
                 })
                 .collect::<Vec<_>>()
@@ -1065,6 +1081,7 @@ impl ChatMessageContent {
             ChatMessageContentPart::ImageUrl { image_url } => Some(image_url.url.as_str()),
             ChatMessageContentPart::Text { .. }
             | ChatMessageContentPart::InputAudio { .. }
+            | ChatMessageContentPart::VideoUrl { .. }
             | ChatMessageContentPart::ToolReference { .. } => None,
         })
     }
@@ -1079,7 +1096,20 @@ impl ChatMessageContent {
             ChatMessageContentPart::InputAudio { input_audio } => Some(input_audio),
             ChatMessageContentPart::Text { .. }
             | ChatMessageContentPart::ImageUrl { .. }
+            | ChatMessageContentPart::VideoUrl { .. }
             | ChatMessageContentPart::ToolReference { .. } => None,
+        })
+    }
+
+    pub fn video_urls(&self) -> impl Iterator<Item = &str> {
+        match self {
+            Self::Text(_) => [].as_slice(),
+            Self::Parts(parts) => parts.as_slice(),
+        }
+        .iter()
+        .filter_map(|part| match part {
+            ChatMessageContentPart::VideoUrl { video_url } => Some(video_url.url.as_str()),
+            _ => None,
         })
     }
 }
@@ -1093,10 +1123,33 @@ impl From<String> for ChatMessageContent {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChatMessageContentPart {
-    Text { text: String },
-    ImageUrl { image_url: ImageUrl },
-    InputAudio { input_audio: InputAudio },
-    ToolReference { name: String },
+    Text {
+        text: String,
+    },
+    ImageUrl {
+        image_url: ImageUrl,
+    },
+    InputAudio {
+        input_audio: InputAudio,
+    },
+    /// llama.cpp's `input_video` (`{"data": ...}`) or the OpenAI-style
+    /// `video_url` (`{"url": ...}`) spelling of one encoded video.
+    #[serde(alias = "input_video")]
+    VideoUrl {
+        #[serde(alias = "input_video")]
+        video_url: VideoUrl,
+    },
+    ToolReference {
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoUrl {
+    /// HTTP(S) URL, `data:video/...;base64,` URI or raw base64.
+    #[serde(alias = "data")]
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1511,6 +1564,43 @@ mod response_format_tests {
                 .unwrap_err()
                 .to_string()
                 .contains("ignore_eos")
+        );
+    }
+}
+
+#[cfg(test)]
+mod video_part_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn video_parts_accept_llama_cpp_and_openai_spellings_in_order() {
+        let request: ChatCompletionRequest =
+            serde_json::from_value(json!({"messages":[{"role":"user","content":[
+                {"type":"input_video","input_video":{"data":"data:video/mp4;base64,AAAA"}},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,BBBB"}},
+                {"type":"video_url","video_url":{"url":"https://example.test/clip.mp4"}},
+                {"type":"text","text":"describe"}
+            ]}]}))
+            .unwrap();
+        assert_eq!(
+            request.video_urls(),
+            [
+                "data:video/mp4;base64,AAAA",
+                "https://example.test/clip.mp4"
+            ]
+        );
+        assert_eq!(request.image_urls(), ["data:image/png;base64,BBBB"]);
+        let unknown = serde_json::from_value::<ChatCompletionRequest>(
+            json!({"messages":[{"role":"user","content":[
+                {"type":"input_video","input_video":{"data":"x","format":"mp4"}}
+            ]}]}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            unknown.contains("input_video") && unknown.contains("data:video/mp4"),
+            "{unknown}"
         );
     }
 }

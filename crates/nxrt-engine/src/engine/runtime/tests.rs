@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "tests/amd_dense_coverage.rs"]
+mod amd_dense_coverage;
+
 #[test]
 fn native_zero_count_rewind_does_not_touch_materialized_state() {
     let mut tokens = (0..10).collect::<Vec<_>>();
@@ -541,6 +544,88 @@ fn disposable_resident_turn_quarantines_an_unknown_fence() -> anyhow::Result<()>
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn retained_amd_close_retires_only_the_settled_active_owner() -> anyhow::Result<()> {
+    let mut engine = tiny_native_cold_engine()?;
+    let (_directory, decoder) =
+        crate::native_decode::resident::retained_close_fixture_decoder(engine.governor())?;
+    let origin = decoder.physical_output_origin().clone();
+    engine.native_session = Some(decoder);
+    let mut request = disposable_request(vec![7], false);
+    request.options.max_new_tokens = 1;
+    let owner = engine.create_session()?;
+    let inactive = engine.create_session()?;
+    assert_eq!(
+        engine
+            .generate_in_session(owner, request.clone())?
+            .retained_cache_tokens,
+        1
+    );
+    engine.close_session(inactive)?;
+    assert_eq!(engine.native_active_session, Some(owner));
+    assert_eq!(engine.session_token_count(owner)?, 2);
+
+    let checkout = engine
+        .native_session
+        .as_ref()
+        .unwrap()
+        .begin_retained_amd_candidate(&engine.resident_decoder_state, 1)?;
+    let error = engine.close_session(owner).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("already owns this plan"),
+        "{error:#}"
+    );
+    assert_eq!(engine.native_active_session, Some(owner));
+    checkout.rollback()?;
+
+    engine.close_session(owner)?;
+    assert!(engine.session_token_count(owner).is_err());
+    assert_eq!(engine.native_active_session, None);
+    let native = engine.native_session.as_ref().unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        native.physical_output_origin(),
+        &origin
+    ));
+    assert_eq!(native.current_len(), 0);
+
+    let fresh = engine.create_session()?;
+    assert_eq!(engine.session_token_count(fresh)?, 0);
+    // The fixture's next stream rejects any surviving Device allocation, and
+    // token 7 requires an empty prefix on both requests.
+    let result = engine.generate_in_session(fresh, request)?;
+    assert_eq!(result.retained_cache_tokens, 1);
+    assert_eq!(result.prefix_cache_hit_len, 0);
+    engine.close_session(fresh)?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn retained_amd_close_preserves_unknown_completion_quarantine() -> anyhow::Result<()> {
+    let mut engine = tiny_native_cold_engine()?;
+    let (_directory, decoder) =
+        crate::native_decode::resident::retained_close_fixture_decoder(engine.governor())?;
+    engine.native_session = Some(decoder);
+    let owner = engine.create_session()?;
+    let mut request = disposable_request(vec![7], false);
+    request.options.max_new_tokens = 1;
+    engine.generate_in_session(owner, request.clone())?;
+    request.prompt = GeneratePrompt::TokenIds(vec![14]);
+    let error = engine.generate_in_session(owner, request).unwrap_err();
+    assert!(format!("{error:#}").contains("quarantined"), "{error:#}");
+
+    let close = engine.close_session(owner).unwrap_err();
+    assert!(
+        format!("{close:#}").contains("completion is unproven"),
+        "{close:#}"
+    );
+    assert_eq!(engine.native_active_session, Some(owner));
+    assert_eq!(engine.session_token_count(owner)?, 2);
+    assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 1);
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", feature = "native-cuda"))]
 pub(super) fn authored_fixed_resident_engines()
 -> anyhow::Result<(tempfile::TempDir, Engine, Engine)> {
@@ -607,6 +692,276 @@ pub(super) fn authored_fixed_resident_engines()
         "NativePluginFused",
     );
     Ok((directory, engine, host))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the pinned package built by authored_amd_qwen_package and the stage-matched AMD plugin"]
+fn authored_amd_buffered_turn_chunks_continues_and_rolls_back() -> anyhow::Result<()> {
+    let package = std::path::PathBuf::from(
+        std::env::var_os("QWEN_AMD_AUTHORED_PACKAGE")
+            .context("set QWEN_AMD_AUTHORED_PACKAGE to the authored FP16-KV Qwen package")?,
+    );
+    let amd = Engine::from_dir(
+        &package,
+        retained_amd_test_config(retained_amd_test_device()?),
+    )?;
+    let cpu = Engine::from_dir(
+        &package,
+        retained_amd_test_config(crate::NativeDecodeDevice::Cpu),
+    )?;
+    assert_retained_amd_named_turns(amd, cpu)
+}
+
+#[cfg(target_os = "linux")]
+fn retained_amd_test_device() -> anyhow::Result<crate::NativeDecodeDevice> {
+    use nxrt_ep_api::abi::{
+        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, PluginSessionOptions,
+    };
+    // SAFETY: manually enabled test uses a matching, trusted first-party image.
+    let plugin = unsafe {
+        crate::StrictDevicePluginSpec::new(
+            nxrt_session::plugin_interop::amdgpu::discover_amdgpu_plugin_library()?
+                .canonicalize()?,
+            None,
+            "amdgpu_ep",
+            nxrt_ir::DeviceType::Rocm,
+            PluginSessionOptions::new([(
+                "nxrt.pre_factory.amdgpu.masked_flash_graph".into(),
+                "aggregate".into(),
+            )])?,
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Symbolic,
+        )?
+    };
+    Ok(crate::NativeDecodeDevice::TrustedDevicePlugin(plugin))
+}
+
+#[cfg(target_os = "linux")]
+fn retained_amd_test_config(device: crate::NativeDecodeDevice) -> EngineConfig {
+    let mut config = EngineConfig {
+        native_device: Some(device),
+        context_limit: std::num::NonZeroUsize::new(128),
+        auto_enable_mtp: false,
+        ..Default::default()
+    };
+    config.limits.vram_limit = nxrt_scheduler::ResourceLimit::Bytes(1024 << 20);
+    config
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires pinned QWEN_AMD_GGUF and the matching strict AMD plugin on gfx942"]
+fn bare_gguf_retained_amd_named_turn_chunks_continues_and_rolls_back() -> anyhow::Result<()> {
+    let model = std::path::PathBuf::from(
+        std::env::var_os("QWEN_AMD_GGUF")
+            .context("set QWEN_AMD_GGUF to the pinned original Qwen2.5-0.5B Q4_K_M checkpoint")?,
+    );
+    let source = nxrt_model_io::gguf_source::GgufSourceSelection::exact(vec![model])?;
+    let mut amd_config = retained_amd_test_config(retained_amd_test_device()?);
+    let prepared = Engine::prepare_gguf_source(
+        &source,
+        &amd_config,
+        None,
+        crate::ModelLoadControl::uncancelled(),
+    )?;
+    let imported = prepared
+        .import()
+        .context("missing original AMD GGUF source")?;
+    let [mapped] = imported.sources.as_slice() else {
+        anyhow::bail!("the pinned original Qwen checkpoint must be a single mapped GGUF");
+    };
+    let expected = "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db";
+    let digest: [u8; 32] =
+        std::array::from_fn(|i| u8::from_str_radix(&expected[2 * i..2 * i + 2], 16).unwrap());
+    assert_eq!(mapped.digest(), digest);
+    assert_eq!(prepared.retained_amd_gguf_budget(), Some(1024 << 20));
+    let graph = prepared.execution_graph(imported);
+    assert_eq!(
+        (
+            graph.num_nodes(),
+            graph.inputs().len(),
+            graph.outputs().len()
+        ),
+        (635, 52, 50)
+    );
+    amd_config.native_device = None;
+    let amd = Engine::from_prepared(prepared, amd_config)?;
+    let cpu_config = retained_amd_test_config(crate::NativeDecodeDevice::Cpu);
+    let cpu = Engine::from_prepared(
+        Engine::prepare_gguf_source(
+            &source,
+            &cpu_config,
+            None,
+            crate::ModelLoadControl::uncancelled(),
+        )?,
+        cpu_config,
+    )?;
+    assert_retained_amd_named_turns(amd, cpu)
+}
+
+#[cfg(target_os = "linux")]
+fn assert_retained_amd_named_turns(mut amd: Engine, mut cpu: Engine) -> anyhow::Result<()> {
+    use crate::pipeline::{GenerationBoundary, GenerationControl};
+    let native = amd.native_session.as_ref().unwrap();
+    assert!(native.has_retained_amd_plan());
+    assert!(
+        native
+            .inference_session()
+            .execution_provider_fallback_report()
+            .is_none()
+    );
+    assert_eq!(native.inference_session().graph().num_nodes(), 1);
+    let retained_limit = native.retained_amd_context_limit().unwrap();
+    assert_eq!(retained_limit, 128);
+    let configured_limit = amd.context_limit;
+    for engine_limit in [None, std::num::NonZeroUsize::new(retained_limit * 2)] {
+        amd.context_limit = engine_limit;
+        let mut options = GenerateOptions {
+            max_new_tokens: 8,
+            ..Default::default()
+        };
+        assert_eq!(amd.effective_max_context(&options), Some(retained_limit));
+        amd.apply_generation_context_limit(retained_limit - 1, &mut options)?;
+        assert_eq!(options.max_new_tokens, 1);
+        assert_eq!(options.max_context, Some(retained_limit));
+        assert!(
+            amd.apply_generation_context_limit(retained_limit, &mut options)
+                .unwrap_err()
+                .is::<crate::ContextLimitError>()
+        );
+    }
+    amd.context_limit = configured_limit;
+    let error = amd
+        .set_active_speculative_mode(SpeculativeMode::PromptLookup {
+            ngram: 4,
+            max_tokens: 2,
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("does not support speculation"));
+    assert!(matches!(
+        amd.resolved_speculative_mode(),
+        SpeculativeMode::None
+    ));
+    let request = |tokens| {
+        let mut request = disposable_request(tokens, false);
+        request.options.session_prompt_mode = crate::SessionPromptMode::Append;
+        request.options.max_new_tokens = 1;
+        request.options.top_logprobs = Some(3);
+        request
+    };
+    let before = amd.native_sessions.len();
+    let error = amd
+        .generate_with_sampler(request(vec![198]), Box::new(crate::GreedySampler))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("requires a named buffered session"),
+        "{error:#}"
+    );
+    assert_eq!(
+        amd.native_sessions.len(),
+        before,
+        "stateless sampler must not create even a temporary session"
+    );
+    let native = amd.native_session.as_mut().unwrap();
+    let error = native.embedding_hidden_sequence(&[198], None).unwrap_err();
+    assert!(
+        error.to_string().contains("named buffered text only"),
+        "{error:#}"
+    );
+    assert_eq!(native.current_len(), 0);
+    let (session, reference) = (amd.create_session()?, cpu.create_session()?);
+    let mut speculative = request(vec![198]);
+    speculative.options.num_speculative_tokens = Some(2);
+    let error = amd.generate_in_session(session, speculative).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not admit speculative requests"),
+        "{error:#}"
+    );
+    assert_eq!(amd.session_token_count(session)?, 0);
+    let compare = |actual: &GenerateResult, expected: &GenerateResult| {
+        assert_eq!(actual.token_ids, expected.token_ids);
+        let score =
+            |result: &GenerateResult| result.logprobs.as_ref().unwrap().get(0).unwrap().logprob();
+        let (a, b) = (score(actual), score(expected));
+        assert!(
+            a.is_finite() && b.is_finite() && (a - b).abs() <= 0.08,
+            "AMD selected logprob {a} differs from Native CPU {b}"
+        );
+    };
+    let prompt = [
+        151644, 8948, 198, 9707, 11, 1268, 525, 264, 10950, 17847, 13, 151645, 198, 151644, 77091,
+        198,
+    ];
+    let initial: Vec<_> = prompt.into_iter().cycle().take(40).collect();
+    let first = amd.generate_in_session(session, request(initial.clone()))?;
+    let expected = cpu.generate_in_session(reference, request(initial.clone()))?;
+    compare(&first, &expected);
+    assert_eq!(first.retained_cache_tokens, 40);
+    assert_eq!(amd.session_token_count(session)?, 41);
+    let mut replace_pending = initial;
+    replace_pending.push(if first.token_ids[0] == 198 { 13 } else { 198 });
+    let mut replacement = request(replace_pending);
+    replacement.options.session_prompt_mode = crate::SessionPromptMode::Full;
+    let error = amd.generate_in_session(session, replacement).unwrap_err();
+    assert!(
+        error.to_string().contains("complete named history"),
+        "{error:#}"
+    );
+    println!("AMD named prefill committed P=40");
+    let discarded: Vec<_> = prompt.into_iter().cycle().skip(3).take(36).collect();
+    let control = GenerationControl::new();
+    let cancel = control.clone();
+    let cancelled = amd
+        .generate_in_session_with_control_callbacks(
+            session,
+            request(discarded),
+            control.with_checkpoint(move |boundary| {
+                if boundary == GenerationBoundary::BeforeSemanticCommit {
+                    assert!(cancel.cancel());
+                }
+                Ok(())
+            }),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        cancelled.is::<crate::pipeline::GenerationCancelled>(),
+        "{cancelled:#}"
+    );
+    assert_eq!(amd.native_session.as_ref().unwrap().current_len(), 40);
+    assert_eq!(amd.session_token_count(session)?, 41);
+    println!("AMD named attempt cancelled after chunked forwards, P=40 remains committed");
+    let suffix: Vec<_> = prompt.into_iter().cycle().skip(6).take(36).collect();
+    let continued = amd.generate_in_session(session, request(suffix.clone()))?;
+    let expected = cpu.generate_in_session(reference, request(suffix))?;
+    compare(&continued, &expected);
+    assert_eq!(continued.retained_cache_tokens, 77);
+    assert_eq!(amd.session_token_count(session)?, 78);
+    let next = amd.generate_in_session(session, request(vec![]))?;
+    let expected = cpu.generate_in_session(reference, request(vec![]))?;
+    compare(&next, &expected);
+    assert_eq!(next.retained_cache_tokens, 78);
+    println!("AMD named continuation committed P=77 then P=78");
+
+    amd.close_session(session)?;
+    cpu.close_session(reference)?;
+    let session = amd.create_session()?;
+    let reference = cpu.create_session()?;
+    let fresh = request(prompt.into_iter().cycle().take(40).collect());
+    let actual = amd.generate_in_session(session, fresh.clone())?;
+    let expected = cpu.generate_in_session(reference, fresh)?;
+    compare(&actual, &expected);
+    assert_eq!(actual.prefix_cache_hit_len, 0);
+    assert_eq!(actual.retained_cache_tokens, 40);
+    amd.close_session(session)?;
+    cpu.close_session(reference)?;
+    Ok(())
 }
 
 #[cfg(all(target_os = "linux", feature = "native-cuda"))]
@@ -1296,6 +1651,223 @@ fn symbolic_cuda_declared_hidden_requires_query_aligned_fp32() -> anyhow::Result
             "{error:#}"
         );
     }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "native-cuda"))]
+#[test]
+#[ignore = "requires the original Qwen Q4_K_M GGUF and the configured CUDA cdylib on an NVIDIA GPU"]
+fn explicit_cuda_bare_gguf_runs_original_indexed_decoder() -> anyhow::Result<()> {
+    use crate::NativeDecodeDevice::{Cpu, Cuda};
+    use crate::native_decode::resident::take_prefill_rows;
+    use nxrt_ep_api::abi::PluginPartitionArtifact;
+
+    let path = PathBuf::from(
+        std::env::var_os("QWEN25_CUDA_GGUF_TEST_FILE")
+            .context("set the pinned original GGUF path")?,
+    );
+    let source = nxrt_model_io::gguf_source::GgufSourceSelection::exact(vec![path])?;
+    let config = |device| {
+        let mut config = EngineConfig {
+            native_device: device,
+            context_limit: std::num::NonZeroUsize::new(128),
+            ..Default::default()
+        };
+        config.limits.vram_limit = nxrt_scheduler::ResourceLimit::Bytes(2 << 30);
+        config
+    };
+    let prepare = |config: &EngineConfig| {
+        Engine::prepare_gguf_source(
+            &source,
+            config,
+            None,
+            crate::ModelLoadControl::uncancelled(),
+        )
+    };
+    let selected = config(Some(Cuda { index: None }));
+    let prepared = prepare(&selected)?;
+    let imported = prepared
+        .import()
+        .context("expected original admitted GGUF weights")?;
+    assert_eq!(imported.device, Cuda { index: Some(0) });
+    assert_eq!(imported.keyed_files.len(), 1);
+    let digest = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(
+        digest(imported.sources[0].digest()),
+        "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"
+    );
+    assert_eq!(
+        imported.explicit_cuda.as_ref().map(|route| route.ordinal()),
+        Some(0)
+    );
+    let Err(conflict) =
+        Engine::from_prepared(prepared.clone(), config(Some(Cuda { index: Some(1) })))
+    else {
+        anyhow::bail!("prepared CUDA capability was reinterpreted as another ordinal");
+    };
+    assert!(
+        format!("{conflict:#}").contains("pins the configured Native CUDA:0"),
+        "{conflict:#}"
+    );
+    let prepared_abi = prepared
+        .inference_metadata()
+        .and_then(nxrt_metadata::InferenceMetadata::decoder_io)
+        .context("the prepared source must already carry the FP16 execution contract")?;
+    let [group] = prepared_abi.state_groups.as_slice() else {
+        anyhow::bail!("missing complete append group");
+    };
+    assert_eq!(group.ports.len(), 48);
+    assert!(
+        group
+            .ports
+            .iter()
+            .all(|port| port.contract.dtype == "float16" && port.maximum_extent == Some(128))
+    );
+    assert_eq!(
+        prepared_abi.hidden_output.as_deref(),
+        Some("last_hidden_state")
+    );
+
+    let mut cuda = Engine::from_prepared(prepared, config(None))?;
+    let decoder = cuda
+        .native_session
+        .as_mut()
+        .context("the public CUDA Engine omitted its decoder")?;
+    let session = decoder.inference_session();
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(session.graph().num_nodes(), 1);
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .and_then(|node| node.runtime_artifact::<PluginPartitionArtifact>())
+        .context(
+            "the public bare-GGUF Engine did not compile as a strict configured plugin partition",
+        )?;
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert_eq!(artifact.shape_graph().num_nodes(), 635);
+    assert_eq!(artifact.shape_graph().inputs().len(), 52);
+    assert_eq!(artifact.shape_graph().outputs().len(), 50);
+    let mut structural = artifact.shape_graph().clone();
+    let external = structural
+        .initializers()
+        .iter()
+        .filter_map(|(&id, weight)| {
+            if let nxrt_ir::WeightRef::External { dtype, dims, .. } = weight {
+                Some((
+                    id,
+                    nxrt_ir::WeightRef::Unresolved {
+                        dtype: *dtype,
+                        dims: dims.clone(),
+                    },
+                ))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    for (id, reference) in external {
+        structural.set_initializer(id, reference);
+    }
+    let fingerprint = nxrt_loader::encoder::keyed_graph_digest(&structural)?;
+    eprintln!(
+        "original explicit GGUF compiled graph={}",
+        digest(fingerprint)
+    );
+    decoder.set_prefill_chunk_size(Some(2));
+
+    let cpu_config = config(Some(Cpu));
+    let mut cpu = Engine::from_prepared(prepare(&cpu_config)?, cpu_config)?;
+    let request = |tokens: Vec<crate::TokenId>| {
+        let mut request = disposable_request(tokens, false);
+        request.options.session_prompt_mode = crate::SessionPromptMode::Append;
+        request.options.max_new_tokens = 1;
+        request.options.top_logprobs = Some(1);
+        request
+    };
+    let compare =
+        |actual: &crate::GenerateResult, expected: &crate::GenerateResult| -> anyhow::Result<()> {
+            assert_eq!(actual.token_ids, expected.token_ids);
+            let (actual, expected) = (
+                actual
+                    .logprobs
+                    .as_ref()
+                    .and_then(|scores| scores.first())
+                    .context("CUDA omitted logprobs")?,
+                expected
+                    .logprobs
+                    .as_ref()
+                    .and_then(|scores| scores.first())
+                    .context("CPU omitted logprobs")?,
+            );
+            let delta = (actual.logprob() - expected.logprob()).abs();
+            eprintln!(
+                "original explicit GGUF token={} CUDA={} CPU={} abs_logprob_delta={delta}",
+                actual.token_id(),
+                actual.logprob(),
+                expected.logprob()
+            );
+            assert!(delta <= 0.15, "selected logprob delta {delta} exceeds 0.15");
+            Ok(())
+        };
+    let prompt = cpu.tokenize("The capital city of France is")?;
+    assert!(prompt.len() > 2);
+    let cuda_id = cuda.create_session()?;
+    let cpu_id = cpu.create_session()?;
+    let mut speculative = request(prompt.clone());
+    speculative.options.speculative_mode = Some(crate::SpeculativeMode::PromptLookup {
+        ngram: 1,
+        max_tokens: 2,
+    });
+    let error = cuda.generate_in_session(cuda_id, speculative).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("does not support speculative request modes"),
+        "{error:#}"
+    );
+    assert_eq!(cuda.session_token_count(cuda_id)?, 0);
+    let initial = request(prompt.clone());
+    let expected = cpu.generate_in_session(cpu_id, initial.clone())?;
+    let actual = cuda.generate_in_session(cuda_id, initial)?;
+    compare(&actual, &expected)?;
+    let widths = take_prefill_rows();
+    assert!(widths.len() > 1 && widths.iter().all(|&n| (1..=2).contains(&n)));
+    assert_eq!(widths.iter().sum::<usize>(), prompt.len());
+    assert_eq!(actual.retained_cache_tokens, prompt.len());
+    eprintln!(
+        "original explicit GGUF prefill widths={widths:?} cache={}",
+        actual.retained_cache_tokens
+    );
+    let continuation = request(Vec::new());
+    let expected = cpu.generate_in_session(cpu_id, continuation.clone())?;
+    let actual = cuda.generate_in_session(cuda_id, continuation)?;
+    compare(&actual, &expected)?;
+    assert_eq!(take_prefill_rows(), [1]);
+    assert_eq!(actual.retained_cache_tokens, prompt.len() + 1);
+    eprintln!(
+        "original explicit GGUF continuation cache={}",
+        actual.retained_cache_tokens
+    );
+    let error = cuda.embed(&prompt).unwrap_err();
+    assert!(format!("{error:#}").contains("not embeddings"), "{error:#}");
+    let error = cuda
+        .generate_with_sampler(request(prompt), Box::new(crate::sampling::GreedySampler))
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("requires a named buffered session"),
+        "{error:#}"
+    );
+    let error = cuda
+        .set_active_speculative_mode(crate::SpeculativeMode::PromptLookup {
+            ngram: 1,
+            max_tokens: 2,
+        })
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("does not support speculative modes"),
+        "{error:#}"
+    );
+    cuda.close_session(cuda_id)?;
     Ok(())
 }
 

@@ -611,15 +611,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
-name = "cmake"
-version = "0.1.58"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2656,16 +2647,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nxrt-cpuinfo"
-version = "0.1.0-dev.9"
-dependencies = [
- "bindgen",
- "cc",
- "cmake",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "nxrt-cuda-memory"
 version = "0.1.0-dev.9"
 dependencies = [
@@ -2757,6 +2738,8 @@ dependencies = [
  "nxrt-memory-api",
  "nxrt-memory-governor",
  "nxrt-metadata",
+ "nxrt-minijinja",
+ "nxrt-minijinja-contrib",
  "nxrt-mobius",
  "nxrt-model-io",
  "nxrt-ort",
@@ -2768,6 +2751,7 @@ dependencies = [
  "nxrt-toktrie-hf-tokenizers",
  "nxrt-tracer",
  "nxrt-virtual-memory",
+ "onnx-gguf-importer",
  "onnx-model-package",
  "onnx-std",
  "proptest",
@@ -2797,6 +2781,8 @@ dependencies = [
  "nxrt-ep-ops",
  "nxrt-ep-plugin",
  "nxrt-ir",
+ "nxrt-memory-api",
+ "nxrt-memory-governor",
  "prost",
  "tracing",
 ]
@@ -3286,23 +3272,15 @@ name = "nxrt-mobius"
 version = "0.1.0-dev.9"
 dependencies = [
  "half",
- "nxrt-ep-ane",
  "nxrt-ep-api",
  "nxrt-ep-cpu",
- "nxrt-ep-qnn",
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-memory-api",
  "nxrt-memory-governor",
  "nxrt-metadata",
- "nxrt-minijinja",
- "nxrt-minijinja-contrib",
- "nxrt-optimizer",
- "nxrt-preprocess",
  "nxrt-session",
  "nxrt-shape-inference",
- "onnx-std",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -3832,6 +3810,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "onnx-gguf-importer"
+version = "0.1.0-dev.9"
+dependencies = [
+ "half",
+ "nxrt-ep-ane",
+ "nxrt-ep-api",
+ "nxrt-ep-cpu",
+ "nxrt-ep-qnn",
+ "nxrt-ir",
+ "nxrt-loader",
+ "nxrt-memory-api",
+ "nxrt-metadata",
+ "nxrt-mobius",
+ "nxrt-optimizer",
+ "nxrt-preprocess",
+ "nxrt-session",
+ "onnx-std",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "onnx-model-package"
 version = "0.1.0-dev.9"
 dependencies = [
@@ -3876,6 +3877,7 @@ dependencies = [
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-metadata",
+ "nxrt-mobius",
  "nxrt-optimizer",
  "nxrt-session",
  "nxrt-shape-inference",
@@ -3883,6 +3885,24 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "zip",
+]
+
+[[package]]
+name = "onnx-transformers-importer"
+version = "0.1.0-dev.9"
+dependencies = [
+ "anyhow",
+ "half",
+ "nxrt-ir",
+ "nxrt-loader",
+ "nxrt-memory-api",
+ "nxrt-metadata",
+ "nxrt-mobius",
+ "nxrt-session",
+ "onnx-gguf-importer",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

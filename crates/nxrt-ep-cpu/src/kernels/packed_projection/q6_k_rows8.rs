@@ -14,7 +14,7 @@ use super::q8_k::{
     QK_K, ROWS8, activation_blocks, activation_scale as act_scale, activation_sum as act_bsum,
 };
 #[cfg(target_arch = "x86_64")]
-use super::rows8_common::{self, GEMM_ROWS4, GEMM_ROWS8};
+use super::rows8_common::{GEMM_ROWS4, GEMM_ROWS8};
 use super::rows8_common::{Rows8Kernels, f16_le, f32_le, parallel_repack_groups, strip_q8_k_rows8};
 use nxrt_ep_api::Result;
 #[cfg(target_arch = "x86_64")]
@@ -22,8 +22,8 @@ use nxrt_quantization::q8_k::CODES_OFFSET;
 use nxrt_quantization::q8_k::Q8KBlock;
 
 const Q6_K_BYTES: usize = 210;
-const QL_OFFSET: usize = 160;
-const QH_OFFSET: usize = 1184;
+pub(super) const QL_OFFSET: usize = 160;
+pub(super) const QH_OFFSET: usize = 1184;
 
 /// `d: [f32; 8]` (32 B) + `scales: [[i8; 8]; 16]` (128 B) +
 /// 4-byte-interleaved `ql` (1024 B) + 4-byte-interleaved `qh` (512 B).
@@ -971,28 +971,34 @@ fn q6_k_rows8_avx2_dispatch(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
 fn select_kernels() -> Rows8Kernels {
     #[cfg(target_arch = "x86_64")]
     {
-        if rows8_common::has_avx512_vnni() {
+        if crate::isa::avx512_vnni() {
             return Rows8Kernels {
                 rows8: q6_k_rows8_avx512_dispatch,
                 rows16: Some(q6_k_rows16_avx512_dispatch),
                 gemm4: Some(q6_k_rows8_gemm4_avx512_dispatch),
                 gemm8: Some(q6_k_rows8_gemm8_avx512_dispatch),
+                #[cfg(target_arch = "x86_64")]
+                amx: Some(super::amx_k::KTile::Q6K),
             };
         }
-        if rows8_common::has_avx_vnni() {
+        if crate::isa::avx_vnni() {
             return Rows8Kernels {
                 rows8: q6_k_rows8_avx_vnni_dispatch,
                 rows16: None,
                 gemm4: Some(q6_k_rows8_gemm4_avx_vnni_dispatch),
                 gemm8: None,
+                #[cfg(target_arch = "x86_64")]
+                amx: None,
             };
         }
-        if rows8_common::has_avx2() {
+        if crate::isa::avx2() {
             return Rows8Kernels {
                 rows8: q6_k_rows8_avx2_dispatch,
                 rows16: None,
                 gemm4: None,
                 gemm8: None,
+                #[cfg(target_arch = "x86_64")]
+                amx: None,
             };
         }
     }
@@ -1001,6 +1007,8 @@ fn select_kernels() -> Rows8Kernels {
         rows16: None,
         gemm4: None,
         gemm8: None,
+        #[cfg(target_arch = "x86_64")]
+        amx: None,
     }
 }
 
@@ -1147,14 +1155,14 @@ mod tests {
                     }
                 }
             };
-            if rows8_common::has_avx_vnni() {
+            if crate::isa::avx_vnni() {
                 check(
                     unsafe { simd::q6_k_rows8_dot_avx_vnni(g0, a_refs[0]) },
                     unsafe { simd::q6_k_rows8_gemm_avx_vnni::<GEMM_ROWS4>(g0, a_refs) },
                     "avx_vnni",
                 );
             }
-            if rows8_common::has_avx512_vnni() {
+            if crate::isa::avx512_vnni() {
                 check(
                     unsafe { simd::q6_k_rows8_dot_evex256_test(g0, a_refs[0]) },
                     unsafe { simd::q6_k_rows8_gemm_evex256_test::<GEMM_ROWS4>(g0, a_refs) },

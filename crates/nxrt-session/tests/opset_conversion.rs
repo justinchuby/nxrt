@@ -44,6 +44,8 @@ impl nxrt_ep_api::ExecutionProvider for ReluVersionProvider {
         &self,
         graph: &mut Graph,
         ctx: &nxrt_ir::graph_rewrite::PassContext,
+        _: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
+        _: nxrt_ep_api::GraphPreparationScope,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
         if self.optimize {
             nxrt_ep_ops::optimize::standard(graph, ctx, self)?;
@@ -3155,7 +3157,7 @@ fn raw_schema_decline_allows_later_upgrade() {
 }
 
 #[test]
-fn folding_respects_optimization_level_with_pinned_opsets() {
+fn mandatory_opset_conversion_is_independent_of_folding() {
     for (level, policy, folded) in [
         ("none", "none", false),
         ("basic", "none", true),
@@ -3175,11 +3177,246 @@ fn folding_respects_optimization_level_with_pinned_opsets() {
             .option("opset_conversion", policy)
             .build()
             .unwrap();
-        assert_eq!(session.graph().opset_import(""), Some(17));
+        assert_eq!(session.graph().opset_import(""), Some(29));
         assert_eq!(session.graph().is_initializer(y), folded, "{level}");
         assert_eq!(session.graph().num_nodes(), usize::from(!folded), "{level}");
         let x = Tensor::from_f32(&[2, 3], &[0.; 6]).unwrap();
         let result = session.run(&[("x", &x)]).unwrap();
         assert_eq!(result[0].to_vec_i64(), [2, 3]);
     }
+}
+
+#[test]
+fn required_conversion_checks_unselected_bodies_and_keeps_failure_atomic() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let cond = graph.create_named_value("cond", DataType::Bool, static_shape([]));
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 1]));
+    graph.add_input(cond);
+    graph.add_input(x);
+    graph.add_output(y);
+    let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![y]));
+    for name in ["then_branch", "else_branch"] {
+        let mut body = Graph::new();
+        let capture = body.create_named_value("x", DataType::Float32, static_shape([2]));
+        let out = body.create_named_value("out", DataType::Float32, static_shape([2, 1]));
+        let mut expand = Node::new(NodeId(0), "Unsqueeze", vec![Some(capture)], vec![out]);
+        expand.version = Some(11);
+        expand
+            .attributes
+            .insert("axes".into(), Attribute::Ints(vec![1]));
+        body.insert_node(expand);
+        body.add_output(out);
+        graph.set_subgraph(owner, name, body);
+    }
+    let mut invalid = graph.clone();
+    let branch = nxrt_ir::GraphAttribute::single("else_branch");
+    invalid
+        .subgraph_mut(owner, &branch)
+        .unwrap()
+        .node_mut(NodeId(0))
+        .set_version(Some(30));
+    let error = onnx_std::pipeline::require_current_opset(&mut invalid)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("30") && error.contains("else_branch"),
+        "{error}"
+    );
+    assert!(
+        invalid
+            .subgraphs()
+            .values()
+            .all(|body| body.node(NodeId(0)).attr("axes").is_some())
+    );
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .option("optimization", "none")
+        .option("opset_conversion", "none")
+        .build()
+        .unwrap();
+    for body in session.graph().subgraphs().values() {
+        let node = body.node(NodeId(0));
+        assert!(node.attr("axes").is_none());
+        assert!(body.is_constant_initializer(node.inputs()[1].unwrap()));
+    }
+    for selected in [true, false] {
+        let condition = Tensor::from_raw(DataType::Bool, vec![], &[u8::from(selected)]).unwrap();
+        let input = Tensor::from_f32(&[2], &[2., 3.]).unwrap();
+        let outputs = session.run(&[("cond", &condition), ("x", &input)]).unwrap();
+        assert_eq!(outputs[0].shape, [2, 1]);
+        assert_eq!(outputs[0].to_vec_f32(), [2., 3.]);
+    }
+}
+
+/// A provider that cannot prepare any candidate.
+struct OptimizingProvider {
+    inner: ReluVersionProvider,
+    fail_in_ep_pass: bool,
+}
+
+struct FailedCompile;
+
+impl nxrt_ir::graph_rewrite::OptimizationPass for FailedCompile {
+    fn name(&self) -> &str {
+        "ordered_coverage_probe"
+    }
+
+    fn run(
+        &self,
+        _: &mut Graph,
+        _: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        Err(nxrt_ir::graph_rewrite::OptimizerError::Fusion(
+            "test provider Compile failed".into(),
+        ))
+    }
+}
+
+impl OptimizingProvider {
+    fn new(fail_in_ep_pass: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: ReluVersionProvider {
+                cpu: Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
+                seen: Default::default(),
+                compiled: Default::default(),
+                max_opset: 29,
+                optimize: false,
+            },
+            fail_in_ep_pass,
+        })
+    }
+}
+
+impl nxrt_ep_api::ExecutionProvider for OptimizingProvider {
+    fn optimize_graph(
+        &self,
+        _: &mut Graph,
+        _: &nxrt_ir::graph_rewrite::PassContext,
+        _: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
+        _: nxrt_ep_api::GraphPreparationScope,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        if self.fail_in_ep_pass {
+            return Ok(());
+        }
+        Err(nxrt_ir::graph_rewrite::OptimizerError::RequiredRewrite {
+            provider: self.name().into(),
+            requirement: "a graph this test provider can read".into(),
+            source: "test provider declines every graph".into(),
+        })
+    }
+    fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
+        if self.fail_in_ep_pass {
+            vec![Box::new(FailedCompile)]
+        } else {
+            Vec::new()
+        }
+    }
+    fn name(&self) -> &str {
+        "optimizing-test"
+    }
+    fn device_type(&self) -> nxrt_ir::DeviceType {
+        self.inner.device_type()
+    }
+    fn device_id(&self) -> nxrt_ir::DeviceId {
+        self.inner.device_id()
+    }
+    fn initialize(&mut self, _: &nxrt_ep_api::EpConfig) -> nxrt_ep_api::Result<()> {
+        Ok(())
+    }
+    fn shutdown(&mut self) -> nxrt_ep_api::Result<()> {
+        Ok(())
+    }
+    fn supports_op(
+        &self,
+        node: &Node,
+        opset: u64,
+        shapes: &[nxrt_ir::Shape],
+        dtypes: &[DataType],
+        layouts: &[nxrt_ir::TensorLayout],
+    ) -> nxrt_ep_api::KernelMatch {
+        self.inner.supports_op(node, opset, shapes, dtypes, layouts)
+    }
+    fn get_kernel(
+        &self,
+        node: &Node,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> nxrt_ep_api::Result<Box<dyn nxrt_ep_api::Kernel>> {
+        self.inner.get_kernel(node, shapes, opset)
+    }
+    fn allocate(
+        &self,
+        size: usize,
+        alignment: usize,
+    ) -> nxrt_ep_api::Result<nxrt_ep_api::DeviceBuffer> {
+        self.inner.allocate(size, alignment)
+    }
+    fn deallocate(&self, buffer: nxrt_ep_api::DeviceBuffer) -> nxrt_ep_api::Result<()> {
+        self.inner.deallocate(buffer)
+    }
+    fn copy(
+        &self,
+        source: &nxrt_ep_api::DeviceBuffer,
+        target: &mut nxrt_ep_api::DeviceBuffer,
+        size: usize,
+    ) -> nxrt_ep_api::Result<()> {
+        self.inner.copy(source, target, size)
+    }
+    fn copy_async(
+        &self,
+        source: &nxrt_ep_api::DeviceBuffer,
+        target: &mut nxrt_ep_api::DeviceBuffer,
+        size: usize,
+    ) -> nxrt_ep_api::Result<nxrt_ep_api::Fence> {
+        self.inner.copy_async(source, target, size)
+    }
+    fn sync(&self) -> nxrt_ep_api::Result<()> {
+        self.inner.sync()
+    }
+}
+
+#[test]
+fn required_rewrite_failure_declines_only_an_ordered_probe() {
+    let declined = || OptimizingProvider::new(false);
+    let error = InferenceSession::builder()
+        .model_graph(relu_graph(), Default::default())
+        .execution_provider(declined())
+        .build()
+        .err()
+        .expect("a lone provider that cannot prepare the graph must fail the build");
+    assert!(
+        error.to_string().contains("optimizing-test"),
+        "unexpected error: {error}"
+    );
+    let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
+    let mut session = InferenceSession::builder()
+        .model_graph(relu_graph(), Default::default())
+        .execution_providers(nxrt_session::ExecutionProviderOrder::new(declined()).then(cpu))
+        .build()
+        .unwrap();
+    let x = Tensor::from_f32(&[2], &[-1.0, 2.0]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        &[0.0, 2.0]
+    );
+}
+
+#[test]
+fn ordered_graph_preparation_does_not_retry_compile_failures() {
+    use nxrt_ir::graph_rewrite::OptimizerError;
+    use nxrt_session::SessionError;
+
+    let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
+    let result = InferenceSession::builder()
+        .model_graph(relu_graph(), Default::default())
+        .execution_providers(
+            nxrt_session::ExecutionProviderOrder::new(OptimizingProvider::new(true)).then(cpu),
+        )
+        .build();
+    let Err(SessionError::Optimize(OptimizerError::Fusion(reason))) = result else {
+        panic!("ordered selection must not retry a compilation failure");
+    };
+    assert_eq!(reason, "test provider Compile failed");
 }

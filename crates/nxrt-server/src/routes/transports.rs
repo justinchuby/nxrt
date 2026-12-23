@@ -39,7 +39,7 @@ pub(crate) async fn responses_tokens(
     super::completion_samples::reject_multiple(&body)?;
     let handle = super::completions::resolve_body_model(&state, &body).await?;
     let request = response_request(body, handle.output_constraint.as_ref())?;
-    reject_windowed_chat_images(&handle, &request)?;
+    reject_windowed_chat_media(&handle, &request)?;
     super::llama::validate_extensions(&request)?;
     Ok(Json(
         json!({"object":"response.input_tokens", "input_tokens":super::completions::count_model_input_tokens(&request, &handle, &state.runtime.config).await?}),
@@ -53,7 +53,7 @@ pub(crate) async fn messages_tokens(
     body.entry("max_tokens").or_insert(json!(1));
     let handle = super::completions::resolve_body_model(&state, &body).await?;
     let request = anthropic_request(body, handle.output_constraint.as_ref())?;
-    reject_windowed_chat_images(&handle, &request)?;
+    reject_windowed_chat_media(&handle, &request)?;
     super::llama::validate_extensions(&request)?;
     Ok(Json(
         json!({"input_tokens": super::completions::count_model_input_tokens(&request, &handle, &state.runtime.config).await?}),
@@ -581,7 +581,7 @@ async fn serve(
     handle: Arc<ModelHandle>,
     protocol: Protocol,
 ) -> Result<Response, ApiError> {
-    reject_windowed_chat_images(&handle, &request)?;
+    reject_windowed_chat_media(&handle, &request)?;
     if matches!(protocol, Protocol::Responses) && request.logprobs {
         let transformed = responses_probability_projection_required(
             &request,
@@ -610,19 +610,21 @@ async fn serve(
     Ok(stream_response(response, protocol, ping))
 }
 
-fn reject_windowed_chat_images(
+fn reject_windowed_chat_media(
     handle: &ModelHandle,
     request: &ChatCompletionRequest,
 ) -> Result<(), ApiError> {
-    if handle
-        .prepared_model
-        .as_ref()
-        .is_some_and(|model| model.has_windowed_image_worker())
-        && !request.image_urls().is_empty()
-    {
-        return Err(ApiError::invalid_request(
-            "windowed CPU images are supported only by /v1/chat/completions and its input_tokens endpoint; send the image as a Chat Completions image_url part",
-        ));
+    if let Some(model) = handle.prepared_model.as_ref() {
+        if model.has_windowed_image_worker() && !request.image_urls().is_empty() {
+            return Err(ApiError::invalid_request(
+                "windowed CPU images are supported only by /v1/chat/completions and its input_tokens endpoint; send the image as a Chat Completions image_url part",
+            ));
+        }
+        if model.has_windowed_audio_worker() && !request.input_audio().is_empty() {
+            return Err(ApiError::invalid_request(
+                "single-window CPU audio is supported only by buffered /v1/chat/completions; send one input_audio WAV part without streaming",
+            ));
+        }
     }
     Ok(())
 }

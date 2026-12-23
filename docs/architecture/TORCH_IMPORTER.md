@@ -106,16 +106,32 @@ When `stateful_io` is non-empty (or `ImportOptions::metadata_policy == MetadataP
 
 ## 5. ATen Lowering Coverage
 
-Lowering rules are ported directly from `torch-onnx` (`_ir_builder.py`, `_promotion.py`, and `_torchlib/ops/`) into safe Rust targeting ONNX IR 14 / opset 29 native operators, with zero `com.microsoft` emissions:
+Lowering rules are ported directly from `torch-onnx` (`_ir_builder.py`, `_promotion.py`, and `_torchlib/ops/`) into safe Rust targeting ONNX IR 14 / opset 29 native operators, with zero `com.microsoft` emissions. Dense `aten.linear.default` resolves arguments and lossless floating-point operand widening here, then uses `nxrt_mobius::functional::linear` on the same graph. It retains `[out, in]` weight storage and emits two-input `Gemm` with `transB=1`, followed by `Add` for broadcastable bias that does not expand the projection. Export vector, batched-weight, or complex projections as explicit operations; decomposed and scaled `addmm` are not folded into this path.
+
+`aten.rms_norm.default` resolves the normalization axes, epsilon, mixed-precision casts, and shape-derived unit scale in the importer. It uses `nxrt_mobius::functional::rms_norm` for the standard node; Float64 retains an explicit Float64 decomposition rather than using the node's default Float32 stash.
+
+`aten.layer_norm.default` and `aten.native_layer_norm.default` share Mobius's standard `LayerNormalization` node contract. The importer keeps ownership of source axes, shape-derived unit scale, mixed-precision compute casts, and casts to FX-declared output dtypes. A live mean or reciprocal standard deviation requests both Float32 stash outputs before those output casts.
+
+Forward convolution resolves Torch defaults, symmetric padding, bias casts,
+and unbatched input handling in the importer, then uses
+`nxrt_mobius::functional::conv` to validate the batched geometry and emit
+standard ONNX `Conv`. `ConvTranspose` and its output padding remain separate.
+
+Eligible SDPA uses `nxrt_mobius::functional::sdpa`: independent rank-3 slices
+use one head each, and rank-4 inputs can use MHA, GQA, or MQA without repeating
+K/V. Torch keeps rectangular upper-left causality as an explicit `Trilu` mask
+and uses its existing math lowering when the source configuration cannot be
+represented by one ONNX Attention node. This includes explicit scales that
+are not finite and positive in the ONNX Float32 attribute.
 
 - **Core, Prims, SymOps, Factories, Embedding, Normalization, and Neural Network Ops:**
   - `symops` (`src/ops/symops.rs`): `torch.sym_*`, `aten.sym_size`, Python `operator.*`, `math.*`.
   - `prims` (`src/ops/prims.rs`): `prims.*` elementwise, reductions, casts, `broadcast_in_dim`, `reshape`, `transpose`, `var`, `iota`.
   - `factories` (`src/ops/factories.rs`): `arange`, `linspace`, `zeros`/`ones`/`empty`/`full` + `*_like` + `new_*`, `eye`, `scalar_tensor`, `one_hot` (native `OneHot` for valid Int64 class indices, with `ReduceMax` and `Add` only for inferred depth).
-  - `embedding` (`src/ops/embedding.rs`) preserves the index prefix in `embedding_renorm`. Norms reduce over the last dimension and `ScatterND` writes entire rows.
+  - `embedding` (`src/ops/embedding.rs`): `aten.embedding.default` resolves and coerces indices in the importer, keeping Int32 or Int64 unchanged, then calls `nxrt_mobius::functional::embedding`. `embedding_renorm` keeps its own norm and `ScatterND` lowering, which preserves the index prefix and writes entire rows.
   - Indexing in `core` and `embedding` keeps INT32 and INT64 indices. Mixed coordinate tuples widen to INT64. Leading integer indices for `index` and `index_put` share the same broadcast and stacking rules. Equal shapes need no index expansion. Mask indices follow separate `Compress` or `NonZero` rules.
   - `normalization` (`src/ops/normalization.rs`): `conv1d/2d/3d`, `conv_transpose1d/2d/3d`, `convolution`, `layer_norm`, `native_layer_norm`, `rms_norm`, `group_norm`, `native_group_norm`, `instance_norm`, `batch_norm`, `native_batch_norm`, `_native_batch_norm_legit*`.
-  - `nn` (`src/ops/nn.rs`): `linear`, `relu`/`relu6`/`gelu`/`silu`/`sigmoid`/`elu`/`celu`/`selu`/`leaky_relu`/`hardtanh`/`hardsigmoid`/`hardswish`/`mish`/`softplus`/`log_sigmoid`/`glu`/`prelu`, `softmax`/`log_softmax`, `dropout`, `avg_pool*`/`max_pool*`/`adaptive_avg_pool*`, `pad`/`constant_pad_nd`/`reflection_pad*`/`replication_pad*`, `scaled_dot_product_attention` -> opset 23+ `Attention` for 4-D non-dropout and math fallback for GQA/non-4-D/dropout, common losses.
+  - `nn` (`src/ops/nn.rs`): `linear`, `relu`/`relu6`/`gelu`/`silu`/`sigmoid`/`elu`/`celu`/`selu`/`leaky_relu`/`hardtanh`/`hardsigmoid`/`hardswish`/`mish`/`softplus`/`log_sigmoid`/`glu`/`prelu`, `softmax`/`log_softmax`, `dropout`, `avg_pool*`/`max_pool*`/`adaptive_avg_pool*`, `pad`/`constant_pad_nd`/`reflection_pad*`/`replication_pad*`, `scaled_dot_product_attention`, common losses.
   - `core` (`src/ops/core.rs`): arithmetic, math, comparisons, logical/bitwise, casting, views/reshapes/slices/indexing/scatter/copy (`slice_scatter`, `select_scatter`, `index_put`, `scatter*`), `matmul`/`mm`/`bmm`/`addmm`/`baddbmm`/`einsum`, reductions/`topk`/`sort`/`cumsum`/`cumprod`/`var`/`std`, `tril`/`triu` -> `Trilu`, and pre-decomposition ATen ops (`t`, `mv`, `addmm`, `rsub`, `contiguous`, `alias`, `detach`, `clone`, `to.dtype`).
 - **Control Flow, Sequences, Quantization, Vision, Recurrent, and Residual Ops:**
   - `hop` (`src/ops/hop.rs`): `higher_order.cond` -> ONNX `If` (with `Graph::set_subgraph`, lexical outer captures, and hoisted `model_functions`), `higher_order.while_loop` -> ONNX `Loop`, `higher_order.scan` (forward + reverse) -> native ONNX `Scan`, `higher_order.invoke_subgraph` (inlined), `higher_order.auto_functionalized` & `higher_order.auto_functionalized_v2` (explicit mutation registry + strict slice-view reconstruction).

@@ -20,11 +20,9 @@
 //!
 //! # f16/bf16 coverage
 //!
-//! `build_cpu_registry_with_descriptors()` (landed by Deckard) derives Float16 and BFloat16
-//! type-constraint metadata from the kernel registry and wires it through the cpu-plugin shim
-//! into `GetKernelRegistry`. ORT consults this registry to route half-precision nodes to our
-//! EP. `conformance_add_float16` and `conformance_add_bfloat16` verify end-to-end routing
-//! with exact bit-pattern assertions — both pass as of commit `577047a74`.
+//! `build_cpu_registry_with_descriptors()` supplies private Float16 and BFloat16
+//! constraints for region admission. `conformance_add_float16` and
+//! `conformance_add_bfloat16` verify the compiled route with exact bit patterns.
 //!
 //! # Environment
 //!
@@ -4076,9 +4074,8 @@ fn stress_register_run_unregister_cycles() {
 ///
 /// The CPU kernels in `crates/nxrt-ep-cpu` accept Float16 for Add.
 /// `build_cpu_registry_with_descriptors()` derives Float16 type-constraint
-/// metadata and the cpu-plugin shim wires it through `GetKernelRegistry`.
-/// ORT consults the kernel registry to route f16 nodes to our EP, and our
-/// kernel produces numerically correct output (exact f16 bit-pattern check).
+/// metadata used by `GetCapability`. The selected singleton runs through
+/// `Compile` and produces the exact f16 bit pattern.
 #[test]
 fn conformance_add_float16() {
     let _lock = lock_ort_ep();
@@ -4148,8 +4145,8 @@ fn conformance_add_float16() {
 /// BFloat16 Add through ORT: `Z = X + Y` with all-bf16 inputs and outputs.
 ///
 /// Same routing as `conformance_add_float16`: `build_cpu_registry_with_descriptors()`
-/// includes BFloat16 type-constraint metadata and the cpu-plugin shim wires it
-/// through `GetKernelRegistry`. Exact bf16 bit-pattern check confirms our kernel
+/// includes BFloat16 type-constraint metadata used by `GetCapability`.
+/// The exact bf16 bit-pattern check confirms the compiled kernel
 /// executes correctly.
 ///
 /// BFloat16 is the top 16 bits of a float32 mantissa: 1.0=0x3F80, 2.0=0x4000,
@@ -8661,20 +8658,8 @@ opset_import: [{{ version: 17 }}, {{ domain: "com.microsoft" version: 1 }}]
 /// ONNX Runtime's own copy of this library must not build the persistent SPMD
 /// decode pool.
 ///
-/// `CreateEpFactories` opts the process out because nothing in the plugin path
-/// ever enters an SPMD decode scope, and a pool that is built but never
-/// dispatched to is pure cost: resident workers competing with ORT's intra-op
-/// pool, plus a `MatMulNBits` weight pre-split into one MLAS shard per decode
-/// worker, which caps an unscoped decode GEMV at that worker count. Measured
-/// 0.376 ms -> 0.092 ms on int4 block-32 K=N=2048 M=1, against ORT's CPU EP at
-/// 0.097 ms.
-///
-/// The sibling unit test in `decode_pool_optout.rs` can only prove the library
-/// plumbing: a test binary links its *own* copy of `nxrt-ep-cpu`, whose
-/// pool statics are not the ones the `dlopen`ed cdylib uses. This test reads
-/// the answer back out of the library ORT actually loaded, after ORT has run a
-/// decode through it, so it fails if the `CreateEpFactories` call site is ever
-/// dropped.
+/// The test reads the worker state of the cdylib ORT actually loaded, after a
+/// decode through that library. Reading the probe must not create workers.
 #[test]
 fn the_plugin_ep_disables_the_decode_pool_in_ort() {
     let _lock = lock_ort_ep();
@@ -8718,8 +8703,7 @@ fn the_plugin_ep_disables_the_decode_pool_in_ort() {
     assert_eq!(
         unsafe { pool_built() },
         0,
-        "ONNX Runtime's copy of the plugin built the persistent SPMD decode \
-         pool it never dispatches to; CreateEpFactories must opt the process out"
+        "the foreign CPU decode must not build the persistent Native worker pool by default"
     );
 }
 

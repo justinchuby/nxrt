@@ -1828,7 +1828,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
 
         if draft.is_empty() {
             // No proposal: fall back to a single plain greedy step. Worst case
-            // is "no regression", never a slowdown (design §10).
+            // is "no regression", never a slowdown.
             let token =
                 self.select_target_token(&mut base_logits, state, prompt_tokens, options, chain)?;
             state.clock.resume_work();
@@ -2083,13 +2083,19 @@ impl<'a> NativeSpeculativeDriver<'a> {
         } else {
             options.temperature > 0.0 && chain.has_static_device_transforms()
         };
-        let can_restore_verified_prefix =
-            if matches!(self.execution.proposer, NativeProposer::GgufMtp(_)) {
-                self.session.gguf_mtp_target_is_admitted()?
-            } else {
+        let can_restore_verified_prefix = match self.execution.proposer {
+            NativeProposer::GgufMtp(_) => self.session.gguf_mtp_target_is_admitted()?,
+            NativeProposer::DFlash2(_)
+            | NativeProposer::Dmtp { .. }
+            | NativeProposer::GgufEagle3(_) => {
+                self.session.supports_dflash2_target()
+                    && self.session.batch_verification_is_admitted()?
+            }
+            _ => {
                 self.session.has_verify_trajectories()
                     && self.session.batch_verification_is_admitted()?
-            };
+            }
+        };
         Ok(can_restore_verified_prefix
             && sampling_ok
             && options.top_logprobs.is_none()
@@ -2138,8 +2144,9 @@ impl<'a> NativeSpeculativeDriver<'a> {
             .max_context
             .map(|limit| limit.saturating_sub(context_len))
             .unwrap_or(remaining_tokens);
-        let max_verify_draft =
-            (nxrt_mobius::gguf::MAX_VERIFY_TRAJECTORY_STEPS as usize).saturating_sub(1);
+        let max_verify_draft = (nxrt_mobius::models::hybrid_causal::MAX_VERIFY_TRAJECTORY_STEPS
+            as usize)
+            .saturating_sub(1);
         let hard_cap = self
             .execution
             .draft_width

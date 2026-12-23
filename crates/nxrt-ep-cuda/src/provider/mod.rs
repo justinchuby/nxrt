@@ -1,6 +1,5 @@
 //! The [`CudaExecutionProvider`]: a GPU execution provider backed by cudarc,
-//! dynamically loaded NVIDIA libraries, and NVRTC kernels. See
-//! `docs/execution/CUDA_COVERAGE.md` for current operator coverage.
+//! dynamically loaded NVIDIA libraries, and NVRTC kernels.
 //!
 //! # Memory & safety model
 //!
@@ -41,10 +40,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use nxrt_ep_api::{
-    BoundBufferOwnership, Cost, DeviceBuffer, DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken,
-    DevicePtr, EpConfig, EpError, ExecutionProvider, ExecutionProviderCapabilities,
-    ExpertWeightGroup, Fence, HostToDeviceCopier, Kernel, KernelFactory, KernelMatch, LazyWeight,
-    OpRegistry, PagedWeight, Result, SealedDeviceAllocation, WorkspaceAllocation, deny,
+    BoundBufferOwnership, Cost, DeviceBuffer, DeviceGraphExecutable, DeviceGraphOwner,
+    DeviceGraphSlot, DeviceGraphToken, DevicePtr, EpConfig, EpError, ExecutionProvider,
+    ExecutionProviderCapabilities, ExpertWeightGroup, Fence, HostToDeviceCopier, Kernel,
+    KernelFactory, KernelMatch, LazyWeight, OpRegistry, PagedWeight, Result,
+    SealedDeviceAllocation, WorkspaceAllocation, deny,
     executor_artifacts::ExecutorArtifactGeneration, executor_artifacts::ExecutorArtifactPending,
     executor_artifacts::ExecutorArtifactPolicy, executor_artifacts::ExecutorArtifactProviderId,
     executor_artifacts::ExecutorArtifactReadinessEpoch, executor_artifacts::ExecutorArtifactReport,
@@ -363,6 +363,7 @@ pub struct CudaExecutionProvider {
     registry: OpRegistry,
     conv_transpose_contract: ConvTransposeContract,
     native_einsum_dtype_extensions: bool,
+    pub(crate) fixed_pair_replay: Option<crate::fixed_pair_replay::Profile>,
     csa_metrics: Arc<CsaMetrics>,
     /// Device weight-offload policy resolved from the environment. When enabled,
     /// the EP advertises the `nxrt` weight-paging capability and pages lazy
@@ -406,7 +407,12 @@ pub struct CudaExecutionProvider {
     /// Set for plugin-constructed providers, whose hosts have no request-level
     /// latch read: each owned graph replay then runs inside its own validation
     /// generation and reports violations from the replay call itself.
-    owned_replay_validation: Option<Mutex<OwnedReplayValidation>>,
+    owned_replay_validation: Option<Arc<OwnedReplayValidator>>,
+}
+
+struct OwnedReplayValidator {
+    runtime: Arc<CudaRuntime>,
+    state: Mutex<OwnedReplayValidation>,
 }
 
 /// The plugin provider's validation owner, plus a generation whose readback
@@ -414,6 +420,42 @@ pub struct CudaExecutionProvider {
 struct OwnedReplayValidation {
     registration: nxrt_ep_api::DeviceValidationRegistration,
     unconsumed: Option<nxrt_ep_api::DeviceValidationToken>,
+}
+
+impl Drop for OwnedReplayValidator {
+    fn drop(&mut self) {
+        if let Ok(state) = self.state.get_mut()
+            && let Err(error) = self
+                .runtime
+                .unregister_device_validation_owner(&mut state.registration)
+        {
+            tracing::warn!(%error, "could not retire CUDA graph replay validation owner");
+        }
+    }
+}
+
+struct ValidatedGraphExecutable {
+    executable: Arc<dyn DeviceGraphExecutable>,
+    validator: Arc<OwnedReplayValidator>,
+    token: DeviceGraphToken,
+}
+
+impl DeviceGraphExecutable for ValidatedGraphExecutable {
+    fn is_live(&self) -> bool {
+        self.executable.is_live()
+    }
+
+    fn segment_count(&self) -> usize {
+        self.executable.segment_count()
+    }
+
+    fn replay_segment(&self, index: usize) -> Result<()> {
+        self.validator.replay(
+            self.token,
+            || Ok(self.executable.is_live()),
+            || self.executable.replay_segment(index),
+        )
+    }
 }
 
 struct RouteFinalizationAdmissionGuard<'a> {
@@ -882,6 +924,7 @@ impl CudaExecutionProvider {
             registry,
             conv_transpose_contract,
             native_einsum_dtype_extensions,
+            fixed_pair_replay: None,
             csa_metrics,
             offload_policy,
             residency,
@@ -1412,9 +1455,12 @@ impl CudaExecutionProvider {
     /// each owned graph replay validates its own generation before returning.
     fn require_synchronous_validation(&mut self) -> Result<()> {
         self.runtime.set_defer_eager_sync(false);
-        self.owned_replay_validation = Some(Mutex::new(OwnedReplayValidation {
-            registration: self.runtime.register_device_validation_owner()?,
-            unconsumed: None,
+        self.owned_replay_validation = Some(Arc::new(OwnedReplayValidator {
+            runtime: Arc::clone(&self.runtime),
+            state: Mutex::new(OwnedReplayValidation {
+                registration: self.runtime.register_device_validation_owner()?,
+                unconsumed: None,
+            }),
         }));
         Ok(())
     }
@@ -1423,19 +1469,37 @@ impl CudaExecutionProvider {
     /// latched violation fails this call rather than surfacing in no later
     /// read. The capture gate's synchronizing section spans the capture
     /// check, latch clear, replay and readback, so no capture can start in
-    /// between and record the clear. A caller that already owns the open
-    /// generation (a native executor) replays under it unchanged.
+    /// between and record the clear. The synchronous profile never borrows
+    /// a generation whose owner was not provided with the replay request.
     pub(crate) fn replay_owned_with_validation(
         &self,
         token: DeviceGraphToken,
         replay: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        let Some(validation) = self.owned_replay_validation.as_ref() else {
-            return replay();
-        };
-        let _section = nxrt_cuda_memory::capture_gate::synchronizing_section();
-        let mut state = validation.lock().map_err(|_| {
-            EpError::KernelFailed("cuda_ep: owned replay validation lock is poisoned".into())
+        match &self.owned_replay_validation {
+            Some(validator) => {
+                validator.replay(token, || self.runtime.has_owned_graph(token), replay)
+            }
+            None => replay(),
+        }
+    }
+}
+
+impl OwnedReplayValidator {
+    fn replay(
+        &self,
+        token: DeviceGraphToken,
+        is_live: impl FnOnce() -> Result<bool>,
+        replay: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        // The plugin calls this while holding its EP lock. Never wait for a
+        // recording thread that may need the same lock to finish capture.
+        let _section = nxrt_cuda_memory::capture_gate::try_synchronizing_outside_capture()
+            .ok_or_else(|| EpError::KernelFailed(
+                "cuda_ep: cannot replay an owned CUDA graph while capture is active or pending; retry after capture settles".into(),
+            ))?;
+        let mut state = self.state.lock().map_err(|_| {
+            EpError::KernelFailed("cuda_ep: owned replay validation lock is poisoned; recreate the provider before retrying".into())
         })?;
         if let Some(generation) = state.unconsumed {
             // A previous replay already returned its readback error; finish
@@ -1445,15 +1509,12 @@ impl CudaExecutionProvider {
                 .consume_device_validation(&state.registration, generation)?;
             state.unconsumed = None;
         }
-        if !self.runtime.device_validation_idle() {
-            return replay();
-        }
         if self.runtime.is_capturing()? {
             return Err(EpError::KernelFailed(
                 "cuda_ep: cannot replay an owned CUDA graph while the stream is capturing; end or abort the active capture first".into(),
             ));
         }
-        if !self.runtime.has_owned_graph(token)? {
+        if !is_live()? {
             return Err(EpError::KernelFailed(format!(
                 "cuda_ep: owned CUDA graph {token:?} is not installed; capture it before replaying"
             )));
@@ -1482,7 +1543,9 @@ impl CudaExecutionProvider {
             ))),
         }
     }
+}
 
+impl CudaExecutionProvider {
     /// Construct a stateless Native plugin with only authority-managed VMM.
     /// Environment-selected weight offload is not part of this profile.
     pub fn new_for_governed_plugin(
@@ -1604,7 +1667,7 @@ impl CudaExecutionProvider {
         use_factory(factory, &versioned)
     }
 
-    /// Borrow the shared CSA observability surface (§8). Every CSA kernel this
+    /// Borrow the shared CSA observability surface. Every CSA kernel this
     /// EP builds records per-layer attention mode, bytes avoided, cursor
     /// lengths, sink mass, and host/device byte counts here; speculative
     /// rollbacks accumulate via the checkpoint journal.

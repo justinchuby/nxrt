@@ -1,6 +1,5 @@
 //! `Add`: elementwise addition with numpy-style broadcasting, generic over the
-//! ONNX numeric dtypes via the shared [`crate::dtype`] mechanism (`docs/architecture/ORT2.md`
-//! §4.4).
+//! ONNX numeric dtypes via the shared [`crate::dtype`] mechanism.
 
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use nxrt_ep_ops::arithmetic::{ComputeDomain, broadcast_effective_strides};

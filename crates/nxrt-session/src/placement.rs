@@ -436,6 +436,8 @@ pub struct PartitionPlacementRecord {
     pub nodes: Vec<NodeId>,
     pub workload_class: WorkloadClass,
     pub estimated_compute_cost: Option<Cost>,
+    /// Cost of the incoming realizations first materialized by this
+    /// partition. Later consumers are not charged for reusing them.
     pub estimated_transfer_in_cost: Option<Cost>,
     pub weight_bytes: u64,
     pub activation_bytes: u64,
@@ -471,8 +473,8 @@ pub struct PlacementPlan {
     pub partitions: Vec<PartitionPlacementRecord>,
     /// Per-EP resource consumption and budget utilization summary.
     pub ep_summaries: Vec<EpResourceSummary>,
-    /// Sum of estimated partition + transfer times when every partition had a
-    /// calibrated estimate; `None` if any partition was uncalibrated.
+    /// Sum of partition and transfer estimates. `None` if any required cost
+    /// is unknown. A sum of lower bounds is also a lower bound.
     pub total_estimated_time: Option<Duration>,
     /// `true` if any partition or transfer estimate was an optimistic lower
     /// bound ([`Cost::is_lower_bound`]).
@@ -683,6 +685,54 @@ impl PlacementPlanner {
     pub fn with_control(mut self, control: PlacementControl) -> Self {
         self.control = control;
         self
+    }
+
+    /// Price a finalized cover using the work reported by its selected offers.
+    /// This does not select or repartition any work. An absent workload or
+    /// unknown transfer rate makes the total unknown; a known lower bound
+    /// must not decide placement.
+    pub fn estimate_lowered_cover(
+        &self,
+        graph: &Graph,
+        cover: &HeterogeneousPlan,
+    ) -> Result<Option<Cost>> {
+        let graph = cover.legalized_graph.as_deref().unwrap_or(graph);
+        let mut total = Some(Cost::zero());
+        for partition in &cover.partitions {
+            let candidate = self.candidates.iter().find(|candidate| candidate.ep == partition.ep && candidate.provider.device_id() == partition.device).ok_or_else(|| {
+                SessionError::Internal(format!(
+                    "no calibrated candidate matches EpId({}) on {:?}; replan against the current providers before pricing the cover",
+                    partition.ep.0, partition.device,
+                ))
+            })?;
+            let kernels = partition
+                .selected_source_offer(graph, &candidate.provider)?
+                .and_then(|offer| offer.lowered_work.as_deref());
+            let price = kernels.and_then(|kernels| {
+                PlacementCostModel::lowered_region_cost_with_profile(
+                    kernels,
+                    self.effective_device_profile(candidate),
+                    candidate.hardware_profile.effective_parallelism(),
+                    candidate.hardware_profile.dispatch_overhead,
+                )
+            });
+            total = total
+                .zip(price)
+                .and_then(|(total, cost)| total.checked_add(cost));
+        }
+        for transfer in &cover.transfers {
+            let value = graph.try_value(transfer.value).ok_or_else(|| {
+                SessionError::Internal(format!(
+                    "planned transfer value #{} is absent from the source graph; rebuild the placement cover before pricing it",
+                    transfer.value.0,
+                ))
+            })?;
+            let price = self.estimate_realized_copy(value, transfer.from, transfer.to);
+            total = total
+                .zip(price)
+                .and_then(|(total, cost)| total.checked_add(cost));
+        }
+        Ok(total)
     }
 
     /// Compute an explicit, inspectable [`PlacementPlan`] for `graph`.
@@ -1005,7 +1055,7 @@ impl PlacementPlanner {
             }
             let mut scored: Vec<ScoredCandidate<'_>> = Vec::with_capacity(eligible.len());
 
-            // Check whether every eligible candidate has a calibrated op cost.
+            // An unmeasured link or latency is not a free provider crossing.
             let mut all_calibrated = true;
             let mut raw_evals = Vec::with_capacity(eligible.len());
             for &(cand, cand_idx) in &eligible {
@@ -1016,7 +1066,7 @@ impl PlacementPlanner {
                     analysis,
                     &value_producer_ep,
                 );
-                if compute_cost.is_none() {
+                if compute_cost.is_none() || transfer_cost.is_none_or(|cost| cost.is_lower_bound) {
                     all_calibrated = false;
                 }
                 let ridge = analysis.structure.compute_dtype.and_then(|dt| {
@@ -1463,6 +1513,11 @@ impl PlacementPlanner {
         let mut total_time = Duration::ZERO;
         let mut all_partitions_timed = !heterogeneous.partitions.is_empty();
         let mut has_lower_bound = false;
+        let mut pending_transfers: HashMap<_, _> = heterogeneous
+            .transfers
+            .iter()
+            .map(|transfer| ((transfer.value, transfer.to_ep), transfer))
+            .collect();
 
         let mut ep_partition_counts: HashMap<EpId, usize> = HashMap::new();
         let mut ep_node_counts: HashMap<EpId, usize> = HashMap::new();
@@ -1563,34 +1618,21 @@ impl PlacementPlanner {
                 None
             };
 
-            // Sum inbound transfer estimates for values entering this partition.
+            // The first consumer pays for the shared device realization.
+            // The finalized transfer DAG retains it for later consumers.
             let mut xfer_time = Duration::ZERO;
             let mut xfer_bytes = 0u64;
             let mut xfer_known = true;
             let mut xfer_lb = false;
             let mut any_xfer = false;
-            for xfer in heterogeneous
-                .transfers
-                .iter()
-                .filter(|t| t.to_ep == part.ep && part.inputs.contains(&t.value))
-            {
+            for value in &part.inputs {
+                let Some(xfer) = pending_transfers.remove(&(*value, part.ep)) else {
+                    continue;
+                };
                 any_xfer = true;
-                let val = final_graph.value(xfer.value);
-                let elems = val
-                    .shape()
-                    .iter()
-                    .try_fold(1u64, |acc, d| {
-                        d.as_static().map(|n| acc.saturating_mul(n as u64))
-                    })
-                    .unwrap_or(1);
-                let bytes = tensor_storage_bytes(val.dtype(), elems);
-                if let Some(c) = self.estimate_transfer_between(
-                    bytes,
-                    xfer.from_ep,
-                    xfer.from,
-                    xfer.to_ep,
-                    xfer.to,
-                ) {
+                if let Some(c) =
+                    self.estimate_realized_copy(final_graph.value(xfer.value), xfer.from, xfer.to)
+                {
                     xfer_time += c.time;
                     xfer_bytes = xfer_bytes.saturating_add(c.memory_bytes);
                     xfer_lb |= c.is_lower_bound;
@@ -1610,6 +1652,7 @@ impl PlacementPlanner {
                 has_lower_bound |= cost.is_lower_bound;
                 Some(cost)
             } else {
+                all_partitions_timed = false;
                 None
             };
 
@@ -1638,6 +1681,13 @@ impl PlacementPlanner {
                 regime: dominant_regime,
                 rationale: partition_rationale.unwrap_or(PlacementRationale::PriorityFallback),
             });
+        }
+
+        if let Some(transfer) = pending_transfers.values().next() {
+            return Err(SessionError::Internal(format!(
+                "transfer of value #{} to EpId({}) has no consuming partition; rebuild the placement cover before estimating its cost",
+                transfer.value.0, transfer.to_ep.0,
+            )));
         }
 
         let ep_summaries = self
@@ -1698,8 +1748,12 @@ impl PlacementPlanner {
         let mut xfer_lb = false;
         let mut xfer_known = true;
         let mut any_xfer = false;
+        let mut seen_inputs = BTreeSet::new();
 
         for in_vid in graph.node(node_id).inputs().iter().flatten().copied() {
+            if !seen_inputs.insert(in_vid) {
+                continue;
+            }
             let Some(&src_ep) = value_producer_ep.get(&in_vid) else {
                 continue;
             };
@@ -1710,17 +1764,8 @@ impl PlacementPlanner {
                 continue;
             };
             any_xfer = true;
-            let val = graph.value(in_vid);
-            let elems = val
-                .shape()
-                .iter()
-                .try_fold(1u64, |acc, d| {
-                    d.as_static().map(|n| acc.saturating_mul(n as u64))
-                })
-                .unwrap_or(1);
-            let bytes = tensor_storage_bytes(val.dtype(), elems);
             if let Some(c) = self.estimate_transfer_between(
-                bytes,
+                graph.value(in_vid),
                 src_ep,
                 src_cand.provider.device_id(),
                 cand.ep,
@@ -1751,37 +1796,66 @@ impl PlacementPlanner {
 
     fn estimate_transfer_between(
         &self,
-        bytes: u64,
+        value: &nxrt_ir::Value,
         src_ep: EpId,
         src_device: DeviceId,
         dst_ep: EpId,
         dst_device: DeviceId,
     ) -> Option<Cost> {
-        if src_ep == dst_ep {
+        // Keep legacy per-node ranking unchanged until it can compare whole
+        // covers. Finalized plans price the copies they actually schedule.
+        if src_ep == dst_ep || DeviceKey::from(src_device) == DeviceKey::from(dst_device) {
             return Some(Cost::zero());
         }
-        let src_topo = self
-            .candidates
-            .iter()
-            .find(|c| c.ep == src_ep)
-            .map(|c| c.hardware_profile.memory_topology);
-        let dst_topo = self
-            .candidates
-            .iter()
-            .find(|c| c.ep == dst_ep)
-            .map(|c| c.hardware_profile.memory_topology);
-        // Zero-copy transfer when both EPs share UnifiedHost physical RAM.
-        if src_topo == Some(MemoryTopology::UnifiedHost)
-            && dst_topo == Some(MemoryTopology::UnifiedHost)
+        let topology = |ep| {
+            self.candidates
+                .iter()
+                .find(|candidate| candidate.ep == ep)
+                .map(|candidate| candidate.hardware_profile.memory_topology)
+        };
+        if topology(src_ep) == Some(MemoryTopology::UnifiedHost)
+            && topology(dst_ep) == Some(MemoryTopology::UnifiedHost)
         {
             return Some(Cost::zero());
         }
         self.cost_model.transfer_cost(
-            bytes,
+            Self::transfer_bytes(value)?,
             &DeviceKey::from(src_device),
             &DeviceKey::from(dst_device),
             HostMemoryKind::Pinned,
         )
+    }
+
+    fn estimate_realized_copy(
+        &self,
+        value: &nxrt_ir::Value,
+        src_device: DeviceId,
+        dst_device: DeviceId,
+    ) -> Option<Cost> {
+        let host = if src_device.is_host_accessible() && dst_device.is_host_accessible() {
+            HostMemoryKind::Pageable
+        } else {
+            HostMemoryKind::Pinned
+        };
+        let bytes = Self::transfer_bytes(value)?;
+        if bytes == 0 {
+            return Some(Cost::zero());
+        }
+        self.cost_model.copy_cost(
+            bytes,
+            &DeviceKey::from(src_device),
+            &DeviceKey::from(dst_device),
+            host,
+        )
+    }
+
+    fn transfer_bytes(value: &nxrt_ir::Value) -> Option<u64> {
+        let dtype = value.tensor_dtype().filter(|dtype| dtype.bit_size() != 0)?;
+        let elements = value
+            .tensor_shape()?
+            .iter()
+            .try_fold(1usize, |count, dim| count.checked_mul(dim.as_static()?))?;
+        u64::try_from(dtype.checked_storage_bytes(elements)?).ok()
     }
 }
 
@@ -1916,6 +1990,169 @@ mod tests {
         ));
         g.add_output(y);
         (g, n1, n2)
+    }
+
+    #[test]
+    fn finalized_legacy_plan_reports_uncalibrated_same_device_copy() {
+        let (graph, first_node, second_node) = make_two_matmul_graph(1, 4, 4);
+        let device = DeviceId::cpu();
+        let slots = [
+            ProviderPlacement {
+                ep: EpId(0),
+                provider: MockEp::new("first", device, &["MatMul"]),
+            },
+            ProviderPlacement {
+                ep: EpId(1),
+                provider: MockEp::new("second", device, &["MatMul"]),
+            },
+        ];
+        let mut profile = DeviceProfile::new("cpu");
+        profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+        let mut model = PlacementCostModel::new();
+        model.set_device_profile(DeviceKey::cpu(), profile);
+        let candidates = slots
+            .iter()
+            .map(|slot| {
+                EpCandidate::new(
+                    slot.ep,
+                    slot.provider.clone(),
+                    EpHardwareProfile::from_device_profile(DeviceProfile::new("cpu candidate")),
+                )
+            })
+            .collect::<Vec<_>>();
+        let control = PlacementControl::new()
+            .pin_region(RegionSelector::Nodes(BTreeSet::from([first_node])), EpId(0))
+            .pin_region(
+                RegionSelector::Nodes(BTreeSet::from([second_node])),
+                EpId(1),
+            );
+        let plan = PlacementPlanner::new(candidates)
+            .with_control(control)
+            .with_cost_model(model)
+            .plan(&graph, None, &OnnxLoadLimits::default())
+            .unwrap();
+        let cover = &plan.heterogeneous;
+        assert_eq!(cover.partitions.len(), 2);
+        assert_eq!(cover.transfers.len(), 1);
+        assert!(plan.partitions[1].estimated_transfer_in_cost.is_none());
+        assert!(plan.total_estimated_time.is_none());
+    }
+
+    #[test]
+    fn shared_inbound_transfer_is_charged_once_or_reported_as_unknown() {
+        for (symbolic, has_link) in [(false, true), (true, true), (false, false)] {
+            let (mut candidates, calibrated) = calibrated_accel_and_cpu();
+            let [accel, cpu] = candidates.as_mut_slice() else {
+                panic!("expected accelerator and CPU");
+            };
+            accel.provider = MockEp::new("accel", accel.provider.device_id(), &["Add", "Abs"]);
+            accel.hardware_profile.dynamic_shape_support = DynamicShapeSupport::Full;
+            cpu.provider = MockEp::new("cpu", cpu.provider.device_id(), &["Relu"]);
+            let accel_ep = accel.ep;
+
+            let mut graph = Graph::new();
+            graph.set_opset_import("", 21);
+            let shape = if symbolic {
+                vec![Dim::Symbolic(graph.intern_symbol("rows")), Dim::Static(64)]
+            } else {
+                static_shape([1, 64])
+            };
+            let x = graph.create_named_value("x", DataType::Float16, shape.clone());
+            let shared = graph.create_named_value("shared", DataType::Float16, shape.clone());
+            graph.add_input(x);
+            graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![shared]));
+            for (name, op, inputs) in [
+                ("sum", "Add", vec![Some(shared), Some(shared)]),
+                ("abs", "Abs", vec![Some(shared)]),
+            ] {
+                let out = graph.create_named_value(name, DataType::Float16, shape.clone());
+                graph.insert_node(Node::new(NodeId(0), op, inputs, vec![out]));
+                graph.add_output(out);
+            }
+            let model = if has_link {
+                calibrated
+            } else {
+                PlacementCostModel::new()
+            };
+            let plan = PlacementPlanner::new(candidates)
+                .with_cost_model(model)
+                .plan(&graph, None, &OnnxLoadLimits::default())
+                .unwrap();
+            assert_eq!(plan.heterogeneous.transfers.len(), 1);
+            assert!(
+                plan.partitions
+                    .iter()
+                    .all(|part| part.estimated_compute_cost.is_some())
+            );
+            let inbound: Vec<_> = plan
+                .partitions
+                .iter()
+                .filter(|part| part.ep == accel_ep)
+                .map(|part| part.estimated_transfer_in_cost)
+                .collect();
+            assert_eq!(inbound.len(), 2);
+            assert_eq!(inbound[1], Some(Cost::zero()));
+            if has_link && !symbolic {
+                assert_eq!(inbound[0].unwrap().memory_bytes, 128);
+                assert!(plan.total_estimated_time.is_some());
+            } else {
+                assert!(inbound[0].is_none());
+                assert!(plan.total_estimated_time.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn an_unmeasured_link_cannot_win_as_a_free_provider_crossing() {
+        let (mut candidates, calibrated) = calibrated_accel_and_cpu();
+        let [accel, cpu] = candidates.as_mut_slice() else {
+            panic!("expected accelerator and CPU");
+        };
+        accel.provider = MockEp::new("accel", accel.provider.device_id(), &["Add"]);
+        accel.hardware_profile.preferred_quantization.clear();
+        cpu.provider = MockEp::new("cpu", cpu.provider.device_id(), &["Relu", "Add"]);
+        cpu.hardware_profile.device_profile.memory_bandwidth =
+            MemoryBandwidth::from_samples([(1, 1.0e6)]);
+        let accel_ep = accel.ep;
+        let cpu_ep = cpu.ep;
+        let mut no_latency = PlacementCostModel::new();
+        no_latency.set_transfer_profile(
+            DeviceKey::from(cpu.provider.device_id()),
+            DeviceKey::from(accel.provider.device_id()),
+            TransferProfile {
+                pinned_bandwidth: Some(32.0e9),
+                ..TransferProfile::unknown()
+            },
+        );
+        candidates.swap(0, 1);
+
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 21);
+        let shape = static_shape([1, 65_536]);
+        let x = graph.create_named_value("x", DataType::Float16, shape.clone());
+        let relu = graph.create_named_value("relu", DataType::Float16, shape.clone());
+        let out = graph.create_named_value("out", DataType::Float16, shape);
+        graph.add_input(x);
+        graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![relu]));
+        let add = graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(relu), Some(relu)],
+            vec![out],
+        ));
+        graph.add_output(out);
+
+        for (model, expected) in [
+            (calibrated, accel_ep),
+            (PlacementCostModel::new(), cpu_ep),
+            (no_latency, cpu_ep),
+        ] {
+            let plan = PlacementPlanner::new(candidates.clone())
+                .with_cost_model(model)
+                .plan(&graph, None, &OnnxLoadLimits::default())
+                .unwrap();
+            assert_eq!(plan.heterogeneous.node_placement[&add], expected);
+        }
     }
 
     fn calibrated_accel_and_cpu() -> (Vec<EpCandidate>, PlacementCostModel) {

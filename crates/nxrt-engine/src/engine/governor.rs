@@ -11,42 +11,56 @@ pub(super) fn explicit_cuda_selection(
     config: &EngineConfig,
 ) -> anyhow::Result<Option<ExplicitCudaSelection>> {
     if let Some(crate::NativeDecodeDevice::Cuda { index }) = config.native_device {
-        anyhow::ensure!(
-            nxrt_runtime_config::runtime_config().cuda_graph != Some(true),
-            "explicit Native CUDA plugin decode does not support graph capture; disable capture or select another device"
-        );
-        anyhow::ensure!(
-            crate::config::resolve_native_decode_batch(config.native_decode_batch)? == 1,
-            "explicit Native CUDA plugin decode requires native_decode_batch=1; select a single sequence or another device"
-        );
-        anyhow::ensure!(
-            matches!(config.speculative_mode, SpeculativeMode::None)
-                && config.draft_model.is_none(),
-            "explicit Native CUDA plugin decode does not support speculative modes; disable speculation or select another device"
-        );
-        anyhow::ensure!(
-            !nxrt_ep_api::offload::DeviceOffloadPolicy::from_env().enabled
-                && crate::native_decode::configured_cuda_kv_max_len()?.is_none(),
-            "explicit Native CUDA plugin decode requires device-resident weights and authored state capacity; disable weight offload and clear the CUDA KV capacity override or select another device"
-        );
+        validate_configured_cuda_options(config)?;
         return ExplicitCudaSelection::discover(index.unwrap_or(0)).map(Some);
     }
     Ok(None)
 }
 
+pub(super) fn validate_configured_cuda_options(config: &EngineConfig) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        nxrt_runtime_config::runtime_config().cuda_graph != Some(true),
+        "explicit Native CUDA plugin decode does not support graph capture; disable capture or select another device"
+    );
+    anyhow::ensure!(
+        crate::config::resolve_native_decode_batch(config.native_decode_batch)? == 1,
+        "explicit Native CUDA plugin decode requires native_decode_batch=1; select a single sequence or another device"
+    );
+    anyhow::ensure!(
+        matches!(config.speculative_mode, SpeculativeMode::None) && config.draft_model.is_none(),
+        "explicit Native CUDA plugin decode does not support speculative modes; disable speculation or select another device"
+    );
+    anyhow::ensure!(
+        !nxrt_ep_api::offload::DeviceOffloadPolicy::from_env().enabled
+            && crate::native_decode::configured_cuda_kv_max_len()?.is_none(),
+        "explicit Native CUDA plugin decode requires device-resident weights and authored state capacity; disable weight offload and clear the CUDA KV capacity override or select another device"
+    );
+    Ok(())
+}
+
+#[derive(Clone)]
 pub(crate) struct ExplicitCudaSelection {
     ordinal: u32,
     library: std::path::PathBuf,
+    pinned_options: Option<nxrt_ep_api::abi::PluginSessionOptions>,
 }
 
 impl ExplicitCudaSelection {
+    pub(super) fn ordinal(&self) -> u32 {
+        self.ordinal
+    }
+
     pub(crate) fn discover(ordinal: u32) -> anyhow::Result<Self> {
         #[cfg(feature = "native-cuda")]
         {
             let library = nxrt_session::plugin_interop::cuda::discover_cuda_plugin_library().with_context(|| {
                 format!("explicit Native CUDA:{ordinal} requires the CUDA plugin; no fallback was performed")
             })?;
-            Ok(Self { ordinal, library })
+            Ok(Self {
+                ordinal,
+                library,
+                pinned_options: None,
+            })
         }
         #[cfg(not(feature = "native-cuda"))]
         {
@@ -54,6 +68,35 @@ impl ExplicitCudaSelection {
                 "explicit Native CUDA:{ordinal} requires a CUDA-enabled plugin and a build with `--features native-cuda`; rebuild and install the plugin or select CPU explicitly"
             )
         }
+    }
+
+    pub(super) fn pin_for_gguf(mut self) -> anyhow::Result<Self> {
+        self.library = self
+            .library
+            .canonicalize()
+            .context("resolve the exact configured CUDA image path before preparing GGUF")?;
+        let resident_weights = nxrt_ep_api::offload::DeviceOffloadPolicy {
+            dynamic_kv_weight_lending: false,
+            ..Default::default()
+        };
+        let pairs = nxrt_session::plugin_interop::cuda::cuda_plugin_pre_factory_pairs(
+            self.ordinal,
+            Some(resident_weights),
+        )?;
+        for (key, value) in &pairs {
+            if key == "cuda.wheel_search_paths" {
+                anyhow::ensure!(
+                    std::env::split_paths(value).all(|root| root.is_absolute()),
+                    "configured Native CUDA bare GGUF requires absolute CUDA wheel search roots; register absolute paths before preparing the source"
+                );
+            }
+        }
+        self.pinned_options = Some(nxrt_ep_api::abi::PluginSessionOptions::new(
+            pairs
+                .into_iter()
+                .map(|(key, value)| (format!("nxrt.pre_factory.{key}"), value)),
+        )?);
+        Ok(self)
     }
 
     pub(crate) fn spec(
@@ -65,11 +108,23 @@ impl ExplicitCudaSelection {
         let memory = GovernedDeviceMemory::new(self.ordinal, Arc::new(authority))?;
         // SAFETY: discovery selects the trusted first-party CUDA plugin image.
         unsafe {
-            nxrt_session::plugin_interop::cuda::configured_device_spec(
-                self.library,
-                memory,
-                geometry,
-            )
+            if let Some(options) = self.pinned_options {
+                crate::StrictDevicePluginSpec::new_configured(
+                    self.library,
+                    None,
+                    "cuda_ep",
+                    nxrt_ir::DeviceType::Cuda,
+                    options,
+                    memory,
+                    geometry,
+                )
+            } else {
+                nxrt_session::plugin_interop::cuda::configured_device_spec(
+                    self.library,
+                    memory,
+                    geometry,
+                )
+            }
         }
         .with_context(|| format!("configure the strict Native CUDA:{} plugin", self.ordinal))
     }
@@ -614,7 +669,7 @@ impl EngineResourceGovernor {
         // ONNX external-data blob), so the KV budget is derived from what is
         // actually left rather than from the whole ceiling.
         //
-        // TODO(RULES.md #2, §26.11.4): the remaining reservations still read
+        // TODO(RULES.md #2): the remaining reservations still read
         // zero — activations and runtime overhead need runtime instrumentation,
         // and device capacity needs a vendor-neutral EP-backed query to replace
         // the provisional constants below.
@@ -1021,7 +1076,7 @@ impl EngineResourceGovernor {
         if !self.allow_runtime_override {
             return Err(EngineGovernorError::RuntimeOverrideDisabled);
         }
-        // TODO(§26.11.2): execute the returned priority/offload/eviction order
+        // TODO: execute the returned priority/offload/eviction order
         // across live engine sessions when the outcome reports an overage.
         let outcome = self.inner.set_vram_limit(limit)?;
         let authority = self.memory.device_authority();
@@ -1556,6 +1611,61 @@ pub(crate) fn component_governor(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bare_gguf_explicit_cuda_factory_options_are_pinned() -> anyhow::Result<()> {
+        use super::*;
+        use nxrt_session::plugin_interop::cuda::set_cuda_plugin_search_paths;
+        const CHILD: &str = "NXRT_TEST_PINNED_GGUF_CUDA_FACTORY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "bare_gguf_explicit_cuda_factory_options_are_pinned",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            anyhow::ensure!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return Ok(());
+        }
+        let directory = tempfile::tempdir()?;
+        let approved = directory.path().join("original-wheel");
+        let superseded = directory.path().join("different-wheel");
+        let image = directory.path().join("first-party-plugin");
+        std::fs::write(
+            &image,
+            b"no dynamic loading is needed to inspect the factory spec",
+        )?;
+        set_cuda_plugin_search_paths([approved.clone()]);
+        let frozen = ExplicitCudaSelection {
+            ordinal: 3,
+            library: image.clone(),
+            pinned_options: None,
+        }
+        .pin_for_gguf()?;
+        set_cuda_plugin_search_paths([superseded]);
+        let spec = frozen.spec(
+            DeviceMemoryAuthority::new(DeviceCompatibilityDomain::Cuda(3), 64 << 20),
+            nxrt_ep_api::abi::PluginDeviceGeometry::Symbolic,
+        )?;
+        let options = spec.spec().options();
+        assert_eq!(spec.spec().library(), image.canonicalize()?);
+        let factory = options
+            .pre_factory_iter()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(factory.get("cuda.device_ordinal"), Some(&"3"));
+        let roots = factory
+            .get("cuda.wheel_search_paths")
+            .context("missing pinned roots")?;
+        assert_eq!(std::env::split_paths(roots).collect::<Vec<_>>(), [approved]);
+        Ok(())
+    }
+
     #[test]
     fn host_authority_initialization_errors_preserve_type_and_source() {
         #[derive(Debug, thiserror::Error)]

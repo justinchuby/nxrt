@@ -10,12 +10,12 @@ use nxrt_metadata::{
     DecisionInputPolicy, DecisionInstructions, DecisionLegend, DecisionOrder, DecisionScore,
     DecisionVariants, InferenceMetadata,
 };
-use nxrt_mobius::gguf::{
+use nxrt_mobius::models::decision::DecisionHeadSpec;
+use nxrt_model_io::{TokenizationOptions, Tokenizer};
+use onnx_gguf_importer::{
     ResolvedDecoder,
     decision::{DecisionGgufConfig, DecisionGgufType},
 };
-use nxrt_mobius::models::decision::DecisionHeadSpec;
-use nxrt_model_io::{TokenizationOptions, Tokenizer};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
 
@@ -412,15 +412,37 @@ pub(super) fn build_decision_workflow(
             }
         }
     });
-    let encoded_len = serde_json::to_vec(&document)
-        .context("serialize synthesized GGUF decision metadata")?
-        .len();
-    ensure!(
-        encoded_len <= metadata_bytes_limit.get(),
-        "synthesized GGUF decision metadata is {encoded_len} bytes, exceeding limit {metadata_bytes_limit}"
-    );
-    let metadata: InferenceMetadata = serde_json::from_value(document.clone())
+    let mut declaration: InferenceMetadata = serde_json::from_value(document)
         .context("parse synthesized GGUF decision InferenceMetadata")?;
+    let workflow = &mut declaration
+        .pipeline
+        .as_mut()
+        .context("decision declaration lost its workflow")?
+        .workflow;
+    let component = workflow
+        .components
+        .get_mut("decision")
+        .context("decision declaration lost its decision component")?;
+    component.ports.inputs.insert(
+        "input_ids".into(),
+        workflow.inputs["question.ids"].contract.clone(),
+    );
+    if let Some(input) = workflow.inputs.get("question.option_count") {
+        component
+            .ports
+            .inputs
+            .insert("option_count".into(), input.contract.clone());
+    }
+    component.ports.outputs.insert(
+        "probabilities".into(),
+        workflow.outputs["decision.probabilities"].contract.clone(),
+    );
+    let metadata = nxrt_mobius::assembly::finalize_metadata(
+        declaration,
+        [("decision", &built.graph)],
+        |_| false,
+    )?;
+    nxrt_mobius::metadata::check_json_size(&metadata, metadata_bytes_limit.get())?;
     ensure!(
         nxrt_metadata::decision::decision_contract(&metadata)
             .context("validate synthesized GGUF decision workflow contract")?
@@ -459,7 +481,7 @@ pub(super) fn build_decision_workflow(
     for digest in base_hash_inputs {
         crate::state_identity::part(&mut hash, digest);
     }
-    crate::state_identity::canonical(&mut hash, &document)?;
+    crate::state_identity::canonical(&mut hash, &serde_json::to_value(&metadata)?)?;
     let identity: [u8; 32] = hash.finalize().into();
 
     let workflow = PreparedWorkflow {
@@ -490,14 +512,14 @@ mod tests {
     mod qwen35_src {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../nxrt-mobius/tests/support/qwen35_fixture.rs"
+            "/../onnx-gguf-importer/tests/support/qwen35_fixture.rs"
         ));
     }
 
     mod test_wire {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../nxrt-mobius/tests/support/build_gguf_lora.rs"
+            "/../onnx-gguf-importer/tests/support/build_gguf_lora.rs"
         ));
     }
 

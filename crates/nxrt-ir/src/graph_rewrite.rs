@@ -29,6 +29,30 @@ pub enum OptimizerError {
     /// A fusion could not be applied safely (e.g. malformed match).
     #[error("fusion '{0}' could not be applied")]
     Fusion(String),
+
+    /// An execution candidate lacks coverage. This is not a failed rewrite or compile.
+    #[error("provider '{provider}' declined the graph: {reason}")]
+    ProviderDeclined { provider: String, reason: String },
+
+    /// A provider operation failed. Placement must surface the error rather
+    /// than treating it as missing coverage.
+    #[error("provider '{provider}' failed while {operation}: {source}")]
+    ProviderOperationFailed {
+        provider: String,
+        operation: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
+    /// A provider could not establish a rewrite it needs to execute the graph.
+    /// This is independent of the caller's limits on optional rewrites.
+    #[error(
+        "provider '{provider}' requires {requirement}, but preparing the graph failed: {source}"
+    )]
+    RequiredRewrite {
+        provider: String,
+        requirement: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
 
 impl From<Vec<GraphError>> for OptimizerError {
@@ -59,6 +83,7 @@ enum RewriteLimit {
     Unrestricted,
     PreserveOpsets,
     FoldingOnly,
+    RequiredOnly,
 }
 
 /// Shared, read-only context threaded through every pass.
@@ -143,12 +168,27 @@ impl PassContext {
     /// This also pins versions regardless of the order of caller constraints.
     #[must_use]
     pub fn with_folding_only(mut self) -> Self {
-        self.limit = RewriteLimit::FoldingOnly;
+        if self.limit != RewriteLimit::RequiredOnly {
+            self.limit = RewriteLimit::FoldingOnly;
+        }
         self
     }
 
     pub fn folding_only(&self) -> bool {
         self.limit == RewriteLimit::FoldingOnly
+    }
+
+    /// Forbid every optional rewrite, including folding and version changes.
+    /// A provider still applies the rewrites it needs to execute the graph.
+    /// This also pins versions regardless of the order of caller constraints.
+    #[must_use]
+    pub fn with_required_only(mut self) -> Self {
+        self.limit = RewriteLimit::RequiredOnly;
+        self
+    }
+
+    pub fn required_only(&self) -> bool {
+        self.limit == RewriteLimit::RequiredOnly
     }
 
     /// Attach the resolver that exposes inline or externally mapped initializer
@@ -183,6 +223,23 @@ pub struct ClosedReplacement {
     pub replacement: Node,
 }
 
+/// Exact source and replacement operands for consuming a canonical packed call
+/// in a strict Device rewrite. The adapter verifies the source declaration and
+/// initializer binding independently; this declaration is not authorization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedRewriteMember {
+    pub node: NodeId,
+    pub function: crate::ModelFunctionKey,
+    pub operands: [crate::ValueId; 2],
+    pub result: crate::ValueId,
+    pub replacement_weight_input: usize,
+}
+
+pub struct DeviceClosedReplacement {
+    pub region: ClosedReplacement,
+    pub packed_members: Vec<PackedRewriteMember>,
+}
+
 /// Advisory predicate for optional fusions. Given the unmodified graph, a
 /// source node and the proposed replacement, return true to keep the source
 /// available for later optimization. The replacement has no graph ID yet.
@@ -203,6 +260,25 @@ pub trait OptimizationPass: Send + Sync {
     /// Regions this pass can recognize before capability partitioning.
     fn closed_replacements(&self, _: &Graph) -> Result<Vec<ClosedReplacement>> {
         Ok(Vec::new())
+    }
+
+    /// Strict Device proposals may additionally declare exactly which verified
+    /// packed calls they consume. Ordinary proposals declare none.
+    fn closed_device_replacements(&self, graph: &Graph) -> Result<Vec<DeviceClosedReplacement>> {
+        Ok(self
+            .closed_replacements(graph)?
+            .into_iter()
+            .map(|region| DeviceClosedReplacement {
+                region,
+                packed_members: Vec::new(),
+            })
+            .collect())
+    }
+
+    /// Request existing, trusted Reshape shape operands for closed-region
+    /// recognition. This evidence does not authorize removal or storage binding.
+    fn uses_owned_reshape_facts(&self) -> bool {
+        false
     }
 
     /// Invariants that must hold after this pass. The default requires the

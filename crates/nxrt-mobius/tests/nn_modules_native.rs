@@ -1,10 +1,16 @@
 //! Public nn modules: real SafeTensors binding and CPU Native execution.
 //! Source-only candidate: execution must be positively discovered by its runner.
-use nxrt_ir::{DataType, Graph};
-use nxrt_loader::KeyedWeightFile;
+#[path = "support/stateless_linear.rs"]
+mod stateless_linear;
+
+use nxrt_ep_api::ExecutionProvider;
+use nxrt_ep_cpu::CpuExecutionProvider;
+use nxrt_ir::{DataType, Graph, WeightRef, static_shape};
+use nxrt_loader::{KeyedWeightFile, OnnxLoadLimits, WeightStore, bind_graph_keyed_weights};
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module, Parameter, Value},
     component::TensorBinding,
+    functional::{WeightOrientation, linear},
     nn::{Activation, GatedMlp, LayerNorm, Linear, Mlp, RmsNorm},
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
@@ -329,6 +335,241 @@ fn run(dtype: DataType) {
     assert_execution(&mut sibling, &fixture); // actual last session owner remains
 }
 #[test]
+fn linear_opset29_keeps_original_external_parameters_and_native_results() {
+    let input = Tensor::from_f32(&[2, 3], &stateless_linear::INPUT).unwrap();
+    for with_bias in [false, true] {
+        let graph = stateless_linear::graph(with_bias);
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(graph.model_metadata_props.is_empty());
+        assert_eq!(graph.nodes().len(), 1 + usize::from(with_bias));
+        assert_eq!(graph.initializers().len(), 1 + usize::from(with_bias));
+        let &[x] = graph.inputs() else {
+            panic!("expected only x")
+        };
+        let &[y] = graph.outputs() else {
+            panic!("expected only out")
+        };
+        assert_eq!(graph.value(x).name.as_deref(), Some("x"));
+        assert_eq!(graph.value(y).name.as_deref(), Some("out"));
+        let last = graph.node(graph.value(y).producer().unwrap());
+        let gemm = if with_bias {
+            assert_eq!(last.op_type, "Add");
+            assert!(last.is_default_domain());
+            let &[Some(projected), Some(bias)] = last.inputs() else {
+                panic!("expected Add of the projection and bias");
+            };
+            assert_eq!(graph.value(bias).name.as_deref(), Some("bias"));
+            assert!(matches!(
+                graph.initializer(bias),
+                Some(WeightRef::Unresolved { .. })
+            ));
+            graph.node(graph.value(projected).producer().unwrap())
+        } else {
+            last
+        };
+        assert_eq!(graph.effective_opset(gemm), Some(29));
+        assert_eq!(nxrt_ir::gemm::projection_trans_b(&graph, gemm), Some(true));
+        let &[Some(a), Some(weight)] = gemm.inputs() else {
+            panic!("expected Gemm with only activation and weight");
+        };
+        assert_eq!(a, x);
+        let cpu = CpuExecutionProvider::new().unwrap();
+        let claim = cpu.supports_op(
+            gemm,
+            29,
+            &[static_shape([2, 3]), static_shape([4, 3])],
+            &[DataType::Float32; 2],
+            &[],
+        );
+        assert!(claim.is_supported(), "{claim:?}");
+        assert_eq!(graph.value(weight).name.as_deref(), Some("weight"));
+        assert!(matches!(
+            graph.initializer(weight),
+            Some(WeightRef::Unresolved { .. })
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("linear.safetensors");
+        std::fs::write(&path, stateless_linear::safetensors(with_bias)).unwrap();
+        let (graph, store) = bind_graph_keyed_weights(
+            graph,
+            &[KeyedWeightFile::safetensors(&path)],
+            None,
+            &OnnxLoadLimits::default(),
+        )
+        .unwrap();
+        for (name, shape, values) in stateless_linear::parameters(with_bias) {
+            let entry = store.named_initializer(name).unwrap();
+            let weight = entry.weight();
+            let expected: Vec<_> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+            assert_eq!((weight.dtype(), weight.dims()), (DataType::Float32, shape));
+            assert_eq!(entry.bytes(), Some(expected.as_slice()));
+            assert!(store.external_mmap_provenance(weight).is_some());
+        }
+        for optimization in ["none", "all"] {
+            let mut session = InferenceSession::builder()
+                .model_graph(graph.clone(), Arc::clone(&store))
+                .device(DevicePreference::Cpu)
+                .option("optimization", optimization)
+                .build()
+                .unwrap();
+            let outputs = session.run(&[("x", &input)]).unwrap();
+            let [output] = outputs.as_slice() else {
+                panic!("expected only out")
+            };
+            assert_eq!(output.shape, [2, 4]);
+            assert_eq!(output.dtype, DataType::Float32);
+            assert_eq!(output.to_vec_f32(), stateless_linear::expected(with_bias));
+        }
+    }
+}
+
+#[test]
+fn functional_linear_preserves_orientation_and_symbolic_projection_shape() {
+    use WeightOrientation::{InputOutput, OutputInput};
+
+    for (prefix, orientation, dims, weight, expected_row) in [
+        (
+            &[][..],
+            InputOutput,
+            [2, 3],
+            &[1., 2., 3., 4., 5., 6.][..],
+            [9., 12., 15.],
+        ),
+        (
+            &[2][..],
+            InputOutput,
+            [3, 3],
+            &[1., 2., 3., 4., 5., 6., 7., 8., 9.][..],
+            [30., 36., 42.],
+        ),
+        (
+            &[2, 1][..],
+            OutputInput,
+            [3, 3],
+            &[1., 2., 3., 4., 5., 6., 7., 8., 9.][..],
+            [14., 32., 50.],
+        ),
+    ] {
+        let mut builder = GraphBuilder::new(Limits {
+            max_nodes: 4,
+            max_inline_bytes: 0,
+        });
+        let k = builder.symbol("features").unwrap();
+        let n = builder.symbol("outputs").unwrap();
+        let prefix_symbols: Vec<_> = (0..prefix.len())
+            .map(|axis| builder.symbol(&format!("batch_{axis}")).unwrap())
+            .collect();
+        let mut input_shape = prefix_symbols.clone();
+        input_shape.push(k);
+        let mut output_shape = prefix_symbols;
+        output_shape.push(n);
+        let x = builder.input("x", DataType::Float32, input_shape).unwrap();
+        let w = builder
+            .input(
+                "w",
+                DataType::Float32,
+                match orientation {
+                    InputOutput => vec![k, n],
+                    OutputInput => vec![n, k],
+                },
+            )
+            .unwrap();
+        let y = linear(&mut builder.ops(), &x, &w, None, orientation).unwrap();
+        builder.output("y", &y).unwrap();
+        let graph = builder.finish().unwrap();
+        let &[xid, wid] = graph.inputs() else {
+            panic!("expected runtime x and w")
+        };
+        assert!(graph.initializers().is_empty());
+        assert_eq!(graph.nodes().len(), 1);
+        let y = graph.value(graph.outputs()[0]);
+        assert_eq!(y.shape(), output_shape);
+        let gemm = graph.node(y.producer().unwrap());
+        assert_eq!(gemm.inputs(), [Some(xid), Some(wid)]);
+        assert_eq!(
+            nxrt_ir::gemm::projection_trans_b(&graph, gemm),
+            Some(orientation == OutputInput)
+        );
+
+        let k = dims[usize::from(orientation == OutputInput)];
+        let rows: usize = prefix.iter().product();
+        let mut x_dims = prefix.to_vec();
+        x_dims.push(k);
+        let activation: Vec<_> = (1..=k).map(|n| n as f32).collect();
+        let x = Tensor::from_f32(&x_dims, &activation.repeat(rows)).unwrap();
+        let w = Tensor::from_f32(&dims, weight).unwrap();
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(WeightStore::new()))
+            .device(DevicePreference::Cpu)
+            .option("optimization", "all")
+            .build()
+            .unwrap();
+        let result = session.run(&[("x", &x), ("w", &w)]).unwrap();
+        assert_eq!(result[0].to_vec_f32(), expected_row.repeat(rows));
+    }
+}
+
+#[test]
+fn functional_linear_rejects_non_equivalent_geometry_and_foreign_values() {
+    use WeightOrientation::OutputInput;
+
+    let mut builder = GraphBuilder::new(Limits {
+        max_nodes: 4,
+        max_inline_bytes: 0,
+    });
+    let n = builder.symbol("outputs").unwrap();
+    let x = builder
+        .input("x", DataType::Float32, static_shape([2, 3]))
+        .unwrap();
+    let scalar = builder.input("scalar", DataType::Float32, vec![]).unwrap();
+    let vector = builder
+        .input("vector", DataType::Float32, static_shape([3]))
+        .unwrap();
+    let wrong_k = builder
+        .input("wrong_k", DataType::Float32, static_shape([4, 2]))
+        .unwrap();
+    let w = builder
+        .input("w", DataType::Float32, vec![n, 3.into()])
+        .unwrap();
+    let expanding = builder
+        .input("expanding", DataType::Float32, static_shape([4]))
+        .unwrap();
+    let wrong_dtype = builder.input("half", DataType::Float16, vec![n]).unwrap();
+    let mut foreign = GraphBuilder::new(Limits {
+        max_nodes: 4,
+        max_inline_bytes: 0,
+    });
+    let foreign = foreign
+        .input("foreign", DataType::Float32, static_shape([2, 3]))
+        .unwrap();
+    for (input, weight, bias, message) in [
+        (&scalar, &w, None, "rank at least 1"),
+        (&x, &vector, None, "rank 2"),
+        (&x, &wrong_k, None, "contraction"),
+        (&x, &w, Some(&expanding), "without expanding"),
+        (&x, &w, Some(&wrong_dtype), "bias compute type"),
+        (&foreign, &w, None, "belongs to a different graph"),
+    ] {
+        let error = linear(&mut builder.ops(), input, weight, bias, OutputInput).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+
+    let bias = builder.input("bias", DataType::Float32, vec![n]).unwrap();
+    let y = linear(&mut builder.ops(), &x, &w, Some(&bias), OutputInput).unwrap();
+    builder.output("y", &y).unwrap();
+    let graph = builder.finish().unwrap();
+    assert_eq!(
+        graph.nodes().len(),
+        2,
+        "rejected operands must not emit nodes"
+    );
+    let y = graph.value(graph.outputs()[0]);
+    assert_eq!(y.shape(), [2.into(), n]);
+    assert_eq!(graph.node(y.producer().unwrap()).op_type, "Add");
+}
+
+#[test]
 fn modules_f32_reuse_nonresidual_geometry_and_full_scalar_outputs() {
     run(DataType::Float32);
 }
@@ -428,7 +669,7 @@ fn unpacked_parameter_geometry_refuses_before_registration_then_native_retry() {
         .input("input", DataType::Float32, vec![2.into(), 2.into()])
         .unwrap();
     let mut bad = fixture.parameter("up").binding().clone();
-    bad.logical_shape = vec![2, 3]; // Source is [3,2], not a decoded packed matrix.
+    bad.logical_shape = vec![2, 4]; // A row-major view must retain all six original elements.
     let bad = Parameter::new(bad);
     let error = task.ops().parameter(&bad).unwrap_err();
     assert!(

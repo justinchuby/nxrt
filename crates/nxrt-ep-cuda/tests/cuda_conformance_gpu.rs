@@ -46,8 +46,6 @@
 //! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-ep-cuda --features cuda,gpu-tests \
 //!     --test cuda_conformance_gpu
 //! ```
-//!
-//! See `docs/execution/CUDA_COVERAGE.md` ("Conformance profile & GPU parity sweep").
 
 mod common;
 

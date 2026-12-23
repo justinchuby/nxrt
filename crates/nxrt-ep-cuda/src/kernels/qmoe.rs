@@ -2334,8 +2334,8 @@ impl QMoEKernel {
         // routes into the *current window* (union bitmap + saturating count).
         // There is deliberately **no reset/epoch launch here** — the window and
         // its epoch are advanced only by an explicit
-        // `reset_route_telemetry_boundary` at a coarse safe boundary (design
-        // §2.3/§3), so every eager call and captured replay accumulates rather
+        // `reset_route_telemetry_boundary` at a coarse safe boundary, so every
+        // eager call and captured replay accumulates rather
         // than resetting per call. When disarmed — or armed for a different
         // capacity — the pointers are null and the route kernel is
         // byte-identical; a capacity mismatch leaves telemetry inert for this

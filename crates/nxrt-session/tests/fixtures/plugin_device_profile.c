@@ -1,4 +1,5 @@
 #include "onnxruntime_c_api.h"
+#include "../../../nxrt-ep-api/include/nxrt_resources.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -13,6 +14,7 @@ size_t fixture_staged_compute_calls(void) { return staged_compute_calls; }
 static size_t resident_calls;
 static size_t resident_uploads, resident_readbacks;
 static size_t stream_creations;
+static size_t retained_allocations;
 
 size_t fixture_device_stream_creations(void) { return stream_creations; }
 
@@ -32,9 +34,11 @@ static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
     *pending += 1;
     return NULL;
 }
-static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10; }
+static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11; }
 static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *device,
                                 const OrtKeyValuePairs *options, OrtSyncStreamImpl **out) {
+    if (mode == 11 && retained_allocations)
+        return api->CreateStatus(ORT_FAIL, "previous retained fixture still owns Device buffers");
     struct ResidentStream *stream = calloc(1, sizeof(*stream));
     if (!stream)
         return api->CreateStatus(ORT_FAIL, "fixture could not allocate stream");
@@ -47,17 +51,47 @@ static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *de
     return NULL;
 }
 
+static char claimed_model_path[4096];
+static unsigned batch_compiles, batch_releases, live_batch_infos, invalid_batch_release;
+static OrtNodeComputeInfo *staged_infos[2];
+static char first_fused_name[80];
+
+static OrtStatus *check_model_path(const OrtGraph *graph, int allow_first_claim) {
+    const ORTCHAR_T *path = NULL;
+    CHECK(api->Graph_GetModelPath(graph, &path));
+    if (!path || path[0] != '/' || strlen(path) >= sizeof(claimed_model_path))
+        return api->CreateStatus(ORT_FAIL, "fixture expected an absolute model path");
+    if (!claimed_model_path[0] && allow_first_claim)
+        memcpy(claimed_model_path, path, strlen(path) + 1);
+    if (strcmp(claimed_model_path, path))
+        return api->CreateStatus(ORT_FAIL, "selected model path changed since discovery");
+    return NULL;
+}
+
 static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupportInfo *support) {
+    if (mode == 16)
+        return api->CreateStatus(ORT_FAIL, "fixture without a release callback must not reach GetCapability");
     const OrtNode *nodes[4];
     size_t count;
     OrtStatus *status = api->Graph_GetNumNodes(graph, &count);
     if (status)
         return status;
-    if (count != (mode == 10 ? 4 : 2))
+    if (mode == 17 ? count > 4 : count != (mode == 10 ? 4 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture received the wrong graph node count");
+    if (mode == 13)
+        CHECK(check_model_path(graph, 1));
     status = api->Graph_GetNodes(graph, nodes, count);
     if (status)
         return status;
+    if (mode == 17) {
+        for (size_t i = 0; i < count; ++i) {
+            const char *op = NULL;
+            CHECK(api->Node_GetOperatorType(nodes[i], &op));
+            if (!strcmp(op, "Add"))
+                return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, &nodes[i], 1, NULL);
+        }
+        return NULL;
+    }
     if (mode == 6) {
         const char *op = NULL;
         CHECK(api->Node_GetOperatorType(nodes[0], &op));
@@ -76,6 +110,60 @@ static OrtStatus *create_state(OrtNodeComputeInfo *info, OrtNodeComputeContext *
 }
 
 static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContext *context) {
+    if (mode == 17) {
+        const OrtValue *input;
+        const void *a, *b;
+        OrtValue *output;
+        void *sum;
+        const int64_t shape[] = {2};
+        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->GetTensorData(input, &a));
+        CHECK(api->KernelContext_GetInput(context, 1, &input));
+        CHECK(api->GetTensorData(input, &b));
+        CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
+        CHECK(api->GetTensorMutableData(output, &sum));
+        for (size_t i = 0; i < 2; ++i)
+            ((float *)sum)[i] = ((const float *)a)[i] + ((const float *)b)[i];
+        return NULL;
+    }
+    if (mode == 11) {
+        const OrtValue *input;
+        const void *token, *past;
+        OrtValue *output;
+        void *logits, *present, *scratch;
+        const OrtMemoryInfo *memory_info;
+        const void *capability;
+        NxrtDeviceReplaySubmission submission;
+        size_t bytes;
+        CHECK(api->GetExecutionProviderApi("nxrt.device_submission", 2, &capability));
+        CHECK(((const NxrtDeviceReplayApi *)capability)->active_slot(context, &submission));
+        if (!submission.stream || submission.plan != (uintptr_t)info)
+            return api->CreateStatus(ORT_FAIL, "fixture requires the exact retained replay slot");
+        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->GetTensorData(input, &token));
+        CHECK(api->KernelContext_GetInput(context, 1, &input));
+        CHECK(api->GetTensorData(input, &past));
+        CHECK(api->GetTensorSizeInBytes(input, &bytes));
+        int64_t id = *(const int64_t *)token;
+        if (id == 7 && bytes)
+            return api->CreateStatus(ORT_FAIL, "fresh retained fixture inherited another prefix");
+        const int64_t logits_shape[] = {1, 1};
+        const int64_t state_shape[] = {1, (int64_t)(bytes / sizeof(float)) + 1};
+        CHECK(api->KernelContext_GetOutput(context, 0, logits_shape, 2, &output));
+        CHECK(api->GetTensorMutableData(output, &logits));
+        CHECK(api->GetTensorMemoryInfo(output, &memory_info));
+        CHECK(api->GetExecutionProviderApi("nxrt.device_submission", 3, &capability));
+        CHECK(((const NxrtDeviceReplayScratchApi *)capability)->allocate(
+            context, memory_info, 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, sizeof(id), &scratch));
+        *(int64_t *)scratch = id;
+        CHECK(api->KernelContext_GetOutput(context, 1, state_shape, 2, &output));
+        CHECK(api->GetTensorMutableData(output, &present));
+        memcpy(present, past, bytes);
+        ((float *)present)[bytes / sizeof(float)] = (float)id;
+        *(float *)logits = (float)id;
+        ((struct ResidentStream *)submission.stream)->pending = id == 14 ? NULL : logits;
+        return NULL;
+    }
     if (mode == 10) {
         const OrtValue *input;
         const void *token, *past;
@@ -297,16 +385,55 @@ static OrtNodeComputeInfo info = {
     .ReleaseState = release_state,
 };
 
+uint8_t nxrt_query_retained_device_v3(const OrtNodeComputeInfo *actual,
+                                     const NxrtDeviceReplayStatePair *pairs,
+                                     size_t pair_count, NxrtDeviceReplayScratchSpec *scratch,
+                                     size_t *count, NxrtDeviceReplayIndexSeal *seal) {
+    if (mode != 11 || actual != &info || pair_count != 1 || pairs[0].past != 1 ||
+        pairs[0].present != 1 || !*count)
+        return 0;
+    scratch[0] = (NxrtDeviceReplayScratchSpec){0, 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, 0};
+    *count = 1;
+    *seal = (NxrtDeviceReplayIndexSeal){0};
+    return 1;
+}
+
 static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fused,
                           size_t count, OrtNodeComputeInfo **infos, OrtNode **contexts) {
+    if (mode == 12)
+        return api->CreateStatus(ORT_FAIL, "claim-only fixture must not run Compile during discovery");
+    if (mode == 16)
+        return api->CreateStatus(ORT_FAIL, "fixture without a release callback must not reach Compile");
     size_t nodes;
     if (count != 1)
         return api->CreateStatus(ORT_FAIL, "fixture expected one compiled region");
     OrtStatus *status = api->Graph_GetNumNodes(graphs[0], &nodes);
     if (status)
         return status;
-    if (nodes != (mode == 10 ? 4 : mode == 6 ? 1 : 2))
+    if (nodes != (mode == 10 ? 4 : (mode == 6 || mode == 17) ? 1 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture compiled region had the wrong node count");
+    if (mode == 13)
+        CHECK(check_model_path(graphs[0], 0));
+    if (mode == 14 || mode == 15) {
+        const char *name = NULL;
+        CHECK(api->Node_GetName(fused[0], &name));
+        if (!name || !*name || strlen(name) >= sizeof(first_fused_name) || batch_compiles >= 2)
+            return api->CreateStatus(ORT_FAIL, "unexpected fused name or batch width");
+        if (!batch_compiles)
+            memcpy(first_fused_name, name, strlen(name) + 1);
+        else if (!strcmp(first_fused_name, name))
+            return api->CreateStatus(ORT_FAIL, "fused names collided across Compile calls");
+        OrtNodeComputeInfo *staged = malloc(sizeof(info));
+        if (!staged)
+            return api->CreateStatus(ORT_FAIL, "fixture could not allocate a staged ComputeInfo");
+        *staged = info;
+        infos[0] = staged;
+        staged_infos[batch_compiles++] = staged;
+        ++live_batch_infos;
+        if (mode == 14 && batch_compiles == 2)
+            return api->CreateStatus(ORT_FAIL, "injected second region Compile failure");
+        return NULL;
+    }
     if (mode == 3 || mode == 6) {
         size_t n;
         const OrtValueInfo *inputs[2], *output;
@@ -351,10 +478,22 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
     return NULL;
 }
 
-static void release_infos(OrtEp *ep, OrtNodeComputeInfo **infos, size_t count) {}
+static void release_infos(OrtEp *ep, OrtNodeComputeInfo **infos, size_t count) {
+    if (mode == 14 || mode == 15) {
+        if (count != 1 || batch_releases >= batch_compiles ||
+            infos[0] != staged_infos[batch_compiles - batch_releases - 1])
+            ++invalid_batch_release;
+        for (size_t i = 0; i < count; ++i) {
+            free(infos[i]);
+            --live_batch_infos;
+            ++batch_releases;
+        }
+    }
+}
 
 static int32_t semantic(const OrtNodeComputeInfo *actual, uint32_t *kind, char *error, size_t len) {
-    if (actual != &info)
+    if (actual != &info && !((mode == 14 || mode == 15) &&
+        (actual == staged_infos[0] || actual == staged_infos[1])))
         return 1;
     *kind = 1;
     return 0;
@@ -398,6 +537,10 @@ static OrtStatus *discover(OrtEpFactory *factory, const OrtHardwareDevice *const
     return status;
 }
 
+static OrtStatus *unexpected_default_memory_device(const OrtEp *ep, const OrtMemoryDevice **device) {
+    return api->CreateStatus(ORT_FAIL, "fixture without a release callback must not reach GetDefaultMemoryDevice");
+}
+
 static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *const *devices,
                             const OrtKeyValuePairs *const *metadata, size_t count,
                             const OrtSessionOptions *options, const OrtLogger *logger, OrtEp **ep) {
@@ -405,9 +548,10 @@ static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *cons
     CHECK(api->HasSessionConfigEntry(options, "nxrt.internal.staged_device_partitions", &staged));
     if (staged != (mode == 6))
         return api->CreateStatus(ORT_FAIL, "staged profile marker disagreed with the fixture mode");
-    if (count == 1 && api->HardwareDevice_Type(devices[0]) == OrtHardwareDeviceType_CPU)
+    if (mode != 17 && count == 1 && api->HardwareDevice_Type(devices[0]) == OrtHardwareDeviceType_CPU)
         return api->CreateStatus(ORT_FAIL, "fixture reached Host CreateEp");
-    if (count == 1 && devices[0] == advertised && api->HardwareDevice_DeviceId(devices[0]) == 7) {
+    if (count == 1 && ((mode == 17 && api->HardwareDevice_Type(devices[0]) == OrtHardwareDeviceType_CPU) ||
+                       (devices[0] == advertised && api->HardwareDevice_DeviceId(devices[0]) == 7))) {
         if (mode) {
             static OrtEp compiled = {
                 .ort_version_supported = ORT_API_VERSION,
@@ -415,6 +559,8 @@ static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *cons
                 .Compile = compile,
                 .ReleaseNodeComputeInfos = release_infos,
             };
+            compiled.ReleaseNodeComputeInfos = mode == 16 ? NULL : release_infos;
+            compiled.GetDefaultMemoryDevice = mode == 16 ? unexpected_default_memory_device : NULL;
             *ep = &compiled;
             return NULL;
         }
@@ -429,8 +575,15 @@ struct Allocator {
     OrtAllocator api;
     const OrtMemoryInfo *memory;
 };
-static void *alloc(OrtAllocator *allocator, size_t size) { return malloc(size); }
-static void dealloc(OrtAllocator *allocator, void *data) { free(data); }
+static void *alloc(OrtAllocator *allocator, size_t size) {
+    void *data = malloc(size);
+    if (data && mode == 11) ++retained_allocations;
+    return data;
+}
+static void dealloc(OrtAllocator *allocator, void *data) {
+    if (data && mode == 11) --retained_allocations;
+    free(data);
+}
 static const OrtMemoryInfo *memory(const OrtAllocator *allocator) {
     return ((const struct Allocator *)allocator)->memory;
 }
@@ -450,7 +603,7 @@ static bool can_copy(const OrtDataTransferImpl *transfer, const OrtMemoryDevice 
                      const OrtMemoryDevice *dst) { return true; }
 static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtValue **dst,
                        OrtSyncStream **streams, size_t count) {
-    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && mode != 9 && mode != 10 && streams != NULL))
+    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && mode != 9 && mode != 10 && mode != 11 && streams != NULL))
         return api->CreateStatus(ORT_FAIL, "expected one synchronous boundary copy");
     if (mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10) {
         if (streams && *streams)
@@ -463,7 +616,7 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
     CHECK(api->GetTensorData(src[0], &from));
     CHECK(api->GetTensorMutableData(dst[0], &to));
     size_t bytes = sizeof(float) * (mode == 1 ? 2 : 1);
-    if (mode == 5 || mode == 6 || mode == 7 || mode == 8 || mode == 9 || mode == 10)
+    if (mode == 5 || mode == 6 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11)
         CHECK(api->GetTensorSizeInBytes(src[0], &bytes));
     memcpy(to, from, bytes);
     ++copies;
@@ -520,7 +673,10 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
         }
         custom_domain = domain;
     }
-    mode = name && (!strcmp(name, "whole") || !strcmp(name, "domain-success")) ? 1 :
+    if (name && !strcmp(name, "batch-check") &&
+        (batch_compiles != 2 || batch_releases != 2 || live_batch_infos || invalid_batch_release))
+        return api->CreateStatus(ORT_FAIL, "each staged Compile batch must be released separately after failure");
+    mode = name && (!strcmp(name, "whole") || !strcmp(name, "domain-success") || !strcmp(name, "batch-check")) ? 1 :
            name && !strcmp(name, "partial") ? 2 :
            name && !strcmp(name, "initializer") ? 3 :
            name && !strcmp(name, "resident") ? 4 :
@@ -529,7 +685,18 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
            name && !strcmp(name, "staged") ? 6 :
            name && !strcmp(name, "explicit-extents") ? 7 :
            name && !strcmp(name, "decoder-growing") ? 8 :
-           name && !strcmp(name, "decoder-hidden") ? 10 : 0;
+           name && !strcmp(name, "decoder-retained-close") ? 11 :
+           name && !strcmp(name, "decoder-hidden") ? 10 :
+           name && !strcmp(name, "claim-only") ? 12 :
+           name && !strcmp(name, "path-aware") ? 13 :
+           name && !strcmp(name, "batch-failure") ? 14 :
+           name && !strcmp(name, "batch-success") ? 15 :
+           name && !strcmp(name, "missing-release") ? 16 :
+           name && !strcmp(name, "host-add") ? 17 : 0;
+    if (mode == 14 || mode == 15) {
+        batch_compiles = batch_releases = live_batch_infos = invalid_batch_release = 0;
+        staged_infos[0] = staged_infos[1] = NULL;
+    }
     copies = 0;
     *count = capacity ? 1 : 0;
     if (capacity)

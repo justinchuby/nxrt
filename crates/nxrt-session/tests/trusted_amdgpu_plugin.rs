@@ -12,6 +12,8 @@ use prost::Message;
 mod half_tree;
 #[path = "support/legacy_ml_classifier.rs"]
 mod legacy_ml_classifier;
+#[path = "support/mixed_device_cover.rs"]
+mod mixed_device_cover;
 #[path = "support/trusted_amdgpu_rotary.rs"]
 mod rotary;
 
@@ -99,6 +101,270 @@ fn discovered_rocm_plugin_executes_matmul_with_resident_reuse()
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_schedules_mixed_device_cover() -> Result<(), Box<dyn std::error::Error>> {
+    check_governed_rocm_mixed_cover(false)
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_discovers_mixed_device_cover() -> Result<(), Box<dyn std::error::Error>> {
+    check_governed_rocm_mixed_cover(true)
+}
+
+fn check_governed_rocm_mixed_cover(automatic: bool) -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+
+    use nxrt_ep_api::abi::GovernedDeviceMemory;
+    use nxrt_ep_cpu::CpuExecutionProvider;
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_session::PluginExecutionProvider;
+    use nxrt_session::plugin_interop::{
+        PluginDeviceGeometry, StrictDevicePluginSpec, amdgpu::discover_amdgpu_plugin_library,
+    };
+
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    // SAFETY: the runner supplies the matching first-party ROCm plugin.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new_configured(
+            discover_amdgpu_plugin_library()?,
+            None,
+            "amdgpu_ep",
+            DeviceType::Rocm,
+            Default::default(),
+            GovernedDeviceMemory::new(0, Arc::new(LedgerGovernor::new(ledger.clone())))?,
+            PluginDeviceGeometry::Static,
+        )
+    }?;
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let provider = Arc::new(PluginExecutionProvider::new(spec, cpu)?);
+    let library = provider.library()?;
+    let info = library
+        .probe_device_memory(0)?
+        .expect("AMD GPU plugin should report the selected ordinal's capacity");
+    assert!(info.free_bytes <= info.total_bytes);
+    assert!(info.total_bytes > 0);
+    let error = library.probe_device_memory(u32::MAX).unwrap_err();
+    assert!(error.to_string().contains("HIP ordinal range"), "{error}");
+    // SAFETY: the first-party AMD factory retains independent ComputeInfos on one HIP context.
+    unsafe { mixed_device_cover::check(provider, ledger, automatic) }
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_pointwise_refuses_unfunded_device_io_and_releases_leases()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_governed_rocm_pointwise(GovernedFixture::Pointwise)
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_pointwise_seals_initializer_weights_at_compile()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_governed_rocm_pointwise(GovernedFixture::Weighted)
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_privately_lowers_legacy_unsqueeze_region() -> Result<(), Box<dyn std::error::Error>>
+{
+    check_governed_rocm_pointwise(GovernedFixture::Legacy { terminal: false })?;
+    check_governed_rocm_pointwise(GovernedFixture::Legacy { terminal: true })
+}
+
+#[derive(Clone, Copy)]
+enum GovernedFixture {
+    Pointwise,
+    Weighted,
+    Legacy { terminal: bool },
+}
+
+fn check_governed_rocm_pointwise(
+    fixture: GovernedFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+
+    use nxrt_ep_api::abi::GovernedDeviceMemory;
+    use nxrt_ep_cpu::CpuExecutionProvider;
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_session::PluginExecutionProvider;
+    use nxrt_session::plugin_interop::{
+        PluginDeviceGeometry, StrictDevicePluginSpec, amdgpu::discover_amdgpu_plugin_library,
+    };
+
+    let with_weights = matches!(fixture, GovernedFixture::Weighted);
+    let legacy_region = matches!(fixture, GovernedFixture::Legacy { .. });
+    let terminal = matches!(fixture, GovernedFixture::Legacy { terminal: true });
+    let mut graph = Graph::new();
+    let opset = if legacy_region { 11 } else { 29 };
+    graph.set_opset_import("", opset);
+    let len = if with_weights { (1 << 18) + 4 } else { 4 };
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([len]));
+    let output_shape = if legacy_region {
+        static_shape([1, len])
+    } else {
+        static_shape([len])
+    };
+    let y = graph.create_named_value("y", DataType::Float32, output_shape.clone());
+    graph.add_input(x);
+    graph.add_output(y);
+    if with_weights {
+        let bias = graph.create_named_value("bias", DataType::Float32, static_shape([1]));
+        let scale = graph.create_named_value("scale", DataType::Float32, static_shape([len]));
+        for (id, count, value) in [(bias, 1, 1_f32), (scale, len, 2_f32)] {
+            graph.set_initializer(
+                id,
+                nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+                    DataType::Float32,
+                    vec![count],
+                    value.to_le_bytes().repeat(count),
+                ))),
+            );
+        }
+        let scaled = graph.create_value(DataType::Float32, static_shape([len]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(x), Some(scale)],
+            vec![scaled],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(scaled), Some(bias)],
+            vec![y],
+        ));
+    } else {
+        let data = if legacy_region {
+            let expanded = if terminal {
+                y
+            } else {
+                graph.create_named_value("expanded", DataType::Float32, output_shape)
+            };
+            let mut unsqueeze = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
+            unsqueeze
+                .attributes
+                .insert("axes".into(), Attribute::Ints(vec![0]));
+            graph.insert_node(unsqueeze);
+            expanded
+        } else {
+            x
+        };
+        if !terminal {
+            graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(data)], vec![y]));
+        }
+    }
+
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 0, 0, 0);
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let build = || -> Result<InferenceSession, Box<dyn std::error::Error>> {
+        // SAFETY: this test loads the matching first-party ROCm Device plugin.
+        let spec = unsafe {
+            StrictDevicePluginSpec::new_configured(
+                discover_amdgpu_plugin_library()?,
+                None,
+                "amdgpu_ep",
+                DeviceType::Rocm,
+                Default::default(),
+                GovernedDeviceMemory::new(0, Arc::new(LedgerGovernor::new(ledger.clone())))?,
+                PluginDeviceGeometry::Static,
+            )
+        }?;
+        Ok(InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .execution_provider(Arc::new(PluginExecutionProvider::new(spec, cpu.clone())?))
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+            .build()?)
+    };
+    let sealed_constants = with_weights || legacy_region;
+    if sealed_constants {
+        let Err(error) = build() else {
+            panic!("zero Device budget must deny sealed weights during Compile");
+        };
+        assert!(
+            format!("{error:#}").contains(if legacy_region {
+                "fusion weight binding"
+            } else {
+                "Device initializer binding"
+            }),
+            "{error:#}"
+        );
+        assert_eq!(ledger.used(Tier::Device), 0);
+        ledger.set_limit(Tier::Device, 16 << 20);
+    }
+    let session = build()?;
+    assert_eq!(session.graph().inputs(), [x]);
+    assert_eq!(session.graph().opset_import(""), Some(opset));
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(session.graph().num_nodes(), 1);
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("HIP must own this claim");
+    let invocation = artifact
+        .kernel()
+        .prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    let bytes = [-3_f32, 2., -1., 5.]
+        .map(f32::to_ne_bytes)
+        .concat()
+        .repeat(len / 4);
+    let weight_charge = ledger.used(Tier::Device);
+    if sealed_constants {
+        let minimum = if with_weights {
+            (bytes.len() + 4) as u64
+        } else {
+            8
+        };
+        assert!(
+            weight_charge >= minimum,
+            "immutable operands must be charged before invocation"
+        );
+        assert!(invocation.upload_input(1, &bytes, None).is_err());
+    } else {
+        let Err(error) = invocation.upload_input(0, &bytes, None) else {
+            panic!("zero Device budget must deny the input allocation");
+        };
+        assert!(error.to_string().contains("allocator"), "{error}");
+        assert_eq!(ledger.used(Tier::Device), 0);
+        ledger.set_limit(Tier::Device, 1024);
+    }
+    let input = invocation.upload_input(0, &bytes, None)?;
+    assert!(ledger.used(Tier::Device) >= weight_charge + bytes.len() as u64);
+    let outputs = invocation.run(vec![PluginDeviceInput::Resident(&input)], None)?;
+    let [PluginDeviceOutput::Host(result)] = outputs.as_slice() else {
+        panic!("expected an explicitly read-back HIP output");
+    };
+    let expected = if terminal {
+        [-3_f32, 2., -1., 5.]
+    } else if with_weights {
+        [-5_f32, 5., -1., 11.]
+    } else {
+        [3_f32, 2., 1., 5.]
+    };
+    assert_eq!(
+        result,
+        &expected.map(f32::to_ne_bytes).concat().repeat(len / 4)
+    );
+    drop(input);
+    drop(invocation);
+    assert_eq!(ledger.used(Tier::Device), weight_charge);
+    drop(session);
+    assert_eq!(ledger.used(Tier::Device), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn rocm_plugin_rejects_bad_ordinal_and_unclaimed_matmul() {
     let invalid = build(u32::MAX, DataType::Float32, 29)
         .err()
@@ -108,10 +374,27 @@ fn rocm_plugin_rejects_bad_ordinal_and_unclaimed_matmul() {
         build(0, DataType::Int32, 29).is_err(),
         "strict ROCm must never fall back to CPU MatMul"
     );
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn built_in_rocm_keeps_legacy_matmul_on_the_whole_provider()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut session = build(0, DataType::Float32, 28)?;
+    assert!(session.heterogeneous_placement_report().is_none());
+    assert_eq!(session.graph().opset_import(""), Some(28));
+    let node = session.graph().nodes().values().next().unwrap();
     assert!(
-        build(0, DataType::Float32, 28).is_err(),
-        "strict ROCm must reject pre-29 graphs"
+        node.runtime_artifact::<PluginPartitionArtifact>().is_some(),
+        "ROCm must privately prepare the older source instead of using Host fallback"
     );
+    let a = Tensor::from_f32(&[2, 2], &[1., 2., 3., 4.])?;
+    let b = Tensor::from_f32(&[2, 2], &[5., 6., 7., 8.])?;
+    assert_eq!(
+        session.run(&[("a", &a), ("b", &b)])?[0].to_vec_f32(),
+        [19., 22., 43., 50.]
+    );
+    Ok(())
 }
 
 #[test]
@@ -1499,7 +1782,7 @@ fn strict_rocm_rejects_bad_k_quant_projection_and_unimplemented_embeddings()
         let cache = GraphViewCache::build(&graph)?;
         let view = GraphView::new(&graph, &cache);
         Ok(OrtGraphView::new(&view)
-            .query_plugin_capabilities(&library, None, Some(&Weights(&store)))?
+            .query_plugin_capabilities(&library, None, Some(&Weights(&store)), None, None)?
             .len())
     };
     // SAFETY: The library stays live and each call supplies a readable

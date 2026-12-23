@@ -244,7 +244,7 @@ impl RewindTokenCount {
     }
 }
 
-/// Distributed KV connector backend selection (DESIGN §38, K3).
+/// Distributed KV connector backend selection.
 ///
 /// Model-agnostic by construction: a backend carries only its own generic
 /// settings, never per-model branches. `Null` is the default and reproduces the
@@ -270,7 +270,7 @@ pub enum KvConnectorIsolation {
 }
 
 /// Generic configuration for wiring a [`KvCacheConnector`](nxrt_kv::KvCacheConnector)
-/// into the engine (DESIGN §38, K3).
+/// into the engine.
 ///
 /// Every field is a backend-neutral parameter. `model_id` only namespaces cache
 /// keys (opaque; never interpreted); when `None` the engine derives a stable id
@@ -900,13 +900,16 @@ pub struct EngineConfig {
     /// Token alignment width per chained prefix block (`None` reads
     /// `NXRT_KV_CACHE_BLOCK_TOKENS` or defaults to 256).
     pub kv_cache_block_tokens: Option<usize>,
-    /// Optional distributed KV connector (DESIGN §38). Defaults to
+    /// Optional distributed KV connector. Defaults to
     /// [`KvConnectorBackend::Null`], which preserves in-process-only behavior.
     pub kv_connector: KvConnectorConfig,
-    /// Vendor-neutral hot, warm, and cold resource ceilings (DESIGN §26.11).
+    /// Vendor-neutral hot, warm, and cold resource ceilings.
     pub limits: ResourceLimits,
     /// Finite raw/resident PCM policy, intersected with live host headroom before audio decoding.
     pub audio_decode_limits: nxrt_preprocess::audio::AudioDecodeLimits,
+    /// Directory containing `ffmpeg` and `ffprobe` for encoded video input.
+    /// `None` refuses video with an actionable error; `PATH` is never searched.
+    pub video_codec_dir: Option<std::path::PathBuf>,
     /// Permit programmatic resource-limit changes after engine initialization.
     pub allow_runtime_override: bool,
     /// Static device/host weight placement policy.
@@ -1116,6 +1119,7 @@ impl Default for EngineConfig {
             kv_connector: KvConnectorConfig::default(),
             limits: ResourceLimits::default(),
             audio_decode_limits: nxrt_preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY,
+            video_codec_dir: None,
             allow_runtime_override: false,
             device_policy: DevicePolicy::Auto,
             // One encoder output for a handful of attachments. Big enough that
@@ -1128,7 +1132,7 @@ impl Default for EngineConfig {
 }
 
 impl EngineConfig {
-    /// Decode the `serving.memory.limits` YAML surface documented in §26.11.4.
+    /// Decode the `serving.memory.limits` YAML surface.
     ///
     /// Engine settings outside that block retain their programmatic defaults.
     pub fn from_yaml(yaml: &str) -> Result<Self, EngineConfigError> {

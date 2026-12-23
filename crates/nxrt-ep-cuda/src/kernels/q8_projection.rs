@@ -3,8 +3,7 @@
 //! Activations are quantized once per row into ggml `block_q8_K` or
 //! `block_q8_0` values held in caller-workspace planes, then each output
 //! feature folds its exact integer block dots in K order. The arithmetic
-//! matches the CPU EP's reference bit for bit; see
-//! `docs/quantization/PACKED_ACTIVATION_ARITHMETIC.md`.
+//! matches the CPU EP's reference bit for bit.
 
 use cudarc::driver::{LaunchConfig, PushKernelArg, sys::CUdeviceptr};
 use nxrt_ep_api::{EpError, Result};

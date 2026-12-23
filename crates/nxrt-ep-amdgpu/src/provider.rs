@@ -7,6 +7,7 @@ use nxrt_ep_api::{
     Cost, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, GraphKernelRequest,
     GraphKernelScope, Kernel, KernelMatch, NodeRunState, Result, WorkspacePlanning,
 };
+use nxrt_ep_ops::current_node::route;
 use nxrt_ep_ops::gather::device as gather_spec;
 use nxrt_ep_ops::ml_features::device as ml_features;
 use nxrt_ep_ops::ml_linear::device as linear_spec;
@@ -49,16 +50,20 @@ use crate::{
 pub struct AmdGpuExecutionProvider {
     device: DeviceId,
     hip: Arc<HipDevice>,
+    governed: Option<crate::memory::GovernedMemory>,
     migraphx: Arc<Migraphx>,
     hiprtc: Result<HipRtc>,
     swish_mul_module: OnceLock<Result<Arc<HipKernel>>>,
     q8_module: OnceLock<Result<Arc<HipKernel>>>,
     q5_module: OnceLock<Result<Arc<HipKernel>>>,
     q5_four_rows_module: OnceLock<Option<Arc<HipKernel>>>,
+    q5_retained_tiles_module: OnceLock<Option<Arc<HipKernel>>>,
     q4_k_module: OnceLock<Result<Arc<HipKernel>>>,
     q6_k_module: OnceLock<Result<Arc<HipKernel>>>,
     q6_four_rows_module: OnceLock<Option<Arc<HipKernel>>>,
+    q6_retained_tiles_module: OnceLock<Option<Arc<HipKernel>>>,
     packed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
+    q4_k_sealed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     cache_attention_module: OnceLock<Result<Arc<HipKernel>>>,
     masked_flash_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -69,6 +74,7 @@ pub struct AmdGpuExecutionProvider {
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
     group_normalization_module: OnceLock<Result<Arc<HipKernel>>>,
     gather_module: OnceLock<Result<Arc<HipKernel>>>,
+    retained_gather_module: OnceLock<Result<Arc<HipKernel>>>,
     label_lookup_module: OnceLock<Result<Arc<HipKernel>>>,
     one_hot_module: OnceLock<Result<Arc<HipKernel>>>,
     feature_extractor_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -76,6 +82,9 @@ pub struct AmdGpuExecutionProvider {
     ml_linear_module: OnceLock<Result<Arc<HipKernel>>>,
     ml_preprocess_module: OnceLock<Result<Arc<HipKernel>>>,
     residual_rms_module: OnceLock<Result<Arc<HipKernel>>>,
+    recurrent_conv_module: OnceLock<Result<Arc<HipKernel>>>,
+    recurrent_delta_module: OnceLock<Result<Arc<HipKernel>>>,
+    paired_recurrent_materialize_module: OnceLock<Result<Arc<HipKernel>>>,
     rotary_embedding_module: OnceLock<Result<Arc<HipKernel>>>,
     rotary_phase_module: OnceLock<Result<Arc<HipKernel>>>,
     tree_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -88,6 +97,29 @@ pub struct AmdGpuExecutionProvider {
 }
 
 impl AmdGpuExecutionProvider {
+    pub(crate) fn with_governed_memory(
+        mut self,
+        governor: nxrt_ep_api::abi::ForeignDeviceGovernor,
+    ) -> Result<Self> {
+        self.governed = Some(crate::memory::GovernedMemory::new(
+            self.hip.clone(),
+            self.device,
+            governor,
+        )?);
+        Ok(self)
+    }
+
+    fn check_governed_leaf(&self, node: &Node) -> Result<()> {
+        if self.governed.is_some() && !pointwise::matches(node) && !crate::unsqueeze::matches(node)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "AMD GPU governed allocation cannot admit '{}'; use supported pointwise kernels or a proven shape operation",
+                node.op_type,
+            )));
+        }
+        Ok(())
+    }
+
     /// Opt in to the masked Flash-only region profile.
     ///
     /// # Safety
@@ -116,16 +148,20 @@ impl AmdGpuExecutionProvider {
         Ok(Self {
             device: DeviceId::new(DeviceType::Rocm, ordinal),
             hip,
+            governed: None,
             migraphx,
             hiprtc,
             swish_mul_module: OnceLock::new(),
             q8_module: OnceLock::new(),
             q5_module: OnceLock::new(),
             q5_four_rows_module: OnceLock::new(),
+            q5_retained_tiles_module: OnceLock::new(),
             q4_k_module: OnceLock::new(),
             q6_k_module: OnceLock::new(),
             q6_four_rows_module: OnceLock::new(),
+            q6_retained_tiles_module: OnceLock::new(),
             packed_rows_module: OnceLock::new(),
+            q4_k_sealed_rows_module: OnceLock::new(),
             attention_module: OnceLock::new(),
             cache_attention_module: OnceLock::new(),
             masked_flash_module: OnceLock::new(),
@@ -136,6 +172,7 @@ impl AmdGpuExecutionProvider {
             rms_norm_module: OnceLock::new(),
             group_normalization_module: OnceLock::new(),
             gather_module: OnceLock::new(),
+            retained_gather_module: OnceLock::new(),
             label_lookup_module: OnceLock::new(),
             one_hot_module: OnceLock::new(),
             feature_extractor_module: OnceLock::new(),
@@ -143,6 +180,9 @@ impl AmdGpuExecutionProvider {
             ml_linear_module: OnceLock::new(),
             ml_preprocess_module: OnceLock::new(),
             residual_rms_module: OnceLock::new(),
+            recurrent_conv_module: OnceLock::new(),
+            recurrent_delta_module: OnceLock::new(),
+            paired_recurrent_materialize_module: OnceLock::new(),
             rotary_embedding_module: OnceLock::new(),
             rotary_phase_module: OnceLock::new(),
             tree_module: OnceLock::new(),
@@ -234,19 +274,33 @@ impl AmdGpuExecutionProvider {
         self.hip_kernel(module, source, c"packed_projection")
     }
 
-    fn packed_four_rows_kernel(&self, encoding: Encoding) -> Option<Arc<HipKernel>> {
-        let (module, source, entry) = match encoding {
-            Encoding::Q5 => (
+    fn packed_four_rows_kernel(
+        &self,
+        encoding: Encoding,
+        retained: bool,
+    ) -> Option<Arc<HipKernel>> {
+        let (module, source, entry) = match (encoding, retained) {
+            (Encoding::Q5, false) => (
                 &self.q5_four_rows_module,
                 crate::packed_projection::Q5_FOUR_ROWS_SOURCE,
                 c"packed_projection_four_rows",
             ),
-            Encoding::Q6K => (
+            (Encoding::Q6K, false) => (
                 &self.q6_four_rows_module,
                 crate::packed_projection::Q6_FOUR_ROWS_SOURCE,
                 c"packed_projection_four_rows_q6",
             ),
-            Encoding::Q8 | Encoding::Q4K => return None,
+            (Encoding::Q5, true) => (
+                &self.q5_retained_tiles_module,
+                crate::packed_projection::Q5_RETAINED_SOURCE,
+                c"retained_packed_projection_q5",
+            ),
+            (Encoding::Q6K, true) => (
+                &self.q6_retained_tiles_module,
+                crate::packed_projection::Q6_RETAINED_SOURCE,
+                c"retained_packed_projection_q6",
+            ),
+            (Encoding::Q8 | Encoding::Q4K, _) => return None,
         };
         module
             .get_or_init(|| {
@@ -327,16 +381,43 @@ fn dense_output_match(outputs: usize) -> KernelMatch {
 }
 
 impl ExecutionProvider for AmdGpuExecutionProvider {
+    fn lower_closed_region(&self, source: &Graph) -> nxrt_ir::graph_rewrite::Result<Option<Graph>> {
+        use nxrt_ir::graph_rewrite::OptimizerError;
+        if self.governed.is_none() {
+            return Ok(None);
+        }
+        let current = nxrt_ep_ops::optimize::current_opset(source, self.name())?;
+        let std::borrow::Cow::Owned(mut graph) = current.into_graph() else {
+            return Ok(None);
+        };
+        let proofs = graph
+            .nodes()
+            .values()
+            .filter(|node| crate::unsqueeze::matches(node))
+            .map(|node| {
+                crate::unsqueeze::AxesProof::from_graph(&graph, node)
+                    .map(|proof| (node.id(), Arc::new(proof)))
+                    .map_err(|error| OptimizerError::Fusion(error.to_string()))
+            })
+            .collect::<nxrt_ir::graph_rewrite::Result<Vec<_>>>()?;
+        for (node, proof) in proofs {
+            graph.node_mut(node).set_runtime_artifact(proof);
+        }
+        Ok(Some(graph))
+    }
+
     fn optimize_graph(
         &self,
         graph: &mut nxrt_ir::Graph,
         ctx: &nxrt_ir::graph_rewrite::PassContext,
+        _: Option<&std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
+        _: nxrt_ep_api::GraphPreparationScope,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
-        nxrt_ep_ops::optimize::standard(graph, ctx, self)
+        nxrt_ep_ops::optimize::fold_and_fuse(graph, ctx)
     }
 
     fn allows_weight_subgraph_precomputation(&self) -> bool {
-        true
+        self.governed.is_none()
     }
 
     fn name(&self) -> &str {
@@ -371,12 +452,16 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
     }
 
     fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
-        if self.masked_flash_aggregate {
+        if self.governed.is_some() {
+            Vec::new()
+        } else if self.masked_flash_aggregate {
             vec![
                 Box::new(rotary_phase::Fuse),
                 Box::new(cache_attention::MaskedFuse),
                 Box::new(residual_rms::Fuse),
                 Box::new(swiglu::Fuse),
+                Box::new(crate::recurrent_region::paired_q8::Fuse),
+                Box::new(crate::recurrent_region::Fuse),
             ]
         } else if self.masked_flash_graph {
             vec![Box::new(cache_attention::MaskedFuse)]
@@ -393,16 +478,34 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
     }
 
     fn claim_graph(&self, graph: &Graph) -> Result<Vec<NodeId>> {
+        if self.governed.is_some() {
+            return Ok(Vec::new());
+        }
         let mut claims = Vec::new();
         for node in graph.nodes().values() {
             let opset = graph.effective_opset(node).unwrap_or(0);
+            if self.masked_flash_aggregate && crate::recurrent_region::paired_q8::matches(node) {
+                crate::recurrent_region::paired_q8::check(graph, node, opset)?;
+                claims.push(node.id());
+                continue;
+            }
+            if self.masked_flash_aggregate && crate::recurrent_region::matches(node) {
+                crate::recurrent_region::spec(graph, node, opset)?;
+                claims.push(node.id());
+                continue;
+            }
             if self.masked_flash_aggregate && crate::packed_projection::replay_family(node) {
                 crate::packed_projection::replay_geometry(graph, node, opset)?;
                 claims.push(node.id());
                 continue;
             }
             if self.masked_flash_aggregate && rms_norm::matches(node) {
-                rms_norm::replay_spec(graph, node, opset)?;
+                corridor_ingress(graph, node, opset)?;
+                claims.push(node.id());
+                continue;
+            }
+            if self.masked_flash_aggregate && gather::matches(node) {
+                gather::replay_spec(graph, node, opset)?;
                 claims.push(node.id());
                 continue;
             }
@@ -422,11 +525,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 continue;
             }
             if self.masked_flash_aggregate && residual_rms::matches(node) {
-                residual_rms::replay_spec(graph, node, opset)?;
+                corridor_residual(graph, node, opset)?;
                 claims.push(node.id());
                 continue;
             }
-            if self.masked_flash_aggregate && swiglu::matches(node) {
+            if self.masked_flash_aggregate && swiglu::replay_family(node) {
                 swiglu::replay_width(graph, node, opset)
                     .map_err(|why| fp32_pair::unsupported(swiglu::OP, why))?;
                 claims.push(node.id());
@@ -471,6 +574,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         _shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if self.governed.is_some() {
+            return Err(EpError::KernelFailed(
+                "AMD GPU governed allocation does not yet support graph-backed kernels; use a pointwise region or the standard ROCm profile".into(),
+            ));
+        }
         if request.scope != GraphKernelScope::Unscoped {
             return Err(EpError::KernelFailed(
                 "AMD GPU closed rewrites are available only through the strict dynamic Device plugin; load the plugin and compile the original closed ONNX region".into(),
@@ -481,37 +589,147 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 "AMD GPU closed rewrite requires the ordered operands certified by its proof; recompile the original ONNX region".into(),
             ));
         }
+        if self.masked_flash_aggregate && crate::recurrent_region::paired_q8::matches(request.node)
+        {
+            return Ok(Box::new(crate::recurrent_region::paired_q8::Compiled::new(
+                request.graph,
+                request.node,
+                opset,
+                |geometries, [conv, readout], conv_shape, route| {
+                    use crate::recurrent_region::{SOURCE, Spec, Writer, paired_recording};
+                    let writer = |spec: Spec, inputs| -> Result<Writer> {
+                        let cache = match spec {
+                            Spec::Conv { .. } => &self.recurrent_conv_module,
+                            Spec::Readout { .. } => &self.recurrent_delta_module,
+                        };
+                        let kernel = self.hip_kernel(cache, SOURCE, spec.entry())?;
+                        let rms_kernel = spec
+                            .rms()
+                            .map(|_| {
+                                self.hip_kernel(
+                                    &self.rms_norm_module,
+                                    rms_norm::SOURCE,
+                                    c"rms_norm",
+                                )
+                            })
+                            .transpose()?;
+                        Ok(Writer {
+                            spec,
+                            api: kernel.graph_api()?,
+                            kernel,
+                            rms_kernel,
+                            device: self.device,
+                            inputs,
+                            shape_operands: Vec::new(),
+                        })
+                    };
+                    let q8 = self.packed_projection_kernel(Encoding::Q8)?;
+                    let [qkvz, ba, output] = geometries.map(|geometry| {
+                        crate::packed_projection::Projection::retained(
+                            geometry,
+                            q8.clone(),
+                            self.device,
+                            None,
+                            || None,
+                        )
+                    });
+                    Ok(paired_recording::Recorder {
+                        projections: [qkvz?, ba?, output?],
+                        conv: writer(conv, 5)?,
+                        readout: writer(readout, 7)?,
+                        materialize: self.hip_kernel(
+                            &self.paired_recurrent_materialize_module,
+                            paired_recording::SOURCE,
+                            c"paired_materialize",
+                        )?,
+                        gate: self.hip_kernel(
+                            &self.swish_mul_module,
+                            swiglu::SOURCE,
+                            c"swish_mul",
+                        )?,
+                        conv_shape,
+                        route,
+                    })
+                },
+            )?));
+        }
+        if self.masked_flash_aggregate && crate::recurrent_region::matches(request.node) {
+            use crate::recurrent_region::{SOURCE, Spec, Writer};
+            let (spec, shape_operands) =
+                crate::recurrent_region::spec(request.graph, request.node, opset)?;
+            let cache = match spec {
+                Spec::Conv { .. } => &self.recurrent_conv_module,
+                Spec::Readout { .. } => &self.recurrent_delta_module,
+            };
+            let kernel = self.hip_kernel(cache, SOURCE, spec.entry())?;
+            let rms_kernel = spec
+                .rms()
+                .map(|_| self.hip_kernel(&self.rms_norm_module, rms_norm::SOURCE, c"rms_norm"))
+                .transpose()?;
+            return Ok(Box::new(Writer {
+                spec,
+                api: kernel.graph_api()?,
+                kernel,
+                rms_kernel,
+                device: self.device,
+                inputs: request.inputs.len(),
+                shape_operands,
+            }));
+        }
         if self.masked_flash_aggregate
             && let Ok((geometry, index_dtype)) =
                 crate::packed_get_rows::replay_geometry(request.graph, request.node, opset)
         {
-            return Ok(Box::new(GetRows::sealed(
-                geometry,
-                self.hip_kernel(
+            let (module, source) = if geometry.is_q4_k() {
+                (
+                    &self.q4_k_sealed_rows_module,
+                    crate::packed_get_rows::Q4_K_SEALED_SOURCE,
+                )
+            } else {
+                (
                     &self.packed_rows_module,
                     crate::packed_get_rows::SEALED_SOURCE,
-                    c"packed_get_rows",
-                )?,
+                )
+            };
+            return Ok(Box::new(GetRows::sealed(
+                geometry,
+                self.hip_kernel(module, source, c"packed_get_rows")?,
                 self.device,
                 index_dtype,
             )?));
         }
         if self.masked_flash_aggregate && crate::packed_projection::replay_family(request.node) {
-            let (geometry, terminal_flash_host) =
+            let (geometry, terminal) =
                 crate::packed_projection::replay_geometry(request.graph, request.node, opset)?;
             return Ok(Box::new(Projection::retained(
                 geometry,
                 self.packed_projection_kernel(geometry.encoding)?,
                 self.device,
-                terminal_flash_host,
+                terminal,
+                || self.packed_four_rows_kernel(geometry.encoding, true),
             )?));
         }
         if self.masked_flash_aggregate && rms_norm::matches(request.node) {
-            let spec = rms_norm::replay_spec(request.graph, request.node, opset)?;
+            let spec = corridor_ingress(request.graph, request.node, opset)?;
             let kernel = self.hip_kernel(&self.rms_norm_module, rms_norm::SOURCE, c"rms_norm")?;
             return Ok(Box::new(RmsNorm {
                 spec,
                 graph_api: Some(kernel.graph_api()?),
+                kernel,
+                device: self.device,
+            }));
+        }
+        if self.masked_flash_aggregate && gather::matches(request.node) {
+            let (spec, width) = gather::replay_spec(request.graph, request.node, opset)?;
+            let kernel = self.hip_kernel(
+                &self.retained_gather_module,
+                &gather::RETAINED_SOURCE,
+                c"gather_sealed_axis1",
+            )?;
+            return Ok(Box::new(gather::RetainedGather {
+                spec,
+                width,
+                graph_api: kernel.graph_api()?,
                 kernel,
                 device: self.device,
             }));
@@ -553,7 +771,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             }));
         }
         if self.masked_flash_aggregate && residual_rms::matches(request.node) {
-            let (spec, width) = residual_rms::replay_spec(request.graph, request.node, opset)?;
+            let (spec, width) = corridor_residual(request.graph, request.node, opset)?;
             let kernel = self.hip_kernel(
                 &self.residual_rms_module,
                 residual_rms::SOURCE,
@@ -566,8 +784,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 device: self.device,
             }));
         }
-        if swiglu::matches(request.node)
-            && (!self.masked_flash_graph || self.masked_flash_aggregate)
+        if self.masked_flash_aggregate && swiglu::replay_family(request.node)
+            || !self.masked_flash_graph && swiglu::matches(request.node)
         {
             let width = if self.masked_flash_aggregate {
                 Some(
@@ -693,10 +911,22 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
+        if let Err(error) = self.check_governed_leaf(node) {
+            return KernelMatch::unsupported(error.to_string());
+        }
         if self.masked_flash_graph {
             return KernelMatch::unsupported(
                 "AMD masked Flash graph-only factory admits only closed masked FP16-cache Attention regions",
             );
+        }
+        if let Some(matched) = route(
+            node,
+            opset,
+            self.name(),
+            |node, opset| self.supports_op(node, opset, shapes, input_dtypes, layouts),
+            KernelMatch::unsupported,
+        ) {
+            return matched;
         }
         if linear_spec::matches(node) {
             if let Err(error) = &self.hiprtc {
@@ -966,6 +1196,14 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
 
     fn supports_node(&self, view: &GraphView<'_>, index: NodeIndex, opset: u64) -> KernelMatch {
         let node = view.node(index);
+        if self.governed.is_some() && crate::unsqueeze::matches(node) {
+            return match crate::unsqueeze::AxesProof::for_node(node, opset)
+                .and_then(|proof| proof.check(view.graph(), node))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN
             && view.graph().opset_import("") != Some(crate::ONNX_OPSET)
         {
@@ -1003,7 +1241,19 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         node: &Node,
         opset: u64,
     ) -> Result<Option<Box<dyn NodeRunState>>> {
-        if attention::matches(node) {
+        self.check_governed_leaf(node)?;
+        if let Some(state) = route(
+            node,
+            opset,
+            self.name(),
+            |node, opset| self.create_node_run_state(node, opset),
+            |reason| Err(EpError::KernelFailed(reason)),
+        ) {
+            return state;
+        }
+        if self.governed.is_some() && crate::unsqueeze::matches(node) {
+            crate::unsqueeze::AxesProof::for_node(node, opset)?;
+        } else if attention::matches(node) {
             attention::Spec::parse(node, opset)?;
         } else if rms_norm::matches(node) {
             rms_norm::Spec::parse(node, opset)?;
@@ -1047,8 +1297,22 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        self.check_governed_leaf(node)?;
         if self.masked_flash_graph {
             return Err(EpError::KernelFailed("AMD masked Flash graph-only factory must compile a closed masked FP16-cache Attention region; it never creates eager kernels".into()));
+        }
+        if let Some(kernel) = route(
+            node,
+            opset,
+            self.name(),
+            |node, opset| self.get_kernel(node, shapes, opset),
+            |reason| Err(EpError::KernelFailed(reason)),
+        ) {
+            return kernel;
+        }
+        if self.governed.is_some() && crate::unsqueeze::matches(node) {
+            return Ok(crate::unsqueeze::AxesProof::for_node(node, opset)?
+                .compile(self.hip.clone(), self.device));
         }
         if gather_spec::matches(node) {
             return Ok(Box::new(gather::Gather::new(
@@ -1219,7 +1483,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     self.packed_projection_kernel(geometry.encoding)?,
                     self.device,
                     shapes,
-                    || self.packed_four_rows_kernel(geometry.encoding),
+                    || self.packed_four_rows_kernel(geometry.encoding, false),
                 )?)),
                 PackedGeometry::GetRows(geometry) => Ok(Box::new(GetRows::new(
                     geometry,
@@ -1249,6 +1513,9 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
     }
 
     fn allocate(&self, size: usize, alignment: usize) -> Result<DeviceBuffer> {
+        if let Some(memory) = &self.governed {
+            return memory.allocate(size, alignment, nxrt_memory_api::MemoryRole::Activation);
+        }
         if !alignment.is_power_of_two() {
             return Err(EpError::KernelFailed(format!(
                 "AMD GPU allocation alignment {alignment} is invalid; request a nonzero power of two"
@@ -1272,6 +1539,23 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         if buffer.is_borrowed() {
             return Ok(());
         }
+        if let Some(memory) = &self.governed {
+            if !buffer.bound_owner().is_some_and(|owner| {
+                owner.identity().binding().provider_context() == memory.context()
+            }) {
+                return Err(EpError::KernelFailed(
+                    "AMD GPU cannot release allocation from another binding; return it to its owning ROCm provider".into(),
+                ));
+            }
+            if let Ok(nxrt_ep_api::BoundBufferOwnership::Managed(owner)) =
+                buffer.into_bound_ownership()
+            {
+                return crate::memory::release_managed(*owner);
+            }
+            return Err(EpError::KernelFailed(
+                "AMD GPU governed release received an allocation without a managed owner; use storage allocated by the governed profile".into(),
+            ));
+        }
         if buffer.is_bound() {
             return Err(EpError::KernelFailed(
                 "AMD GPU cannot free a bound allocation; retire it through the allocator that supplied it".into(),
@@ -1280,6 +1564,47 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         // SAFETY: The native EP's DeviceBuffer contract requires returning the sole
         // owner to the same provider; borrowed and externally bound storage is excluded.
         unsafe { self.hip.free(buffer.into_raw()) }
+    }
+
+    fn provider_context_identity(&self) -> Option<nxrt_memory_api::ProviderContextIdentity> {
+        self.governed
+            .as_ref()
+            .map(crate::memory::GovernedMemory::context)
+    }
+
+    fn upload_sealed_constant_parts(
+        &self,
+        size: usize,
+        alignment: usize,
+        parts: &[(usize, &[u8])],
+    ) -> Result<Arc<dyn nxrt_ep_api::SealedDeviceAllocation>> {
+        self.governed
+            .as_ref()
+            .ok_or_else(|| {
+                EpError::KernelFailed(
+                    "AMD GPU sealed initializers require the host-governed Device profile".into(),
+                )
+            })?
+            .seal(size, alignment, parts)
+    }
+
+    fn allocate_workspace(
+        &self,
+        capacity: nxrt_ep_api::CapacityRange,
+        alignment: usize,
+        role: nxrt_memory_api::MemoryRole,
+    ) -> Result<nxrt_ep_api::WorkspaceAllocation> {
+        let size = usize::try_from(capacity.minimum()).map_err(|_| {
+            EpError::KernelFailed(format!(
+                "AMD GPU workspace minimum {} cannot fit usize; reduce tensor dimensions",
+                capacity.minimum(),
+            ))
+        })?;
+        let buffer = match &self.governed {
+            Some(memory) => memory.allocate(size, alignment, role),
+            None => self.allocate(size, alignment),
+        }?;
+        Ok(nxrt_ep_api::WorkspaceAllocation::new(buffer))
     }
 
     fn copy(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, bytes: usize) -> Result<()> {
@@ -1363,4 +1688,22 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         let _guard = self.hip.select()?;
         self.hip.synchronize_selected()
     }
+}
+
+fn corridor_ingress(graph: &Graph, node: &Node, opset: u64) -> Result<rms_norm::Spec> {
+    if let Some(proof) = crate::recurrent_region::paired_q8::corridor(graph)
+        && let Some(spec) = proof.ingress_spec(graph, node)?
+    {
+        return Ok(spec);
+    }
+    rms_norm::replay_spec(graph, node, opset)
+}
+
+fn corridor_residual(graph: &Graph, node: &Node, opset: u64) -> Result<(rms_norm::Spec, usize)> {
+    if let Some(proof) = crate::recurrent_region::paired_q8::corridor(graph)
+        && let Some(spec) = proof.residual_spec(graph, node, opset)?
+    {
+        return Ok(spec);
+    }
+    residual_rms::replay_spec(graph, node, opset)
 }

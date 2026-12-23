@@ -1,0 +1,32 @@
+diff --git a/cargo/private/cargo_build_script.bzl b/cargo/private/cargo_build_script.bzl
+--- a/cargo/private/cargo_build_script.bzl
++++ b/cargo/private/cargo_build_script.bzl
+@@ -330,2 +330,16 @@
++def _quote_msvc_libpath(arg):
++    """Preserve MSVC search-path argument boundaries in the LDFLAGS string."""
++    prefix = arg[:9]
++    if prefix.lower() not in ("-libpath:", "/libpath:"):
++        return arg
++
++    path = arg[9:]
++    if not path or (path.startswith('"') and path.endswith('"')):
++        return arg
++
++    # Double trailing backslashes so they do not escape the closing quote.
++    trailing_backslashes = len(path) - len(path.rstrip("\\"))
++    return '{}"{}{}"'.format(prefix, path, "\\" * trailing_backslashes)
++
+ def _feature_enabled(ctx, feature_name, default = False):
+     """Check if a feature is enabled.
+@@ -534,7 +548,10 @@ def _cargo_build_script_impl(ctx):
+         linker, _, link_args, linker_env = get_linker_and_args(ctx, "bin", toolchain, cc_toolchain, feature_configuration, None)
+         env.update(**linker_env)
+         env["LD"] = linker
+-        env["LDFLAGS"] = " ".join(_pwd_flags(link_args))
++        link_args = _pwd_flags(link_args)
++        if toolchain.target_flag_value.endswith("-windows-msvc"):
++            link_args = [_quote_msvc_libpath(arg) for arg in link_args]
++        env["LDFLAGS"] = " ".join(link_args)
+     else:
+         # Neither a C/C++ toolchain nor the Rust toolchain provides a linker.
+         env["LDFLAGS"] = ""

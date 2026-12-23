@@ -131,23 +131,32 @@ impl Engine {
     /// Runtime construction is the canonical admission boundary. This reads
     /// the same stored typed decision; it never reclassifies metadata.
     pub(crate) fn require_workflow_execution_admitted(&self) -> anyhow::Result<()> {
-        self.reject_unbound_windowed_image()?;
+        self.reject_unbound_windowed_media()?;
         self.workflow.require_execution_admitted()
     }
 
-    fn reject_unbound_windowed_image(&self) -> anyhow::Result<()> {
+    fn reject_unbound_windowed_media(&self) -> anyhow::Result<()> {
+        let imported = self
+            ._prepared_model
+            .as_ref()
+            .and_then(|model| model.import());
         anyhow::ensure!(
-            self._prepared_model
-                .as_ref()
-                .and_then(|model| model.import())
-                .is_none_or(|imported| imported.windowed_image.is_none()),
+            imported.is_none_or(|imported| imported.windowed_audio.is_none()),
+            "single-window CPU audio worker does not accept application workflow inputs or ordinary generation; use generate_single_window_audio_cpu"
+        );
+        anyhow::ensure!(
+            imported.is_none_or(|imported| imported.windowed_image.is_none()),
             "windowed CPU worker does not accept application workflow inputs or ordinary generation; use generate_windowed_cpu for an Engine-bound request"
+        );
+        anyhow::ensure!(
+            imported.is_none_or(|imported| imported.projected_media.is_none()),
+            "a model loaded with a per-input media projector does not accept application workflow inputs or ordinary generation; render with prepare_media_chat_prompt and use generate_projected_media_cpu"
         );
         Ok(())
     }
 
     fn reject_candidate_tree_raw_workflow_api(&self, operation: &str) -> anyhow::Result<()> {
-        self.reject_unbound_windowed_image()?;
+        self.reject_unbound_windowed_media()?;
         self.workflow.reject_candidate_tree_raw_execution(operation)
     }
 

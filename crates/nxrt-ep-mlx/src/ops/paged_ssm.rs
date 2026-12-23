@@ -5,9 +5,7 @@
 use std::ffi::CStr;
 
 use crate::engine::{MlxError, NodeDesc, Src, TranslationContext};
-use crate::registry::{
-    ClaimResult, K_ANY_OPSET, NodeView, OpRegistration, OpRegistry, is_mlx_float,
-};
+use crate::registry::{ClaimResult, NodeView, OpRegistration, OpRegistry, is_mlx_float};
 use crate::sys::{mlx, ort};
 use crate::{deny, require};
 
@@ -822,10 +820,8 @@ pub fn register(registry: &mut OpRegistry) {
         registry.register_shape_keyed(
             OpRegistration {
                 semantic_state: crate::registry::SemanticState::Unknown,
-                domain: "com.microsoft",
+                domain: crate::registry::OpDomain::Since("com.microsoft", 1),
                 op_type,
-                min_opset: 1,
-                max_opset: K_ANY_OPSET,
                 handler,
                 claim,
             },

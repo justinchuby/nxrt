@@ -1,4 +1,4 @@
-//! Scoped foreign/parent inputs share the external-input dispatch path, but may
+//! Scoped foreign/parent buffers share the external binding path, but may
 //! never enter persistent pointer signatures or survive the synchronous call.
 use super::*;
 
@@ -279,6 +279,105 @@ impl<'exec, 'input, Source> ScopedBindings<'exec, 'input, Source> {
         value.fixed_stride_shape = None;
         Ok(id)
     }
+
+    fn bind_host_outputs(
+        &mut self,
+        inputs: &[(&str, crate::HostTensorRef<'_>)],
+        outputs: &[TensorMut<'_>],
+    ) -> Result<()> {
+        let graph_outputs = self.executor.graph.outputs();
+        if graph_outputs.len() != outputs.len() {
+            return Err(RuntimeError::Internal(format!(
+                "scoped Host graph has {} output ports but received {} buffers; bind all outputs in graph order",
+                graph_outputs.len(),
+                outputs.len(),
+            )));
+        }
+        let mut ranges: SmallVec<[std::ops::Range<usize>; 8]> = SmallVec::new();
+        for (slot, (&id, output)) in graph_outputs.iter().zip(outputs).enumerate() {
+            let value = self.executor.graph.value(id);
+            let invalid = |reason| EpError::InvalidTensorView {
+                reason: format!(
+                    "scoped Host output slot {slot} ({:?}): {reason}",
+                    value.name
+                ),
+            };
+            if output.is_absent()
+                || !output.is_contiguous()
+                || output.device != self.executor.ep.device_id()
+                || value.tensor_dtype() != Some(output.dtype)
+                || value.tensor_shape().is_none_or(|shape| {
+                    shape.len() != output.shape.len()
+                        || shape
+                            .iter()
+                            .zip(output.shape)
+                            .any(|(dim, &extent)| dim.as_static() != Some(extent))
+                })
+            {
+                return Err(invalid(format!(
+                    "bind present contiguous storage on {:?} matching declared {:?} {:?}; received {:?} {:?} on {:?}",
+                    self.executor.ep.device_id(), value.tensor_dtype(), value.tensor_shape(), output.dtype, output.shape, output.device,
+                )).into());
+            }
+            output
+                .validate()
+                .map_err(|error| invalid(error.to_string()))?;
+            let len = output
+                .checked_byte_size()
+                .filter(|len| *len != 0 && *len <= isize::MAX as usize)
+                .ok_or_else(|| invalid("bind a nonempty output with addressable storage".into()))?;
+            let alignment = host_dtype_alignment(output.dtype);
+            let ptr = (output.data.0 as usize)
+                .checked_add(output.byte_offset)
+                .filter(|&ptr| ptr != 0 && ptr.is_multiple_of(alignment))
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "bind a live destination aligned to {alignment} bytes"
+                    ))
+                })?;
+            let end = ptr.checked_add(len).ok_or_else(|| {
+                invalid("output address range overflows; bind live destination storage".into())
+            })?;
+            let overlaps = |start, stop| start < end && ptr < stop;
+            for (name, input) in inputs {
+                let bytes = input.try_as_bytes()?;
+                let start = bytes.as_ptr() as usize;
+                if !bytes.is_empty() && overlaps(start, start + bytes.len()) {
+                    return Err(invalid(format!(
+                        "buffer overlaps input '{name}'; bind independent output storage"
+                    ))
+                    .into());
+                }
+            }
+            if ranges.iter().any(|range| overlaps(range.start, range.end)) {
+                return Err(invalid(
+                    "buffer overlaps another output; bind independent output storage".into(),
+                )
+                .into());
+            }
+            ranges.push(ptr..end);
+            let previous = self.bindings.outputs.insert(
+                id,
+                ExternalValue {
+                    backing_source: None,
+                    dtype: output.dtype,
+                    shape: output.shape.to_vec(),
+                    accepts_subshape: false,
+                    strides: None,
+                    fixed_stride_shape: None,
+                    ptr,
+                    len,
+                    alignment,
+                    device: output.device,
+                },
+            );
+            if previous.is_some() {
+                return Err(invalid("the graph repeats this output value; compile a region with distinct output ports".into()).into());
+            }
+        }
+        self.bindings.disjoint_host_outputs = true;
+        Ok(())
+    }
 }
 impl<Source> Drop for ScopedBindings<'_, '_, Source> {
     fn drop(&mut self) {
@@ -381,11 +480,50 @@ impl Executor {
         &mut self,
         inputs: &[(&str, crate::HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
+        self.run_scoped_host_io(inputs, None)?.into_iter().map(|output| match output {
+            Some(SessionOutput::Tensor(tensor)) => Ok(tensor),
+            _ => Err(RuntimeError::UnsupportedModel { reason: "scoped host graph execution requires tensor graph outputs; preserve fixed-width output metadata before claiming it".into() }),
+        }).collect()
+    }
+
+    pub(super) fn run_scoped_host_into(
+        &mut self,
+        inputs: &[(&str, crate::HostTensorRef<'_>)],
+        outputs: &mut [TensorMut<'_>],
+    ) -> Result<()> {
+        if !self.supports_synchronous_host_storage() {
+            return Err(RuntimeError::UnsupportedModel {
+                reason: format!(
+                    "provider '{}' does not certify synchronous Host output loans; use kernel-owned Host outputs",
+                    self.ep.name(),
+                ),
+            });
+        }
+        if self
+            .run_scoped_host_io(inputs, Some(outputs))?
+            .into_iter()
+            .any(|output| output.is_some())
+        {
+            return Err(RuntimeError::Internal(
+                "scoped Host region returned owned outputs while all output ports were bound; compile a region with caller-owned Host outputs".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn run_scoped_host_io(
+        &mut self,
+        inputs: &[(&str, crate::HostTensorRef<'_>)],
+        outputs: Option<&[TensorMut<'_>]>,
+    ) -> Result<ScopedOutputs> {
         if !self.ep.device_id().is_host_accessible() {
             return Err(scoped_host_graph_error());
         }
-        let mut scope = ScopedBindings::new(self, inputs);
+        let mut scope = ScopedBindings::new(self, (inputs, outputs));
         let copied = scope.bind_host_inputs(inputs, HashSet::new())?;
+        if let Some(outputs) = outputs {
+            scope.bind_host_outputs(inputs, outputs)?;
+        }
         let result = scope.executor.run_scoped_mode(
             &copied,
             &HashMap::new(),
@@ -405,10 +543,7 @@ impl Executor {
         let ScopedRunResult::Executed(outputs) = result? else {
             unreachable!("scoped host graph execution is eager")
         };
-        outputs.into_iter().map(|output| match output {
-            Some(SessionOutput::Tensor(tensor)) => Ok(tensor),
-            _ => Err(RuntimeError::UnsupportedModel { reason: "scoped host graph execution requires tensor graph outputs; preserve fixed-width output metadata before claiming it".into() }),
-        }).collect()
+        Ok(outputs)
     }
 
     /// One synchronous Host-input loan plus caller-owned persistent device I/O.

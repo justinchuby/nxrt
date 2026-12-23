@@ -2,7 +2,8 @@
 
 Native GGUF import opens an immutable GGUF source and builds an executable
 typed graph with canonical inference metadata in memory. Shared
-Rust builders live in `nxrt-mobius`; GGUF is an input frontend. This path
+Rust builders live in `nxrt-mobius`; `onnx-gguf-importer` translates admitted
+source roles into those builders. This path
 uses neither a generated ONNX file nor a writable conversion-cache directory.
 Ordinary ONNX/package resolution retains its existing confinement rules.
 
@@ -22,6 +23,16 @@ unsupported or unavailable device does not silently select CPU. ONNX Runtime
 reference execution uses a compatible model package or exported graph rather
 than the admitted bare GGUF source.
 
+For named, buffered text only, an Engine caller can explicitly select a
+trusted AMD aggregate plugin with symbolic geometry and its standard factory.
+`Engine::prepare_gguf_source` requires the canonical plugin path, a positive
+explicit device byte ceiling, and a single Dense causal token decoder with
+indexed logits, a generated mask, and FP16 append K/V. Loading inherits the
+prepared factory and source mappings or requires an exact matching selection;
+it never falls back to ordinary execution. The EP owns replay and physical
+K/V; cancellation leaves the prior named turn committed. This opt-in does
+not admit companion inputs, speculation, or automatic AMD selection.
+
 For legacy GGUF companions declaring `clip.has_llava_projector`, the
 `clip.vision.projection_dim` field describes CLIP's own head. The separate
 media projector gets its output width from its tensors; that width must match
@@ -37,6 +48,44 @@ matching batch-one Float32 NCHW input and rejects grids whose score and mask
 intermediates exceed its 512 MiB feasibility limit. Windowed GGUF admission still
 refuses this profile: the serving path does not yet bind a request's resolved
 grid to the corresponding graph or use its feature count for admission.
+
+### Muse Glimmer 1.5 DFlash-2
+
+Start with the original trunk GGUF and one matching DFlash-2 companion:
+
+```sh
+nxrt serve UD-Q4_K_XL.gguf --device cpu --model-id muse --ctx-size 1024 \
+  --parallel 1 --no-mmproj \
+  --dflash-model dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf \
+  --spec-type dflash2 --spec-draft-max 8 --speculative-aliases
+```
+
+For hybrid KV, add `--cache-type-k q4_1 --cache-type-v q4_1
+--cache-type-k-swa f16 --cache-type-v-swa f16`. The drafter uses its own
+sliding K/V ring: it does not read or quantize the target's global K/V.
+Compare `muse@dflash2` and `muse@plain` with the same deterministic request
+(`temperature: 0`) and cache flags; `GET /v1/speculative?model=muse` reports
+proposals, accepted tokens, and verification steps. Use separate fresh
+prompts for the comparisons. A trunk without the required taps must be
+reloaded with `--dflash-model` before using that drafter.
+
+Select the exact published companion path rather than relying on a filename
+glob in a repository with multiple variants:
+
+| Published source (pinned revision) | Companion files |
+|---|---|
+| [Unsloth](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/3fd47b689ebdc2e160b537717cae869a85e1811a) | `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`; `dflash/dflash-Muse-Glimmer-1.5-30B-{BF16,NVFP4,Q8_0}.gguf` (choose one suffix) |
+| [Meta](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa) | `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` |
+
+For example, `hf download unsloth/Muse-Glimmer-1.5-30B-GGUF
+dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf --revision
+3fd47b689ebdc2e160b537717cae869a85e1811a` resolves the nested NVFP4 file.
+Use the returned local path for `--dflash-model`. The pair must agree on
+token IDs, required target block inputs, and shared embedding and head
+geometry. Per-file generation, partial rollback, and greedy parity are
+tracked in the [compatibility ledger](LLAMA_CPP_COMPATIBILITY.md#muse-glimmer-15-dflash-2).
+
+### NemoChonk Nano
 
 For NemoChonk Nano, point `nxrt generate` at the first decoder shard and keep
 the other shard in the same directory. The importer keeps the original packed
@@ -102,7 +151,14 @@ audio projector weights through `mm.a.*`; unscoped `mm.*` belongs to vision.
 Audio-only companions may use scoped and legacy unscoped names for distinct
 projector slots, but duplicate aliases for the same slot are rejected.
 
-For standalone decoder verification, `nxrt_mobius::gguf::build_mrope` lowers
+To reproduce the opt-in CPU frontend fixture, run
+`python crates/onnx-gguf-importer/tests/fixtures/run_qwen2a_encoded_contract.py`.
+It verifies two pinned upstream JSON files and a 512 KiB projector header
+range, then tests an encoded WAV through mel preprocessing and checks the
+original projector's graph geometry. It does not run projector weights,
+splice embeddings, or enable encoded-audio serving. Normal tests stay offline.
+
+For standalone decoder verification, `onnx_gguf_importer::build_mrope` lowers
 declared `qwen2vl.rope.dimension_sections` into an explicit INT64
 `[3, batch, tokens]` position input ordered as temporal, height, width. The
 caller supplies the rotary continuation coordinate independently of the
@@ -144,6 +200,166 @@ the prior decoder is not reset.
 The supplied byte slice is bounded before preprocessing;
 this cap is not process RSS accounting. Raw workflow inputs cannot enter this
 route.
+
+### Muse Glimmer 1.5 image and video projectors
+
+The published Muse Glimmer 1.5 `mmproj` files declare
+`clip.projector_type=muse-glimmer-1.5`. This is a separate selector from the
+legacy `muse-glimmer` projector; neither name aliases the other. The ordinary
+paired-image path (`clip::build`/`clip::resolve`) refuses it, because its
+images and videos need per-rectangle graphs. Use
+`onnx_gguf_importer::clip::resolve_media_projector` instead; it returns `None`
+for fixed-square selectors. It follows llama.cpp
+b13581 (`models/muse-glimmer.cpp`, `mtmd-image.cpp`, `mtmd-helper.cpp`):
+
+- **Temporal patch convolution:** two slices, `v.patch_embd.weight` and
+  `v.patch_embd.weight.1`. A still image applies both slices to itself. A
+  video pair applies slice 0 to the earlier frame and slice 1 to the later
+  one.
+- **Positions:** a learned square position table, resized with half-pixel
+  bilinear interpolation to the actual patch grid. This is followed by 2D
+  adjacent-pair RoPE, width first, without the legacy height/width swap.
+- **Attention:** windowed attention over 32×32-patch tiles anchored at the
+  top-left. Every fourth layer and the final layer attend globally.
+  Activations are erf-GELU, even though `clip.use_gelu` is set.
+- **Projector:** a channel-major 2×2 pixel shuffle, then a three-layer
+  erf-GELU MLP (`mm.0`, `mm.1`, `mm.2`). Videos apply 2×2 average pooling
+  before the shuffle.
+- **Image grid:** the aspect-preserving grid of transformers
+  `get_aspect_ratio_preserving_size`, in 28-pixel units, at most 1024 tokens
+  by default (limit 4096). The image is stretched to the grid without padding,
+  using Pillow-compatible Lanczos (`pillow_lanczos`) and mean/std 0.5. An
+  image contributes `(width/28)·(height/28)` rows.
+- **Video grid:** frames use 56-pixel units, at most 256 tokens per frame
+  pair. Each pair contributes `(width/56)·(height/56)` rows.
+- **Video sampling:** 2 fps, rounded down to an even count of 2 to 600
+  frames, using float32 `linspace(...).long()` indices that always include
+  the final frame. A one-frame video duplicates that frame.
+- **Prompt layout:** each pair is preceded by `Time: %.1fs`; every pair after
+  the first is also preceded by `<|vid_frame_separator|>`. The whole video is
+  wrapped in `<|vid_start|>…<|vid_end|>`, and an image in
+  `<|image_start|>…<|image_end|>`.
+
+nxrt links no video codec. `nxrt_preprocess::video_input::FfmpegVideoDecoder`
+runs `ffmpeg` and `ffprobe` (FFmpeg 5.1 or newer, for `-fps_mode`) from one
+explicitly configured directory. It never searches `PATH`. Encoded bytes,
+source frames, frame pixels, sampled frames and wall-clock time are bounded,
+and every failure names the limit or missing executable. Frames are decoded at
+the stored size; they are scaled only for a non-square pixel aspect ratio,
+with the same filter as llama.cpp.
+
+Loading a decoder with a `muse-glimmer-1.5` `mmproj` prepares an explicit
+Native CPU projected-media worker. The projector declares its capability as a
+`ProjectedMediaProfile` (limits, prompt tokens, video pooling and frame-pair
+label); the Engine, CLI and HTTP APIs read that profile and name no model.
+Each image or video is compiled for its exact rectangle and projected on the
+CPU. The interior delimiters and timestamps are
+embedded with the decoder's own token table, and the whole run is spliced as one
+contiguous feature block with sequential positions. Media turns are buffered
+and stateless. They reject sessions, streaming, tools, speculation (including
+DFlash) and retained prefixes. A model loaded this way accepts only these
+entry points, including for text-only turns; ordinary generation is refused
+with an error that names them.
+
+- **Library:** `PreparedModel::projected_media_capabilities()` reports the
+  declared image/video support. Render with
+  `PreparedModel::prepare_media_chat_prompt` using typed
+  `TemplateContentPart::Image` and `TemplateContentPart::Video {}` parts. Then
+  call `Engine::generate_projected_media_cpu` with
+  `EncodedMedia::{Image, Video}` bytes in `media_kinds()` order.
+- **CLI:**
+  `nxrt generate model.gguf "describe" --mmproj mmproj.gguf --image a.png --video clip.mp4 --video-codec-dir <ffmpeg-bin>`.
+  The prompt lists all `--image` files, then all `--video` files, then the
+  text, in one user message.
+- **HTTP:** `nxrt-server … --mmproj mmproj.gguf --video-codec-dir <ffmpeg-bin>`
+  accepts, in any order, within one user message:
+  - `{"type":"image_url","image_url":{"url":…}}`
+  - `{"type":"input_video","input_video":{"data":…}}` (llama.cpp)
+  - `{"type":"video_url","video_url":{"url":…}}`
+
+  Each value is an HTTP(S) URL, a `data:image/…;base64,` or
+  `data:video/…;base64,` URI, or raw base64. All attachments share the
+  20 MB encoded budget. Requests must use `stream=false` and no session.
+  Video parts are rejected unless the loaded mmproj declares video
+  projection.
+
+Without `--video-codec-dir`, images and text still work, and video requests
+fail with an error naming the flag.
+
+**Status:** the projector graph is exercised by a synthetic scalar oracle
+(`crates/onnx-gguf-importer/tests/gguf_muse_glimmer_vision.rs`). Preprocessing is
+covered by Pillow 13 Lanczos reference values and the sampling, grid and
+FFmpeg frame-accounting unit tests. The Engine, CLI and HTTP binding builds
+under Bazel (`//:nxrt`, `//:nxrt-server-bin`), and the wired
+`//:nxrt-cli-prompt` and `//:nxrt-engine-speculative` tests pass. It has not
+yet run against real weights. Real-weight image and video acceptance on the four published
+projectors (Unsloth BF16/Q4_K_M/Q8_0 and Meta INT4) against `llama-mtmd-cli`
+b13581 is still pending.
+
+For one encoded audio span, prepare a separate explicit Native CPU Engine with
+`GgufImportPolicy::single_window_audio_max_peak_kv_bytes`, the original Qwen2A
+`mmproj`, the matching thinker JSON as `hf_config`, and the matching preprocessor
+JSON under the `audio_processor` auxiliary role. The decoder must support
+MRoPE and FP32 append KV. Pass encoded audio and a pretokenized prompt to
+`Engine::generate_single_window_audio_cpu`, with the insertion index immediately
+after the original audio opener and before the original closer. Omit the audio
+placeholder ID; the Engine inserts the exact number of completed projector
+rows and derives the rotary tape for those rows.
+
+The worker rejects recordings outside one encoder window and checks physical
+context and peak Host KV before running the projector. A failed or cancelled
+turn does not commit decoder state; a successful turn does not retain audio
+KV. Automatic companion detection is unchanged.
+
+A server configured programmatically with this same explicit Engine policy
+also accepts one buffered `/v1/chat/completions` request with one `input_audio`
+part (`format: "wav"`, base64 `data`). Its original template must render a
+structural audio slot and preserve the surrounding token IDs when compared
+with the empty slot. If adjoining text retokenizes across the empty join,
+adjust the text boundary; no whitespace is inserted automatically. Usage
+counts the physical rows actually evaluated, including the projected audio.
+This opt-in does not expose a CLI switch, streaming, token counting, other
+endpoints, persistent sessions, slots, tools, multiple choices, mixed media,
+multiple encoder windows, or CUDA.
+
+To reproduce the original Omni acceptance, put the following verified local
+files in `OMNI_AUDIO_ACCEPTANCE_ROOT`. Use `sha256sum` or `Get-FileHash` to
+check each file before running the probe. The probe never downloads assets.
+
+| Local file | Source | SHA-256 |
+|---|---|---|
+| `Qwen2.5-Omni-3B-Q4_K_M.gguf` | [Pinned GGUF release](https://huggingface.co/ggml-org/Qwen2.5-Omni-3B-GGUF/tree/75f1b73b657a50f5092502799457ccb4a4a1f9df) | `4b0bd358c1e9ec55dd3055ef6d71c958c821533d85916a10cfa89c4552a86e29` |
+| `mmproj-Qwen2.5-Omni-3B-f16.gguf` | Same GGUF release | `f6d9276e9fa4f060c7abdbe886786cf31a8911b62770f8a54b7581b7b99fa27e` |
+| `config.json` | [Pinned thinker config](https://huggingface.co/Qwen/Qwen2.5-Omni-3B/blob/f75b40e3da2003cdd6e1829b1f420ca70797c34e/config.json) | `20790f362c37a1718a3e764f597ae33dfc20177399762018dffaabf8321d4dd1` |
+| `preprocessor.json` | [Pinned `preprocessor_config.json`](https://huggingface.co/Qwen/Qwen2.5-Omni-3B/blob/f75b40e3da2003cdd6e1829b1f420ca70797c34e/preprocessor_config.json) | `b47055ce61463ce143e9aab741d55c0aa520801a0a5d63be73c5b17cecb6bc69` |
+
+```sh
+cargo test --locked -p nxrt-engine --test gguf_single_window_audio_native \
+  -- --ignored --exact original_omni_cpu_audio_prepare_project_splice_continue_and_retire --nocapture
+```
+
+The ignored probe runs the actual `prepare_model_source` → `from_prepared` →
+`generate_single_window_audio_cpu` path with a 641-sample WAV and the original
+tokenizer. It checks one projected row, decoder continuation, and audio KV
+retirement. The pinned run observed 15 lexical and 16 physical positions.
+The synthetic regression checks exact rotary coordinates; the original probe
+neither captures the tape nor compares to an upstream numerical reference.
+
+For the buffered HTTP probe, set `OMNI_ORIGINAL_HTTP_ROOT` to the same
+verified local asset directory:
+
+```sh
+cargo test --locked -p nxrt-server --test gguf_single_window_audio_http \
+  -- --ignored --exact original_omni_buffered_chat_http_projects_once_and_reports_physical_usage --nocapture
+```
+
+The probe posts one accepted Chat JSON request to the actual in-process Axum
+router, with the original template and newline-separated audio boundary. It
+checks physical usage and assistant content against the model's typed plan
+and returned token records, with no retained media KV or named session. The
+pinned run observed 25 lexical IDs, 26 physical prompt positions, and two
+generated tokens. It also checks streaming and malformed WAV refusal. The
+probe neither downloads weights nor uses a TCP connection.
 
 To opt into one still image per stateless `/v1/chat/completions` request:
 

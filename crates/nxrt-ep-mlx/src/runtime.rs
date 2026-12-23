@@ -831,7 +831,7 @@ mod tests {
         NodeDesc::new(
             op.into(),
             String::new(),
-            18,
+            29,
             crate::registry::CompileShapeSafety::Shapeless,
         )
     }
@@ -973,7 +973,7 @@ mod tests {
         let mut node = NodeDesc::new(
             "Elu".to_string(),
             String::new(),
-            6,
+            29,
             crate::registry::CompileShapeSafety::Shapeless,
         );
         node.outputs.push(OutRef {

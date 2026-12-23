@@ -1,5 +1,4 @@
-//! GPU **reductions** over arbitrary axes with `keepdims`
-//! (`docs/execution/CUDA_COVERAGE.md`, "Normalization & softmax" / reduce rows).
+//! GPU **reductions** over arbitrary axes with `keepdims`.
 //!
 //! `ReduceSum` and `ReduceMean` prefer the typed NVRTC block reduction, which
 //! does f32/fp16/bf16 IO with f32 register accumulation in a single
@@ -1001,6 +1000,13 @@ macro_rules! reduce_factory {
                         .and_then(|v| u64::try_from(v).ok())
                         .unwrap_or(1),
                     axes_attr,
+                    immutable_axes: node
+                        .runtime_artifact::<nxrt_ep_api::shape_operands::ImmutableI64Operand>()
+                        .and_then(|proof| proof.for_node(node, 1))
+                        .map(|axes| ImmutableAxes {
+                            values: axes.to_vec(),
+                            bound: false,
+                        }),
                     keepdims,
                     noop_with_empty_axes,
                     runtime: self.runtime.clone(),
@@ -1031,6 +1037,7 @@ pub struct ReduceKernel {
     op: ReduceOp,
     opset: u64,
     axes_attr: Option<Vec<i64>>,
+    immutable_axes: Option<ImmutableAxes>,
     keepdims: bool,
     noop_with_empty_axes: bool,
     runtime: Arc<CudaRuntime>,
@@ -1300,6 +1307,12 @@ pub(crate) fn resolve_reduce_mask(
     Ok(reduce)
 }
 
+#[derive(Debug)]
+struct ImmutableAxes {
+    values: Vec<i64>,
+    bound: bool,
+}
+
 impl ReduceKernel {
     fn capture_signature(
         &self,
@@ -1436,6 +1449,23 @@ impl ReduceKernel {
         inputs: &[TensorView],
         capturing: bool,
     ) -> Result<Option<Vec<i64>>> {
+        if let Some(proof) = &self.immutable_axes {
+            let values = &proof.values;
+            if !proof.bound
+                || !inputs.get(1).is_some_and(|axes| {
+                    !axes.is_absent()
+                        && axes.dtype == DataType::Int64
+                        && axes.shape == [values.len()]
+                        && axes.is_contiguous()
+                })
+            {
+                return Err(EpError::KernelFailed(format!(
+                    "cuda_ep {op}: bind the region's proven contiguous Int64 axes with {} element(s)",
+                    values.len(),
+                )));
+            }
+            return Ok(Some(values.clone()));
+        }
         let Some(axes) = inputs.get(1).filter(|axes| !axes.is_absent()) else {
             return Ok(self.axes_attr.clone());
         };
@@ -1661,7 +1691,9 @@ impl ReduceKernel {
         {
             return Ok(WorkspaceRequirement::NONE);
         }
-        let axes_raw = if inputs.get(1).is_some_and(|axes| axes.present) {
+        let axes_raw = if let Some(proof) = &self.immutable_axes {
+            Some(proof.values.clone())
+        } else if inputs.get(1).is_some_and(|axes| axes.present) {
             self.capture_ready
                 .lock()
                 .map_err(|_| {
@@ -2026,6 +2058,7 @@ impl ReduceKernel {
         // Integer and BOOL routes check that runtime axes still match the
         // warmed device offsets before replay consumes them.
         if capturing
+            && self.immutable_axes.is_none()
             && matches!(x.dtype, DataType::Int32 | DataType::Int64 | DataType::Bool)
             && let Some(axes) = inputs.get(1).filter(|axes| !axes.is_absent())
         {
@@ -2268,6 +2301,12 @@ impl ReduceKernel {
 }
 
 impl Kernel for ReduceKernel {
+    fn set_constant_inputs(&mut self, constant_inputs: &[bool]) {
+        if let Some(proof) = self.immutable_axes.as_mut() {
+            proof.bound = constant_inputs.get(1) == Some(&true);
+        }
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.run(inputs, outputs, None)
     }
@@ -2952,6 +2991,7 @@ mod claim_probes {
             op,
             opset: BOOL_EXTREMA_OPSET,
             axes_attr: Some(vec![1]),
+            immutable_axes: None,
             keepdims: false,
             noop_with_empty_axes: false,
             runtime: runtime.clone(),
@@ -2959,6 +2999,71 @@ mod claim_probes {
             prepared_execution: Mutex::new(None),
             capture_ready: Mutex::new(None),
         }
+    }
+
+    #[test]
+    #[cfg(feature = "gpu-tests")]
+    fn proven_reduction_axes_do_not_require_device_readback() {
+        let (_provider, runtime) = maybe_runtime().expect("CUDA device required with gpu-tests");
+        let mut reduction = kernel(&runtime, ReduceOp::Sum);
+        reduction.immutable_axes = Some(super::ImmutableAxes {
+            values: vec![1],
+            bound: false,
+        });
+        let data = [1_i32, 2, 3, 4, 5, 6];
+        let input = runtime.alloc_raw(std::mem::size_of_val(&data)).unwrap();
+        let axes = runtime.alloc_raw(8).unwrap();
+        let output = runtime.alloc_raw(8).unwrap();
+        let bytes = data.map(i32::to_ne_bytes).concat();
+        // SAFETY: both sources fit exactly in their live device allocations.
+        unsafe {
+            runtime.htod(&bytes, input).unwrap();
+            runtime.htod(&1_i64.to_ne_bytes(), axes).unwrap();
+        }
+        let device = DeviceId::cuda(0);
+        let inputs = [
+            TensorView::new(
+                DevicePtr(input as usize as *const c_void),
+                DataType::Int32,
+                &[2, 3],
+                &[3, 1],
+                device,
+            ),
+            TensorView::new(
+                DevicePtr(axes as usize as *const c_void),
+                DataType::Int64,
+                &[1],
+                &[1],
+                device,
+            ),
+        ];
+        let mut outputs = [TensorMut::new(
+            DevicePtrMut(output as usize as *mut c_void),
+            DataType::Int32,
+            &[2],
+            &[1],
+            device,
+        )];
+        let before = runtime.transfer_counts();
+        let unbound = reduction.execute(&inputs, &mut outputs).unwrap_err();
+        assert!(unbound.to_string().contains("proven contiguous Int64 axes"));
+        reduction.set_constant_inputs(&[false, true]);
+        reduction.execute(&inputs, &mut outputs).unwrap();
+        let after = runtime.transfer_counts();
+        assert_eq!(before.device_to_host, after.device_to_host);
+        let mut actual = [0; 8];
+        // SAFETY: output backing covers both i32 elements, and no work uses
+        // these buffers after the synchronous download.
+        unsafe {
+            runtime.dtoh(&mut actual, output).unwrap();
+            runtime.free_raw(output).unwrap();
+            runtime.free_raw(axes).unwrap();
+            runtime.free_raw(input).unwrap();
+        }
+        assert_eq!(
+            actual.as_slice(),
+            [6_i32, 15].map(i32::to_ne_bytes).concat()
+        );
     }
 
     fn run_i32(runtime: &Arc<CudaRuntime>, op: ReduceOp, data: &[i32]) -> Vec<i32> {

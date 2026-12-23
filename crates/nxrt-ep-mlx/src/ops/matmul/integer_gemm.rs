@@ -221,9 +221,6 @@ fn product(
 }
 
 pub(super) fn integer_gemm_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
-    if n.since_version < 29 {
-        return Err("Integer Gemm requires the version-29 handler; use floating-point Gemm for older schemas".into());
-    }
     let alpha = integer_gemm_scale(n.floats.get("alpha").copied().unwrap_or(1.0), "alpha")?;
     let beta = integer_gemm_scale(n.floats.get("beta").copied().unwrap_or(1.0), "beta")?;
     let (a_shape, dtype, a) = read_input(ctx, n, 0)?;

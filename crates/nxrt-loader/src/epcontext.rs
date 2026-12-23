@@ -1,19 +1,19 @@
-//! `com.microsoft::EPContext` node support — the load path (§55.3).
+//! `com.microsoft::EPContext` node support — the load path.
 //!
 //! An `EPContext` node is the **on-disk / interchange form** of a compiled-EP
-//! context (§55.1): an ordinary ONNX contrib node (`op_type = "EPContext"`,
+//! context: an ordinary ONNX contrib node (`op_type = "EPContext"`,
 //! `domain = "com.microsoft"`) that either embeds a pre-compiled vendor blob
 //! inline or references it in an external file. This module provides:
 //!
 //! * [`EpContextNode`] — a typed *view* over an ordinary IR [`Node`], parsing
-//!   the §55.2 attributes. No new IR node kind is introduced.
+//!   the EPContext attributes. No new IR node kind is introduced.
 //! * [`ep_context_nodes`] — enumerate the `EPContext` nodes in a [`Graph`].
 //! * [`resolve_ep_context`] — turn the `ep_cache_context` attribute into an
 //!   [`EpContextBlob`] (inline bytes, or a read-only `mmap` of an external file
-//!   resolved relative to the model directory, §55.3).
+//!   resolved relative to the model directory).
 //!
 //! The loader **never interprets** the blob bytes — they are opaque vendor
-//! payload handed to whichever EP claims the node's `source` key (§55.6),
+//! payload handed to whichever EP claims the node's `source` key,
 //! which is out of scope here (owned by the session + ep-api).
 
 use std::fs::File;
@@ -24,17 +24,17 @@ use nxrt_ir::{Attribute, Graph, Node, NodeId, ValueId};
 
 use crate::{LoaderError, pathsafe::guarded_join};
 
-/// The op type of an EPContext node. Shared with the §55.4 writer so the dump
+/// The op type of an EPContext node. Shared with the writer so the dump
 /// path never re-invents the literal.
 pub(crate) const EP_CONTEXT_OP: &str = "EPContext";
 /// The (single, non-aliased) domain EPContext nodes live in. The shape-inference
 /// registry only normalises the default ONNX domain (`ai.onnx` ⇄ `""`); there is
-/// no `com.microsoft` alias to normalise, so an exact match is correct (§55.3).
-/// Shared with the §55.4 writer (opset import + node domain).
+/// no `com.microsoft` alias to normalise, so an exact match is correct.
+/// Shared with the writer (opset import + node domain).
 pub(crate) const MS_DOMAIN: &str = "com.microsoft";
 
-/// Attribute names (§55.2). Shared between the load path (this module) and the
-/// §55.4 dump path (`crate::writer`) so both sides key on identical strings.
+/// Attribute names. Shared between the load path (this module) and the
+/// dump path (`crate::writer`) so both sides key on identical strings.
 pub(crate) mod attr {
     pub const MAIN_CONTEXT: &str = "main_context";
     pub const EP_CACHE_CONTEXT: &str = "ep_cache_context";
@@ -44,9 +44,9 @@ pub(crate) mod attr {
     pub const PARTITION_NAME: &str = "partition_name";
 }
 
-/// Whether the payload lives inline in the node or in an external file (§55.2).
+/// Whether the payload lives inline in the node or in an external file.
 ///
-/// Mirrors the `embed_mode` attribute: `1` (or absent, the §55.2 default) means
+/// Mirrors the `embed_mode` attribute: `1` (or absent, the default) means
 /// [`Embedded`](EmbedMode::Embedded); `0` means [`ExternalFile`](EmbedMode::ExternalFile).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmbedMode {
@@ -59,7 +59,7 @@ pub enum EmbedMode {
 
 impl EmbedMode {
     /// Decode the `embed_mode` attribute integer. Only `0` selects the external
-    /// file; every other value (including the §55.2 default `1`) is treated as
+    /// file; every other value (including the default `1`) is treated as
     /// [`Embedded`] — the fail-closed choice, since it never touches the
     /// filesystem.
     fn from_attr_int(v: i64) -> Self {
@@ -70,7 +70,7 @@ impl EmbedMode {
     }
 }
 
-/// Where the compiled blob physically lives after load-time resolution (§55.3).
+/// Where the compiled blob physically lives after load-time resolution.
 ///
 /// The loader treats the bytes as opaque; it never parses them.
 #[derive(Debug)]
@@ -97,8 +97,8 @@ impl EpContextBlob {
     }
 }
 
-/// A typed view over a `com.microsoft::EPContext` node in the [`Graph`] IR
-/// (§55.3). Backed by an ordinary [`Node`] plus its attributes — no separate IR
+/// A typed view over a `com.microsoft::EPContext` node in the [`Graph`] IR.
+/// Backed by an ordinary [`Node`] plus its attributes — no separate IR
 /// node kind. Constructed via [`EpContextNode::from_node`] or enumerated with
 /// [`ep_context_nodes`].
 ///
@@ -109,11 +109,11 @@ impl EpContextBlob {
 pub struct EpContextNode<'g> {
     /// The id of the backing IR node.
     pub node: NodeId,
-    /// `source` attribute — the EP dispatch key (§55.6). `None` if absent.
+    /// `source` attribute — the EP dispatch key. `None` if absent.
     pub source: Option<&'g str>,
-    /// `main_context != 0` (§55.2 default `true` when the attribute is absent).
+    /// `main_context != 0` (default `true` when the attribute is absent).
     pub main_context: bool,
-    /// Embedded vs. external payload (§55.2 default [`EmbedMode::Embedded`]).
+    /// Embedded vs. external payload (default [`EmbedMode::Embedded`]).
     pub embed_mode: EmbedMode,
     /// `ep_sdk_version` attribute — SDK/toolchain version (diagnostics).
     pub sdk_version: Option<&'g str>,
@@ -127,7 +127,7 @@ pub struct EpContextNode<'g> {
 impl<'g> EpContextNode<'g> {
     /// Build the typed view if `node` is a `com.microsoft::EPContext` node,
     /// otherwise `None`. Attribute parsing is defensive: missing or wrong-typed
-    /// attributes fall back to the §55.2 defaults rather than erroring.
+    /// attributes fall back to the defaults rather than erroring.
     pub fn from_node(node: &'g Node) -> Option<Self> {
         if !is_ep_context_op(&node.op_type, node.domain()) {
             return None;
@@ -173,7 +173,7 @@ impl<'g> EpContextNode<'g> {
     /// Raw `ep_cache_context` bytes, if present. STRING attributes are stored in
     /// the IR as raw bytes (see `Attribute::String`), so a binary payload is
     /// never mangled by UTF-8 decoding. A `UINT8`/opaque tensor is accepted as a
-    /// fallback (e.g. a hand-built graph) (§55.3).
+    /// fallback (e.g. a hand-built graph).
     fn ep_cache_context_bytes(&self) -> Option<&'g [u8]> {
         match self.inner.attributes.get(attr::EP_CACHE_CONTEXT)? {
             Attribute::String(s) => Some(s),
@@ -198,8 +198,8 @@ fn str_attr<'g>(node: &'g Node, name: &str) -> Option<&'g str> {
 }
 
 /// Enumerate the `com.microsoft::EPContext` nodes in `graph` as typed views
-/// (§55.3, recognition helper). The session dispatches each one on its `source`
-/// key via the `EpContextRegistry` (§55.6, owned by ep-api/session).
+/// (recognition helper). The session dispatches each one on its `source`
+/// key via the `EpContextRegistry` (owned by ep-api/session).
 pub fn ep_context_nodes(graph: &Graph) -> impl Iterator<Item = EpContextNode<'_>> {
     graph.nodes().values().filter_map(EpContextNode::from_node)
 }
@@ -209,12 +209,12 @@ pub fn ep_context_node_ids(graph: &Graph) -> Vec<NodeId> {
     ep_context_nodes(graph).map(|n| n.node).collect()
 }
 
-/// Resolve the payload for one `EPContext` node (§55.3).
+/// Resolve the payload for one `EPContext` node.
 ///
 /// * `embed_mode = 1` → copy the inline `ep_cache_context` bytes into
 ///   [`EpContextBlob::Embedded`].
 /// * `embed_mode = 0` → treat `ep_cache_context` as a path **relative to the
-///   model directory** (identical policy to external-weight resolution, §19.2),
+///   model directory** (identical policy to external-weight resolution),
 ///   guard it against traversal/absolute escapes, then open + `mmap` it
 ///   read-only into [`EpContextBlob::External`]. The bytes are never eagerly
 ///   copied into the graph.
@@ -252,9 +252,9 @@ pub fn resolve_ep_context(
 }
 
 /// Join a relative external-context path onto `model_dir`, rejecting anything
-/// that escapes the model directory (§55.3 path-safety).
+/// that escapes the model directory (path-safety).
 ///
-/// Like external-weight resolution (`weights.rs` §19.2), this rejects absolute
+/// Like external-weight resolution (`weights.rs`), this rejects absolute
 /// paths, filesystem roots/prefixes, and any `..` component before joining the
 /// stored location to the model directory.
 fn resolve_external_path(model_dir: &Path, rel: &str) -> Result<PathBuf, LoaderError> {

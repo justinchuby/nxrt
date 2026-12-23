@@ -20,7 +20,7 @@ fn unavailable(reason: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("AMD GPU opset-29 RMSNormalization: {reason}"))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Spec {
     axis: i64,
     pub(crate) epsilon: f32,
@@ -305,6 +305,21 @@ impl RmsNorm {
         }
         let mut width = width as u64;
         let mut epsilon = self.spec.epsilon;
+        if let Some(recording) = recording {
+            // SAFETY: The existing ABI, including dynamic LDS, is unchanged.
+            // Native retains the checked input, scale and output through its fence.
+            return unsafe {
+                record_rms(
+                    &self.kernel,
+                    recording,
+                    blocks,
+                    width,
+                    epsilon,
+                    [src, weight],
+                    dst,
+                )
+            };
+        }
         let mut args = [
             ptr_arg(&mut src),
             ptr_arg(&mut weight),
@@ -312,26 +327,44 @@ impl RmsNorm {
             ptr_arg(&mut width),
             ptr_arg(&mut epsilon),
         ];
-        if let Some(recording) = recording {
-            // SAFETY: The existing ABI, including dynamic LDS, is unchanged.
-            // Native retains the checked input, scale and output through its fence.
-            return unsafe {
-                self.kernel.record_graph_node_with_shared(
-                    recording,
-                    "retained RMSNorm",
-                    blocks,
-                    THREADS,
-                    SHARED_BYTES,
-                    &mut args,
-                )
-            };
-        }
         // SAFETY: ABI, device, extent and disjointness were checked above, and
         // the buffers stay borrowed until the stream completes.
         unsafe {
             self.kernel
                 .launch_with_shared(blocks, THREADS, SHARED_BYTES, &mut args)
         }
+    }
+}
+
+/// # Safety
+/// The caller must bind the checked dense rows and immutable scale on the graph's
+/// device. X and Y must be disjoint or exactly equal; scale never aliases Y.
+/// The graph must own and fence all bindings, and order the producer of X first.
+pub(crate) unsafe fn record_rms(
+    kernel: &Arc<HipKernel>,
+    graph: &mut InvocationGraph,
+    blocks: u32,
+    mut width: u64,
+    mut epsilon: f32,
+    [mut x, mut scale]: [*const c_void; 2],
+    mut y: *mut c_void,
+) -> Result<()> {
+    // Each block reduces an entire row before any lane writes its own columns.
+    unsafe {
+        kernel.record_graph_node_with_shared(
+            graph,
+            "retained RMSNorm",
+            blocks,
+            THREADS,
+            SHARED_BYTES,
+            &mut [
+                ptr_arg(&mut x),
+                ptr_arg(&mut scale),
+                ptr_arg(&mut y),
+                ptr_arg(&mut width),
+                ptr_arg(&mut epsilon),
+            ],
+        )
     }
 }
 

@@ -145,71 +145,63 @@ pub(super) fn application(name: &str, contract: TensorContract, media: bool) -> 
 }
 pub(super) fn attach(
     imported: &mut PreparedImport,
-    decoder: nxrt_mobius::gguf::BuiltModel,
-    metadata_document: serde_json::Value,
+    decoder: nxrt_mobius::models::decoder::BuiltModel,
     group: &nxrt_loader::AdmittedGgufGroup<'_>,
     config: &EngineConfig,
     control: &crate::ModelLoadControl,
 ) -> anyhow::Result<()> {
-    attach_multimodal(
-        imported,
-        decoder,
-        metadata_document,
-        group,
-        config,
-        control,
-        true,
-        false,
-    )
+    attach_multimodal(imported, decoder, group, config, control, true, false)
 }
 
 pub(super) fn attach_audio(
     imported: &mut PreparedImport,
-    decoder: nxrt_mobius::gguf::BuiltModel,
-    metadata_document: serde_json::Value,
+    decoder: nxrt_mobius::models::decoder::BuiltModel,
     group: &nxrt_loader::AdmittedGgufGroup<'_>,
     config: &EngineConfig,
     control: &crate::ModelLoadControl,
 ) -> anyhow::Result<()> {
-    attach_multimodal(
-        imported,
-        decoder,
-        metadata_document,
-        group,
-        config,
-        control,
-        false,
-        true,
-    )
+    attach_multimodal(imported, decoder, group, config, control, false, true)
 }
 
 pub(super) fn attach_vision_and_audio(
     imported: &mut PreparedImport,
-    decoder: nxrt_mobius::gguf::BuiltModel,
-    metadata_document: serde_json::Value,
+    decoder: nxrt_mobius::models::decoder::BuiltModel,
     group: &nxrt_loader::AdmittedGgufGroup<'_>,
     config: &EngineConfig,
     control: &crate::ModelLoadControl,
 ) -> anyhow::Result<()> {
-    attach_multimodal(
-        imported,
-        decoder,
-        metadata_document,
-        group,
-        config,
-        control,
-        true,
-        true,
-    )
+    attach_multimodal(imported, decoder, group, config, control, true, true)
 }
 
 pub(super) fn attach_windowed_image(
     imported: &mut PreparedImport,
-    decoder: nxrt_mobius::gguf::BuiltModel,
-    metadata_document: serde_json::Value,
+    decoder: nxrt_mobius::models::decoder::BuiltModel,
     worker: crate::multimodal::windowed_image::WindowedImageWorker,
     config: &EngineConfig,
 ) -> anyhow::Result<()> {
+    attach_windowed_span(imported, decoder, "image", config)?;
+    imported.windowed_image = Some(worker);
+    Ok(())
+}
+
+pub(super) fn attach_windowed_audio(
+    imported: &mut PreparedImport,
+    decoder: nxrt_mobius::models::decoder::BuiltModel,
+    worker: crate::multimodal::windowed_audio::WindowedAudioWorker,
+    config: &EngineConfig,
+) -> anyhow::Result<()> {
+    attach_windowed_span(imported, decoder, "audio", config)?;
+    imported.windowed_audio = Some(worker);
+    Ok(())
+}
+
+fn attach_windowed_span(
+    imported: &mut PreparedImport,
+    decoder: nxrt_mobius::models::decoder::BuiltModel,
+    span: &str,
+    config: &EngineConfig,
+) -> anyhow::Result<()> {
+    let port = |name| format!("{span}.{name}");
     let graph_info = decoder.graph_info()?;
     let graph_contracts = graph_info
         .inputs
@@ -232,7 +224,7 @@ pub(super) fn attach_windowed_image(
     let producer = nxrt_metadata::decoder_workflow::EmbeddingProducer {
         name: "embedding".into(),
         component: component(
-            &embedding.graph,
+            embedding.graph(),
             "input_preparation",
             &["token_ids", "inputs_embeds"],
         )?,
@@ -240,15 +232,15 @@ pub(super) fn attach_windowed_image(
         iteration_input: Some("iteration".into()),
         embeddings_output: "inputs_embeds".into(),
         inputs: BTreeMap::from([
-            ("features".into(), "image.features".into()),
-            ("insert_at".into(), "image.insert_at".into()),
-            ("prefill_position_ids".into(), "image.positions".into()),
-            ("position_offset".into(), "image.rotary".into()),
+            ("features".into(), port("features")),
+            ("insert_at".into(), port("insert_at")),
+            ("prefill_position_ids".into(), port("positions")),
+            ("position_offset".into(), port("rotary")),
         ]),
         outputs: BTreeMap::from([
-            ("inputs_embeds".into(), "image.embeddings".into()),
-            ("position_ids".into(), "image.step_positions".into()),
-            ("next_position".into(), "image.next_rotary".into()),
+            ("inputs_embeds".into(), port("embeddings")),
+            ("position_ids".into(), port("step_positions")),
+            ("next_position".into(), port("next_rotary")),
         ]),
         decoder_inputs: BTreeMap::from([("position_ids".into(), "position_ids".into())]),
     };
@@ -263,34 +255,34 @@ pub(super) fn attach_windowed_image(
     )?;
     workflow.inputs.remove("application.position_ids");
     let embedding = NativeComponentGraph {
-        graph: embedding.graph,
+        graph: embedding.into_parts().0,
         weights: imported.keyed_files.clone(),
     };
     let component = &workflow.components["embedding"];
     let scalar = component.ports.inputs["position_offset"].clone();
     for (input, contract) in [
-        ("image.features", component.ports.inputs["features"].clone()),
+        (port("features"), component.ports.inputs["features"].clone()),
         (
-            "image.insert_at",
+            port("insert_at"),
             component.ports.inputs["insert_at"].clone(),
         ),
         (
-            "image.positions",
+            port("positions"),
             component.ports.inputs["prefill_position_ids"].clone(),
         ),
-        ("image.initial_rotary", scalar.clone()),
+        (port("initial_rotary"), scalar.clone()),
     ] {
         workflow
             .inputs
-            .insert(input.into(), application(input, contract, false));
+            .insert(input.clone(), application(&input, contract, false));
     }
     workflow.state.insert(
-        "image.rotary".into(),
+        port("rotary"),
         WorkflowStateCell {
             contract: scalar,
             class: WorkflowStateClass::Semantic,
             scope: WorkflowStateScope::Invocation,
-            initializer: "image.initial_rotary".into(),
+            initializer: port("initial_rotary"),
             recurrence: ShapeRecurrence::Invariant,
             management: StateManagement::Workflow,
             release_boundary: None,
@@ -307,9 +299,9 @@ pub(super) fn attach_windowed_image(
         })
         .context("windowed worker decoder lost its declared generation loop")?;
     carried.push(WorkflowCarry {
-        cell: "image.rotary".into(),
+        cell: port("rotary"),
         initial: None,
-        next: "image.next_rotary".into(),
+        next: port("next_rotary"),
     });
     let graphs = BTreeMap::from([
         ("embedding".into(), embedding),
@@ -324,22 +316,175 @@ pub(super) fn attach_windowed_image(
     finish_paired_workflow(
         imported,
         decoder.graph,
-        metadata_document,
         workflow,
-        &graph_info,
+        graphs,
+        serde_json::Map::new(),
+        config,
+    )
+}
+
+/// Per-input media projection: the worker supplies one contiguous Float32
+/// feature block and its insertion row; the ordinary splice keeps sequential
+/// 1D positions.
+pub(super) fn attach_projected_media(
+    imported: &mut PreparedImport,
+    decoder: nxrt_mobius::models::decoder::BuiltModel,
+    worker: crate::multimodal::projected_media::ProjectedMediaWorker,
+    config: &EngineConfig,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        decoder.decoder.sequence_source == Some(SequenceInputKind::InputsEmbeds),
+        "per-input media projection requires the already built InputsEmbeds task; load the decoder with its mmproj"
+    );
+    let hidden = decoder.input_embedding.logical_shape[1];
+    let limits = nxrt_mobius::builder::Limits {
+        max_nodes: config.onnx_load_limits.expanded_nodes.get(),
+        max_inline_bytes: config.gguf_import.graph_bytes.get(),
+    };
+    let embedding_module = embedding::EmbeddingAssembler::new(
+        nxrt_mobius::builder::Parameter::new(decoder.input_embedding.clone()),
+        embedding::SequenceAssembly::InsertDynamicFeatures,
+    )?;
+    let embedding = embedding::EmbeddingTask.build(&embedding_module, limits)?;
+    let graph_info = decoder.graph_info()?;
+    let graph_contracts = graph_info
+        .inputs
+        .iter()
+        .chain(&graph_info.outputs)
+        .map(|port| Ok((port.name.clone(), contract(port, true)?)))
+        .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
+    let producer = nxrt_metadata::decoder_workflow::EmbeddingProducer {
+        name: "embedding".into(),
+        component: component(
+            embedding.graph(),
+            "input_preparation",
+            &["token_ids", "inputs_embeds", "position_ids"],
+        )?,
+        token_input: "token_ids".into(),
+        iteration_input: Some("iteration".into()),
+        embeddings_output: "inputs_embeds".into(),
+        inputs: BTreeMap::from([
+            ("position_offset".into(), "image.position".into()),
+            ("insert_at".into(), "image.insert_at".into()),
+            ("features".into(), "image.features".into()),
+        ]),
+        outputs: BTreeMap::from([
+            ("inputs_embeds".into(), "image.embeddings".into()),
+            ("position_ids".into(), "image.positions".into()),
+            ("next_position".into(), "image.next_position".into()),
+        ]),
+        decoder_inputs: BTreeMap::from([("position_ids".into(), "position_ids".into())]),
+    };
+    let mut workflow = nxrt_metadata::decoder_workflow::decoder_workflow_with_embedding_producer(
+        &decoder.decoder_abi(),
+        nxrt_metadata::ComponentImplementation::Graph,
+        &nxrt_metadata::decoder_workflow::DecoderFacts {
+            max_sequence_length: Some(decoder.max_sequence_length),
+            port_contracts: graph_contracts,
+        },
+        producer,
+    )?;
+    workflow.inputs.remove("application.position_ids");
+    let scalar = TensorContract {
+        dtype: "int64".into(),
+        shape: vec![TensorDimension::Fixed(1)],
+        optional: false,
+        batch_layout: BatchLayout::Shared,
+        padding: vec![],
+    };
+    let features = TensorContract {
+        dtype: "float32".into(),
+        shape: vec![
+            TensorDimension::Any,
+            TensorDimension::Fixed(
+                i64::try_from(hidden).context("decoder width exceeds INT64 contracts")?,
+            ),
+        ],
+        optional: false,
+        batch_layout: BatchLayout::Shared,
+        padding: vec![],
+    };
+    workflow.inputs.insert(
+        "image.zero".into(),
+        WorkflowInput {
+            contract: scalar.clone(),
+            role: SemanticInputRole::Opaque,
+            source: WorkflowInputSource::Literal,
+            required: false,
+            default: Some(LiteralValue::Scalar(ScalarValue::Integer(0))),
+            present_as: None,
+            externally_suppliable: false,
+            prompt_template: None,
+        },
+    );
+    workflow.inputs.insert(
+        "image.features".into(),
+        application("image.features", features, false),
+    );
+    workflow.inputs.insert(
+        "image.insert_at".into(),
+        application("image.insert_at", scalar.clone(), false),
+    );
+    workflow.state.insert(
+        "image.position".into(),
+        WorkflowStateCell {
+            contract: scalar,
+            class: WorkflowStateClass::Semantic,
+            scope: WorkflowStateScope::Invocation,
+            initializer: "image.zero".into(),
+            recurrence: ShapeRecurrence::Invariant,
+            management: StateManagement::Workflow,
+            release_boundary: None,
+            service_group: None,
+            session: None,
+        },
+    );
+    let carried = workflow
+        .steps
+        .iter_mut()
+        .find_map(|step| match step {
+            WorkflowStep::Loop { carried, .. } => Some(carried),
+            _ => None,
+        })
+        .context("media decoder lost its declared generation loop")?;
+    carried.push(WorkflowCarry {
+        cell: "image.position".into(),
+        initial: None,
+        next: "image.next_position".into(),
+    });
+    let graphs = BTreeMap::from([
+        (
+            "embedding".into(),
+            NativeComponentGraph {
+                graph: embedding.into_parts().0,
+                weights: imported.keyed_files.clone(),
+            },
+        ),
+        (
+            "decoder".into(),
+            NativeComponentGraph {
+                graph: decoder.graph.clone(),
+                weights: imported.keyed_files.clone(),
+            },
+        ),
+    ]);
+    finish_paired_workflow(
+        imported,
+        decoder.graph,
+        workflow,
         graphs,
         serde_json::Map::new(),
         config,
     )?;
-    imported.windowed_image = Some(worker);
+    imported.projected_media = Some(worker);
     Ok(())
 }
 
 fn build_audio_preprocessing(
-    audio: &nxrt_mobius::gguf::audio_mmproj::AudioContract,
+    audio: &onnx_gguf_importer::audio_mmproj::AudioContract,
     mel_contract: &TensorContract,
 ) -> anyhow::Result<AudioPreprocessingProgram> {
-    use nxrt_mobius::gguf::audio_mmproj::AudioPreprocessKind;
+    use onnx_gguf_importer::audio_mmproj::AudioPreprocessKind;
     match audio.kind {
         AudioPreprocessKind::RawWaveform => anyhow::bail!(
             "audio mmproj requires framed raw-waveform preprocessing, which is not yet wired for the paired workflow adapter; refusing silent log-mel substitution"
@@ -398,8 +543,7 @@ fn build_audio_preprocessing(
 #[allow(clippy::too_many_arguments)]
 fn attach_multimodal(
     imported: &mut PreparedImport,
-    decoder: nxrt_mobius::gguf::BuiltModel,
-    metadata_document: serde_json::Value,
+    decoder: nxrt_mobius::models::decoder::BuiltModel,
     group: &nxrt_loader::AdmittedGgufGroup<'_>,
     config: &EngineConfig,
     control: &crate::ModelLoadControl,
@@ -412,7 +556,7 @@ fn attach_multimodal(
     );
     let index = &group.index().index;
     let companion_files = group.keyed_files();
-    let bounds = || nxrt_mobius::gguf::clip::BuildOptions {
+    let bounds = || onnx_gguf_importer::clip::BuildOptions {
         max_layers: config.onnx_load_limits.expanded_nodes.get(),
         max_tensors: config.gguf_import.max_fact_values.get(),
         max_nodes: config.onnx_load_limits.expanded_nodes.get(),
@@ -425,7 +569,7 @@ fn attach_multimodal(
     let decoder_hidden = decoder.input_embedding.logical_shape[1];
 
     let vision = if enable_vision {
-        let built = nxrt_mobius::gguf::clip::build(index, bounds())?;
+        let built = onnx_gguf_importer::clip::build(index, bounds())?;
         anyhow::ensure!(
             decoder_hidden == built.model.projected_width,
             "mmproj vision projected width {} does not match decoder embedding width {}; use the companion trained for this decoder instead of reshaping its output",
@@ -452,7 +596,7 @@ fn attach_multimodal(
     };
 
     let audio = if enable_audio {
-        let built = nxrt_mobius::gguf::audio_mmproj::build(index, bounds())?;
+        let built = onnx_gguf_importer::audio_mmproj::build(index, bounds())?;
         anyhow::ensure!(
             decoder_hidden == built.model.projected_width,
             "mmproj audio projected width {} does not match decoder embedding width {}; use the companion trained for this decoder instead of reshaping its output",
@@ -641,7 +785,7 @@ fn attach_multimodal(
     let producer = nxrt_metadata::decoder_workflow::EmbeddingProducer {
         name: "embedding".into(),
         component: component(
-            &embedding.graph,
+            embedding.graph(),
             "input_preparation",
             &["token_ids", "inputs_embeds", "position_ids"],
         )?,
@@ -706,7 +850,7 @@ fn attach_multimodal(
         },
     );
 
-    let mut empty_component = component(&empty_features.graph, "input_preparation", &[])?;
+    let mut empty_component = component(empty_features.graph(), "input_preparation", &[])?;
     empty_component
         .ports
         .outputs
@@ -719,7 +863,7 @@ fn attach_multimodal(
         (
             "empty_features".into(),
             NativeComponentGraph {
-                graph: empty_features.graph,
+                graph: empty_features.into_parts().0,
                 weights: vec![],
             },
         ),
@@ -733,7 +877,7 @@ fn attach_multimodal(
         (
             "embedding".into(),
             NativeComponentGraph {
-                graph: embedding.graph,
+                graph: embedding.into_parts().0,
                 weights: imported.keyed_files.clone(),
             },
         ),
@@ -809,7 +953,7 @@ fn attach_multimodal(
             },
         );
         let mut vision_component = component(
-            &vision.model.artifact.graph,
+            vision.model.artifact.graph(),
             "feature_encoding",
             &["pixel_values"],
         )?;
@@ -827,7 +971,7 @@ fn attach_multimodal(
         graphs.insert(
             "vision".into(),
             NativeComponentGraph {
-                graph: vision.model.artifact.graph,
+                graph: vision.model.artifact.into_parts().0,
                 weights: companion_files.clone(),
             },
         );
@@ -935,7 +1079,7 @@ fn attach_multimodal(
             },
         );
         let mut audio_component = component(
-            &audio.model.artifact.graph,
+            audio.model.artifact.graph(),
             "feature_encoding",
             &["input_features"],
         )?;
@@ -953,7 +1097,7 @@ fn attach_multimodal(
         graphs.insert(
             "audio".into(),
             NativeComponentGraph {
-                graph: audio.model.artifact.graph,
+                graph: audio.model.artifact.into_parts().0,
                 weights: companion_files,
             },
         );
@@ -1019,9 +1163,7 @@ fn attach_multimodal(
     finish_paired_workflow(
         imported,
         decoder.graph,
-        metadata_document,
         workflow,
-        &graph_info,
         graphs,
         preprocessing_map,
         config,
@@ -1038,32 +1180,20 @@ fn attach_multimodal(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finish_paired_workflow(
     imported: &mut PreparedImport,
     decoder: nxrt_ir::Graph,
-    metadata_document: serde_json::Value,
     workflow: WorkflowSpec,
-    graph_info: &nxrt_ir::graph_io::ModelGraphInfo,
     graphs: BTreeMap<String, NativeComponentGraph>,
     preprocessing_map: serde_json::Map<String, serde_json::Value>,
     config: &EngineConfig,
 ) -> anyhow::Result<()> {
     let preprocessing_identity = serde_json::Value::Object(preprocessing_map.clone());
-    let mut facts = metadata_document
-        .as_object()
-        .cloned()
-        .context("paired source metadata document must be an object")?;
-    facts.insert(
-        "schema_version".into(),
-        serde_json::Value::String(nxrt_metadata::SUPPORTED_SCHEMA_VERSION.to_string()),
+    let mut facts = imported.metadata.clone();
+    facts.preprocessing = Some(
+        serde_json::from_value(serde_json::Value::Object(preprocessing_map))
+            .context("bind typed multimodal preprocessing declarations")?,
     );
-    facts.insert(
-        "preprocessing".into(),
-        serde_json::Value::Object(preprocessing_map),
-    );
-    facts.remove("graph_weights");
-    facts.remove("pipeline");
     let tokens = imported
         .metadata
         .package
@@ -1072,11 +1202,18 @@ fn finish_paired_workflow(
         .and_then(|t| t.special_tokens.as_ref())
         .context("paired metadata lost actual tokenizer special-token facts")?
         .clone();
-    let metadata =
-        nxrt_mobius::metadata::workflow_metadata(workflow, graph_info, "decoder", facts, &tokens)?;
-    metadata.check_json_size(config.gguf_import.metadata_bytes.get())?;
-    let final_metadata_document = metadata.document().clone();
-    imported.metadata = metadata.into_metadata();
+    let declaration = nxrt_mobius::metadata::declare_workflow_metadata(workflow, facts, &tokens)?;
+    imported.metadata = nxrt_mobius::assembly::finalize_metadata(
+        declaration,
+        graphs
+            .iter()
+            .map(|(name, component)| (name.as_str(), &component.graph)),
+        |_| false,
+    )?;
+    nxrt_mobius::metadata::check_json_size(
+        &imported.metadata,
+        config.gguf_import.metadata_bytes.get(),
+    )?;
     let directory = nxrt_model_io::PipelineModelDirectory {
         root: imported.directory.root.clone(),
         metadata_path: None,
@@ -1108,7 +1245,7 @@ fn finish_paired_workflow(
     crate::state_identity::part(&mut hash, b"nxrt.paired-gguf.v3");
     crate::state_identity::part(&mut hash, &imported.identity);
     super::prepared_import::hash_gguf_components(&mut hash, &graphs)?;
-    crate::state_identity::canonical(&mut hash, &final_metadata_document)?;
+    crate::state_identity::canonical(&mut hash, &serde_json::to_value(&imported.metadata)?)?;
     crate::state_identity::canonical(&mut hash, &preprocessing_identity)?;
     crate::state_identity::part(&mut hash, b"native-cpu/model-precision");
     imported.identity = hash.finalize().into();

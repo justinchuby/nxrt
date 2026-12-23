@@ -314,28 +314,36 @@ impl Spec {
         if geometry.key_width != 64 || geometry.value_width != 64 {
             return Err(unavailable("masked Flash requires 64-element K/V heads"));
         }
-        let threads = if geometry.seq == 1 { 64 } else { 256 };
         let overflow =
             || unavailable("masked Flash grid exceeds HIP launch limits; reduce batch or sequence");
-        let copies = geometry
+        let copy_elements = geometry
             .key_elements
             .checked_add(geometry.value_elements)
-            .ok_or_else(overflow)?
-            .div_ceil(threads);
+            .ok_or_else(overflow)?;
         let rows_per_group = geometry
             .seq
             .checked_mul(self.q_heads / self.kv_heads)
             .ok_or_else(overflow)?;
-        let flash = geometry.y[0]
+        let groups = geometry.y[0]
             .checked_mul(self.kv_heads)
-            .and_then(|n| n.checked_mul(rows_per_group.div_ceil(threads / 64)))
             .ok_or_else(overflow)?;
-        let grid = copies
-            .checked_add(flash)
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|&n| n.checked_mul(threads as u32).is_some())
-            .ok_or_else(overflow)?;
-        Ok((grid, threads as u32, copies as u32))
+        let launch = |threads: u32, queries_per_block| {
+            let copies = copy_elements.div_ceil(threads as usize);
+            let flash = groups.checked_mul(rows_per_group.div_ceil(queries_per_block))?;
+            let grid = u32::try_from(copies.checked_add(flash)?).ok()?;
+            grid.checked_mul(threads)?;
+            Some((grid, threads, u32::try_from(copies).ok()?))
+        };
+        if geometry.seq != 1 {
+            return launch(256, 4).ok_or_else(overflow);
+        }
+        // Prefer four waves without rejecting a grid that still fits one wave.
+        if geometry.past >= 255
+            && let Some(grid) = launch(256, 1)
+        {
+            return Ok(grid);
+        }
+        launch(64, 1).ok_or_else(overflow)
     }
 
     fn validate_known_dimensions(
@@ -838,6 +846,86 @@ impl Attention {
 mod tests {
     use super::*;
     use nxrt_ir::{Dim, SymbolId, static_shape};
+
+    #[test]
+    fn masked_flash_keeps_copy_and_math_geometry_independent() -> Result<()> {
+        let spec = Spec {
+            q_heads: 14,
+            kv_heads: 2,
+            scale: None,
+        };
+        for (s, p, grid, block, copy) in [
+            (512, 0, 2304, 256, 512),
+            (1, 0, 18, 64, 4),
+            (1, 254, 1034, 64, 1020),
+            (1, 255, 270, 256, 256),
+        ]
+        .into_iter()
+        .chain((512..=542).map(|p| (1, p, p as u32 + 15, 256, p as u32 + 1)))
+        {
+            let g = spec.geometry([
+                &[1, s, 14 * 64],
+                &[1, s, 2 * 64],
+                &[1, s, 2 * 64],
+                &[1, 2, p, 64],
+                &[1, 2, p, 64],
+            ])?;
+            assert_eq!(spec.flash_grid(&g)?, (grid, block, copy));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn masked_flash_keeps_representable_single_query_launches() -> Result<()> {
+        let spec = Spec {
+            q_heads: 14,
+            kv_heads: 2,
+            scale: None,
+        };
+        let geometry = |p, width| {
+            spec.geometry([
+                &[128, 1, 14 * width],
+                &[128, 1, 2 * width],
+                &[128, 1, 2 * width],
+                &[128, 2, p, width],
+                &[128, 2, p, width],
+            ])
+        };
+        for (past, grid, block, copy) in [
+            (131_056, 16_777_088, 256, 16_775_296),
+            (131_057, 67_103_488, 64, 67_101_696),
+            (131_059, 67_104_512, 64, 67_102_720),
+        ] {
+            assert_eq!(spec.flash_grid(&geometry(past, 64)?)?, (grid, block, copy));
+        }
+        // The general launch also rejects this larger shape. Exercise the
+        // masked-grid limit independently using its logical copy extents.
+        let present = [128, 2, 131_069, 64];
+        let elements = present.iter().product();
+        let too_large = Geometry {
+            past: 131_068,
+            present_key: present,
+            present_value: present,
+            key_elements: elements,
+            value_elements: elements,
+            ..geometry(131_059, 64)?
+        };
+        assert!(
+            spec.flash_grid(&too_large)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds HIP launch limits")
+        );
+        assert!(geometry(131_068, 64).is_err());
+        assert!(
+            spec.flash_grid(&geometry(131_059, 32)?)
+                .unwrap_err()
+                .to_string()
+                .contains("64-element K/V heads")
+        );
+        Ok(())
+    }
 
     #[test]
     fn wave64_decode_requires_single_query_and_full_key_and_value_heads() {

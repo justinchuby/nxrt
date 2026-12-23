@@ -19,7 +19,7 @@ use super::{
 };
 use packed::{PackSpec, PreparedImage};
 
-/// Reusable image preprocessor resolved from a model input and §35 metadata.
+/// Reusable image preprocessor resolved from a model input and metadata.
 #[derive(Debug, Clone)]
 pub struct ImagePreprocessor {
     shape: Vec<i64>,
@@ -437,7 +437,7 @@ impl ImagePreprocessor {
         })
     }
 
-    /// Resolves preprocessing using model dimensions and default §35 behavior.
+    /// Resolves preprocessing using model dimensions and default behavior.
     pub fn from_input(shape: &[i64]) -> anyhow::Result<Self> {
         Self::from_input_and_metadata(shape, None)
     }
@@ -1598,6 +1598,7 @@ fn parse_interpolation(value: Option<&str>) -> anyhow::Result<Interpolation> {
     match value.unwrap_or("bicubic") {
         "bicubic" => Ok(Interpolation::Bicubic),
         "pillow_bicubic" => Ok(Interpolation::PillowBicubic),
+        "pillow_lanczos" => Ok(Interpolation::PillowLanczos),
         "bilinear" => Ok(Interpolation::Bilinear),
         "lanczos" | "lanczos3" => Ok(Interpolation::Lanczos3),
         other => anyhow::bail!("unsupported image interpolation '{other}'"),
@@ -1659,6 +1660,7 @@ fn preprocessing_from_metadata(
     {
         "bicubic" => Interpolation::Bicubic,
         "pillow_bicubic" => Interpolation::PillowBicubic,
+        "pillow_lanczos" => Interpolation::PillowLanczos,
         "bilinear" => Interpolation::Bilinear,
         "lanczos" | "lanczos3" => Interpolation::Lanczos3,
         other => anyhow::bail!("unsupported image interpolation '{other}'"),

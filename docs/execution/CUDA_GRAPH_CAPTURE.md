@@ -48,6 +48,99 @@ limitation. See the [fixed-capacity capture change](https://github.com/justinchu
 and the [FP16 KV capture fix](https://github.com/justinchuby/nxrt/pull/4034)
 for the hardware validation.
 
+## Private Native Device fixed-pair replay
+
+The configured, governed CUDA plugin can record a closed ONNX opset-29 region:
+two linear `TensorScatter` updates to fixed contiguous FP16 K/V banks, widening
+casts into standard attention, and a canonical prefix mask from all query
+positions. Q and Y are FP32. Compile checks the exact immutable Gather index
+and binds the two ordered carry pairs. The Native invocation checks the staged
+position against a separate live cursor; it uses no adapter scratch and exposes
+only Y to the Host. The Native invocation publishes the next K/V pair only
+after Device completion, leaving the inactive tail outside the valid prefix.
+
+This opt-in path is distinct from decoder-wide capture. The private configured
+selector `cuda.fixed_pair_replay=1` keeps **row attention** for singleton
+queries and requires warp-tiled masked Flash for a fixed multi-row plan. The
+separate private value `singleton-flash` requires one query row and the
+warp-tiled Flash kernel on the same canonical mask and external FP16 binding,
+with no row or eager fallback. Neither Flash mode needs opt-in dynamic shared
+memory. Those two profiles fix the query shape for the plan, while the live
+K/V extent advances independently of the per-row mask. Neither changes
+default or external ORT behavior or enables production Qwen.
+
+The private `transition-flash` value admits one shared symbolic query width
+on the exact same closed region. It can start with two-row masked Flash and
+continue with the IEEE-preserving singleton Flash entry on the same Native
+plan, stream, and two K/V banks. Each destination retains at most one graph
+per width, with the exact predecessor and physical bindings; width selection
+does not migrate the state or change the cursor or fence. The fixture prepares
+with a width ceiling of 2. The V1 role query does not certify that caller
+ceiling; even an over-reserved caller is refused at Q>2 before GPU graph work
+or publication. This does not enable a production prefill-to-decode route.
+
+To reproduce on Linux with CUDA 13 and an idle NVIDIA GPU, build the trusted
+cdylib and the fixture separately. The `gpu-tests` feature enables the fixture's
+physical K/V and live-length audit. Select the idle device before running, put
+`nsys` on `PATH`, and keep the whole-box lock around the GPU command.
+
+```sh
+set -eu
+cargo build --locked -p nxrt-ep-cuda --features gpu-tests --lib
+manifest=$(mktemp)
+trap 'rm -f -- "$manifest"' EXIT
+cargo test --locked -p nxrt-session --features gpu-tests,cuda-13000 \
+    --test trusted_cuda_plugin --no-run --message-format=json > "$manifest"
+exe=$(python3 - "$manifest" <<'PY'
+import json, sys
+with open(sys.argv[1]) as manifest:
+    rows = (json.loads(line) for line in manifest)
+    paths = [r["executable"] for r in rows if r.get("reason") == "compiler-artifact"
+             and r["target"]["name"] == "trusted_cuda_plugin" and r.get("executable")]
+assert len(paths) == 1, paths
+print(paths[0])
+PY
+)
+test_name=configured_cuda_fixed_pair_replays_masked_flash_prefill
+"$exe" "$test_name" --exact --ignored --list | grep -Fx "$test_name: test"
+scripts/hostlock.sh run --owner cuda-fixed-pair-fixture --reason retained-replay -- \
+    env NXRT_CUDA_PLUGIN_PATH="${CARGO_TARGET_DIR:-$PWD/target}/debug/libnxrt_ep_cuda.so" \
+    nsys profile --trace=cuda --cuda-graph-trace=node --output=fixed-pair \
+    "$exe" "$test_name" --exact --ignored --nocapture
+```
+
+The multi-row fixture appends two rows per forward at live lengths 2, 4, 6, and
+8. It compares both exact FP16 K/V prefixes and Y against the portable CPU
+graph, checks poisoned tails, and rejects a bad second position without
+advancing the prior pair. It also checks refusal past physical capacity. In a
+passing node trace, two graph executables alternate over four launches. Each
+runs the paired append, control preparation, then masked Flash prefill; the
+issuing stream fences before Host readback. The fixture should show no eager
+math kernels or device-to-device copies. It checks correctness and replay, not
+throughput or injected hardware/completion failures. To exercise the one-row
+Flash plan instead, select `configured_cuda_fixed_pair_replays_singleton_masked_flash`.
+It starts with one live key and advances to capacity 18, crossing the 16-key
+tile boundary while reusing both banks. A canonical accepted row always includes
+its current key. This fixture uses the `d128` Flash entry; it does not qualify
+the wider `d256` entry. The related
+`configured_cuda_fixed_pair_replays_singleton_masked_flash_nonfinite` fixture
+checks visible NaN and signed infinity components when their weights underflow
+in a tile or after the row maximum changes, and when a nonzero subnormal
+weight would round to zero only due to the half scaling. The singleton Flash
+profile classifies those components against the final Flash normalization,
+independently of its half-scaled finite accumulator. The scalar CPU oracle uses
+the authored graph's exact K/V updates and active prefix, without the SIMD zero-weight
+shortcut. The separate `configured_cuda_fixed_pair_row_nonfinite_oracle` uses
+the same inputs on the row profile for the equivalent cases. The original
+`configured_cuda_fixed_pair_replays_closed_mixed_attention` fixture covers the
+original singleton row plan.
+
+Select `configured_cuda_fixed_pair_replays_flash_width_transition` to check
+the private transition separately. It verifies both widths on one committed
+state, reuses all four bank/width graph slots, and rejects invalid positions and
+over-reserved width 3 without publishing. Look for actual multi-row and
+singleton Flash nodes, not row or eager fallback.
+
 ## Replay lifetime
 
 Each installed executable is named by an immutable executor owner, graph slot,

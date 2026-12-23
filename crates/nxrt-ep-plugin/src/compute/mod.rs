@@ -22,6 +22,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nxrt_api as ort;
+use nxrt_ep_api::device_recording::{
+    PairedRecurrentLoan, PairedRecurrentRouteV1, RecurrentFfnRouteV1,
+};
 use nxrt_ep_api::kernel::validate_kernel_sized_outputs;
 use nxrt_ep_api::kernel::{
     Kernel, KernelSizedOutput, KernelSizedOutputMetadata, KernelSizedOutputPolicy, OutputMetadata,
@@ -424,6 +427,51 @@ struct ComputeStateCache {
     wide_scratch: WideScratch,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecurrentFfnBacking {
+    Input(usize),
+    Weight(usize),
+    Routed(usize),
+    Output(usize),
+    Loan(usize),
+}
+
+fn bind_recurrent_ffn_range(
+    ranges: &mut Vec<(RecurrentFfnBacking, std::ops::Range<usize>)>,
+    kind: RecurrentFfnBacking,
+    start: usize,
+    len: usize,
+) -> Result<(), String> {
+    // The existing empty K=1 history view has no accessible bytes.
+    if len == 0 {
+        return Ok(());
+    }
+    let end = start
+        .checked_add(len)
+        .filter(|_| start != 0)
+        .ok_or_else(|| {
+            format!("Compute: recurrent/FFN {kind:?} has an unaddressable {len}-byte range")
+        })?;
+    for (prior, range) in ranges.iter() {
+        if *prior == kind {
+            return if range.start == start && range.end == end {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Compute: recurrent/FFN {kind:?} changed while recording"
+                ))
+            };
+        }
+        if start < range.end && range.start < end {
+            return Err(format!(
+                "Compute: recurrent/FFN {kind:?} overlaps live {prior:?}"
+            ));
+        }
+    }
+    ranges.push((kind, start..end));
+    Ok(())
+}
+
 struct ComputeStateInner {
     workspace: crate::workspace::WorkspaceLane,
     cache: ComputeStateCache,
@@ -567,6 +615,153 @@ impl ExportedComputeInfo {
         let routing = self.routing.as_ref()?;
         self.device_recording
             .then_some(routing.num_intermediate_buffers)
+    }
+
+    /// Certify just the closed paired recurrent + packed FFN route. This is
+    /// deliberately not an allowance for arbitrary variable Buffer sinks.
+    #[doc(hidden)]
+    pub fn recurrent_ffn_route(&self) -> Option<RecurrentFfnRouteV1> {
+        let [_, paired, _, _, _, _, _, _] = self.entries.as_slice() else {
+            return None;
+        };
+        let certificate = paired.kernel.device_recording()?.recurrent_ffn_route()?;
+        if !self.device_recording
+            || self
+                .entries
+                .iter()
+                .any(|e| e.kernel.device_recording().is_none())
+        {
+            return None;
+        }
+        let routing = self.routing.as_ref()?;
+        if routing.num_intermediate_buffers != RecurrentFfnRouteV1::ROUTED {
+            return None;
+        }
+        use NodeInputSource::{Buffer as B, Ort as I, Weight as W};
+        use NodeOutputSink::{Buffer as D, Ort as O};
+        let [pre, rec, post, gate, up, mix, down, end] = routing.input_sources.as_slice() else {
+            return None;
+        };
+        let (
+            [I(0), W(pre_scale)],
+            [B(0), I(1), I(2), W(q), W(b), W(o), recurrent @ ..],
+            [I(0), B(1), W(post_scale)],
+            [B(3), W(g)],
+            [B(3), W(u)],
+            [B(4), B(5)],
+            [B(6), W(d)],
+            [B(2), B(7), W(end_scale)],
+        ) = (
+            pre.as_slice(),
+            rec.as_slice(),
+            post.as_slice(),
+            gate.as_slice(),
+            up.as_slice(),
+            mix.as_slice(),
+            down.as_slice(),
+            end.as_slice(),
+        )
+        else {
+            return None;
+        };
+        if recurrent.iter().any(|value| !matches!(value, W(_))) {
+            return None;
+        }
+        let immutable = [pre_scale, q, b, o, post_scale, g, u, d, end_scale];
+        if immutable
+            .iter()
+            .enumerate()
+            .any(|(i, id)| immutable[..i].contains(id))
+        {
+            return None;
+        }
+        let [pre, rec, post, gate, up, mix, down, end] = routing.output_sinks.as_slice() else {
+            return None;
+        };
+        if !matches!(
+            (
+                pre.as_slice(),
+                rec.as_slice(),
+                post.as_slice(),
+                gate.as_slice(),
+                up.as_slice(),
+                mix.as_slice(),
+                down.as_slice(),
+                end.as_slice()
+            ),
+            (
+                [D(0)],
+                [D(1), O(2), O(3)],
+                [D(2), D(3)],
+                [D(4)],
+                [D(5)],
+                [D(6)],
+                [D(7)],
+                [O(1), O(0)]
+            )
+        ) || self
+            .entries
+            .iter()
+            .zip([1, 3, 2, 1, 1, 1, 1, 2])
+            .any(|(entry, count)| {
+                entry.output_dtypes.len() != count
+                    || entry
+                        .output_dtypes
+                        .iter()
+                        .any(|dtype| *dtype != DataType::Float32)
+            })
+        {
+            return None;
+        }
+        certificate.routed_widths()?;
+        Some(certificate)
+    }
+
+    /// Certify only the exact three-port one-entry route; do not expose routing.
+    #[doc(hidden)]
+    pub fn paired_recurrent_route(&self) -> Option<PairedRecurrentRouteV1> {
+        let [entry] = self.entries.as_slice() else {
+            return None;
+        };
+        let routing = self.routing.as_ref()?;
+        let [inputs] = routing.input_sources.as_slice() else {
+            return None;
+        };
+        let [outputs] = routing.output_sinks.as_slice() else {
+            return None;
+        };
+        let [
+            NodeInputSource::Ort(0),
+            NodeInputSource::Ort(1),
+            NodeInputSource::Ort(2),
+            NodeInputSource::Weight(wq),
+            NodeInputSource::Weight(wb),
+            NodeInputSource::Weight(wo),
+            owned @ ..,
+        ] = inputs.as_slice()
+        else {
+            return None;
+        };
+        if !self.device_recording
+            || routing.num_intermediate_buffers != 0
+            || !matches!(
+                outputs.as_slice(),
+                [
+                    NodeOutputSink::Ort(0),
+                    NodeOutputSink::Ort(1),
+                    NodeOutputSink::Ort(2)
+                ]
+            )
+            || wq == wb
+            || wq == wo
+            || wb == wo
+            || owned
+                .iter()
+                .any(|source| !matches!(source, NodeInputSource::Weight(_)))
+        {
+            return None;
+        }
+        entry.kernel.device_recording()?.paired_recurrent_route()
     }
 
     /// A provider-certified entry whose intermediate preserves the element
@@ -793,21 +988,11 @@ impl ExportedComputeInfo {
         prior: &[nxrt_ep_api::device_recording::ReplayScratchSpec],
         replacement_widths: Option<(usize, usize)>,
     ) -> Option<nxrt_ep_api::device_recording::ReplayScratchSpec> {
-        let routing = self.routing.as_ref()?;
-        let (
-            [NodeInputSource::Buffer(input), NodeInputSource::Weight(_)],
-            [NodeOutputSink::Buffer(slot)],
-            [dtype],
-        ) = (
-            routing.input_sources.get(entry)?.as_slice(),
-            routing.output_sinks.get(entry)?.as_slice(),
-            self.entries.get(entry)?.output_dtypes.as_slice(),
-        )
+        let (source, NodeOutputSink::Buffer(slot)) = self.replay_weighted_prior(entry, prior)?
         else {
             return None;
         };
-        let source = prior.get(*input)?;
-        if source.slot != *input || *slot != prior.len() || source.onnx_dtype != dtype.to_onnx() {
+        if *slot != prior.len() {
             return None;
         }
         let trailing_width = match replacement_widths {
@@ -822,6 +1007,62 @@ impl ExportedComputeInfo {
             trailing_width,
             ..*source
         })
+    }
+
+    fn replay_weighted_prior<'a>(
+        &'a self,
+        entry: usize,
+        prior: &'a [nxrt_ep_api::device_recording::ReplayScratchSpec],
+    ) -> Option<(
+        &'a nxrt_ep_api::device_recording::ReplayScratchSpec,
+        &'a NodeOutputSink,
+    )> {
+        let routing = self.routing.as_ref()?;
+        let ([NodeInputSource::Buffer(input), NodeInputSource::Weight(_)], [sink], [dtype]) = (
+            routing.input_sources.get(entry)?.as_slice(),
+            routing.output_sinks.get(entry)?.as_slice(),
+            self.entries.get(entry)?.output_dtypes.as_slice(),
+        ) else {
+            return None;
+        };
+        let source = prior.get(*input)?;
+        (source.slot == *input && source.onnx_dtype == dtype.to_onnx()).then_some((source, sink))
+    }
+
+    /// Certify the unique boundary sink of a weighted operation that preserves
+    /// the provider-proved shape. Later operands must read that same Device
+    /// output, rather than a scratch copy. The provider checks carry ownership.
+    #[doc(hidden)]
+    pub fn replay_observable_result_from_prior(
+        &self,
+        entry: usize,
+        prior: &[nxrt_ep_api::device_recording::ReplayScratchSpec],
+    ) -> Option<usize> {
+        let (source, NodeOutputSink::Ort(slot)) = self.replay_weighted_prior(entry, prior)? else {
+            return None;
+        };
+        let routing = self.routing.as_ref()?;
+        let reads_slot = |source: &NodeInputSource| matches!(source, NodeInputSource::OrtOutput(index) if index == slot);
+        (source.trailing_width != 0
+            && !routing
+                .input_sources
+                .get(..=entry)?
+                .iter()
+                .flatten()
+                .any(reads_slot)
+            && routing
+                .input_sources
+                .get(entry + 1..)?
+                .iter()
+                .flatten()
+                .any(reads_slot)
+            && !routing.output_sinks.iter().enumerate().any(|(i, sinks)| {
+                i != entry
+                    && sinks
+                        .iter()
+                        .any(|sink| matches!(sink, NodeOutputSink::Ort(index) if index == slot))
+            }))
+        .then_some(*slot)
     }
 
     fn replay_primary_scratch(
@@ -889,6 +1130,28 @@ impl ExportedComputeInfo {
         self.replay_primary_scratch(entry, prior)
     }
 
+    /// Certify that a weighted result has one compiled writer and no Device
+    /// readers. Native separately checks the caller's Host disposition.
+    #[doc(hidden)]
+    pub fn replay_terminal_weighted_result(
+        &self,
+        entry: usize,
+        prior: &[nxrt_ep_api::device_recording::ReplayScratchSpec],
+    ) -> Option<(nxrt_ep_api::device_recording::ReplayScratchSpec, usize)> {
+        let (source, NodeOutputSink::Ort(slot)) = self.replay_weighted_prior(entry, prior)? else {
+            return None;
+        };
+        let routing = self.routing.as_ref()?;
+        (!self.routed_output_slots.contains_key(slot)
+            && !routing.output_sinks.iter().enumerate().any(|(i, sinks)| {
+                i != entry
+                    && sinks
+                        .iter()
+                        .any(|sink| matches!(sink, NodeOutputSink::Ort(index) if index == slot))
+            }))
+        .then_some((*source, *slot))
+    }
+
     /// Resolve this kernel's required sealed index to the original boundary.
     /// Packed rows also require the exact Compile-owned immutable weight slot.
     #[doc(hidden)]
@@ -914,6 +1177,64 @@ impl ExportedComputeInfo {
         Some(seal)
     }
 
+    fn replay_output_axis_index(
+        &self,
+        entry: usize,
+    ) -> Option<nxrt_ep_api::device_recording::ReplayIndexSpec> {
+        let recording = self.entries.get(entry)?.kernel.device_recording()?;
+        let axis = recording.index_output_axis()?;
+        if recording.index_seal().is_some() {
+            return None;
+        }
+        let operands = self.routing.as_ref()?.input_sources.get(entry)?;
+        let (NodeInputSource::OrtOutput(output), NodeInputSource::Ort(indices)) =
+            (operands.get(axis.data)?, operands.get(axis.indices)?)
+        else {
+            return None;
+        };
+        Some(
+            nxrt_ep_api::device_recording::ReplayIndexSpec::logical_output(
+                *indices,
+                axis.onnx_dtype,
+                *output,
+                axis.axis,
+            ),
+        )
+    }
+
+    /// Certify the scratch result of selecting one row from a public output.
+    /// The provider proves `[1,S,W]` data and `[1]` indices, so the exact
+    /// result's `W` elements are sized from the one index, not `S` or capacity.
+    #[doc(hidden)]
+    pub fn replay_scratch_from_observable_index(
+        &self,
+        entry: usize,
+        next: usize,
+        width: usize,
+    ) -> Option<(
+        nxrt_ep_api::device_recording::ReplayIndexSpec,
+        nxrt_ep_api::device_recording::ReplayScratchSpec,
+    )> {
+        let seal = self.replay_output_axis_index(entry)?;
+        let [NodeOutputSink::Buffer(slot)] =
+            self.routing.as_ref()?.output_sinks.get(entry)?.as_slice()
+        else {
+            return None;
+        };
+        let [dtype] = self.entries.get(entry)?.output_dtypes.as_slice() else {
+            return None;
+        };
+        (*slot == next && width != 0 && *dtype == DataType::Float32).then_some((
+            seal,
+            nxrt_ep_api::device_recording::ReplayScratchSpec {
+                slot: *slot,
+                source_input: seal.input,
+                onnx_dtype: dtype.to_onnx(),
+                trailing_width: width,
+            },
+        ))
+    }
+
     /// Resolve provider-certified recurrent operand/result positions to
     /// original compiled boundary ports without interpreting operator names.
     #[doc(hidden)]
@@ -931,6 +1252,101 @@ impl ExportedComputeInfo {
             (NodeInputSource::Ort(past), NodeOutputSink::Ort(present)) => Some((*past, *present)),
             _ => None,
         }
+    }
+
+    /// Certify the fixed two-writer replacement route, not an arbitrary sink list.
+    #[doc(hidden)]
+    pub fn replay_recurrent_replace_ports(
+        &self,
+    ) -> Option<(
+        nxrt_ep_api::device_recording::ReplayStatePair,
+        nxrt_ep_api::device_recording::ReplayStatePair,
+        usize,
+        nxrt_ep_api::device_recording::ReplayScratchSpec,
+    )> {
+        use nxrt_ep_api::device_recording::{ReplayScratchSpec, ReplayStatePair};
+        let routing = self.routing.as_ref()?;
+        if self.replay_scratch_count()? != 1 {
+            return None;
+        }
+        let [conv, readout] = self.entries.as_slice() else {
+            return None;
+        };
+        let [conv_inputs, readout_inputs] = routing.input_sources.as_slice() else {
+            return None;
+        };
+        let [conv_outputs, readout_outputs] = routing.output_sinks.as_slice() else {
+            return None;
+        };
+        let (
+            [
+                NodeInputSource::Ort(x),
+                NodeInputSource::Weight(_),
+                NodeInputSource::Absent,
+                NodeInputSource::Ort(history),
+                conv_shape @ ..,
+            ],
+            [
+                NodeInputSource::Buffer(0),
+                NodeInputSource::Ort(decay),
+                NodeInputSource::Ort(beta),
+                NodeInputSource::Ort(matrix),
+                readout_weights @ ..,
+            ],
+            [NodeOutputSink::Buffer(0), NodeOutputSink::Ort(new_history)],
+            [
+                NodeOutputSink::Ort(context),
+                NodeOutputSink::Ort(new_matrix),
+            ],
+        ) = (
+            conv_inputs.as_slice(),
+            readout_inputs.as_slice(),
+            conv_outputs.as_slice(),
+            readout_outputs.as_slice(),
+        )
+        else {
+            return None;
+        };
+        if conv.output_dtypes != [DataType::Float32; 2]
+            || readout.output_dtypes != [DataType::Float32; 2]
+            || !matches!(conv_shape, [NodeInputSource::Weight(_)])
+            || !matches!(
+                readout_weights,
+                [NodeInputSource::Weight(_), NodeInputSource::Weight(_), ..]
+            )
+            || readout_weights
+                .iter()
+                .any(|source| !matches!(source, NodeInputSource::Weight(_)))
+            || [x, decay, beta, history, matrix]
+                .into_iter()
+                .collect::<HashSet<_>>()
+                .len()
+                != 5
+            || [context, new_history, new_matrix]
+                .into_iter()
+                .collect::<HashSet<_>>()
+                .len()
+                != 3
+        {
+            return None;
+        }
+        Some((
+            ReplayStatePair {
+                past: *history,
+                present: *new_history,
+            },
+            ReplayStatePair {
+                past: *matrix,
+                present: *new_matrix,
+            },
+            *context,
+            ReplayScratchSpec {
+                slot: 0,
+                source_input: *x,
+                onnx_dtype: DataType::Float32.to_onnx(),
+                trailing_width: 0,
+            },
+        ))
     }
 
     pub fn new(entries: Vec<CompiledKernelEntry>, provider: Option<crate::ep::EpHandle>) -> Self {
@@ -1555,7 +1971,17 @@ unsafe fn alloc_scratch(
     crate::dispatch_probe::ort_call();
     let status = unsafe { get_scratch(ctx, mem_info, bytes.max(1), &mut out) };
     if !status.is_null() {
-        return Err("KernelContext_GetScratchBuffer failed".into());
+        let action = "KernelContext_GetScratchBuffer";
+        let release = api
+            .ReleaseStatus
+            .ok_or_else(|| format!("{action} failed and the host does not expose ReleaseStatus"))?;
+        let reason = unsafe { crate::status::take_status_message(api, status, release) };
+        return Err(format!(
+            "{action} failed for {bytes} bytes: {}",
+            reason
+                .as_deref()
+                .unwrap_or("host did not provide an error message")
+        ));
     }
     if out.is_null() {
         return Err("KernelContext_GetScratchBuffer returned null".into());
@@ -2237,6 +2663,10 @@ unsafe extern "C" fn compute_execute(
         let api_ref = unsafe { &*api };
         let mut replay_scratch = None;
         let mut replay_scratch_requests = 0;
+        let mut active_replay = None;
+        let paired_route = exported.paired_recurrent_route();
+        let recurrent_ffn = exported.recurrent_ffn_route();
+        let mut recurrent_ffn_ranges = Vec::new();
         if exported.device_recording {
             if exported.routing.is_none() {
                 return fail_status(
@@ -2265,6 +2695,19 @@ unsafe extern "C" fn compute_execute(
                     "Compute: a retained recorder requires the exact active Native plan and stream before each replay; recreate the Device plan",
                 );
             }
+            if exported.entries.iter().any(|entry| {
+                entry
+                    .kernel
+                    .device_recording()
+                    .and_then(|kernel| kernel.paired_recurrent_route())
+                    .is_some()
+            }) && ((paired_route.is_none() && recurrent_ffn.is_none()) || replay.is_none())
+            {
+                return fail_status(
+                    "Compute: paired recurrent recording requires the certified one-entry retained route and active Native submission; prepare the exact composed plan",
+                );
+            }
+            active_replay = replay;
             if let Some(binding) = replay {
                 match unsafe {
                     nxrt_ep_api::abi::device_submission::ReplayScratchAllocator::discover(
@@ -2606,6 +3049,49 @@ unsafe extern "C" fn compute_execute(
                                 // via `view.is_absent()`.
                                 kernel_inputs.push(TensorView::absent(DataType::Undefined));
                             }
+                        }
+                    }
+
+                    if exported.device_recording
+                        && let Some(axis) = entry
+                            .kernel
+                            .device_recording()
+                            .and_then(|recorder| recorder.index_output_axis())
+                    {
+                        let (Some(seal), Some(verifier), Some(data), Some(indices)) = (
+                            exported.replay_output_axis_index(node_idx),
+                            &replay_scratch,
+                            kernel_inputs.get(axis.data),
+                            kernel_inputs.get(axis.indices),
+                        ) else {
+                            return fail_status(
+                                "Compute: logical Gather requires the exact public Device data operand and sealed Host index slot",
+                            );
+                        };
+                        let Some(rows) = data
+                            .shape
+                            .get(axis.axis)
+                            .and_then(|&extent| i64::try_from(extent).ok().filter(|&n| n > 0))
+                        else {
+                            return fail_status(
+                                "Compute: logical Gather requires a positive signed extent on the actual routed Device axis",
+                            );
+                        };
+                        // SAFETY: the routed view and active Native verifier are for
+                        // this Compute. Do not read the uploaded index on the host.
+                        if indices.dtype.to_onnx() != seal.onnx_dtype
+                            || !unsafe {
+                                verifier.verify_logical_index(
+                                    seal,
+                                    rows,
+                                    indices.data_ptr::<c_void>().addr(),
+                                    data.data_ptr::<c_void>().addr(),
+                                )
+                            }
+                        {
+                            return fail_status(
+                                "Compute: logical Gather has no active sealed upload matching its exact index slot and current Device extent; bind current signed Host indices",
+                            );
                         }
                     }
 
@@ -3318,7 +3804,11 @@ unsafe extern "C" fn compute_execute(
                                     if let Some(replay) = &replay_scratch {
                                         replay.allocate(
                                             mem_info,
-                                            buf_idx,
+                                            if recurrent_ffn.is_some() {
+                                                RecurrentFfnRouteV1::ordinary_slot(buf_idx)
+                                            } else {
+                                                buf_idx
+                                            },
                                             dtype.to_onnx(),
                                             byte_len,
                                         )
@@ -3474,10 +3964,162 @@ unsafe extern "C" fn compute_execute(
                                 "Compute: aggregate recording encountered an uncertified entry; recompile the strict Device plan",
                             );
                         };
+                        if recurrent_ffn.is_some() {
+                            use RecurrentFfnBacking as Backing;
+                            if sources.len() != kernel_inputs.len()
+                                || sinks.len() != all_output_views.len()
+                            {
+                                return fail_status(
+                                    "Compute: incomplete recurrent/FFN entry bindings",
+                                );
+                            }
+                            for (source, view) in sources.iter().zip(kernel_inputs.iter()) {
+                                let kind = match source {
+                                    NodeInputSource::Ort(slot) => Backing::Input(*slot),
+                                    NodeInputSource::Weight(slot) => Backing::Weight(*slot),
+                                    NodeInputSource::Buffer(slot) => Backing::Routed(*slot),
+                                    _ => {
+                                        return fail_status(
+                                            "Compute: unexpected recurrent/FFN input route",
+                                        );
+                                    }
+                                };
+                                if let Err(error) = bind_recurrent_ffn_range(
+                                    &mut recurrent_ffn_ranges,
+                                    kind,
+                                    view.data_ptr::<c_void>().addr(),
+                                    view.byte_size(),
+                                ) {
+                                    return fail_status(&error);
+                                }
+                            }
+                            for (sink, view) in sinks.iter().zip(all_output_views.iter_mut()) {
+                                let kind = match sink {
+                                    NodeOutputSink::Ort(slot) => Backing::Output(*slot),
+                                    NodeOutputSink::Buffer(slot) => Backing::Routed(*slot),
+                                    _ => {
+                                        return fail_status(
+                                            "Compute: unexpected recurrent/FFN output route",
+                                        );
+                                    }
+                                };
+                                if let Err(error) = bind_recurrent_ffn_range(
+                                    &mut recurrent_ffn_ranges,
+                                    kind,
+                                    view.data_ptr_mut::<c_void>().addr(),
+                                    view.byte_size(),
+                                ) {
+                                    return fail_status(&error);
+                                }
+                            }
+                        }
                         let _probe = crate::dispatch_probe::Phase::KernelInvoke.enter();
                         // SAFETY: Native certified this exact context. All routed
                         // buffers and the recording state survive its fence or quarantine.
-                        unsafe { kernel.record(recording, &kernel_inputs, all_output_views) }
+                        let local_route = paired_route.or_else(|| {
+                            recurrent_ffn
+                                .filter(|_| node_idx == RecurrentFfnRouteV1::PAIRED_ENTRY)
+                                .map(|p| p.paired)
+                        });
+                        if let Some(route) = local_route {
+                            let loan_offset = if recurrent_ffn.is_some() {
+                                RecurrentFfnRouteV1::LOAN_OFFSET
+                            } else {
+                                0
+                            };
+                            let (Some(loan), Some(binding), Some(mem_info)) =
+                                (&replay_scratch, active_replay, intermediate_scratch)
+                            else {
+                                return fail_status(
+                                    "Compute: paired recurrent workspace has no active exact Device loan; prepare the composed route",
+                                );
+                            };
+                            let Some(&[1, rows, hidden]) =
+                                kernel_inputs.first().map(|view| view.shape)
+                            else {
+                                return fail_status(
+                                    "Compute: paired recurrent workspace needs the actual compiled activation rows",
+                                );
+                            };
+                            let Some(shapes) =
+                                route.workspace(rows).filter(|_| hidden == route.hidden)
+                            else {
+                                return fail_status(
+                                    "Compute: paired recurrent workspace geometry differs from the compiled extent",
+                                );
+                            };
+                            let mut strides = Vec::with_capacity(shapes.len());
+                            let mut addresses = Vec::with_capacity(shapes.len());
+                            for (slot, shape) in shapes.iter().enumerate() {
+                                let Some(bytes) =
+                                    nxrt_ir::checked_expected_bytes(DataType::Float32, shape)
+                                else {
+                                    return fail_status(
+                                        "Compute: paired recurrent workspace byte count overflows",
+                                    );
+                                };
+                                strides.push(match contiguous_strides(shape) {
+                                    Ok(strides) => strides,
+                                    Err(error) => return fail_status(&error),
+                                });
+                                match unsafe {
+                                    loan.allocate(
+                                        mem_info,
+                                        slot + loan_offset,
+                                        DataType::Float32.to_onnx(),
+                                        bytes,
+                                    )
+                                } {
+                                    Ok(pointer)
+                                        if !pointer.is_null()
+                                            && pointer.addr().is_multiple_of(
+                                                PairedRecurrentRouteV1::ALIGNMENT,
+                                            ) =>
+                                    {
+                                        if recurrent_ffn.is_some()
+                                            && let Err(error) = bind_recurrent_ffn_range(
+                                                &mut recurrent_ffn_ranges,
+                                                RecurrentFfnBacking::Loan(slot),
+                                                pointer.addr(),
+                                                bytes,
+                                            )
+                                        {
+                                            return fail_status(&error);
+                                        }
+                                        addresses.push(pointer);
+                                        replay_scratch_requests += 1;
+                                    }
+                                    Ok(_) => {
+                                        return fail_status(
+                                            "Compute: paired recurrent workspace allocation violates its compiled alignment",
+                                        );
+                                    }
+                                    Err(error) => return fail_status(&error),
+                                }
+                            }
+                            let mut views = std::array::from_fn(|slot| PairedRecurrentLoan {
+                                slot,
+                                submission: binding,
+                                tensor: TensorMut::new(
+                                    DevicePtrMut(addresses[slot].cast()),
+                                    DataType::Float32,
+                                    &shapes[slot],
+                                    &strides[slot],
+                                    kernel_inputs[0].device,
+                                ),
+                            });
+                            unsafe {
+                                kernel.record_paired_recurrent(
+                                    recording,
+                                    binding,
+                                    &kernel_inputs,
+                                    all_output_views,
+                                    &mut views,
+                                )
+                            }
+                        } else {
+                            unsafe { kernel.record(recording, &kernel_inputs, all_output_views) }
+                        }
                     } else {
                         let plans = match exported.workspace_plan_cache(node_idx) {
                             Some(plans) => plans,
@@ -4127,9 +4769,14 @@ unsafe extern "C" fn compute_execute(
         if status.is_null()
             && let Some(recording) = device_recording.as_deref_mut()
         {
-            if replay_scratch.is_some()
-                && exported.replay_scratch_count() != Some(replay_scratch_requests)
-            {
+            let expected_scratch = if recurrent_ffn.is_some() {
+                Some(PairedRecurrentRouteV1::RANGES + RecurrentFfnRouteV1::ROUTED)
+            } else if paired_route.is_some() {
+                Some(PairedRecurrentRouteV1::RANGES)
+            } else {
+                exported.replay_scratch_count()
+            };
+            if replay_scratch.is_some() && expected_scratch != Some(replay_scratch_requests) {
                 return fail_status(
                     "Compute: retained recording did not acquire the complete compiled scratch route; do not enqueue the incomplete graph",
                 );

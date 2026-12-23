@@ -1,29 +1,219 @@
 //! Optional ONNX passes invoked by native providers on a private candidate.
 use nxrt_ep_api::{ExecutionProvider, capability};
 use nxrt_ir::{
-    Graph,
-    graph_rewrite::{PassContext, Result},
+    Graph, NodeId,
+    graph_rewrite::{OptimizerError, PassContext, Result},
 };
-use onnx_std::{OpsetDomain, VersionConverter, pipeline::has_opset_domain_nodes};
+use onnx_std::{
+    OpsetDomain, VersionConverter,
+    pipeline::{GraphPipeline, PreparationError, has_opset_domain_nodes},
+};
+use std::collections::{BTreeMap, HashSet};
+
+/// Convert a provider's private candidate to the standard ONNX version it
+/// implements, including control-flow bodies, local overrides and the
+/// functions its nodes call. A per-node provider, whose nodes the host plans
+/// individually, calls this from `optimize_graph`; a provider that compiles
+/// claimed regions converts privately with [`current_opset`] instead. It
+/// ignores the caller's limits on optional rewrites and never leaves a
+/// partially converted candidate. A structurally invalid graph stays untouched
+/// so the host reports its original diagnostic.
+pub fn require_current_opset(graph: &mut Graph, provider: &str) -> Result<()> {
+    if graph.validate().is_err() {
+        return Ok(());
+    }
+    onnx_std::pipeline::require_current_opset(graph).map_err(|source| {
+        OptimizerError::RequiredRewrite {
+            provider: provider.to_owned(),
+            requirement: format!(
+                "the standard ONNX domain at opset {}",
+                OpsetDomain::Standard.latest()
+            ),
+            source: Box::new(source),
+        }
+    })
+}
+
+/// A provider's private copy of a source scope at the current standard opset.
+/// The provider converts here, inside its own claim and compile steps, so the
+/// host never learns which versions it implements.
+pub struct CurrentOpset<'a> {
+    source: &'a Graph,
+    converted: Option<onnx_std::pipeline::CurrentOpset>,
+}
+
+/// Convert a private copy of `source` for `provider`, checking its inferred
+/// facts against the source ports. A structurally invalid source stays as
+/// given so the provider reports its own diagnostic.
+pub fn current_opset<'a>(source: &'a Graph, provider: &str) -> Result<CurrentOpset<'a>> {
+    if source.validate().is_err() {
+        return Ok(CurrentOpset {
+            source,
+            converted: None,
+        });
+    }
+    let mut converted = onnx_std::pipeline::current_opset(source).map_err(|error| match error {
+        onnx_std::version::ConvertError::Rejected { .. }
+        | onnx_std::version::ConvertError::DowngradeUnsupported { .. } => {
+            OptimizerError::ProviderDeclined {
+                provider: provider.to_owned(),
+                reason: error.to_string(),
+            }
+        }
+        _ => OptimizerError::RequiredRewrite {
+            provider: provider.to_owned(),
+            requirement: format!(
+                "the standard ONNX domain at opset {}",
+                OpsetDomain::Standard.latest()
+            ),
+            source: Box::new(error),
+        },
+    })?;
+    if let Some(current) = &mut converted {
+        let decline = |reason| OptimizerError::ProviderDeclined {
+            provider: provider.to_owned(),
+            reason,
+        };
+        let refreshed = GraphPipeline::new(&current.graph)
+            .infer_shapes()
+            .map_err(|error| {
+                decline(format!(
+                    "shape inference after private opset conversion failed: {error}; provide valid source tensor shapes or select another provider"
+                ))
+            })?;
+        let inferred_graph = refreshed.graph();
+        if inferred_graph.inputs() != source.inputs()
+            || inferred_graph.outputs() != source.outputs()
+        {
+            return Err(decline(
+                "private opset conversion changed the ordered ports; select a provider that preserves the source boundary"
+                    .into(),
+            ));
+        }
+        for &id in source.inputs().iter().chain(source.outputs()) {
+            let before = source.value(id);
+            let after = inferred_graph.value(id);
+            if let (Some(declared), Some(inferred)) = (before.tensor_dtype(), after.tensor_dtype())
+                && declared != inferred
+            {
+                return Err(decline(format!(
+                    "private opset conversion inferred dtype {inferred:?} for port {:?} ({id:?}), conflicting with source dtype {declared:?}; correct the source type declaration or select another provider",
+                    before.name
+                )));
+            }
+            if let (Some(declared), Some(inferred)) = (before.tensor_shape(), after.tensor_shape())
+                && (declared.len() != inferred.len()
+                    || declared.iter().zip(inferred).any(|(before, after)| {
+                        before.is_static() && after.is_static() && before != after
+                    }))
+            {
+                return Err(decline(format!(
+                    "private opset conversion inferred shape {inferred:?} for port {:?} ({id:?}), conflicting with source shape {declared:?}; correct the source shape declaration or select another provider",
+                    before.name
+                )));
+            }
+        }
+        // Check the recomputed facts above even if a symbolic refinement
+        // prevents publishing the refresh under the existing exact port rules.
+        match refreshed.finish() {
+            Ok(prepared) => current.graph = prepared.into_graph(),
+            Err(PreparationError::Incompatible(reason)) => {
+                tracing::trace!(provider, %reason, "retaining the converted graph's original port metadata");
+            }
+            Err(error) => {
+                return Err(OptimizerError::RequiredRewrite {
+                    provider: provider.to_owned(),
+                    requirement: "validating the private opset conversion".into(),
+                    source: Box::new(error),
+                });
+            }
+        }
+    }
+    Ok(CurrentOpset { source, converted })
+}
+
+impl<'a> CurrentOpset<'a> {
+    pub fn graph(&self) -> &Graph {
+        self.converted
+            .as_ref()
+            .map_or(self.source, |converted| &converted.graph)
+    }
+
+    pub fn into_graph(self) -> std::borrow::Cow<'a, Graph> {
+        match self.converted {
+            Some(converted) => std::borrow::Cow::Owned(converted.graph),
+            None => std::borrow::Cow::Borrowed(self.source),
+        }
+    }
+
+    /// Materialize static shape operands introduced by conversion. Only the
+    /// added helpers are eligible; optional authored folding stays separate.
+    pub fn into_graph_with_static_shape_literals(mut self) -> std::borrow::Cow<'a, Graph> {
+        if let Some(converted) = &mut self.converted {
+            let helpers = converted
+                .origins
+                .iter()
+                .filter_map(|(&id, &origin)| (id != origin).then_some(id));
+            nxrt_optimizer::ConstantFolding::fold_static_shapes(&mut converted.graph, helpers);
+        }
+        self.into_graph()
+    }
+
+    /// Translate claims on [`Self::graph`] to source nodes. A source node is
+    /// claimed only when every node converted from it is claimed, so a claim
+    /// never splits one decomposition between providers.
+    pub fn source_claims(&self, claims: impl IntoIterator<Item = NodeId>) -> Vec<NodeId> {
+        let claimed: HashSet<NodeId> = claims.into_iter().collect();
+        let Some(converted) = &self.converted else {
+            let mut ids: Vec<_> = claimed.into_iter().collect();
+            ids.sort_unstable();
+            return ids;
+        };
+        let mut complete: BTreeMap<NodeId, bool> = BTreeMap::new();
+        for id in converted.graph.nodes().keys() {
+            let origin = converted.origins.get(&id).copied().unwrap_or(id);
+            if self.source.try_node(origin).is_none() {
+                continue;
+            }
+            *complete.entry(origin).or_insert(true) &= claimed.contains(&id);
+        }
+        complete
+            .into_iter()
+            .filter_map(|(id, all)| all.then_some(id))
+            .collect()
+    }
+}
 
 /// Run the shared native pipeline. Providers with different matching needs
 /// can call `upgrade` alone or work directly on the original graph.
 pub fn standard(graph: &mut Graph, ctx: &PassContext, ep: &dyn ExecutionProvider) -> Result<()> {
-    if graph.validate().is_err() {
+    if ctx.required_only() || graph.validate().is_err() {
         return Ok(());
     }
     upgrade(graph, ctx, ep);
+    fold_and_fuse_valid(graph, ctx)
+}
+
+/// Fold and fuse at the authored versions. A provider that converts each node
+/// privately calls this instead of [`standard`].
+pub fn fold_and_fuse(graph: &mut Graph, ctx: &PassContext) -> Result<()> {
+    if ctx.required_only() || graph.validate().is_err() {
+        return Ok(());
+    }
+    fold_and_fuse_valid(graph, ctx)
+}
+
+fn fold_and_fuse_valid(graph: &mut Graph, ctx: &PassContext) -> Result<()> {
     // Leave invalid candidates intact so the host can report the original
     // typed error or try another provider before folding hides a bad operand.
     if nxrt_loader::validate_native_operators(graph).is_err() {
         return Ok(());
     }
-    fold_and_fuse(graph, ctx)
+    run_folding(graph, ctx)
 }
 
-/// Lower a private partition only after conversion, folding and fusion.
-/// Adapters can introduce temporary Constant nodes that the plugin cannot
-/// execute but folding can eliminate. The plugin must admit the complete
+/// Fold and fuse a partition whose standard-domain nodes already execute at
+/// the provider's version. The plugin must admit the complete
 /// final plan, including its boundary. A decline discards every rewrite.
 pub fn standard_for_partition<T>(
     mut graph: Graph,
@@ -33,17 +223,14 @@ pub fn standard_for_partition<T>(
     if graph.validate().is_err() {
         return Ok(None);
     }
-    if !ctx.preserves_opsets() {
-        upgrade_with(&mut graph, "partition", |_, _| true);
-    }
     if nxrt_loader::validate_native_operators(&graph).is_err() {
         return Ok(None);
     }
-    fold_and_fuse(&mut graph, ctx)?;
+    run_folding(&mut graph, ctx)?;
     Ok(lower(&graph))
 }
 
-fn fold_and_fuse(graph: &mut Graph, ctx: &PassContext) -> Result<()> {
+fn run_folding(graph: &mut Graph, ctx: &PassContext) -> Result<()> {
     let passes = if ctx.folding_only() {
         nxrt_optimizer::default_passes()
     } else {
@@ -94,8 +281,16 @@ pub fn upgrade(graph: &mut Graph, ctx: &PassContext, ep: &dyn ExecutionProvider)
             claims
                 .entry(std::ptr::from_ref(scope))
                 .or_insert_with(|| {
-                    ep.claim_source_graph(scope, initializers)
-                        .map(|ids| ids.into_iter().collect::<std::collections::HashSet<_>>())
+                    nxrt_ep_api::SourceRegionClaim::query(ep, scope, initializers, ctx.model_path())
+                        .inspect_err(|error| {
+                            tracing::warn!(provider = ep.name(), %error, "retaining source ONNX opset");
+                        })
+                        .map(|regions| {
+                            regions
+                                .into_iter()
+                                .flat_map(|region| region.node_ids)
+                                .collect::<HashSet<_>>()
+                        })
                 })
                 .as_ref()
                 .is_ok_and(|ids| ids.contains(&node.id()))
@@ -140,5 +335,187 @@ fn upgrade_with(
                 "provider declined converted ONNX graph, keeping source opset"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ir::{DataType, Node, static_shape};
+
+    #[test]
+    fn static_shape_literals_only_fold_conversion_helpers() {
+        let mut source = Graph::new();
+        source.set_opset_import("", 11);
+        let x = source.create_named_value("x", DataType::Float32, static_shape([2, 3, 4]));
+        let y = source.create_named_value("y", DataType::Float32, static_shape([2, 3, 4]));
+        let shape = source.create_value(DataType::Int64, static_shape([3]));
+        let shape_output = source.create_value(DataType::Int64, static_shape([3]));
+        source.add_input(x);
+        source.add_output(y);
+        source.add_output(shape_output);
+        source.insert_node(Node::new(NodeId(0), "Softmax", vec![Some(x)], vec![y]));
+        let authored =
+            source.insert_node(Node::new(NodeId(0), "Shape", vec![Some(x)], vec![shape]));
+        source.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(shape)],
+            vec![shape_output],
+        ));
+
+        let lowered = current_opset(&source, "shape proof test")
+            .unwrap()
+            .into_graph_with_static_shape_literals();
+        assert_eq!(lowered.node(authored).op_type, "Shape");
+        assert_eq!(
+            lowered
+                .nodes()
+                .values()
+                .filter(|node| node.op_type == "Shape")
+                .count(),
+            1
+        );
+        assert!(!lowered.initializers().contains_key(&shape));
+        let restore = lowered
+            .nodes()
+            .values()
+            .find(|node| node.op_type == "Reshape")
+            .unwrap();
+        let shape_input = restore.inputs()[1].unwrap();
+        let nxrt_ir::WeightRef::Inline(literal) = &lowered.initializers()[&shape_input] else {
+            panic!("the restore shape must come from an inline literal");
+        };
+        assert_eq!(literal.data, [2_i64, 3, 4].map(i64::to_le_bytes).concat());
+        assert_eq!(source.opset_import(""), Some(11));
+        assert!(source.initializers().is_empty());
+
+        let rows = source.intern_symbol("rows");
+        for value in [x, y] {
+            source.value_mut(value).set_shape(vec![
+                nxrt_ir::Dim::Symbolic(rows),
+                nxrt_ir::Dim::Static(3),
+                nxrt_ir::Dim::Static(4),
+            ]);
+        }
+        let symbolic = current_opset(&source, "shape proof test")
+            .unwrap()
+            .into_graph_with_static_shape_literals();
+        let restore = symbolic
+            .nodes()
+            .values()
+            .find(|node| node.op_type == "Reshape")
+            .unwrap();
+        let shape_input = restore.inputs()[1].unwrap();
+        assert!(!symbolic.initializers().contains_key(&shape_input));
+        let producer = symbolic.value(shape_input).producer().unwrap();
+        assert_eq!(symbolic.node(producer).op_type, "Shape");
+        assert_ne!(producer, authored);
+    }
+
+    #[test]
+    fn current_opset_checks_concrete_facts_alongside_dynamic_outputs() {
+        let mut source = Graph::new();
+        source.set_opset_import("", 13);
+        let input = source.create_named_value("input", DataType::Float32, static_shape([2, 3]));
+        let count = source.intern_symbol("count");
+        let indices =
+            source.create_named_value("indices", DataType::Int64, vec![2.into(), count.into()]);
+        let reshaped =
+            source.create_named_value("reshaped", DataType::Float32, static_shape([2, 3]));
+        source.add_input(input);
+        source.add_output(indices);
+        source.add_output(reshaped);
+        source.insert_node(Node::new(
+            NodeId(0),
+            "NonZero",
+            vec![Some(input)],
+            vec![indices],
+        ));
+        let mut reshape = Node::new(NodeId(0), "Reshape", vec![Some(input)], vec![reshaped]);
+        reshape.version = Some(4);
+        reshape
+            .attributes
+            .insert("shape".into(), nxrt_ir::Attribute::Ints(vec![3, 2]));
+        source.insert_node(reshape);
+
+        let result = current_opset(&source, "shape proof test");
+        assert!(matches!(
+            result,
+            Err(OptimizerError::ProviderDeclined { reason, .. })
+                if reason.contains("reshaped") && reason.contains("conflicting with source shape")
+        ));
+        assert_eq!(
+            source.value(reshaped).tensor_shape(),
+            Some(&static_shape([2, 3]))
+        );
+        source.value_mut(reshaped).set_shape(static_shape([3, 2]));
+        let current = current_opset(&source, "shape proof test").unwrap();
+        assert_eq!(current.graph().opset_import(""), Some(29));
+        assert_eq!(
+            current.graph().value(reshaped).tensor_shape(),
+            Some(&static_shape([3, 2]))
+        );
+        assert_eq!(source.opset_import(""), Some(13));
+
+        source.value_mut(reshaped).set_dtype(DataType::Int64);
+        assert!(matches!(
+            current_opset(&source, "shape proof test"),
+            Err(OptimizerError::ProviderDeclined { reason, .. })
+                if reason.contains("reshaped") && reason.contains("conflicting with source dtype")
+        ));
+    }
+
+    #[test]
+    fn current_opset_keeps_convertible_symbolic_boundary_metadata() {
+        let mut source = Graph::new();
+        source.set_opset_import("", 4);
+        let batch = source.intern_symbol("batch");
+        let out_batch = source.intern_symbol("out_batch");
+        let original_shape = vec![out_batch.into(), 6.into()];
+        let input = source.create_named_value(
+            "input",
+            DataType::Float32,
+            vec![batch.into(), 2.into(), 3.into()],
+        );
+        let output = source.create_named_value("output", DataType::Float32, original_shape.clone());
+        source.add_input(input);
+        source.add_output(output);
+        let mut reshape = Node::new(NodeId(0), "Reshape", vec![Some(input)], vec![output]);
+        reshape
+            .attributes
+            .insert("shape".into(), nxrt_ir::Attribute::Ints(vec![0, 6]));
+        let node = source.insert_node(reshape);
+
+        let current = current_opset(&source, "shape proof test").unwrap();
+        assert_eq!(current.graph().opset_import(""), Some(29));
+        assert_eq!(current.graph().node(node).input_values().count(), 2);
+        assert_eq!(
+            current.graph().value(output).tensor_shape(),
+            Some(&original_shape)
+        );
+    }
+
+    #[test]
+    fn source_claims_never_split_a_decomposition() {
+        let mut g = Graph::new();
+        g.set_opset_import("", 11);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([2, 3, 4]));
+        g.add_input(x);
+        let y = g.create_named_value("y", DataType::Float32, static_shape([2, 3, 4]));
+        let z = g.create_named_value("z", DataType::Float32, static_shape([2, 3, 4]));
+        let softmax = g.insert_node(Node::new(NodeId(0), "Softmax", vec![Some(x)], vec![y]));
+        let relu = g.insert_node(Node::new(NodeId(0), "Relu", vec![Some(y)], vec![z]));
+        g.add_output(z);
+
+        let current = current_opset(&g, "test").unwrap();
+        assert_eq!(current.graph().opset_import(""), Some(29));
+        let ids: Vec<_> = current.graph().nodes().keys().collect();
+        assert!(ids.len() > 2, "legacy Softmax decomposes into helpers");
+        assert_eq!(current.source_claims(ids.clone()), vec![softmax, relu]);
+        let partial = ids.iter().copied().filter(|id| *id != relu).skip(1);
+        assert!(current.source_claims(partial).is_empty());
+        assert_eq!(current.source_claims([relu]), vec![relu]);
+        assert_eq!(g.opset_import(""), Some(11));
     }
 }

@@ -8,7 +8,6 @@
 use super::{
     decoder::{BuiltModel, TaskOptions},
     dense::{Rotary, RotaryLayout},
-    state_ports::{PortMode, group, port},
 };
 use crate::{
     MobiusError, Result,
@@ -16,20 +15,29 @@ use crate::{
     component::{LinearWeights, TensorBinding},
     nn::{
         Activation, ExpertActivation, ExpertGateUp, ExpertLinear, ExpertWeightPlacement, LayerNorm,
-        Linear, Mamba2Mixer, Mamba2MixerConfig, Mamba2MixerInputs, Mamba2MixerWeights, RmsNorm,
-        RoutedMlp, RouterScore, Routing, SelectedNormalization, read_parameter,
+        Linear, Mamba2Mixer, Mamba2MixerConfig, Mamba2MixerWeights, MambaMixer, RmsNorm, RoutedMlp,
+        RouterScore, Routing, SelectedNormalization, ShortConvActivation, read_parameter,
         read_parameter_rows,
+    },
+    state::{
+        ConvHistory, ConvHistorySpec, IndexerFeedback, IndexerHistory, KvCache, KvSpec,
+        LinearAttentionInputs, LinearAttentionOptions, LinearAttentionUpdate, MambaState,
+        RecurrentState, RecurrentStateSpec, StateNames, coalesce_named_groups,
     },
 };
 use nxrt_ir::{Attribute, DataType, ai_ggml};
 use nxrt_metadata::{
-    DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing, StatePortRole,
-    StateUpdate,
+    DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing, StateUpdate,
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroUsize};
 
 fn bad(detail: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("dsa/mhc decoder: {detail}"))
+}
+
+struct KdaState {
+    convolution: [ConvHistory; 3],
+    matrix: RecurrentState,
 }
 
 #[derive(Clone, Debug)]
@@ -467,10 +475,10 @@ impl DsaMhcDecoder {
         spec: &DsaIndexerSpec,
         x_norm: &Value,
         q_a_norm: Option<&Value>,
-        past_idx_k: &Value, // [1, past_len, idx_head_width]
+        past_idx_k: &IndexerHistory,
         positions_2d: &Value,
         causal_mask_3d: &Value, // [1, q_len, kv_len] float32 (0 / -inf)
-    ) -> Result<(Value, Value)> {
+    ) -> Result<(Value, IndexerFeedback)> {
         let q_src = if spec.q_from_q_a {
             q_a_norm.unwrap_or(x_norm)
         } else {
@@ -555,11 +563,7 @@ impl DsaMhcDecoder {
         }
 
         let k_idx_3d = op.onnx("Squeeze", &[(&k_idx_4d).into(), Input::Ints(&[2])], &[])?; // [1, T, D_idx]
-        let present_idx_k = op.onnx(
-            "Concat",
-            &[past_idx_k.into(), (&k_idx_3d).into()],
-            &[("axis", Attribute::Int(1))],
-        )?; // [1, kv_len, D_idx]
+        let present_idx_k = op.append_indexer_keys(past_idx_k, &k_idx_3d)?;
 
         let w_raw = self.make_linear(&spec.proj)?.forward(op, x_norm.clone())?; // [1, T, H_idx]
         let w_scale = 1.0f32 / ((spec.head_width * spec.heads) as f32).sqrt();
@@ -574,7 +578,7 @@ impl DsaMhcDecoder {
             },
             &[
                 (&q_idx).into(),
-                (&present_idx_k).into(),
+                present_idx_k.keys().into(),
                 (&w_idx).into(),
                 causal_mask_3d.into(),
             ],
@@ -592,17 +596,14 @@ impl DsaMhcDecoder {
         op: &mut OpBuilder<'_>,
         spec: &KdaSpec,
         x_norm: &Value,
-        past_q_conv: &Value,
-        past_k_conv: &Value,
-        past_v_conv: &Value,
-        past_ssm: &Value,
-    ) -> Result<(Value, Value, Value, Value, Value)> {
+        state: &KdaState,
+    ) -> Result<(Value, KdaState)> {
         let d_inner = (spec.heads * spec.head_dim) as i64;
         let run_conv = |op: &mut OpBuilder<'_>,
                         proj: &LinearWeights,
                         conv_key: &str,
-                        past_conv: &Value|
-         -> Result<(Value, Value)> {
+                        past_conv: &ConvHistory|
+         -> Result<(Value, ConvHistory)> {
             let lin = self.make_linear(proj)?.forward(op, x_norm.clone())?; // [1, T, d_inner]
             let x_bct = op.onnx(
                 "Transpose",
@@ -611,19 +612,8 @@ impl DsaMhcDecoder {
             )?;
             let w_raw = read_parameter(op, &self.param(conv_key)?, DataType::Float32)?;
             let w_ck = op.reshape_to(&w_raw, &[d_inner, 1, spec.conv_kernel as i64])?;
-            let mut outs = op.onnx_multi(
-                "CausalConvWithState",
-                2,
-                &[
-                    (&x_bct).into(),
-                    (&w_ck).into(),
-                    Input::Missing,
-                    past_conv.into(),
-                ],
-                &[("activation", Attribute::String(b"silu".to_vec()))],
-            )?;
-            let next_state = outs.pop().unwrap();
-            let y_bct = outs.pop().unwrap();
+            let (y_bct, next_state) =
+                op.causal_conv(&x_bct, past_conv, &w_ck, None, ShortConvActivation::Silu)?;
             let y_btc = op.onnx(
                 "Transpose",
                 &[(&y_bct).into()],
@@ -632,9 +622,10 @@ impl DsaMhcDecoder {
             Ok((y_btc, next_state))
         };
 
-        let (q, next_q_conv) = run_conv(op, &spec.q_proj, &spec.q_conv, past_q_conv)?;
-        let (k, next_k_conv) = run_conv(op, &spec.k_proj, &spec.k_conv, past_k_conv)?;
-        let (v, next_v_conv) = run_conv(op, &spec.v_proj, &spec.v_conv, past_v_conv)?;
+        let [q_conv, k_conv, v_conv] = &state.convolution;
+        let (q, next_q_conv) = run_conv(op, &spec.q_proj, &spec.q_conv, q_conv)?;
+        let (k, next_k_conv) = run_conv(op, &spec.k_proj, &spec.k_conv, k_conv)?;
+        let (v, next_v_conv) = run_conv(op, &spec.v_proj, &spec.v_conv, v_conv)?;
 
         // Per-head L2 norm on Q and K (`eps = spec.epsilon`).
         let l2_norm = |op: &mut OpBuilder<'_>, t: Value| -> Result<Value> {
@@ -677,29 +668,23 @@ impl DsaMhcDecoder {
         let beta = op.unary("Sigmoid", &beta_lin)?; // [1, T, H]
 
         let scale = (spec.head_dim as f32).powf(-0.5);
-        let mut la_outs = op.onnx_multi(
-            "LinearAttention",
-            2,
-            &[
-                (&q).into(),
-                (&k).into(),
-                (&v).into(),
-                past_ssm.into(),
-                (&log_decay).into(),
-                (&beta).into(),
-            ],
-            &[
-                ("q_num_heads", Attribute::Int(spec.heads as i64)),
-                ("kv_num_heads", Attribute::Int(spec.heads as i64)),
-                ("v_num_heads", Attribute::Int(spec.heads as i64)),
-                ("scale", Attribute::Float(scale)),
-                ("update_rule", Attribute::String(b"gated_delta".to_vec())),
-            ],
+        let la = op.linear_attention(
+            LinearAttentionInputs {
+                query: &q,
+                key: &k,
+                value: &v,
+                update: LinearAttentionUpdate::GatedDelta {
+                    log_decay: &log_decay,
+                    beta: &beta,
+                },
+            },
+            &state.matrix,
+            LinearAttentionOptions {
+                scale,
+                ..LinearAttentionOptions::grouped(spec.heads, spec.heads)?
+            },
         )?;
-        let next_ssm = la_outs.pop().unwrap();
-        let y = la_outs.pop().unwrap(); // [1, T, H*D]
-
-        let y_4d = op.reshape_to(&y, &[0, 0, spec.heads as i64, spec.head_dim as i64])?;
+        let y_4d = op.reshape_to(&la.output, &[0, 0, spec.heads as i64, spec.head_dim as i64])?;
         let normed_4d = RmsNorm::new(self.param(&spec.norm)?, spec.epsilon, DataType::Float32)?
             .forward(op, y_4d)?;
         let normed = op.reshape_to(&normed_4d, &[0, 0, d_inner])?;
@@ -711,7 +696,13 @@ impl DsaMhcDecoder {
         let gate = op.unary("Sigmoid", &g_lin)?;
         let gated = op.mul(&normed, &gate)?;
         let out = self.make_linear(&spec.output)?.forward(op, gated)?;
-        Ok((out, next_q_conv, next_k_conv, next_v_conv, next_ssm))
+        Ok((
+            out,
+            KdaState {
+                convolution: [next_q_conv, next_k_conv, next_v_conv],
+                matrix: la.next,
+            },
+        ))
     }
 
     fn build_ffn(&self, op: &mut OpBuilder<'_>, ffn: &DsaLayerFfn, x: Value) -> Result<Value> {
@@ -871,210 +862,171 @@ impl DsaMhcDecoder {
             None
         };
 
-        // Declare per-layer KV / DSA indexer / KDA / Mamba-2 state ports.
         enum LayerPast {
             Attn {
-                past_k: Value,
-                past_v: Value,
-                past_idx_k: Option<Value>,
+                cache: KvCache,
+                past_idx_k: Option<IndexerHistory>,
             },
-            Kda {
-                q_conv: Value,
-                k_conv: Value,
-                v_conv: Value,
-                ssm: Value,
-            },
-            Mamba2 {
-                conv: Value,
-                ssm: Value,
-            },
+            Kda(Box<KdaState>),
+            Mamba2(MambaState),
         }
-        let mut kv_ports = Vec::new();
-        let mut idx_ports = Vec::new();
-        let mut rec_ports = Vec::new();
+        enum Feedback<'a> {
+            Kv(&'a KvCache, KvCache),
+            Kda(&'a KdaState, Box<KdaState>),
+            Indexer(&'a IndexerHistory, IndexerFeedback),
+            Mamba2(&'a MambaState, Box<MambaState>),
+        }
+        let positive = |size, role| {
+            NonZeroUsize::new(size).ok_or_else(|| bad(format!("{role} must be positive")))
+        };
+        let capacity = positive(context, "context capacity")?;
         let mut layer_pasts = Vec::with_capacity(self.def.layers.len());
 
         for (i, layer) in self.def.layers.iter().enumerate() {
-            match &layer.mixer {
-                DsaLayerMixer::Mla(m) => {
-                    let k_w = (m.nope_width + m.rope_width) as i64;
-                    let v_w = m.value_width as i64;
-                    let (pk, kp) = port(
-                        &mut graph,
-                        i,
-                        "key",
-                        &[1, m.heads as i64, 0, k_w],
-                        DataType::Float32,
-                        PortMode::Append {
-                            max: context,
-                            role: StatePortRole::Key,
-                        },
-                    )?;
-                    let (pv, vp) = port(
-                        &mut graph,
-                        i,
-                        "value",
-                        &[1, m.heads as i64, 0, v_w],
-                        DataType::Float32,
-                        PortMode::Append {
-                            max: context,
-                            role: StatePortRole::Value,
-                        },
-                    )?;
-                    kv_ports.push(kp);
-                    kv_ports.push(vp);
-                    let past_idx_k = if let Some(idx) = &m.indexer {
-                        let (ik, ikp) = port(
-                            &mut graph,
-                            i,
-                            "idx_k",
-                            &[1, 0, idx.head_width as i64],
-                            DataType::Float32,
-                            PortMode::Bounded {
-                                axis: 1,
-                                name: "past_tokens",
-                                max: context,
+            let mut attention = |heads, kw, vw, idx_width: Option<usize>| -> Result<LayerPast> {
+                let past = graph.symbol("past_tokens")?;
+                let cache = graph.kv_input(
+                    &format!("kv_cache.{i}"),
+                    i,
+                    KvSpec {
+                        batch: 1.into(),
+                        heads: positive(heads, "KV head count")?,
+                        key_width: positive(kw, "key width")?,
+                        value_width: positive(vw, "value width")?,
+                        capacity,
+                    },
+                    past,
+                )?;
+                let past_idx_k = idx_width
+                    .map(|width| {
+                        graph.indexer_history(
+                            StateNames {
+                                group: &format!("dsa_indexer.{i}"),
+                                input: &format!("past_state.{i}.idx_k"),
+                                output: &format!("present_state.{i}.idx_k"),
                             },
-                        )?;
-                        idx_ports.push(ikp);
-                        Some(ik)
-                    } else {
-                        None
-                    };
-                    layer_pasts.push(LayerPast::Attn {
-                        past_k: pk,
-                        past_v: pv,
-                        past_idx_k,
-                    });
-                }
-                DsaLayerMixer::Gqa(g) => {
-                    let (pk, kp) = port(
-                        &mut graph,
-                        i,
-                        "key",
-                        &[1, g.kv_heads as i64, 0, g.head_width as i64],
-                        DataType::Float32,
-                        PortMode::Append {
-                            max: context,
-                            role: StatePortRole::Key,
-                        },
-                    )?;
-                    let (pv, vp) = port(
-                        &mut graph,
-                        i,
-                        "value",
-                        &[1, g.kv_heads as i64, 0, g.head_width as i64],
-                        DataType::Float32,
-                        PortMode::Append {
-                            max: context,
-                            role: StatePortRole::Value,
-                        },
-                    )?;
-                    kv_ports.push(kp);
-                    kv_ports.push(vp);
-                    let past_idx_k = if let Some(idx) = &g.indexer {
-                        let (ik, ikp) = port(
-                            &mut graph,
                             i,
-                            "idx_k",
-                            &[1, 0, idx.head_width as i64],
-                            DataType::Float32,
-                            PortMode::Bounded {
-                                axis: 1,
-                                name: "past_tokens",
-                                max: context,
-                            },
-                        )?;
-                        idx_ports.push(ikp);
-                        Some(ik)
-                    } else {
-                        None
-                    };
-                    layer_pasts.push(LayerPast::Attn {
-                        past_k: pk,
-                        past_v: pv,
-                        past_idx_k,
-                    });
-                }
+                            1.into(),
+                            past,
+                            positive(width, "indexer width")?,
+                            capacity,
+                        )
+                    })
+                    .transpose()?;
+                Ok(LayerPast::Attn { cache, past_idx_k })
+            };
+            let past = match &layer.mixer {
+                DsaLayerMixer::Mla(m) => attention(
+                    m.heads,
+                    m.nope_width
+                        .checked_add(m.rope_width)
+                        .ok_or_else(|| bad("MLA key width overflow"))?,
+                    m.value_width,
+                    m.indexer.as_ref().map(|idx| idx.head_width),
+                )?,
+                DsaLayerMixer::Gqa(g) => attention(
+                    g.kv_heads,
+                    g.head_width,
+                    g.head_width,
+                    g.indexer.as_ref().map(|idx| idx.head_width),
+                )?,
                 DsaLayerMixer::Kda(k) => {
-                    let d_inner = (k.heads * k.head_dim) as i64;
-                    let conv_len = (k.conv_kernel.saturating_sub(1)) as i64;
-                    let (qc, qcp) = port(
-                        &mut graph,
-                        i,
-                        "kda_q_conv",
-                        &[1, d_inner, conv_len],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
+                    let width = positive(k.head_dim, "KDA head width")?;
+                    let heads = positive(k.heads, "KDA head count")?;
+                    let channels = heads
+                        .checked_mul(width)
+                        .ok_or_else(|| bad("KDA convolution channel count overflow"))?;
+                    let mut convolution = |role| {
+                        graph.declare_conv_history(
+                            StateNames {
+                                group: &format!("recurrent.{i}.{role}"),
+                                input: &format!("past_state.{i}.{role}"),
+                                output: &format!("present_state.{i}.{role}"),
+                            },
+                            ConvHistorySpec {
+                                batch: 1.into(),
+                                channels,
+                                kernel: positive(k.conv_kernel, "KDA convolution kernel")?,
+                                dilation: NonZeroUsize::MIN,
+                                dtype: DataType::Float32,
+                            },
+                            Some(i),
+                        )
+                    };
+                    let convolution = [
+                        convolution("kda_q_conv")?,
+                        convolution("kda_k_conv")?,
+                        convolution("kda_v_conv")?,
+                    ];
+                    let matrix = graph.declare_recurrent_state(
+                        StateNames {
+                            group: &format!("recurrent.{i}.kda_ssm"),
+                            input: &format!("past_state.{i}.kda_ssm"),
+                            output: &format!("present_state.{i}.kda_ssm"),
+                        },
+                        RecurrentStateSpec {
+                            batch: 1.into(),
+                            heads,
+                            key_width: width,
+                            value_width: width,
+                            dtype: DataType::Float32,
+                        },
+                        Some(i),
                     )?;
-                    let (kc, kcp) = port(
-                        &mut graph,
-                        i,
-                        "kda_k_conv",
-                        &[1, d_inner, conv_len],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
-                    )?;
-                    let (vc, vcp) = port(
-                        &mut graph,
-                        i,
-                        "kda_v_conv",
-                        &[1, d_inner, conv_len],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
-                    )?;
-                    let (ss, ssp) = port(
-                        &mut graph,
-                        i,
-                        "kda_ssm",
-                        &[1, k.heads as i64, k.head_dim as i64, k.head_dim as i64],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
-                    )?;
-                    rec_ports.extend([qcp, kcp, vcp, ssp]);
-                    layer_pasts.push(LayerPast::Kda {
-                        q_conv: qc,
-                        k_conv: kc,
-                        v_conv: vc,
-                        ssm: ss,
-                    });
+                    LayerPast::Kda(Box::new(KdaState {
+                        convolution,
+                        matrix,
+                    }))
                 }
                 DsaLayerMixer::Mamba2(spec) => {
                     let config = &spec.config;
-                    let conv_channels =
-                        (config.d_inner + 2 * config.n_groups * config.d_state) as i64;
-                    let (conv, cp) = port(
-                        &mut graph,
-                        i,
-                        "mamba_conv",
-                        &[
-                            1,
-                            conv_channels,
-                            (spec.conv_kernel.saturating_sub(1)) as i64,
-                        ],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
+                    let conv_channels = config
+                        .n_groups
+                        .checked_mul(config.d_state)
+                        .and_then(|width| width.checked_mul(2))
+                        .and_then(|width| config.d_inner.checked_add(width))
+                        .ok_or_else(|| bad("Mamba-2 convolution channel count overflow"))?;
+                    let convolution = graph.declare_conv_history(
+                        StateNames {
+                            group: &format!("recurrent.{i}.mamba_conv"),
+                            input: &format!("past_state.{i}.mamba_conv"),
+                            output: &format!("present_state.{i}.mamba_conv"),
+                        },
+                        ConvHistorySpec {
+                            batch: 1.into(),
+                            channels: positive(conv_channels, "Mamba convolution channels")?,
+                            kernel: positive(spec.conv_kernel, "Mamba convolution kernel")?,
+                            dilation: NonZeroUsize::MIN,
+                            dtype: DataType::Float32,
+                        },
+                        Some(i),
                     )?;
-                    let (ssm, sp) = port(
-                        &mut graph,
-                        i,
-                        "mamba_ssm",
-                        &[
-                            1,
-                            config.n_heads as i64,
-                            config.d_head as i64,
-                            config.d_state as i64,
-                        ],
-                        DataType::Float32,
-                        PortMode::Fixed(0),
+                    let recurrent = graph.declare_recurrent_state(
+                        StateNames {
+                            group: &format!("recurrent.{i}.mamba_ssm"),
+                            input: &format!("past_state.{i}.mamba_ssm"),
+                            output: &format!("present_state.{i}.mamba_ssm"),
+                        },
+                        RecurrentStateSpec {
+                            batch: 1.into(),
+                            heads: positive(config.n_heads, "Mamba state heads")?,
+                            // Preserve the DSA task's existing port shape.
+                            key_width: positive(config.d_head, "Mamba head width")?,
+                            value_width: positive(config.d_state, "Mamba state width")?,
+                            dtype: DataType::Float32,
+                        },
+                        Some(i),
                     )?;
-                    rec_ports.extend([cp, sp]);
-                    layer_pasts.push(LayerPast::Mamba2 { conv, ssm });
+                    LayerPast::Mamba2(MambaState {
+                        convolution,
+                        recurrent,
+                    })
                 }
-            }
+            };
+            layer_pasts.push(past);
         }
 
-        let mut outputs_to_bind: Vec<(String, Value)> = Vec::new();
+        let mut outputs_to_bind = Vec::new();
 
         for (i, layer) in self.def.layers.iter().enumerate() {
             // --- 1. Attention / KDA / Mamba-2 sublayer ---
@@ -1099,14 +1051,8 @@ impl DsaMhcDecoder {
                 .with_scope(format!("dsa/layers/{i}/mixer"), |op| {
                     let normed = self.rms_norm(op, &layer.attn_norm, sub_in.clone())?;
                     match (&layer.mixer, &layer_pasts[i]) {
-                        (
-                            DsaLayerMixer::Mla(m),
-                            LayerPast::Attn {
-                                past_k,
-                                past_v,
-                                past_idx_k,
-                            },
-                        ) => {
+                        (DsaLayerMixer::Mla(m), LayerPast::Attn { cache, past_idx_k }) => {
+                            let [past_k, _] = cache.operands();
                             let (q_full, q_a_norm) = match &m.query {
                                 MlaQSpec::Direct(w) => {
                                     (self.make_linear(w)?.forward(op, normed.clone())?, None)
@@ -1287,10 +1233,9 @@ impl DsaMhcDecoder {
                             } else {
                                 (q_nope, k_nope)
                             };
-                            let pres_k = super::state_ports::append_kv(op, past_k, &k_cat)?;
-                            let pres_v = super::state_ports::append_kv(op, past_v, &v_bhtd)?;
-                            outputs_to_bind.push((format!("present.{i}.key"), pres_k.clone()));
-                            outputs_to_bind.push((format!("present.{i}.value"), pres_v.clone()));
+                            let next = op.kv_append(cache, &k_cat, &v_bhtd)?;
+                            let [pres_k, pres_v] = next.operands().clone();
+                            outputs_to_bind.push(Feedback::Kv(cache, next));
 
                             let causal_3d = crate::nn::sparse_mask::causal(op, past_k, &pres_k)?;
                             let attn_mask =
@@ -1304,8 +1249,7 @@ impl DsaMhcDecoder {
                                         &positions,
                                         &causal_3d,
                                     )?;
-                                    outputs_to_bind
-                                        .push((format!("present_state.{i}.idx_k"), pres_idx_k));
+                                    outputs_to_bind.push(Feedback::Indexer(p_idx_k, pres_idx_k));
                                     sparse_4d
                                 } else {
                                     op.onnx(
@@ -1342,14 +1286,8 @@ impl DsaMhcDecoder {
                             }
                             self.make_linear(&m.output)?.forward(op, ctx)
                         }
-                        (
-                            DsaLayerMixer::Gqa(g),
-                            LayerPast::Attn {
-                                past_k,
-                                past_v,
-                                past_idx_k,
-                            },
-                        ) => {
+                        (DsaLayerMixer::Gqa(g), LayerPast::Attn { cache, past_idx_k }) => {
+                            let [past_k, _] = cache.operands();
                             let (q_lin, q_a_norm) = match &g.query {
                                 MlaQSpec::Direct(w) => {
                                     (self.make_linear(w)?.forward(op, normed.clone())?, None)
@@ -1420,10 +1358,9 @@ impl DsaMhcDecoder {
                                 q = rotary.rotate(op, &q, &cos, &sin, g.heads)?;
                                 k = rotary.rotate(op, &k, &cos, &sin, g.kv_heads)?;
                             }
-                            let pres_k = super::state_ports::append_kv(op, past_k, &k)?;
-                            let pres_v = super::state_ports::append_kv(op, past_v, &v)?;
-                            outputs_to_bind.push((format!("present.{i}.key"), pres_k.clone()));
-                            outputs_to_bind.push((format!("present.{i}.value"), pres_v.clone()));
+                            let next = op.kv_append(cache, &k, &v)?;
+                            let [pres_k, pres_v] = next.operands().clone();
+                            outputs_to_bind.push(Feedback::Kv(cache, next));
 
                             let causal_3d = crate::nn::sparse_mask::causal(op, past_k, &pres_k)?;
                             let attn_mask =
@@ -1437,8 +1374,7 @@ impl DsaMhcDecoder {
                                         &positions,
                                         &causal_3d,
                                     )?;
-                                    outputs_to_bind
-                                        .push((format!("present_state.{i}.idx_k"), pres_idx_k));
+                                    outputs_to_bind.push(Feedback::Indexer(p_idx_k, pres_idx_k));
                                     sparse_4d
                                 } else {
                                     op.onnx(
@@ -1481,24 +1417,12 @@ impl DsaMhcDecoder {
                                 }
                             }
                         }
-                        (
-                            DsaLayerMixer::Kda(k),
-                            LayerPast::Kda {
-                                q_conv,
-                                k_conv,
-                                v_conv,
-                                ssm,
-                            },
-                        ) => {
-                            let (out, nq, nk, nv, ns) =
-                                self.build_kda(op, k, &normed, q_conv, k_conv, v_conv, ssm)?;
-                            outputs_to_bind.push((format!("present_state.{i}.kda_q_conv"), nq));
-                            outputs_to_bind.push((format!("present_state.{i}.kda_k_conv"), nk));
-                            outputs_to_bind.push((format!("present_state.{i}.kda_v_conv"), nv));
-                            outputs_to_bind.push((format!("present_state.{i}.kda_ssm"), ns));
+                        (DsaLayerMixer::Kda(k), LayerPast::Kda(state)) => {
+                            let (out, next) = self.build_kda(op, k, &normed, state)?;
+                            outputs_to_bind.push(Feedback::Kda(state, Box::new(next)));
                             Ok(out)
                         }
-                        (DsaLayerMixer::Mamba2(spec), LayerPast::Mamba2 { conv, ssm }) => {
+                        (DsaLayerMixer::Mamba2(spec), LayerPast::Mamba2(state)) => {
                             let mixer = Mamba2Mixer::new(
                                 spec.config,
                                 Mamba2MixerWeights {
@@ -1516,23 +1440,9 @@ impl DsaMhcDecoder {
                                     out_proj: self.make_linear(&spec.out_proj)?,
                                 },
                             )?;
-                            let res = mixer.forward(
-                                op,
-                                Mamba2MixerInputs {
-                                    hidden: normed,
-                                    convolution_history: Some(conv.clone()),
-                                    recurrent_state: Some(ssm.clone()),
-                                },
-                            )?;
-                            outputs_to_bind.push((
-                                format!("present_state.{i}.mamba_conv"),
-                                res.convolution_history,
-                            ));
-                            outputs_to_bind.push((
-                                format!("present_state.{i}.mamba_ssm"),
-                                res.recurrent_state,
-                            ));
-                            Ok(res.output)
+                            let (out, next) = mixer.forward_with_state(op, normed, state)?;
+                            outputs_to_bind.push(Feedback::Mamba2(state, Box::new(next)));
+                            Ok(out)
                         }
                         _ => Err(bad("mismatched mixer and state port variant")),
                     }
@@ -1619,22 +1529,26 @@ impl DsaMhcDecoder {
         })?;
 
         graph.output("logits", &logits)?;
-        for (name, val) in &outputs_to_bind {
-            graph.output(name, val)?;
+        for feedback in outputs_to_bind {
+            match feedback {
+                Feedback::Indexer(input, next) => graph.indexer_history_output(input, &next)?,
+                Feedback::Kv(input, next) => graph.kv_output(input, &next)?,
+                Feedback::Kda(input, next) => {
+                    for (past, present) in input.convolution.iter().zip(&next.convolution) {
+                        graph.conv_history_output(past, present)?;
+                    }
+                    graph.recurrent_state_output(&input.matrix, &next.matrix)?;
+                }
+                Feedback::Mamba2(input, next) => {
+                    graph.conv_history_output(&input.convolution, &next.convolution)?;
+                    graph.recurrent_state_output(&input.recurrent, &next.recurrent)?;
+                }
+            }
         }
 
-        let mut groups = Vec::new();
-        if !kv_ports.is_empty() {
-            groups.push(group("kv_cache".into(), kv_ports, true));
-        }
-        if !idx_ports.is_empty() {
-            // Bounded `[1, past_tokens, D_idx]` indexer key history grows on axis 1,
-            // distinct from head-major KV cache pairs.
-            groups.push(group("dsa_indexer".into(), idx_ports, false));
-        }
-        if !rec_ports.is_empty() {
-            groups.push(group("recurrent".into(), rec_ports, false));
-        }
+        let (graph, declarations) = graph.finish_component()?.into_parts();
+        let groups =
+            coalesce_named_groups(declarations, &["kv_cache", "dsa_indexer", "recurrent"])?;
         let mut kv_inputs = Vec::new();
         let mut kv_outputs = Vec::new();
         let mut pairs = Vec::new();
@@ -1674,7 +1588,7 @@ impl DsaMhcDecoder {
             .cloned()
             .ok_or_else(|| bad("missing embedding binding"))?;
         Ok(BuiltModel {
-            graph: graph.finish()?,
+            graph,
             decoder,
             source_bindings: self.def.tensors.values().cloned().collect(),
             input_embedding,

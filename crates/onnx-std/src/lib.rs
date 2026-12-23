@@ -2,13 +2,13 @@
 //!
 //! A pure-Rust ONNX **standard library** — model I/O, textual format, and an
 //! extensible validator — built on the shared runtime IR. This is the first
-//! wave of the design captured in `docs/architecture/ONNX_RS.md`.
+//! wave of the design.
 //!
 //! ## Relationship to the rest of the workspace
 //!
-//! `onnx-std` does **not** define its own IR. Per ONNX_RS §4.1 ("Shared Crate"),
-//! the `Graph` / `Node` / `Value` / `Tensor` / `WeightRef` types are reused
-//! verbatim from [`nxrt_ir`], and the protobuf parse/encode stack is
+//! `onnx-std` does **not** define its own IR. The
+//! `Graph` / `Node` / `Value` / `Tensor` / `WeightRef` types are reused verbatim
+//! from [`nxrt_ir`], and the protobuf parse/encode stack is
 //! reused from [`nxrt_loader`]. `onnx-std` is the *standard-library*
 //! layer on top: ergonomic model I/O, a human-readable text format, and a
 //! checker — the concerns the design assigns to the ONNX library rather than the
@@ -23,15 +23,15 @@
 //!
 //! ## What this wave covers
 //!
-//! | ONNX_RS §  | Feature | Status |
+//! | Area       | Feature | Status |
 //! |------------|---------|--------|
-//! | §3.4 / §4  | [`load_model`] / [`save_model`] round-trip | ✅ |
-//! | §5         | [`Model::to_text`] / [`Model::from_text`] | ✅ |
-//! | §7         | [`schema`] op schemas and opset-aware registry | ✅ |
-//! | §8         | [`check::OnnxChecker`] extensible validator | ✅ (schema-aware) |
-//! | §9         | [`shape::infer_shapes`] symbolic shape inference | ✅ |
-//! | §10        | [`version::VersionConverter`] opset conversion | ✅ |
-//! | §6.2       | [`textproto`] protobuf TextFormat I/O | ✅ |
+//! | Model I/O  | [`load_model`] / [`save_model`] round-trip | ✅ |
+//! | Text DSL   | [`Model::to_text`] / [`Model::from_text`] | ✅ |
+//! | Schemas    | [`schema`] op schemas and opset-aware registry | ✅ |
+//! | Checker    | [`check::OnnxChecker`] extensible validator | ✅ (schema-aware) |
+//! | Shapes     | [`shape::infer_shapes`] symbolic shape inference | ✅ |
+//! | Versioning | [`version::VersionConverter`] opset conversion | ✅ |
+//! | TextFormat | [`textproto`] protobuf TextFormat I/O | ✅ |
 //!
 //! JSON and protobuf TextFormat are descriptor-driven from the exact vendored
 //! ONNX proto, so every bound message, field, oneof, and enum is covered. The
@@ -41,7 +41,7 @@
 //!
 //! Deferred to later waves (see `// FOLLOW-UP` markers): the complete operator
 //! catalog, remaining function/IR-gate checker rules, custom-op registration
-//! (§11), and Python bindings (§12). Training semantics are out of scope.
+//! and Python bindings. Training semantics are out of scope.
 //!
 //! ## Example
 //!
@@ -84,7 +84,7 @@ pub use model::{
 
 // Re-export the shared IR and the metadata/weight types so downstream users can
 // build and inspect models without depending on the runtime crates directly
-// (ONNX_RS §4.1: the IR is shared, not re-defined here).
+// (the IR is shared, not re-defined here).
 pub use nxrt_ir as ir;
 pub use nxrt_loader::{ModelMetadata, WeightStore};
 

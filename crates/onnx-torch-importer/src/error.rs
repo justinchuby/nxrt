@@ -99,6 +99,14 @@ pub enum ImportError {
         detail: String,
     },
 
+    #[error("custom lowering failed at node '{node}' ({target}): {source}")]
+    CustomLowering {
+        node: String,
+        target: String,
+        #[source]
+        source: nxrt_mobius::MobiusError,
+    },
+
     #[error("{}", format_unsupported_ops(.0))]
     UnsupportedOps(Vec<UnsupportedOp>),
 

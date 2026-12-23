@@ -166,7 +166,7 @@ pub struct SchedulerConfig {
     pub preemption_policy: PreemptionPolicy,
     /// Per-model hot-tier KV cost of one token, in bytes. When set together with
     /// a shared [`ByteBudget`], admission is additionally gated on the global
-    /// cross-session byte ceiling (DESIGN.md §26.4/§26.11). `None` disables byte
+    /// cross-session byte ceiling. `None` disables byte
     /// accounting and preserves the token-only behaviour. Stays model-agnostic
     /// (RULES.md #2): the caller supplies the byte cost from model metadata.
     pub bytes_per_token: Option<u64>,
@@ -246,7 +246,7 @@ impl Scheduler {
     ///
     /// Pass the same [`ByteBudget`] handle (via `.clone()`) to every scheduler
     /// serving the same device so their live KV usage is accounted against one
-    /// ceiling (DESIGN.md §26.11.3). Byte gating only takes effect when
+    /// ceiling. Byte gating only takes effect when
     /// `config.bytes_per_token` is also set.
     pub fn with_byte_budget(config: SchedulerConfig, byte_budget: ByteBudget) -> Self {
         Self {
@@ -931,7 +931,7 @@ mod tests {
 
     #[test]
     fn shared_budget_is_accounted_across_two_schedulers() {
-        // One device budget shared by two sessions/models (DESIGN §26.11.3).
+        // One device budget shared by two sessions/models.
         let device_budget = ByteBudget::new(240);
         let mut session_a =
             Scheduler::with_byte_budget(byte_budget_config(10), device_budget.clone());
@@ -1027,7 +1027,7 @@ mod tests {
         scheduler.schedule();
         assert_eq!(budget.used(), 200);
 
-        // Governor turns the device budget down (DESIGN §26.11.2).
+        // Governor turns the device budget down.
         let outcome = budget.reconfigure(150);
         assert_eq!(outcome.overage, 50);
 

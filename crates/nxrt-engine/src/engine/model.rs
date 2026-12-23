@@ -131,7 +131,7 @@ pub struct Engine {
     pub(crate) speculative_mode: SpeculativeMode,
     /// Diagnostics from the most recent generation call.
     pub(crate) last_speculative_stats: SpeculativeStats,
-    /// Optional distributed KV connector bridge (DESIGN §38, K3). Inert when
+    /// Optional distributed KV connector bridge. Inert when
     /// configured as `Null` (the default), preserving in-process-only behavior.
     pub(crate) connector: ConnectorBridge,
     pub(crate) external_kv_request: Option<Arc<ExternalKvRequest>>,
@@ -584,7 +584,7 @@ impl Engine {
         {
             self.native_session
                 .as_ref()
-                .is_some_and(|s| s.has_hidden_tap_output() && s.has_verify_trace_outputs())
+                .is_some_and(|session| session.supports_dflash2_target())
         }
     }
 
@@ -597,6 +597,7 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|s| s.has_verify_trajectories())
                     || self.trunk_supports_gguf_mtp()
+                    || self.trunk_supports_dflash2()
             }
         };
         let trunk_supports_mtp = self.trunk_supports_gguf_mtp();
@@ -746,8 +747,9 @@ impl Engine {
                 }
             }
             if !verify_k_candidates.is_empty() && native.has_verify_trajectories() {
-                let max_verify_rows = (nxrt_mobius::gguf::MAX_VERIFY_TRAJECTORY_STEPS as usize)
-                    .min(max_ctx.saturating_sub(32));
+                let max_verify_rows =
+                    (nxrt_mobius::models::hybrid_causal::MAX_VERIFY_TRAJECTORY_STEPS as usize)
+                        .min(max_ctx.saturating_sub(32));
                 if max_verify_rows >= 2 {
                     let mut verify_widths = Vec::new();
                     for k in &verify_k_candidates {
@@ -792,8 +794,21 @@ impl Engine {
             if let Some(dflash2) = pool_dflash2
                 && let Ok(mut guard) = dflash2.lock()
             {
+                // The draft graph projects exactly `k` rows, so warm every
+                // draft width the dynamic-k ladder can select at runtime.
+                let mut draft_widths = Vec::new();
+                for k in &verify_k_candidates {
+                    for vw in crate::native_speculative::dynamic_k::DynamicDraftWidth::warmup_verify_widths(
+                        *k,
+                        usize::MAX,
+                    ) {
+                        if !draft_widths.contains(&(vw - 1)) {
+                            draft_widths.push(vw - 1);
+                        }
+                    }
+                }
                 guard
-                    .warmup_pipelines(vocab_bound)
+                    .warmup_pipelines(vocab_bound, &draft_widths)
                     .context("reset/warmup DFlash2 sidecar state during startup warmup")?;
             }
             tracing::info!(
@@ -822,6 +837,14 @@ impl Engine {
         &mut self,
         mode: SpeculativeMode,
     ) -> anyhow::Result<crate::SpeculativePoolStatus> {
+        anyhow::ensure!(
+            self.retained_amd_context_limit().is_none() || matches!(mode, SpeculativeMode::None),
+            "retained AMD buffered generation does not support speculation; keep the active mode disabled"
+        );
+        anyhow::ensure!(
+            !self.uses_configured_cuda_gguf() || matches!(mode, SpeculativeMode::None),
+            "explicit Native CUDA bare GGUF does not support speculative modes; keep speculation disabled or prepare the source on Native CPU"
+        );
         let trunk_supports_mtp = self.trunk_supports_gguf_mtp();
         let trunk_supports_dflash2 = self.trunk_supports_dflash2();
         {
@@ -853,6 +876,14 @@ impl Engine {
         path: &std::path::Path,
         activate: Option<SpeculativeMode>,
     ) -> anyhow::Result<crate::SpeculativePoolStatus> {
+        anyhow::ensure!(
+            self.retained_amd_context_limit().is_none(),
+            "retained AMD buffered generation does not support speculative sidecars; use a different decoder to attach one"
+        );
+        anyhow::ensure!(
+            !self.uses_configured_cuda_gguf(),
+            "explicit Native CUDA bare GGUF does not support speculative sidecars; prepare the source on Native CPU to attach one"
+        );
         crate::speculative::pool::validate_sidecar_path(path)?;
         {
             let ctx = self.sidecar_load_context.as_ref().context(
@@ -939,24 +970,18 @@ impl Engine {
                 crate::SpeculativeSidecarKind::Dflash2 => {
                     if !trunk_supports_dflash2 {
                         anyhow::bail!(
-                            "cannot attach DFlash2 sidecar: loaded trunk does not export hidden_tap_features and verify trajectories (requires a Plugin/Metal Qwen4Exp GGUF trunk)"
+                            "cannot attach DFlash2 sidecar: target must export the drafter's block-input taps and support prefix-equivalent verification with state rewind or verify trajectories; reload the target with the sidecar"
                         );
                     }
                     let runner = crate::native_speculative::dflash2::DFlash2Runner::load_from_gguf(
                         path,
                         &ctx.trunk_gguf_sources,
+                        &ctx.trunk_tap_layers,
                         ctx.device.clone(),
                         &ctx.gguf_import,
                         &ctx.onnx_load_limits,
                         &self.governor,
                     )?;
-                    anyhow::ensure!(
-                        runner.metadata().target_layers == ctx.trunk_tap_layers,
-                        "cannot attach DFlash2 sidecar '{}': sidecar expects target_layers {:?}, but loaded trunk exports {:?}",
-                        path.display(),
-                        runner.metadata().target_layers,
-                        ctx.trunk_tap_layers
-                    );
                     let mut pool = self
                         .proposer_pool
                         .lock()

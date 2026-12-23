@@ -281,6 +281,21 @@ def check_fixed_kv_aliasing_explicit(mobius_text: str, path_label: str) -> list[
     errors: list[str] = []
     code = _strip_rust_comments_and_strings(mobius_text)
 
+    for call in re.finditer(r"\.\s*indexed_kv_input\s*\(", code):
+        depth = 1
+        end = call.end()
+        while end < len(code) and depth:
+            depth += (code[end] == "(") - (code[end] == ")")
+            end += 1
+        args = code[call.end() : end - 1]
+        if not re.search(r"\bStateAliasing::(?:Permitted|Required)\s*,?\s*$", args):
+            line = mobius_text[: call.start()].count("\n") + 1
+            errors.append(
+                f"{path_label}:{line}: indexed KV must explicitly authorize "
+                "StateAliasing::Permitted or StateAliasing::Required at the typed declaration; "
+                "defaulting to Forbidden breaks the fixed-KV in-place path"
+            )
+
     for m in re.finditer(
         r"(?:(\w+)\s*\.\s*kind\s*=\s*|kind\s*:\s*)StateKind::FullAttention\b", code
     ):
@@ -368,9 +383,11 @@ def run_source_scan(root: Path = REPO_ROOT) -> list[str]:
         )
     )
 
-    mobius_models = root / "crates/nxrt-mobius/src/models"
-    if mobius_models.is_dir():
-        for rs in sorted(mobius_models.rglob("*.rs")):
+    for relative in ("crates/nxrt-mobius/src/models", "crates/onnx-gguf-importer/src"):
+        builders = root / relative
+        if not builders.is_dir():
+            return [f"missing expected graph construction sources: {builders}"]
+        for rs in sorted(builders.rglob("*.rs")):
             text = rs.read_text(encoding="utf-8")
             errors.extend(check_fixed_kv_aliasing_explicit(text, str(rs.relative_to(root))))
 
@@ -518,6 +535,16 @@ def run_self_test() -> int:
     }
     """
     assert check_fixed_kv_aliasing_explicit(good_kv_after, "good_kv_after.rs") == []
+    arms += 1
+
+    typed = """
+    let cache = graph.indexed_kv_input(
+        &format!("layer.{i}.kv"), i, geometry(dim(1)), nxrt_metadata::StateAliasing::Permitted,
+    )?;
+    """
+    assert check_fixed_kv_aliasing_explicit(typed, "typed_kv.rs") == []
+    typed_forbidden = typed.replace("StateAliasing::Permitted", "StateAliasing::Forbidden")
+    assert any("indexed KV" in e for e in check_fixed_kv_aliasing_explicit(typed_forbidden, "typed_kv.rs"))
     arms += 1
 
     # 7. Swallowed snapshot_recurrent_state MUST fail (including in native_speculative.rs).

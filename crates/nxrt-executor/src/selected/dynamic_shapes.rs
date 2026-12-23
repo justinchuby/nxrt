@@ -938,7 +938,7 @@ pub(super) fn plugin_fused_output_shapes(
         .collect()
 }
 
-pub(super) fn bind_shape_symbols(
+pub(crate) fn bind_shape_symbols(
     declared: &[Dim],
     concrete: &[usize],
     bindings: &mut HashMap<SymbolId, usize>,

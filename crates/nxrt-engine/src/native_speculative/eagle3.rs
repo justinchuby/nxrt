@@ -13,8 +13,8 @@ use std::sync::Arc;
 use anyhow::Context;
 use nxrt_ir::Graph;
 use nxrt_loader::AdmittedWeightSource;
-use nxrt_mobius::gguf as mobius_gguf;
 use nxrt_session::{DevicePreference, InferenceSession, KeyedWeightFile, Tensor};
+use onnx_gguf_importer as gguf;
 
 use crate::TokenId;
 use crate::engine::{EngineResourceGovernor, GgufImportPolicy};
@@ -121,7 +121,7 @@ fn build_eagle3_session(
 
 pub(crate) struct GgufEagle3Runner {
     path: PathBuf,
-    metadata: mobius_gguf::eagle3::Eagle3Metadata,
+    metadata: nxrt_mobius::models::eagle3::Eagle3Metadata,
     max_len: usize,
     /// Indices into the trunk's exported `hidden_tap_features` matching this
     /// EAGLE-3 sidecar's 3 `target_layers` in order.
@@ -175,7 +175,7 @@ impl GgufEagle3Runner {
         )
         .with_context(|| format!("index EAGLE-3 sidecar GGUF '{}'", path.display()))?;
 
-        let needs_trunk = mobius_gguf::eagle3::needs_trunk(&eagle_group.index().index);
+        let needs_trunk = gguf::eagle3::needs_trunk(&eagle_group.index().index);
         let trunk_group = if needs_trunk {
             anyhow::ensure!(
                 !trunk_sources.is_empty(),
@@ -195,9 +195,10 @@ impl GgufEagle3Runner {
             None
         };
 
-        let (k, v) = policy.cache_types();
-        let (key_dtype, value_dtype) = (k.data_type(), v.data_type());
-        let options = mobius_gguf::BuildOptions {
+        let (key_dtype, value_dtype) = policy
+            .kv_storage_plan()
+            .uniform_scalar("the EAGLE-3 sidecar")?;
+        let options = gguf::BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
             context_limit,
             max_layers: onnx_load_limits.expanded_nodes.get(),
@@ -205,8 +206,8 @@ impl GgufEagle3Runner {
             max_nodes: onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: policy.graph_bytes.get(),
         };
-        let mut built =
-            mobius_gguf::build_eagle3_sidecar(&eagle_group, trunk_group.as_ref(), options)
+        let (mut built, source) =
+            gguf::build_eagle3_sidecar(&eagle_group, trunk_group.as_ref(), options)
                 .with_context(|| format!("build EAGLE-3 graphs from '{}'", path.display()))?;
         for graph in [&mut built.encoder_graph, &mut built.decoder_graph] {
             policy
@@ -214,13 +215,12 @@ impl GgufEagle3Runner {
                 .stamp_model_metadata(graph);
         }
 
-        let trunk_tap_slots = built
-            .metadata
-            .trunk_slots(trunk_tap_layers)
+        let trunk_tap_slots = source
+            .trunk_slots(&built.metadata, trunk_tap_layers)
             .with_context(|| format!("bind EAGLE-3 sidecar '{}' to target", path.display()))?;
 
         let max_len = context_limit.map_or(DEFAULT_EAGLE3_MAX_LEN, |n| n.get());
-        use nxrt_session::kv_storage::{CachePort, specialize};
+        use nxrt_session::kv_storage::{CachePort, CacheStorage, specialize};
         specialize(
             &mut built.decoder_graph,
             [
@@ -230,7 +230,7 @@ impl GgufEagle3Runner {
             .map(|(input, output, dtype)| CachePort {
                 input: Some(input),
                 output: Some(output),
-                dtype,
+                storage: CacheStorage::Scalar(dtype),
             }),
         )
         .map_err(anyhow::Error::msg)?;
@@ -247,9 +247,9 @@ impl GgufEagle3Runner {
             "EAGLE-3 KV footprint ({total_kv_bytes} bytes for max_len={max_len}) exceeds limit ({MAX_EAGLE3_KV_BYTES} bytes)"
         );
 
-        let d2t = built.metadata.draft_to_target(&eagle_group)?;
+        let d2t = source.draft_to_target(&eagle_group, &built.metadata)?;
         let enc_keyed = eagle_group.keyed_files();
-        let dec_keyed = built.decoder_files(&eagle_group, trunk_group.as_ref());
+        let dec_keyed = source.decoder_files(&built, &eagle_group, trunk_group.as_ref());
 
         let mut keep_sources: Vec<AdmittedWeightSource> = eagle_group
             .index()
@@ -306,7 +306,7 @@ impl GgufEagle3Runner {
             path = %path.display(),
             hidden = m.hidden_size,
             target_layers = ?m.target_layers,
-            has_d2t = m.has_d2t,
+            has_d2t = source.has_d2t,
             max_len,
             "loaded GGUF EAGLE-3 sidecar into proposer pool"
         );

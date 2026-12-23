@@ -897,16 +897,34 @@ pub(super) fn plan_residency_with(
     nxrt_ep_api::plan_residency(inputs, policy, None)
 }
 
-fn fixed_host_child_compiler() -> ChildCompiler {
-    ChildCompiler::new(|request| {
-        Executor::build_fixed_host_graph(
+#[derive(Default)]
+pub(super) struct FixedHostGraphPolicy<'a> {
+    pub pass_context: Option<&'a nxrt_ir::graph_rewrite::PassContext>,
+    pub tensor_only_children: bool,
+}
+
+fn fixed_host_child_compiler(tensor_only_children: bool) -> ChildCompiler {
+    ChildCompiler::new(move |request| {
+        let child = Executor::build_fixed_host_graph(
             request.graph,
             request.weights,
             request.ep,
             request.execution_resources,
             Some(request.node_state_scope),
             &request.load_limits,
-        )
+            FixedHostGraphPolicy {
+                tensor_only_children,
+                ..Default::default()
+            },
+        )?;
+        if tensor_only_children {
+            NativeGraphCompiler::validate_tensor_program(
+                &child.graph,
+                super::native_graph::TensorProgramPolicy::ControlFlow,
+            )
+            .map_err(|reason| RuntimeError::UnsupportedModel { reason })?;
+        }
+        Ok(child)
     })
 }
 
@@ -916,7 +934,8 @@ pub type DefaultHostProvider = fn() -> Result<Arc<dyn ExecutionProvider>>;
 
 pub struct SelectedBuildOptions {
     /// Cold initializer access and caller constraints for the selected EP.
-    pub pass_context: Option<nxrt_ir::graph_rewrite::PassContext>,
+    /// The EP's `optimize_graph` always runs with it.
+    pub pass_context: nxrt_ir::graph_rewrite::PassContext,
     /// Allow the extra accelerator weight pass only when the host and EP both opt in.
     pub allow_weight_precomputation: bool,
     pub require_cuda: bool,
@@ -1030,10 +1049,12 @@ impl Executor {
         execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
         node_state_scope: Option<Arc<NodeStateScope>>,
         limits: &nxrt_loader::OnnxLoadLimits,
+        policy: FixedHostGraphPolicy<'_>,
     ) -> Result<Self> {
         // The graph compiler supplies this same host leaf as the fallback context.
         validate_cpu_fallback(ep.as_ref())?;
         prepare_execution(&mut graph)?;
+        let pass_context = policy.pass_context;
         Self::build_selected(
             graph,
             weights,
@@ -1043,17 +1064,22 @@ impl Executor {
                 fallback_ep: Some(ep),
                 node_state_scope,
                 execution_resources,
-                model_path: None,
+                model_path: pass_context
+                    .and_then(|context| context.model_path())
+                    .map(std::path::Path::to_path_buf),
                 shared_weights: None,
             },
             SelectedBuildOptions {
-                allow_weight_precomputation: true,
-                pass_context: None,
+                allow_weight_precomputation: pass_context
+                    .is_none_or(|context| !context.required_only()),
+                pass_context: pass_context.cloned().unwrap_or_else(|| {
+                    nxrt_ir::graph_rewrite::PassContext::new().with_required_only()
+                }),
                 require_cuda: false,
                 log_growing_symbols: false,
                 ordered_probe: false,
                 preserve_single_opset: false,
-                child_compiler: fixed_host_child_compiler(),
+                child_compiler: fixed_host_child_compiler(policy.tensor_only_children),
                 default_host_provider: None,
             },
             |request| {
@@ -1284,6 +1310,7 @@ impl Executor {
         // dropped only after its buffers and deferred provider uses are retired.
         let (buffers, artifact_transaction) = unsafe { pending_buffers.into_runtime_parts() };
         let mut exec = Self {
+            adopted_host_program: false,
             load_limits,
             log_growing_symbols,
             temporary_host_arena: None,
@@ -1708,7 +1735,10 @@ impl Executor {
 
     /// Containers are excluded from tensor buffer sizing. Control-flow outputs
     /// seed the capture plan so capturable consumers do not each form an eager seam.
-    fn classify_special_values(graph: &Graph, order: &[NodeId]) -> Result<SpecialValues> {
+    pub(super) fn classify_special_values(
+        graph: &Graph,
+        order: &[NodeId],
+    ) -> Result<SpecialValues> {
         let mut facts = SpecialValues::default();
         let mut captures = None;
         for &input in graph.inputs() {
@@ -1728,6 +1758,7 @@ impl Executor {
         }
         for &nid in order {
             let node = graph.node(nid);
+            sequence_ops::validate_sequence_signature(node)?;
             let first = node.inputs().first().copied().flatten();
             let vectorizer = is_dict_vectorizer(&node.op_type, node.domain());
             let cast = is_cast_map(&node.op_type, node.domain());
@@ -1827,7 +1858,7 @@ impl Executor {
             let node = graph.node(nid);
             // EPContext nodes are pre-compiled: they bypass placement and were
             // already restored through their owning EP by the session's
-            // consume path (§55.3). They must never be resolved as ordinary
+            // consume path. They must never be resolved as ordinary
             // kernels — the CPU EP has no `EPContext` kernel — so skip them
             // here.
             if nxrt_loader::is_ep_context_op(&node.op_type, node.domain()) {
@@ -3134,7 +3165,7 @@ impl Executor {
             .is_some_and(|policy| policy.decode_freeze_safe_mask)
     }
 
-    /// The compiled graph, retained for the §55.4 EPContext dump path: the
+    /// The compiled graph, retained for the EPContext dump path: the
     /// exporter needs the (post-optimize) graph to serialise a `*_ctx.onnx`
     /// context-cache model with compiled partitions spliced out.
     pub fn graph(&self) -> &Graph {
@@ -3187,7 +3218,7 @@ impl Executor {
     }
 
     /// Warmup: re-touch the shape-keyed cache for the compiled plan so the first
-    /// real `run` sees only cache hits (§11.3). Only meaningful for fully-static
+    /// real `run` sees only cache hits. Only meaningful for fully-static
     /// graphs, whose plan shapes are known at build; symbolic graphs cannot be
     /// pre-compiled without a concrete shape and warm up on their first `run`.
     pub fn warmup(&mut self) -> Result<()> {
@@ -3533,9 +3564,15 @@ fn fold_constant_weight_subgraphs(
         let mapped = vid_map[&orig];
         sub.add_output(mapped);
     }
-    let Ok(mut sub_exec) =
-        Executor::build_fixed_host_graph(sub, Arc::clone(weights), cpu_ep, None, None, limits)
-    else {
+    let Ok(mut sub_exec) = Executor::build_fixed_host_graph(
+        sub,
+        Arc::clone(weights),
+        cpu_ep,
+        None,
+        None,
+        limits,
+        FixedHostGraphPolicy::default(),
+    ) else {
         return;
     };
     let Ok(tensors) = sub_exec.run(&[]) else {

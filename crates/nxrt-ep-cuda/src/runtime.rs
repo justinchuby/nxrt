@@ -67,7 +67,9 @@ use crate::dynamic_library::{CudaLibrary, require, wheel_cuda_include_paths};
 use crate::error::{driver_err, nvrtc_err};
 #[cfg(feature = "gpu-tests")]
 pub use crate::graph::CapturedGraphBenchmark;
-use crate::graph::CudaGraphLifecycle;
+use crate::graph::{
+    CaptureCompletion, CaptureFinish, CudaGraphLifecycle, RecordedCudaSegments, ReplayInstallation,
+};
 use crate::kernel_cache;
 use nxrt_cuda_memory::capture_gate;
 
@@ -201,6 +203,19 @@ impl NativeDeviceAllocation {
 
     pub(crate) fn device_graph_resource(owner: &Arc<Self>) -> DeviceGraphResource {
         DeviceGraphResource::new(Self::identity(owner), Arc::clone(owner))
+    }
+
+    pub(crate) fn workspace_graph_resource(self: &Arc<Self>) -> Result<DeviceGraphResource> {
+        let owner = self
+            .allocation
+            .as_ref()
+            .and_then(nxrt_ep_api::DeviceBuffer::bound_owner)
+            .ok_or_else(|| {
+                EpError::KernelFailed(
+                    "CUDA recorded workspace needs its registered allocation owner".into(),
+                )
+            })?;
+        Ok(DeviceGraphResource::for_workspace(owner)?.with_backing_owner(Arc::clone(self)))
     }
 
     pub(crate) fn release(&mut self) -> Result<()> {
@@ -955,6 +970,285 @@ impl RawCudaFunction {
     }
 }
 
+/// A retired-on-drop executable with its originating runtime and pins.
+pub(crate) struct CudaRecordedGraph {
+    segments: RecordedCudaSegments,
+    runtime: Arc<CudaRuntime>,
+}
+
+struct CudaOwnedGraphExecutable {
+    installation: Arc<ReplayInstallation>,
+    runtime: Arc<CudaRuntime>,
+}
+
+impl nxrt_ep_api::DeviceGraphExecutable for CudaOwnedGraphExecutable {
+    fn is_live(&self) -> bool {
+        self.installation.is_live()
+    }
+
+    fn segment_count(&self) -> usize {
+        self.installation.segment_count()
+    }
+
+    fn replay_segment(&self, index: usize) -> Result<()> {
+        let _launch = self.runtime.graph_use.admit_replay()?;
+        self.installation.replay_segment(index)
+    }
+}
+
+impl CudaRecordedGraph {
+    pub(crate) fn replay(&self) -> Result<()> {
+        if self.segments.len() != 1 {
+            return Err(EpError::KernelFailed(format!(
+                "CUDA whole-graph replay requires one segment, got {}; replay segments around their eager work",
+                self.segments.len()
+            )));
+        }
+        self.replay_segment(0)
+    }
+
+    pub(crate) fn replay_segment(&self, index: usize) -> Result<()> {
+        let _launch = self.runtime.graph_use.admit_replay()?;
+        self.segments.replay_segment(index)
+    }
+}
+
+impl Drop for CudaRecordedGraph {
+    fn drop(&mut self) {
+        let segments = std::mem::take(&mut self.segments);
+        retire_detached((segments, Arc::clone(&self.runtime)));
+    }
+}
+
+fn retire_detached(owner: impl Send + 'static) {
+    capture_gate::defer_for_pending_capture(move || drop(owner));
+}
+
+/// Owns an unpublished capture across multiple segments on one runtime.
+/// The caller controls where eager work occurs and how completed segments launch.
+pub(crate) struct DetachedGraphRecorder {
+    graph: Option<CudaGraphLifecycle>,
+    continuation: Option<DeviceGraphToken>,
+    runtime: Arc<CudaRuntime>,
+}
+
+impl DetachedGraphRecorder {
+    pub(crate) fn record_segment(
+        &mut self,
+        resources: Vec<DeviceGraphResource>,
+        record: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let graph = self.graph.as_ref().ok_or_else(|| {
+            EpError::KernelFailed(
+                "CUDA detached recorder previously failed; start a new recording".into(),
+            )
+        })?;
+        let token = self
+            .runtime
+            .begin_registered_capture(resources, |resources| {
+                graph.begin(self.continuation, resources)
+            })?;
+        let mut pending = PendingGraphRecording(Some(ActiveGraphRecording {
+            // Once capture starts, a failed segment discards the entire sequence.
+            graph: self.graph.take().expect("active detached recorder"),
+            token,
+            runtime: Arc::clone(&self.runtime),
+        }));
+        if let Err(error) = record() {
+            return match pending.abort() {
+                Ok(()) => Err(error),
+                Err(abort) => Err(EpError::KernelFailed(format!(
+                    "CUDA detached segment recording failed: {error}; abort also failed: {abort}"
+                ))),
+            };
+        }
+        let recording = pending.finish()?;
+        self.continuation = Some(recording.token);
+        self.graph = Some(recording.graph);
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<CudaRecordedGraph> {
+        let Some(token) = self.continuation else {
+            return Err(EpError::KernelFailed(
+                "CUDA detached recorder has no complete segments to publish; record the entire graph first".into(),
+            ));
+        };
+        let Some(graph) = self.graph.take() else {
+            return Err(EpError::KernelFailed(
+                "CUDA detached recorder previously failed; start a new recording".into(),
+            ));
+        };
+        Ok(CudaRecordedGraph {
+            segments: graph.into_recorded_segments(token)?,
+            runtime: Arc::clone(&self.runtime),
+        })
+    }
+}
+
+impl Drop for DetachedGraphRecorder {
+    fn drop(&mut self) {
+        if self.continuation.is_some()
+            && let Some(graph) = self.graph.take()
+        {
+            retire_detached((graph, Arc::clone(&self.runtime)));
+        }
+    }
+}
+
+struct ActiveGraphRecording {
+    graph: CudaGraphLifecycle,
+    token: DeviceGraphToken,
+    runtime: Arc<CudaRuntime>,
+}
+
+struct PendingGraphRecording(Option<ActiveGraphRecording>);
+
+impl PendingGraphRecording {
+    fn finish(mut self) -> Result<ActiveGraphRecording> {
+        let recording = self.0.as_ref().expect("active graph recording");
+        let completion = recording
+            .graph
+            .finish(recording.token, CaptureFinish::Install)?;
+        let recording = self.0.take().expect("settled graph recording");
+        if let Err(error) = recording
+            .runtime
+            .complete_registered_capture(completion)
+            .into_result()
+        {
+            retire_detached(recording);
+            return Err(error);
+        }
+        Ok(recording)
+    }
+
+    fn abort(&mut self) -> Result<()> {
+        let recording = self.0.as_ref().expect("active graph recording");
+        let completion = recording
+            .graph
+            .finish(recording.token, CaptureFinish::Abort)?;
+        let recording = self.0.take().expect("settled graph recording");
+        let result = recording
+            .runtime
+            .complete_registered_capture(completion)
+            .into_result();
+        retire_detached(recording);
+        result
+    }
+}
+
+impl Drop for PendingGraphRecording {
+    fn drop(&mut self) {
+        if self.0.is_some()
+            && let Err(error) = self.abort()
+        {
+            eprintln!("CUDA graph recording cleanup failed: {error}");
+            // If settlement was not confirmed, keep the exact runtime,
+            // recording exclusion and all address owners alive.
+            if let Some(recording) = self.0.take() {
+                std::mem::forget(recording);
+            }
+        }
+    }
+}
+
+/// One stream admits either a registered capture or other graph operations.
+/// Replay holds admission through enqueue; explicit retirement holds it until
+/// the same-stream reset has finished.
+#[derive(Default)]
+struct GraphUseGate(AtomicUsize);
+
+struct GraphStreamAdmission<'a>(&'a AtomicUsize);
+
+impl Drop for GraphStreamAdmission<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl GraphUseGate {
+    const CAPTURING: usize = usize::MAX;
+
+    fn admit_capture(&self) -> Result<()> {
+        self.0
+            .compare_exchange(0, Self::CAPTURING, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|state| {
+                if state == Self::CAPTURING {
+                    EpError::KernelFailed(
+                        "cuda_ep: another registered capture is active on this stream; finish or abort it before capturing again".into(),
+                    )
+                } else {
+                    EpError::KernelFailed(
+                        "cuda_ep: graph replay or retirement is still in progress on this stream; finish these operations before beginning capture".into(),
+                    )
+                }
+            })
+    }
+
+    fn release_capture(&self) {
+        let released =
+            self.0
+                .compare_exchange(Self::CAPTURING, 0, Ordering::Release, Ordering::Relaxed);
+        debug_assert!(
+            released.is_ok(),
+            "registered CUDA capture released without admission"
+        );
+    }
+
+    fn is_capturing(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::CAPTURING
+    }
+
+    fn admit_replay(&self) -> Result<GraphStreamAdmission<'_>> {
+        self.admit_stream_operation("replay")
+    }
+
+    fn admit_retirement(&self) -> Result<GraphStreamAdmission<'_>> {
+        self.admit_stream_operation("reset")
+    }
+
+    fn admit_stream_operation(&self, operation: &str) -> Result<GraphStreamAdmission<'_>> {
+        self.0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                state.checked_add(1).filter(|&next| next != Self::CAPTURING)
+            })
+            .map(|_| GraphStreamAdmission(&self.0))
+            .map_err(|state| {
+                if state == Self::CAPTURING {
+                    EpError::KernelFailed(format!(
+                        "cuda_ep: cannot {operation} a CUDA graph during a registered capture on this stream; finish or abort it on the recording thread and retry after capture has settled",
+                    ))
+                } else {
+                    EpError::KernelFailed(
+                        "cuda_ep: too many concurrent graph operations; finish pending operations before retrying".into(),
+                    )
+                }
+            })
+    }
+}
+
+#[test]
+fn graph_use_gate_keeps_registered_capture_and_replay_enqueues_disjoint() {
+    let gate = GraphUseGate::default();
+    let first = gate.admit_replay().unwrap();
+    let second = gate.admit_replay().unwrap();
+    assert!(gate.admit_capture().is_err());
+    drop(first);
+    assert!(gate.admit_capture().is_err());
+    drop(second);
+
+    gate.admit_capture().unwrap();
+    assert!(gate.is_capturing());
+    assert!(gate.admit_capture().is_err());
+    assert!(gate.admit_replay().is_err());
+    gate.release_capture();
+    assert!(!gate.is_capturing());
+    drop(gate.admit_replay().unwrap());
+    gate.admit_capture().unwrap();
+    gate.release_capture();
+}
+
 #[cfg_attr(
     not(feature = "gpu-tests"),
     doc = r#"
@@ -996,7 +1290,7 @@ pub struct CudaRuntime {
     /// small map under `owned_graphs_write`.
     owned_graphs: ArcSwap<HashMap<(DeviceGraphOwner, DeviceGraphSlot), Arc<CudaGraphLifecycle>>>,
     owned_graphs_write: Mutex<()>,
-    registered_capture_active: AtomicBool,
+    graph_use: GraphUseGate,
     active_capture_resources: ArcSwapOption<Vec<DeviceGraphResource>>,
     blas: CublasLt,
     cudnn: CudnnBackend,
@@ -1373,7 +1667,7 @@ impl CudaRuntime {
             verify_graph,
             owned_graphs: ArcSwap::from_pointee(HashMap::new()),
             owned_graphs_write: Mutex::new(()),
-            registered_capture_active: AtomicBool::new(false),
+            graph_use: GraphUseGate::default(),
             active_capture_resources: ArcSwapOption::empty(),
             blas,
             cudnn,
@@ -1538,12 +1832,12 @@ impl CudaRuntime {
     /// Replays every installed segment in capture order (one graph for a
     /// whole-subgraph capture).
     pub fn replay_graph(&self) -> Result<()> {
-        self.graph.replay_current()
+        self.replay_graph_in(DeviceGraphSlot::Primary)
     }
 
     /// Launch one installed segment by its zero-based capture-order index.
     pub fn replay_graph_segment(&self, index: usize) -> Result<()> {
-        self.graph.replay_current_segment(index)
+        self.replay_graph_segment_in(DeviceGraphSlot::Primary, index)
     }
 
     /// Number of installed captured segments (1 for a whole-subgraph capture).
@@ -1569,7 +1863,7 @@ impl CudaRuntime {
     /// Returns whether an executable was invalidated. Reset is rejected while a
     /// capture is active; callers must end the capture first.
     pub fn reset_graph(&self) -> Result<bool> {
-        self.graph.reset_current()
+        self.reset_graph_in(DeviceGraphSlot::Primary)
     }
 
     /// Whether this runtime currently owns an instantiated graph executable.
@@ -1740,10 +2034,6 @@ impl CudaRuntime {
 
     /// Whether no device-validation generation is open on this runtime, i.e.
     /// no caller currently owns the latch.
-    pub(crate) fn device_validation_idle(&self) -> bool {
-        validation_phase(self.validation_state.load(Ordering::Acquire)) == ValidationPhase::Idle
-    }
-
     /// Reserve a generation and clear its device latch before recipient
     /// attachment. `Idle -> Resetting` excludes both another begin and the
     /// isolated-test reset in one CAS protocol.
@@ -2289,23 +2579,9 @@ impl CudaRuntime {
         self.require_capture_latch()?;
         resources.sort_unstable_by_key(DeviceGraphResource::identity);
         resources.dedup_by_key(|resource| resource.identity());
-        let capture_resources = Arc::new(resources.clone());
-        self.registered_capture_active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| {
-                EpError::KernelFailed(
-                    "cuda_ep: cannot begin CUDA graph capture while another registered capture \
-                     is active on the runtime stream"
-                        .into(),
-                )
-            })?;
-        if let Err(error) = self.graph_slot(slot).begin_current(resources) {
-            self.registered_capture_active
-                .store(false, Ordering::Release);
-            return Err(error);
-        }
-
-        self.active_capture_resources.store(Some(capture_resources));
+        self.begin_registered_capture(resources, |resources| {
+            self.graph_slot(slot).begin_current(resources)
+        })?;
         Ok(())
     }
 
@@ -2320,29 +2596,30 @@ impl CudaRuntime {
 
     /// Slot-aware [`end_graph_capture`](Self::end_graph_capture).
     pub fn end_graph_capture_in(&self, slot: DeviceGraphSlot) -> Result<()> {
-        let result = self.graph_slot(slot).end_current();
-        self.registered_capture_active
-            .store(false, Ordering::Release);
-        self.active_capture_resources.store(None);
-        result
+        self.complete_registered_capture(
+            self.graph_slot(slot)
+                .finish_current(CaptureFinish::Install)?,
+        )
+        .into_result()
     }
 
     /// Slot-aware [`abort_graph_capture`](Self::abort_graph_capture).
     pub fn abort_graph_capture_in(&self, slot: DeviceGraphSlot) -> Result<()> {
-        let result = self.graph_slot(slot).abort_current();
-        self.registered_capture_active
-            .store(false, Ordering::Release);
-        self.active_capture_resources.store(None);
-        result
+        self.complete_registered_capture(
+            self.graph_slot(slot).finish_current(CaptureFinish::Abort)?,
+        )
+        .into_result()
     }
 
     /// Slot-aware [`replay_graph`](Self::replay_graph).
     pub fn replay_graph_in(&self, slot: DeviceGraphSlot) -> Result<()> {
+        let _launch = self.graph_use.admit_replay()?;
         self.graph_slot(slot).replay_current()
     }
 
     /// Slot-aware [`replay_graph_segment`](Self::replay_graph_segment).
     pub fn replay_graph_segment_in(&self, slot: DeviceGraphSlot, index: usize) -> Result<()> {
+        let _launch = self.graph_use.admit_replay()?;
         self.graph_slot(slot).replay_current_segment(index)
     }
 
@@ -2359,6 +2636,7 @@ impl CudaRuntime {
 
     /// Slot-aware [`reset_graph`](Self::reset_graph).
     pub fn reset_graph_in(&self, slot: DeviceGraphSlot) -> Result<bool> {
+        let _retirement = self.admit_graph_retirement()?;
         self.graph_slot(slot).reset_current()
     }
 
@@ -2411,65 +2689,140 @@ impl CudaRuntime {
         context: nxrt_memory_api::ProviderContextIdentity,
     ) -> Result<DeviceGraphToken> {
         self.require_capture_latch()?;
+        self.begin_owned_graph_capture_pinned(
+            owner,
+            slot,
+            continuation,
+            kernels,
+            resources,
+            context,
+        )
+    }
+
+    pub(crate) fn record_fixed_pair_graph(
+        self: &Arc<Self>,
+        latch: &Arc<NativeDeviceAllocation>,
+        mut resources: Vec<DeviceGraphResource>,
+        context: nxrt_memory_api::ProviderContextIdentity,
+        record: impl FnOnce() -> Result<()>,
+    ) -> Result<CudaRecordedGraph> {
+        if self.capture_error_ptr() != 0
+            || latch.bytes() != size_of::<u32>()
+            || latch.ptr() == 0
+            || !Arc::ptr_eq(&latch.domain, &self.allocation_domain()?)
+            || !std::ptr::eq(latch.runtime.as_ptr(), self.as_ref())
+        {
+            return Err(EpError::KernelFailed(
+                "CUDA fixed replay capture requires a live four-byte latch from its exact governed runtime".into(),
+            ));
+        }
+        resources.push(NativeDeviceAllocation::device_graph_resource(latch));
+        let resources = collect_owned_capture_resources(&[], resources, context)?;
+        self.record_detached_graph(resources, record)
+    }
+
+    pub(crate) fn record_detached_graph(
+        self: &Arc<Self>,
+        resources: Vec<DeviceGraphResource>,
+        record: impl FnOnce() -> Result<()>,
+    ) -> Result<CudaRecordedGraph> {
+        let mut recorder = self.detached_graph_recorder();
+        recorder.record_segment(resources, record)?;
+        recorder.finish()
+    }
+
+    pub(crate) fn detached_graph_recorder(self: &Arc<Self>) -> DetachedGraphRecorder {
+        let graph = CudaGraphLifecycle::new(
+            self.stream.clone(),
+            DeviceGraphOwner::new(),
+            DeviceGraphSlot::Primary,
+        );
+        DetachedGraphRecorder {
+            graph: Some(graph),
+            continuation: None,
+            runtime: Arc::clone(self),
+        }
+    }
+
+    fn begin_owned_graph_capture_pinned(
+        &self,
+        owner: DeviceGraphOwner,
+        slot: DeviceGraphSlot,
+        continuation: Option<DeviceGraphToken>,
+        kernels: &[&dyn Kernel],
+        resources: Vec<DeviceGraphResource>,
+        context: nxrt_memory_api::ProviderContextIdentity,
+    ) -> Result<DeviceGraphToken> {
         crate::capture::require_subgraph_graph_capturable(kernels)?;
         let resources = collect_owned_capture_resources(kernels, resources, context)?;
+        self.begin_registered_capture(resources, |resources| {
+            self.owned_graph_for_begin(owner, slot, continuation)?
+                .begin(continuation, resources)
+        })
+    }
+
+    fn begin_registered_capture<T>(
+        &self,
+        resources: Vec<DeviceGraphResource>,
+        begin: impl FnOnce(Vec<DeviceGraphResource>) -> Result<T>,
+    ) -> Result<T> {
+        if let Err(error) = self.graph_use.admit_capture() {
+            retire_detached(resources);
+            return Err(error);
+        }
         let capture_resources = Arc::new(resources.clone());
-        self.registered_capture_active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| {
-                EpError::KernelFailed(
-                    "cuda_ep: cannot begin CUDA graph capture while another registered capture \
-                     is active on the runtime stream"
-                        .into(),
-                )
-            })?;
-        let graph = match self.owned_graph_for_begin(owner, slot, continuation) {
-            Ok(graph) => graph,
-            Err(error) => {
-                self.registered_capture_active
-                    .store(false, Ordering::Release);
-                return Err(error);
-            }
-        };
-        let token = match graph.begin(continuation, resources) {
+        let recording = match begin(resources) {
             Ok(token) => token,
             Err(error) => {
-                self.registered_capture_active
-                    .store(false, Ordering::Release);
+                self.graph_use.release_capture();
+                retire_detached(capture_resources);
                 return Err(error);
             }
         };
         self.active_capture_resources.store(Some(capture_resources));
-        Ok(token)
+        Ok(recording)
     }
 
     pub(crate) fn end_owned_graph_capture(&self, token: DeviceGraphToken) -> Result<()> {
-        let result = self
-            .owned_graph(token.owner(), token.slot())
-            .ok_or_else(|| {
-                EpError::KernelFailed(
-                    "cuda_ep: cannot end a retired executor-owned CUDA graph".into(),
-                )
-            })?
-            .end(token);
-        self.registered_capture_active
-            .store(false, Ordering::Release);
-        self.active_capture_resources.store(None);
-        result
+        self.settle_owned_graph_capture(token, CaptureFinish::Install)?
+            .into_result()
     }
 
     pub(crate) fn abort_owned_graph_capture(&self, token: DeviceGraphToken) -> Result<()> {
-        let result = match self.owned_graph(token.owner(), token.slot()) {
-            Some(graph) => graph.abort(token),
-            None => Ok(()),
+        self.settle_owned_graph_capture(token, CaptureFinish::Abort)?
+            .into_result()
+    }
+
+    pub(crate) fn settle_owned_graph_capture(
+        &self,
+        token: DeviceGraphToken,
+        action: CaptureFinish,
+    ) -> Result<CaptureCompletion> {
+        let completion = match self.owned_graph(token.owner(), token.slot()) {
+            Some(graph) => graph.finish(token, action)?,
+            None if action == CaptureFinish::Abort => CaptureCompletion::Idle,
+            None => {
+                return Err(EpError::KernelFailed(
+                    "cuda_ep: cannot end a retired executor-owned CUDA graph".into(),
+                ));
+            }
         };
-        self.registered_capture_active
-            .store(false, Ordering::Release);
-        self.active_capture_resources.store(None);
-        result
+        Ok(self.complete_registered_capture(completion))
+    }
+
+    fn complete_registered_capture(&self, completion: CaptureCompletion) -> CaptureCompletion {
+        if matches!(completion, CaptureCompletion::Finished(_)) {
+            let resources = self.active_capture_resources.swap(None);
+            self.graph_use.release_capture();
+            if let Some(resources) = resources {
+                retire_detached(resources);
+            }
+        }
+        completion
     }
 
     pub(crate) fn replay_owned_graph(&self, token: DeviceGraphToken) -> Result<()> {
+        let _launch = self.graph_use.admit_replay()?;
         self.owned_graph(token.owner(), token.slot())
             .ok_or_else(|| {
                 EpError::KernelFailed(
@@ -2484,6 +2837,7 @@ impl CudaRuntime {
         token: DeviceGraphToken,
         index: usize,
     ) -> Result<()> {
+        let _launch = self.graph_use.admit_replay()?;
         self.owned_graph(token.owner(), token.slot())
             .ok_or_else(|| {
                 EpError::KernelFailed(
@@ -2494,6 +2848,10 @@ impl CudaRuntime {
     }
 
     pub(crate) fn reset_owned_graph(&self, token: DeviceGraphToken) -> Result<bool> {
+        if self.owned_graph(token.owner(), token.slot()).is_none() {
+            return Ok(false);
+        }
+        let _retirement = self.admit_graph_retirement()?;
         let _writer = self.owned_graphs_write.lock().map_err(|_| {
             EpError::KernelFailed("cuda_ep: owned CUDA graph registry was poisoned".into())
         })?;
@@ -2502,6 +2860,18 @@ impl CudaRuntime {
         };
         let (_, had_graph) = graph.reset(token)?;
         Ok(had_graph)
+    }
+
+    fn admit_graph_retirement(
+        &self,
+    ) -> Result<(GraphStreamAdmission<'_>, capture_gate::SynchronizingSection)> {
+        let stream = self.graph_use.admit_retirement()?;
+        let process = capture_gate::try_synchronizing_outside_capture().ok_or_else(|| {
+            EpError::KernelFailed(
+                "cuda_ep: cannot reset a CUDA graph while a process capture is active or pending; retry reset after capture settles".into(),
+            )
+        })?;
+        Ok((stream, process))
     }
 
     pub(crate) fn retire_owned_graphs(&self, owner: DeviceGraphOwner) -> Result<()> {
@@ -2528,6 +2898,24 @@ impl CudaRuntime {
             Some(graph) => graph.has_executable(token),
             None => Ok(false),
         }
+    }
+
+    pub(crate) fn retain_owned_graph_executable(
+        self: &Arc<Self>,
+        token: DeviceGraphToken,
+    ) -> Result<Arc<dyn nxrt_ep_api::DeviceGraphExecutable>> {
+        let graph = self
+            .owned_graph(token.owner(), token.slot())
+            .ok_or_else(|| {
+                EpError::KernelFailed(
+                    "cuda_ep: cannot retain a retired CUDA graph installation; capture it again"
+                        .into(),
+                )
+            })?;
+        Ok(Arc::new(CudaOwnedGraphExecutable {
+            installation: graph.seal(token)?,
+            runtime: Arc::clone(self),
+        }))
     }
 
     /// Start capture directly on the stream without installing a lifecycle
@@ -3268,7 +3656,7 @@ impl CudaRuntime {
     ) -> Result<()> {
         let resources = self.active_capture_resources.load();
         validate_captured_address_owner(
-            self.registered_capture_active.load(Ordering::Acquire),
+            self.graph_use.is_capturing(),
             resources.as_ref().map(|resources| resources.as_slice()),
             identity,
             label,
@@ -3284,7 +3672,7 @@ impl CudaRuntime {
         label: &str,
     ) -> Result<()> {
         let resources = self.active_capture_resources.load();
-        let registered = self.registered_capture_active.load(Ordering::Acquire);
+        let registered = self.graph_use.is_capturing();
         require_workspace_capture_pin(
             if registered {
                 resources.as_ref().map(|resources| resources.as_slice())

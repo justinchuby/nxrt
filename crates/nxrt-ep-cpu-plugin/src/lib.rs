@@ -4,8 +4,8 @@
 //! equivalent) that upstream ONNX Runtime can load via `dlopen` and use as a
 //! real execution provider.
 //!
-//! The crate is intentionally thin: construct the EP, derive kernel-registry
-//! entries from the real CPU registry, and export via the C ABI.
+//! CPU graph execution uses `GetCapability` and `Compile` exclusively.
+//! Leaf registry entries constrain admission but are not exposed to the host.
 
 use nxrt_ep_cpu::{CpuBackend, CpuExecutionProvider};
 use nxrt_ep_plugin::ep::KernelRegistryEntry;
@@ -27,7 +27,7 @@ static PROBE_ALLOC: nxrt_ep_plugin::dispatch_probe::CountingAllocator<std::alloc
 ///
 /// Each entry's `supported_dtypes` is derived from the kernel's actual dispatch
 /// implementation via `supported_dtypes_for_op` — fail closed (f32-only for
-/// unknown ops). f16/bf16 are advertised only for ops whose kernels genuinely
+/// unknown ops). f16/bf16 are admitted only for ops whose kernels genuinely
 /// handle them (Add, Sub, Mul, MatMul, etc.).
 fn build_kernel_registry_entries(backend: CpuBackend) -> Vec<KernelRegistryEntry> {
     let (_registry, descriptors) =
@@ -36,7 +36,7 @@ fn build_kernel_registry_entries(backend: CpuBackend) -> Vec<KernelRegistryEntry
         .into_iter()
         // The plugin ABI exposes only fixed-width raw tensor buffers. Native
         // managed-string kernels stay available to the in-process executor but
-        // cannot honestly be advertised as ORT plugin kernels.
+        // cannot cross this plugin's tensor ABI.
         .filter(|descriptor| descriptor.supports_raw_tensor_abi)
         .map(|d| {
             // Clamp since_version to i32 range (always fits for ONNX opsets).
@@ -100,7 +100,7 @@ fn ort_mod_keeps_one_unbounded_legacy_entry() {
     let entry = entries.next().unwrap();
     assert!(entries.next().is_none());
     let native = CpuExecutionProvider::new().unwrap();
-    let native = native.registry();
+    let native = native.registry().unwrap();
     let mut native_ranges: Vec<_> = native
         .keys()
         .filter(|key| key.op_type == "Mod")
@@ -163,46 +163,8 @@ fn private_block_descriptors_keep_packed_bytes_out_of_float_slots() {
     }
 }
 
-/// Opt this process out of the persistent SPMD decode pool.
-///
-/// That pool exists for `nxrt-engine`'s native decode loop, which runs a
-/// whole decode step inside an SPMD scope so resident workers can take one
-/// output-column shard each under a single barrier. Nothing in the plugin path
-/// ever enters that scope: ONNX Runtime owns the graph, the schedule and the
-/// threads, and calls kernels one node at a time. What the plugin does inherit
-/// is the pool's costs -- resident workers competing with ORT's own intra-op
-/// pool, and a `MatMulNBits` weight pre-partitioned into one MLAS shard per
-/// persistent decode worker (`available_parallelism() / 2` by default -- 16 on
-/// the 32-vCPU host below), which then caps an unscoped decode GEMV at that
-/// worker count no matter how many threads the host has.
-///
-/// Measured on the plugin path (32 vCPU AMD EPYC 9V74, MLAS build, int4
-/// block-32, K=N=2048, M=1, p50 of 41 runs, each backend alone in its own
-/// process): 0.376 ms with the pool built against 0.092 ms without it, against
-/// ONNX Runtime's own CPU EP at 0.097 ms -- a 3.9x loss turned into a small
-/// win. Prefill (`m > 1`) is unaffected either way: it splits the shards into
-/// row blocks, so the shard count is not a thread ceiling there.
-///
-/// Setting `NXRT_CPU_DECODE_PERSISTENT_POOL` explicitly still wins, so a
-/// host that wants the pool can ask for it.
-///
-/// This flips a default for the whole linked copy of `nxrt-ep-cpu`.
-/// Today the cdylib has its own copy, separate from any native engine in the
-/// process; a future host that linked both against one copy would have to make
-/// this scope-aware rather than process-wide.
-pub fn disable_persistent_decode_pool() {
-    nxrt_ep_cpu::decode_spmd::set_persistent_decode_pool_default(false);
-}
-
-/// Whether this library's process would build the persistent SPMD decode pool,
-/// as `1` (it would) or `0` (it would not).
-///
-/// Exists so a test on the other side of the cdylib boundary can observe the
-/// opt-out that [`disable_persistent_decode_pool`] performs. A test binary that
-/// merely links `nxrt-ep-cpu` sees *its own* copy of the pool statics,
-/// not the ones ONNX Runtime's `dlopen`ed library uses, so only an export can
-/// answer this. Querying resolves the pool for the process, which is why this
-/// is a test hook and not something the EP itself calls.
+/// Whether this library has already built a persistent SPMD decode pool.
+/// This diagnostic does not launch workers or change the execution policy.
 ///
 /// # Safety
 ///
@@ -210,7 +172,7 @@ pub fn disable_persistent_decode_pool() {
 /// `dlsym`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_persistent_decode_pool_built() -> i32 {
-    i32::from(nxrt_ep_cpu::decode_spmd::pools().is_some())
+    i32::from(nxrt_ep_cpu::decode_spmd::counters().is_some())
 }
 
 /// Leak a string to get a `&'static str` (the entries must live for the EP lifetime).
@@ -250,16 +212,16 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
 
 const _: nxrt_ep_api::abi::extensions::QueryEpExtensionsV1 = nxrt_ep_query_extensions_v1;
 
-/// ORT plugin-EP entry point: create EP factories with kernel-registry type
-/// constraints for f16/bf16 routing.
+/// ORT plugin-EP entry point: create a compile-only CPU factory with private
+/// type constraints, including f16/bf16.
 ///
 /// # Why hand-written (not `export_ep_factories!`)
 ///
 /// The macro calls `factory::create_ep_factories`, which does not accept a
 /// kernel-registry slice. This shim needs
-/// `factory::create_ep_factories_with_registry` to advertise typed dtype
-/// constraints to ORT. There is no macro variant for that path yet, so the
-/// function is written explicitly here. The signature MUST remain identical
+/// `factory::create_ep_factories_with_registry` to enforce the typed admission
+/// constraints even though the registry is not published. There is no macro
+/// variant for that path. The signature MUST remain identical
 /// to the `CreateEpFactories` arm of `export_ep_factories!` in
 /// `nxrt-ep-plugin/src/lib.rs`; if that macro arm changes, update
 /// this function in lockstep.
@@ -285,9 +247,6 @@ pub unsafe extern "C" fn CreateEpFactories(
     let out_factories_raw = out_factories;
     let out_num_raw = out_num;
     let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-        // Before any kernel can query the pool: this is the first call ONNX
-        // Runtime makes into the library.
-        disable_persistent_decode_pool();
         let backend = match CpuBackend::from_env() {
             Ok(backend) => backend,
             Err(error) => {
@@ -346,7 +305,7 @@ pub unsafe extern "C" fn CreateEpFactories(
             && !out_num_raw.is_null()
             && unsafe { *out_num_raw } > 0
         {
-            // SAFETY: the live factory has its registry and has not been
+            // SAFETY: the live factory has its dtype rules and has not been
             // exposed to ORT. CPU kernels and their host workers join before
             // returning; replacement/release use the same synchronous provider.
             unsafe {
@@ -354,6 +313,7 @@ pub unsafe extern "C" fn CreateEpFactories(
                     *out_factories_raw,
                     nxrt_ep_plugin::ep::SHIPPED_ORT_EXCLUSIONS,
                 );
+                nxrt_ep_plugin::factory::disable_kernel_registry_advertisement(*out_factories_raw);
                 nxrt_ep_plugin::factory::register_workspace_execution(
                     *out_factories_raw,
                     nxrt_ep_plugin::factory::WorkspaceExecution::SynchronousHost,

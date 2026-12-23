@@ -21,6 +21,9 @@ pub(super) struct Rows8Kernels {
     pub(super) rows16: Option<Rows16Dot>,
     pub(super) gemm4: Option<Rows8Gemm4Dot>,
     pub(super) gemm8: Option<Rows8Gemm8Dot>,
+    /// AMX tile layout for multi-row strips, used when the host enables AMX.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) amx: Option<super::amx_k::KTile>,
 }
 
 #[inline(always)]
@@ -36,52 +39,6 @@ pub(super) fn f32_le(bytes: &[u8], off: usize) -> f32 {
 #[inline(always)]
 pub(super) fn u32_le(bytes: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-}
-
-/// Haswell / Broadwell / Skylake / Kaby / Coffee / Comet Lake (and newer):
-/// requires both base `avx` and `avx2`.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(super) fn has_avx2() -> bool {
-    std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("avx2")
-}
-
-/// Cascade Lake / Ice Lake / Tiger Lake / Rocket Lake / Sapphire+ Rapids:
-/// 512-bit + 256-bit EVEX VNNI with AVX + AVX2 support.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(super) fn has_avx512_vnni() -> bool {
-    has_avx2()
-        && std::arch::is_x86_feature_detected!("avx512f")
-        && std::arch::is_x86_feature_detected!("avx512bw")
-        && std::arch::is_x86_feature_detected!("avx512vl")
-        && std::arch::is_x86_feature_detected!("avx512vnni")
-}
-
-/// Alder Lake / Raptor Lake / Meteor Lake / Arrow Lake / Lunar Lake (and
-/// Sapphire+ Rapids when exposed): 256-bit VEX `vpdpbusd` without requiring AVX-512.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(super) fn has_avx_vnni() -> bool {
-    has_avx2() && std::arch::is_x86_feature_detected!("avxvnni")
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(super) fn has_avx512_vnni_f16c() -> bool {
-    has_avx512_vnni() && std::arch::is_x86_feature_detected!("f16c")
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(super) fn has_avx_vnni_f16c() -> bool {
-    has_avx_vnni() && std::arch::is_x86_feature_detected!("f16c")
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(super) fn has_avx2_f16c() -> bool {
-    has_avx2() && std::arch::is_x86_feature_detected!("f16c")
 }
 
 /// Repack `num_groups` 8-row weight groups into `target`, parallelizing via the
@@ -191,14 +148,48 @@ pub(super) fn strip_q8_k_rows8(
     }
 
     const ROW_TILE: usize = 64;
+    #[cfg(target_arch = "x86_64")]
+    let mut amx_format = kernels.amx.filter(|_| rows >= super::amx_k::MIN_ROWS);
+    #[cfg(target_arch = "x86_64")]
+    let mut amx = None;
     let mut row_base = 0;
     while row_base < rows {
         let row_end = (row_base + ROW_TILE).min(rows);
         let mut f = features.start;
+        // `(feature, row)`: AMX already produced rows `row_base..row` of the
+        // next group, which starts at `feature`.
+        let mut amx_rows_done: Option<(usize, usize)> = None;
         while f < features.end {
             if f.is_multiple_of(ROWS8) && f + ROWS8 <= features.end.min(grouped) {
                 let g = &rows8[(f / ROWS8) * group_stride..][..group_stride];
-                let mut r = row_base;
+                let mut r = match amx_rows_done.take() {
+                    Some((feature, row)) if feature == f => row,
+                    _ => row_base,
+                };
+                #[cfg(target_arch = "x86_64")]
+                if r == row_base
+                    && f + 2 * ROWS8 <= features.end.min(grouped)
+                    && let Some(amx) = super::amx_k::AmxK::lazy(&mut amx, &mut amx_format)
+                {
+                    let g1 = &rows8[(f / ROWS8 + 1) * group_stride..][..group_stride];
+                    while row_end - r >= super::amx_k::MIN_ROWS {
+                        let tile = (row_end - r).min(super::amx_k::MAX_ROWS);
+                        let dots = amx.rows16(
+                            g,
+                            g1,
+                            &activations[r * activation_stride..],
+                            activation_stride,
+                            tile,
+                        );
+                        for (offset, dots) in dots.into_iter().take(tile).enumerate() {
+                            for (lane, dot) in dots.into_iter().enumerate() {
+                                emit(r + offset, f + lane, dot);
+                            }
+                        }
+                        r += tile;
+                    }
+                    amx_rows_done = Some((f + ROWS8, r));
+                }
                 if let Some(g8_fn) = kernels.gemm8 {
                     while r + GEMM_ROWS8 <= row_end {
                         let acts = std::array::from_fn(|i| act_row(r + i));

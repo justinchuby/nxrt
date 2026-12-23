@@ -1,13 +1,38 @@
 //! Storage boundaries on disposable execution graphs. Providers may fuse the
 //! standard casts into typed attention, or decline the resulting partition.
-use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, ValueId};
+use nxrt_ir::{
+    Attribute, DataType, Dim, Graph, Node, NodeId, ValueId, ai_ggml::packed_rows::PackedRows,
+    dequantize_packed::Format,
+};
 use std::collections::{HashMap, HashSet};
+
+/// Physical representation of one logical Float32 K/V state port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CacheStorage {
+    /// One element per logical element: F32, F16, BF16 or E4M3FN.
+    Scalar(DataType),
+    /// Self-contained GGML blocks along the head axis. The port becomes
+    /// `uint8 [B, H, S, width / 32 * 20]`; only appended rows are encoded.
+    Packed(Format),
+}
+
+impl CacheStorage {
+    /// The `uint8` row width of a packed port, or `None` for scalar storage.
+    pub fn packed_row_bytes(self, width: usize) -> Result<Option<usize>, String> {
+        match self {
+            Self::Scalar(_) => Ok(None),
+            Self::Packed(format) => {
+                PackedRows::new(format, width).map(|rows| Some(rows.row_bytes()))
+            }
+        }
+    }
+}
 
 /// Draft writers and readers may belong to separate sessions.
 pub struct CachePort<'a> {
     pub input: Option<&'a str>,
     pub output: Option<&'a str>,
-    pub dtype: DataType,
+    pub storage: CacheStorage,
 }
 
 /// Apply once before placement. Discard the private candidate on error.
@@ -25,15 +50,20 @@ pub fn specialize<'a>(
     let outputs = names(graph.outputs());
     let mut seen = HashSet::new();
     for port in ports {
-        let dtype = port.dtype;
+        let dtype = match port.storage {
+            CacheStorage::Scalar(dtype) => dtype,
+            CacheStorage::Packed(_) => DataType::Uint8,
+        };
         if !matches!(
-            dtype,
-            DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
+            port.storage,
+            CacheStorage::Scalar(
+                DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
+            ) | CacheStorage::Packed(_)
         ) || port.input.is_none() && port.output.is_none()
         {
             return Err(format!(
-                "Invalid KV port {:?}/{:?} with {dtype:?}. Bind a reader or writer and select F32, F16, BF16 or E4M3FN",
-                port.input, port.output
+                "Invalid KV port {:?}/{:?} with {:?}. Bind a reader or writer and select F32, F16, BF16, E4M3FN or Q4_1",
+                port.input, port.output, port.storage
             ));
         }
         let mut lookup = |map: &HashMap<String, ValueId>, name: &str| {
@@ -52,6 +82,10 @@ pub fn specialize<'a>(
         };
         let past = port.input.map(|n| lookup(&inputs, n)).transpose()?;
         let present = port.output.map(|n| lookup(&outputs, n)).transpose()?;
+        if let CacheStorage::Packed(format) = port.storage {
+            packed(graph, format, &port, past, present)?;
+            continue;
+        }
         if dtype == DataType::Float32 {
             continue;
         }
@@ -137,6 +171,136 @@ pub fn specialize<'a>(
     }
     Ok(())
 }
+
+/// Bind one read-write port to packed rows. The step reads the decoded
+/// history and stores the committed history followed by the new encoded rows,
+/// so old rows are never re-encoded and chunked prefill matches one-shot.
+fn packed(
+    graph: &mut Graph,
+    format: Format,
+    port: &CachePort<'_>,
+    past: Option<ValueId>,
+    present: Option<ValueId>,
+) -> Result<(), String> {
+    let label = || format!("{:?}/{:?}", port.input, port.output);
+    let (Some(past), Some(present)) = (past, present) else {
+        return Err(format!(
+            "{} KV port {} needs both its past input and present output to append encoded rows; bind the read-write pair or select a floating-point storage type",
+            format.name(),
+            label()
+        ));
+    };
+    let unsupported = || {
+        format!(
+            "{} KV port {} must be read and produced by one standard ONNX Attention as past/present key or value with rank-4 [B,H,S,D] state and a static head width; select a floating-point storage type for this graph",
+            format.name(),
+            label()
+        )
+    };
+    let shape = graph.value(past).shape().to_vec();
+    let [_, Dim::Static(heads), _, Dim::Static(width)] = shape.as_slice() else {
+        return Err(unsupported());
+    };
+    let (heads, width) = (*heads, *width);
+    let attention = graph.value(present).producer().ok_or_else(unsupported)?;
+    let node = graph.node(attention);
+    let slot = node
+        .outputs()
+        .iter()
+        .position(|value| *value == Some(present))
+        .ok_or_else(unsupported)?;
+    if !node.domain().is_empty()
+        || node.op_type != "Attention"
+        || !matches!(slot, 1 | 2)
+        || node.inputs().get(slot + 3).copied().flatten() != Some(past)
+        || graph.value(present).shape().len() != 4
+    {
+        return Err(unsupported());
+    }
+    let current = node.inputs()[slot].ok_or_else(unsupported)?;
+    let current_shape = graph.value(current).shape().to_vec();
+    let rows =
+        PackedRows::new(format, width).map_err(|error| format!("KV port {}: {error}", label()))?;
+    let bytes = rows.row_bytes();
+
+    // Committed history: physical rows in, logical Float32 to every reader.
+    let readers = graph.uses(past);
+    graph.value_mut(past).set_dtype(DataType::Uint8);
+    graph.value_mut(past).set_dim(3, Dim::Static(bytes));
+    let history = rows.decode(graph, past);
+    for (consumer, input) in readers {
+        graph.replace_input(consumer, input as usize, Some(history));
+    }
+
+    // New rows: encode once in their projected layout, store head-major, and
+    // attend over their decoded values exactly as later steps will.
+    let (encoded, stored) = match current_shape.as_slice() {
+        [_, _, _, Dim::Static(w)] if *w == width => {
+            let encoded = rows.encode(graph, current);
+            (encoded, encoded)
+        }
+        [_, _, Dim::Static(merged)] if *merged == heads * width => {
+            let split = reshape(graph, current, &[0, 0, heads as i64, width as i64]);
+            let encoded = rows.encode(graph, split);
+            let stored = graph.create_value(DataType::Uint8, Vec::new());
+            graph.mark_value_shape_unknown(stored);
+            let mut transpose =
+                Node::new(NodeId(0), "Transpose", vec![Some(encoded)], vec![stored]);
+            transpose
+                .attributes
+                .insert("perm".into(), Attribute::Ints(vec![0, 2, 1, 3]));
+            graph.insert_node(transpose);
+            (encoded, stored)
+        }
+        _ => return Err(unsupported()),
+    };
+    let mut rounded = rows.decode(graph, encoded);
+    if current_shape.len() == 3 {
+        rounded = reshape(graph, rounded, &[0, 0, (heads * width) as i64]);
+    }
+    graph.replace_input(attention, slot, Some(rounded));
+
+    let logical = graph.create_value(DataType::Float32, graph.value(present).shape().to_vec());
+    graph.replace_output(attention, slot, Some(logical));
+    for (consumer, input) in graph.uses(present) {
+        graph.replace_input(consumer, input as usize, Some(logical));
+    }
+    graph.value_mut(present).set_dtype(DataType::Uint8);
+    graph.value_mut(present).set_dim(3, Dim::Static(bytes));
+    let mut append = Node::new(
+        NodeId(0),
+        "Concat",
+        vec![Some(past), Some(stored)],
+        vec![present],
+    );
+    append.attributes.insert("axis".into(), Attribute::Int(2));
+    graph.insert_node(append);
+    Ok(())
+}
+
+fn reshape(graph: &mut Graph, input: ValueId, dims: &[i64]) -> ValueId {
+    let shape = graph.create_value(DataType::Int64, nxrt_ir::static_shape([dims.len()]));
+    graph.set_initializer(
+        shape,
+        nxrt_ir::WeightRef::Inline(
+            nxrt_ir::TensorData::from_raw(
+                DataType::Int64,
+                vec![dims.len()],
+                dims.iter().flat_map(|d| d.to_le_bytes()).collect(),
+            )
+            .into(),
+        ),
+    );
+    let output = graph.create_value(graph.value(input).dtype(), Vec::new());
+    graph.mark_value_shape_unknown(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Reshape",
+        vec![Some(input), Some(shape)],
+        vec![output],
+    ));
+    output
+}
 fn cast(graph: &mut Graph, input: ValueId, dtype: DataType) -> ValueId {
     let output = graph.create_value(dtype, graph.value(input).shape().to_vec());
     cast_to(graph, input, output, dtype);
@@ -162,7 +326,7 @@ fn invalid_storage_and_missing_bindings_are_rejected_before_placement() {
             [CachePort {
                 input,
                 output: None,
-                dtype,
+                storage: CacheStorage::Scalar(dtype),
             }],
         )
         .unwrap_err();

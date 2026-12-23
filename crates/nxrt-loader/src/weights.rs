@@ -1,4 +1,4 @@
-//! Initializer weight resolution: inline data and external `mmap` (§19.2, §12).
+//! Initializer weight resolution: inline data and external `mmap`.
 //!
 //! Turns each `TensorProto` initializer into an [`nxrt_ir::WeightRef`]
 //! descriptor that the IR stores. Inline tensors keep their bytes; external
@@ -235,6 +235,16 @@ fn map_file(
 }
 
 static NEXT_MAPPING_ID: AtomicUsize = AtomicUsize::new(1);
+
+impl nxrt_ir::graph_rewrite::InitializerResolver for WeightStore {
+    fn bytes<'a>(&'a self, weight: &'a WeightRef) -> Option<&'a [u8]> {
+        self.bytes(weight)
+    }
+
+    fn retained_bytes(&self, weight: &WeightRef) -> Option<TensorBytes> {
+        self.retained_bytes(weight)
+    }
+}
 
 impl WeightStore {
     /// Borrow one checked expert range from this store's original live mapping.

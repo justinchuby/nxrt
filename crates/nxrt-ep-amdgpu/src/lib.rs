@@ -23,6 +23,8 @@ mod label_encoder;
 #[cfg(target_os = "linux")]
 mod matmul;
 #[cfg(target_os = "linux")]
+mod memory;
+#[cfg(target_os = "linux")]
 mod migraphx;
 #[cfg(target_os = "linux")]
 mod ml_feature_extractor;
@@ -43,6 +45,8 @@ mod pointwise;
 #[cfg(target_os = "linux")]
 mod provider;
 #[cfg(target_os = "linux")]
+mod recurrent_region;
+#[cfg(target_os = "linux")]
 mod registration;
 #[cfg(target_os = "linux")]
 mod residual_rms;
@@ -60,6 +64,8 @@ mod softmax;
 mod swiglu;
 #[cfg(target_os = "linux")]
 mod tree_ensemble;
+#[cfg(target_os = "linux")]
+mod unsqueeze;
 
 #[cfg(target_os = "linux")]
 pub use provider::AmdGpuExecutionProvider;
@@ -77,12 +83,13 @@ pub fn retained_projection_widths(kernel: &dyn nxrt_ep_api::Kernel) -> Option<(u
 }
 
 #[cfg(target_os = "linux")]
-#[doc(hidden)]
-pub fn retained_flash_host_projection_depth(kernel: &dyn nxrt_ep_api::Kernel) -> Option<usize> {
+pub(crate) fn retained_terminal_projection(
+    kernel: &dyn nxrt_ep_api::Kernel,
+) -> Option<(packed_projection::TerminalSource, usize)> {
     kernel
         .as_any()
         .downcast_ref::<packed_projection::Projection>()?
-        .retained_flash_host_depth()
+        .retained_terminal()
 }
 
 #[cfg(target_os = "linux")]
@@ -198,16 +205,22 @@ pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
         || kernel.as_any().is::<rms_norm::RmsNorm>()
         || kernel.as_any().is::<group_normalization::GroupNorm>()
         || kernel.as_any().is::<gather::Gather>()
+        || kernel.as_any().is::<gather::RetainedGather>()
         || kernel.as_any().is::<label_encoder::Lookup>()
         || kernel.as_any().is::<ml_one_hot::OneHot>()
         || kernel.as_any().is::<ml_feature_extractor::Extract>()
         || kernel.as_any().is::<ml_feature_vectorizer::Vectorize>()
         || kernel.as_any().is::<ml_linear::Linear>()
         || kernel.as_any().is::<residual_rms::ResidualRms>()
+        || kernel.as_any().is::<recurrent_region::Writer>()
+        || kernel
+            .as_any()
+            .is::<recurrent_region::paired_q8::Compiled>()
         || kernel.as_any().is::<rotary_embedding::RotaryEmbedding>()
         || kernel.as_any().is::<rotary_phase::RotaryPhase>()
         || kernel.as_any().is::<tree_ensemble::Traversal>()
         || kernel.as_any().is::<pointwise::Pointwise>()
+        || kernel.as_any().is::<unsqueeze::Unsqueeze>()
         || kernel.as_any().is::<softmax::Softmax>()
         || kernel.as_any().is::<argmax::ArgMax>()
         || kernel.as_any().is::<ml_preprocess::Preprocess>()
@@ -225,6 +238,7 @@ impl PackedGeometry {
         node: &nxrt_ir::Node,
         opset: u64,
         verified: Option<nxrt_ir::gguf_functions::VerifiedGgufOp>,
+        retained_rows: bool,
     ) -> nxrt_ep_api::Result<Self> {
         use nxrt_ir::gguf_functions::{PACKED_GET_ROWS, VERSION, VerifiedGgufOp};
         if node.op_type == PACKED_GET_ROWS {
@@ -233,7 +247,12 @@ impl PackedGeometry {
                 && matches!(node.outputs(), [Some(_)])
                 && let Some(VerifiedGgufOp::PackedGetRows(spec)) = verified
             {
-                return packed_get_rows::Geometry::from_spec(spec).map(Self::GetRows);
+                let geometry = if retained_rows {
+                    packed_get_rows::Geometry::from_retained_spec(spec)?
+                } else {
+                    packed_get_rows::Geometry::from_spec(spec)?
+                };
+                return Ok(Self::GetRows(geometry));
             }
             return Err(nxrt_ep_api::EpError::KernelFailed(format!(
                 "AMD GPU node '{}' requires a verified canonical opset-1 pkg.gguf GetRows call with packed table, IDs, and one result on an opset-29 model",
@@ -244,7 +263,12 @@ impl PackedGeometry {
     }
 
     fn from_node(node: &nxrt_ir::Node, opset: u64) -> nxrt_ep_api::Result<Self> {
-        Self::classify(node, opset, nxrt_ir::gguf_functions::parse_verified(node))
+        Self::classify(
+            node,
+            opset,
+            nxrt_ir::gguf_functions::parse_verified(node),
+            false,
+        )
     }
 }
 
@@ -252,6 +276,11 @@ impl PackedGeometry {
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub fn classify_packed_function(bytes: &[u8], opset: u64) -> u8 {
+    classify_packed_function_for_factory(bytes, opset, false)
+}
+
+#[cfg(target_os = "linux")]
+fn classify_packed_function_for_factory(bytes: &[u8], opset: u64, retained_rows: bool) -> u8 {
     use nxrt_ir::{Node, NodeId, ValueId, gguf_functions};
     use prost::Message;
 
@@ -270,7 +299,7 @@ pub fn classify_packed_function(bytes: &[u8], opset: u64) -> u8 {
     node.set_domain(&function.domain);
     node.overload.clone_from(&function.overload);
     let verified = gguf_functions::parse_for_function(&node, &function);
-    match PackedGeometry::classify(&node, opset, verified) {
+    match PackedGeometry::classify(&node, opset, verified, retained_rows) {
         Ok(PackedGeometry::Projection(_)) => gguf_functions::PACKED_MUL_MAT_TAG,
         Ok(PackedGeometry::GetRows(_)) => gguf_functions::PACKED_GET_ROWS_TAG,
         Err(_) => 0,

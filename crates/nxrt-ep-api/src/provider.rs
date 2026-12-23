@@ -1,6 +1,7 @@
-//! The [`ExecutionProvider`] trait and its supporting types (§4.1).
+//! The [`ExecutionProvider`] trait and its supporting types.
 
 use std::any::Any;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -554,6 +555,16 @@ pub struct DeviceGraphToken {
     generation: u64,
 }
 
+/// An executable for one sealed device graph installation on its originating
+/// provider context. The caller must validate bindings and open any required
+/// validation submission before replay. Retirement revokes this executable;
+/// it must never replay a replacement installation.
+pub trait DeviceGraphExecutable: Send + Sync {
+    fn is_live(&self) -> bool;
+    fn segment_count(&self) -> usize;
+    fn replay_segment(&self, index: usize) -> Result<()>;
+}
+
 impl DeviceGraphToken {
     /// Construct a provider-issued installation token.
     pub const fn new(owner: DeviceGraphOwner, slot: DeviceGraphSlot, generation: u64) -> Self {
@@ -641,7 +652,7 @@ impl BufferRetirement {
 /// * Dropping a `DeviceBuffer` without passing it to `deallocate` **leaks** the
 ///   allocation (a bound buffer instead quarantines it, so the bytes stay
 ///   accounted for). It can never *double-free*, which is the memory-safety
-///   property we prioritize (plan §4.4).
+///   property we prioritize.
 /// * The session layer owns the discipline of pairing every `allocate` with
 ///   exactly one `deallocate`. Higher layers may wrap this handle in an
 ///   RAII/`Arc` type that calls back into the EP; that policy lives above the
@@ -1179,7 +1190,7 @@ impl std::ops::DerefMut for WorkspaceAllocation {
 // prevented one layer up by `&`/`&mut` aliasing on `TensorView`/`TensorMut` and
 // by the scheduler, not by this type. If a future EP wires a genuinely
 // thread-affine allocator, it must wrap the handle in a non-`Send` owner rather
-// than weaken this invariant (plan §4.4 flags this for a dedicated review when
+// than weaken this invariant (this is flagged for a dedicated review when
 // ep-cpu lands real memory).
 unsafe impl Send for DeviceBuffer {}
 // SAFETY: `&DeviceBuffer` grants no interior mutability — it can only produce a
@@ -1289,7 +1300,7 @@ pub trait HostToDeviceCopier: Send + Sync {
 pub struct GraphKernelClaims(std::collections::HashSet<NodeId>);
 
 impl GraphKernelClaims {
-    pub fn query(provider: &dyn ExecutionProvider, graph: &Graph) -> Result<Self> {
+    pub fn query(provider: &(impl ExecutionProvider + ?Sized), graph: &Graph) -> Result<Self> {
         let mut nodes = std::collections::HashSet::new();
         for id in provider.claim_graph(graph)? {
             if graph.try_node(id).is_none() || !nodes.insert(id) {
@@ -1308,16 +1319,220 @@ impl GraphKernelClaims {
     }
 }
 
+/// One graph-backed region offered by a provider before preparation. Node and
+/// value IDs are relative to the source graph. The caller supplies provider
+/// identity; the provider supplies its ordered runtime ports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceRegionClaim {
+    pub node_ids: Vec<NodeId>,
+    pub input_values: Vec<ValueId>,
+    pub output_values: Vec<ValueId>,
+    /// Ordered work for this offer's private lowering, not the source nodes.
+    /// `None` means unknown. An empty slice certifies no kernel work.
+    /// Costing metadata never changes admission or the ordered ports.
+    pub lowered_work: Option<Arc<[nxrt_cost_model::KernelStructure]>>,
+}
+
+/// Compile an already selected Host offer without claiming unrelated nodes.
+/// The returned node stays in source value coordinates and must carry the
+/// provider's runtime artifact and a local opset if it introduces a new domain.
+/// The existing partition executor owns I/O. Implementations must support
+/// caller-sized outputs with independent storage, not borrowed output views.
+pub trait HostRegionCompiler: Send + Sync {
+    /// Opt in to automatic mixed placement with this exact Host fallback.
+    /// Accepted static, typed offers must compile to unscoped artifacts with
+    /// caller-sized buffers and their original ordered source ports.
+    /// An absent fallback leaves the compiler available only for explicit offers.
+    fn automatic_host_fallback(&self) -> Option<Arc<dyn ExecutionProvider>> {
+        None
+    }
+
+    /// Certify that immutable Host buffers can be borrowed in either direction
+    /// with this exact fallback instance. The allocating provider keeps ownership.
+    /// The allocator relationship must remain stable for the lifetime of the plan.
+    fn shares_host_buffers_with(&self, _fallback: &Arc<dyn ExecutionProvider>) -> bool {
+        false
+    }
+
+    /// Apply the provider's configured selection preference after discovery.
+    /// This does not change which offers are executable.
+    fn prefers_automatic_host_offer(&self, _graph: &Graph, _claim: &SourceRegionClaim) -> bool {
+        true
+    }
+
+    /// Preserve the prepared caller resource envelope exactly, or decline if
+    /// this compiler cannot use it. Do not prepare replacement scopes for a
+    /// partition inside an already admitted execution. The context carries the
+    /// original initializer resolver, model path, and optional rewrite limits.
+    fn compile_selected_host_region(
+        &self,
+        graph: &Graph,
+        claim: &SourceRegionClaim,
+        context: &nxrt_ir::graph_rewrite::PassContext,
+        execution_resources: Option<&Arc<crate::resources::ExecutionResources>>,
+    ) -> Result<Node>;
+}
+
+impl SourceRegionClaim {
+    /// Project graph-backed node kernels as singleton source regions.
+    pub fn from_graph_kernels(
+        provider: &(impl ExecutionProvider + ?Sized),
+        graph: &Graph,
+    ) -> Result<Vec<Self>> {
+        let claims = GraphKernelClaims::query(provider, graph)?;
+        if claims.0.is_empty() {
+            return Ok(Vec::new());
+        }
+        graph.validate().map_err(|error| {
+            EpError::KernelFailed(format!(
+                "provider '{}' cannot project source region claims from invalid IR: {error:?}; repair graph dependencies before querying regions",
+                provider.name()
+            ))
+        })?;
+        let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
+            EpError::KernelFailed(format!(
+                "provider '{}' cannot project source region claims: {error}; supply a valid source graph",
+                provider.name()
+            ))
+        })?;
+        let view = GraphView::new(graph, &cache);
+        Ok(view
+            .nodes()
+            .filter(|&node| claims.contains(view.node_id(node)))
+            .map(|node| Self::from_membership(&view, &[node], |member| member == node))
+            .collect())
+    }
+
+    /// Discover region offers and check that each names live source members
+    /// and well-formed ports. Offers may overlap; only selected claims must be
+    /// disjoint. The caller must still check boundary coverage and scheduling
+    /// for the selected cover. Pass the original model path and initializer
+    /// resolver again when compiling a selected file-backed region.
+    pub fn query(
+        provider: &dyn ExecutionProvider,
+        graph: &Graph,
+        initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+        model_path: Option<&std::path::Path>,
+    ) -> Result<Vec<Self>> {
+        Self::query_with_retained_regions(provider, graph, initializers, model_path, &[])
+    }
+
+    /// Let the provider propose new regions around indivisible, already
+    /// selected source regions. The host still validates its complete cover.
+    pub fn query_with_retained_regions(
+        provider: &dyn ExecutionProvider,
+        graph: &Graph,
+        initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+        model_path: Option<&std::path::Path>,
+        retained: &[&[NodeId]],
+    ) -> Result<Vec<Self>> {
+        let claims = provider.claim_source_regions(graph, initializers, model_path, retained)?;
+        for (index, claim) in claims.iter().enumerate() {
+            claim.validate_source_ids(graph).map_err(|reason| {
+                EpError::KernelFailed(format!(
+                    "provider '{}' offered invalid source region #{index}: {reason}; return unique live members and ports from the supplied source graph",
+                    provider.name(),
+                ))
+            })?;
+        }
+        Ok(claims)
+    }
+
+    pub(crate) fn validate_source_ids(&self, graph: &Graph) -> std::result::Result<(), String> {
+        if self.node_ids.is_empty() {
+            return Err("region has no source nodes".into());
+        }
+        let mut members = HashSet::with_capacity(self.node_ids.len());
+        for &node in &self.node_ids {
+            if graph.try_node(node).is_none() {
+                return Err(format!("source node #{} does not exist", node.0));
+            }
+            if !members.insert(node) {
+                return Err(format!("source node #{} is repeated", node.0));
+            }
+        }
+        for (ports, is_output) in [(&self.input_values, false), (&self.output_values, true)] {
+            let kind = if is_output { "output" } else { "input" };
+            let mut seen = HashSet::with_capacity(ports.len());
+            for &id in ports {
+                let value = graph.try_value(id).ok_or_else(|| {
+                    format!("{kind} value #{} does not exist in the source graph", id.0)
+                })?;
+                if !seen.insert(id) {
+                    return Err(format!("{kind} value #{} is repeated", id.0));
+                }
+                let produced_inside = value.producer().is_some_and(|node| members.contains(&node));
+                if produced_inside != is_output {
+                    let expected = if is_output {
+                        "must be produced by a region member"
+                    } else {
+                        "must be supplied from outside the region"
+                    };
+                    return Err(format!("{kind} value #{} {expected}", id.0));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Derive the ordered boundary of a known source node set, including
+    /// external initializer operands and lexical captures.
+    pub fn from_membership(
+        view: &GraphView<'_>,
+        nodes: &[NodeIndex],
+        contains: impl Fn(NodeIndex) -> bool,
+    ) -> Self {
+        let mut inputs = Vec::new();
+        let mut seen_inputs = HashSet::new();
+        let mut outputs = Vec::new();
+        let mut seen_outputs = HashSet::new();
+        for &node in nodes {
+            for input in view.node_dependencies(node) {
+                if view
+                    .producer(input)
+                    .is_none_or(|producer| !contains(producer))
+                    && seen_inputs.insert(input)
+                {
+                    inputs.push(view.value_id(input));
+                }
+            }
+            for &output in view.node_outputs(node).iter().flatten() {
+                let crosses_partition = view.dependent_nodes(output).any(|user| !contains(user));
+                if (crosses_partition || view.value(output).is_graph_output())
+                    && seen_outputs.insert(output)
+                {
+                    outputs.push(view.value_id(output));
+                }
+            }
+        }
+        Self {
+            node_ids: nodes.iter().map(|&node| view.node_id(node)).collect(),
+            input_values: inputs,
+            output_values: outputs,
+            lowered_work: None,
+        }
+    }
+}
+
 /// Artifact authority available to a graph compiler. Foreign ORT callbacks
 /// are unscoped; native execution supplies its existing private namespace.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GraphKernelScope {
+    #[default]
     Unscoped,
     Executor {
         provider: ExecutorArtifactProviderId,
         executor: ExecutorInstanceId,
         generation: ExecutorArtifactGeneration,
     },
+}
+
+/// Native graph preparation authority. A graph may own new executor artifacts
+/// while still executing with a logical state inventory inherited from a parent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GraphPreparationScope {
+    pub artifacts: GraphKernelScope,
+    pub inherits_node_state: bool,
 }
 
 /// Whole-graph compilation input for an explicitly claimed node.
@@ -1345,6 +1560,7 @@ pub enum TensorBodyOutputStorage {
 /// and `outputs` identify the closed body. Initializer declarations on `inputs`
 /// are removed before compilation: selected expert slices are rebound per call,
 /// never materialized as whole banks by a body compiler.
+#[derive(Clone, Copy)]
 pub struct TensorBodyRequest<'a> {
     pub initializer_resolver: Option<&'a dyn nxrt_ir::graph_rewrite::InitializerResolver>,
     pub execution_resources: Option<&'a Arc<crate::resources::ExecutionResources>>,
@@ -1415,6 +1631,22 @@ pub enum NestedGraphPolicy {
     PreserveForOwner,
 }
 
+/// An in-process root Host program, or a coverage decline. Build failures
+/// retain their original error type.
+pub type HostRootBuildResult = std::result::Result<
+    Option<Box<dyn std::any::Any + Send>>,
+    Box<dyn std::error::Error + Send + Sync>,
+>;
+
+/// Whether discovery should attempt partial regions for this Host invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostRegionSearch {
+    Cover,
+    /// Only prepare a candidate if one region covers the complete source,
+    /// for adoption by the session rather than use as an unscoped kernel.
+    CompleteGraph,
+}
+
 /// Optional whole-graph compiler injected by the host runtime. The provider
 /// supplies an owned leaf execution context; a compiler must never reconstruct
 /// allocators, workspace domains or memory authorities from configuration.
@@ -1430,6 +1662,62 @@ pub trait GraphKernelCompiler: Send + Sync {
         graph: &Graph,
         leaf_provider: &dyn ExecutionProvider,
     ) -> Result<Vec<NodeId>>;
+
+    /// Discover closed source-coordinate Host regions for a compile-only
+    /// facade. Use the same private preparation and caller-output admission
+    /// as `compile_tensor_body`. Discovery must not compile or publish artifacts.
+    fn claim_host_regions(
+        &self,
+        _graph: &Graph,
+        _leaf_provider: &dyn ExecutionProvider,
+        _retained: &[&[NodeId]],
+        _output_storage: TensorBodyOutputStorage,
+        _scope: GraphKernelScope,
+        _search: HostRegionSearch,
+    ) -> Result<Vec<SourceRegionClaim>> {
+        Ok(Vec::new())
+    }
+
+    /// Identify source inputs the selected Host compiler can retain as
+    /// immutable initializers, borrowing the exact admitted backing. The
+    /// caller supplies candidates it has proved private to the region. The
+    /// returned IDs must be a subset of those candidates and of the original
+    /// request's ordered inputs. The caller can omit them from runtime slots
+    /// only after validating the full source claim. Do not copy weights or
+    /// construct an executor here.
+    fn retained_host_initializers(
+        &self,
+        _request: &TensorBodyRequest<'_>,
+        _leaf_provider: &dyn ExecutionProvider,
+        _candidates: &[ValueId],
+    ) -> Result<Vec<ValueId>> {
+        Ok(Vec::new())
+    }
+
+    /// Compile a selected, stateless Host region with the storage contract
+    /// used when offering it. Respect the caller's rewrite limits and keep
+    /// the enclosing resource envelope unchanged.
+    fn compile_host_region(
+        &self,
+        request: TensorBodyRequest<'_>,
+        leaf_provider: Arc<dyn ExecutionProvider>,
+        _pass_context: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> Result<Box<dyn Kernel>> {
+        self.compile_tensor_body(request, leaf_provider)
+    }
+
+    /// Compile one whole, unscoped Host graph for adoption as the session's
+    /// root program. The opaque result is not a region kernel. `None` means no
+    /// compatible whole program was admitted; build failures retain their
+    /// typed cause and must not be retried on a fallback provider.
+    fn compile_root_host_program(
+        &self,
+        _request: TensorBodyRequest<'_>,
+        _leaf_provider: Arc<dyn ExecutionProvider>,
+        _pass_context: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> HostRootBuildResult {
+        Ok(None)
+    }
 
     /// Compile an explicitly requested, no-owner tensor body. This is distinct
     /// from claiming a control-flow node; do not manufacture a synthetic owner.
@@ -1628,16 +1916,30 @@ impl WorkspaceUpgradeAttempts {
     }
 }
 
-/// The core EP interface. Every backend crate implements this (§4.1).
+/// The core EP interface. Every backend crate implements this.
 pub trait ExecutionProvider: Send + Sync {
     /// Rewrite this private native candidate before kernel selection. The
-    /// default preserves the source. Providers run their own passes here,
-    /// respecting the source boundary and the caller's constraints. When
-    /// `ctx.folding_only()` holds, only fold constants and remove dead nodes.
+    /// default preserves the source. The host always calls this with the
+    /// provider's own private graph, even when optional optimization is
+    /// disabled. Providers run their own passes here, respecting the source
+    /// boundary. A provider converts whatever it needs in order to execute,
+    /// here or privately inside its claim and compile methods, so the host
+    /// never learns which operator versions it understands.
+    /// `ctx` limits only optional rewrites such as fusion, folding and
+    /// opportunistic upgrades, never a rewrite the provider requires. When
+    /// `ctx.folding_only()` holds, optional work is limited to folding
+    /// constants and removing dead nodes; when `ctx.required_only()` holds,
+    /// no optional work is allowed. Report an unsatisfiable requirement with
+    /// `OptimizerError::RequiredRewrite`; the host then rejects this candidate.
+    /// A compiler that installs in-process regions must retain the exact
+    /// prepared resource envelope, when present. Stateful regions require an
+    /// executor scope and may not be reused under another scope.
     fn optimize_graph(
         &self,
         _graph: &mut Graph,
         _ctx: &nxrt_ir::graph_rewrite::PassContext,
+        _execution_resources: Option<&Arc<crate::resources::ExecutionResources>>,
+        _scope: GraphPreparationScope,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
         Ok(())
     }
@@ -2533,52 +2835,59 @@ pub trait ExecutionProvider: Send + Sync {
     /// same capture and must identify the already-installed generation. Caller
     /// resources must remain owned by their installed segment until retirement;
     /// aborting a continuation must not discard resources of prior segments.
-    /// The default refuses nonempty resources rather than dropping their pins.
+    /// Providers must implement exact ownership explicitly. A legacy slot
+    /// alone does not distinguish executors and is never an owned fallback.
     fn begin_owned_device_graph_capture(
         &self,
-        owner: DeviceGraphOwner,
-        slot: DeviceGraphSlot,
-        continuation: Option<DeviceGraphToken>,
-        kernels: &[&dyn Kernel],
-        resources: Vec<crate::DeviceGraphResource>,
+        _owner: DeviceGraphOwner,
+        _slot: DeviceGraphSlot,
+        _continuation: Option<DeviceGraphToken>,
+        _kernels: &[&dyn Kernel],
+        _resources: Vec<crate::DeviceGraphResource>,
     ) -> Result<DeviceGraphToken> {
-        if !resources.is_empty() {
-            return Err(EpError::KernelFailed(format!(
-                "EP {} does not retain caller-owned workspace resources during capture; implement begin_owned_device_graph_capture before capturing address-bearing workspace",
-                self.name()
-            )));
-        }
-        self.begin_device_graph_capture_in(slot, kernels)?;
-        Ok(continuation.unwrap_or_else(|| DeviceGraphToken::new(owner, slot, 1)))
+        Err(unsupported_owned_graph(self.name()))
     }
 
     /// End the active capture identified by `token`.
-    fn end_owned_device_graph_capture(&self, token: DeviceGraphToken) -> Result<()> {
-        self.end_device_graph_capture_in(token.slot())
+    fn end_owned_device_graph_capture(&self, _token: DeviceGraphToken) -> Result<()> {
+        Err(unsupported_owned_graph(self.name()))
     }
 
     /// Abort the active capture identified by `token`.
-    fn abort_owned_device_graph_capture(&self, token: DeviceGraphToken) -> Result<()> {
-        self.abort_device_graph_capture_in(token.slot())
+    fn abort_owned_device_graph_capture(&self, _token: DeviceGraphToken) -> Result<()> {
+        Err(unsupported_owned_graph(self.name()))
     }
 
     /// Replay the exact installed graph generation identified by `token`.
-    fn replay_owned_device_graph(&self, token: DeviceGraphToken) -> Result<()> {
-        self.replay_device_graph_in(token.slot())
+    fn replay_owned_device_graph(&self, _token: DeviceGraphToken) -> Result<()> {
+        Err(unsupported_owned_graph(self.name()))
     }
 
     /// Replay one segment of the exact installed generation.
     fn replay_owned_device_graph_segment(
         &self,
-        token: DeviceGraphToken,
-        index: usize,
+        _token: DeviceGraphToken,
+        _index: usize,
     ) -> Result<()> {
-        self.replay_device_graph_segment_in(token.slot(), index)
+        Err(unsupported_owned_graph(self.name()))
+    }
+
+    /// Seal a completed installation and retain direct access for the host
+    /// scheduler. A sealed installation can no longer accept segments.
+    /// `None` keeps legacy token replay. Resetting the token still revokes a
+    /// retained executable and lets the provider release its pinned resources.
+    fn retain_owned_device_graph_executable(
+        &self,
+        _token: DeviceGraphToken,
+    ) -> Result<Option<Arc<dyn DeviceGraphExecutable>>> {
+        Ok(None)
     }
 
     /// Reset only the exact installed generation identified by `token`.
-    fn reset_owned_device_graph(&self, token: DeviceGraphToken) -> Result<bool> {
-        self.reset_device_graph_in(token.slot())
+    /// A provider that implemented begin but cannot settle the supplied token
+    /// must not report successful retirement and let the caller release pins.
+    fn reset_owned_device_graph(&self, _token: DeviceGraphToken) -> Result<bool> {
+        Err(unsupported_owned_graph(self.name()))
     }
 
     /// Retire empty graph-lifecycle slots for an executor owner at final drop.
@@ -2590,8 +2899,8 @@ pub trait ExecutionProvider: Send + Sync {
     }
 
     /// Whether the exact installed generation identified by `token` is live.
-    fn has_owned_device_graph(&self, token: DeviceGraphToken) -> Result<bool> {
-        self.has_device_graph_in(token.slot())
+    fn has_owned_device_graph(&self, _token: DeviceGraphToken) -> Result<bool> {
+        Ok(false)
     }
 
     /// Register one executor or persistent binding during setup.
@@ -3135,15 +3444,33 @@ pub trait ExecutionProvider: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// Query graph-backed support on source IR before provider optimization.
-    /// Providers that produce fused partitions override this to query their
-    /// source claims without compiling or publishing executor artifacts.
-    fn claim_source_graph(
+    /// Offer graph-backed regions before provider optimization. Members and
+    /// ordered ports refer to the supplied source graph, not the lowered graph.
+    /// Keep the provider's runtime port order; provider-owned inputs such as
+    /// compiled initializers need not be runtime ports.
+    /// Discovering a region must not compile it or publish executor artifacts.
+    /// `retained` names prior whole regions the provider can plan around.
+    /// It does not change the supplied source graph or authorize splitting a
+    /// selected region. Providers unable to refine offers may ignore it.
+    /// The default treats graph-backed node kernels as singleton regions.
+    /// Query consumers use [`SourceRegionClaim::query`] to check source IDs.
+    fn claim_source_regions(
         &self,
         graph: &Graph,
         _initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
-    ) -> Result<Vec<NodeId>> {
-        self.claim_graph(graph)
+        _model_path: Option<&std::path::Path>,
+        _retained: &[&[NodeId]],
+    ) -> Result<Vec<SourceRegionClaim>> {
+        SourceRegionClaim::from_graph_kernels(self, graph)
+    }
+
+    /// Optional compiler for closed Host offers that can run with caller-owned
+    /// partition buffers. Its source offers include external initializer
+    /// inputs for extraction, even if the executable privately owns them.
+    /// List alternatives in preference order. Discovery must not compile or
+    /// publish artifacts.
+    fn host_region_compiler(&self) -> Option<&dyn HostRegionCompiler> {
+        None
     }
 
     /// Compile a previously accepted graph-backed node under its executor's
@@ -3174,6 +3501,21 @@ pub trait ExecutionProvider: Send + Sync {
         false
     }
 
+    /// Optionally lower a closed source region privately for a shared runner.
+    /// Keep the exact external contract; new internal values may include
+    /// owned literals. A selected Host runner that owns its results may use
+    /// different private output symbols if it validates actual geometry
+    /// against the original ports before publication. Admission and
+    /// compilation apply the same lowering without allocating device
+    /// resources during discovery. This does not select a provider, and
+    /// `None` leaves ordinary compilation in charge.
+    fn lower_closed_region(
+        &self,
+        _source: &Graph,
+    ) -> nxrt_ir::graph_rewrite::Result<Option<Graph>> {
+        Ok(None)
+    }
+
     /// Optionally compile a claimed partition as one kernel with the graph's
     /// exact input/output order. Dynamic outputs require metadata-only shape
     /// resolution. Returning `None`
@@ -3193,7 +3535,7 @@ pub trait ExecutionProvider: Send + Sync {
     }
 
     /// The `EPContext` node `source` key(s) this EP accepts for compiled-context
-    /// dispatch (`docs/architecture/ORT2.md` §55.6). The keys come from the EP's own
+    /// dispatch. The keys come from the EP's own
     /// config/data — **never** hardcoded in loader/session dispatch. An empty
     /// list (the default) means the EP does not participate in `EPContext`
     /// (e.g. the pure-Rust CPU EP has no compile step).
@@ -3202,7 +3544,7 @@ pub trait ExecutionProvider: Send + Sync {
     }
 
     /// Produce the runtime [`EpContext`] for this EP's freshly compiled subgraph
-    /// (the §55.4 dump path calls this). Default: unsupported — an EP with no
+    /// (the EPContext dump path calls this). Default: unsupported — an EP with no
     /// compile step returns [`EpError::UnsupportedContext`].
     fn save_context(&self) -> Result<EpContext> {
         Err(EpError::UnsupportedContext {
@@ -3211,7 +3553,7 @@ pub trait ExecutionProvider: Send + Sync {
     }
 
     /// Restore this EP from a runtime [`EpContext`], skipping convert+compile
-    /// (the §55.3 load path calls this). Default: unsupported — an EP that does
+    /// (the EPContext load path calls this). Default: unsupported — an EP that does
     /// not consume `EPContext` returns [`EpError::UnsupportedContext`].
     fn load_context(&self, ctx: &EpContext) -> Result<()> {
         let _ = ctx;
@@ -3266,6 +3608,12 @@ pub trait ExecutionProvider: Send + Sync {
     }
 }
 
+fn unsupported_owned_graph(ep: &str) -> EpError {
+    EpError::KernelFailed(format!(
+        "{ep}: executor-owned device graphs are not supported; use eager execution or implement exact owner and generation checks"
+    ))
+}
+
 /// Error for a graph-slot operation on an EP that does not own that slot.
 fn unsupported_graph_slot(ep: &str, slot: DeviceGraphSlot) -> EpError {
     EpError::KernelFailed(format!(
@@ -3295,6 +3643,67 @@ fn is_control_flow_or_sequence(node: &Node) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_region_checks_members_and_ports_without_reordering_them() {
+        let mut graph = Graph::new();
+        let input = graph.create_value(DataType::Float32, vec![]);
+        let midpoint = graph.create_value(DataType::Float32, vec![]);
+        let output = graph.create_value(DataType::Float32, vec![]);
+        graph.add_input(input);
+        graph.set_outputs(vec![midpoint, output]);
+        let first = graph.insert_node(Node::new(
+            NodeId(0),
+            "Relu",
+            vec![Some(input)],
+            vec![midpoint],
+        ));
+        let second = graph.insert_node(Node::new(
+            NodeId(0),
+            "Neg",
+            vec![Some(midpoint)],
+            vec![output],
+        ));
+        let claim = SourceRegionClaim {
+            node_ids: vec![first, second],
+            input_values: vec![input],
+            output_values: vec![output, midpoint],
+            lowered_work: None,
+        };
+        assert!(claim.validate_source_ids(&graph).is_ok());
+        assert_eq!(claim.output_values, [output, midpoint]);
+
+        let duplicate = SourceRegionClaim {
+            node_ids: vec![first, first],
+            ..claim.clone()
+        };
+        assert!(
+            duplicate
+                .validate_source_ids(&graph)
+                .unwrap_err()
+                .contains("repeated")
+        );
+        let foreign_output = SourceRegionClaim {
+            node_ids: vec![first],
+            ..claim.clone()
+        };
+        assert!(
+            foreign_output
+                .validate_source_ids(&graph)
+                .unwrap_err()
+                .contains("output")
+        );
+        let stale = SourceRegionClaim {
+            input_values: vec![ValueId(u32::MAX)],
+            ..claim
+        };
+        assert!(
+            stale
+                .validate_source_ids(&graph)
+                .unwrap_err()
+                .contains("does not exist")
+        );
+    }
 
     #[test]
     fn host_buffer_copy_rejects_unwritable_or_foreign_storage_without_writing() {
@@ -3716,6 +4125,33 @@ mod tests {
         let (_, owner) = refused.into_parts();
         drop(installed_segment);
         assert!(owner.release_now().unwrap().is_complete());
+    }
+
+    #[test]
+    fn workspace_capture_retires_view_before_retained_backing() {
+        use std::sync::Arc;
+
+        struct Backing(Option<nxrt_memory_api::OwningAllocation>);
+
+        impl Drop for Backing {
+            fn drop(&mut self) {
+                assert!(self.0.take().unwrap().release_now().unwrap().is_complete());
+            }
+        }
+
+        let backing = Arc::new(Backing(Some(
+            host_binding().allocate_owning(128, 16).unwrap(),
+        )));
+        let observer = Arc::downgrade(&backing);
+        let graph_pin = crate::DeviceGraphResource::for_workspace(backing.0.as_ref().unwrap())
+            .unwrap()
+            .with_backing_owner(Arc::clone(&backing));
+        let last_segment = graph_pin.clone();
+        drop(backing);
+        drop(graph_pin);
+        assert!(observer.upgrade().is_some());
+        drop(last_segment);
+        assert!(observer.upgrade().is_none());
     }
 
     #[test]

@@ -3,8 +3,9 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Run `nxrt_ep_ops::optimize::standard` directly on native CPU candidates, including bounded constant folding. Keep fallback boundary passes separate from ordinary CPU compute fusions so a composite provider can claim its own regions first. Keep legacy kernel semantics available for unconverted candidates and direct dispatch.
+- Convert native CPU candidates to opset 29 with `require_current_opset`, then run `nxrt_ep_ops::optimize::standard`, including bounded constant folding. Keep fallback boundary passes separate from ordinary CPU compute fusions so a composite provider can claim its own regions first. Keep legacy kernel semantics available for direct dispatch.
 - Native CPU Execution Provider: SIMD/parallel/portable host kernels, CPU capability dispatch, and CPU-specific claim/fusion passes.
+- Runtime CPU feature detection in `src/isa.rs`. A check that needs more than one feature uses a named bundle there, which must cover the gated kernel's `#[target_feature]` list; single-feature checks call the std macro beside the kernel. Dispatch by feature, never by vendor or model.
 - The EP may select graph regions and rewrite, fuse, lower, or compile them in its claim/compile path rather than interpret them op by op. Reuse shared IR/optimizer mechanisms for common patterns; keep provider-specific optimizations out of the generic runtime.
 - Where applicable, the EP chooses physical KV layout and storage and schedules updates internally. Preserve observable ONNX semantics and declared state, device, and ABI contracts: physical capacity must not change logical KV extents or token visibility under masking.
 

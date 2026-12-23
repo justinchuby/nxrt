@@ -77,9 +77,7 @@ pub(crate) fn can_use_f16_direct_bshd_avx512(
                 compute_precision,
                 KvComputePrecision::Storage | KvComputePrecision::Float32
             )
-            && crate::dtype::f16c::available()
-            && std::arch::is_x86_feature_detected!("fma")
-            && std::arch::is_x86_feature_detected!("avx512f")
+            && crate::isa::avx512_f16c()
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -109,9 +107,7 @@ pub(crate) fn can_use_f16_gqa_outer_avx512(
                 compute_precision,
                 KvComputePrecision::Storage | KvComputePrecision::Float32
             )
-            || !crate::dtype::f16c::available()
-            || !std::arch::is_x86_feature_detected!("fma")
-            || !std::arch::is_x86_feature_detected!("avx512f")
+            || !crate::isa::avx512_f16c()
         {
             return false;
         }
@@ -424,9 +420,7 @@ fn execute_plan(
         && cfg.softcap.is_none()
         && !cfg.causal
         && matches!(cfg.scale, ScaleMode::SplitSqrt(_))
-        && std::arch::is_x86_feature_detected!("avx512f")
-        && std::arch::is_x86_feature_detected!("avx2")
-        && std::arch::is_x86_feature_detected!("fma")
+        && crate::isa::avx512()
     {
         let [batch_size, kv_heads, kv_seq, head_size] = t.k.shape();
         let v_head_size = t.v.shape()[3];
@@ -491,8 +485,7 @@ fn execute_plan(
             t.compute_precision,
             KvComputePrecision::Storage | KvComputePrecision::Float32
         )
-        && crate::dtype::f16c::available()
-        && std::arch::is_x86_feature_detected!("fma")
+        && crate::isa::avx2_fma_f16c()
     {
         // Validate workspace geometry without zero-filling unused K/V staging tiles.
         plan.workspace.validate_binding(workspace)?;

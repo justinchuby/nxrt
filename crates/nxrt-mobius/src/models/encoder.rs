@@ -1,16 +1,18 @@
 //! Shared non-causal bidirectional encoder, T5 encoder-decoder, and masked
 //! diffusion Transformer builders. All weights and geometry arrive as explicit
-//! typed definitions; container frontends live in `crate::gguf::encoder`.
+//! typed definitions; container frontends supply already interpreted roles.
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::{LinearWeights, TensorBinding},
+    functional::rms_norm,
     models::dense::{NormalizationKind, QkvWeights, Rotary, RotaryFactors, RotaryLayout},
     nn::{
         Activation, ExpertActivation, ExpertGateUp, ExpertLinear, LayerNorm, Linear, RmsNorm,
         RoutedMlp, RouterScore, Routing, SelectedNormalization, read_parameter,
         read_parameter_rows,
     },
+    state::KvSpec,
 };
 use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 use std::collections::BTreeMap;
@@ -165,12 +167,54 @@ pub enum EncoderHead {
         projections: Vec<LinearWeights>,
         output_dim: usize,
     },
+    /// Emit per-token vocabulary logits after the checkpoint's masked-language transform.
+    MaskedLanguageModel(Box<MaskedLanguageHead>),
+    /// Emit one vector of raw scores from the first token of the sequence.
+    SequenceClassification(Box<SequenceClassificationHead>),
+    /// Apply one classifier to every token without pooling.
+    TokenClassification {
+        output: LinearWeights,
+        labels: usize,
+    },
+    /// Emit one raw score per token as `[1, sequence]`.
+    TokenScores(Box<TokenScoreHead>),
     /// Emit `[1, seq, vocab]` logits for masked diffusion language models
     /// (`dream`, `llada`, `llada-moe`, `rnd1`).
     MaskedDiffusionLm {
         output: LinearWeights,
         output_vocab: usize,
     },
+}
+
+#[derive(Clone, Debug)]
+pub struct MaskedLanguageHead {
+    pub transform: LinearWeights,
+    pub activation: Activation,
+    pub norm: NormSpec,
+    pub decoder: LinearWeights,
+    pub vocab_size: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ClassifierActivation {
+    Relu,
+    Tanh,
+    GeluErf,
+}
+
+#[derive(Clone, Debug)]
+pub struct SequenceClassificationHead {
+    pub transform: LinearWeights,
+    pub activation: ClassifierActivation,
+    pub output: LinearWeights,
+    pub labels: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct TokenScoreHead {
+    pub transform: LinearWeights,
+    pub activation: Activation,
+    pub output: LinearWeights,
 }
 
 #[derive(Clone, Debug)]
@@ -218,7 +262,7 @@ pub struct EncoderDefinition {
     pub input_vocab: usize,
     pub embedding: String,
     pub embedding_scale: f32,
-    /// Optional small-width embedding slice + linear projection (`kokoro` ALBERT).
+    /// Optional small-width embedding view and post-embedding linear projection.
     pub token_embd_proj: Option<(usize, LinearWeights)>,
     pub token_types: Option<String>,
     pub position_embedding: Option<String>,
@@ -245,13 +289,42 @@ pub struct BuiltEncoderModel {
     pub output_vocab: Option<usize>,
 }
 
+/// Optional explicit request ports for token-based encoders.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EncoderRequestPorts {
+    /// Accept an Int64 [1, sequence] `attention_mask`; nonzero entries are visible keys.
+    pub attention_mask: bool,
+    /// Accept Int64 [1, sequence] `token_type_ids` instead of using segment zero.
+    pub token_type_ids: bool,
+    /// Indexing rule for an original absolute position embedding table.
+    pub positions: EncoderPositions,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub enum EncoderPositions {
+    #[default]
+    SequenceOrder,
+    /// Padding uses its own row. Positions of other tokens start at pad_id + 1
+    /// and do not advance across padding tokens, regardless of the attention mask.
+    PaddingOffset { pad_id: i64 },
+}
+
 pub struct BuiltT5DecoderModel {
     pub graph: Graph,
+    pub state_groups: Vec<nxrt_metadata::DecoderStateGroup>,
     pub source_bindings: Vec<TensorBinding>,
     pub input_vocab: usize,
     pub output_vocab: usize,
     pub max_sequence_length: usize,
     pub decoder_start_token_id: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct T5DecoderOptions {
+    /// Accept the encoder's original Int64 [1, encoder_sequence] key mask.
+    pub encoder_attention_mask: bool,
+    /// Optional Float32 gain applied after final decoder normalization and before the head.
+    pub logits_gain: Option<f32>,
 }
 
 pub struct NonCausalEncoder {
@@ -449,14 +522,66 @@ impl NonCausalEncoder {
         context_limit: Option<std::num::NonZeroUsize>,
         limits: Limits,
     ) -> Result<BuiltEncoderModel> {
+        self.build_with_ports(
+            sequence_source,
+            EncoderRequestPorts::default(),
+            context_limit,
+            limits,
+        )
+    }
+
+    pub fn build_with_token_ports(
+        &self,
+        ports: EncoderRequestPorts,
+        context_limit: Option<std::num::NonZeroUsize>,
+        limits: Limits,
+    ) -> Result<BuiltEncoderModel> {
+        self.build_with_ports(
+            nxrt_metadata::SequenceInputKind::TokenIds,
+            ports,
+            context_limit,
+            limits,
+        )
+    }
+
+    fn build_with_ports(
+        &self,
+        sequence_source: nxrt_metadata::SequenceInputKind,
+        ports: EncoderRequestPorts,
+        context_limit: Option<std::num::NonZeroUsize>,
+        limits: Limits,
+    ) -> Result<BuiltEncoderModel> {
         let _ = self.max_inline_bytes;
+        if ports.token_type_ids && self.def.token_types.is_none() {
+            return Err(bad(
+                "token_type_ids requires an original token-type embedding table; supply the source binding or omit the input port",
+            ));
+        }
+        if let EncoderPositions::PaddingOffset { pad_id } = ports.positions {
+            let rows = self
+                .def
+                .position_embedding
+                .as_ref()
+                .and_then(|name| self.def.tensors.get(name))
+                .and_then(|binding| binding.logical_shape.first());
+            if sequence_source != nxrt_metadata::SequenceInputKind::TokenIds
+                || !usize::try_from(pad_id)
+                    .ok()
+                    .zip(rows)
+                    .is_some_and(|(pad, rows)| pad < *rows)
+            {
+                return Err(bad(format!(
+                    "pad-offset positions require input_ids and a valid padding row; pad_id={pad_id}, position rows={rows:?}"
+                )));
+            }
+        }
         let max_seq = context_limit.map_or(self.def.context, |l| self.def.context.min(l.get()));
         let mut graph = GraphBuilder::new(limits);
         let seq_sym = graph.symbol("sequence")?;
+        let token_shape = vec![1usize.into(), seq_sym];
         let (seq_port, raw_embeds) = match sequence_source {
             nxrt_metadata::SequenceInputKind::TokenIds => {
-                let ids =
-                    graph.input("input_ids", DataType::Int64, vec![1usize.into(), seq_sym])?;
+                let ids = graph.input("input_ids", DataType::Int64, token_shape.clone())?;
                 (ids, None)
             }
             nxrt_metadata::SequenceInputKind::InputsEmbeds => {
@@ -468,6 +593,17 @@ impl NonCausalEncoder {
                 (emb.clone(), Some(emb))
             }
         };
+        let attention_mask = ports
+            .attention_mask
+            .then(|| graph.input("attention_mask", DataType::Int64, token_shape.clone()))
+            .transpose()?;
+        let token_type_ids = ports
+            .token_type_ids
+            .then(|| graph.input("token_type_ids", DataType::Int64, token_shape))
+            .transpose()?;
+        let padding_mask = attention_mask
+            .map(|mask| encoder_key_mask(&mut graph.ops(), &mask))
+            .transpose()?;
 
         // Build position vector [0, 1, ..., seq - 1] dynamically from sequence port shape.
         let (positions_1d, positions_2d) = {
@@ -502,12 +638,8 @@ impl NonCausalEncoder {
             emb
         } else {
             graph.ops().with_scope("encoder/embed", |scope| {
-                let emb = read_parameter_rows(
-                    scope,
-                    &self.param(&self.def.embedding)?,
-                    &seq_port,
-                    DataType::Float32,
-                )?;
+                let table = self.param(&self.def.embedding)?;
+                let emb = read_parameter_rows(scope, &table, &seq_port, DataType::Float32)?;
                 let mut emb = if (self.def.embedding_scale - 1.0).abs() > 1e-7 {
                     scope.onnx(
                         "Mul",
@@ -517,7 +649,9 @@ impl NonCausalEncoder {
                 } else {
                     emb
                 };
-                if let Some((tok_w, _)) = &self.def.token_embd_proj {
+                if let Some((tok_w, _)) = &self.def.token_embd_proj
+                    && table.binding().logical_shape.last().copied() != Some(*tok_w)
+                {
                     emb = scope.onnx(
                         "Slice",
                         &[
@@ -531,26 +665,46 @@ impl NonCausalEncoder {
                 }
                 if let Some(tt_key) = &self.def.token_types {
                     let tt_param = self.param(tt_key)?;
-                    let zero = scope.onnx(
-                        "Constant",
-                        &[],
-                        &[(
-                            "value",
-                            Attribute::Tensor(TensorData::from_raw(
-                                DataType::Int64,
-                                vec![1],
-                                0i64.to_le_bytes().to_vec(),
-                            )),
-                        )],
-                    )?;
-                    let row0 = read_parameter_rows(scope, &tt_param, &zero, DataType::Float32)?;
-                    let row0 = scope.reshape_to(&row0, &[1, 1, self.def.hidden as i64])?;
-                    emb = scope.add(&emb, &row0)?;
+                    let type_emb = if let Some(ids) = &token_type_ids {
+                        read_parameter_rows(scope, &tt_param, ids, DataType::Float32)?
+                    } else {
+                        let zero = scope.onnx(
+                            "Constant",
+                            &[],
+                            &[(
+                                "value",
+                                Attribute::Tensor(TensorData::from_raw(
+                                    DataType::Int64,
+                                    vec![1],
+                                    0i64.to_le_bytes().to_vec(),
+                                )),
+                            )],
+                        )?;
+                        let row0 = read_parameter_rows(scope, &tt_param, &zero, DataType::Float32)?;
+                        scope.onnx("Unsqueeze", &[(&row0).into(), Input::Ints(&[0])], &[])?
+                    };
+                    emb = scope.add(&emb, &type_emb)?;
                 }
                 if let Some(pos_key) = &self.def.position_embedding {
                     let pos_param = self.param(pos_key)?;
+                    let indices = match ports.positions {
+                        EncoderPositions::SequenceOrder => positions_2d.clone(),
+                        EncoderPositions::PaddingOffset { pad_id } => {
+                            let is_pad = scope.onnx(
+                                "Equal",
+                                &[(&seq_port).into(), Input::I64(pad_id)],
+                                &[],
+                            )?;
+                            let valid = scope.onnx("Not", &[(&is_pad).into()], &[])?;
+                            let steps = scope.cast(&valid, DataType::Int64)?;
+                            let counts =
+                                scope.onnx("CumSum", &[(&steps).into(), Input::I64(1)], &[])?;
+                            let indices = scope.mul(&counts, &steps)?;
+                            scope.onnx("Add", &[(&indices).into(), Input::I64(pad_id)], &[])?
+                        }
+                    };
                     let pos_emb =
-                        read_parameter_rows(scope, &pos_param, &positions_2d, DataType::Float32)?;
+                        read_parameter_rows(scope, &pos_param, &indices, DataType::Float32)?;
                     emb = scope.add(&emb, &pos_emb)?;
                 }
                 if let Some(norm) = &self.def.embedding_norm {
@@ -589,6 +743,7 @@ impl NonCausalEncoder {
 
         // Cache RoPE cos/sin phases by unique (base, scale, rotary_width, factor_key, yarn)
         let mut rotary_cache: BTreeMap<String, (Rotary, Value, Value)> = BTreeMap::new();
+        let mut relative_bias_cache: BTreeMap<(&str, usize, usize), Value> = BTreeMap::new();
 
         for (i, layer) in self.def.layers.iter().enumerate() {
             x = graph.ops().with_scope(format!("encoder/layers/{i}"), |lscope| {
@@ -637,6 +792,12 @@ impl NonCausalEncoder {
                                 v = ascope.add(&v, &vb_v)?;
                             }
                             (q, k, v)
+                        }
+                        QkvWeights::Grouped { projection, groups, widths } => {
+                            let qkv = crate::nn::Projection3::grouped(
+                                self.make_linear(projection)?, *groups, *widths,
+                            )?.forward(ascope, attn_in)?;
+                            (qkv.query, qkv.key, qkv.value)
                         }
                         QkvWeights::Separate { query, key, value } => {
                             let q = self.make_linear(query)?.forward(ascope, attn_in.clone())?;
@@ -694,14 +855,7 @@ impl NonCausalEncoder {
                                 &[],
                                 &[("value", Attribute::Tensor(ones_td))],
                             )?;
-                            v = ascope.onnx(
-                                "RMSNormalization",
-                                &[(&v).into(), (&ones_val).into()],
-                                &[
-                                    ("axis", Attribute::Int(-1)),
-                                    ("epsilon", Attribute::Float(*epsilon)),
-                                ],
-                            )?;
+                            v = rms_norm(ascope, &v, &ones_val, -1, *epsilon)?;
                         }
                     }
 
@@ -726,6 +880,15 @@ impl NonCausalEncoder {
                             } else {
                                 let rotary = if let Some(y) = yarn {
                                     Rotary::new_yarn(*rotary_width, *base, *scale, *y, *layout)?
+                                } else if let RotaryFactors::WavelengthRamp(ramp) = factors {
+                                    Rotary::new_wavelength_ramp(
+                                        *rotary_width,
+                                        *base,
+                                        *scale,
+                                        *layout,
+                                        *ramp,
+                                        *cos_sin_scale,
+                                    )?
                                 } else {
                                     let f_param = match factors {
                                         RotaryFactors::Static { source } => {
@@ -765,19 +928,22 @@ impl NonCausalEncoder {
                             num_buckets,
                             max_distance,
                         } => {
-                            let table_param = self.param(table)?;
-                            attn_bias = Some(build_t5_relative_bias(
-                                ascope,
-                                &positions_1d,
-                                &positions_1d,
-                                &table_param,
-                                *num_buckets,
-                                *max_distance,
-                                true,
-                            )?);
+                            let key = (table.as_str(), *num_buckets, *max_distance);
+                            let bias = if let Some(bias) = relative_bias_cache.get(&key) {
+                                bias.clone()
+                            } else {
+                                let bias = build_t5_relative_bias(
+                                    ascope, &positions_1d, &positions_1d, &self.param(table)?,
+                                    *num_buckets, *max_distance, true,
+                                )?;
+                                relative_bias_cache.insert(key, bias.clone());
+                                bias
+                            };
+                            attn_bias = Some(bias);
                         }
                     }
 
+                    let mut keep_mask = padding_mask.clone();
                     if let Some(window) = layer.symmetric_window {
                         let half = (window / 2) as i64;
                         let q_pos =
@@ -790,12 +956,18 @@ impl NonCausalEncoder {
                             ascope.onnx("LessOrEqual", &[(&abs_diff).into(), Input::I64(half)], &[])?;
                         let keep_4d =
                             ascope.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[0, 1])], &[])?;
-                        attn_bias = Some(match attn_bias {
+                        keep_mask = Some(match keep_mask {
                             None => keep_4d,
+                            Some(existing) => ascope.onnx("And", &[(&existing).into(), (&keep_4d).into()], &[])?,
+                        });
+                    }
+                    if let Some(keep) = keep_mask {
+                        attn_bias = Some(match attn_bias {
+                            None => keep,
                             Some(existing) => ascope.onnx(
                                 "Where",
                                 &[
-                                    (&keep_4d).into(),
+                                    (&keep).into(),
                                     (&existing).into(),
                                     Input::F32(f32::NEG_INFINITY),
                                 ],
@@ -978,6 +1150,61 @@ impl NonCausalEncoder {
                         }
                         Ok((x, "hidden_states".to_string(), *output_dim, false, None))
                     }
+                    EncoderHead::MaskedLanguageModel(head) => {
+                        let transformed = self.make_linear(&head.transform)?.forward(scope, x)?;
+                        let activated = head.activation.forward(scope, transformed)?;
+                        let normed = self.apply_norm(scope, &head.norm, activated)?;
+                        let logits = self.make_linear(&head.decoder)?.forward(scope, normed)?;
+                        Ok((
+                            logits,
+                            "logits".into(),
+                            head.vocab_size,
+                            false,
+                            Some(head.vocab_size),
+                        ))
+                    }
+                    EncoderHead::SequenceClassification(head) => {
+                        let first = scope.onnx(
+                            "Gather",
+                            &[(&x).into(), Input::I64(0)],
+                            &[("axis", Attribute::Int(1))],
+                        )?;
+                        let transformed =
+                            self.make_linear(&head.transform)?.forward(scope, first)?;
+                        let activated = match head.activation {
+                            ClassifierActivation::Relu => {
+                                Activation::Relu.forward(scope, transformed)?
+                            }
+                            ClassifierActivation::Tanh => {
+                                scope.onnx("Tanh", &[(&transformed).into()], &[])?
+                            }
+                            ClassifierActivation::GeluErf => {
+                                Activation::GeluErf.forward(scope, transformed)?
+                            }
+                        };
+                        let logits = self.make_linear(&head.output)?.forward(scope, activated)?;
+                        Ok((logits, "logits".into(), head.labels, false, None))
+                    }
+                    EncoderHead::TokenClassification { output, labels } => {
+                        let logits = self.make_linear(output)?.forward(scope, x)?;
+                        Ok((logits, "logits".into(), *labels, false, None))
+                    }
+                    EncoderHead::TokenScores(head) => {
+                        let transform = self.make_linear(&head.transform)?;
+                        let output = self.make_linear(&head.output)?;
+                        if output.output_width() != 1 {
+                            return Err(bad(format!(
+                                "token-score output {:?} must project to one score per token, got {} rows; restore the original scalar head",
+                                head.output.weight,
+                                output.output_width()
+                            )));
+                        }
+                        let x = transform.forward(scope, x)?;
+                        let x = head.activation.forward(scope, x)?;
+                        let logits = output.forward(scope, x)?;
+                        let scores = scope.onnx("Squeeze", &[(&logits).into(), Input::Ints(&[-1])], &[])?;
+                        Ok((scores, "logits".into(), 1, false, None))
+                    }
                     EncoderHead::MaskedDiffusionLm {
                         output,
                         output_vocab,
@@ -1019,6 +1246,15 @@ impl NonCausalEncoder {
         context_limit: Option<std::num::NonZeroUsize>,
         limits: Limits,
     ) -> Result<BuiltT5DecoderModel> {
+        self.build_t5_decoder_with_options(context_limit, limits, T5DecoderOptions::default())
+    }
+
+    pub fn build_t5_decoder_with_options(
+        &self,
+        context_limit: Option<std::num::NonZeroUsize>,
+        limits: Limits,
+        options: T5DecoderOptions,
+    ) -> Result<BuiltT5DecoderModel> {
         let dec = self
             .def
             .t5_decoder
@@ -1027,6 +1263,14 @@ impl NonCausalEncoder {
         if dec.layers.is_empty() {
             return Err(bad(
                 "T5 cross-attention decoder requires at least one layer",
+            ));
+        }
+        if !options
+            .logits_gain
+            .is_none_or(|gain| gain.is_finite() && gain > 0.)
+        {
+            return Err(bad(
+                "T5 logits gain must be finite and positive; restore the original output scaling",
             ));
         }
         let max_seq = context_limit.map_or(self.def.context, |l| self.def.context.min(l.get()));
@@ -1044,30 +1288,31 @@ impl NonCausalEncoder {
             DataType::Float32,
             vec![1usize.into(), enc_seq_sym, self.def.hidden.into()],
         )?;
+        let encoder_key_mask = if options.encoder_attention_mask {
+            let input = graph.input(
+                "encoder_attention_mask",
+                DataType::Int64,
+                vec![1usize.into(), enc_seq_sym],
+            )?;
+            Some(encoder_key_mask(&mut graph.ops(), &input)?)
+        } else {
+            None
+        };
 
+        let positive = |size, role| {
+            std::num::NonZeroUsize::new(size)
+                .ok_or_else(|| bad(format!("T5 decoder {role} must be positive")))
+        };
+        let cache_spec = KvSpec {
+            batch: 1.into(),
+            heads: positive(dec.kv_heads, "KV head count")?,
+            key_width: positive(dec.head_width, "head width")?,
+            value_width: positive(dec.head_width, "head width")?,
+            capacity: positive(max_seq, "context capacity")?,
+        };
         let mut past_kv = Vec::with_capacity(dec.layers.len());
         for i in 0..dec.layers.len() {
-            let pk = graph.input(
-                &format!("past_key_values.{i}.key"),
-                DataType::Float32,
-                vec![
-                    1usize.into(),
-                    dec.kv_heads.into(),
-                    past_seq_sym,
-                    dec.head_width.into(),
-                ],
-            )?;
-            let pv = graph.input(
-                &format!("past_key_values.{i}.value"),
-                DataType::Float32,
-                vec![
-                    1usize.into(),
-                    dec.kv_heads.into(),
-                    past_seq_sym,
-                    dec.head_width.into(),
-                ],
-            )?;
-            past_kv.push((pk, pv));
+            past_kv.push(graph.kv_input(&format!("t5.{i}.kv"), i, cache_spec, past_seq_sym)?);
         }
 
         // Dynamic past_len + dec_seq positions for causal T5 relative position bias.
@@ -1085,7 +1330,7 @@ impl NonCausalEncoder {
                 &[],
             )?;
             let dec_seq = op.onnx("Squeeze", &[(&dec_seq_1d).into(), Input::Ints(&[0])], &[])?;
-            let pk_shape = op.shape(&past_kv[0].0)?;
+            let pk_shape = op.shape(&past_kv[0].operands()[0])?;
             let past_len_1d = op.onnx(
                 "Slice",
                 &[
@@ -1132,14 +1377,27 @@ impl NonCausalEncoder {
             };
 
         for (i, layer) in dec.layers.iter().enumerate() {
-            let (next_x, pres_k, pres_v) =
+            let (next_x, present) =
                 graph
                     .ops()
                     .with_scope(format!("decoder/layers/{i}"), |lscope| {
                         // 1. Causal self-attention with T5 relative bias + KV cache
                         let sa_in = self.apply_norm(lscope, &layer.self_norm, x.clone())?;
-                        let (sa_out, pres_k, pres_v) = lscope.with_scope("self_attn", |s| {
+                        let (sa_out, present) = lscope.with_scope("self_attn", |s| {
                             let (q, k, v) = match &layer.self_qkv {
+                                QkvWeights::Grouped {
+                                    projection,
+                                    groups,
+                                    widths,
+                                } => {
+                                    let qkv = crate::nn::Projection3::grouped(
+                                        self.make_linear(projection)?,
+                                        *groups,
+                                        *widths,
+                                    )?
+                                    .forward(s, sa_in)?;
+                                    (qkv.query, qkv.key, qkv.value)
+                                }
                                 QkvWeights::Separate { query, key, value } => (
                                     self.make_linear(query)?.forward(s, sa_in.clone())?,
                                     self.make_linear(key)?.forward(s, sa_in.clone())?,
@@ -1210,16 +1468,8 @@ impl NonCausalEncoder {
                                 q = rotary.rotate(s, &q, &cos, &sin, dec.heads)?;
                                 k = rotary.rotate(s, &k, &cos, &sin, dec.kv_heads)?;
                             }
-                            let pres_k = s.onnx(
-                                "Concat",
-                                &[(&past_kv[i].0).into(), (&k).into()],
-                                &[("axis", Attribute::Int(2))],
-                            )?;
-                            let pres_v = s.onnx(
-                                "Concat",
-                                &[(&past_kv[i].1).into(), (&v).into()],
-                                &[("axis", Attribute::Int(2))],
-                            )?;
+                            let present = s.kv_append(&past_kv[i], &k, &v)?;
+                            let [pres_k, pres_v] = present.operands();
                             let qp =
                                 s.onnx("Unsqueeze", &[(&q_pos).into(), Input::Ints(&[1])], &[])?;
                             let kp =
@@ -1251,12 +1501,7 @@ impl NonCausalEncoder {
                             };
                             let ctx = s.onnx(
                                 "Attention",
-                                &[
-                                    (&q).into(),
-                                    (&pres_k).into(),
-                                    (&pres_v).into(),
-                                    (&mask).into(),
-                                ],
+                                &[(&q).into(), pres_k.into(), pres_v.into(), (&mask).into()],
                                 &[
                                     ("is_causal", Attribute::Int(0)),
                                     ("scale", Attribute::Float(dec.attention_scale)),
@@ -1270,7 +1515,7 @@ impl NonCausalEncoder {
                             let ctx =
                                 s.reshape_to(&ctx, &[1, -1, (dec.heads * dec.head_width) as i64])?;
                             let out = self.make_linear(&layer.self_o)?.forward(s, ctx)?;
-                            Ok((out, pres_k, pres_v))
+                            Ok((out, present))
                         })?;
                         let x1 = lscope.add(&x, &sa_out)?;
 
@@ -1295,13 +1540,12 @@ impl NonCausalEncoder {
                                 k = RmsNorm::new(self.param(kn)?, dec.epsilon, DataType::Float32)?
                                     .forward(s, k)?;
                             }
-                            let ctx = s.onnx(
-                                "Attention",
-                                &[(&q).into(), (&k).into(), (&v).into()],
-                                &[
-                                    ("is_causal", Attribute::Int(0)),
-                                    ("scale", Attribute::Float(dec.attention_scale)),
-                                ],
+                            let bank = s.read_only_kv(&k, &v)?;
+                            let ctx = s.kv_cross_attention_scaled(
+                                &q,
+                                &bank,
+                                dec.attention_scale,
+                                encoder_key_mask.as_ref(),
                             )?;
                             let ctx = s.onnx(
                                 "Transpose",
@@ -1320,25 +1564,31 @@ impl NonCausalEncoder {
                             self.apply_ffn(fscope, &layer.ffn, ffn_in)
                         })?;
                         let next_x = lscope.add(&x2, &ffn_out)?;
-                        Ok((next_x, pres_k, pres_v))
+                        Ok((next_x, present))
                     })?;
             x = next_x;
-            present_kv.push((pres_k, pres_v));
+            present_kv.push(present);
         }
 
         let logits = graph.ops().with_scope("decoder/head", |scope| {
             let normed = self.apply_norm(scope, &dec.output_norm, x)?;
+            let normed = match options.logits_gain {
+                Some(gain) if gain != 1. => {
+                    scope.onnx("Mul", &[(&normed).into(), Input::F32(gain)], &[])?
+                }
+                _ => normed,
+            };
             self.make_linear(&dec.output)?.forward(scope, normed)
         })?;
         graph.output("logits", &logits)?;
-        for (i, (pk, pv)) in present_kv.iter().enumerate() {
-            graph.output(&format!("present.{i}.key"), pk)?;
-            graph.output(&format!("present.{i}.value"), pv)?;
+        for (past, present) in past_kv.iter().zip(&present_kv) {
+            graph.kv_output(past, present)?;
         }
-        let built_graph = graph.finish()?;
+        let (built_graph, state_groups) = graph.finish_component()?.into_parts();
         let source_bindings: Vec<TensorBinding> = self.def.tensors.values().cloned().collect();
         Ok(BuiltT5DecoderModel {
             graph: built_graph,
+            state_groups,
             source_bindings,
             input_vocab: self.def.input_vocab,
             output_vocab: dec.output_vocab,
@@ -1346,6 +1596,11 @@ impl NonCausalEncoder {
             decoder_start_token_id: dec.decoder_start_token_id,
         })
     }
+}
+
+fn encoder_key_mask(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
+    let keep = op.cast(mask, DataType::Bool)?;
+    op.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[1, 2])], &[])
 }
 
 /// Compute symmetric bidirectional ALiBi bias `[1, heads, seq, seq]` = `-slope_h * |i - j|`.

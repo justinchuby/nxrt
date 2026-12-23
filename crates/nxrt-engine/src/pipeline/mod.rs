@@ -137,6 +137,8 @@ const GENERATION_COMMITTED: u8 = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenerationBoundary {
     BeforeImageProjection,
+    BeforeAudioProjection,
+    AfterAudioProjection,
     BeforeWorkflowNode,
     AfterDecoderForward,
     AfterLoopSetup,
@@ -154,6 +156,8 @@ impl std::fmt::Display for GenerationBoundary {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::BeforeImageProjection => "before image projection",
+            Self::BeforeAudioProjection => "before audio projection",
+            Self::AfterAudioProjection => "after audio projection",
             Self::BeforeWorkflowNode => "before workflow node execution",
             Self::AfterDecoderForward => "after decoder forward execution",
             Self::AfterLoopSetup => "after loop setup",
@@ -631,11 +635,10 @@ impl From<GenerateRequest> for PipelineGenerateRequest {
 
 /// Engine for packages expressed exclusively with `pipeline.workflow`.
 ///
-/// The three fields below are the state split of
-/// `docs/architecture/SESSION_CONCURRENCY.md` §3, one field per category: the
+/// The three fields below are the session state split, one field per category: the
 /// frozen plan that could be shared by every worker, the backend handles that
 /// belong to exactly one, and the mutable state that one worker accumulates
-/// while executing them. Per-pass state (§3.3) is not a field at all — it is
+/// while executing them. Per-pass state is not a field at all — it is
 /// [`runtime_state::WorkflowPass`], created when a pass starts and dropped when
 /// it ends.
 ///
@@ -644,15 +647,15 @@ impl From<GenerateRequest> for PipelineGenerateRequest {
 /// that the thread affinity is now a property of the types rather than of the
 /// comments.
 pub(crate) struct WorkflowRuntime {
-    /// §3.1 — immutable after load, and shareable because of it.
+    /// Immutable after load, and shareable because of it.
     plan: Arc<runtime_state::WorkflowPlan>,
-    /// §3.2 storage under §3.3 access: everything this worker mutates.
+    /// Worker-owned storage with single-worker access: everything this worker mutates.
     ///
     /// Declared before [`Self::backend`] so the values, bindings and allocators
     /// derived from a session are released before the session itself even if
     /// the explicit `Drop` below were ever removed.
     worker: runtime_state::WorkerRuntimeState,
-    /// §3.2 — execution resources owned by this worker.
+    /// Execution resources owned by this worker.
     backend: runtime_state::WorkerBackend,
 }
 
@@ -1866,7 +1869,7 @@ impl WorkflowRuntime {
         )
     }
 
-    /// The immutable plan this runtime executes (§3.1).
+    /// The immutable plan this runtime executes.
     ///
     /// Handed out behind an `Arc` because that is what it is: frozen at load and
     /// therefore shareable. Nothing yet shares it — there is one worker — but a
@@ -1877,7 +1880,7 @@ impl WorkflowRuntime {
         &self.plan
     }
 
-    /// Open one execution pass over this worker's state (§3.3).
+    /// Open one execution pass over this worker's state.
     ///
     pub(crate) fn begin_pass(&self, max_iterations_only: bool) -> runtime_state::WorkflowPass {
         self.worker.begin_pass(max_iterations_only)
@@ -3212,8 +3215,8 @@ mod iteration_runtime_tests {
     }
 }
 
-/// The state split of `docs/architecture/SESSION_CONCURRENCY.md` §3, held to by
-/// the compiler where it can be and by a test where it cannot.
+/// The session state split, held to by the compiler where it can be and by a
+/// test where it cannot.
 ///
 /// These are `W = 1` contracts. None of them claims the runtime is concurrent;
 /// they claim that the state a second worker would have to own is separated
@@ -3224,11 +3227,11 @@ mod state_split_contracts {
     use super::runtime_state::{WorkflowPlan, assert_impl_all, assert_not_impl_all};
     use super::*;
 
-    // §3.1: the plan is shareable because it is frozen. If a mutable cell is
+    // The plan is shareable because it is frozen. If a mutable cell is
     // ever added to `WorkflowPlan`, this stops compiling — which is the point.
     assert_impl_all!(Arc<WorkflowPlan>: Send, Sync);
 
-    // §3.2/§3.3: the runtime that owns backend handles and worker state is not
+    // The runtime that owns backend handles and worker state is not
     // shareable and not sendable. `Engine`'s hand-written `unsafe impl Send`
     // (`engine/model.rs`) still moves the whole engine onto the driver thread
     // exactly once, as it did before this split; what these assert is that the
@@ -3242,7 +3245,7 @@ mod state_split_contracts {
     /// The static assertions above are the real contract. This is what makes
     /// the first half of it *useful* rather than merely true: an `Arc` of the
     /// plan really does cross a thread boundary and answer the same question on
-    /// the other side, which is what §3.1's "shared by every worker behind
+    /// the other side, which is what "shared by every worker behind
     /// `Arc`" will mean when there is more than one worker.
     #[test]
     fn the_immutable_plan_can_be_read_from_another_thread() -> anyhow::Result<()> {
@@ -3314,7 +3317,7 @@ mod state_split_contracts {
     /// One pass at a time per session, still refused by name.
     ///
     /// The lease set moved into worker state. It is the inner-layer invariant
-    /// of §4.2 and stays exactly as reachable as it was — this asserts the
+    /// of session leasing and stays exactly as reachable as it was — this asserts the
     /// refusal still comes back typed after the move.
     #[test]
     fn the_workers_session_lease_still_refuses_a_second_holder() -> anyhow::Result<()> {

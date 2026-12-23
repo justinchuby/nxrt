@@ -75,10 +75,11 @@ impl ExecutionProvider for AneExecutionProvider {
         )))
     }
     fn admits_whole_partition(&self, g: &Graph) -> bool {
-        lower::plan(g, false).is_ok() && probe().is_ok()
+        current_opset(g).is_ok_and(|g| lower::plan(&g, false).is_ok()) && probe().is_ok()
     }
     fn compile_claimed_partition(&self, g: &Graph) -> Result<Option<Box<dyn Kernel>>> {
         probe()?;
+        let g = &*current_opset(g)?;
         let plan = lower::plan(g, true)?;
         Ok(Some(Box::new(compile(g, &plan, DataType::Float16)?)))
     }
@@ -105,12 +106,21 @@ impl AneExecutionProvider {
     /// leading batch to one and validates that contract on every invocation.
     pub fn compile_fp32_with_fp16_compute(&self, g: &Graph) -> Result<Box<dyn Kernel>> {
         probe()?;
+        let g = &*current_opset(g)?;
         Ok(Box::new(compile(
             g,
             &specialize::plan(g)?,
             DataType::Float32,
         )?))
     }
+}
+
+/// Lowering implements only the current standard ONNX revision, so each
+/// partition is converted privately before it is planned.
+fn current_opset(g: &Graph) -> Result<std::borrow::Cow<'_, Graph>> {
+    nxrt_ep_ops::optimize::current_opset(g, "ane")
+        .map(nxrt_ep_ops::optimize::CurrentOpset::into_graph)
+        .map_err(|e| error(e.to_string()))
 }
 
 fn compile(g: &Graph, plan: &lower::Plan, dtype: DataType) -> Result<Partition> {

@@ -968,10 +968,7 @@ fn f16_flash_tile_prefill_and_split_kv_decode_match_sdpa_f32_and_isolate_nonfini
     // `splits = 2` (independent of runner core count), covering a max jump
     // across the BK=64 key boundary and non-finite V fallback on a masked key.
     #[cfg(target_arch = "x86_64")]
-    if crate::dtype::f16c::available()
-        && std::arch::is_x86_feature_detected!("fma")
-        && std::arch::is_x86_feature_detected!("avx512f")
-    {
+    if crate::isa::avx512_f16c() {
         let (batch, heads, kv_heads, q_seq, kv_seq, dim) = (1, 8, 2, 1, 200, 128);
         let q = vec![0.5f32; batch * heads * q_seq * dim];
         // Keys 0..64 have small negative values; keys 64..200 have positive
@@ -1070,10 +1067,7 @@ fn f16_flash_tile_prefill_and_split_kv_decode_match_sdpa_f32_and_isolate_nonfini
     // 6) NaN-score row consistency in GQA outer-product prefill: toggling a
     // non-finite V outside row 0's bounds must not change row 0's output.
     #[cfg(target_arch = "x86_64")]
-    if crate::dtype::f16c::available()
-        && std::arch::is_x86_feature_detected!("fma")
-        && std::arch::is_x86_feature_detected!("avx512f")
-    {
+    if crate::isa::avx512_f16c() {
         let (batch, heads, kv_heads, q_seq, kv_seq, dim) = (1, 8, 2, 8, 64, 128);
         let mut q = vec![0.1f32; batch * heads * q_seq * dim];
         // Make query 0 of head 0 produce NaN logits.

@@ -337,8 +337,28 @@ impl PluginLibrary {
     pub unsafe fn open_native(spec: &NativePluginSpec) -> Result<Self> {
         // SAFETY: the caller chooses and trusts the native image. Only the
         // unsafe spec constructors can select the Device contracts below.
-        let mut library =
-            unsafe { Self::open(spec.library()) }?.with_session_config(spec.options.clone());
+        unsafe { Self::open(spec.library()) }?.into_native_profile(spec)
+    }
+
+    /// Apply a Native profile to this exact loaded image, without reopening
+    /// the path. The specification must identify the same trusted path.
+    pub fn into_native_profile(self, spec: &NativePluginSpec) -> Result<Self> {
+        if self.path != spec.library {
+            return Err(EpError::EpLoadFailed {
+                path: self.path,
+                reason: format!(
+                    "the loaded image does not match the Native profile's path '{}'; configure the profile for the exact opened plugin",
+                    spec.library.display(),
+                ),
+            });
+        }
+        let library = Self {
+            session_options: spec.options.clone(),
+            execution: super::PluginExecution::Host,
+            device_candidate: None,
+            governed_device: None,
+            ..self
+        };
         if spec.require_configured_factory
             && library
                 .image
@@ -354,7 +374,6 @@ impl PluginLibrary {
                 ),
             });
         }
-        library.native_compile_only = spec.require_configured_factory;
         let (library, factory) = match spec.profile() {
             NativePluginProfile::Host(_) => return Ok(library),
             NativePluginProfile::StagedDevice(factory) => {
@@ -381,6 +400,51 @@ impl PluginLibrary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_governed_symbolic_spec_requires_configured_factory() {
+        use nxrt_memory_api::DeviceKey;
+        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+        use std::sync::Arc;
+
+        let path = std::env::current_exe().unwrap();
+        let key = "nxrt.pre_factory.cuda.fixed_pair_replay";
+        let options = PluginSessionOptions::new([(key.into(), "1".into())]).unwrap();
+        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::device(0),
+            64 << 20,
+            0,
+            0,
+        )));
+        let memory = GovernedDeviceMemory::new(0, governor).unwrap();
+        // SAFETY: this test validates the declaration only and never opens
+        // the executable as a plugin.
+        let spec = unsafe {
+            StrictDevicePluginSpec::new_configured(
+                path,
+                None,
+                "cuda_ep",
+                DeviceType::Cuda,
+                options,
+                memory,
+                PluginDeviceGeometry::Symbolic,
+            )
+        }
+        .unwrap();
+        assert!(spec.spec().require_configured_factory);
+        assert!(matches!(
+            spec.spec().profile(),
+            NativePluginProfile::StrictDevice {
+                factory: PluginDeviceFactory::Governed(_),
+                geometry: PluginDeviceGeometry::Symbolic,
+            }
+        ));
+        assert_eq!(
+            spec.spec().options().pre_factory_iter().collect::<Vec<_>>(),
+            [("cuda.fixed_pair_replay", "1")]
+        );
+        assert_eq!(spec.spec().options().get(key), None);
+    }
 
     #[test]
     fn malformed_registration_is_rejected_without_opening_the_image() {

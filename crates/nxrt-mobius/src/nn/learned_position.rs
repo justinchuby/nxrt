@@ -8,23 +8,36 @@ use nxrt_ir::{Attribute, DataType};
 pub struct LearnedAbsolutePosition {
     table: Parameter,
     rows: i64,
+    offset: i64,
 }
 impl LearnedAbsolutePosition {
     pub fn new(table: Parameter) -> Result<Self> {
+        Self::with_index_offset(table, 0)
+    }
+
+    pub(crate) fn with_index_offset(table: Parameter, offset: usize) -> Result<Self> {
         table.validate_geometry()?;
         let shape = &table.binding().logical_shape;
         if shape.len() != 2 || shape.contains(&0) {
             return Err(MobiusError::InvalidArgument("learned position table requires original positive [source_context,hidden] geometry; retain all source rows".into()));
         }
         let rows = i64::try_from(shape[0]).map_err(|_| MobiusError::InvalidArgument("learned position table row count exceeds int64; provide a representable source table".into()))?;
-        Ok(Self { table, rows })
+        let offset = i64::try_from(offset).ok().filter(|&n| n < rows)
+            .ok_or_else(|| MobiusError::InvalidArgument(format!(
+                "learned position index offset {offset} must leave at least one usable row in the {rows}-row table; restore the original positional layout"
+            )))?;
+        Ok(Self {
+            table,
+            rows,
+            offset,
+        })
     }
     pub(crate) fn validate_ids(&self, op: &OpBuilder<'_>, ids: &Value) -> Result<()> {
         if !op
             .type_info(ids)?
             .is_some_and(|t| t.dtype == DataType::Int64 && t.rank() == 2)
         {
-            return Err(MobiusError::InvalidArgument("learned position IDs require known Int64 [batch,tokens]; supply source-table indices, independently of chronological cache positions".into()));
+            return Err(MobiusError::InvalidArgument("learned position IDs require known Int64 [batch,tokens]; supply logical positions, independently of chronological cache positions".into()));
         }
         Ok(())
     }
@@ -34,19 +47,34 @@ impl Module for LearnedAbsolutePosition {
     type Outputs = Value;
     fn forward(&self, op: &mut OpBuilder<'_>, ids: Value) -> Result<Value> {
         self.validate_ids(op, &ids)?;
-        // Gather permits Python-style negative indexing. Learned positions do
-        // not: map every negative index to the positive OOB sentinel rows,
-        // so ordinary Gather reports an invalid index rather than wrapping.
+        // Bound before adding the offset so even INT64_MAX maps to Gather's
+        // positive out-of-bounds sentinel instead of overflowing.
+        let logical_rows = self.rows - self.offset;
+        let bounded = if self.offset == 0 {
+            ids.clone()
+        } else {
+            op.onnx("Min", &[Input::Value(&ids), Input::I64(logical_rows)], &[])?
+        };
+        // Gather permits negative indices; logical positions do not.
         let negative = op.onnx("Less", &[Input::Value(&ids), Input::I64(0)], &[])?;
         let checked = op.onnx(
             "Where",
             &[
                 Input::Value(&negative),
-                Input::I64(self.rows),
-                Input::Value(&ids),
+                Input::I64(logical_rows),
+                Input::Value(&bounded),
             ],
             &[],
         )?;
+        let checked = if self.offset == 0 {
+            checked
+        } else {
+            op.onnx(
+                "Add",
+                &[Input::Value(&checked), Input::I64(self.offset)],
+                &[],
+            )?
+        };
         let table = super::read_parameter(op, &self.table, DataType::Float32)?;
         op.onnx(
             "Gather",

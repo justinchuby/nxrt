@@ -3,7 +3,7 @@
 //! Each test builds a synthetic `ModelProto`, loads it through the full loader
 //! pipeline into an IR `Graph`, re-encodes that graph with the encoder, decodes
 //! the produced bytes again, and asserts structural + byte-exact equality. This
-//! is the inverse of `graph_builder`/`weights` and the foundation of the §55.4
+//! is the inverse of `graph_builder`/`weights` and the foundation of the EPContext
 //! EPContext dump path.
 
 use std::collections::HashMap;

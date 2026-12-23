@@ -38,7 +38,10 @@ extern "C" {
 #define NXRT_EP_EXT_CAP_DEVICE_GRAPH_V1 (1ULL << 10)
 #define NXRT_EP_EXT_CAP_CREATE_CONFIGURED_FACTORY_V1 (1ULL << 11)
 #define NXRT_EP_EXT_CAP_DEVICE_RUNTIME_V1 (1ULL << 12)
-#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 13) - 1ULL)
+#define NXRT_EP_EXT_CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1 (1ULL << 13)
+#define NXRT_EP_EXT_CAP_INDEPENDENT_COMPUTE_INFOS_V1 (1ULL << 14)
+#define NXRT_EP_EXT_CAP_PROBE_DEVICE_MEMORY_V1 (1ULL << 15)
+#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 16) - 1ULL)
 
 struct OrtApiBase;
 struct OrtEpFactory;
@@ -82,7 +85,18 @@ typedef struct NxrtDeviceGraphApiV1 {
   struct OrtStatus *(*has_graph)(struct OrtEpFactory *factory, uint64_t owner,
                                  uint32_t slot, uint64_t generation,
                                  uint8_t *has_out);
+  /* Optional complete tail. Retain the factory until releasing the handle. */
+  struct OrtStatus *(*retain_executable)(struct OrtEpFactory *factory,
+                                        uint64_t owner, uint32_t slot,
+                                        uint64_t generation, void **executable_out);
+  size_t (*executable_segment_count)(const void *executable);
+  struct OrtStatus *(*replay_executable_segment)(const void *executable,
+                                                 size_t segment_index);
+  void (*release_executable)(void *executable);
 } NxrtDeviceGraphApiV1;
+
+#define NXRT_DEVICE_GRAPH_API_V1_BASE_SIZE \
+  ((uint32_t)offsetof(NxrtDeviceGraphApiV1, retain_executable))
 
 typedef struct NxrtDeviceRuntimeApiV1 {
   uint32_t struct_size;
@@ -116,6 +130,11 @@ typedef struct NxrtDeviceRuntimeApiV1 {
       struct OrtEpFactory *factory, uint64_t budget_bytes,
       uint64_t *previous_out, uint8_t *has_previous_out);
 } NxrtDeviceRuntimeApiV1;
+
+typedef struct NxrtDeviceMemoryInfo {
+  uint64_t free_bytes;
+  uint64_t total_bytes;
+} NxrtDeviceMemoryInfo;
 
 typedef struct NxrtEpExtensionsV1 {
   uint32_t struct_size;
@@ -182,6 +201,31 @@ typedef struct NxrtEpExtensionsV1 {
 
   /* CAP_DEVICE_RUNTIME_V1: factory-scoped device allocation/transfer/sync table. */
   int32_t (*query_device_runtime_api)(NxrtDeviceRuntimeApiV1 *out);
+
+  /* Keeps the new callback outside the previous struct's trailing padding. */
+  uint32_t reserved_configured_model_function;
+
+  /* Standard strict-symbolic configured factory only. Borrows an encoded
+   * FunctionProto and the canonical pre-factory pairs for this call. Zero
+   * declines without falling back to retain_model_function. */
+  uint8_t (*retain_configured_model_function)(const uint8_t *function,
+                                               size_t function_len,
+                                               uint64_t opset,
+                                               const char *const *keys,
+                                               const char *const *values,
+                                               size_t count);
+  uint32_t reserved_independent_compute_infos;
+
+  /* Return 1 only if all governed Device registrations in this image preserve
+   * independent ComputeInfo batches on one EP across later GetCapability,
+   * Compile and release calls, including failures. */
+  uint8_t (*independent_compute_infos)(void);
+  uint32_t reserved_probe_device_memory;
+
+  /* Query physical memory without creating an EP or allocating Device
+   * memory. Return 0 after writing out, or nonzero with a diagnostic. */
+  int32_t (*probe_device_memory)(uint32_t ordinal, NxrtDeviceMemoryInfo *out,
+                                  char *error, size_t error_capacity);
 } NxrtEpExtensionsV1;
 
 /* Populate *out and return 0 on success, or non-zero with a NUL-terminated

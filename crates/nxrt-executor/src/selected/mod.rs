@@ -10,7 +10,7 @@
 //! callers. The fixed Host graph compiler uses this same executor and supplies
 //! its own selected recursive build.
 //!
-//! ## Symbolic → concrete shape resolution (§3.2, §11)
+//! ## Symbolic → concrete shape resolution
 //!
 //! Real models carry *symbolic* input dims (e.g. `batch`, `max_seq_len`): the
 //! loader produces a [`Shape`] whose dims are a mix of [`Dim::Static`] and
@@ -825,7 +825,10 @@ impl Executor {
                     "resetting an owned device graph",
                     || self.ep.reset_owned_device_graph(token),
                 ) {
-                    Ok(_) => cap.device_graph_token = None,
+                    Ok(_) => {
+                        cap.device_graph_token = None;
+                        cap.device_graph_executable = None;
+                    }
                     Err(error) => {
                         graphs_reset = false;
                         safe_to_release = false;
@@ -982,6 +985,7 @@ use kernel_cache::*;
 pub(crate) use kernel_cache::{PREBIND_FALLBACK_TEST_HITS, PREBIND_FAST_PATH_TEST_HITS};
 mod dynamic_shapes;
 mod geometry;
+pub(crate) use dynamic_shapes::bind_shape_symbols;
 use dynamic_shapes::*;
 use geometry::*;
 mod workspace_reuse;

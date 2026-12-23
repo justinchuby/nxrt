@@ -8,7 +8,6 @@ nxrt-ir
 nxrt-cost-model
 onnx-model-package
 nxrt-shape-inference
-nxrt-cpuinfo
 nxrt-memory-api
 nxrt-loader
 onnx-std
@@ -51,9 +50,11 @@ nxrt-qnn-sys
 nxrt-executor
 nxrt-session
 nxrt-ep-qnn
-onnx-torch-importer
 nxrt-capi
 nxrt-mobius
+onnx-gguf-importer
+onnx-transformers-importer
+onnx-torch-importer
 nxrt-decode
 nxrt-ort
 nxrt-engine

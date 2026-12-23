@@ -73,6 +73,12 @@ impl InvocationGraph {
         self.replay.is_some()
     }
 
+    pub(crate) fn matches_submission(&self, binding: ReplaySubmission) -> bool {
+        self.replay
+            .as_ref()
+            .is_some_and(|replay| replay.binding == binding)
+    }
+
     fn new(
         kernel: &Arc<HipKernel>,
         graph_api: GraphApi,
@@ -378,6 +384,11 @@ pub(crate) enum CopyKind {
     DeviceToDevice = 3,
 }
 
+pub(crate) enum CopyFailure {
+    Settled(EpError),
+    CompletionUnknown(EpError),
+}
+
 struct HipApi {
     library: Library,
     get_device_count: unsafe extern "C" fn(*mut c_int) -> c_int,
@@ -433,6 +444,27 @@ impl HipApi {
         }
     }
 
+    fn visible_ordinal(&self, ordinal: u32) -> Result<c_int> {
+        let ordinal = c_int::try_from(ordinal).map_err(|_| {
+            EpError::KernelFailed(format!(
+                "AMD GPU ordinal {ordinal} exceeds the HIP ordinal range; select a visible GPU"
+            ))
+        })?;
+        let mut count = 0;
+        // SAFETY: The output pointer is writable, and the library remains loaded.
+        self.check(
+            unsafe { (self.get_device_count)(&mut count) },
+            "hipGetDeviceCount",
+            ordinal,
+        )?;
+        if ordinal >= count {
+            return Err(EpError::KernelFailed(format!(
+                "AMD GPU ordinal {ordinal} is unavailable ({count} visible); select a visible ROCm GPU"
+            )));
+        }
+        Ok(ordinal)
+    }
+
     fn check(&self, status: c_int, operation: &str, ordinal: c_int) -> Result<()> {
         if status == 0 {
             return Ok(());
@@ -464,6 +496,29 @@ impl HipApi {
             _thread: PhantomData,
         })
     }
+}
+
+pub(crate) fn probe_device_memory(
+    path: &Path,
+    ordinal: u32,
+) -> Result<nxrt_ep_api::abi::extensions::DeviceMemoryInfo> {
+    let api = HipApi::load(path)?;
+    let ordinal = api.visible_ordinal(ordinal)?;
+    // SAFETY: hipMemGetInfo takes two writable size_t outputs. Keep the
+    // runtime loaded and select the owning device on this thread.
+    let query: unsafe extern "C" fn(*mut usize, *mut usize) -> c_int =
+        unsafe { symbol(&api.library, c"hipMemGetInfo")? };
+    let _guard = api.select(ordinal)?;
+    let (mut free, mut total) = (0, 0);
+    api.check(
+        unsafe { query(&mut free, &mut total) },
+        "hipMemGetInfo",
+        ordinal,
+    )?;
+    Ok(nxrt_ep_api::abi::extensions::DeviceMemoryInfo {
+        free_bytes: free as u64,
+        total_bytes: total as u64,
+    })
 }
 
 pub(crate) struct DeviceGuard<'a> {
@@ -501,24 +556,8 @@ unsafe impl Sync for HipDevice {}
 
 impl HipDevice {
     pub(crate) fn load(path: &Path, ordinal: u32) -> Result<Arc<Self>> {
-        let ordinal = c_int::try_from(ordinal).map_err(|_| {
-            EpError::KernelFailed(format!(
-                "AMD GPU ordinal {ordinal} exceeds the HIP ordinal range; select a visible GPU"
-            ))
-        })?;
         let api = HipApi::load(path)?;
-        let mut count = 0;
-        // SAFETY: The output pointer is writable, and the library remains loaded.
-        api.check(
-            unsafe { (api.get_device_count)(&mut count) },
-            "hipGetDeviceCount",
-            ordinal,
-        )?;
-        if ordinal >= count {
-            return Err(EpError::KernelFailed(format!(
-                "AMD GPU ordinal {ordinal} is unavailable ({count} visible); select a visible ROCm GPU"
-            )));
-        }
+        let ordinal = api.visible_ordinal(ordinal)?;
         let mut stream = ptr::null_mut();
         {
             let _guard = api.select(ordinal)?;
@@ -602,14 +641,58 @@ impl HipDevice {
         bytes: usize,
         kind: CopyKind,
     ) -> Result<()> {
+        // SAFETY: this wrapper has the same buffer requirements.
+        unsafe { self.copy_with_completion(src, dst, bytes, kind) }
+            .map_err(|failure| match failure {
+                CopyFailure::Settled(error) | CopyFailure::CompletionUnknown(error) => error,
+            })
+    }
+
+    /// Same ranges as `copy`. On unknown completion, both backing owners must
+    /// remain live because HIP may still be accessing them.
+    pub(crate) unsafe fn copy_with_completion(
+        &self,
+        src: *const c_void,
+        dst: Handle,
+        bytes: usize,
+        kind: CopyKind,
+    ) -> std::result::Result<(), CopyFailure> {
+        if bytes == 0 {
+            return Ok(());
+        }
+
+        let _guard = self.select().map_err(CopyFailure::Settled)?;
+        let status = unsafe { (self.api.memcpy_async)(dst, src, bytes, kind, self.stream()) };
+        let enqueue = self.api.check(status, "hipMemcpyAsync", self.ordinal);
+        match self.synchronize_selected() {
+            Ok(()) => enqueue.map_err(CopyFailure::Settled),
+            Err(error) => Err(CopyFailure::CompletionUnknown(match enqueue {
+                Ok(()) => error,
+                Err(enqueue) => {
+                    EpError::KernelFailed(format!("{enqueue}; completion unconfirmed: {error}"))
+                }
+            })),
+        }
+    }
+
+    /// The ranges must be live, disjoint Device buffers on this HIP stream
+    /// until the caller establishes completion, even if enqueue fails.
+    pub(crate) unsafe fn enqueue_device_copy(
+        &self,
+        src: *const c_void,
+        dst: Handle,
+        bytes: usize,
+    ) -> Result<()> {
         if bytes == 0 {
             return Ok(());
         }
         let _guard = self.select()?;
-        let status = unsafe { (self.api.memcpy_async)(dst, src, bytes, kind, self.stream()) };
-        let enqueue = self.api.check(status, "hipMemcpyAsync", self.ordinal);
-        let completion = self.synchronize_selected();
-        enqueue.and(completion)
+        // SAFETY: the caller keeps the checked device ranges live until completion.
+        let status = unsafe {
+            (self.api.memcpy_async)(dst, src, bytes, CopyKind::DeviceToDevice, self.stream())
+        };
+        self.api
+            .check(status, "HIP region device-to-device copy", self.ordinal)
     }
 
     pub(crate) fn synchronize_selected(&self) -> Result<()> {

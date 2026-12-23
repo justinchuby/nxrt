@@ -4,7 +4,7 @@
 //! merged Slice-6/7A producer (`kernels::expert_route_telemetry`, PR #1922,
 //! `e1ec495ee`) and the merged Slice-4/5 coarse-boundary residency lifecycle
 //! (`granule_transition` + `coarse_residency`, PR #1854). The Slice-6 design
-//! §8 names it exactly:
+//! names it exactly:
 //!
 //! > expose a boundary-time consumer that produces a per-expert desired-set,
 //! > and feed that set to the **existing** Slice 4/5 coarse-boundary plan

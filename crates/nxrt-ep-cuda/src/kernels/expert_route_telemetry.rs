@@ -2,16 +2,15 @@
 //! `BlockQuantizedMoE` (issue #1810, **Slice 7A — producer only**).
 //!
 //! This is the single, non-divergent contract fused into both route kernels.
-//! It implements only the **PRODUCE** side of the approved Slice-6 design
-//! (`docs/memory/EXPERT_ROUTE_TELEMETRY_SLICE6_DESIGN.md`): a fixed-capacity,
-//! GPU-resident **route bitmap** (representation A, §2.1) plus the 6-word
-//! identity/epoch **header** (§2.3). It is **default-disabled and inert**:
+//! It implements only the **PRODUCE** side of the approved Slice-6 design: a
+//! fixed-capacity, GPU-resident **route bitmap** (representation A) plus
+//! the 6-word identity/epoch **header**. It is **default-disabled and inert**:
 //! unless a kernel is explicitly armed, the route kernels receive null
 //! telemetry pointers and do byte-for-byte identical work.
 //!
 //! ## Coarse-boundary window contract (Cycle-22 revision)
 //!
-//! The design (§2.3, §3) is a **coarse-safe-boundary** contract, not a per-call
+//! The design is a **coarse-safe-boundary** contract, not a per-call
 //! one: the epoch is "bumped by the producer **at each safe boundary**" and the
 //! record is consumed "at a boundary, **not per replay**". The **producer**
 //! (this module) therefore never resets or advances the epoch on the
@@ -49,13 +48,13 @@
 //!   after the selected expert ids are finalized, an explicit host-ordered
 //!   coarse-boundary reset, a persistent stable-VA device buffer allocated once
 //!   at arm time through the existing runtime allocator, and a CPU oracle +
-//!   boundary validator (§3) used only by tests.
+//!   boundary validator used only by tests.
 //! * **Not here (future CONSUME work):** the bounded deduplicated route/miss
-//!   *queue* (representation B, §2.2) is intentionally **omitted** — it is only
+//!   *queue* (representation B) is intentionally **omitted** — it is only
 //!   needed by the boundary consumer, which is out of scope for a producer-only
 //!   slice. No policy, hot-set, residency plan, mapping, boundary *policy* call
 //!   site, or VMM action is implemented. The coarse-boundary consumer decision
-//!   (§3) and the flat `layer*num_experts + expert` keying (§2) remain future
+//!   and the flat `layer*num_experts + expert` keying remain future
 //!   work; `reset_boundary`/`consume_and_validate` ship here only as the tested,
 //!   crate-internal producer-side seam a future consumer will drive.
 
@@ -67,14 +66,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use crate::runtime::{CudaRuntime, NativeDeviceAllocation};
 
 // ---------------------------------------------------------------------------
-// Header layout (design §2.3). Six u32 words, device-resident, one per armed
+// Header layout. Six u32 words, device-resident, one per armed
 // kernel. The approved Slice-6 harness uses this exact layout; the production
 // design widens `epoch`/`request` to u64 in the eventual 32-byte header — that
 // widening is a forward-compatible CONSUME-side change and is out of scope
 // here, so the producer stamps u32 identity matching the proven probe.
 // ---------------------------------------------------------------------------
 
-/// Word index of the epoch/generation stamp (design §2.3).
+/// Word index of the epoch/generation stamp.
 pub const H_EPOCH: usize = 0;
 /// Word index of the owning request identity.
 pub const H_REQUEST: usize = 1;
@@ -94,7 +93,7 @@ pub const HEADER_BYTES: usize = HEADER_LEN * 4;
 
 /// Number of 32-bit bitmap words needed for `num_experts` experts. The bitmap
 /// capacity is `num_experts` bits by construction, so a valid route can never
-/// overflow it (design §2.1).
+/// overflow it.
 pub fn words_for(num_experts: usize) -> usize {
     num_experts.div_ceil(32)
 }
@@ -140,7 +139,7 @@ fn split_payload(mut payload: Vec<u32>) -> ([u32; HEADER_LEN], Vec<u32>) {
 /// kernels so `qmoe_route`/`bqmoe_route` can call `route_telemetry_mark_row`
 /// after the selected expert ids are finalized.
 ///
-/// Contract (design §2.1/§2.3):
+/// Contract:
 /// * `atomicOr` sets bit `e` of the bitmap for each routed expert `e`. `atomicOr`
 ///   is commutative and associative, so the resulting *set* is independent of
 ///   thread/route order and needs no ordering fence — the record is a set, not a
@@ -212,7 +211,7 @@ __device__ __forceinline__ void route_telemetry_mark_row(
 "#;
 
 // ---------------------------------------------------------------------------
-// Configuration and typed rejection (design §3 / requirement: fail-closed,
+// Configuration and typed rejection (requirement: fail-closed,
 // never fail ordinary inference because optional telemetry cannot be armed).
 // ---------------------------------------------------------------------------
 
@@ -402,7 +401,7 @@ impl ArmedTelemetry {
     }
 
     /// Advance to the next accumulation window at an explicit coarse safe
-    /// boundary (design §2.3/§3): bump the epoch, re-stamp identity, and zero the
+    /// boundary: bump the epoch, re-stamp identity, and zero the
     /// bitmap/counters so the next window starts empty with no stale carryover.
     ///
     /// This is the **only** place the window advances — nothing on the
@@ -563,7 +562,7 @@ impl ArmedTelemetry {
 }
 
 // ---------------------------------------------------------------------------
-// Host-side snapshot, CPU oracle, and boundary validator (design §3). These run
+// Host-side snapshot, CPU oracle, and boundary validator. These run
 // on the host at a safe boundary against an already-copied record; the producer
 // never runs them. Used by tests as the ground truth the device must match, and
 // to demonstrate the fail-closed decision the future consumer will make.
@@ -643,7 +642,7 @@ pub fn cpu_bitmap(routes: &[i32], num_experts: usize) -> (Vec<u32>, bool) {
     (bits, poison)
 }
 
-/// The §3 boundary decision. Fail-closed on any defect (poison/overflow/foreign
+/// The boundary decision. Fail-closed on any defect (poison/overflow/foreign
 /// identity/stale epoch); carries the reason (design-discipline "carry the
 /// reason"). This is the shape of the future consumer's decision; Slice 7A ships
 /// it only as a tested host reference, wired to no production path.
@@ -656,7 +655,7 @@ pub enum RouteDecision {
 }
 
 /// Validate an already-copied record against the expected identity/epoch. Any
-/// mismatch fails closed to `WholeBank` (design §3).
+/// mismatch fails closed to `WholeBank`.
 pub fn consume_and_validate(
     header: &[u32],
     bitmap: &[u32],
@@ -745,7 +744,7 @@ pub fn consume_and_validate(
 
 #[allow(dead_code)]
 fn _assert_ep6_contract() {
-    // Compile-time-ish guard that the header stays 6 words (design §2.3).
+    // Compile-time-ish guard that the header stays 6 words.
     const _: () = assert!(HEADER_LEN == 6);
 }
 

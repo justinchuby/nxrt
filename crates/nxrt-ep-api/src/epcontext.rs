@@ -1,17 +1,16 @@
-//! Runtime `EpContext` form and the `source`-keyed [`EpContextRegistry`]
-//! (`docs/architecture/ORT2.md` §55.1 / §55.6).
+//! Runtime `EpContext` form and the `source`-keyed [`EpContextRegistry`].
 //!
 //! ## Two forms of one thing
 //!
 //! An ORT `com.microsoft::EPContext` node is the **on-disk / interchange** form
-//! of a compiled-EP context (§55.1). The loader (`nxrt-loader`) owns the
+//! of a compiled-EP context. The loader (`nxrt-loader`) owns the
 //! typed *view* over that node (`EpContextNode`) and resolves its blob
 //! (`EpContextBlob`). This module owns the **runtime** form: the in-memory
 //! [`EpContext`] an EP produces via [`ExecutionProvider::save_context`] and
 //! consumes via [`ExecutionProvider::load_context`], plus the registry that maps
 //! a node's `source` attribute → the [`EpId`] that owns it.
 //!
-//! ## Model-agnostic dispatch (hard rule, §55.6)
+//! ## Model-agnostic dispatch (hard rule)
 //!
 //! EP selection for an `EPContext` node is **always** by the node's `source`
 //! attribute, resolved through [`EpContextRegistry`] — **never** by a hardcoded
@@ -25,14 +24,14 @@ use std::collections::HashMap;
 use crate::error::{EpError, Result};
 use crate::provider::{EpId, ExecutionProvider};
 
-/// The **runtime form** of a compiled-EP context (`docs/architecture/ORT2.md` §4 / §55.1).
+/// The **runtime form** of a compiled-EP context.
 ///
 /// This is the in-memory representation an EP produces from a freshly compiled
 /// subgraph ([`ExecutionProvider::save_context`]) or restores at load
 /// ([`ExecutionProvider::load_context`]), skipping the expensive
 /// convert+compile step. It is distinct from the loader's on-disk
 /// `EpContextNode`/`EpContextBlob` (which is the serialized, in-graph,
-/// tool-portable interchange form); the session maps between the two (§55.3).
+/// tool-portable interchange form); the session maps between the two.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EpContext {
     /// Name of the EP that produced (and must consume) this context.
@@ -69,7 +68,7 @@ impl EpContext {
 }
 
 /// Registry mapping an `EPContext` node's `source` key → the [`EpId`] that owns
-/// it (`docs/architecture/ORT2.md` §55.6).
+/// it.
 ///
 /// EPs register the `source` key(s) they accept; dispatch ([`claim`]) is a pure
 /// lookup. There are **no hardcoded vendor names** here — the keys come entirely
@@ -100,7 +99,7 @@ impl EpContextRegistry {
     }
 
     /// Declare that `ep` accepts each key in `source_keys` for `EPContext`
-    /// dispatch. Keys come from the EP's own config/data (§55.6), never
+    /// dispatch. Keys come from the EP's own config/data, never
     /// hardcoded here.
     ///
     /// # Errors
@@ -129,7 +128,7 @@ impl EpContextRegistry {
         Ok(())
     }
 
-    /// Look up the EP that owns a node's `source` attribute (§55.6).
+    /// Look up the EP that owns a node's `source` attribute.
     ///
     /// A pure lookup: `None` source (attribute absent) or a `source` matching no
     /// registered EP both yield `None` — the node is **unclaimed**. The session
@@ -150,7 +149,7 @@ impl EpContextRegistry {
     }
 }
 
-/// Build an [`EpContextRegistry`] from a set of registered EPs (§55.6).
+/// Build an [`EpContextRegistry`] from a set of registered EPs.
 ///
 /// A **pure function over the EP set**: it iterates the `(EpId, &dyn
 /// ExecutionProvider)` pairs, asks each EP for its
@@ -195,7 +194,7 @@ mod tests {
         const BLOB: &'static [u8] = b"mock-compiled-context-v1";
 
         fn new() -> Self {
-            // Keys come from "config", not hardcoded in dispatch logic (§55.6).
+            // Keys come from "config", not hardcoded in dispatch logic.
             Self {
                 source_keys: vec!["MOCK".to_string(), "MockExecutionProvider".to_string()],
             }
@@ -272,7 +271,7 @@ mod tests {
             Ok(())
         }
 
-        // --- EPContext contract (§55) ---
+        // --- EPContext contract ---
 
         fn context_source_keys(&self) -> Vec<String> {
             self.source_keys.clone()
@@ -360,6 +359,37 @@ mod tests {
         fn sync(&self) -> Result<()> {
             Ok(())
         }
+
+        fn begin_device_graph_capture(&self, _kernels: &[&dyn Kernel]) -> Result<()> {
+            Ok(())
+        }
+
+        fn reset_device_graph(&self) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn legacy_graph_slot_never_authorizes_owned_capture_or_reset() {
+        use crate::{DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken};
+
+        let provider = PlainEp;
+        let slot = DeviceGraphSlot::Primary;
+        let owner = DeviceGraphOwner::new();
+        provider.begin_device_graph_capture_in(slot, &[]).unwrap();
+        let error = provider
+            .begin_owned_device_graph_capture(owner, slot, None, &[], Vec::new())
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("exact owner and generation checks")
+        );
+        let token = DeviceGraphToken::new(owner, slot, 1);
+        assert!(!provider.has_owned_device_graph(token).unwrap());
+        assert!(provider.abort_owned_device_graph_capture(token).is_err());
+        assert!(provider.reset_owned_device_graph(token).is_err());
+        assert!(provider.reset_device_graph_in(slot).unwrap());
     }
 
     #[test]
@@ -484,7 +514,7 @@ mod tests {
 
     #[test]
     fn no_ep_for_context_error_carries_source() {
-        // Illustrates how session dispatch surfaces an unclaimed node (§55.3).
+        // Illustrates how session dispatch surfaces an unclaimed node.
         let reg = EpContextRegistry::new();
         let source = Some("QNN");
         let err = reg

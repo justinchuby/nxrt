@@ -63,6 +63,80 @@ pub(crate) fn auto_detect_cpu_ep() -> Result<Arc<dyn ExecutionProvider>> {
     Ok(new_cpu_provider()?)
 }
 
+pub(crate) fn try_compile_cpu_program(
+    graph: &Graph,
+    weights: &Arc<WeightStore>,
+    providers: &crate::ExecutionProviderOrder,
+    preparation: crate::PreparationOptions,
+    limits: &nxrt_loader::OnnxLoadLimits,
+    model_path: Option<&std::path::Path>,
+) -> Result<Option<Executor>> {
+    let Some(cpu) = providers
+        .primary
+        .as_any()
+        .and_then(|provider| provider.downcast_ref::<nxrt_ep_cpu::CpuExecutionProvider>())
+    else {
+        return Ok(None);
+    };
+    if !providers.additional.is_empty()
+        || graph.nodes().is_empty()
+        || graph.outputs().is_empty()
+        || nxrt_executor::contains_model_function_calls(graph)
+        || nxrt_loader::ep_context_nodes(graph).next().is_some()
+        || graph
+            .inputs()
+            .iter()
+            .chain(graph.outputs())
+            .any(|&id| graph.value(id).tensor_shape().is_none())
+    {
+        return Ok(None);
+    }
+    let allow_strings = graph.subgraphs().is_empty();
+    let mut scopes = vec![graph];
+    while let Some(scope) = scopes.pop() {
+        if scope.nodes().values().any(|node| {
+            node.has_runtime_artifact()
+                || nxrt_ep_api::capability::is_container_op(&node.op_type, node.domain())
+        }) || scope.values().values().any(|value| {
+            value.tensor_dtype().is_none_or(|dtype| {
+                dtype.byte_size() == 0 && !(allow_strings && dtype == nxrt_ir::DataType::String)
+            })
+        }) {
+            return Ok(None);
+        }
+        scopes.extend(scope.subgraphs().values());
+    }
+    let compiler = nxrt_executor::NativeGraphCompiler::new(weights.clone(), *limits);
+    let mut context = preparation.pass_context(weights, false);
+    if let Some(path) = model_path {
+        context = context.with_model_path(path);
+    }
+    cpu.compile_whole_host_program(graph, &compiler, &context)
+        .map_err(
+            |error| match error.downcast::<nxrt_executor::RuntimeError>() {
+                Ok(error) => SessionError::from(*error),
+                Err(error) => match error.downcast::<nxrt_ep_api::EpError>() {
+                    Ok(error) => match *error {
+                        nxrt_ep_api::EpError::Ir(nxrt_ir::IrError::CycleDetected) => {
+                            SessionError::Graph(nxrt_ir::GraphError::CycleDetected)
+                        }
+                        error => SessionError::Ep(error),
+                    },
+                    Err(source) => SessionError::Optimize(
+                        nxrt_ir::graph_rewrite::OptimizerError::ProviderOperationFailed {
+                            provider: cpu.name().into(),
+                            operation: "compiling the root Host program".into(),
+                            source,
+                        },
+                    ),
+                },
+            },
+        )?
+        .map(Executor::adopt_native_host_program)
+        .transpose()
+        .map_err(Into::into)
+}
+
 /// Shared standalone CPU execution context for callers that also need a
 /// concrete CPU fallback or a provider for borrowed Host memory.
 pub fn cpu_allocator() -> Arc<dyn ExecutionProvider> {
@@ -101,15 +175,15 @@ fn heterogeneous_api_error_for_test() -> SessionError {
     )
 }
 
-/// Whether to opt into heterogeneous placement beyond CUDA graphs with
-/// managed string operations (`NXRT_HETERO`).
-pub(super) fn hetero_placement_env_enabled() -> bool {
+/// Read the override, using the default of the execution scope when unset.
+pub(super) fn hetero_placement_env_enabled(default_enabled: bool) -> bool {
     match std::env::var("NXRT_HETERO") {
         Ok(value) => matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "on"
         ),
-        Err(_) => false,
+        Err(std::env::VarError::NotPresent) => default_enabled,
+        Err(std::env::VarError::NotUnicode(_)) => false,
     }
 }
 
@@ -150,7 +224,7 @@ pub(crate) fn build(
         weights,
         ep,
         false,
-        hetero_placement_env_enabled(),
+        hetero_placement_env_enabled(true),
         fallback_ep,
         execution_resources.clone(),
         limits,
@@ -181,7 +255,7 @@ pub(crate) fn build_ordered(
         weights,
         providers,
         runtime_policy,
-        hetero_placement_env_enabled(),
+        hetero_placement_env_enabled(true),
         preparation,
         preserve_single_opset,
         fallback_ep,
@@ -648,6 +722,7 @@ pub(crate) fn build_with_policy_and_mode(
         execution_resources,
         limits,
         None,
+        None,
     )
 }
 
@@ -666,6 +741,7 @@ pub(crate) fn build_with_policy_and_mode_and_shared_weights(
     execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
     limits: &nxrt_loader::OnnxLoadLimits,
     shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
+    model_path: Option<std::path::PathBuf>,
 ) -> Result<SessionPlan> {
     mixed::build_with_placement(
         graph,
@@ -685,7 +761,7 @@ pub(crate) fn build_with_policy_and_mode_and_shared_weights(
                 fallback_ep,
                 node_state_scope: None,
                 execution_resources,
-                model_path: None,
+                model_path,
                 shared_weights,
             },
         },
@@ -726,9 +802,12 @@ fn build_selected_for_session(
     placement: BuildPlacement,
     environment: BuildEnvironment,
 ) -> Result<Executor> {
-    let pass_context = placement
+    let mut pass_context = placement
         .preparation
         .pass_context(&weights, placement.preserve_single_opset);
+    if let Some(path) = environment.model_path.as_deref() {
+        pass_context = pass_context.with_model_path(path);
+    }
     Ok(Executor::build_selected(
         graph,
         weights,
@@ -750,7 +829,7 @@ fn build_selected_for_session(
 }
 
 /// Build the decode-specialized *inlined-body* sibling of this executor
-/// (Inc-1b PR-2, `cohaagen-27b-inc1b-design.md` §1). Runs
+/// (Inc-1b PR-2). Runs
 /// [`inline_single_trip_scan_bodies`](nxrt_ir::inline_single_trip_scan_bodies)
 /// over this executor's graph, re-resolves interior shapes with Permissive
 /// inference (exactly as `ChildExecutor::compile` does), and builds a second
@@ -838,7 +917,7 @@ fn build_funded_sibling(
         Arc::clone(selected.weights()),
         Arc::clone(selected.provider()),
         runtime_policy,
-        hetero_placement_env_enabled(),
+        hetero_placement_env_enabled(true),
         selected.fallback_provider().cloned(),
         selected.execution_resources().cloned(),
         &selected.load_limits(),

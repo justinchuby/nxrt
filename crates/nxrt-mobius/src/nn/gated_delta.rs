@@ -4,8 +4,13 @@ use super::invalid;
 use crate::{
     Result,
     builder::{Input, Module, OpBuilder, Value},
+    state::{
+        LinearAttentionInputs, LinearAttentionOptions, LinearAttentionOutput,
+        LinearAttentionUpdate, RecurrentState, emit_linear_attention,
+    },
 };
 use nxrt_ir::{Attribute, DataType};
+use std::num::NonZeroUsize;
 #[derive(Clone, Copy, Debug)]
 pub struct GatedDeltaConfig {
     pub key_heads: usize,
@@ -21,6 +26,7 @@ pub struct GatedDeltaConfig {
 pub struct GatedDeltaCore {
     config: GatedDeltaConfig,
     key_hidden: i64,
+    attention: LinearAttentionOptions,
 }
 pub struct GatedDeltaInputs {
     /// [B,T,Hk*Dk], grouped key-head order, explicitly F32.
@@ -81,7 +87,22 @@ impl GatedDeltaCore {
                 "gated delta requires representable value projection width and finite positive L2 epsilon/query scale",
             ));
         }
-        Ok(Self { config, key_hidden })
+        let heads = |count| {
+            NonZeroUsize::new(count)
+                .ok_or_else(|| invalid("gated delta head count must be positive"))
+        };
+        let attention = LinearAttentionOptions {
+            query_heads: heads(config.key_heads)?,
+            key_heads: heads(config.key_heads)?,
+            value_heads: Some(heads(config.value_heads)?),
+            scale: config.query_scale,
+            trajectory: config.trajectory,
+        };
+        Ok(Self {
+            config,
+            key_hidden,
+            attention,
+        })
     }
     fn normalized(&self, op: &mut OpBuilder<'_>, input: &Value) -> Result<Value> {
         let heads = op.reshape_to(
@@ -121,34 +142,58 @@ impl Module for GatedDeltaCore {
     }
 }
 impl GatedDeltaCore {
+    pub fn forward_with_state(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: LinearAttentionInputs<'_>,
+        state: &RecurrentState,
+    ) -> Result<LinearAttentionOutput> {
+        self.forward_with_state_and_trajectory(op, input, state, false)
+    }
+
+    pub(crate) fn forward_with_state_and_trajectory(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: LinearAttentionInputs<'_>,
+        state: &RecurrentState,
+        record_trajectory: bool,
+    ) -> Result<LinearAttentionOutput> {
+        let LinearAttentionUpdate::GatedDelta { log_decay, beta } = input.update else {
+            return Err(invalid(
+                "gated delta requires both log_decay and beta; use the GatedDelta update",
+            ));
+        };
+        self.validate_projected(op, input.query, input.key, input.value, log_decay, beta)?;
+        let query = self.normalized(op, input.query)?;
+        let key = self.normalized(op, input.key)?;
+        op.linear_attention(
+            LinearAttentionInputs {
+                query: &query,
+                key: &key,
+                ..input
+            },
+            state,
+            LinearAttentionOptions {
+                trajectory: self.attention.trajectory || record_trajectory,
+                ..self.attention
+            },
+        )
+    }
+
     pub(crate) fn forward_with_trajectory(
         &self,
         op: &mut OpBuilder<'_>,
         input: GatedDeltaInputs,
         trajectory: bool,
     ) -> Result<GatedDeltaOutputs> {
-        let value_hidden = (self.config.value_heads * self.config.value_width) as i64;
-        for (name, value, width) in [
-            ("query", &input.query, self.key_hidden),
-            ("key", &input.key, self.key_hidden),
-            ("value", &input.value, value_hidden),
-            (
-                "log_decay",
-                &input.log_decay,
-                self.config.value_heads as i64,
-            ),
-            ("beta", &input.beta, self.config.value_heads as i64),
-        ] {
-            if let Some(ty) = op.type_info(value)?
-                && (ty.dtype != DataType::Float32
-                    || ty.shape.len() != 3
-                    || ty.shape[2].as_const().is_some_and(|actual| actual != width))
-            {
-                return Err(invalid(format!(
-                    "gated delta {name} requires explicit F32 [batch,time,{width}]; preserve projection/gate rounding then cast deliberately before this core"
-                )));
-            }
-        }
+        self.validate_projected(
+            op,
+            &input.query,
+            &input.key,
+            &input.value,
+            &input.log_decay,
+            &input.beta,
+        )?;
         if let Some(past) = &input.past
             && let Some(ty) = op.type_info(past)?
             && (ty.dtype != DataType::Float32
@@ -174,39 +219,57 @@ impl GatedDeltaCore {
         }
         let query = self.normalized(op, &input.query)?;
         let key = self.normalized(op, &input.key)?;
-        let result = op.onnx_multi(
-            "LinearAttention",
-            if trajectory { 3 } else { 2 },
-            &[
-                (&query).into(),
-                (&key).into(),
-                (&input.value).into(),
-                input.past.as_ref().map_or(Input::Missing, Input::Value),
-                (&input.log_decay).into(),
-                (&input.beta).into(),
-            ],
-            &[
-                ("q_num_heads", Attribute::Int(self.config.key_heads as i64)),
-                ("kv_num_heads", Attribute::Int(self.config.key_heads as i64)),
-                (
-                    "v_num_heads",
-                    Attribute::Int(self.config.value_heads as i64),
-                ),
-                ("scale", Attribute::Float(self.config.query_scale)),
-                ("update_rule", Attribute::String(b"gated_delta".to_vec())),
-            ],
+        let (output, present, trajectory) = emit_linear_attention(
+            op,
+            LinearAttentionInputs {
+                query: &query,
+                key: &key,
+                value: &input.value,
+                update: LinearAttentionUpdate::GatedDelta {
+                    log_decay: &input.log_decay,
+                    beta: &input.beta,
+                },
+            },
+            input.past.as_ref(),
+            LinearAttentionOptions {
+                trajectory,
+                ..self.attention
+            },
         )?;
-        let mut values = result.into_iter();
-        let output = values
-            .next()
-            .ok_or_else(|| invalid("canonical LinearAttention omitted output"))?;
-        let present = values
-            .next()
-            .ok_or_else(|| invalid("canonical LinearAttention omitted present state"))?;
         Ok(GatedDeltaOutputs {
             output,
             present,
-            trajectory: values.next(),
+            trajectory,
         })
+    }
+
+    fn validate_projected(
+        &self,
+        op: &OpBuilder<'_>,
+        query: &Value,
+        key: &Value,
+        value: &Value,
+        log_decay: &Value,
+        beta: &Value,
+    ) -> Result<()> {
+        let value_hidden = (self.config.value_heads * self.config.value_width) as i64;
+        for (name, value, width) in [
+            ("query", query, self.key_hidden),
+            ("key", key, self.key_hidden),
+            ("value", value, value_hidden),
+            ("log_decay", log_decay, self.config.value_heads as i64),
+            ("beta", beta, self.config.value_heads as i64),
+        ] {
+            if let Some(ty) = op.type_info(value)?
+                && (ty.dtype != DataType::Float32
+                    || ty.shape.len() != 3
+                    || ty.shape[2].as_const().is_some_and(|actual| actual != width))
+            {
+                return Err(invalid(format!(
+                    "gated delta {name} requires explicit F32 [batch,time,{width}]; preserve projection/gate rounding then cast deliberately before this core"
+                )));
+            }
+        }
+        Ok(())
     }
 }

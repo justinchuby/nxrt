@@ -44,6 +44,8 @@ struct Opened {
     member: PathBuf,
     label: String,
     file: File,
+    #[cfg(not(any(unix, windows)))]
+    metadata_cursor: std::sync::Mutex<()>,
     stamp: Stamp,
 }
 /// Only open_confined can create this source-root/member proof. It opens a
@@ -150,6 +152,8 @@ impl OpenedWeightSource {
             member,
             label: logical_label.into(),
             file,
+            #[cfg(not(any(unix, windows)))]
+            metadata_cursor: std::sync::Mutex::new(()),
             stamp: Stamp::of(&opened),
         })))
     }
@@ -170,6 +174,44 @@ impl OpenedWeightSource {
     }
     pub(crate) fn file(&self) -> &File {
         &self.0.file
+    }
+    /// Read a small confined manifest, never more than the caller's byte limit.
+    pub fn read_metadata(&self, max_bytes: usize) -> Result<Vec<u8>, LoaderError> {
+        let len = usize::try_from(self.length())
+            .ok()
+            .filter(|&len| len <= max_bytes)
+            .ok_or_else(|| {
+                self.validation_error(format!(
+                    "metadata has {} bytes, exceeding the {max_bytes}-byte limit; supply a bounded manifest",
+                    self.length()
+                ))
+            })?;
+        self.verify_unchanged()?;
+        let mut bytes = vec![0; len];
+        self.read_metadata_bytes(&mut bytes).map_err(|source| {
+            LoaderError::OpenedSourceValidation {
+                label: self.logical_label().into(),
+                source: Box::new(source),
+            }
+        })?;
+        self.verify_unchanged()?;
+        Ok(bytes)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn read_metadata_bytes(&self, bytes: &mut [u8]) -> std::io::Result<()> {
+        read_source_block(self.file(), bytes, 0)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn read_metadata_bytes(&self, bytes: &mut [u8]) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let _cursor = self.0.metadata_cursor.lock().map_err(|_| {
+            std::io::Error::other("metadata reader is unavailable; reopen the source and retry")
+        })?;
+        let mut file = self.file();
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(bytes)
     }
     /// Opened-file length/mtime/identity detect ordinary content modification,
     /// not hostile writes that restore timestamps. ctime/nlink are intentionally
@@ -217,19 +259,79 @@ impl OpenedWeightSource {
         {
             // Hash through the same pinned descriptor so identity validation
             // does not fault cold weight pages into the long-lived mapping.
+            // A reader thread overlaps large reads with hashing: SHA-256 is
+            // sequential, but multi-GiB sources should cost max(read, hash),
+            // not their sum. Checkpoints keep the 64 KiB hashing cadence.
+            const READ_BLOCK_BYTES: usize = 8 << 20;
             let length = mapping.bytes().len();
-            let mut buffer = vec![0; length.min(HASH_BLOCK_BYTES)];
-            for offset in (0..length).step_by(HASH_BLOCK_BYTES) {
-                check(&mut checkpoint)?;
-                let block = &mut buffer[..(length - offset).min(HASH_BLOCK_BYTES)];
-                read_digest_block(self.file(), block, offset as u64).map_err(|source| {
-                    LoaderError::OpenedSourceValidation {
-                        label: self.logical_label().into(),
-                        source: Box::new(source),
+            let file = self.file();
+            let validation = |source: std::io::Error| LoaderError::OpenedSourceValidation {
+                label: self.logical_label().into(),
+                source: Box::new(source),
+            };
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            check(&mut checkpoint)?;
+            std::thread::scope(|scope| -> Result<(), LoaderError> {
+                let (full_tx, full_rx) =
+                    std::sync::mpsc::sync_channel::<std::io::Result<(Vec<u8>, usize)>>(1);
+                let (empty_tx, empty_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+                let buffer_len = length.min(READ_BLOCK_BYTES);
+                for _ in 0..2 {
+                    let _ = empty_tx.send(vec![0; buffer_len]);
+                }
+                let stop = &stop;
+                let reader = std::thread::Builder::new()
+                    .name("weight-source-hash-reader".into())
+                    .spawn_scoped(scope, move || {
+                        for offset in (0..length).step_by(READ_BLOCK_BYTES) {
+                            // A closed channel or stop flag means the hasher
+                            // stopped early; issue no further I/O.
+                            let Ok(mut buffer) = empty_rx.recv() else {
+                                return;
+                            };
+                            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                                return;
+                            }
+                            let len = (length - offset).min(READ_BLOCK_BYTES);
+                            let read = read_source_block(file, &mut buffer[..len], offset as u64)
+                                .map(|()| (buffer, len));
+                            let failed = read.is_err();
+                            if full_tx.send(read).is_err() || failed {
+                                return;
+                            }
+                        }
+                    })
+                    .map_err(validation)?;
+                let mut hash_blocks = || -> Result<(), LoaderError> {
+                    for _ in (0..length).step_by(READ_BLOCK_BYTES) {
+                        let (buffer, len) = full_rx
+                            .recv()
+                            .unwrap_or_else(|_| {
+                                Err(std::io::Error::other(
+                                    "weight source reader stopped before end of file; retry the load",
+                                ))
+                            })
+                            .map_err(validation)?;
+                        for block in buffer[..len].chunks(HASH_BLOCK_BYTES) {
+                            check(&mut checkpoint)?;
+                            hash.update(block);
+                        }
+                        let _ = empty_tx.send(buffer);
                     }
-                })?;
-                hash.update(block);
-            }
+                    Ok(())
+                };
+                let hashed = hash_blocks();
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                drop(empty_tx);
+                drop(full_rx);
+                let joined = reader.join();
+                hashed?;
+                joined.map_err(|_| {
+                    validation(std::io::Error::other(
+                        "weight source reader thread panicked while hashing; retry the load",
+                    ))
+                })
+            })?;
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         for block in mapping.bytes().chunks(HASH_BLOCK_BYTES) {
@@ -246,14 +348,14 @@ impl OpenedWeightSource {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn read_digest_block(file: &std::fs::File, block: &mut [u8], offset: u64) -> std::io::Result<()> {
+#[cfg(unix)]
+fn read_source_block(file: &std::fs::File, block: &mut [u8], offset: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.read_exact_at(block, offset)
 }
 
 #[cfg(windows)]
-fn read_digest_block(
+fn read_source_block(
     file: &std::fs::File,
     mut block: &mut [u8],
     mut offset: u64,
@@ -264,9 +366,7 @@ fn read_digest_block(
             Ok(0) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
-                    format!(
-                        "weight source ended at byte {offset} while hashing; restore the complete file"
-                    ),
+                    format!("weight source ended at byte {offset}; restore the complete file"),
                 ));
             }
             Ok(n) => {

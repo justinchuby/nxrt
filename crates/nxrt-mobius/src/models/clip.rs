@@ -8,7 +8,8 @@
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
-    component::{GraphArtifact, LinearWeights, TensorBinding},
+    component::{ComponentArtifact, LinearWeights, TensorBinding},
+    functional::rms_norm_inline_scale,
     nn::{self, Activation, LayerNorm, Linear, Mlp, RmsNorm},
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
@@ -73,14 +74,38 @@ pub struct LayerWeights {
 pub enum ClassTokenPlacement {
     None,
     Prefix(String),
+    /// Learned rows between the class token and raster patches.
+    PrefixWithExtra {
+        class: String,
+        extra: String,
+        positions: ExtraTokenPositions,
+    },
     Suffix(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtraTokenPositions {
+    /// The fixed learned table contains rows for both the class and extra tokens.
+    Included,
+    /// Insert extra tokens after applying positions to the class token and patches.
+    Excluded,
 }
 
 #[derive(Clone, Debug)]
 pub enum PositionEmbeddingKind {
     None,
-    Table1D { key: String, resize_2d: bool },
-    Separable2D { key: String },
+    Table1D {
+        key: String,
+        resize_2d: bool,
+    },
+    Separable2D {
+        key: String,
+    },
+    /// Square `[side*side, hidden]` table, bilinearly resampled with half-pixel
+    /// centers (no corner alignment) to the actual rectangular patch grid.
+    BilinearGrid {
+        key: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -122,6 +147,17 @@ pub struct ResamplerWeights {
 
 #[derive(Clone, Debug)]
 pub enum VisionProjector {
+    /// Return the complete final token sequence, including any class token.
+    EncoderTokens,
+    Classifier {
+        pooling: ClassifierPooling,
+        projection: LinearWeights,
+    },
+    /// Average raw logits from distinct affine heads on the first two prefix tokens.
+    PrefixPairClassifier {
+        first: LinearWeights,
+        second: LinearWeights,
+    },
     /// Two-layer MLP with optional spatial patch merging (pixel-unshuffle) and optional pre-norm.
     /// Covers CLIP/LLaVA, Phi4, Janus-Pro, InternVL, Qwen2VL, Qwen2.5VL, Qwen3VL, LFM2, LFM3VL,
     /// D1-Omni, GLM4V/5V, KimiVL/K2.5, HunyuanVL, PaddleOCR, DotsOCR, DeepSeek4V, Nemotron-VL,
@@ -171,6 +207,16 @@ pub enum VisionProjector {
     },
     /// Perceiver cross-attention resampler (`MiniCPMV`, `MiniCPMV4.6/4.7`, `MiniCPM-OCR`).
     Resampler(Box<ResamplerWeights>),
+    /// Optional `video_pool x video_pool` average pool of the raster patch grid
+    /// (frame-pair inputs only), channel-major `spatial_merge x spatial_merge`
+    /// pixel shuffle (feature `c * m * m + ry * m + rx`), then affine layers
+    /// separated by `activation`. Covers Muse Glimmer 1.5.
+    ShuffleMlp {
+        spatial_merge: usize,
+        video_pool: usize,
+        linears: Vec<LinearWeights>,
+        activation: Activation,
+    },
     /// Stride-`stride` 2D conv downsample + optional pre-norm + 2-affine MLP (`LDP`, `LDPv2`, `GLM-Edge`).
     ConvDownsampleMlp {
         conv_weight: String,
@@ -181,6 +227,13 @@ pub enum VisionProjector {
         second: LinearWeights,
         activation: Activation,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassifierPooling {
+    ClassToken,
+    MeanPatches,
+    ClassAndMeanPatches,
 }
 
 #[derive(Clone, Debug)]
@@ -234,7 +287,7 @@ pub struct ResolvedClip {
 }
 
 pub struct BuiltClip {
-    pub artifact: GraphArtifact,
+    pub artifact: ComponentArtifact,
     /// Source-declared pixel dimensions as `(width, height)`; symbolic graphs
     /// accept the admitted per-request dimensions instead.
     pub pixel_dimensions: (usize, usize),
@@ -346,14 +399,6 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
         .checked_mul(grid)
         .ok_or_else(|| bad("patches", "grid overflow"))?;
     let has_cls = !matches!(d.class_token, ClassTokenPlacement::None);
-    let positions = patches
-        .checked_add(usize::from(has_cls))
-        .ok_or_else(|| bad("positions", "CLS extent overflow"))?;
-    require(
-        "positions",
-        i64::try_from(positions).is_ok(),
-        "position extent exceeds graph dimension range",
-    )?;
 
     for (key, t) in &d.tensors {
         require(
@@ -415,41 +460,102 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
         )?;
         used.insert(bias.clone());
     }
-    match &d.class_token {
-        ClassTokenPlacement::None => {}
-        ClassTokenPlacement::Prefix(key) | ClassTokenPlacement::Suffix(key) => {
-            let cs = shape(&d, key)?;
-            require(
-                key,
-                cs == [d.hidden] || cs == [1, d.hidden] || cs == [1, 1, d.hidden],
-                "CLS token must have one row of hidden features",
-            )?;
-            used.insert(key.clone());
-        }
+    let class_key = match &d.class_token {
+        ClassTokenPlacement::None => None,
+        ClassTokenPlacement::Prefix(key) | ClassTokenPlacement::Suffix(key) => Some(key),
+        ClassTokenPlacement::PrefixWithExtra { class, .. } => Some(class),
+    };
+    if let Some(key) = class_key {
+        let cs = shape(&d, key)?;
+        require(
+            key,
+            cs == [d.hidden] || cs == [1, d.hidden] || cs == [1, 1, d.hidden],
+            "CLS token must have one row of hidden features",
+        )?;
+        used.insert(key.clone());
     }
+    let (extra_rows, positioned_extra) = if let ClassTokenPlacement::PrefixWithExtra {
+        extra,
+        positions,
+        ..
+    } = &d.class_token
+    {
+        let dims = shape(&d, extra)?;
+        require(
+            extra,
+            matches!(dims, [1, rows, hidden] if *rows > 0 && *hidden == d.hidden)
+                && matches!(d.rotary, VisionRotary::None),
+            "extra prefix tokens require original [1, positive rows, hidden] storage and no rotary embedding",
+        )?;
+        let included = *positions == ExtraTokenPositions::Included;
+        require(
+            extra,
+            !included
+                || matches!(
+                    d.positions,
+                    PositionEmbeddingKind::Table1D {
+                        resize_2d: false,
+                        ..
+                    }
+                ),
+            "positioned extra tokens require a fixed position table that includes their rows",
+        )?;
+        used.insert(extra.clone());
+        (dims[1], if included { dims[1] } else { 0 })
+    } else {
+        (0, 0)
+    };
+    let with_cls = patches
+        .checked_add(usize::from(has_cls))
+        .ok_or_else(|| bad("positions", "CLS extent overflow"))?;
+    let encoder_tokens = with_cls
+        .checked_add(extra_rows)
+        .filter(|&n| i64::try_from(n).is_ok())
+        .ok_or_else(|| {
+            bad(
+                "positions",
+                "token count including prefix exceeds ONNX Int64",
+            )
+        })?;
+    let positions = with_cls + positioned_extra;
     match &d.positions {
         PositionEmbeddingKind::None => {}
         PositionEmbeddingKind::Table1D { key, resize_2d } => {
             let ps = shape(&d, key)?;
-            require(
-                key,
-                ps.len() == 2 && ps[1] == d.hidden,
-                "1D position table must be [rows, hidden]",
-            )?;
+            let rows = match ps {
+                [rows, hidden] if *hidden == d.hidden => *rows,
+                [1, rows, hidden] if !resize_2d && *hidden == d.hidden => *rows,
+                _ => {
+                    return Err(bad(
+                        key,
+                        "1D position table must be [rows, hidden] or fixed [1, rows, hidden]",
+                    ));
+                }
+            };
             if !*resize_2d {
                 require(
                     key,
-                    ps[0] == positions,
-                    "position table must include every patch (and leading/trailing CLS if present)",
+                    rows == positions,
+                    "position table must include every patch and declared positioned special token",
                 )?;
             } else {
-                let side = (ps[0] as f64).sqrt().round() as usize;
+                let side = rows.isqrt();
                 require(
                     key,
-                    ps[0] == positions || (side * side == ps[0] && side > 0),
+                    rows == positions || (side * side == rows && side > 0),
                     "resizable 2D position table must be a perfect square grid or exact patch count",
                 )?;
             }
+            used.insert(key.clone());
+        }
+        PositionEmbeddingKind::BilinearGrid { key } => {
+            let ps = shape(&d, key)?;
+            let side = ps.first().map_or(0, |rows| rows.isqrt());
+            require(
+                key,
+                ps.len() == 2 && ps[1] == d.hidden && side > 0 && side * side == ps[0],
+                "bilinear grid position table must be a square [side*side, hidden] table",
+            )?;
             used.insert(key.clone());
         }
         PositionEmbeddingKind::Separable2D { key } => {
@@ -578,6 +684,52 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
     let trunk_out_width = d.hidden * tap_mult;
 
     let (output_tokens, projected) = match &d.projector {
+        VisionProjector::EncoderTokens => (encoder_tokens, trunk_out_width),
+        VisionProjector::Classifier {
+            pooling,
+            projection,
+        } => {
+            require(
+                "classifier",
+                *pooling == ClassifierPooling::MeanPatches || has_cls,
+                "class-token classification requires a declared class token",
+            )?;
+            let (labels, input) = validate_linear(&d, projection, &mut used)?;
+            let pooled_width = if *pooling == ClassifierPooling::ClassAndMeanPatches {
+                trunk_out_width.checked_mul(2).ok_or_else(|| {
+                    bad(
+                        "classifier",
+                        "pooled width overflows; restore the original vision geometry",
+                    )
+                })?
+            } else {
+                trunk_out_width
+            };
+            require(
+                "classifier",
+                input == pooled_width && labels > 0,
+                "classifier must map its pooled feature width to a positive label count",
+            )?;
+            (1, labels)
+        }
+        VisionProjector::PrefixPairClassifier { first, second } => {
+            require(
+                "classifier",
+                extra_rows > 0,
+                "a pair of prefix classifier heads requires at least two prefix tokens",
+            )?;
+            let (labels, input) = validate_linear(&d, first, &mut used)?;
+            let (second_labels, second_input) = validate_linear(&d, second, &mut used)?;
+            require(
+                "classifier",
+                labels > 0
+                    && labels == second_labels
+                    && input == trunk_out_width
+                    && second_input == trunk_out_width,
+                "both heads must map the token feature width to the same positive label count",
+            )?;
+            (1, labels)
+        }
         VisionProjector::Mlp {
             pre_norm,
             first,
@@ -780,6 +932,35 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
             };
             (num_q, out_w)
         }
+        VisionProjector::ShuffleMlp {
+            spatial_merge,
+            video_pool,
+            linears,
+            ..
+        } => {
+            let m = (*spatial_merge).max(1);
+            require(
+                "spatial_merge",
+                *video_pool > 0 && grid.is_multiple_of(m),
+                "patch grid must be divisible by spatial_merge and video pooling must be positive",
+            )?;
+            require(
+                "projector",
+                !linears.is_empty(),
+                "shuffle MLP projector requires at least one affine layer",
+            )?;
+            let mut width = trunk_out_width * m * m;
+            for linear in linears {
+                let (out, inp) = validate_linear(&d, linear, &mut used)?;
+                require(
+                    &linear.weight,
+                    inp == width,
+                    "shuffle MLP projector layer input width mismatch",
+                )?;
+                width = out;
+            }
+            (patches / (m * m), width)
+        }
         VisionProjector::ConvDownsampleMlp {
             conv_weight,
             conv_bias,
@@ -925,14 +1106,7 @@ fn unit_rms(op: &mut OpBuilder<'_>, x: Value, width: usize, epsilon: f32) -> Res
         vec![width],
         1f32.to_le_bytes().repeat(width),
     );
-    op.onnx(
-        "RMSNormalization",
-        &[(&x).into(), Input::Tensor(&scale)],
-        &[
-            ("axis", Attribute::Int(-1)),
-            ("epsilon", Attribute::Float(epsilon)),
-        ],
-    )
+    rms_norm_inline_scale(op, &x, &scale, epsilon)
 }
 
 #[derive(Clone)]
@@ -1010,8 +1184,46 @@ impl RuntimeGrid {
     }
 }
 
+fn token_rows(op: &mut OpBuilder<'_>, input: &Value, start: i64, end: i64) -> Result<Value> {
+    op.onnx(
+        "Slice",
+        &[
+            input.into(),
+            Input::Ints(&[start]),
+            Input::Ints(&[end]),
+            Input::Ints(&[1]),
+        ],
+        &[],
+    )
+}
+
 fn batch_shape(op: &mut OpBuilder<'_>, input: &Value) -> Result<Value> {
     op.onnx("Shape", &[input.into()], &[("end", Attribute::Int(1))])
+}
+
+fn token_at(op: &mut OpBuilder<'_>, sequence: &Value, index: i64) -> Result<Value> {
+    op.onnx(
+        "Gather",
+        &[sequence.into(), Input::I64(index)],
+        &[("axis", Attribute::Int(1))],
+    )
+}
+
+fn expand_extra_tokens(
+    op: &mut OpBuilder<'_>,
+    parameter: &Parameter,
+    sequence: &Value,
+    rows: usize,
+    hidden: i64,
+) -> Result<Value> {
+    let tokens = nn::read_parameter(op, parameter, DataType::Float32)?;
+    let batch = batch_shape(op, sequence)?;
+    let target = op.onnx(
+        "Concat",
+        &[(&batch).into(), Input::Ints(&[rows as i64, hidden])],
+        &[("axis", Attribute::Int(0))],
+    )?;
+    op.onnx("Expand", &[(&tokens).into(), (&target).into()], &[])
 }
 
 fn make_shape(op: &mut OpBuilder<'_>, scalars: &[Input<'_>]) -> Result<Value> {
@@ -1564,12 +1776,15 @@ enum PosModule {
     None,
     Table1D { param: Parameter, resize_2d: bool },
     Separable2D { param: Parameter },
+    BilinearGrid { param: Parameter },
 }
 
 #[derive(Clone, Copy)]
 struct WindowAttention {
     patch_edge: usize,
     full_every: std::num::NonZeroUsize,
+    /// The final block also attends globally, independent of `full_every`.
+    final_full: bool,
 }
 
 // Coarse feasibility bound for this dense lowering, not a whole-graph budget.
@@ -1608,6 +1823,7 @@ pub struct ClipEncoder {
     patch_bias: Option<Parameter>,
     input_scale_bias: Option<(f32, f32)>,
     class_token: ClsModule,
+    extra_prefix: Option<(Parameter, ExtraTokenPositions)>,
     positions: PosModule,
     rotary: VisionRotary,
     pre_norm: Option<NormLayer>,
@@ -1617,6 +1833,9 @@ pub struct ClipEncoder {
     patch_size: i64,
     grid: PatchGrid,
     window_attention: Option<WindowAttention>,
+    /// Temporally ordered frames per patch: 1 for images, 2 for a video pair
+    /// whose frames use the two temporal kernel slices separately.
+    frames: usize,
     hidden: i64,
     head_dim: usize,
 }
@@ -1632,7 +1851,7 @@ impl ClipEncoder {
         if self.window_attention.is_some() {
             let height = self.grid.height as i64 * self.patch_size;
             let width = self.grid.width as i64 * self.patch_size;
-            let expected = [1, 3, height, width];
+            let expected = [self.frames as i64, 3, height, width];
             require(
                 "window attention",
                 input_type.is_some_and(|info| {
@@ -1645,7 +1864,8 @@ impl ClipEncoder {
                             .all(|(dim, size)| dim.as_const() == Some(size))
                 }),
                 &format!(
-                    "expected Float32 NCHW {expected:?} for the resolved {width}x{height} pixel grid with batch 1, got {input_type:?}; bind the exact resolved input or build a matching graph"
+                    "expected Float32 NCHW {expected:?} for the resolved {width}x{height} pixel grid with {} temporally ordered frame(s), got {input_type:?}; bind the exact resolved input or build a matching graph",
+                    self.frames
                 ),
             )?;
         }
@@ -1658,10 +1878,30 @@ impl ClipEncoder {
         let mut weight = nn::read_parameter(op, &self.patch_weight, DataType::Float32)?;
         if let Some(t1) = &self.patch_weight_temporal {
             let w1 = nn::read_parameter(op, t1, DataType::Float32)?;
-            weight = op.add(&weight, &w1)?;
+            if self.frames == 2 {
+                // Conv3D(kt=2) over an ordered pair is one Conv2D over the
+                // frame-major channel stack with the slices stacked likewise.
+                weight = op.onnx(
+                    "Concat",
+                    &[Input::Value(&weight), Input::Value(&w1)],
+                    &[("axis", Attribute::Int(1))],
+                )?;
+                input = op.reshape_to(&input, &[1, 6, 0, 0])?;
+            } else {
+                // A still image repeats one frame across both temporal slices.
+                weight = op.add(&weight, &w1)?;
+            }
         }
         if self.patch_weight.binding().logical_shape.len() == 2 {
-            weight = op.reshape_to(&weight, &[self.hidden, 3, self.patch_size, self.patch_size])?;
+            weight = op.reshape_to(
+                &weight,
+                &[
+                    self.hidden,
+                    3 * self.frames as i64,
+                    self.patch_size,
+                    self.patch_size,
+                ],
+            )?;
         }
         let bias = self
             .patch_bias
@@ -1683,6 +1923,10 @@ impl ClipEncoder {
         let patches = op.reshape_to(&patches, &[0, self.hidden, -1])?;
         let patches = op.transpose(&patches, &[0, 2, 1])?;
 
+        let extra_rows = self
+            .extra_prefix
+            .as_ref()
+            .map_or(0, |(p, _)| p.binding().logical_shape[1]);
         let combined = match &self.class_token {
             ClsModule::None => patches,
             ClsModule::Prefix(cls_param) | ClsModule::Suffix(cls_param) => {
@@ -1700,11 +1944,21 @@ impl ClipEncoder {
                     &[],
                 )?;
                 if matches!(self.class_token, ClsModule::Prefix(_)) {
-                    op.onnx(
-                        "Concat",
-                        &[Input::Value(&cls), Input::Value(&patches)],
-                        &[("axis", Attribute::Int(1))],
-                    )?
+                    if let Some((param, ExtraTokenPositions::Included)) = &self.extra_prefix {
+                        let extra =
+                            expand_extra_tokens(op, param, &patches, extra_rows, self.hidden)?;
+                        op.onnx(
+                            "Concat",
+                            &[(&cls).into(), (&extra).into(), (&patches).into()],
+                            &[("axis", Attribute::Int(1))],
+                        )?
+                    } else {
+                        op.onnx(
+                            "Concat",
+                            &[Input::Value(&cls), Input::Value(&patches)],
+                            &[("axis", Attribute::Int(1))],
+                        )?
+                    }
                 } else {
                     op.onnx(
                         "Concat",
@@ -1721,7 +1975,8 @@ impl ClipEncoder {
             PosModule::None => combined,
             PosModule::Table1D { param, resize_2d } => {
                 let pos = nn::read_parameter(op, param, DataType::Float32)?;
-                let pos_rows = param.binding().logical_shape[0];
+                let shape = &param.binding().logical_shape;
+                let pos_rows = shape[shape.len() - 2];
                 let expected = n_patches + usize::from(has_cls);
                 let pos = if *resize_2d && pos_rows != expected {
                     // Bilinear resize square 2D position table `[S*S, C]` -> `[grid*grid, C]`.
@@ -1795,8 +2050,51 @@ impl ClipEncoder {
                 let pos = op.reshape_to(&pos, &[n_patches as i64, self.hidden])?;
                 op.add(&combined, &pos)?
             }
+            PosModule::BilinearGrid { param } => {
+                let pos = nn::read_parameter(op, param, DataType::Float32)?;
+                let side = param.binding().logical_shape[0].isqrt() as i64;
+                let table = op.reshape_to(&pos, &[1, side, side, self.hidden])?;
+                let table = op.transpose(&table, &[0, 3, 1, 2])?;
+                let target = [
+                    1i64,
+                    self.hidden,
+                    self.grid.height as i64,
+                    self.grid.width as i64,
+                ];
+                let resized = op.onnx(
+                    "Resize",
+                    &[
+                        Input::Value(&table),
+                        Input::Missing,
+                        Input::Missing,
+                        Input::Ints(&target),
+                    ],
+                    &[
+                        ("mode", Attribute::String("linear".into())),
+                        (
+                            "coordinate_transformation_mode",
+                            Attribute::String("half_pixel".into()),
+                        ),
+                    ],
+                )?;
+                let resized = op.transpose(&resized, &[0, 2, 3, 1])?;
+                let pos = op.reshape_to(&resized, &[n_patches as i64, self.hidden])?;
+                op.add(&combined, &pos)?
+            }
         };
 
+        let positioned = if let Some((param, ExtraTokenPositions::Excluded)) = &self.extra_prefix {
+            let cls = token_rows(op, &positioned, 0, 1)?;
+            let patch_rows = token_rows(op, &positioned, 1, i64::MAX)?;
+            let extra = expand_extra_tokens(op, param, &positioned, extra_rows, self.hidden)?;
+            op.onnx(
+                "Concat",
+                &[(&cls).into(), (&extra).into(), (&patch_rows).into()],
+                &[("axis", Attribute::Int(1))],
+            )?
+        } else {
+            positioned
+        };
         let encoder_input = match &self.pre_norm {
             Some(norm) => norm.forward(op, positioned)?,
             None => positioned,
@@ -1863,9 +2161,13 @@ impl ClipEncoder {
                 tapped.push(hidden.clone());
             }
             let rope_ref = rope_tensors.as_ref().map(|(c, s, n)| (c, s, *n));
+            let last = idx + 1 == self.blocks.len();
             let visibility = window_visibility
                 .as_ref()
-                .filter(|(window, _)| !(idx + 1).is_multiple_of(window.full_every.get()))
+                .filter(|(window, _)| {
+                    !(idx + 1).is_multiple_of(window.full_every.get())
+                        && !(window.final_full && last)
+                })
                 .map(|(_, visibility)| visibility);
             hidden = block.forward(op, hidden, rope_ref, visibility)?;
         }
@@ -1882,16 +2184,7 @@ impl ClipEncoder {
 
         let patch_features = match &self.class_token {
             ClsModule::None => hidden.clone(),
-            ClsModule::Prefix(_) => op.onnx(
-                "Slice",
-                &[
-                    Input::Value(&hidden),
-                    Input::Ints(&[1]),
-                    Input::Ints(&[i64::MAX]),
-                    Input::Ints(&[1]),
-                ],
-                &[],
-            )?,
+            ClsModule::Prefix(_) => token_rows(op, &hidden, 1 + extra_rows as i64, i64::MAX)?,
             ClsModule::Suffix(_) => op.onnx(
                 "Slice",
                 &[
@@ -2016,6 +2309,16 @@ enum AvgPoolProj {
 
 #[derive(Clone)]
 enum ProjectorModule {
+    EncoderTokens,
+    Classifier {
+        index: i64,
+        pooling: ClassifierPooling,
+        projection: Linear,
+    },
+    PrefixPairClassifier {
+        first: Linear,
+        second: Linear,
+    },
     Mlp {
         pre_norm: Option<NormLayer>,
         mlp: Mlp,
@@ -2070,6 +2373,16 @@ enum ProjectorModule {
         heads: i64,
         r_dim: i64,
     },
+    ShuffleMlp {
+        spatial_merge: usize,
+        /// Pooling factor applied to frame-pair inputs.
+        video_pool: usize,
+        /// Pooling factor of the specialized geometry (1 for still images).
+        pool: usize,
+        in_channels: usize,
+        linears: Vec<Linear>,
+        activation: Activation,
+    },
     ConvDownsampleMlp {
         conv_weight: Parameter,
         conv_bias: Option<Parameter>,
@@ -2090,6 +2403,16 @@ impl ProjectorModule {
         runtime_merged_grid: Option<&RuntimeGrid>,
     ) -> Result<Value> {
         match self {
+            Self::EncoderTokens => Ok(x),
+            Self::Classifier { projection, .. } => projection.forward(op, x),
+            Self::PrefixPairClassifier { first, second } => {
+                let cls = token_at(op, &x, 0)?;
+                let extra = token_at(op, &x, 1)?;
+                let a = first.forward(op, cls)?;
+                let b = second.forward(op, extra)?;
+                let logits = op.add(&a, &b)?;
+                op.onnx("Mul", &[(&logits).into(), Input::F32(0.5)], &[])
+            }
             Self::Mlp {
                 pre_norm,
                 mlp,
@@ -2303,6 +2626,45 @@ impl ProjectorModule {
                 }
                 Ok(out)
             }
+            Self::ShuffleMlp {
+                spatial_merge,
+                pool,
+                in_channels,
+                linears,
+                activation,
+                ..
+            } => {
+                let mut grid = patch_grid;
+                if *pool > 1 {
+                    let c = *in_channels as i64;
+                    let nhwc = op.reshape_to(&x, &[0, grid.height as i64, grid.width as i64, c])?;
+                    let nchw = op.transpose(&nhwc, &[0, 3, 1, 2])?;
+                    let k = *pool as i64;
+                    let pooled = op.onnx(
+                        "AveragePool",
+                        &[Input::Value(&nchw)],
+                        &[
+                            ("kernel_shape", Attribute::Ints(vec![k, k])),
+                            ("strides", Attribute::Ints(vec![k, k])),
+                        ],
+                    )?;
+                    grid = PatchGrid {
+                        height: grid.height / pool,
+                        width: grid.width / pool,
+                    };
+                    let nhwc = op.transpose(&pooled, &[0, 2, 3, 1])?;
+                    x = op.reshape_to(&nhwc, &[0, grid.count() as i64, c])?;
+                }
+                x = spatial_unfold_nchw_2d(op, x, grid, None, *spatial_merge, *in_channels)?;
+                let last = linears.len() - 1;
+                for (index, linear) in linears.iter().enumerate() {
+                    x = linear.forward(op, x)?;
+                    if index < last {
+                        x = activation.forward(op, x)?;
+                    }
+                }
+                Ok(x)
+            }
             Self::ConvDownsampleMlp {
                 conv_weight,
                 conv_bias,
@@ -2361,7 +2723,6 @@ pub struct ClipModel {
     patch_size: usize,
     patch_rows: usize,
     projected: usize,
-    source_bindings: Vec<TensorBinding>,
     row_break: Option<Parameter>,
 }
 
@@ -2467,6 +2828,25 @@ impl ClipModel {
         let in_channels = d.hidden * tap_mult;
 
         let projector = match &d.projector {
+            VisionProjector::EncoderTokens => ProjectorModule::EncoderTokens,
+            VisionProjector::Classifier {
+                pooling,
+                projection,
+            } => ProjectorModule::Classifier {
+                index: if matches!(d.class_token, ClassTokenPlacement::Suffix(_)) {
+                    -1
+                } else {
+                    0
+                },
+                pooling: *pooling,
+                projection: affine_module(d, projection)?,
+            },
+            VisionProjector::PrefixPairClassifier { first, second } => {
+                ProjectorModule::PrefixPairClassifier {
+                    first: affine_module(d, first)?,
+                    second: affine_module(d, second)?,
+                }
+            }
             VisionProjector::Mlp {
                 pre_norm,
                 first,
@@ -2606,6 +2986,22 @@ impl ClipModel {
                     r_dim: r_dim as i64,
                 }
             }
+            VisionProjector::ShuffleMlp {
+                spatial_merge,
+                video_pool,
+                linears,
+                activation,
+            } => ProjectorModule::ShuffleMlp {
+                spatial_merge: (*spatial_merge).max(1),
+                video_pool: *video_pool,
+                pool: 1,
+                in_channels,
+                linears: linears
+                    .iter()
+                    .map(|w| affine_module(d, w))
+                    .collect::<Result<_>>()?,
+                activation: *activation,
+            },
             VisionProjector::ConvDownsampleMlp {
                 conv_weight,
                 conv_bias,
@@ -2635,7 +3031,16 @@ impl ClipModel {
         let class_token = match &d.class_token {
             ClassTokenPlacement::None => ClsModule::None,
             ClassTokenPlacement::Prefix(k) => ClsModule::Prefix(parameter(d, k)?),
+            ClassTokenPlacement::PrefixWithExtra { class, .. } => {
+                ClsModule::Prefix(parameter(d, class)?)
+            }
             ClassTokenPlacement::Suffix(k) => ClsModule::Suffix(parameter(d, k)?),
+        };
+        let extra_prefix = match &d.class_token {
+            ClassTokenPlacement::PrefixWithExtra {
+                extra, positions, ..
+            } => Some((parameter(d, extra)?, *positions)),
+            _ => None,
         };
         let positions = match &d.positions {
             PositionEmbeddingKind::None => PosModule::None,
@@ -2644,6 +3049,9 @@ impl ClipModel {
                 resize_2d: *resize_2d,
             },
             PositionEmbeddingKind::Separable2D { key } => PosModule::Separable2D {
+                param: parameter(d, key)?,
+            },
+            PositionEmbeddingKind::BilinearGrid { key } => PosModule::BilinearGrid {
                 param: parameter(d, key)?,
             },
         };
@@ -2659,6 +3067,7 @@ impl ClipModel {
                 patch_bias: d.patch_bias.as_ref().map(|n| parameter(d, n)).transpose()?,
                 input_scale_bias: d.input_scale_bias,
                 class_token,
+                extra_prefix,
                 positions,
                 rotary: d.rotary,
                 pre_norm: d
@@ -2676,6 +3085,7 @@ impl ClipModel {
                 patch_size: d.patch_size as i64,
                 grid: PatchGrid::square(grid),
                 window_attention: None,
+                frames: 1,
                 hidden: d.hidden as i64,
                 head_dim,
             },
@@ -2683,7 +3093,6 @@ impl ClipModel {
             patch_size: d.patch_size,
             patch_rows: c.output_tokens,
             projected: c.projected,
-            source_bindings: d.tensors.values().cloned().collect(),
             row_break: d.row_break.as_ref().map(|k| parameter(d, k)).transpose()?,
         })
     }
@@ -2703,7 +3112,7 @@ impl ClipModel {
         )
     }
 
-    pub(crate) fn mlp_spatial_merge(&self) -> Option<usize> {
+    pub fn mlp_spatial_merge(&self) -> Option<usize> {
         match &self.projector {
             ProjectorModule::Mlp { spatial_merge, .. } => Some(*spatial_merge),
             _ => None,
@@ -2767,19 +3176,7 @@ impl ClipModel {
         )?;
         if let Some(first) = self.encoder.blocks.first() {
             let heads = first.attention.heads as usize;
-            let visibility_bytes = if full_every.get() > 1 {
-                size_of::<bool>()
-            } else {
-                0
-            };
-            // Conservatively cover scaled/masked scores and probabilities
-            // plus one shared visibility plane. The forward requires batch 1.
-            let bytes = grid.count().checked_mul(grid.count()).and_then(|cells| {
-                heads
-                    .checked_mul(3 * size_of::<f32>())
-                    .and_then(|n| n.checked_add(visibility_bytes))
-                    .and_then(|bytes_per_cell| cells.checked_mul(bytes_per_cell))
-            });
+            let bytes = dense_attention_bytes(grid, heads, full_every.get() > 1);
             if bytes.is_none_or(|n| n > MAX_WINDOW_ATTENTION_BYTES) {
                 return Err(bad(
                     "window attention",
@@ -2800,9 +3197,134 @@ impl ClipModel {
         self.encoder.window_attention = Some(WindowAttention {
             patch_edge: window_pixels / self.patch_size,
             full_every,
+            final_full: false,
         });
         Ok(self)
     }
+
+    /// Specialize a shuffle-MLP projector with a bilinear position grid and
+    /// split 2D rotary to one resolved rectangle of `frames` temporally ordered
+    /// frames: 1 for a still image, 2 for a video pair (which also applies the
+    /// declared video pooling). Non-global blocks attend within non-overlapping,
+    /// possibly clipped `window_patches`-edge windows on the raster patch grid;
+    /// every `full_every`-th block and, when `final_full`, the last block attend
+    /// globally. `max_attention_bytes` bounds the dense FP32 scores at batch 1.
+    pub fn with_frame_geometry(
+        mut self,
+        pixel_dimensions: (usize, usize),
+        frames: usize,
+        window_patches: usize,
+        full_every: std::num::NonZeroUsize,
+        final_full: bool,
+        max_attention_bytes: usize,
+    ) -> Result<Self> {
+        let ProjectorModule::ShuffleMlp {
+            spatial_merge,
+            video_pool,
+            pool,
+            ..
+        } = &mut self.projector
+        else {
+            return Err(bad(
+                "frame geometry",
+                "resolved frame geometry requires a channel-major shuffle MLP projector",
+            ));
+        };
+        require(
+            "frame geometry",
+            matches!(self.encoder.class_token, ClsModule::None)
+                && matches!(self.encoder.positions, PosModule::BilinearGrid { .. })
+                && matches!(self.encoder.rotary, VisionRotary::Rope2D { .. }),
+            "resolved frame geometry requires patch-only split 2D rotary coordinates with a bilinear position grid",
+        )?;
+        require(
+            "frame geometry",
+            frames == 1 || (frames == 2 && self.encoder.patch_weight_temporal.is_some()),
+            &format!(
+                "{frames} frame(s) per group is unsupported; use 1 for an image or 2 for a video pair with both temporal kernel slices"
+            ),
+        )?;
+        require(
+            "frame geometry",
+            window_patches > 0,
+            "attention window edge must be positive",
+        )?;
+        let group_pool = if frames == 2 { *video_pool } else { 1 };
+        let alignment = self
+            .patch_size
+            .checked_mul((*spatial_merge).max(1))
+            .and_then(|n| n.checked_mul(group_pool))
+            .ok_or_else(|| {
+                bad(
+                    "frame geometry",
+                    "pixel alignment exceeds the platform range",
+                )
+            })?;
+        let (width, height) = pixel_dimensions;
+        require(
+            "frame geometry",
+            [width, height]
+                .into_iter()
+                .all(|extent| extent > 0 && extent.is_multiple_of(alignment)),
+            &format!(
+                "{frames}-frame input {width}x{height} must use positive multiples of the {alignment}-pixel patch/merge/pool alignment; plan the resize with the projector contract"
+            ),
+        )?;
+        let grid = PatchGrid {
+            height: height / self.patch_size,
+            width: width / self.patch_size,
+        };
+        require(
+            "frame geometry",
+            width <= i64::MAX as usize
+                && height <= i64::MAX as usize
+                && grid
+                    .height
+                    .checked_mul(grid.width)
+                    .is_some_and(|n| n <= i64::MAX as usize),
+            "frame grid exceeds the ONNX dimension range",
+        )?;
+        if let Some(first) = self.encoder.blocks.first() {
+            let heads = first.attention.heads as usize;
+            let bytes = dense_attention_bytes(grid, heads, true);
+            if bytes.is_none_or(|n| n > max_attention_bytes) {
+                return Err(bad(
+                    "frame geometry",
+                    &format!(
+                        "{width}x{height} pixels ({}x{} patches) with {heads} heads requires {} for dense FP32 scores and visibility at batch 1, exceeding the configured {max_attention_bytes}-byte attention budget; lower the visual token budget or raise the attention budget",
+                        grid.width,
+                        grid.height,
+                        bytes.map_or_else(
+                            || "more bytes than the platform can address".to_owned(),
+                            |n| format!("{n} bytes")
+                        ),
+                    ),
+                ));
+            }
+        }
+        *pool = group_pool;
+        self.patch_rows = (height / alignment) * (width / alignment);
+        self.encoder.grid = grid;
+        self.encoder.frames = frames;
+        self.encoder.window_attention = Some(WindowAttention {
+            patch_edge: window_patches,
+            full_every,
+            final_full,
+        });
+        Ok(self)
+    }
+}
+
+/// Conservatively cover scaled/masked scores and probabilities plus one shared
+/// visibility plane for one dense batch-one attention layer.
+fn dense_attention_bytes(grid: PatchGrid, heads: usize, masked: bool) -> Option<usize> {
+    let visibility_bytes = if masked { size_of::<bool>() } else { 0 };
+    grid.count().checked_mul(grid.count()).and_then(|cells| {
+        heads
+            .checked_mul(3 * size_of::<f32>())
+            .and_then(|n| n.checked_add(visibility_bytes))
+            .and_then(|bytes_per_cell| cells.checked_mul(bytes_per_cell))
+    })
 }
 
 impl Module for ClipModel {
@@ -2828,12 +3350,39 @@ impl ClipModel {
             }
             _ => None,
         };
-        let mut projected = self.projector.forward(
-            op,
-            features.patch_features.clone(),
-            self.encoder.grid,
-            merged.as_ref(),
-        )?;
+        let projector_input = match &self.projector {
+            ProjectorModule::EncoderTokens | ProjectorModule::PrefixPairClassifier { .. } => {
+                features.encoder_features.clone()
+            }
+            ProjectorModule::Classifier { index, pooling, .. } => {
+                let mean_patches = |op: &mut OpBuilder<'_>| {
+                    op.onnx(
+                        "ReduceMean",
+                        &[Input::Value(&features.patch_features), Input::Ints(&[1])],
+                        &[("keepdims", Attribute::Int(0))],
+                    )
+                };
+                match pooling {
+                    ClassifierPooling::ClassToken => {
+                        token_at(op, &features.encoder_features, *index)?
+                    }
+                    ClassifierPooling::MeanPatches => mean_patches(op)?,
+                    ClassifierPooling::ClassAndMeanPatches => {
+                        let cls = token_at(op, &features.encoder_features, *index)?;
+                        let mean = mean_patches(op)?;
+                        op.onnx(
+                            "Concat",
+                            &[(&cls).into(), (&mean).into()],
+                            &[("axis", Attribute::Int(1))],
+                        )?
+                    }
+                }
+            }
+            _ => features.patch_features.clone(),
+        };
+        let mut projected =
+            self.projector
+                .forward(op, projector_input, self.encoder.grid, merged.as_ref())?;
         if let Some(separator) = &self.row_break {
             let ProjectorModule::PatchMergerMlp { spatial_merge, .. } = &self.projector else {
                 return Err(bad("row separator", "requires a spatial patch-merger MLP"));
@@ -2941,7 +3490,7 @@ impl VisionTask {
         let batch_dim = if dynamic_batch {
             graph.symbol("images")?
         } else {
-            1.into()
+            model.encoder.frames.into()
         };
         let pixel_dimensions = (
             model.encoder.grid.width * model.patch_size,
@@ -2962,20 +3511,26 @@ impl VisionTask {
             .then(|| RuntimeGrid::from_pixels(&mut op, &input, model.encoder.patch_size))
             .transpose()?;
         let features = model.forward_with_grid(&mut op, input, grid.as_ref())?;
-        let projected = graph
-            .ops()
-            .reshape_to(&features.image_features, &[-1, model.projected as i64])?;
-        graph.output("image_features", &projected)?;
+        let (output, projected) = match &model.projector {
+            ProjectorModule::EncoderTokens => ("hidden_states", features.image_features),
+            ProjectorModule::Classifier { .. } | ProjectorModule::PrefixPairClassifier { .. } => {
+                ("logits", features.image_features)
+            }
+            _ => (
+                "image_features",
+                graph
+                    .ops()
+                    .reshape_to(&features.image_features, &[-1, model.projected as i64])?,
+            ),
+        };
+        graph.output(output, &projected)?;
         if self.observations {
             graph.output("encoder_input", &features.encoder_input)?;
             graph.output("encoder_features", &features.encoder_features)?;
             graph.output("patch_features", &features.patch_features)?;
         }
         Ok(BuiltClip {
-            artifact: GraphArtifact {
-                graph: graph.finish()?,
-                source_bindings: model.source_bindings.clone(),
-            },
+            artifact: graph.finish_component()?,
             pixel_dimensions,
             patch_size: model.patch_size,
             patch_rows: model.patch_rows,

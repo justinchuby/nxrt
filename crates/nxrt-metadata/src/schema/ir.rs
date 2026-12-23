@@ -1984,6 +1984,28 @@ pub enum StateKind {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StateGroupProperties {
+    /// Caller-owned UINT32[6], little word first: block, stream, key.
+    /// One transition consumes one four-word Philox4x32-10 block.
+    #[serde(rename = "philox4x32_10")]
+    Philox4x32Ten,
+    /// Chronological axis-zero stream. Flush either pads or drops the tail.
+    StreamingWindow {
+        width: std::num::NonZeroUsize,
+        hop: std::num::NonZeroUsize,
+        zero_pad: bool,
+    },
+    /// One fixed-size key-by-value matrix per head.
+    LinearAttention,
+    /// Chronological raw input samples retained for a causal convolution.
+    CausalConv {
+        kernel: std::num::NonZeroUsize,
+        dilation: std::num::NonZeroUsize,
+    },
+    /// Hidden state of one forward cell. The port batch axis describes layout.
+    Rnn,
+    Gru,
+    /// Hidden and cell tensors form one atomic successor.
+    Lstm,
     /// Properties shared by the record and carry groups of one compressed-
     /// attention layer.
     CompressedAttention {

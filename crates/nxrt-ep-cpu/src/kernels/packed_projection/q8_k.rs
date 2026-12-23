@@ -55,9 +55,9 @@ pub(super) type TileGemm16Dot =
 /// AVX-512 VNNI execute 512-bit `vpdpbusd` directly across 8 or 16 output rows
 /// with zero horizontal reductions.
 pub(super) const Q4_K_ROWS8_BYTES: usize = 64 + 128 + ROWS8 * 128;
-const ROWS8_SCALES: usize = 64;
-const ROWS8_MINS: usize = 128;
-const ROWS8_QUANTS: usize = 192;
+pub(super) const ROWS8_SCALES: usize = 64;
+pub(super) const ROWS8_MINS: usize = 128;
+pub(super) const ROWS8_QUANTS: usize = 192;
 
 pub(super) type Rows8Dot = fn(&[u8], &[u8]) -> [f32; ROWS8];
 pub(super) type Rows16Dot = fn(&[u8], &[u8], &[u8]) -> ([f32; ROWS8], [f32; ROWS8]);
@@ -174,19 +174,13 @@ pub(super) fn q4_k_rows8_scalar(group: &[u8], activations: &[u8]) -> [f32; ROWS8
     sums
 }
 
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn has_avx512_vnni() -> bool {
-    super::rows8_common::has_avx512_vnni()
-}
-
 pub(super) fn rows8_dot() -> Rows8Dot {
     #[cfg(target_arch = "x86_64")]
     {
-        if has_avx512_vnni() {
+        if crate::isa::avx512_vnni() {
             return q4_k_rows8_avx512_dispatch;
         }
-        if super::rows8_common::has_avx_vnni() {
+        if crate::isa::avx_vnni() {
             return q4_k_rows8_avx_vnni_dispatch;
         }
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -199,10 +193,10 @@ pub(super) fn rows8_dot() -> Rows8Dot {
 pub(super) fn rows16_dot() -> Option<Rows16Dot> {
     #[cfg(target_arch = "x86_64")]
     {
-        if has_avx512_vnni() {
+        if crate::isa::avx512_vnni() {
             return Some(q4_k_rows16_avx512_dispatch);
         }
-        if super::rows8_common::has_avx_vnni() {
+        if crate::isa::avx_vnni() {
             return Some(q4_k_rows16_avx_vnni_dispatch);
         }
     }
@@ -221,10 +215,10 @@ pub(super) fn q4_k_rows8_gemm_scalar(
 pub(super) fn rows8_gemm_dot() -> Rows8GemmDot {
     #[cfg(target_arch = "x86_64")]
     {
-        if has_avx512_vnni() {
+        if crate::isa::avx512_vnni() {
             return q4_k_rows8_gemm_avx512_dispatch;
         }
-        if super::rows8_common::has_avx_vnni() {
+        if crate::isa::avx_vnni() {
             return q4_k_rows8_gemm_avx_vnni_dispatch;
         }
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -236,7 +230,7 @@ pub(super) fn rows8_gemm_dot() -> Rows8GemmDot {
 
 pub(super) fn rows8_gemm8_dot() -> Option<Rows8Gemm8Dot> {
     #[cfg(target_arch = "x86_64")]
-    if has_avx512_vnni() {
+    if crate::isa::avx512_vnni() {
         return Some(q4_k_rows8_gemm8_avx512_dispatch);
     }
     None
@@ -244,7 +238,7 @@ pub(super) fn rows8_gemm8_dot() -> Option<Rows8Gemm8Dot> {
 
 pub(super) fn rows8_gemm16_dot() -> Option<Rows8Gemm16Dot> {
     #[cfg(target_arch = "x86_64")]
-    if has_avx512_vnni() {
+    if crate::isa::avx512_vnni() {
         return Some(q4_k_rows8_gemm16_avx512_dispatch);
     }
     None
@@ -252,7 +246,7 @@ pub(super) fn rows8_gemm16_dot() -> Option<Rows8Gemm16Dot> {
 
 pub(super) fn rows16_gemm4_dot() -> Option<Rows16Gemm4Dot> {
     #[cfg(target_arch = "x86_64")]
-    if has_avx512_vnni() {
+    if crate::isa::avx512_vnni() {
         return Some(q4_k_rows16_gemm4_avx512_dispatch);
     }
     None
@@ -260,7 +254,7 @@ pub(super) fn rows16_gemm4_dot() -> Option<Rows16Gemm4Dot> {
 
 pub(super) fn rows16_gemm8_dot() -> Option<Rows16Gemm8Dot> {
     #[cfg(target_arch = "x86_64")]
-    if has_avx512_vnni() {
+    if crate::isa::avx512_vnni() {
         return Some(q4_k_rows16_gemm8_avx512_dispatch);
     }
     None
@@ -304,7 +298,7 @@ impl KFormat {
         }
         #[cfg(target_arch = "x86_64")]
         {
-            if has_avx512_vnni() {
+            if crate::isa::avx512_vnni() {
                 return match self {
                     Self::Q2K => q2_k_row_scalar,
                     Self::Q4K => q4_k_row_avx512_dispatch,
@@ -340,7 +334,7 @@ impl KFormat {
         }
         #[cfg(target_arch = "x86_64")]
         {
-            if has_avx512_vnni() {
+            if crate::isa::avx512_vnni() {
                 return match self {
                     Self::Q4K => q4_k_tile_avx512_dispatch,
                     Self::Q2K | Self::Q5K => self.scalar_tile_dot(),
@@ -361,7 +355,7 @@ impl KFormat {
     pub(super) fn tile_gemm4_dot(self) -> Option<TileGemm4Dot> {
         #[cfg(target_arch = "x86_64")]
         {
-            if has_avx512_vnni() {
+            if crate::isa::avx512_vnni() {
                 return match self {
                     Self::Q4K => Some(q4_k_tile_gemm4_avx512_dispatch),
                     Self::Q2K | Self::Q5K => None,
@@ -377,7 +371,7 @@ impl KFormat {
 
     pub(super) fn tile_gemm8_dot(self) -> Option<TileGemm8Dot> {
         #[cfg(target_arch = "x86_64")]
-        if has_avx512_vnni() {
+        if crate::isa::avx512_vnni() {
             return match self {
                 Self::Q4K => Some(q4_k_tile_gemm8_avx512_dispatch),
                 Self::Q2K | Self::Q5K => None,
@@ -389,7 +383,7 @@ impl KFormat {
 
     pub(super) fn tile_gemm16_dot(self) -> Option<TileGemm16Dot> {
         #[cfg(target_arch = "x86_64")]
-        if has_avx512_vnni() {
+        if crate::isa::avx512_vnni() {
             return match self {
                 Self::Q4K => Some(q4_k_tile_gemm16_avx512_dispatch),
                 Self::Q2K | Self::Q5K => None,

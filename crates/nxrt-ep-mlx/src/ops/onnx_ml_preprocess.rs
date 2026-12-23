@@ -5,7 +5,7 @@
 
 use crate::engine::{MlxError, NodeDesc, TranslationContext};
 use crate::mlx::VectorArray;
-use crate::registry::{ClaimResult, K_ANY_OPSET, NodeView, OpRegistration, OpRegistry, SlotInfo};
+use crate::registry::{ClaimResult, NodeView, OpRegistration, OpRegistry, SlotInfo};
 use crate::sys::{mlx, ort};
 use crate::{deny, require};
 
@@ -640,10 +640,8 @@ pub fn register(registry: &mut OpRegistry) {
     ] {
         registry.register_shapeless(OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "ai.onnx.ml",
+            domain: crate::registry::OpDomain::named("ai.onnx.ml"),
             op_type,
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler,
             claim,
         });
@@ -651,10 +649,8 @@ pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
-            domain: "ai.onnx.ml",
+            domain: crate::registry::OpDomain::named("ai.onnx.ml"),
             op_type: "FeatureVectorizer",
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler: feature_vectorizer_op,
             claim: feature_vectorizer_claim,
         },
@@ -662,10 +658,8 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_shapeless(OpRegistration {
         semantic_state: crate::registry::SemanticState::Stateless,
-        domain: "ai.onnx.ml",
+        domain: crate::registry::OpDomain::Since("ai.onnx.ml", 2),
         op_type: "LabelEncoder",
-        min_opset: 2,
-        max_opset: K_ANY_OPSET,
         handler: label_encoder_op,
         claim: label_encoder_claim,
     });

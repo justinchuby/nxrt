@@ -15,8 +15,7 @@
 //! newly-registered op has no fixture by construction. This test closes that
 //! hole by enumerating the registry itself.
 //!
-//! The invariant is not yet universally true — see
-//! `docs/performance/CPU_ACTIVATION_GAPS.md`. Until it is, the value here is
+//! The invariant is not yet universally true. Until it is, the value here is
 //! drift detection: the allowlist is asserted *exactly*, so registering a new
 //! op without a shape rule fails, and adding a shape rule without removing the
 //! op from the allowlist also fails. Neither direction can pass silently.
@@ -507,7 +506,7 @@ fn declines(op_type: &str, domain: &str) -> bool {
 /// consults, which is what makes it the right source of truth here.
 fn registered_ops() -> Vec<(String, String)> {
     let ep = nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
-    let registry = ep.registry();
+    let registry = ep.registry().unwrap();
     let mut ops: Vec<(String, String)> = registry
         .keys()
         .filter(|k| !TEST_ONLY.contains(&k.op_type.as_str()))
@@ -521,7 +520,7 @@ fn registered_ops() -> Vec<(String, String)> {
 fn registered_op_versions() -> std::collections::BTreeMap<(String, String), Vec<i64>> {
     let ep = nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
     let mut versions = std::collections::BTreeMap::<_, Vec<_>>::new();
-    for key in ep.registry().keys() {
+    for key in ep.registry().unwrap().keys() {
         if TEST_ONLY.contains(&key.op_type.as_str()) {
             continue;
         }

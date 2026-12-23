@@ -150,6 +150,10 @@ pub(crate) fn matches(node: &Node) -> bool {
     node.domain() == DOMAIN && node.op_type == OP
 }
 
+pub(crate) fn replay_family(node: &Node) -> bool {
+    matches(node) || (node.is_default_domain() && node.op_type == "SwiGLU")
+}
+
 pub(crate) fn check_node(graph: &Graph, node: &Node, opset: u64) -> Result<(), &'static str> {
     let ([Some(gate), Some(up)], [Some(y)]) = (node.inputs(), node.outputs()) else {
         return Err("bind the two proved SwishMul operands and one result");
@@ -177,10 +181,19 @@ pub(crate) fn check_node(graph: &Graph, node: &Node, opset: u64) -> Result<(), &
 }
 
 pub(crate) fn replay_width(graph: &Graph, node: &Node, opset: u64) -> Result<usize, &'static str> {
-    check_node(graph, node, opset)?;
     let ([Some(gate), Some(up)], [Some(y)]) = (node.inputs(), node.outputs()) else {
         return Err("bind certified gate, multiplier and result");
     };
+    if matches(node) {
+        check_node(graph, node, opset)?;
+    } else {
+        if opset != crate::ONNX_OPSET || !nxrt_ir::standard_math::is_unit_swiglu(graph, node) {
+            return Err("bind standard opset-29 SwiGLU with unit alpha and ordered gate/up inputs");
+        }
+        if !check_metadata(graph, [*gate, *up, *y]) {
+            return Err("bind equally shaped dense FP32 gate, up and result tensors to SwiGLU");
+        }
+    }
     if gate == up
         || [gate, up].iter().any(|id| {
             graph.inputs().contains(id)
@@ -307,6 +320,56 @@ mod tests {
                 assert_eq!(proposal.source_nodes, [id]);
             }
         }
+    }
+
+    #[test]
+    fn retained_native_swiglu_admits_ordered_private_scratch_without_rewriting() {
+        let mut graph = fixture(false, None, false, false);
+        let id = graph.value(graph.outputs()[0]).producer().unwrap();
+        let activation = graph
+            .value(graph.node(id).inputs()[0].unwrap())
+            .producer()
+            .unwrap();
+        let [gate_input, up_input] = <[ValueId; 2]>::try_from(graph.inputs()).unwrap();
+        let [gate, up] = [gate_input, up_input].map(|input| {
+            let value = graph.create_value(DataType::Float32, graph.value(input).shape().to_vec());
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(input)],
+                vec![value],
+            ));
+            value
+        });
+        graph.set_node_inputs(id, vec![Some(gate), Some(up)]);
+        graph.remove_node(activation);
+        graph.node_mut(id).set_op_type("SwiGLU");
+        let result = graph.outputs()[0];
+        let consumer = graph.create_value(DataType::Float32, graph.value(result).shape().to_vec());
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(result)],
+            vec![consumer],
+        ));
+        graph.set_outputs(vec![consumer]);
+        assert_eq!(replay_width(&graph, graph.node(id), 29), Ok(9));
+        assert!(replay_width(&graph, graph.node(id), 28).is_err());
+        let mut scaled = graph.clone();
+        scaled
+            .node_mut(id)
+            .attributes_mut()
+            .insert("alpha".into(), Attribute::Float(0.5));
+        assert!(
+            replay_width(&scaled, scaled.node(id), 29)
+                .unwrap_err()
+                .contains("unit alpha")
+        );
+        let mut public = graph.clone();
+        public.add_output(result);
+        assert!(replay_width(&public, public.node(id), 29).is_err());
+        graph.set_node_inputs(id, vec![Some(gate), Some(gate)]);
+        assert!(replay_width(&graph, graph.node(id), 29).is_err());
     }
 
     #[test]

@@ -14,8 +14,8 @@ use nxrt_ir::{DataType, DeviceId};
 
 use nxrt_ep_api::abi::extensions::EP_EXTENSIONS_VERSION;
 use nxrt_ep_api::abi::extensions::{
-    DeviceArgmaxV1, NxrtDeviceGraphApiV1, NxrtDeviceRuntimeApiV1, NxrtOffloadTelemetryV1,
-    ResolvedPluginExtensions,
+    DEVICE_GRAPH_API_V1_BASE_SIZE, DeviceArgmaxV1, NxrtDeviceGraphApiV1, NxrtDeviceRuntimeApiV1,
+    NxrtOffloadTelemetryV1, QueryDeviceGraphApiV1, ResolvedPluginExtensions,
 };
 use nxrt_ep_api::abi::{
     GovernedDeviceMemory, PluginDeviceGeometry, PluginSessionOptions, StrictDevicePluginSpec,
@@ -25,7 +25,8 @@ use nxrt_ep_api::offload::{
     DeviceOffloadPolicy, GlobalOffloadStats, WeightKeyTrace, WeightPagingTraceEntry,
 };
 use nxrt_ep_api::{
-    ArgmaxTieBreak, DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken, EpError, Result,
+    ArgmaxTieBreak, DeviceGraphExecutable, DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken,
+    EpError, Result,
 };
 use nxrt_ir::DeviceType;
 
@@ -446,7 +447,15 @@ impl Drop for CudaPluginFactoryInner {
             // SAFETY: `self.factory` was returned by this library and `_library`
             // is still live during `Drop::drop`.
             let status = unsafe { (self.release_factory)(self.factory) };
-            release_status(status);
+            if let Err(error) = check_status(&self.path, "cuda_plugin.release_factory", status) {
+                eprintln!(
+                    "{error}; retaining the CUDA plugin image and any governed memory for unsettled factory work"
+                );
+                std::mem::forget(Arc::clone(&self._library));
+                if let Some(governed) = &self._governed {
+                    std::mem::forget(governed.clone());
+                }
+            }
             self.factory = std::ptr::null_mut();
         }
     }
@@ -550,6 +559,51 @@ pub struct CudaPluginFactoryHandle {
     inner: Arc<CudaPluginFactoryInner>,
 }
 
+/// A sealed graph executable retaining the exact factory and its issuing stream
+/// until the handle is dropped, even if the installation is revoked earlier.
+pub struct CudaPluginGraphExecutable {
+    owner: Arc<CudaPluginFactoryInner>,
+    raw: std::ptr::NonNull<std::ffi::c_void>,
+    count: unsafe extern "C" fn(*const std::ffi::c_void) -> usize,
+    replay: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> ort::OrtStatusPtr,
+    release: unsafe extern "C" fn(*mut std::ffi::c_void),
+}
+
+// SAFETY: the CUDA plugin synchronizes its executable access, and `owner`
+// keeps its factory and image live through the unique release callback.
+unsafe impl Send for CudaPluginGraphExecutable {}
+// SAFETY: shared calls can only observe or replay a live, immutable executable.
+unsafe impl Sync for CudaPluginGraphExecutable {}
+
+impl DeviceGraphExecutable for CudaPluginGraphExecutable {
+    fn is_live(&self) -> bool {
+        self.segment_count() != 0
+    }
+
+    fn segment_count(&self) -> usize {
+        // SAFETY: the executable and library are pinned by this object.
+        unsafe { (self.count)(self.raw.as_ptr()) }
+    }
+
+    fn replay_segment(&self, index: usize) -> Result<()> {
+        // SAFETY: the executable is live as an object; the plugin checks its
+        // installation and segment index before launching.
+        let status = unsafe { (self.replay)(self.raw.as_ptr(), index) };
+        check_status(
+            &self.owner.path,
+            "cuda_plugin.graph_replay_executable_segment",
+            status,
+        )
+    }
+}
+
+impl Drop for CudaPluginGraphExecutable {
+    fn drop(&mut self) {
+        // SAFETY: this is the unique owner, and the factory has not dropped yet.
+        unsafe { (self.release)(self.raw.as_ptr()) };
+    }
+}
+
 fn validate_runtime_api_table(path: &Path, api: &NxrtDeviceRuntimeApiV1) -> Result<()> {
     let expected_size = std::mem::size_of::<NxrtDeviceRuntimeApiV1>() as u32;
     if api.version != EP_EXTENSIONS_VERSION
@@ -575,9 +629,8 @@ fn validate_runtime_api_table(path: &Path, api: &NxrtDeviceRuntimeApiV1) -> Resu
 }
 
 fn validate_graph_api_table(api: &NxrtDeviceGraphApiV1) -> bool {
-    let expected_size = std::mem::size_of::<NxrtDeviceGraphApiV1>() as u32;
     api.version == EP_EXTENSIONS_VERSION
-        && api.struct_size >= expected_size
+        && api.struct_size >= DEVICE_GRAPH_API_V1_BASE_SIZE
         && api.begin_capture.is_some()
         && api.end_capture.is_some()
         && api.abort_capture.is_some()
@@ -585,6 +638,44 @@ fn validate_graph_api_table(api: &NxrtDeviceGraphApiV1) -> bool {
         && api.reset.is_some()
         && api.retire_owner.is_some()
         && api.has_graph.is_some()
+}
+
+fn query_graph_api_table(
+    path: &Path,
+    query: QueryDeviceGraphApiV1,
+) -> Option<NxrtDeviceGraphApiV1> {
+    let mut api = NxrtDeviceGraphApiV1::default();
+    // SAFETY: queries read the requested size/version and write only that prefix.
+    let mut status = unsafe { query(&mut api) };
+    if status != 0 {
+        // Older implementations may insist on the original exact size.
+        api = NxrtDeviceGraphApiV1 {
+            struct_size: DEVICE_GRAPH_API_V1_BASE_SIZE,
+            ..Default::default()
+        };
+        status = unsafe { query(&mut api) };
+    }
+    if status != 0 || !validate_graph_api_table(&api) {
+        tracing::warn!(
+            plugin = %path.display(), status, version = api.version, size = api.struct_size,
+            "CUDA graph API negotiation failed; graph capture is disabled for this factory"
+        );
+        return None;
+    }
+    if api.struct_size != DEVICE_GRAPH_API_V1_BASE_SIZE
+        && (api.struct_size < std::mem::size_of::<NxrtDeviceGraphApiV1>() as u32
+            || api.retain_executable.is_none()
+            || api.executable_segment_count.is_none()
+            || api.replay_executable_segment.is_none()
+            || api.release_executable.is_none())
+    {
+        tracing::warn!(
+            plugin = %path.display(), size = api.struct_size,
+            "incomplete CUDA graph executable tail; using token replay"
+        );
+        api.struct_size = DEVICE_GRAPH_API_V1_BASE_SIZE;
+    }
+    Some(api)
 }
 
 impl CudaPluginFactoryHandle {
@@ -644,10 +735,10 @@ impl CudaPluginFactoryHandle {
         }
         validate_runtime_api_table(&path, &runtime_api)?;
 
-        let graph_api = plugin.extensions.query_device_graph_api.and_then(|query| {
-            let mut api = NxrtDeviceGraphApiV1::default();
-            (unsafe { query(&mut api) } == 0 && validate_graph_api_table(&api)).then_some(api)
-        });
+        let graph_api = plugin
+            .extensions
+            .query_device_graph_api
+            .and_then(|query| query_graph_api_table(&path, query));
 
         let pairs = cuda_plugin_pre_factory_pairs(ordinal, offload_policy)?;
         let mut kv_cstrings: Vec<(CString, CString)> = Vec::with_capacity(pairs.len());
@@ -1105,6 +1196,98 @@ impl CudaPluginFactoryHandle {
         check_status(&self.inner.path, "cuda_plugin.graph_replay_segment", status)
     }
 
+    /// Retain a sealed executable, if the factory negotiated the optional
+    /// replay tail. The exact token still resets and revokes the installation.
+    pub fn retain_owned_device_graph_executable(
+        &self,
+        token: DeviceGraphToken,
+    ) -> Result<Option<Arc<CudaPluginGraphExecutable>>> {
+        let Some(api) = self.inner.graph_api else {
+            return Ok(None);
+        };
+        if api.struct_size == DEVICE_GRAPH_API_V1_BASE_SIZE {
+            return Ok(None);
+        }
+        let (Some(retain), Some(count), Some(replay), Some(release)) = (
+            api.retain_executable,
+            api.executable_segment_count,
+            api.replay_executable_segment,
+            api.release_executable,
+        ) else {
+            return Err(EpError::KernelFailed(
+                "CUDA plugin graph executable table is incomplete".into(),
+            ));
+        };
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the factory is pinned and `raw` is a writable handle slot.
+        let status = unsafe {
+            retain(
+                self.inner.factory,
+                token.owner().get(),
+                token.slot().index() as u32,
+                token.generation(),
+                &mut raw,
+            )
+        };
+        check_status(
+            &self.inner.path,
+            "cuda_plugin.graph_retain_executable",
+            status,
+        )?;
+        let raw = std::ptr::NonNull::new(raw).ok_or_else(|| {
+            EpError::KernelFailed(
+                "CUDA plugin reported successful graph retain with no executable".into(),
+            )
+        })?;
+        Ok(Some(Arc::new(CudaPluginGraphExecutable {
+            owner: self.inner.clone(),
+            raw,
+            count,
+            replay,
+            release,
+        })))
+    }
+
+    /// Replay independently owned segments in caller order on this factory's
+    /// stream. Separate factories are not interchangeable, even on the same GPU.
+    ///
+    /// Check every step before replay. The plugin still checks liveness at
+    /// launch, so concurrent retirement or a launch failure can stop a sequence
+    /// after a prefix has already executed. Other submissions on the same
+    /// factory can interleave between steps. Callers must serialize work that
+    /// touches the sequence's bindings when interleaving would be unsafe.
+    pub fn replay_graph_sequence(
+        &self,
+        steps: &[(&CudaPluginGraphExecutable, usize)],
+    ) -> Result<()> {
+        for (step, &(executable, index)) in steps.iter().enumerate() {
+            if !Arc::ptr_eq(&self.inner, &executable.owner) {
+                return Err(EpError::KernelFailed(format!(
+                    "CUDA graph replay step {step} belongs to another factory; replay it through its issuing factory and synchronize before dependent work crosses streams"
+                )));
+            }
+            let count = executable.segment_count();
+            if count == 0 {
+                return Err(EpError::KernelFailed(format!(
+                    "CUDA graph replay step {step} no longer has a live installation; recapture and retain the new executable before replay"
+                )));
+            }
+            if index >= count {
+                return Err(EpError::KernelFailed(format!(
+                    "CUDA graph replay step {step} selects segment {index}, but its executable has {count} segments; select a valid segment index"
+                )));
+            }
+        }
+        for (step, &(executable, index)) in steps.iter().enumerate() {
+            executable.replay_segment(index).map_err(|error| {
+                EpError::KernelFailed(format!(
+                    "CUDA graph replay stopped at step {step}, segment {index}: {error}; earlier steps are not rolled back"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn reset_owned_device_graph(&self, token: DeviceGraphToken) -> Result<bool> {
         let f = self
             .inner
@@ -1165,6 +1348,94 @@ impl CudaPluginFactoryHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graph_negotiation_preserves_the_token_prefix() {
+        unsafe extern "C" fn token(
+            _: *mut ort::OrtEpFactory,
+            _: u64,
+            _: u32,
+            _: u64,
+        ) -> ort::OrtStatusPtr {
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn reset(
+            _: *mut ort::OrtEpFactory,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: *mut u8,
+        ) -> ort::OrtStatusPtr {
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn begin(
+            _: *mut ort::OrtEpFactory,
+            _: u64,
+            _: u32,
+            _: u8,
+            _: u64,
+            _: *mut u64,
+        ) -> ort::OrtStatusPtr {
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn retire(_: *mut ort::OrtEpFactory, _: u64) -> ort::OrtStatusPtr {
+            std::ptr::null_mut()
+        }
+
+        fn token_table() -> NxrtDeviceGraphApiV1 {
+            NxrtDeviceGraphApiV1 {
+                begin_capture: Some(begin),
+                end_capture: Some(token),
+                abort_capture: Some(token),
+                replay: Some(token),
+                reset: Some(reset),
+                retire_owner: Some(retire),
+                has_graph: Some(reset),
+                ..Default::default()
+            }
+        }
+
+        unsafe extern "C" fn legacy(out: *mut NxrtDeviceGraphApiV1) -> i32 {
+            // SAFETY: the query caller supplies the initialized size field.
+            if unsafe { std::ptr::addr_of!((*out).struct_size).read() }
+                != DEVICE_GRAPH_API_V1_BASE_SIZE
+            {
+                return -2;
+            }
+            let table = NxrtDeviceGraphApiV1 {
+                struct_size: DEVICE_GRAPH_API_V1_BASE_SIZE,
+                ..token_table()
+            };
+            // SAFETY: the caller requested a writable token prefix.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    std::ptr::from_ref(&table).cast::<u8>(),
+                    out.cast::<u8>(),
+                    DEVICE_GRAPH_API_V1_BASE_SIZE as usize,
+                );
+            }
+            0
+        }
+
+        unsafe extern "C" fn missing_tail(out: *mut NxrtDeviceGraphApiV1) -> i32 {
+            // SAFETY: this fixture receives full writable storage from the host.
+            unsafe { out.write(token_table()) };
+            0
+        }
+
+        unsafe extern "C" fn unavailable(_: *mut NxrtDeviceGraphApiV1) -> i32 {
+            -2
+        }
+
+        let path = Path::new("mock CUDA plugin");
+        for query in [legacy as QueryDeviceGraphApiV1, missing_tail] {
+            let api = query_graph_api_table(path, query).expect("token replay remains available");
+            assert_eq!(api.struct_size, DEVICE_GRAPH_API_V1_BASE_SIZE);
+            assert!(api.replay.is_some());
+            assert!(api.retain_executable.is_none());
+        }
+        assert!(query_graph_api_table(path, unavailable).is_none());
+    }
 
     #[test]
     fn explicit_env_override_wins_and_fails_closed_when_missing() {

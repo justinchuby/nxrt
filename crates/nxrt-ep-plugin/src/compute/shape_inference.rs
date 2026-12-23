@@ -333,6 +333,24 @@ impl ShapeInference {
         shapes: &[Vec<Option<usize>>],
         outputs: usize,
     ) -> Self {
+        // A private rewrite may leave the revision on the graph import.
+        // Resolve it once for both the constant and runtime shape paths.
+        let version = graph
+            .effective_opset(node)
+            .and_then(|opset| i64::try_from(opset).ok());
+        let resolved;
+        let node = if node.version != version || (version.is_some() && node.local_opset().is_none())
+        {
+            let mut planned = node.clone();
+            planned.version = version;
+            if planned.local_opset().is_none() {
+                planned.version = None;
+            }
+            resolved = planned;
+            &resolved
+        } else {
+            node
+        };
         // An immutable rank-1 int64 operand known from inline storage or
         // copied host metadata.
         let constant_i64_operand = |slot: usize| -> Option<Vec<i64>> {
@@ -391,6 +409,26 @@ impl ShapeInference {
                 .attributes
                 .insert("axes".into(), nxrt_ir::Attribute::Ints(axes));
             return Self::for_node(&planned, shapes, outputs);
+        }
+        if node.is_default_domain()
+            && version.is_some_and(|version| reduction_axes_are_input(&node.op_type, version))
+            && let Some(axes) = node
+                .runtime_artifact::<nxrt_ep_api::shape_operands::ImmutableI64Operand>()
+                .and_then(|proof| proof.for_graph(graph, node, 1))
+        {
+            return Self::Reduction {
+                axes: Some(axes.to_vec()),
+                keepdims: node
+                    .attr("keepdims")
+                    .and_then(nxrt_ir::Attribute::as_int)
+                    .unwrap_or(1)
+                    != 0,
+                noop_with_empty_axes: node
+                    .attr("noop_with_empty_axes")
+                    .and_then(nxrt_ir::Attribute::as_int)
+                    .unwrap_or(0)
+                    != 0,
+            };
         }
         Self::for_node(node, shapes, outputs)
     }
@@ -925,22 +963,9 @@ impl ShapeInference {
     }
 }
 
-pub(super) fn reduction_axes_input_since(op: &str) -> Option<i64> {
-    // ONNX moved ReduceSum.axes to optional input[1] in schema 13. The rest of
-    // this reduction family retained the attribute through schema 17 and moved
-    // at schema 18. This is also the reduction-family census: a newly supported
-    // operator must choose its own boundary rather than inherit a blanket one.
-    match op {
-        "ReduceSum" => Some(13),
-        "ReduceMean" | "ReduceProd" | "ReduceMax" | "ReduceMin" | "ReduceL1" | "ReduceL2"
-        | "ReduceLogSum" | "ReduceLogSumExp" | "ReduceSumSquare" => Some(18),
-        _ => None,
-    }
-}
-
-pub(super) fn reduction_axes_are_input(op: &str, opset: i64) -> bool {
-    reduction_axes_input_since(op).is_some_and(|since| opset >= since)
-}
+pub(super) use nxrt_ep_api::shape_operands::{
+    reduction_axes_are_input, reduction_axes_input_since,
+};
 
 pub(super) fn build_dsa_index_select(
     node: &Node,

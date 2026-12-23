@@ -1,0 +1,389 @@
+# onnx-transformers-importer
+
+Build a portable ONNX opset-29 decoder from a **local** Transformers
+`ApertusForCausalLM`, `ArceeForCausalLM`, `BloomForCausalLM`, `CohereForCausalLM`, `Cohere2ForCausalLM`,
+`Exaone4ForCausalLM`, `FalconForCausalLM`, `GemmaForCausalLM`, `Gemma2ForCausalLM`, `Gemma3ForCausalLM`,
+`GlmForCausalLM`, `Glm4ForCausalLM`,
+`GPT2LMHeadModel`, `GPTBigCodeForCausalLM`, `GPTJForCausalLM`, `GPTNeoForCausalLM`,
+`GPTNeoXForCausalLM` (including Pythia),
+`GraniteForCausalLM`, `GraniteMoeForCausalLM`, `GraniteMoeSharedForCausalLM`, `LlamaForCausalLM`,
+`MistralForCausalLM`, `MixtralForCausalLM`, `MptForCausalLM`, `NemotronForCausalLM`,
+`OlmoForCausalLM`, `Olmo2ForCausalLM`, `Olmo3ForCausalLM`, `OlmoeForCausalLM`, `OPTForCausalLM`,
+`PhiForCausalLM`, `Phi3ForCausalLM` (including default-RoPE Phi-4), `Qwen2ForCausalLM` (including Qwen2.5), `Qwen2MoeForCausalLM`,
+`Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`, `SmolLM3ForCausalLM`,
+`StableLmForCausalLM`, or `Starcoder2ForCausalLM`
+checkpoint. Supply `config.json` and exactly one of
+`model.safetensors` or `model.safetensors.index.json` with its original shards.
+The loader confines and retains each immutable source file and validates every
+index assignment and tensor range before binding Mobius initializers.
+
+```rust,ignore
+let imported = onnx_transformers_importer::import_checkpoint(
+    checkpoint_directory,
+    mapping_admission, // Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>
+    Default::default(),
+)?;
+let graph = imported.model.graph;
+let weights = imported.weights; // Keep with the graph; owns the original byte windows.
+```
+
+GPT-2 uses learned absolute positions, fused Q/K/V, affine LayerNorm, and
+the original biased Conv1D projections. Its native `[input, output]` weights
+remain mapped in their original order and use `Gemm` without transposing the
+weight. Both bare and `transformer.` tensor namespaces are supported. Standard
+causal masking replaces legacy serialized mask buffers. Cross-attention,
+layer-index scaling, and reordered upcast attention are not admitted.
+
+BLOOM preserves the original head-grouped biased Q/K/V rows, embedding
+LayerNorm, and append-order ALiBi for unpadded input. Both bare and
+`transformer.` tensor namespaces are supported. Supply `ImportOptions.context_limit`
+as BLOOM has no position table or config-declared positional bound. The
+post-layernorm residual and exact tensor-parallel slicing variants are not admitted.
+
+Apertus keeps its per-head Q/K RMSNorm, optional Llama-3 wavelength scaling,
+and xIELU activation. The original SafeTensors `alpha_p`, `alpha_n`, `beta`,
+and `eps` storage stays mapped; the graph reads them without replacing them
+with constructor defaults.
+
+GPTBigCode (SantaCoder and original StarCoder) uses learned positions and
+output-major fused QKV. Multi-query checkpoints store Q, K, and V
+contiguously, while multi-head checkpoints group Q/K/V by head. Both retain
+the original biased projections and run attention in Float32.
+
+GPT-Neo also uses learned positions and affine LayerNorm. It preserves
+separate bias-free Q/K/V projections and scale-1 attention. Local layers
+use `window_size` keys including the current token; global layers can attend
+to the full prefix. The portable graph returns append-only K/V for both.
+`attention_types` must expand to `num_layers`, and any saved
+`attention_layers` must match that expansion.
+
+GPT-J rotates adjacent feature pairs in the declared head prefix, leaving
+the remaining features unchanged. It shares one pre-normalized token state
+between parallel attention and MLP branches. The logits bias is independent
+of whether `lm_head.weight` is tied to the input embedding.
+
+GPT-NeoX preserves the original head-grouped fused Q/K/V rows and bias.
+The graph reshapes and splits projected activations, not weights. It supports
+sequential or dual-norm parallel residuals and default partial split-half
+RoPE, with matching legacy or nested rotary declarations. Legacy per-layer
+frequency and mask buffers are not needed by the graph.
+
+Phi-3 and Phi-4 checkpoints with default RoPE retain the original contiguous
+Q/K/V and gate/up projections. The graph splits activations rather than copying
+weights and supports full or uniform sliding attention with append-only K/V.
+LongRoPE checkpoints are not yet supported; custom-code discovery is not admitted.
+
+GLM and GLM4 text checkpoints use adjacent-pair RoPE over the declared prefix
+(half the head by default), Q/K/V-only attention biases, and fused SwiGLU
+gate/up weights. GLM4 also applies RMSNorm after each attention and MLP
+projection, before the corresponding residual addition.
+
+Falcon's data-only profiles preserve the original fused QKV rows:
+legacy multi-query weights are contiguous, while legacy multi-head and modern
+grouped-query weights are grouped by head. The graph uses the declared
+sequential, shared-norm parallel, or dual-norm parallel layout. With
+`alibi: true`, unpadded graphs derive the bias from chronological K/V append
+order instead of applying RoPE or using `position_ids` as bias coordinates.
+Custom-code discovery (`auto_map`) is not admitted.
+
+MPT's native Transformers profile uses bias-free projections, contiguous QKV,
+exact GELU, and append-order ALiBi with the original head slope order. It
+honors `clip_qkv` and `softmax_scale`; prefix-LM, Q/K normalization,
+sequence-ID masking, and custom-code variants are not admitted.
+
+OPT keeps the complete learned position table,
+including its two reserved leading rows. Pass unpadded logical `position_ids`;
+the graph indexes the original table at `position_ids + 2`. It supports affine
+pre-norm and post-residual norm layouts. When embedding and hidden widths
+differ (as in OPT-350M), the graph binds the original input/output projections
+and returns the projected `last_hidden_state` used by the language head.
+
+Most remaining decoder profiles use causal attention (including GQA) and split-half RoPE,
+with a SiLU-gated MLP except where noted. Llama and Mistral
+attention are bias-free. Qwen2 retains its Q/K/V biases; Qwen3 requires an explicit `head_dim`,
+retains the declared attention biases, and normalizes Q and K per head before RoPE.
+Mistral requires an explicit `sliding_window`: a positive width for all layers
+or `null` for full attention. Qwen can mix full and sliding attention with
+`use_sliding_window: true`, a positive `sliding_window`, and an explicit
+`layer_types` schedule. An unannotated legacy Qwen window schedule is rejected.
+Qwen2 MoE (including Qwen1.5-MoE) accepts original per-expert matrices and
+grouped banks without repacking. It adds a sigmoid-gated shared SwiGLU
+branch independently of the selected experts and their optional normalization.
+Granite retains declared attention and MLP biases. Its embedding and residual
+multipliers, attention score scale, and inverse logits divisor are represented
+in the shared graph.
+Granite MoE keeps the same gains, accepts published `input_linear`/`output_linear`
+expert banks and newer grouped banks, and applies softmax only after selecting
+the top router logits.
+Granite MoE Shared also binds the fused `shared_mlp.input_linear` and output
+projection when `shared_intermediate_size` is positive. The shared SwiGLU
+branch is added to the routed output before residual scaling.
+Mixtral and Qwen3 MoE support the current Transformers grouped expert layout: `mlp.gate.weight`,
+`mlp.experts.gate_up_proj`, and `mlp.experts.down_proj` in each layer. It keeps
+these byte ranges intact and exports top-k routing with standard ONNX. The
+original published per-expert layouts are also supported: Mixtral
+`block_sparse_moe.experts.*.w1/w2/w3` and Qwen3 MoE
+`mlp.experts.*.gate_proj/up_proj/down_proj`. Split experts keep their original
+source windows and are not repacked into continuous banks. Auxiliary
+router-logit outputs are not admitted.
+Qwen3 MoE can mix routed and dense layers and honor `norm_topk_prob`; its
+attention window is global, as in the pinned Transformers profile.
+OLMoE uses the same grouped expert banks and its declared `norm_topk_prob`.
+It normalizes the full Q/K projections before optional Q/K/V clipping and
+RoPE. Published split-expert OLMoE checkpoints also keep each original
+matrix mapped separately. The graph gathers routed activations and takes
+empty weight views for inactive experts before casting, rather than
+reconstructing grouped weight banks.
+OLMo 2 normalizes each whole Q/K projection before splitting heads, and applies
+RMSNorm to both branch outputs before adding their residuals.
+OLMo 3 retains those norms and mixes sliding and full attention. Its full
+attention can use YaRN with Transformers' truncated correction bounds and cos/sin
+multiplier, independently of the local RoPE regime.
+Original OLMo uses weightless centered LayerNorm instead and applies optional
+Q/K/V clipping before RoPE.
+StableLM retains affine LayerNorm, optional Q/K/V biases, partial RoPE, and
+the declared sequential or shared-normalization parallel residual. Its
+optional individual per-head Q/K LayerNorm weights are not admitted yet.
+Llama `llama3` RoPE (as used in Llama 3.1/3.2) is accepted in either
+`rope_scaling` or `rope_parameters`. The exporter derives the three frequency
+bands from the source configuration, independently of any runtime context cap.
+EXAONE 4 also accepts `llama3` RoPE and keeps its per-head Q/K and branch-output
+RMSNorms. For hybrid attention, declare `sliding_window` and explicit
+`layer_types`; the local layers rotate, and the global layers do not. With
+`sliding_window: null`, all layers use full attention with RoPE.
+SmolLM3 uses `no_rope_layers` (`0` skips RoPE, `1` enables it) or
+`no_rope_layer_interval`. If no explicit `layer_types` are supplied, an
+enabled sliding window applies only to its NoPE layers.
+StarCoder2 uses affine LayerNorm and original `mlp.c_fc` / `mlp.c_proj` weights
+with tanh-approximated GELU. Its `use_bias` applies to both attention and MLP
+projections, and `sliding_window` controls a uniform local-attention window.
+Phi uses partial RoPE, affine LayerNorm, shared-normalization parallel residuals,
+and a plain `gelu_new` feed-forward layer. Its logits bias remains independent
+when the head shares embedding weights. Optional Q/K LayerNorm is not admitted.
+Dense Nemotron uses partial split-half RoPE and an ungated ReLU-squared MLP.
+The graph adds one to the original LayerNorm scale in storage precision
+before Float32 normalization, without rewriting the checkpoint.
+Dense Arcee AFM uses RMSNorm and ReLU-squared with default or YaRN RoPE.
+YaRN accepts matching legacy `type` and `rope_type` fields and keeps
+the original configured attention multiplier.
+Cohere Command R uses adjacent-pair RoPE, scale-only centered LayerNorm shared
+by parallel attention and MLP, and a direct `logit_scale` (default `0.0625`).
+`use_qk_norm: true` retains the original `[heads, head_width]` Q/K scales,
+with separate query and KV head counts.
+Cohere2 shares the centered normalization and logits multiplier, but applies
+RoPE only to sliding-attention layers. Full-attention layers do not rotate.
+It accepts explicit `layer_types` or the legacy `sliding_window_pattern`
+(every fourth layer is global by default).
+Gemma uses a tanh-approximated gated GELU (including the original legacy `gelu`
+config spelling). The graph adds one to its stored RMS scales and rounds the
+embedding multiplier to the original embedding dtype before Float32 compute.
+Gemma 2 reuses these rules and additionally keeps its pre- and post-branch
+normalization, alternating local attention, query scale, and independent
+attention and logits caps. Null caps remain disabled.
+Text-only Gemma 3 additionally applies offset RMSNorm to each Q/K head and
+supports independent default or linear RoPE for full and sliding layers.
+Multimodal Gemma 3 checkpoints are not admitted by this text profile.
+Outside GPT-2, projections retain Transformers' `[output, input]` rows even
+for square matrices. The model uses the same Mobius dense decoder as GGUF,
+but each importer keeps the checkpoint's own rotary basis. The graph has
+`input_ids`, `position_ids`, and append-only K/V ports, and returns `logits`,
+`last_hidden_state`, and the next K/V. Do not exchange raw caches across
+graphs unless their cache contracts and rotary bases match.
+
+Original storage must be homogeneous Float16, BFloat16, or Float32.
+Float32 storage requires explicit `dtype` or `torch_dtype` in `config.json`:
+this preserves an original Float32 checkpoint, not a conversion to wider
+storage. Mobius emits explicit casts and computes in Float32, so this is not a
+bitwise match for a Transformers execution using reduced-precision arithmetic.
+Declared dtype must match the files. A tied head uses the embedding initializer;
+an explicit `lm_head.weight` is only accepted if its stored bytes are identical.
+Untied checkpoints require the head as an independent key.
+
+Unsupported config or tensor fields fail closed. This frontend does not fetch
+from the Hub, run custom model code, load tokenizers, or support other RoPE
+scaling profiles, quantization, adapters, multimodal variants, or unlisted
+architectures.
+
+## Adding a decoder profile
+
+Declare the built-in key and its source policies in `src/registry.rs`. Keep
+shared shape and dtype admission in `src/config.rs`; attention windows,
+normalization and gains, rotary parameters, and expert routing each have a
+separate module under `src/config/`. Reuse the existing policies where the
+checkpoint semantics match. When a family has a materially different source
+schema, register its preparation function in `CAUSAL_PREPARERS` instead.
+Keep tensor roles in the importer and graph lowering in Mobius. The same
+registry reserves all built-in keys from custom registration.
+
+## Image classification and features
+
+`import_image_classification_checkpoint` imports `ViTForImageClassification`
+and `ViTMSNForImageClassification`.
+Supply Float32 `pixel_values` in `[1, 3, height, width]` order, already resized
+and normalized using the checkpoint's image processor. The first profile uses
+the original square image and patch sizes without position interpolation. The
+opset-29 graph preserves the patch convolution, class token and position table,
+and returns raw `[1, num_labels]` logits from the final class token. Float32
+checkpoints require an explicit `dtype` or `torch_dtype` declaration.
+`import_image_feature_checkpoint` returns the full `[1, 1 + patches, hidden]`
+sequence for `ViTModel` and `ViTMSNModel` or their classifier backbones,
+without retaining unused pooler or mask parameters.
+
+The same fixed-image path supports `Dinov2ForImageClassification` with the
+original LayerScale tensors and a classifier over CLS concatenated with
+mean-pooled patches. `import_image_feature_checkpoint` returns the full
+`[1, 1 + patches, hidden]` sequence for `Dinov2Model` or its classifier
+backbone. Resize pixels to the model's declared image size for this profile:
+position interpolation, mask tokens and SwiGLU FFNs are not used.
+`Dinov2WithRegistersModel` and `Dinov2WithRegistersForImageClassification`
+add the original register rows after CLS without adding position embeddings
+to them. Feature output includes those rows; classification excludes them
+from the patch mean.
+
+`ResNetForImageClassification` accepts symbolic image height and width.
+It preserves the original convolutions and inference BatchNorm statistics
+for basic and bottleneck stages, then globally averages the final feature
+map before returning raw classifier logits.
+
+`MobileNetV2ForImageClassification` uses the checkpoint's inverted residual
+blocks with ReLU6 and inference BatchNorm. Its TensorFlow padding mode uses
+standard ONNX `SAME_UPPER` for symbolic image sizes. `MobileNetV2Model` and
+classifier backbones can also return the unpooled NCHW feature map. The
+initial profile supports `output_stride=32` with no dilated stage overrides.
+
+`DeiTModel`, `DeiTForImageClassification`, and
+`DeiTForImageClassificationWithTeacher` use the checkpoint's fixed square
+RGB patch grid. Feature extraction includes both positioned prefix tokens
+before the raster patches. The regular classifier reads CLS; the teacher
+variant averages raw logits from the original CLS and distillation heads.
+Float32 checkpoints without a precision field must explicitly declare
+`dtype: "float32"` (or `torch_dtype: "float32"`) in their local config.
+
+`IJepaModel` and `IJepaForImageClassification` use a fixed square RGB patch
+grid without a class token. Features contain only final normalized raster
+patches. The classifier averages those token rows before applying the
+original affine head.
+
+`PoolFormerModel` and `PoolFormerForImageClassification` support symbolic
+image height and width. Patch convolutions, single-group normalization, and
+optional LayerScale retain their original weights. Pooling excludes padding
+from the token-mixing average. Feature extraction returns the unnormalized
+NCHW backbone map; the classifier alone applies final GroupNorm and spatial
+mean before the affine head. Input sizes must remain valid at each patch stage.
+
+`ConvNextForImageClassification` and `ConvNextV2ForImageClassification`
+also admit symbolic image height and width. They retain the original
+depthwise and pointwise weights, with LayerScale for V1 or Global Response
+Normalization for V2. Inputs must be large enough for every downsampling
+stage.
+
+The feature importer returns the unpooled `[1, channels, height, width]`
+map for `ResNetModel`, `ConvNextModel`, and `ConvNextV2Model` or their
+classifier backbones. Its `ImageFeatureLayout` distinguishes spatial
+feature maps from Transformer token sequences. The convolutional profiles
+do not retain classification or pooler parameters for feature extraction.
+
+## Feature extraction
+
+`import_encoder_checkpoint` exports the encoder trunk from local `AlbertModel`,
+`AlbertForMaskedLM`, `BertModel`,
+`BertForMaskedLM`, `DistilBertModel`, `DistilBertForMaskedLM`, `RobertaModel`,
+`RobertaForMaskedLM`, `XLMRobertaModel`, `XLMRobertaForMaskedLM`, `CamembertModel`, `CamembertForMaskedLM`,
+`XLMRobertaXLModel`, `XLMRobertaXLForMaskedLM`,
+`RobertaPreLayerNormModel`, `RobertaPreLayerNormForMaskedLM`,
+`ModernBertModel`, `ModernBertForMaskedLM`, `MPNetModel`, and `MPNetForMaskedLM` checkpoints,
+without their pooler or language model head. Their opset-29 graphs take
+batch-one Int64 `input_ids` and `attention_mask` (nonzero marks a visible key).
+ALBERT, BERT, MegatronBERT, RemBERT, ELECTRA, Data2VecText, and RoBERTa-family
+graphs additionally take `token_type_ids`;
+DistilBERT, ModernBERT, and MPNet have no segment input. RoBERTa, XLM-R,
+CamemBERT, MPNet, and Data2VecText count non-padding tokens from `pad_token_id + 1` independently
+of the mask.
+All profiles return Float32 `hidden_states`. As with the decoder importer, an
+original Float32 checkpoint requires an explicit `dtype` or `torch_dtype`
+declaration.
+
+XLM-RoBERTa-XL and RoBERTa-PreLayerNorm normalize before attention and
+feed-forward branches and after the last encoder layer. RoBERTa-PreLayerNorm
+also preserves its original embedding LayerNorm.
+
+MegatronBERT and Data2VecText support feature extraction, masked-language logits,
+and sequence and token classification. MegatronBERT has no embedding
+normalization: it normalizes before both residual branches and after the
+last layer. Data2VecText uses the RoBERTa-style post-residual layout and
+the original `data2vec_text.` parameter namespace.
+
+ALBERT sums and normalizes its original narrow word, position and segment
+embeddings before the learned hidden-width projection. Its encoder reuses
+each original layer group's parameters across the declared logical depths.
+Masking and segment IDs retain the same contract as BERT.
+
+RemBERT supports `RemBertModel`, `RemBertForMaskedLM` and sequence and token
+classification. It projects normalized input embeddings into the encoder
+width and keeps the separate masked-language output embedding width. The
+vocabulary matrix is untied and retains its original storage.
+
+ELECTRA supports `ElectraModel`, `ElectraForMaskedLM`, `ElectraForPreTraining`,
+and its sequence and token classifiers. Its encoder normalizes the original
+embedding-width rows before projecting them to hidden width when those widths
+differ. The masked generator projects back to embedding width and uses exact
+GELU before its head LayerNorm. The sequence classifier also uses exact GELU.
+`import_replaced_token_detection_checkpoint` imports `ElectraForPreTraining`
+as raw `[1, sequence]` `logits`, one score per token, without sigmoid. Feature
+extraction omits these task heads.
+
+ModernBERT preserves fused Q/K/V and GeGLU weights, with separate rotary bases
+for its global and bidirectional local layers. The local mask includes both
+boundaries at distance `local_attention / 2` and combines with the padding
+mask. Both the legacy periodic schedule and resolved `layer_types` are supported.
+
+MPNet uses padding-aware absolute embedding indices and a separate shared
+relative attention bias over physical token positions. Both bare and
+`mpnet.` checkpoint namespaces are supported.
+
+`import_masked_lm_checkpoint` selects the logits task for the supported
+`ForMaskedLM` architectures. It takes the same encoder inputs and returns
+per-token Float32 `logits`; the caller supplies mask tokens in `input_ids`.
+The original transform, LayerNorm and decoder bias are retained. For tied
+heads, an explicitly stored decoder weight or duplicate bias must match the
+original tensor it aliases.
+
+`import_sequence_classification_checkpoint` selects raw `[1, num_labels]`
+`logits` for the supported `ForSequenceClassification` architectures. It
+keeps the original first-token pooling transform, activation and classifier
+projection, and validates the checkpoint's label count and index mappings.
+ALBERT uses its original pooler followed by tanh.
+
+`import_token_classification_checkpoint` selects `ForTokenClassification`
+checkpoints for ALBERT, BERT, MegatronBERT, DistilBERT, ELECTRA, RemBERT,
+RoBERTa (including PreLayerNorm), XLM-R, XLM-R XL, CamemBERT, and Data2VecText.
+It applies the original classifier
+directly to each encoder row and returns raw Float32 `[1, sequence, num_labels]`
+`logits` in checkpoint label order. The attention mask controls key visibility;
+it does not zero the logits at masked token positions. Feature extraction
+can also load these checkpoints without retaining their classifier.
+
+## Encoder-decoder generation
+
+`import_encoder_decoder_checkpoint` exports two opset-29 graphs for
+`T5ForConditionalGeneration` and `MT5ForConditionalGeneration` SafeTensors
+checkpoints. It supports ReLU and
+the T5 v1.1 `gated-gelu` profile, which applies tanh-approximated GELU to
+`wi_0` before multiplying by `wi_1`.
+Supply a positive `context_limit` if the config has no `n_positions`. The
+batch-one encoder takes Int64 `input_ids` and `attention_mask` and returns
+Float32 `hidden_states`. Pass those states as `encoder_hidden_states` and the
+same mask as `encoder_attention_mask` to the decoder. A nonzero mask value
+marks a visible encoder key. Supply unpadded target `input_ids` and empty
+self-attention KV on the first call; feed the returned KV back for subsequent
+calls. The decoder returns raw Float32 `logits`. Original T5 applies
+`1 / sqrt(d_model)` before the tied head. T5 v1.1 disables this gain with
+legacy `tie_word_embeddings: false` or `scale_decoder_outputs: false`.
+Multilingual mT5 defaults to `gated-gelu` and always uses unscaled logits.
+An unscaled checkpoint uses a distinct saved `lm_head.weight` when present,
+or the shared embedding otherwise. The decoder does not cache cross
+projections or take a decoder padding mask.
+
+Keep each graph with its returned store. Both stores retain the same original
+SafeTensors mapping for `shared.weight`; explicitly saved tied aliases must
+be byte-identical. PyTorch `.bin` checkpoints are not admitted.

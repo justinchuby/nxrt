@@ -3681,20 +3681,40 @@ mod tests {
 
     #[test]
     fn integer_strip_rows8_matches_original_layout_strip_on_unaligned_groups() {
-        use crate::kernels::packed_projection::q8_k_rows8;
         let k = 512usize;
         // Two full rows8 groups plus a five-feature original-layout tail.
         let n = 21usize;
-        let rows = 7usize;
-        let fmt = BlockFormat::Onnx(Format::Q4K);
+        // 7 rows stay on AVX-512 VNNI; on AMX hosts 17 adds a one-row VNNI
+        // tail and 73 a partial second 64-row strip.
+        let q4k = BlockFormat::Onnx(Format::Q4K);
+        for (fmt, seed) in [
+            (q4k, 2200),
+            (BlockFormat::Q5K, 2300),
+            (BlockFormat::Q6K, 2400),
+        ] {
+            for rows in [7usize, 17, 73] {
+                integer_strip_rows8_matches_original_layout_strip(fmt, k, n, rows, seed);
+            }
+        }
+    }
+
+    fn integer_strip_rows8_matches_original_layout_strip(
+        fmt: BlockFormat,
+        k: usize,
+        n: usize,
+        rows: usize,
+        seed: u64,
+    ) {
+        use crate::kernels::packed_projection::q8_k_rows8;
         let dot = IntegerRowDot::new(ActivationArithmetic::Q8K, fmt)
             .unwrap()
             .unwrap();
-        let packed = rand_packed_finite(fmt, k, n, 2200);
+        let packed = rand_packed_finite(fmt, k, n, seed);
         let row_bytes = k.div_ceil(fmt.qk()) * fmt.block_bytes();
-        let mut rows8 = vec![0u8; q8_k_rows8::bytes(fmt, k, n).unwrap()];
-        q8_k_rows8::repack(&packed, k, n, &mut rows8).unwrap();
-        let x = rand_f32(rows * k, 2201);
+        let mut rows8 =
+            vec![0u8; q8_k_rows8::bytes_for(ActivationArithmetic::Q8K, fmt, k, n).unwrap()];
+        q8_k_rows8::repack_for(ActivationArithmetic::Q8K, fmt, &packed, k, n, &mut rows8).unwrap();
+        let x = rand_f32(rows * k, seed + 1);
         let (acts, stride) = quantize_rows("test", dot, &x, rows, k).unwrap();
         for features in [0..n, 3..n, 9..16, 5..6, 8..16, 16..n, 13..19] {
             let mut expected = vec![None; rows * n];

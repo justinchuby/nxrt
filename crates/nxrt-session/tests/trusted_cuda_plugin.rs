@@ -2,6 +2,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
+use nxrt_ep_api::DeviceGraphExecutable;
 use nxrt_ep_api::abi::PluginPartitionArtifact;
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{DataType, DeviceType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
@@ -15,6 +16,238 @@ use nxrt_session::{
 mod half_tree;
 #[path = "support/legacy_ml_classifier.rs"]
 mod legacy_ml_classifier;
+#[path = "support/mixed_device_cover.rs"]
+mod mixed_device_cover;
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_EP_LIB"]
+fn cuda_factory_sealed_executable_replays_exact_segments() -> Result<(), Box<dyn std::error::Error>>
+{
+    use nxrt_ep_api::{DeviceGraphOwner, DeviceGraphSlot};
+    use nxrt_session::plugin_interop::cuda::CudaPluginFactoryHandle;
+
+    let factory = CudaPluginFactoryHandle::open(0, None, None)?;
+    let owner = DeviceGraphOwner::new();
+    let slot = DeviceGraphSlot::Primary;
+    let input = [3u8; 8];
+    let seam = [7u8; 8];
+    let mut source = factory.allocate(input.len(), 16)?;
+    let mut intermediate = factory.allocate(input.len(), 16)?;
+    let mut output = factory.allocate(input.len(), 16)?;
+    factory.copy_from_host(&input, &mut source)?;
+
+    let token = factory.begin_owned_device_graph_capture(owner, slot, None)?;
+    factory.copy_device_to_device(&source, 0, &mut intermediate, 0, input.len())?;
+    factory.end_owned_device_graph_capture(token)?;
+    assert_eq!(
+        factory.begin_owned_device_graph_capture(owner, slot, Some(token))?,
+        token
+    );
+    factory.copy_device_to_device(&intermediate, 0, &mut output, 0, input.len())?;
+    factory.end_owned_device_graph_capture(token)?;
+
+    let sealed = factory
+        .retain_owned_device_graph_executable(token)?
+        .expect("CUDA executable tail");
+    assert_eq!(sealed.segment_count(), 2);
+    assert!(sealed.replay_segment(2).is_err());
+    assert!(
+        factory
+            .begin_owned_device_graph_capture(owner, slot, Some(token))
+            .expect_err("cannot extend a sealed executable")
+            .to_string()
+            .contains("sealed")
+    );
+    sealed.replay_segment(0)?;
+    let mut actual = [0; 8];
+    factory.copy_to_host(&intermediate, &mut actual)?;
+    assert_eq!(actual, input);
+    factory.copy_from_host(&seam, &mut intermediate)?;
+    sealed.replay_segment(1)?;
+    factory.copy_to_host(&output, &mut actual)?;
+    assert_eq!(actual, seam);
+
+    assert!(factory.reset_owned_device_graph(token)?);
+    assert!(!sealed.is_live());
+    let replacement = factory.begin_owned_device_graph_capture(owner, slot, None)?;
+    assert_ne!(replacement, token);
+    factory.copy_device_to_device(&source, 0, &mut output, 0, input.len())?;
+    factory.end_owned_device_graph_capture(replacement)?;
+    assert!(
+        sealed
+            .replay_segment(0)
+            .expect_err("stale handle must stay revoked")
+            .to_string()
+            .contains("not installed")
+    );
+    let next = factory
+        .retain_owned_device_graph_executable(replacement)?
+        .unwrap();
+    next.replay_segment(0)?;
+    factory.copy_to_host(&output, &mut actual)?;
+    assert_eq!(actual, input);
+    assert!(factory.reset_owned_device_graph(replacement)?);
+    factory.retire_owned_device_graphs(owner)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_EP_LIB"]
+fn cuda_factory_replays_independent_graph_owners_in_host_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::{DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken};
+    use nxrt_session::plugin_interop::cuda::{
+        CudaPluginBuffer, CudaPluginFactoryHandle, CudaPluginGraphExecutable,
+    };
+
+    fn capture_copy(
+        factory: &CudaPluginFactoryHandle,
+        owner: DeviceGraphOwner,
+        source: &CudaPluginBuffer,
+        output: &mut CudaPluginBuffer,
+    ) -> nxrt_ep_api::Result<(DeviceGraphToken, Arc<CudaPluginGraphExecutable>)> {
+        let token =
+            factory.begin_owned_device_graph_capture(owner, DeviceGraphSlot::Primary, None)?;
+        factory.copy_device_to_device(source, 0, output, 0, 8)?;
+        factory.end_owned_device_graph_capture(token)?;
+        Ok((
+            token,
+            factory
+                .retain_owned_device_graph_executable(token)?
+                .expect("CUDA executable tail"),
+        ))
+    }
+
+    let factory = CudaPluginFactoryHandle::open(0, None, None)?;
+    let producer = DeviceGraphOwner::new();
+    let consumer = DeviceGraphOwner::new();
+    let input = [2, 4, 6, 8, 10, 12, 14, 16];
+    let sentinel = [0x5a; 8];
+    let mut source = factory.allocate(8, 16)?;
+    let mut edge = factory.allocate(8, 16)?;
+    let mut output = factory.allocate(8, 16)?;
+    factory.copy_from_host(&input, &mut source)?;
+    let (producer_token, first) = capture_copy(&factory, producer, &source, &mut edge)?;
+    let (consumer_token, second) = capture_copy(&factory, consumer, &edge, &mut output)?;
+
+    let foreign_factory = CudaPluginFactoryHandle::open(0, None, None)?;
+    let mut foreign_source = foreign_factory.allocate(8, 16)?;
+    let mut foreign_output = foreign_factory.allocate(8, 16)?;
+    foreign_factory.copy_from_host(&input, &mut foreign_source)?;
+    let foreign_owner = DeviceGraphOwner::new();
+    let (foreign_token, foreign) = capture_copy(
+        &foreign_factory,
+        foreign_owner,
+        &foreign_source,
+        &mut foreign_output,
+    )?;
+
+    let mut actual = [0; 8];
+    for (invalid, message) in [
+        ((second.as_ref(), 1), "selects segment 1"),
+        ((foreign.as_ref(), 0), "belongs to another factory"),
+    ] {
+        factory.copy_from_host(&sentinel, &mut edge)?;
+        let error = factory
+            .replay_graph_sequence(&[(first.as_ref(), 0), invalid])
+            .unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+        factory.copy_to_host(&edge, &mut actual)?;
+        assert_eq!(
+            actual, sentinel,
+            "preflight must not launch the valid prefix"
+        );
+    }
+
+    factory.replay_graph_sequence(&[(second.as_ref(), 0), (first.as_ref(), 0)])?;
+    factory.copy_to_host(&output, &mut actual)?;
+    assert_eq!(
+        actual, sentinel,
+        "the host's order controls the data dependency"
+    );
+    factory.copy_from_host(&sentinel, &mut edge)?;
+    factory
+        .clone()
+        .replay_graph_sequence(&[(first.as_ref(), 0), (second.as_ref(), 0)])?;
+    factory.copy_to_host(&output, &mut actual)?;
+    assert_eq!(actual, input);
+
+    assert!(factory.reset_owned_device_graph(producer_token)?);
+    factory.retire_owned_device_graphs(producer)?;
+    assert!(!first.is_live());
+    assert!(second.is_live());
+    factory.copy_from_host(&sentinel, &mut output)?;
+    let error = factory
+        .replay_graph_sequence(&[(second.as_ref(), 0), (first.as_ref(), 0)])
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no longer has a live installation"),
+        "{error}"
+    );
+    factory.copy_to_host(&output, &mut actual)?;
+    assert_eq!(actual, sentinel);
+    factory.replay_graph_sequence(&[(second.as_ref(), 0)])?;
+    factory.copy_to_host(&output, &mut actual)?;
+    assert_eq!(actual, input);
+    assert!(factory.reset_owned_device_graph(consumer_token)?);
+    factory.retire_owned_device_graphs(consumer)?;
+    assert!(foreign_factory.reset_owned_device_graph(foreign_token)?);
+    foreign_factory.retire_owned_device_graphs(foreign_owner)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_EP_LIB"]
+fn cuda_factory_rejected_finish_keeps_capture_and_provisional_buffer_pins()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::{DeviceGraphOwner, DeviceGraphSlot};
+    use nxrt_session::plugin_interop::cuda::CudaPluginFactoryHandle;
+
+    let factory = CudaPluginFactoryHandle::open(0, None, None)?;
+    let expected = [1, 3, 5, 7, 9, 11, 13, 15];
+    let mut source = factory.allocate(expected.len(), 16)?;
+    let mut destination = factory.allocate(expected.len(), 16)?;
+    factory.copy_from_host(&expected, &mut source)?;
+
+    let owner = DeviceGraphOwner::new();
+    let token = factory.begin_owned_device_graph_capture(owner, DeviceGraphSlot::Primary, None)?;
+    factory.copy_device_to_device(&source, 0, &mut destination, 0, expected.len())?;
+    let (end, abort) = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                (
+                    factory.end_owned_device_graph_capture(token),
+                    factory.abort_owned_device_graph_capture(token),
+                )
+            })
+            .join()
+            .unwrap()
+    });
+
+    // The initiating thread still owns the recording and its buffer pins.
+    factory.end_owned_device_graph_capture(token)?;
+    for rejected in [end, abort] {
+        assert!(
+            rejected
+                .expect_err("the other thread cannot settle capture")
+                .to_string()
+                .contains("thread that began")
+        );
+    }
+
+    // Deallocation after settlement must defer while the installed graph
+    // can still read this source.
+    drop(source);
+    factory.replay_owned_device_graph_segment(token, 0)?;
+    let mut actual = [0; 8];
+    factory.copy_to_host(&destination, &mut actual)?;
+    assert_eq!(actual, expected);
+    assert!(factory.reset_owned_device_graph(token)?);
+    factory.retire_owned_device_graphs(owner)?;
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
@@ -70,6 +303,796 @@ fn cuda_plugin_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .ok_or("set NXRT_CUDA_PLUGIN_PATH to the separately built CUDA-enabled plugin cdylib")?
         .canonicalize()?)
+}
+
+#[path = "../../../tests/fixtures/cuda_fixed_pair_source.rs"]
+mod fixed_pair_source;
+
+#[test]
+fn fixed_pair_mixed_source_preserves_visible_prefix_and_physical_fp16_tails()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{CACHE, ROW, authored};
+    let mut source = InferenceSession::from_graph(authored(0, false))?;
+    let half = |bits: &[u16]| {
+        bits.iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    // At a cold start, a finite poisoned tail must remain physically intact
+    // in the source graph but not change its sole observable attention result.
+    let pk = Tensor::from_raw(DataType::Float16, CACHE.to_vec(), &half(&[0x4800; 24]))?;
+    let pv = Tensor::from_raw(DataType::Float16, CACHE.to_vec(), &half(&[0x4c00; 24]))?;
+    let uk = Tensor::from_raw(DataType::Float16, ROW.to_vec(), &half(&[0x3c00; 4]))?;
+    let uv = Tensor::from_raw(DataType::Float16, ROW.to_vec(), &half(&[0x4000; 4]))?;
+    let q = Tensor::from_f32(&ROW, &[1.; 4])?;
+    let pos = Tensor::from_i64(&[1, 1], &[0])?;
+    let out = source.run(&[
+        ("pk", &pk),
+        ("pv", &pv),
+        ("uk", &uk),
+        ("uv", &uv),
+        ("q", &q),
+        ("position_ids", &pos),
+    ])?;
+    for (state, (prefix, tail)) in out[..2].iter().zip([(0x3c00, 0x4800), (0x4000, 0x4c00)]) {
+        let expected = [prefix; 2]
+            .into_iter()
+            .chain([tail; 10])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            state.as_bytes(),
+            [half(&expected), half(&expected)].concat()
+        );
+    }
+    assert_eq!(out[2].as_bytes(), [2_f32.to_le_bytes(); 4].concat());
+    Ok(())
+}
+
+#[test]
+fn fixed_pair_prefill_source_uses_distinct_prefixes_per_query()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{PREFILL_CACHE, PREFILL_ROWS, authored_fixed};
+    let rows = [1, 2, PREFILL_ROWS, 2];
+    let bytes = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let mut source =
+        InferenceSession::from_graph(authored_fixed(0, false, PREFILL_ROWS, PREFILL_CACHE[2]))?;
+    let past = Tensor::from_raw(
+        DataType::Float16,
+        PREFILL_CACHE.to_vec(),
+        &bytes(&vec![999.; PREFILL_CACHE.iter().product()]),
+    )?;
+    let key = Tensor::from_raw(DataType::Float16, rows.to_vec(), &bytes(&[0.; 8]))?;
+    let value = Tensor::from_raw(
+        DataType::Float16,
+        rows.to_vec(),
+        &bytes(&[2., 4., 6., 8., 10., 20., 30., 40.]),
+    )?;
+    let q = Tensor::from_f32(&rows, &[0.; 8])?;
+    let positions = Tensor::from_i64(&[1, PREFILL_ROWS], &[0, 1])?;
+    let outputs = source.run(&[
+        ("pk", &past),
+        ("pv", &past),
+        ("uk", &key),
+        ("uv", &value),
+        ("q", &q),
+        ("position_ids", &positions),
+    ])?;
+    assert_eq!(
+        outputs[2].as_bytes(),
+        [2_f32, 4., 4., 6., 10., 20., 20., 30.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[test]
+fn fixed_pair_transition_source_keeps_one_cursor_across_widths()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{TRANSITION_CAPACITY, authored_transition};
+    let cache = [1, 2, TRANSITION_CAPACITY, 2];
+    let mut source = InferenceSession::from_graph(authored_transition(0, false))?;
+    let tail = fixed_pair_f16(&vec![4096.; cache.iter().product()]);
+    let mut pk = Tensor::from_raw(DataType::Float16, cache.to_vec(), &tail)?;
+    let mut pv = pk.clone();
+    let mut past = 0;
+    for width in [2, 1, 2] {
+        let live = past + width;
+        let row = [1, 2, width, 2];
+        let uk = Tensor::from_raw(
+            DataType::Float16,
+            row.to_vec(),
+            &fixed_pair_f16(&vec![0.; width * 4]),
+        )?;
+        let values = |value: fn(usize, usize) -> f32| {
+            (0..2)
+                .flat_map(|head| (past..live).flat_map(move |pos| [value(head, pos); 2]))
+                .collect::<Vec<_>>()
+        };
+        let uv = Tensor::from_raw(
+            DataType::Float16,
+            row.to_vec(),
+            &fixed_pair_f16(&values(|h, p| (10 * h + p + 1) as f32)),
+        )?;
+        let q = Tensor::from_f32(&row, &vec![0.; width * 4])?;
+        let pos = Tensor::from_i64(
+            &[1, width],
+            &(past..live).map(|p| p as i64).collect::<Vec<_>>(),
+        )?;
+        let mut out = source.run(&[
+            ("pk", &pk),
+            ("pv", &pv),
+            ("uk", &uk),
+            ("uv", &uv),
+            ("q", &q),
+            ("position_ids", &pos),
+        ])?;
+        let actual: Vec<_> = out[2]
+            .as_bytes()
+            .chunks_exact(4)
+            .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert_fixed_pair_values(
+            &actual,
+            &values(|h, p| (10 * h) as f32 + (p + 2) as f32 / 2.),
+            live,
+            "symbolic authored CPU Y",
+        );
+        pk = out.remove(0);
+        pv = out.remove(0);
+        past = live;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_fixed_pair_replays_closed_mixed_attention()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{CACHE, ROW};
+    check_configured_fixed_pair_replay("1", CACHE[2], &[ROW[2]; 5], false)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_fixed_pair_replays_masked_flash_prefill()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{PREFILL_CACHE, PREFILL_ROWS};
+    check_configured_fixed_pair_replay(
+        "1",
+        PREFILL_CACHE[2],
+        &[PREFILL_ROWS; PREFILL_CACHE[2] / PREFILL_ROWS],
+        false,
+    )
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_fixed_pair_replays_singleton_masked_flash()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{ROW, SINGLETON_FLASH_CAPACITY};
+    check_configured_fixed_pair_replay(
+        "singleton-flash",
+        SINGLETON_FLASH_CAPACITY,
+        &[ROW[2]; SINGLETON_FLASH_CAPACITY],
+        false,
+    )
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_fixed_pair_replays_singleton_masked_flash_nonfinite()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_fixed_pair_exceptional_values("singleton-flash")
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_fixed_pair_row_nonfinite_oracle() -> Result<(), Box<dyn std::error::Error>> {
+    check_fixed_pair_exceptional_values("1")
+}
+
+fn check_fixed_pair_exceptional_values(profile: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{ROW, SINGLETON_FLASH_CAPACITY};
+    check_configured_fixed_pair_replay(
+        profile,
+        SINGLETON_FLASH_CAPACITY,
+        &[ROW[2]; SINGLETON_FLASH_CAPACITY],
+        true,
+    )
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_fixed_pair_replays_flash_width_transition()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_configured_fixed_pair_replay(
+        "transition-flash",
+        fixed_pair_source::TRANSITION_CAPACITY,
+        &[2, 2, 2, 2, 1, 1, 1, 1, 2, 1, 1],
+        false,
+    )
+}
+
+fn fixed_pair_exceptional_data(pos: i64) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    const P: f32 = f32::INFINITY;
+    const N: f32 = f32::NAN;
+    const M: f32 = f32::NEG_INFINITY;
+    match pos {
+        0 => ([0.; 4], [N, 1., P, M], [0., 0., 0., 1.]),
+        // Head 1 has two live infinities of the same sign in each channel;
+        // only the lower-logit weight rounds to zero.
+        1 => ([400., 0., 400., 0.], [3., 5., P, M], [1., 0., 1., 0.]),
+        // Head 0's logit gap is about 103.38: the final weight is the least
+        // positive FP32 subnormal, but half of it rounds to zero.
+        2 => ([0.; 4], [7., P, 3., -3.], [0.3655, 0., 0., 1.]),
+        3 => ([0.; 4], [0., M, 4., -4.], [0., 0., 0., 1.]),
+        16 => ([0., 0., 0., 20.], [1.; 4], [0., 0., 0., 1.]),
+        17 => ([0., 0., 0., 400.], [2.; 4], [0., 0., 0., 1.]),
+        _ => ([0.; 4], [1.; 4], [0., 0., 0., 1.]),
+    }
+}
+
+fn fixed_pair_scalar_y(carries: &[Tensor], q: &[f32], live: usize, capacity: usize) -> [f32; 4] {
+    use nxrt_ep_cpu::kernels::sdpa::{
+        NoBias, NoMask, ScaleMode, SdpaConfig, SdpaTensors, sdpa_f32_scalar,
+    };
+    // The authored CPU TensorScatters supply the physical carries. The
+    // canonical mask admits [0, live) in each head. Run the independent
+    // scalar P*V on that region, not the CPU SIMD zero-weight shortcut.
+    let prefix = |tensor: &Tensor| {
+        tensor
+            .as_bytes()
+            .chunks_exact(capacity * 4)
+            .flat_map(|head| head[..live * 4].chunks_exact(2))
+            .map(|pair| half::f16::from_le_bytes(pair.try_into().unwrap()).to_f32())
+            .collect::<Vec<_>>()
+    };
+    let k = prefix(&carries[0]);
+    let v = prefix(&carries[1]);
+    let mut y = [0.; 4];
+    sdpa_f32_scalar(
+        &SdpaTensors {
+            q,
+            k: &k,
+            v: &v,
+            batch: 1,
+            num_heads: 2,
+            num_kv_heads: 2,
+            q_seq: 1,
+            kv_seq: live,
+            head_size: 2,
+            v_head_size: 2,
+        },
+        &SdpaConfig {
+            scale: ScaleMode::SplitSqrt(2_f32.sqrt().recip()),
+            softcap: None,
+            causal: false,
+            past_seq: 0,
+            causal_fill: f32::NEG_INFINITY,
+        },
+        &NoBias,
+        &NoMask,
+        &mut y,
+        None,
+    );
+    y
+}
+
+fn assert_fixed_pair_values(actual: &[f32], expected: &[f32], live: usize, source: &str) {
+    assert_eq!(actual.len(), expected.len());
+    for (channel, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+        assert!(
+            if b.is_nan() {
+                a.is_nan()
+            } else if b.is_infinite() {
+                a == b
+            } else {
+                (a - b).abs() < 1e-5
+            },
+            "{source}: live={live}, channel={channel}: actual={a}, expected={b}"
+        );
+    }
+}
+
+fn fixed_pair_exceptional_expected(live: usize) -> [f32; 4] {
+    const P: f32 = f32::INFINITY;
+    const N: f32 = f32::NAN;
+    const M: f32 = f32::NEG_INFINITY;
+    match live {
+        1 => [N, 1., P, M],
+        2 => [N, 5., N, N], // Same-tile underflow for visible NaN and both infinity signs.
+        3 => [N, P, P, M],
+        4..=17 => [N, N, P, M], // Mixed signs in head 0; head 1 survives the first rescale.
+        18 => [N, N, N, N],     // The later tile pushes head 1's infinite values to zero weight.
+        _ => unreachable!("expected classes only cover the capacity-18 singleton fixture"),
+    }
+}
+
+fn fixed_pair_f16(data: &[f32]) -> Vec<u8> {
+    data.iter()
+        .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
+        .collect()
+}
+
+#[test]
+fn fixed_pair_singleton_nonfinite_scalar_oracle_uses_authored_carries()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{ROW, SINGLETON_FLASH_CAPACITY as CAP, authored_fixed};
+    let cache = [1, 2, CAP, 2];
+    let zero = vec![0; cache.iter().product::<usize>() * 2];
+    let mut pk = Tensor::from_raw(DataType::Float16, cache.to_vec(), &zero)?;
+    let mut pv = Tensor::from_raw(DataType::Float16, cache.to_vec(), &zero)?;
+    let mut reference = InferenceSession::from_graph(authored_fixed(0, false, 1, CAP))?;
+    for past in 0..CAP {
+        let pos = i64::try_from(past)?;
+        let (key, val, query) = fixed_pair_exceptional_data(pos);
+        let uk = Tensor::from_raw(DataType::Float16, ROW.to_vec(), &fixed_pair_f16(&key))?;
+        let uv = Tensor::from_raw(DataType::Float16, ROW.to_vec(), &fixed_pair_f16(&val))?;
+        let q = Tensor::from_f32(&ROW, &query)?;
+        let positions = Tensor::from_i64(&[1, 1], &[pos])?;
+        let mut want = reference.run(&[
+            ("pk", &pk),
+            ("pv", &pv),
+            ("uk", &uk),
+            ("uv", &uv),
+            ("q", &q),
+            ("position_ids", &positions),
+        ])?;
+        let live = past + 1;
+        assert_fixed_pair_values(
+            &fixed_pair_scalar_y(&want[..2], &query, live, CAP),
+            &fixed_pair_exceptional_expected(live),
+            live,
+            "authored scalar oracle vs IEEE classes",
+        );
+        pk = want.remove(0);
+        pv = want.remove(0);
+    }
+    Ok(())
+}
+
+fn check_configured_fixed_pair_replay(
+    profile: &str,
+    capacity: usize,
+    widths: &[usize],
+    exceptional: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use fixed_pair_source::{authored_fixed, authored_transition};
+    use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginOutputDisposition, PluginSessionOptions};
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use std::collections::HashMap;
+
+    let transition = profile == "transition-flash";
+    let path = cuda_plugin_path()?;
+    #[cfg(feature = "gpu-tests")]
+    // SAFETY: this is the same trusted fixture image used by this Native session.
+    let audit_image = unsafe { libloading::Library::new(&path)? };
+    #[cfg(feature = "gpu-tests")]
+    let audit: libloading::Symbol<'_, unsafe extern "C" fn(usize, *mut u8, usize, u8) -> u8> =
+        unsafe { audit_image.get(b"nxrt_cuda_test_audit_fixed_pair\0")? };
+    #[cfg(feature = "gpu-tests")]
+    let binding_audit = if transition {
+        // SAFETY: this test-only export is from the exact selected CUDA plugin.
+        Some(unsafe {
+            audit_image.get::<unsafe extern "C" fn(*mut [u64; 9]) -> u8>(
+                b"nxrt_cuda_test_audit_fixed_pair_binding\0",
+            )?
+        })
+    } else {
+        None
+    };
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let new_ledger = || LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let build = |g, retained, ledger| -> SessionResult {
+        let governor = Arc::new(LedgerGovernor::new(ledger));
+        let cfg = if retained {
+            PluginSessionOptions::new([(
+                "nxrt.pre_factory.cuda.fixed_pair_replay".into(),
+                profile.into(),
+            )])?
+        } else {
+            PluginSessionOptions::default()
+        };
+        // SAFETY: this test deliberately loads the stage-matched first-party CUDA
+        // plugin; the Native host owns its Device allocations and stream fence.
+        let spec = unsafe {
+            StrictDevicePluginSpec::new_configured(
+                path.clone(),
+                None,
+                "cuda_ep",
+                DeviceType::Cuda,
+                cfg,
+                GovernedDeviceMemory::new(0, governor)?,
+                PluginDeviceGeometry::Symbolic,
+            )
+        }?;
+        Ok(InferenceSession::builder()
+            .model_graph(g, Default::default())
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+            .execution_provider(Arc::new(PluginExecutionProvider::new(spec, cpu.clone())?))
+            .build()?)
+    };
+
+    let authored = |index, escape| {
+        if transition {
+            authored_transition(index, escape)
+        } else {
+            authored_fixed(index, escape, widths[0], capacity)
+        }
+    };
+    let source = authored(0, false);
+    let ledger = new_ledger();
+    let gpu = build(source.clone(), true, ledger.clone())?;
+    assert!(gpu.execution_provider_fallback_report().is_none());
+    assert_eq!(gpu.graph().num_nodes(), 1);
+    let artifact = gpu
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("one exact configured CUDA partition");
+    let in_slot = |name| {
+        gpu.inputs()
+            .iter()
+            .position(|port| port.name == name)
+            .unwrap()
+    };
+    let out_slot = |name| {
+        gpu.outputs()
+            .iter()
+            .position(|port| port.name == name)
+            .unwrap()
+    };
+    let pairs = [
+        (in_slot("pk"), out_slot("nk")),
+        (in_slot("pv"), out_slot("nv")),
+    ];
+    let mut dispositions = [PluginOutputDisposition::Resident; 3];
+    dispositions[out_slot("y")] = PluginOutputDisposition::Host;
+    let invocation = artifact.kernel().prepare_device_invocation(&dispositions)?;
+    let query_symbol = if transition {
+        let [_, nxrt_ir::Dim::Symbolic(symbol)] = source.value(source.inputs()[5]).shape() else {
+            panic!("transition positions must share the declared width symbol");
+        };
+        Some(*symbol)
+    } else {
+        None
+    };
+    let extents = |rows| {
+        query_symbol
+            .map(|symbol| (symbol, rows))
+            .into_iter()
+            .collect::<HashMap<_, _>>()
+    };
+    let mut replay = invocation.prepare_fixed_pair_replay(&extents(2), &pairs)?;
+    let mut reference = InferenceSession::from_graph(source)?;
+    let f16 = fixed_pair_f16;
+    let cache = [1, 2, capacity, 2];
+    let zero = f16(&vec![0.; cache.iter().product()]);
+    let mut pk = Tensor::from_raw(DataType::Float16, cache.to_vec(), &zero)?;
+    let mut pv = Tensor::from_raw(DataType::Float16, cache.to_vec(), &zero)?;
+    let encode_positions = |positions: &[i64]| {
+        positions
+            .iter()
+            .flat_map(|pos| pos.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    #[cfg(feature = "gpu-tests")]
+    let mut prior_binding = None;
+    let mut past = 0;
+    for (step, &query_rows) in widths.iter().enumerate() {
+        let row = [1, 2, query_rows, 2];
+        let live = past + query_rows;
+        let positions = (past..live)
+            .map(i64::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        let values = |head_values: fn(usize, f32) -> [f32; 2]| {
+            (0..row[1])
+                .flat_map(|head| {
+                    positions
+                        .iter()
+                        .flat_map(move |&pos| head_values(head, pos as f32))
+                })
+                .collect::<Vec<_>>()
+        };
+        let transition_exceptional = transition && query_rows == 1 && live == capacity;
+        let (k, v, query) = if transition_exceptional {
+            // The final append has a visible NaN V at a score far below the
+            // prior keys. It must still be NaN after singleton Flash transition.
+            (
+                f16(&[-400., 0., -400., 0.]),
+                f16(&[f32::NAN, 1., 2., 3.]),
+                vec![1., 0., 1., 0.],
+            )
+        } else if exceptional {
+            let (k, v, q) = fixed_pair_exceptional_data(positions[0]);
+            (f16(&k), f16(&v), q.to_vec())
+        } else {
+            (
+                f16(&values(|head, pos| {
+                    if head == 0 {
+                        [0.5 * (pos + 1.), -0.5]
+                    } else {
+                        [0.25, 0.75 * pos]
+                    }
+                })),
+                f16(&values(|head, pos| {
+                    if head == 0 {
+                        [1. + pos, 2. + pos]
+                    } else {
+                        [-2. - pos, 3. - pos]
+                    }
+                })),
+                values(|head, pos| {
+                    if head == 0 {
+                        [1. + 0.125 * pos, 0.5]
+                    } else {
+                        [-0.75, 0.25 - 0.125 * pos]
+                    }
+                }),
+            )
+        };
+        let q_bytes = query
+            .iter()
+            .flat_map(|p| p.to_le_bytes())
+            .collect::<Vec<_>>();
+        let pos = encode_positions(&positions);
+        let mut inputs = vec![None; 6];
+        for (port, data) in [
+            ("uk", k.as_slice()),
+            ("uv", v.as_slice()),
+            ("q", q_bytes.as_slice()),
+            ("position_ids", pos.as_slice()),
+        ] {
+            inputs[in_slot(port)] = Some(data);
+        }
+        let switched_to_singleton =
+            transition && query_rows == 1 && step > 0 && widths[step - 1] == 2;
+        if past == 2 || switched_to_singleton {
+            let mut invalid = positions.clone();
+            *invalid.last_mut().unwrap() += if switched_to_singleton { -1 } else { 1 };
+            let invalid = encode_positions(&invalid);
+            let mut rejected = inputs.clone();
+            rejected[in_slot("position_ids")] = Some(&invalid);
+            let error = replay
+                .run(&rejected, &extents(query_rows))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("position_ids row {}", query_rows - 1)),
+                "{error}"
+            );
+        }
+        let got = replay.run(&inputs, &extents(query_rows))?;
+        assert!(got[out_slot("nk")].is_none() && got[out_slot("nv")].is_none());
+        let uk = Tensor::from_raw(DataType::Float16, row.to_vec(), &k)?;
+        let uv = Tensor::from_raw(DataType::Float16, row.to_vec(), &v)?;
+        let q = Tensor::from_raw(DataType::Float32, row.to_vec(), &q_bytes)?;
+        let position = Tensor::from_i64(&[1, query_rows], &positions)?;
+        let mut want = reference.run(&[
+            ("pk", &pk),
+            ("pv", &pv),
+            ("uk", &uk),
+            ("uv", &uv),
+            ("q", &q),
+            ("position_ids", &position),
+        ])?;
+        let values = got[out_slot("y")].as_deref().unwrap();
+        assert_eq!(values.len(), want[2].as_bytes().len());
+        let decode = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(4)
+                .map(|p| f32::from_ne_bytes(p.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let actual = decode(values);
+        if exceptional {
+            let expected = fixed_pair_scalar_y(&want[..2], &query, live, capacity);
+            assert_fixed_pair_values(
+                &expected,
+                &fixed_pair_exceptional_expected(live),
+                live,
+                "scalar oracle vs IEEE classes",
+            );
+            assert_fixed_pair_values(&actual, &expected, live, "CUDA exceptional vs scalar");
+        } else if transition_exceptional {
+            let expected = fixed_pair_scalar_y(&want[..2], &query, live, capacity);
+            assert!(
+                expected[0].is_nan(),
+                "the authored live NaN must underflow visibly"
+            );
+            assert_fixed_pair_values(
+                &actual,
+                &expected,
+                live,
+                "transition singleton IEEE vs scalar",
+            );
+        } else {
+            assert_fixed_pair_values(
+                &actual,
+                &decode(want[2].as_bytes()),
+                live,
+                "CUDA vs authored CPU Y",
+            );
+        }
+        #[cfg(feature = "gpu-tests")]
+        {
+            let prefix = live * cache[3] * 2;
+            let head_bytes = capacity * cache[3] * 2;
+            let expected: Vec<_> = want[..2]
+                .iter()
+                .flat_map(|out| {
+                    out.as_bytes()
+                        .chunks_exact(head_bytes)
+                        .flat_map(|head| &head[..prefix])
+                })
+                .copied()
+                .collect();
+            let mut observed = vec![0; expected.len()];
+            // SAFETY: `replay` still owns both Device banks; this same-thread
+            // audit reads initialized prefixes and poisons only the unused tail.
+            assert_eq!(
+                unsafe {
+                    audit(
+                        live,
+                        observed.as_mut_ptr(),
+                        observed.len(),
+                        u8::from(past != 0),
+                    )
+                },
+                1,
+                "raw fixed K/V and inactive-tail diagnostic"
+            );
+            assert_eq!(observed, expected, "both compiled FP16 carry prefixes");
+            if let Some(binding_audit) = &binding_audit {
+                let mut ids = [0; 9];
+                // SAFETY: the live replay owns the just-fenced bank and the
+                // test lends the complete output array on the issuing thread.
+                assert_eq!(unsafe { binding_audit(&mut ids) }, 1);
+                assert_eq!(ids[4], query_rows as u64);
+                if let Some(prior) = prior_binding {
+                    let [plan, stream, slot, generation, _, pk, pv, nk, nv] = prior;
+                    assert_eq!(&ids[..2], &[plan, stream]);
+                    assert_ne!(ids[2], slot);
+                    assert_eq!(ids[3], generation + 1);
+                    assert_eq!(
+                        &ids[5..],
+                        &[nk, nv, pk, pv],
+                        "the exact predecessor and successor swap even across widths"
+                    );
+                }
+                prior_binding = Some(ids);
+            }
+        }
+        pk = want.remove(0);
+        pv = want.remove(0);
+        if live == capacity {
+            let exhausted = (capacity..capacity + query_rows)
+                .map(i64::try_from)
+                .collect::<Result<Vec<_>, _>>()?;
+            let exhausted = encode_positions(&exhausted);
+            inputs[in_slot("position_ids")] = Some(&exhausted);
+            let error = replay
+                .run(&inputs, &extents(query_rows))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("capacity is {capacity}")),
+                "{error}"
+            );
+        }
+        past = live;
+    }
+    drop(replay);
+    if transition {
+        // V1 certifies operand roles, not a caller's requested capacity. Even
+        // with a larger ceiling, metadata admission must reject Q=3 before
+        // recording or replaying a graph or exposing output.
+        let mut over_reserved = invocation.prepare_fixed_pair_replay(&extents(3), &pairs)?;
+        let positions = encode_positions(&[0, 1, 2]);
+        let updates = [0; 24];
+        let q = [0; 48];
+        let mut inputs = [None; 6];
+        inputs[in_slot("position_ids")] = Some(positions.as_slice());
+        inputs[in_slot("uk")] = Some(updates.as_slice());
+        inputs[in_slot("uv")] = Some(updates.as_slice());
+        inputs[in_slot("q")] = Some(q.as_slice());
+        let error = over_reserved
+            .run(&inputs, &extents(3))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("transition positions must bind one or two rows"),
+            "{error}"
+        );
+        #[cfg(feature = "gpu-tests")]
+        {
+            let mut ids = [0; 9];
+            // SAFETY: output array is live; a rejected call must not install a
+            // new fenced bank identity in the test-only snapshot.
+            assert_eq!(unsafe { binding_audit.as_ref().unwrap()(&mut ids) }, 0);
+        }
+    }
+    let error = build(authored(1, false), true, new_ledger())
+        .err()
+        .expect("nonzero Gather must refuse Compile");
+    assert!(
+        format!("{error:#}").contains("rank-zero INT64 zero"),
+        "{error:#}"
+    );
+    for (graph, retained) in [(authored(0, true), true), (authored(0, false), false)] {
+        let ordinary = match build(graph, retained, new_ledger()) {
+            Ok(ordinary) => ordinary,
+            Err(error) => {
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains("Device initializers require one complete claim with drop_constant_initializers"),
+                    "expected an ordinary strict placement refusal, got: {message}"
+                );
+                continue;
+            }
+        };
+        assert_eq!(ordinary.graph().num_nodes(), 1);
+        let artifact = ordinary
+            .graph()
+            .nodes()
+            .values()
+            .next()
+            .unwrap()
+            .runtime_artifact::<PluginPartitionArtifact>()
+            .expect("strict CUDA partition");
+        let input = |name| {
+            ordinary
+                .inputs()
+                .iter()
+                .position(|port| port.name == name)
+                .unwrap()
+        };
+        let output = |name| {
+            ordinary
+                .outputs()
+                .iter()
+                .position(|port| port.name == name)
+                .unwrap()
+        };
+        let pairs = [(input("pk"), output("nk")), (input("pv"), output("nv"))];
+        let mut dispositions = vec![PluginOutputDisposition::Host; ordinary.outputs().len()];
+        for (_, carry) in pairs {
+            dispositions[carry] = PluginOutputDisposition::Resident;
+        }
+        let invocation = artifact.kernel().prepare_device_invocation(&dispositions)?;
+        let error = invocation
+            .prepare_fixed_pair_replay(&HashMap::new(), &pairs)
+            .err()
+            .expect("ordinary compilation must not authorize the private fixed pair");
+        assert!(
+            error
+                .to_string()
+                .contains("does not authorize fixed-pair replay"),
+            "{error}"
+        );
+    }
+    drop(invocation);
+    drop(gpu);
+    assert_eq!(
+        ledger.used(Tier::Device),
+        0,
+        "fixed-pair replay must retire all governed device backing"
+    );
+    Ok(())
 }
 
 #[test]
@@ -442,11 +1465,30 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
         graph
             .model_functions
             .insert(ModelFunctionKey::from_function(&f), function);
+        let provider = Arc::new(PluginExecutionProvider::new(spec.clone(), cpu.clone())?);
+        if !gather && !tamper && !extra && !short {
+            let store = nxrt_loader::WeightStore::new();
+            let resolver = nxrt_executor::WeightStoreInitializerResolver(&store);
+            assert!(
+                graph
+                    .nodes()
+                    .values()
+                    .all(|node| node.verified_function_specialization().is_none())
+            );
+            let offers =
+                nxrt_ep_api::SourceRegionClaim::query(provider.as_ref(), &graph, &resolver, None)?;
+            assert_eq!(offers.len(), 1);
+            assert_eq!(offers[0].input_values, [x, weight]);
+            assert_eq!(offers[0].output_values, [y]);
+            assert!(
+                graph
+                    .nodes()
+                    .values()
+                    .all(|node| node.verified_function_specialization().is_none())
+            );
+        }
         let builder = InferenceSession::builder()
-            .execution_provider(Arc::new(PluginExecutionProvider::new(
-                spec.clone(),
-                cpu.clone(),
-            )?))
+            .execution_provider(provider)
             .option("optimization", "none");
         if tamper {
             // Isolate executable IR tampering without altering the canonical declaration.
@@ -646,6 +1688,123 @@ fn explicit_cuda_device_preferences_use_the_configured_plugin()
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires device 0 and the configured CUDA cdylib discoverable by ordinary Session selection"]
+fn built_in_cuda_selects_a_complete_mixed_region_cover() -> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 11);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let expanded = graph.create_named_value("expanded", DataType::Float32, static_shape([1, 2]));
+    let magnitudes =
+        graph.create_named_value("magnitudes", DataType::Float32, static_shape([1, 2]));
+    let wide = graph.create_named_value("wide", DataType::Float64, static_shape([1, 2]));
+    let wide_root = graph.create_named_value("wide_root", DataType::Float64, static_shape([1, 2]));
+    let root = graph.create_named_value("root", DataType::Float32, static_shape([1, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y, root]);
+    let mut unsqueeze = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
+    unsqueeze
+        .attributes
+        .insert("axes".into(), nxrt_ir::Attribute::Ints(vec![0]));
+    graph.insert_node(unsqueeze);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Abs",
+        vec![Some(expanded)],
+        vec![magnitudes],
+    ));
+    let cast = |input, output, dtype: DataType| {
+        let mut node = Node::new(NodeId(0), "Cast", vec![Some(input)], vec![output]);
+        node.attributes.insert(
+            "to".into(),
+            nxrt_ir::Attribute::Int(i64::from(dtype.to_onnx())),
+        );
+        node
+    };
+    graph.insert_node(cast(magnitudes, wide, DataType::Float64));
+    // Float64 Sqrt is supported by CPU, not the strict CUDA plugin.
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Sqrt",
+        vec![Some(wide)],
+        vec![wide_root],
+    ));
+    graph.insert_node(cast(wide_root, root, DataType::Float32));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Sub",
+        vec![Some(magnitudes), Some(root)],
+        vec![y],
+    ));
+
+    let builder = || {
+        InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .device(explicit_cuda_preference())
+    };
+    let assert_strict_decline = |result| {
+        assert!(matches!(
+            result,
+            Err(nxrt_session::SessionError::Optimize(
+                nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { reason, .. }
+            )) if reason.contains("strict Device requires one complete claim")
+        ));
+    };
+    assert_strict_decline(
+        builder()
+            .runtime_policy(nxrt_session::SessionRuntimePolicy::default().with_require_cuda(true))
+            .build(),
+    );
+    let session = builder().build();
+    if std::env::var_os("NXRT_HETERO").is_some_and(|value| {
+        !value.to_str().is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on"
+            )
+        })
+    }) {
+        assert_strict_decline(session);
+        return Ok(());
+    }
+
+    let mut session = session?;
+    let report = session
+        .heterogeneous_placement_report()
+        .expect("built-in CUDA should select the mixed cover without a plugin-specific setting");
+    assert!(report.contains("2 cross-provider transfer(s)"), "{report}");
+    assert!(report.contains("Sqrt"), "{report}");
+    assert_eq!(session.graph().opset_import(""), Some(11));
+    assert!(matches!(
+        session.enable_verify_sibling(),
+        Err(nxrt_session::SessionError::HeterogeneousExecutionUnsupported { .. })
+    ));
+    assert!(matches!(
+        session.allocate_device_binding_fixed_strides(
+            "",
+            "y",
+            DataType::Float32,
+            vec![1, 2],
+            vec![1, 2],
+        ),
+        Err(nxrt_session::SessionError::HeterogeneousExecutionUnsupported { .. })
+    ));
+    for (input, expected, root) in [
+        ([-1., 4.], [0., 2.], [1., 2.]),
+        ([9., -1.], [6., 0.], [3., 1.]),
+    ] {
+        let x = Tensor::from_f32(&[2], &input)?;
+        let output = session.run(&[("x", &x)])?;
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0].shape, [1, 2]);
+        assert_eq!(output[0].to_vec_f32(), expected);
+        assert_eq!(output[1].to_vec_f32(), root);
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std::error::Error>> {
@@ -700,6 +1859,528 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
         panic!("an empty Device boundary must fail even with a CPU fallback configured");
     };
     assert!(error.to_string().contains("empty or oversized"), "{error}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_selected_regions_share_one_device_runtime()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::{PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation};
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::LeaseLedger;
+    use nxrt_session::plugin_interop::StrictDeviceRegionOffer;
+
+    let mut source = Graph::new();
+    source.set_opset_import("", 11);
+    let x = source.create_named_value("x", DataType::Float32, static_shape([2]));
+    let [expanded, a, root, difference, y] = ["expanded", "a", "root", "difference", "y"]
+        .map(|name| source.create_named_value(name, DataType::Float32, static_shape([1, 2])));
+    let scale = source.create_named_value("scale", DataType::Float32, static_shape([2]));
+    source.set_initializer(
+        scale,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![2],
+            [3_f32, 2.].into_iter().flat_map(f32::to_le_bytes).collect(),
+        ))),
+    );
+    source.set_inputs(vec![x]);
+    source.set_outputs(vec![y]);
+    let mut unsqueeze = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
+    unsqueeze
+        .attributes
+        .insert("axes".into(), nxrt_ir::Attribute::Ints(vec![0]));
+    let first = source.insert_node(unsqueeze);
+    source.insert_node(Node::new(NodeId(0), "Relu", vec![Some(expanded)], vec![a]));
+    let retained = [source.insert_node(Node::new(NodeId(0), "Sqrt", vec![Some(a)], vec![root]))];
+    let second = source.insert_node(Node::new(
+        NodeId(0),
+        "Sub",
+        vec![Some(a), Some(root)],
+        vec![difference],
+    ));
+    source.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(difference), Some(scale)],
+        vec![y],
+    ));
+
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let provider = governed_legacy_provider(ledger.clone(), PluginDeviceGeometry::Static)?;
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let offers = provider.strict_device_region_offers(&source, &resolver, None, &[&retained])?;
+    assert_eq!(offers.len(), 2);
+    assert!(offers[0].claim().node_ids.contains(&first));
+    assert_eq!(offers[0].runtime_inputs(), [x]);
+    assert_eq!(offers[0].claim().output_values, [a]);
+    assert!(offers[1].claim().node_ids.contains(&second));
+    assert_eq!(offers[1].runtime_inputs(), [a, root]);
+    assert!(offers[1].claim().input_values.contains(&scale));
+    assert_eq!(offers[1].claim().output_values, [y]);
+    assert_eq!(ledger.used(Tier::Device), 0);
+    // SAFETY: this test loads the first-party CUDA cdylib built from this
+    // checkout; each compile on one factory owns distinct ComputeInfo and weights.
+    let kernels = unsafe { StrictDeviceRegionOffer::compile_together(offers) }?;
+    let [first, second]: [_; 2] = kernels
+        .try_into()
+        .unwrap_or_else(|_| panic!("expected two compiled kernels"));
+    let first = first.prepare_device_invocation(&[PluginOutputDisposition::Resident])?;
+    let second = second.prepare_device_invocation(&[PluginOutputDisposition::Resident])?;
+    let stream = first.open_device_stream()?;
+    let run = |invocation: &PreparedDeviceInvocation, inputs: &[&PluginDeviceTensor]| {
+        let mut output = vec![stream.allocate(8)?];
+        let mut warmed = invocation
+            .prepare_bound_warmup(&stream, inputs, &mut output, 64 << 10, None)?
+            .run()?;
+        assert!(
+            !warmed.scratch.is_empty(),
+            "the routed intermediates need Device workspace"
+        );
+        let cold = stream.readback(&warmed.outputs[0])?;
+        let sizes: Vec<_> = warmed.scratch.iter().map(|loan| loan.byte_len()).collect();
+        for _ in 0..2 {
+            warmed = invocation
+                .prepare_bound_dispatch(
+                    &stream,
+                    inputs,
+                    &mut vec![stream.allocate(8)?],
+                    &mut warmed.scratch,
+                    None,
+                )?
+                .enqueue()?
+                .finish_with_scratch()?;
+            assert_eq!(
+                warmed
+                    .scratch
+                    .iter()
+                    .map(|loan| loan.byte_len())
+                    .collect::<Vec<_>>(),
+                sizes
+            );
+        }
+        assert_eq!(stream.readback(&warmed.outputs[0])?, cold);
+        Ok::<_, nxrt_ep_api::EpError>(warmed.outputs.pop().expect("one completed output"))
+    };
+    let before = first.upload_input(
+        0,
+        &[-4_f32, 4.]
+            .into_iter()
+            .flat_map(f32::to_ne_bytes)
+            .collect::<Vec<_>>(),
+        None,
+    )?;
+    let device_a = run(&first, &[&before])?;
+    let host_a = Tensor::from_raw(DataType::Float32, vec![1, 2], &stream.readback(&device_a)?)?;
+    assert_eq!(host_a.to_vec_f32(), [0., 4.]);
+    let mut cpu = InferenceSession::from_graph(source.isolate_region(&retained, &[a], &[root])?)?;
+    let host_root = cpu.run(&[("a", &host_a)])?;
+    let device_root = second.upload_input(1, host_root[0].as_bytes(), None)?;
+    let device_y = run(&second, &[&device_a, &device_root])?;
+    let actual = Tensor::from_raw(DataType::Float32, vec![1, 2], &stream.readback(&device_y)?)?;
+    assert_eq!(actual.to_vec_f32(), [0., 4.]);
+
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_schedules_mixed_device_cover() -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::LeaseLedger;
+
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let provider = governed_legacy_provider(ledger.clone(), PluginDeviceGeometry::Static)?;
+    // SAFETY: the first-party CUDA factory retains independent ComputeInfos on one CUDA context.
+    unsafe { mixed_device_cover::check(provider, ledger, false) }
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_plugin_lowers_legacy_region_privately() -> Result<(), Box<dyn std::error::Error>> {
+    check_governed_cuda_legacy_region(false, false)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_plugin_binds_source_weights_and_private_literals()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_governed_cuda_legacy_region(true, false)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_plugin_reuses_lowered_region_at_two_extents()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_governed_cuda_legacy_region(true, true)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_plugin_lowers_legacy_reduce_mean() -> Result<(), Box<dyn std::error::Error>> {
+    let mut source = Graph::new();
+    source.set_opset_import("", 13);
+    let x = source.create_named_value("x", DataType::Float32, static_shape([2, 3]));
+    let mean = source.create_value(DataType::Float32, static_shape([2]));
+    let y = source.create_named_value("y", DataType::Float32, static_shape([2]));
+    let mut reduce = Node::new(NodeId(0), "ReduceMean", vec![Some(x)], vec![mean]);
+    reduce
+        .attributes
+        .insert("axes".into(), nxrt_ir::Attribute::Ints(vec![1]));
+    reduce
+        .attributes
+        .insert("keepdims".into(), nxrt_ir::Attribute::Int(0));
+    source.insert_node(reduce);
+    source.insert_node(Node::new(NodeId(0), "Relu", vec![Some(mean)], vec![y]));
+    source.add_input(x);
+    source.add_output(y);
+    let input = Tensor::from_f32(&[2, 3], &[-6., -2., 2., 1., 2., 6.])?;
+    check_legacy_cuda_region_against_cpu(source, input, 0.0).map(|_| ())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_plugin_lowers_legacy_non_last_axis_softmax()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut source = Graph::new();
+    source.set_opset_import("", 11);
+    let x = source.create_named_value("x", DataType::Float32, static_shape([2, 2, 2]));
+    let y = source.create_named_value("y", DataType::Float32, static_shape([2, 2, 2]));
+    let mut softmax = Node::new(NodeId(0), "Softmax", vec![Some(x)], vec![y]);
+    softmax
+        .attributes
+        .insert("axis".into(), nxrt_ir::Attribute::Int(1));
+    source.insert_node(softmax);
+    source.add_input(x);
+    source.add_output(y);
+    let input = Tensor::from_f32(&[2, 2, 2], &[0., 1., 2., 3., 3., 0., -1., 1.])?;
+    let actual = check_legacy_cuda_region_against_cpu(source, input, 1.0e-6)?;
+    // Softmax-11 normalizes all four trailing elements together, not just
+    // the two elements along axis 1. Check independently of conversion.
+    for (actual, expected) in
+        actual[..4]
+            .iter()
+            .zip([0.032058604, 0.08714432, 0.23688282, 0.6439143])
+    {
+        assert!(
+            (actual - expected).abs() <= 1.0e-6,
+            "legacy first row: {actual} != {expected}"
+        );
+    }
+    Ok(())
+}
+
+fn check_legacy_cuda_region_against_cpu(
+    source: Graph,
+    input: Tensor,
+    tolerance: f32,
+) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition};
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::LeaseLedger;
+
+    let opset = source.opset_import("");
+    let ports = source.inputs().to_vec();
+    let output_shape = source.value(source.outputs()[0]).shape().to_vec();
+    let mut cpu = InferenceSession::from_graph(source.clone())?;
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let session = governed_legacy_session(source, ledger.clone(), PluginDeviceGeometry::Static)?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(session.graph().opset_import(""), opset);
+    assert_eq!(session.graph().inputs(), ports);
+    assert_eq!(
+        session.graph().value(session.graph().outputs()[0]).shape(),
+        output_shape
+    );
+    assert!(session.graph().initializers().is_empty());
+    assert_eq!(session.graph().num_nodes(), 1);
+    assert!(
+        ledger.used(Tier::Device) > 0,
+        "private shape operands are governed"
+    );
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("compiled CUDA region");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let invocation = artifact
+        .kernel()
+        .prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    let resident = invocation.upload_input(0, input.as_bytes(), None)?;
+    let output = invocation.run(vec![PluginDeviceInput::Resident(&resident)], None)?;
+    let [PluginDeviceOutput::Host(bytes)] = output.as_slice() else {
+        panic!("expected a single requested host result");
+    };
+    let expected = cpu.run(&[("x", &input)])?.remove(0);
+    let actual = Tensor::from_raw(DataType::Float32, expected.shape.clone(), bytes)?.to_vec_f32();
+    for (actual, expected) in actual.iter().zip(expected.to_vec_f32()) {
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "{actual} != {expected} within {tolerance}"
+        );
+    }
+    drop(resident);
+    drop(invocation);
+    drop(session);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while ledger.used(Tier::Device) != 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(ledger.used(Tier::Device), 0);
+    Ok(actual)
+}
+
+fn governed_legacy_session(
+    source: Graph,
+    ledger: Arc<nxrt_memory_governor::LeaseLedger>,
+    geometry: PluginDeviceGeometry,
+) -> SessionResult {
+    Ok(InferenceSession::builder()
+        .model_graph(source, Default::default())
+        .execution_provider(governed_legacy_provider(ledger, geometry)?)
+        .option("optimization", "none")
+        .option("opset_conversion", "none")
+        .build()?)
+}
+
+fn governed_legacy_provider(
+    ledger: Arc<nxrt_memory_governor::LeaseLedger>,
+    geometry: PluginDeviceGeometry,
+) -> Result<Arc<PluginExecutionProvider>, Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::GovernedDeviceMemory;
+    use nxrt_memory_governor::LedgerGovernor;
+
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    // SAFETY: the hardware runner supplies a trusted, ABI-matched Device plugin.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new_configured(
+            cuda_plugin_path()?,
+            None,
+            "cuda_ep",
+            DeviceType::Cuda,
+            Default::default(),
+            GovernedDeviceMemory::new(0, Arc::new(LedgerGovernor::new(ledger)))?,
+            geometry,
+        )
+    }?;
+    Ok(Arc::new(PluginExecutionProvider::new(spec, cpu)?))
+}
+
+fn check_governed_cuda_legacy_region(
+    with_weights: bool,
+    symbolic: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition};
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::LeaseLedger;
+    use std::collections::HashMap;
+
+    let mut source = Graph::new();
+    source.set_opset_import("", 11);
+    let rows = symbolic.then(|| source.intern_symbol("rows"));
+    let mut input_shape = static_shape([2]);
+    if let Some(rows) = rows {
+        input_shape.insert(0, nxrt_ir::Dim::Symbolic(rows));
+    }
+    let mut output_shape = input_shape.clone();
+    output_shape.insert(0, nxrt_ir::Dim::Static(1));
+    let x = source.create_named_value("x", DataType::Float32, input_shape);
+    let expanded = source.create_named_value("expanded", DataType::Float32, output_shape.clone());
+    let y = source.create_named_value("y", DataType::Float32, output_shape.clone());
+    source.add_input(x);
+    source.add_output(y);
+    let mut unsqueeze = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
+    unsqueeze
+        .attributes
+        .insert("axes".into(), nxrt_ir::Attribute::Ints(vec![0]));
+    source.insert_node(unsqueeze);
+    let activated = if with_weights {
+        let activated = source.create_value(DataType::Float32, output_shape.clone());
+        let bias = source.create_named_value("bias", DataType::Float32, static_shape([2]));
+        let scale = source.create_named_value("scale", DataType::Float32, static_shape([2]));
+        for (id, values) in [(bias, [1_f32, -1.]), (scale, [2_f32, 3.])] {
+            source.set_initializer(
+                id,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Float32,
+                    vec![2],
+                    values.map(f32::to_le_bytes).concat(),
+                ))),
+            );
+        }
+        let scaled = source.create_value(DataType::Float32, output_shape);
+        source.insert_node(Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(activated), Some(scale)],
+            vec![scaled],
+        ));
+        source.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(scaled), Some(bias)],
+            vec![y],
+        ));
+        activated
+    } else {
+        y
+    };
+    source.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(expanded)],
+        vec![activated],
+    ));
+
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let provider = governed_legacy_provider(
+        ledger.clone(),
+        if symbolic {
+            PluginDeviceGeometry::Symbolic
+        } else {
+            PluginDeviceGeometry::Static
+        },
+    )?;
+    let mut mixed = source.clone();
+    let terminal = mixed.create_named_value(
+        "terminal",
+        DataType::Float32,
+        mixed.value(y).shape().to_vec(),
+    );
+    let retained = [mixed.insert_node(Node::new(NodeId(0), "Neg", vec![Some(y)], vec![terminal]))];
+    mixed.set_outputs(vec![terminal]);
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let offers = provider.strict_device_region_offers(&mixed, &resolver, None, &[&retained])?;
+    let Ok([offer]) = <[_; 1]>::try_from(offers) else {
+        panic!("the remaining region must be offered as one closed CUDA claim");
+    };
+    let claim = offer.claim();
+    assert_eq!(claim.node_ids.len(), source.num_nodes());
+    assert!(
+        claim
+            .node_ids
+            .iter()
+            .all(|id| source.try_node(*id).is_some())
+    );
+    assert_eq!(offer.runtime_inputs(), [x]);
+    assert_eq!(claim.input_values[0], x);
+    assert_eq!(claim.input_values.len(), 1 + source.initializers().len());
+    assert!(
+        source
+            .initializers()
+            .keys()
+            .all(|id| claim.input_values.contains(id))
+    );
+    assert_eq!(claim.output_values, [y]);
+    assert_eq!(
+        ledger.used(Tier::Device),
+        0,
+        "discovery must not upload private literals or weights"
+    );
+    let kernel = offer.compile()?;
+    assert_eq!(mixed.opset_import(""), Some(11));
+    assert_eq!(kernel.registered_device_ordinal(), Some(0));
+    drop(mixed);
+    drop(source);
+    drop(weights);
+    drop(provider);
+    assert!(
+        ledger.used(Tier::Device) > 0,
+        "converted axes are funded on device"
+    );
+
+    let invocation = kernel.prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    let bound = kernel.prepare_device_invocation(&[PluginOutputDisposition::Resident])?;
+    let stream = bound.open_device_stream()?;
+    let cases: [(&[f32], &[f32]); 2] = if symbolic {
+        [
+            (&[-3., 2.], &[1., 5.]),
+            (&[4., -1., 2., 3.], &[9., -1., 5., 8.]),
+        ]
+    } else if with_weights {
+        [(&[-3., 2.], &[1., 5.]), (&[4., -1.], &[9., -1.])]
+    } else {
+        [(&[-3., 2.], &[0., 2.]), (&[4., -1.], &[4., 0.])]
+    };
+    if symbolic {
+        let Err(error) = invocation.upload_input(0, &[0; 8], Some(&HashMap::new())) else {
+            panic!("a symbolic invocation must reject missing extents");
+        };
+        assert!(error.to_string().contains("unresolved symbol"), "{error}");
+    }
+    for (input, expected) in cases {
+        let extents = rows.map(|symbol| HashMap::from([(symbol, input.len() / 2)]));
+        let input: Vec<_> = input.iter().copied().flat_map(f32::to_ne_bytes).collect();
+        let resident = invocation.upload_input(0, &input, extents.as_ref())?;
+        let outputs = invocation.run(
+            vec![PluginDeviceInput::Resident(&resident)],
+            extents.as_ref(),
+        )?;
+        let [PluginDeviceOutput::Host(bytes)] = outputs.as_slice() else {
+            panic!("expected one explicitly read-back output");
+        };
+        assert_eq!(
+            bytes,
+            &expected
+                .iter()
+                .copied()
+                .flat_map(f32::to_ne_bytes)
+                .collect::<Vec<_>>()
+        );
+        if with_weights {
+            let mut undersized = bound.prepare_bound_dispatch(
+                &stream,
+                &[&resident],
+                &mut vec![stream.allocate(bytes.len())?],
+                &mut vec![stream.allocate(1)?],
+                extents.as_ref(),
+            )?;
+            let Err(error) = undersized.enqueue()?.finish() else {
+                panic!("an undersized caller scratch loan must not fall back to allocation");
+            };
+            assert!(
+                error.to_string().contains("1 bytes of caller backing"),
+                "{error}"
+            );
+        }
+        let output = stream.allocate(bytes.len())?;
+        let mut scratch = (0..4)
+            .map(|_| stream.allocate(256))
+            .collect::<Result<Vec<_>, _>>()?;
+        let pending = bound
+            .prepare_bound_dispatch(
+                &stream,
+                &[&resident],
+                &mut vec![output],
+                &mut scratch,
+                extents.as_ref(),
+            )?
+            .enqueue()?;
+        let outputs = pending.finish()?;
+        assert_eq!(&stream.readback(&outputs[0])?, bytes);
+    }
+    drop(stream);
+    drop(bound);
+    drop(invocation);
+    drop(kernel);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while ledger.used(Tier::Device) != 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        ledger.used(Tier::Device),
+        0,
+        "private device storage must retire"
+    );
     Ok(())
 }
 

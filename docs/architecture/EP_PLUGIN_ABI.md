@@ -40,6 +40,72 @@ Device plugins either register their own hardware or receive an explicit
 `PluginHardwareDevice` selected by the caller. Versioned C wire slots retain
 their names and layout, including optional vendor interoperability callbacks.
 
+For standard plugin-enumerated strict symbolic Device profiles, a plugin with
+configured factory creation may advertise the optional
+`CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1` tail slot. The pre-factory callback
+receives the same pinned `nxrt.pre_factory.*` key/value pairs as factory
+creation, with the prefix removed, and no unrelated session settings. It
+classifies the declaration and executable body independently without creating
+a factory or opening a device. A scoped zero declines the call; it is not
+retried with the image-wide `retain_model_function` callback. Existing
+profiles and images without the new slot keep the image-wide behavior.
+
+To reproduce the AMD retained Q4_K token-row check, build the AMD plugin from
+the same checkout and stage it beside the `trusted_amdgpu_attention` test
+executable. The fixture contains its own packed table; no model download is
+needed. Use ROCm/HIPRTC and a gfx942 device, and hold the shared host queue and
+lock when applicable.
+
+```sh
+export CARGO_TARGET_DIR="$(mktemp -d)"
+cargo build --locked --release -p nxrt-ep-amdgpu
+cargo test --locked --release -p nxrt-session --test trusted_amdgpu_attention \
+  --no-run --message-format=json > "$CARGO_TARGET_DIR/regional-build.json"
+probe=$(python3 -c 'import json,sys
+with open(sys.argv[1]) as f:
+    probe, = [r["executable"] for r in map(json.loads,f)
+              if r.get("executable") and r["target"]["name"] == "trusted_amdgpu_attention"]
+print(probe)' "$CARGO_TARGET_DIR/regional-build.json")
+cp "$CARGO_TARGET_DIR/release/libnxrt_ep_amdgpu.so" "$(dirname "$probe")/"
+"$probe" --ignored --exact --nocapture \
+  symbolic_rocm_retained_q4_k_token_rows_feed_masked_flash
+```
+
+The test checks signed index boundaries, packed row samples across all three
+blocks, retained state after a rejected submission, and actual masked Flash
+against CPU. It is a regional check, not a GPT-2 acceptance test.
+
+### Optional CUDA graph executable tail
+
+The device-graph table keeps its original token callback prefix. A caller
+that supplies space for the complete executable tail can retain a sealed,
+opaque graph executable, query its segment count, replay by segment index,
+and release the handle. Size negotiation never writes a partial tail.
+If the tail is absent or incomplete, use the valid token prefix. If token
+negotiation also fails, execution remains available without graph capture.
+
+The handle belongs to the factory and exact capture generation that sealed
+it. Resetting that token revokes all its handles; a revoked handle reports
+zero segments and cannot replay a later capture in the same slot. Releasing
+the handle does not reset the installation. Keep the factory and loaded
+plugin alive until the release callback returns. Reset all live installations
+for an owner before retiring that owner.
+
+For the synchronous CUDA plugin profile, the owning executable also retains
+its replay validation authority. Replay reports device validation flags
+before returning. If another validation submission is pending, replay
+refuses to launch rather than borrowing that submission's latch.
+
+The CUDA factory host can schedule independently retained executable segments
+with `replay_graph_sequence`. Each CUDA factory binds its captures to one
+immutable compute stream. Every handle must belong to that same factory;
+matching the device ordinal alone is insufficient. The host checks all
+handles and segment indices before launching and specifies their order. The
+backend still checks liveness at launch; the sequence is not transactional if a
+graph is retired concurrently or a launch fails. Callers serialize other work
+that touches the same bindings. Capture and resource ownership remain
+independent per graph owner.
+
 ### Runtime Discovery for First-Party CUDA Plugin (`NXRT_CUDA_EP_LIB`)
 
 `nxrt_session::plugin_interop::cuda::discover_cuda_plugin_library()` locates `libnxrt_ep_cuda.so` / `nxrt_ep_cuda.dll` in deterministic order:
@@ -59,9 +125,10 @@ CPU/ORT substitutes for this request. The factory uses the supplied authority
 for Device allocations, and the complete named decoder retains its state on
 Device between successful buffered turns.
 
-For this explicit governed selection, the Native host sets an internal
-compile-only marker at `CreateEp`. The plugin still checks every claim against
-its typed registry entries but does not try to build an ORT dispatch registry
+For governed Device selection, the Native host sets an internal compile-only
+marker at `CreateEp`, independent of the approved factory entry point. The plugin
+still checks every claim against its typed registry entries but does not build
+an ORT dispatch registry
 in a host that cannot use one. It declares statelessness only after inspecting
 every compiled kernel for private node state. Use a host and CUDA plugin from
 the same build for this path. External ORT retains its dispatcher registry.
@@ -87,7 +154,7 @@ An authored symbolic decoder may also declare a query-aligned FP32 hidden
 output `[1, query, features]`, independent of logits selection. Generation
 keeps it on Device outside the KV carry. The existing embedding API reads the
 hidden output on request without changing a named session's KV or cursor.
-Bare GGUF, interpreted workflows, graph replay, weight offload, speculative
+Interpreted workflows, graph replay, weight offload, speculative
 streaming, and legacy per-token streaming callbacks remain unsupported.
 Explicit Native `--device cuda[:N]`, `EngineConfig.native_device =
 Some(NativeDecodeDevice::Cuda { .. })`, and Session
@@ -103,8 +170,15 @@ projections and unbatched `pkg.gguf::GetRows` embeddings over owned immutable
 packed initializers rather than expanding their portable bodies into dense
 weights. `GetRows` takes INT32 or INT64 indices. Native checks the verified body,
 ordered operands, types and packed extent before claim and again before
-compilation. This is packed operator support for authored graphs, not bare
-GGUF support or a change to external ORT admission.
+compilation. External ORT admission is unchanged.
+
+Explicit Native CUDA can also prepare a bare GGUF for **named buffered text
+generation** when its imported graph proves the indexed token decoder
+contract, including absolute positions, a full-prefix mask, query-aligned
+hidden output, and bounded, separate-owner FP16 append K/V. The prepared
+source pins the configured CUDA plugin and device ordinal; leaving the device
+unset when loading that source inherits the pinned route. Incompatible
+graphs or policies fail without fallback. Automatic GGUF placement is unchanged.
 
 Configured Native CUDA accepts a Bool mask produced inside the partition, or
 a supported floating-point mask, at standard ONNX `Attention` input 3. Q, K,
@@ -133,9 +207,85 @@ For a complete strict Device claim, the Native host verifies that the node
 membership and full source boundary match exactly, with no duplicates. The
 Compile projection and invocation then use the model's declared port order,
 not the order in which the claimed nodes encounter their inputs and outputs.
+Source-region discovery uses the same geometry, ownership, and boundary proof
+without calling Compile. Given already retained source regions, the provider
+can offer complete strict Device claims for the remaining closed components
+in the original graph's IDs. `strict_device_region_offers` binds each offer to
+that provider, its verified graph projection, and the original initializer
+resolver. Compiling a selected offer validates that same complete region
+again and never substitutes another offer or provider. The resulting kernel
+supports the existing resident invocation path. Its prebound dispatch path
+also accepts an explicit stream, completed resident inputs, and exclusive
+output and scratch allocations from the same registered Device runtime.
+Scratch loans are whole allocations supplied in callback request order,
+preserving their device allocator's alignment without suballocating them.
+A caller can run an explicit, byte-budgeted warmup outside capture to learn
+the actual scratch requests and keep the resulting loans. After fencing each
+subsequent dispatch, it can reuse those same loans without guessing scratch
+sizes from source operators. The observed workspace is not guaranteed for
+different geometry or value-dependent requests.
+Enqueue does not allocate Device backing, stage tensors, or flush the stream
+in the Native bridge; the caller explicitly finishes the submission before
+using any output. An undersized workspace fails rather than falling back to
+allocation. An abandoned submission or unproven fence quarantines the
+runtime and retains all in-flight owners. This is not capture admission or
+ordinary mixed-session scheduling.
+
+An explicitly trusted plugin that supports successive independent `Compile`
+calls on the same EP can compile selected disjoint regions into one Device
+runtime. Each call still receives one complete region and owns its original
+initializer backing. The host publishes no kernels if any selected region
+fails, and releases previously staged ComputeInfo batches separately.
+Published regions can share a caller-opened stream and forward a completed
+resident tensor without copying it between runtimes. This is an opt-in
+contract; strict Device registration alone does not certify repeated Compile.
+
+`SelectedDeviceCover` uses these primitives in the existing heterogeneous
+executor for an explicit static cover: the caller selects compiled Host
+regions and the governed Device plugin offers the remaining closed regions.
+The host validates the complete cover before Compile, orders its partitions,
+and issues only the planned inter-provider transfers. Regions on the one
+Device runtime can reuse a resident value without a copy. An execution lane
+keeps the Device stream across runs and budgets scratch for each dispatch
+because a static boundary does not by itself certify stable workspace requests.
+This path is not a change to automatic placement or capture policy.
+
+The opt-in `SelectedDeviceCover::build_automatic` entry point discovers Device
+offers first and asks the Host compiler to cover remaining source nodes.
+The Native governed plugin can report partial proposals on a query-only
+registration that refuses Compile; the ordinary ORT publication gate is
+unchanged. Proposals are checked as isolated regions on a strict execution
+registration. A bounded search tests uncovered source singletons for private
+opset rewrites and coalesces adjacent offers only if the resulting whole
+region is independently admitted.
+If there is no complete mixed cover, this entry point returns no plan so
+the caller can keep its existing whole-provider path.
 Referenced provider-owned initializers stay in the Compile projection, not in
 the invocation input list. Unused initializers are not projected or uploaded.
 The plugin still routes its internal kernel slots.
+
+Ordinary single-provider Native sessions use this search for governed static
+Device registrations explicitly certified with
+`CAP_INDEPENDENT_COMPUTE_INFOS_V1` from the exact pinned plugin image and
+configured with `PluginExecutionProvider::with_mixed_device_placement`.
+Older plugins stay exclusive. The setting supplies a per-region scratch
+allowance, not permission to fall back to an all-CPU graph. Without a
+complete mixed cover, ordinary strict selection still
+applies. The Host regions share the plugin's configured CPU context; a separate
+caller fallback or advanced resource configuration keeps the original path.
+The built-in governed CUDA selector requests this placement by default and
+uses the existing Device memory envelope as the maximum scratch allowance for
+one region. A plugin that does not advertise the guarantee remains strict. The
+session tries the ordinary whole-provider build first and searches the original
+source for a mixed cover only on a coverage decline, never after failed Compile.
+Built-in ROCm keeps its standard factory for the whole-provider attempt. On
+a coverage decline, a supporting image reports the selected ordinal's free
+physical memory through `CAP_PROBE_DEVICE_MEMORY_V1`; the same pinned image
+then uses a governed factory funded by that snapshot for the mixed retry.
+An older ROCm image without the probe keeps its original strict path.
+Heterogeneous placement must be enabled. Ordinary `run` opens its thread-local
+Device stream before any region executes; explicit execution lanes may retain a
+stream across calls. Neither path authorizes mixed device-graph capture.
 
 Strict Device shape planning can specialize `Reshape` and input-based
 `Squeeze`/`Unsqueeze` using bounded immutable owned rank-1 `Int64` operands in
@@ -202,6 +352,11 @@ and their provider's existing upload and release contract. Arbitrary graph
 passes, new initializer backing, staged Device claims, and CPU fallback are not
 part of this opt-in. The ORT and nxrt C ABIs do not change.
 
+Private Device opset lowering can decline a proposal without blocking
+ordinary placement. If the provider's `lower_closed_region` hook instead
+reports `ProviderOperationFailed`, discovery or compilation returns that
+cause in the callback's status rather than trying the legacy leaf path.
+
 ## 2. Shape Specialization & One-Model-For-All-EPs Rule
 
 **Portable ONNX graphs and inference metadata remain symbolic and EP-agnostic; static-shape specialization is an EP compile-time responsibility, never a universal model constraint.**
@@ -215,6 +370,10 @@ part of this opt-in. The ORT and nxrt C ABIs do not change.
 - **Explicit static packages remain supported, not mandatory.** When a producer explicitly ships a fixed-capacity graph (`TensorDimension::Fixed` + `StateUpdate::IndexedScatter` + `PortRole::ValidTokens`), every EP honors its declared contract directly; no EP may reject symbolic packages merely because another EP prefers static shapes.
 
 ### Host outputs sized during Compute
+
+Host graph kernels borrow their input buffers read-only for the duration of
+Compute. Another partition or a graph output may still read the same storage
+after the call; a kernel must write results only to its output buffers.
 
 For a synchronous Host graph kernel, `KernelContext_GetOutput` can allocate
 a fresh output through the selected provider as soon as the plugin supplies

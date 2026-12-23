@@ -1,9 +1,10 @@
 # Heterogeneous CPU+CUDA Placement
 
-> Native CUDA requests with top-level managed string operations attempt mixed
-> placement when CPU fallback is allowed. Other graphs still opt in with
-> `NXRT_HETERO=1`. This is a static execution slice, not broad
-> stateful-decode support. `NXRT_REQUIRE_CUDA=1` rejects CPU placement.
+> Automatic heterogeneous placement is enabled by default for eligible
+> static top-level graphs. Set `NXRT_HETERO=0` to disable numeric splitting.
+> Native CUDA requests with top-level managed strings still attempt mixed
+> placement when CPU fallback is allowed. `NXRT_REQUIRE_CUDA=1` rejects CPU
+> placement.
 
 ## What exists today
 
@@ -16,39 +17,104 @@ Standalone Rust callers can configure initialized native EPs with
 `SessionBuilder::execution_providers(ExecutionProviderOrder::new(primary).then(secondary))`
 or `InferenceSession::from_graph_with_providers`. Built-in and caller-supplied
 providers use the same `ExecutionProvider` contract. The session does not search
-for installed providers. Existing single-provider callers keep their placement behavior.
+for additional accelerators. CPU-only and exclusive-provider sessions still
+use a single provider. An exclusive Host plugin must cover every node the
+executor does not own before any of its offers are compiled.
 
 The ordered path selects the first configured EP that covers the whole graph,
 including managed strings and the bodies of control-flow nodes executed by the
-runtime. If none does, `NXRT_HETERO=1` permits eligible static splits
+runtime. If none does, the session permits eligible static splits by default
 across the configured EPs and the CPU fallback. Managed-string splits for a
 CUDA primary still use the existing CUDA/host placement path. Control-flow
 and sequence graphs cannot split; they use the existing CUDA-to-CPU fallback
 or an explicitly configured CPU fallback for other primaries. Only a
 capability decline advances provider selection; other provider build errors
-and runtime errors are not retried on another provider. Compiled EPContext
-artifacts are restored on the primary and do not participate in ordered
-selection. The loader still uses the primary EP to decide which model-local
-calls to retain for fusion; secondary-only function retention is outside this slice.
+and runtime errors are not retried on another provider. An exclusive Host
+candidate with incomplete coverage is a decline, not a compilation failure.
+Compiled EPContext artifacts are restored on the primary and do not participate
+in ordered selection. The loader still uses the primary EP to decide which
+model-local calls to retain for fusion; secondary-only function retention is
+outside this slice.
 
-The flag is not a speed guarantee: automatic numeric splitting needs
+When a numeric graph or boundary cannot split safely, the automatic path keeps
+whole-graph preparation and its existing fallback rules. Accepted compilation
+failures are not retried on another provider. Control-flow child executors do
+not split by default.
+
+Mixed placement is not a speed guarantee: numeric splitting needs
 transfer-cost and end-to-end measurements across representative graphs and devices.
+`PlacementPlanner::estimate_lowered_cover` prices a finalized cover from
+the sequential lowered work attached to each selected offer, one separately
+calibrated dispatch per region, and the actual boundary copies in the plan.
+Compilation and pricing use the original offer and its provider instance.
+The host does not substitute source-node estimates for missing work; the
+current ORT plugin ABI does not report it. A copy needs a link profile
+even when both providers report the same device; only a borrowed
+boundary has no copy to price for nonempty tensors. Host-to-host copies use
+pageable calibration. Missing work or link rates leave the total unknown.
+An unmeasured dispatch or launch cost yields a lower bound, not a point
+estimate for choosing a cover. Legacy leaf ranking is unchanged; finalized
+placement summaries price the physical copies that were actually selected.
+
+`HostRegionOffers::query` binds discovery to a source snapshot, its model
+path and initializer store, and the configured provider instances.
+`HostRegionOffers::plan` compares complete covers of those offers after
+the caller applies placement and resource policy. It neither rediscovers
+nor compiles the offers. A calibrated alternative must be strictly faster
+to displace a priced priority cover; missing work, lower bounds, and ties
+preserve priority. Automatic discovery does not enumerate competing covers.
 
 The highest-priority provider that supports a node owns it. Unsupported-by-all
 errors report the node/domain/opset, provider order, and each provider's decline
 reason. Quantized GEMM prefill is no longer a forced CPU case: implemented CUDA
 prefill kernels remain on CUDA, and CPU receives only nodes that the selected
 accelerator provider genuinely declines.
+The native priority adapter keeps already selected regions intact when forming
+later leaf-backed offers. It leaves later regions split if grouping them would
+create a cycle in the selected execution graph.
+
+For static Host graphs, `hetero::plan_with_selected_host_regions` accepts
+whole offers from providers exposing a Host region compiler, then uses ordinary
+leaf providers for the remaining nodes. It validates the full source cover
+before execution. The mixed executor confirms each selected offer against
+discovery before compiling it, then runs the artifact through the same
+partition executor and transfer plan. Call `hetero::plan_with_host_region_discovery`
+to select whole Host offers in provider priority order instead of supplying
+them explicitly. Discovery uses the original static graph and its weight store,
+without expanding model-local functions. The first compatible offer wins;
+missing boundary ports, overlaps, and cycles leave the affected nodes eligible
+for later offers or leaf providers.
+Default Native sessions can use this runner for static numeric graphs
+when the Host compiler opts into automatic placement with a CPU fallback.
+Absent offers and offers below the configured cost cutoff go to CPU. The
+cutoff uses the source offers before isolated preparation, and the session
+keeps its existing whole-provider path if the plugin wins all or none of the
+nodes. Eligible linked CPU fallback regions are compiled through a facade over
+the same CPU allocation context. If discovery cannot form a complete compiled
+cover, the prior leaf-based split can still be selected before any Compile.
+A mixed session reports the original graph, not its private compiled regions.
+These plans have the same direct-binding and capture restrictions as
+other mixed sessions; set `NXRT_HETERO=0` when single-provider execution is needed.
+For file-backed models, discovery and compilation use the same source model
+path and initializer store. The linked CPU compiler applies the caller's
+optimization limit to its private Host program without changing the source
+offer or its ordered ports. Model-local calls, export, governed resources,
+and general cost-aware placement do not use this automatic Host path yet.
+When the Host compiler certifies that it shares its allocator with the exact
+CPU fallback, partition inputs borrow the producer's immutable buffer. Other
+provider pairs still copy across the boundary, even if they report the same
+device ID.
 
 ### Supported graph subset
 
-The opt-in executor accepts:
+The mixed executor accepts:
 
 - acyclic top-level DAGs;
 - fully static tensor shapes;
 - tensor values only;
 - ordinary named tensor inputs and outputs;
 - independently owned kernel outputs rather than zero-copy views;
+- immutable initializer inputs;
 - model-local functions already legalized by the bounded fixpoint from #602.
 
 Nodes that read or produce `tensor(string)` stay on a string-aware host
@@ -59,7 +125,7 @@ cross to CUDA. Text-only graphs still use single-provider CPU fallback; mixed
 graphs with runtime-sized outputs (such as the token output of `StringSplit`)
 are outside this slice and fail at session creation.
 
-It fails closed **before execution** for:
+An explicit mixed plan rejects the following **before execution**:
 
 - symbolic or runtime-dynamic shapes and runtime-sized outputs;
 - `If`, `Loop`, `Scan`, subgraph bodies, and sequence operators/values;
@@ -85,6 +151,11 @@ owner after the last consuming partition.
   `copy_to_host` writes directly into a governed CPU `DeviceBuffer`.
 - There is no intermediate host `Vec` and no whole-session synchronization.
 - Realizations are deduplicated by `(value, destination EP)`.
+- Placement estimates charge an inbound realization to its first consuming
+  partition. Unknown link rates or symbolic transfer sizes remain unknown,
+  rather than appearing as free copies or one-element estimates.
+  The existing model assumes no link cost for same-device and unified-host
+  paths; a measured bandwidth without measured latency is only a lower bound.
 - Each child executor owns its kernel cache, workspace sizing, initializer
   materialization, and memory accounting. One EP does not size or free another
   EP's storage.
@@ -101,7 +172,8 @@ counts by EP and planned cross-provider transfer counts.
 4. Transfer fences complete before destination consumption.
 5. A buffer is released exactly once by the EP that allocated it.
 6. Mixed execution never masquerades as a single-EP capture key.
-7. All-numeric sessions with the flag off retain the single-EP path.
+7. All-numeric sessions with automatic splitting disabled retain the single-EP
+   path unless given an explicit mixed placement plan.
 8. Unsupported state/control-flow/sequence/dynamic/view/capture cases fail
    closed with actionable diagnostics.
 
@@ -123,8 +195,8 @@ The remaining work is explicit:
 5. Overload-safe function identity and correct call-site/`ref_attr_name`
    attribute binding.
 6. Mixed-partition capture/cache re-keying, counters, and copy/compute overlap.
-7. Cost-aware partitioning, pinned D2H staging, peer/multi-GPU copies, and
-   real-model measurements before any default flip.
+7. Cost-aware region selection, pinned D2H staging, peer/multi-GPU copies, and
+   end-to-end measurements of split versus homogeneous execution.
 
 Issue #603 is **closed**. It tracked the older function-inlining phases: #602
 landed the bounded legalization fixpoint, and #2095 exposed the first public
@@ -142,11 +214,10 @@ cargo test --locked -p nxrt-session hetero::tests -- --nocapture
 The real CUDA acceptance test on a configured CUDA 13.1 host:
 
 ```powershell
-$env:NXRT_HETERO = "1"
 $env:NXRT_REQUIRE_CUDA = "1"
 cargo test --locked -p nxrt-session --features gpu-tests `
   --test hetero_cuda_gpu -- --test-threads=1 --nocapture
 ```
 
-Do not infer default enablement, dynamic graph support, stateful decode support,
-or mixed capture support from either test.
+Do not infer dynamic graph support, stateful decode support, or mixed capture
+support from either test.

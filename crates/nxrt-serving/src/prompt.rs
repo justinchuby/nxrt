@@ -409,6 +409,238 @@ pub async fn prepare_chat_input(
     })
 }
 
+pub(crate) fn prepare_windowed_audio_chat_input(
+    request: &ChatCompletionRequest,
+    handle: &ModelHandle,
+    config: &RuntimeConfig,
+    model: &Arc<nxrt_engine::PreparedModel>,
+    output_budget: usize,
+) -> Result<PreparedChatInput, InputError> {
+    use crate::types::{ChatMessageContent, ChatMessageContentPart};
+    use nxrt_model_io::{TemplateContent, TemplateContentPart, TemplateLimits};
+    let inputs = request.input_audio();
+    let [input] = inputs.as_slice() else {
+        return Err(InputError::invalid_request(
+            "single-window CPU audio chat requires exactly one input_audio clip; send one recording",
+        ));
+    };
+    if !request.image_urls().is_empty()
+        || request.tools.is_some()
+        || request.tool_choice.is_some()
+        || request.parallel_tool_calls.is_some()
+        || handle.tool_protocol.is_some()
+        || request.speculative.is_some()
+        || request.continue_final_message.is_enabled()
+        || !request.add_generation_prompt
+        || !request.chat_template_kwargs.is_empty()
+        || request.reasoning_effort.is_some()
+    {
+        return Err(InputError::invalid_request(
+            "single-window CPU audio chat accepts only one audio clip and text with the original default-generation template; omit images, tools, speculation, continuation and template overrides",
+        ));
+    }
+    let invalid = |error| {
+        InputError::invalid_request(format!("prepare single-window CPU audio chat: {error:#}"))
+    };
+    let messages = request
+        .messages
+        .iter()
+        .map(|message| {
+            let mut rendered = template_message(message, None, None)?;
+            if let Some(ChatMessageContent::Parts(parts)) = &message.content {
+                rendered.content = TemplateContent::Parts(
+                    parts
+                        .iter()
+                        .map(|part| match part {
+                            ChatMessageContentPart::Text { text } => {
+                                TemplateContentPart::Text { text: text.clone() }
+                            }
+                            ChatMessageContentPart::InputAudio { .. } => {
+                                TemplateContentPart::Audio {}
+                            }
+                            ChatMessageContentPart::ToolReference { name } => {
+                                TemplateContentPart::ToolReference { name: name.clone() }
+                            }
+                            ChatMessageContentPart::ImageUrl { .. } => TemplateContentPart::Image,
+                            ChatMessageContentPart::VideoUrl { .. } => {
+                                TemplateContentPart::Video {}
+                            }
+                        })
+                        .collect(),
+                );
+            }
+            Ok(rendered)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()
+        .map_err(invalid)?;
+    let prompt = model
+        .prepare_single_window_audio_chat_prompt(
+            &messages,
+            TemplateLimits {
+                max_output_bytes: config.max_transcription_prompt_bytes,
+                max_operations: config.max_transcription_template_operations,
+            },
+        )
+        .map_err(invalid)?;
+    let context = PromptContext {
+        processor_validation: ProcessorValidation::DriverOwnedBeforeSse,
+        reasoning_defaults: Some(&config.reasoning_defaults),
+        chat_template: model.chat_template(),
+        response_template: handle.response_template.as_ref(),
+        tool_protocol: None,
+        image_placeholder: None,
+        generation_defaults: handle.generation_defaults.as_ref(),
+        default_reasoning_effort: config.default_reasoning_effort,
+    };
+    let mut prepared = prepare_generate_request_with_prompt(
+        request,
+        &handle.tokenizer,
+        &context,
+        output_budget,
+        config.output_buffer_bytes,
+        prompt.rendered().to_owned(),
+        prompt.token_ids().to_vec(),
+    )
+    .map_err(invalid)?;
+    crate::lora::apply_request(request, handle, &mut prepared.request.options, false)?;
+    let encoded = crate::audio_input::decode_windowed_chat_wav(input).map_err(invalid)?;
+    Ok(PreparedChatInput {
+        prepared,
+        pipeline_input: Some(nxrt_engine::GenerationMedia::WindowedCpuAudio {
+            prompt: Box::new(prompt),
+            encoded,
+            reserve_output: request.requested_output_budget().is_some(),
+        }),
+    })
+}
+
+/// Per-input media projector: render typed image and video parts with the
+/// original template, then fetch each attachment in slot order. The Engine
+/// decodes, projects and expands the slots; the physical prompt count is
+/// reported by the completed turn.
+pub(crate) async fn prepare_projected_media_chat_input(
+    request: &ChatCompletionRequest,
+    handle: &ModelHandle,
+    config: &RuntimeConfig,
+    model: &Arc<nxrt_engine::PreparedModel>,
+    output_budget: usize,
+) -> Result<PreparedChatInput, InputError> {
+    use crate::types::{ChatMessageContent, ChatMessageContentPart};
+    use nxrt_engine::multimodal::projected_media::EncodedMedia;
+    use nxrt_model_io::{TemplateContent, TemplateContentPart, TemplateLimits};
+    if !request.input_audio().is_empty()
+        || request.tools.is_some()
+        || request.tool_choice.is_some()
+        || request.parallel_tool_calls.is_some()
+        || request.speculative.is_some()
+        || request.continue_final_message.is_enabled()
+        || !request.add_generation_prompt
+        || !request.chat_template_kwargs.is_empty()
+        || request.reasoning_effort.is_some()
+    {
+        return Err(InputError::invalid_request(
+            "projected image/video chat accepts text, image_url and input_video/video_url parts with the original default-generation template; omit audio, tools, speculation, continuation, reasoning_effort and template overrides",
+        ));
+    }
+    let invalid =
+        |error| InputError::invalid_request(format!("prepare image/video chat: {error:#}"));
+    let mut sources = Vec::new();
+    let messages = request
+        .messages
+        .iter()
+        .map(|message| {
+            let mut rendered = template_message(message, None, None)?;
+            if let Some(ChatMessageContent::Parts(parts)) = &message.content {
+                rendered.content = TemplateContent::Parts(
+                    parts
+                        .iter()
+                        .map(|part| match part {
+                            ChatMessageContentPart::Text { text } => {
+                                Ok(TemplateContentPart::Text { text: text.clone() })
+                            }
+                            ChatMessageContentPart::ImageUrl { image_url } => {
+                                sources.push((false, image_url.url.as_str()));
+                                Ok(TemplateContentPart::Image)
+                            }
+                            ChatMessageContentPart::VideoUrl { video_url } => {
+                                sources.push((true, video_url.url.as_str()));
+                                Ok(TemplateContentPart::Video {})
+                            }
+                            ChatMessageContentPart::InputAudio { .. }
+                            | ChatMessageContentPart::ToolReference { .. } => Err(anyhow::anyhow!(
+                                "projected image/video chat has no audio or tool_reference contract; remove those parts"
+                            )),
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()?,
+                );
+            }
+            Ok(rendered)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()
+        .map_err(invalid)?;
+    let prompt = model
+        .prepare_media_chat_prompt(
+            &messages,
+            TemplateLimits {
+                max_output_bytes: config.max_transcription_prompt_bytes,
+                max_operations: config.max_transcription_template_operations,
+            },
+        )
+        .map_err(invalid)?;
+    let context = PromptContext {
+        processor_validation: ProcessorValidation::DriverOwnedBeforeSse,
+        reasoning_defaults: Some(&config.reasoning_defaults),
+        chat_template: model.chat_template(),
+        response_template: handle.response_template.as_ref(),
+        tool_protocol: None,
+        image_placeholder: None,
+        generation_defaults: handle.generation_defaults.as_ref(),
+        default_reasoning_effort: config.default_reasoning_effort,
+    };
+    let mut prepared = prepare_generate_request_with_prompt(
+        request,
+        &handle.tokenizer,
+        &context,
+        output_budget,
+        config.output_buffer_bytes,
+        prompt.rendered().to_owned(),
+        prompt.token_ids().to_vec(),
+    )
+    .map_err(invalid)?;
+    crate::lora::apply_request(request, handle, &mut prepared.request.options, false)?;
+    let mut remaining = crate::media_input::MAX_ENCODED_MEDIA_BYTES;
+    let mut media = Vec::with_capacity(sources.len());
+    for (index, (video, url)) in sources.into_iter().enumerate() {
+        let limit = std::num::NonZeroUsize::new(remaining).ok_or_else(|| {
+            InputError::invalid_request(format!(
+                "media attachment {index} exceeds the {}-byte aggregate encoded media budget; send fewer or smaller attachments",
+                crate::media_input::MAX_ENCODED_MEDIA_BYTES
+            ))
+        })?;
+        let bytes = if video {
+            crate::media_input::fetch_video(url, limit).await
+        } else {
+            crate::media_input::fetch_image(url, limit).await
+        }
+        .with_context(|| format!("fetch media attachment {index}"))
+        .map_err(invalid)?;
+        remaining -= bytes.len();
+        media.push(if video {
+            EncodedMedia::Video(bytes)
+        } else {
+            EncodedMedia::Image(bytes)
+        });
+    }
+    Ok(PreparedChatInput {
+        prepared,
+        pipeline_input: Some(nxrt_engine::GenerationMedia::ProjectedCpu {
+            prompt: Box::new(prompt),
+            media,
+            reserve_output: request.requested_output_budget().is_some(),
+        }),
+    })
+}
+
 async fn prepare_windowed_chat_input(
     request: &ChatCompletionRequest,
     handle: &ModelHandle,
@@ -465,7 +697,8 @@ async fn prepare_windowed_chat_input(
                                     text: String::new(),
                                 })
                             }
-                            ChatMessageContentPart::InputAudio { .. } => None,
+                            ChatMessageContentPart::InputAudio { .. }
+                            | ChatMessageContentPart::VideoUrl { .. } => None,
                         })
                         .collect(),
                 );
@@ -2262,6 +2495,16 @@ pub async fn count_model_input_tokens(
 ) -> Result<usize, InputError> {
     validate_request(request, config)?;
     validate_extensions(request)?;
+    if handle
+        .prepared_model
+        .as_ref()
+        .is_some_and(|model| model.has_windowed_audio_worker())
+        && !request.input_audio().is_empty()
+    {
+        return Err(InputError::invalid_request(
+            "single-window CPU audio has no token-count-only mode; use buffered Chat Completions and read the completed prompt usage",
+        ));
+    }
     Ok(prepare_chat_input(request, handle, config, false, 1, 0)
         .await?
         .prepared

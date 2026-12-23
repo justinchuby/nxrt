@@ -1,9 +1,9 @@
 //! Contiguous absolute positions with fixed-capacity head-major storage.
-use super::dense::KvValues;
 use crate::{
     Result,
     builder::{Input, OpBuilder, Value},
     nn::ProjectionValues,
+    state::KvCache,
 };
 
 pub(super) struct Positions {
@@ -42,54 +42,34 @@ pub(super) struct Geometry {
     pub head_width: usize,
 }
 impl Geometry {
-    pub fn forward(
+    fn project(&self, op: &mut OpBuilder<'_>, p: ProjectionValues) -> Result<[Value; 3]> {
+        let to_4d = |op: &mut OpBuilder<'_>, v: Value, heads: usize| -> Result<Value> {
+            let v = op.reshape_to(&v, &[0, 0, heads as i64, self.head_width as i64])?;
+            op.transpose(&v, &[0, 2, 1, 3])
+        };
+        Ok([
+            to_4d(op, p.query, self.heads)?,
+            to_4d(op, p.key, self.kv_heads)?,
+            to_4d(op, p.value, self.kv_heads)?,
+        ])
+    }
+
+    fn flatten_context(op: &mut OpBuilder<'_>, context: &Value) -> Result<Value> {
+        let ctx = op.transpose(context, &[0, 2, 1, 3])?;
+        op.reshape_to(&ctx, &[0, 0, -1])
+    }
+
+    pub fn forward_state(
         &self,
         op: &mut OpBuilder<'_>,
         p: ProjectionValues,
         write_start: &Value,
         fixed_mask: &Value,
-        cache: KvValues,
-    ) -> Result<(Value, KvValues)> {
-        let to_4d = |op: &mut OpBuilder<'_>, v: Value, heads: usize| -> Result<Value> {
-            let v = op.reshape_to(&v, &[0, 0, heads as i64, self.head_width as i64])?;
-            op.transpose(&v, &[0, 2, 1, 3])
-        };
-        let q = to_4d(op, p.query, self.heads)?;
-        let k = to_4d(op, p.key, self.kv_heads)?;
-        let v = to_4d(op, p.value, self.kv_heads)?;
-
-        let scatter = |op: &mut OpBuilder<'_>, past: &Value, upd: &Value| -> Result<Value> {
-            op.onnx(
-                "TensorScatter",
-                &[past.into(), upd.into(), write_start.into()],
-                &[
-                    ("axis", nxrt_ir::Attribute::Int(2)),
-                    ("mode", nxrt_ir::Attribute::String(b"linear".to_vec())),
-                ],
-            )
-        };
-        let present_key = scatter(op, &cache.key, &k)?;
-        let present_value = scatter(op, &cache.value, &v)?;
-        let k_attn = present_key.clone();
-        let v_attn = present_value.clone();
-        let ctx_4d = op.onnx(
-            "Attention",
-            &[
-                (&q).into(),
-                (&k_attn).into(),
-                (&v_attn).into(),
-                fixed_mask.into(),
-            ],
-            &[("is_causal", nxrt_ir::Attribute::Int(0))],
-        )?;
-        let ctx = op.transpose(&ctx_4d, &[0, 2, 1, 3])?;
-        let ctx = op.reshape_to(&ctx, &[0, 0, -1])?;
-        Ok((
-            ctx,
-            KvValues {
-                key: present_key,
-                value: present_value,
-            },
-        ))
+        cache: &KvCache,
+    ) -> Result<(Value, KvCache)> {
+        let [q, k, v] = self.project(op, p)?;
+        let next = op.kv_indexed_update(cache, &k, &v, write_start)?;
+        let context = op.kv_masked_attention(&q, &next, Some(fixed_mask))?;
+        Ok((Self::flatten_context(op, &context)?, next))
     }
 }

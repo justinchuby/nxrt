@@ -1,5 +1,5 @@
 //! Recurrent op handlers (ai.onnx opset-17+): RNN, GRU, LSTM. Faithful port of the C++
-//! `ops/recurrent.cc` (see docs/OP_ARCHITECTURE.md §5).
+//! `ops/recurrent.cc`.
 //!
 //! Shape-keyed unrolling: RNN/GRU/LSTM are SINGLE nodes carrying weight inputs W/R/(B)/(P) and a
 //! `hidden_size` attribute; the recurrence runs over the sequence axis of X ([S, B, I]). The concrete
@@ -13,8 +13,8 @@
 
 use crate::engine::{MlxError, NodeDesc, Src, TranslationContext};
 use crate::registry::{
-    ClaimPredicate, ClaimResult, K_ANY_OPSET, NodeView, OpHandler, OpRegistration, OpRegistry,
-    is_float64, is_mlx_cpu_float,
+    ClaimPredicate, ClaimResult, NodeView, OpHandler, OpRegistration, OpRegistry, is_float64,
+    is_mlx_cpu_float,
 };
 use crate::sys::mlx;
 use crate::{deny, require};
@@ -978,10 +978,8 @@ fn shape_keyed(
     registry.register_shape_keyed(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Unknown,
-            domain: "",
+            domain: crate::registry::OpDomain::Onnx,
             op_type,
-            min_opset: K_ANY_OPSET,
-            max_opset: K_ANY_OPSET,
             handler,
             claim,
         },

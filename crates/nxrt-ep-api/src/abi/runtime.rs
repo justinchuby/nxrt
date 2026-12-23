@@ -28,7 +28,7 @@ pub(super) struct PluginRuntime {
     pub(super) ep: *mut ort::OrtEp,
     pub(super) release_factory:
         Option<unsafe extern "C" fn(*mut ort::OrtEpFactory) -> *mut ort::OrtStatus>,
-    pub(super) compute_infos: Vec<*mut ort::OrtNodeComputeInfo>,
+    pub(super) compute_infos: Vec<Vec<*mut ort::OrtNodeComputeInfo>>,
     pub(super) registered_device: Option<super::device::RegisteredDevice>,
     pub(super) device: Option<super::device::DeviceBoundary>,
 }
@@ -36,10 +36,43 @@ pub(super) struct PluginRuntime {
 unsafe impl Send for PluginRuntime {}
 unsafe impl Sync for PluginRuntime {}
 
+#[derive(PartialEq, Eq)]
+enum PluginLoadPurpose {
+    Ordinary,
+    DeviceBatch,
+    DeviceProposals,
+}
+
 impl PluginRuntime {
     pub(super) fn load_from_library(
         library: &super::PluginLibrary,
         registration_name: Option<&CStr>,
+    ) -> Result<Self> {
+        Self::load(library, registration_name, PluginLoadPurpose::Ordinary)
+    }
+
+    pub(super) fn load_for_device_batch(
+        library: &super::PluginLibrary,
+        registration_name: Option<&CStr>,
+    ) -> Result<Self> {
+        Self::load(library, registration_name, PluginLoadPurpose::DeviceBatch)
+    }
+
+    pub(super) fn load_for_device_proposals(
+        library: &super::PluginLibrary,
+        registration_name: Option<&CStr>,
+    ) -> Result<Self> {
+        Self::load(
+            library,
+            registration_name,
+            PluginLoadPurpose::DeviceProposals,
+        )
+    }
+
+    fn load(
+        library: &super::PluginLibrary,
+        registration_name: Option<&CStr>,
+        purpose: PluginLoadPurpose,
     ) -> Result<Self> {
         let library_path = &library.path;
         let mut runtime = Self::create_factory(library, registration_name)?;
@@ -86,6 +119,8 @@ impl PluginRuntime {
                 .then(|| unsafe { CStr::from_ptr(ptr) }.to_str().ok())
                 .flatten()
         });
+        // Governed Native factories use compiled regions, whether they use
+        // the configured entry point or the legacy governed entry point.
         let session_options = library
             .session_options
             .clone()
@@ -94,7 +129,14 @@ impl PluginRuntime {
                 super::STAGED_DEVICE_PARTITIONS,
                 library.execution == super::PluginExecution::StagedDevice,
             )
-            .with_native_marker(super::NATIVE_COMPILE_ONLY, library.native_compile_only);
+            .with_native_marker(
+                super::NATIVE_COMPILE_ONLY,
+                library.governed_device.is_some(),
+            )
+            .with_native_marker(
+                super::DEVICE_REGION_PROPOSALS_ONLY,
+                purpose == PluginLoadPurpose::DeviceProposals && library.governed_device.is_some(),
+            );
         // SAFETY: the aligned arrays, immutable options and EP out-pointer
         // remain live for this synchronous CreateEp call.
         let mut ep = ptr::null_mut();
@@ -133,15 +175,19 @@ impl PluginRuntime {
             });
         }
         runtime.ep = ep;
+        if purpose == PluginLoadPurpose::DeviceBatch
+            && unsafe { (*ep).ReleaseNodeComputeInfos }.is_none()
+        {
+            return Err(runtime.load_error(
+                "selected Device regions require ReleaseNodeComputeInfos for rollback; use a plugin that releases compiled groups",
+            ));
+        }
         if let Some(registration) = &runtime.registered_device {
             let explicit = runtime.default_memory_device()?;
             let info = registration.resolve(explicit).ok_or_else(|| runtime.load_error(
                 &format!("default memory {explicit:?} does not match a registered device allocator (including alignment); use a plugin that registers its device default with EpDevice_AddAllocatorInfo"),
             ))?;
-            runtime.device = Some(super::device::DeviceBoundary {
-                info,
-                transaction: Mutex::new(super::device::DeviceTransaction::Idle),
-            });
+            runtime.device = Some(super::device::DeviceBoundary::new(info));
         } else {
             runtime.require_host_memory_boundary()?;
         }
@@ -409,11 +455,9 @@ impl Drop for PluginRuntime {
                 && !self.compute_infos.is_empty()
                 && let Some(release_infos) = (*self.ep).ReleaseNodeComputeInfos
             {
-                release_infos(
-                    self.ep,
-                    self.compute_infos.as_mut_ptr(),
-                    self.compute_infos.len(),
-                );
+                for batch in self.compute_infos.iter_mut().rev() {
+                    release_infos(self.ep, batch.as_mut_ptr(), batch.len());
+                }
             }
             if !self.ep.is_null()
                 && let Some(release_ep) = (*self.factory).ReleaseEp
@@ -520,6 +564,131 @@ pub struct PreparedDeviceInvocation {
 }
 
 impl PreparedDeviceInvocation {
+    /// Open an explicit submission stream for this exact strict Device runtime.
+    pub fn open_device_stream(&self) -> Result<super::PluginDeviceStream> {
+        super::device::PluginDeviceStream::new(&self.kernel.shared)
+    }
+
+    /// Bind one invocation with completed resident inputs and the caller's
+    /// exclusive outputs and ordered whole-allocation scratch loans. Prepare
+    /// outside graph capture. Validation or busy rejection leaves the loans
+    /// with the caller. The dispatch requires an explicit completion fence.
+    pub fn prepare_bound_dispatch(
+        &self,
+        stream: &super::PluginDeviceStream,
+        inputs: &[&super::PluginDeviceTensor],
+        outputs: &mut Vec<super::PluginDeviceAllocation>,
+        scratch: &mut Vec<super::PluginDeviceAllocation>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PreparedDeviceDispatch> {
+        self.prepare_dispatch_with_workspace(
+            stream,
+            inputs,
+            outputs,
+            super::device::DispatchWorkspace::Loans(scratch),
+            extents,
+        )
+    }
+
+    /// Prepare a cold trial on the exact caller stream. Its explicit `run` may
+    /// allocate Device scratch up to `scratch_byte_limit` in requested bytes,
+    /// subject to the allocator's physical budget. It returns real outputs
+    /// and the scratch loans observed for this invocation after fencing.
+    pub fn prepare_bound_warmup(
+        &self,
+        stream: &super::PluginDeviceStream,
+        inputs: &[&super::PluginDeviceTensor],
+        outputs: &mut Vec<super::PluginDeviceAllocation>,
+        scratch_byte_limit: usize,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PreparedDeviceWarmup> {
+        self.prepare_dispatch_with_workspace(
+            stream,
+            inputs,
+            outputs,
+            super::device::DispatchWorkspace::Warmup {
+                byte_limit: scratch_byte_limit,
+            },
+            extents,
+        )
+        .map(super::PreparedDeviceWarmup::new)
+    }
+
+    fn prepare_dispatch_with_workspace(
+        &self,
+        stream: &super::PluginDeviceStream,
+        inputs: &[&super::PluginDeviceTensor],
+        outputs: &mut Vec<super::PluginDeviceAllocation>,
+        workspace: super::device::DispatchWorkspace<'_>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PreparedDeviceDispatch> {
+        if !self.host_slots.is_empty() {
+            return Err(super::device::kernel_error(
+                "bound dispatch requires resident output dispositions; request explicit readback after finishing the dispatch",
+            ));
+        }
+        let shared = &self.kernel.shared;
+        let contract = shared
+            .device_contract
+            .as_ref()
+            .expect("prepared Device invocation");
+        let partition = contract.invocation_partition(extents)?;
+        super::device::prepare_dispatch(shared, &partition, stream, inputs, outputs, workspace)
+    }
+
+    /// Prepare an explicitly certified one-entry paired recurrent recorder.
+    #[doc(hidden)]
+    pub fn prepare_paired_recurrent_for_turns(
+        &self,
+        maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
+        authored: &[super::AuthoredRecurrentReplace<'_>; 2],
+        backing_limit: usize,
+    ) -> Result<super::PreparedDeviceReplay> {
+        super::device::prepare_paired_recurrent(
+            &self.kernel.shared,
+            &self.host_slots,
+            maximum_extents,
+            authored,
+            backing_limit,
+        )
+    }
+
+    /// Prepare the exact compiled recurrent/FFN enclosing route.
+    #[doc(hidden)]
+    pub fn prepare_recurrent_ffn_for_turns(
+        &self,
+        maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
+        authored: &[super::AuthoredRecurrentReplace<'_>; 2],
+        backing_limit: usize,
+    ) -> Result<super::PreparedDeviceReplay> {
+        super::device::prepare_recurrent_ffn(
+            &self.kernel.shared,
+            &self.host_slots,
+            maximum_extents,
+            authored,
+            backing_limit,
+        )
+    }
+
+    /// Prepare the explicitly authorized replacement-only recurrent cut.
+    /// Authored declarations must originate from the trusted decoder metadata,
+    /// not from a guessed shape or from plugin route descriptors.
+    #[doc(hidden)]
+    pub fn prepare_recurrent_replace_for_turns(
+        &self,
+        maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
+        authored: &[super::AuthoredRecurrentReplace<'_>; 2],
+        backing_limit: usize,
+    ) -> Result<super::PreparedDeviceReplay> {
+        super::device::prepare_recurrent_replace(
+            &self.kernel.shared,
+            &self.host_slots,
+            maximum_extents,
+            authored,
+            backing_limit,
+        )
+    }
+
     /// Prepare a private two-bank replay for this exact compiled partition.
     /// `maximum_extents` are ceilings on logical ONNX symbols, not physical
     /// shapes. Each `(past_input, present_output)` pair is in compiled port order.
@@ -536,6 +705,68 @@ impl PreparedDeviceInvocation {
             &self.host_slots,
             maximum_extents,
             state_pairs,
+            super::device::ReplayMode::Step,
+        )
+    }
+
+    /// Prepare a private two-bank plan for the exact compiled fixed-capacity
+    /// pair and its prefix-bounded reader. The plugin must authorize this
+    /// route explicitly; it never falls back to compact replay. The first
+    /// logical prefix is empty even though both physical K/V banks are full
+    /// capacity. Device bytes beyond the checked prefix are unspecified. Only
+    /// the certified attention result may have Host disposition.
+    #[doc(hidden)]
+    pub fn prepare_fixed_pair_replay(
+        &self,
+        maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
+        state_pairs: &[(usize, usize); 2],
+    ) -> Result<super::PreparedDeviceReplay> {
+        super::device::prepare_replay(
+            &self.kernel.shared,
+            &self.host_slots,
+            maximum_extents,
+            state_pairs,
+            super::device::ReplayMode::FixedStep,
+        )
+    }
+
+    /// Price the exact retained Turn route without allocating Device backing.
+    /// Only a valid over-budget plan returns false. Preparing the turn repeats
+    /// authorization and all capacity checks on this same compiled invocation.
+    #[doc(hidden)]
+    pub fn replay_turn_backing_fits(
+        &self,
+        maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
+        state_pairs: &[(usize, usize)],
+        backing_limit: usize,
+    ) -> Result<bool> {
+        super::PreparedDeviceReplay::turn_backing_fits(
+            &self.kernel.shared,
+            &self.host_slots,
+            maximum_extents,
+            state_pairs,
+            backing_limit,
+        )
+    }
+
+    /// Prepare a private retained plan for atomic multi-forward turns. The
+    /// committed predecessor stays read-only while two other banks are used
+    /// provisionally. The byte limit covers all Native Device backing owned by
+    /// the three banks and shared ingress, excluding weights, driver overhead
+    /// and Host readbacks. No plugin wire or output ownership policy changes.
+    #[doc(hidden)]
+    pub fn prepare_replay_for_turns(
+        &self,
+        maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
+        state_pairs: &[(usize, usize)],
+        backing_limit: usize,
+    ) -> Result<super::PreparedDeviceReplay> {
+        super::device::prepare_replay(
+            &self.kernel.shared,
+            &self.host_slots,
+            maximum_extents,
+            state_pairs,
+            super::device::ReplayMode::Turn { backing_limit },
         )
     }
 

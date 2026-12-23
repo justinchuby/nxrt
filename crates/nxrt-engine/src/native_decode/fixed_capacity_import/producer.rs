@@ -1,14 +1,15 @@
 //! Producer-only proof: both graphs are built from one admitted source and one
 //! set of build inputs except for the context ceiling.
 #[cfg(test)]
-#[path = "../../../../nxrt-mobius/tests/support/admitted_gguf_source.rs"]
+#[path = "../../../../onnx-gguf-importer/tests/support/admitted_gguf_source.rs"]
 mod admitted_source;
 #[cfg(test)]
 #[allow(dead_code)]
-#[path = "../../../../nxrt-mobius/tests/support/qwen4exp_fixture.rs"]
+#[path = "../../../../onnx-gguf-importer/tests/support/qwen4exp_fixture.rs"]
 mod fixture;
 #[path = "logical_attention_prefix.rs"]
 mod logical_prefix;
+#[cfg(test)]
 use nxrt_ir::DataType;
 use nxrt_ir::graph_io::{GraphTensorInfo, ModelGraphInfo};
 use nxrt_loader::{AdmittedGgufGroup, AdmittedWeightSource, KeyedWeightFile};
@@ -17,13 +18,11 @@ use nxrt_metadata::SequenceInputKind;
 use nxrt_metadata::{
     ShapeRecurrence, StateAliasing, StateKind, StatePortRole, StateUpdate, TensorDimension,
 };
-use nxrt_mobius::{
-    builder::Limits,
-    gguf::{self, BuildOptions},
-    models::decoder::BuiltModel,
-};
+use nxrt_mobius::{builder::Limits, models::decoder::BuiltModel};
 #[cfg(test)]
 use nxrt_session::{DevicePreference, InferenceSession};
+use onnx_gguf_importer as gguf;
+use onnx_gguf_importer::BuildOptions;
 use std::num::NonZeroUsize;
 
 #[cfg(test)]
@@ -152,7 +151,10 @@ impl CapacityPair {
                 max_nodes: 16384,
                 max_inline_bytes: 1024 * 1024,
             },
-            (DataType::Float16, DataType::Float16),
+            crate::KvStoragePlan::uniform(
+                crate::ImportedKvStorage::Float16,
+                crate::ImportedKvStorage::Float16,
+            ),
             old,
             new,
         )
@@ -161,7 +163,7 @@ impl CapacityPair {
     pub(super) fn build_sources(
         sources: &[AdmittedWeightSource],
         options: BuildOptions,
-        types: (DataType, DataType),
+        types: crate::KvStoragePlan,
         old: usize,
         new: usize,
     ) -> Result<Self, String> {

@@ -18,7 +18,6 @@ on:
       - "tests/fixtures/**"
       - "crates/nxrt-server/vendor/llama-chat/assets/**"
       - "crates/nxrt-ir/proto/**"
-      - "crates/nxrt-cpuinfo/vendor/cpuinfo"
 
 permissions:
   contents: read
@@ -33,20 +32,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: recursive
-      - name: Install Linux bindgen dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
-      - name: Locate Windows libclang
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $llvm = Join-Path $env:ProgramFiles 'LLVM/bin'
-          if (!(Test-Path (Join-Path $llvm 'libclang.dll'))) {
-            throw 'Install LLVM with libclang.dll for CPUInfo bindings.'
-          }
-          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
       - name: Check the Cargo workspace inventory
         run: python bazel/generate.py --check
       - name: Build and test with the pinned Bazel version

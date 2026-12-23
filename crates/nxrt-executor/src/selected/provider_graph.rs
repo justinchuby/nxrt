@@ -9,16 +9,47 @@ pub struct FallbackRequest<'a> {
     pub report: &'a ExecutionProviderFallbackReport,
 }
 
+fn candidate_preparation_error(
+    error: crate::PreparationError,
+    ordered_probe: bool,
+) -> RuntimeError {
+    use nxrt_ir::graph_rewrite::OptimizerError;
+
+    match error {
+        crate::PreparationError::Optimize(
+            error @ (OptimizerError::RequiredRewrite { .. }
+            | OptimizerError::ProviderDeclined { .. }),
+        ) if ordered_probe => RuntimeError::OrderedProviderDeclined {
+            reason: error.to_string(),
+        },
+        error => error.into(),
+    }
+}
+
 fn optimize_candidate(
     graph: &mut Graph,
     ep: &dyn ExecutionProvider,
     options: &SelectedBuildOptions,
+    execution_resources: Option<&Arc<ExecutionResources>>,
+    artifacts: ArtifactScope,
+    inherits_node_state: bool,
 ) -> Result<()> {
-    let Some(ctx) = &options.pass_context else {
-        return Ok(());
-    };
-    ep.optimize_graph(graph, ctx)
-        .map_err(crate::PreparationError::from)?;
+    // The provider always runs on its private candidate, even when optional
+    // rewrites are disabled, so it can establish the versions it executes.
+    ep.optimize_graph(
+        graph,
+        &options.pass_context,
+        execution_resources,
+        nxrt_ep_api::GraphPreparationScope {
+            artifacts: nxrt_ep_api::GraphKernelScope::Executor {
+                provider: artifacts.provider(),
+                executor: artifacts.executor(),
+                generation: artifacts.generation(),
+            },
+            inherits_node_state,
+        },
+    )
+    .map_err(|error| candidate_preparation_error(error.into(), options.ordered_probe))?;
     if let Err(error) = nxrt_loader::validate_native_operators(graph) {
         // A later provider may support a newer schema for these operands.
         // Shared structural errors were already rejected before placement.
@@ -53,11 +84,7 @@ pub(super) fn prepare(
     // Bind the loader-owned mappings once for both direct and nested builds.
     let execution_resources = execution_resources
         .as_ref()
-        .map(|resources| {
-            resources
-                .with_initializer_sources(weights.retained_external_mappings())
-                .map(Arc::new)
-        })
+        .map(|resources| resources.bind_initializer_sources(weights.retained_external_mappings()))
         .transpose()?;
 
     let execution_provider_fallback_report = place_graph(
@@ -69,6 +96,8 @@ pub(super) fn prepare(
         fallback_ep.as_ref(),
         &load_limits,
         model_path.as_deref(),
+        execution_resources.as_ref(),
+        node_state_scope.is_some(),
         authorize_fallback,
     )?;
     // Placement may change the provider and its graph's initializer inputs.
@@ -119,6 +148,8 @@ fn place_graph(
     fallback_ep: Option<&Arc<dyn ExecutionProvider>>,
     limits: &nxrt_loader::OnnxLoadLimits,
     model_path: Option<&std::path::Path>,
+    execution_resources: Option<&Arc<ExecutionResources>>,
+    inherits_node_state: bool,
     authorize_fallback: impl FnOnce(FallbackRequest<'_>) -> Result<Arc<dyn ExecutionProvider>>,
 ) -> Result<Option<ExecutionProviderFallbackReport>> {
     let &SelectedBuildOptions {
@@ -136,7 +167,14 @@ fn place_graph(
     // Save the source before any provider-owned work, including weight
     // derivation. A fallback must see the same graph as the first provider.
     let graph_before_ep_passes = (ep.device_type() == DeviceType::Cuda).then(|| graph.clone());
-    optimize_candidate(graph, ep.as_ref(), options)?;
+    optimize_candidate(
+        graph,
+        ep.as_ref(),
+        options,
+        execution_resources,
+        artifact_transaction.scope(),
+        inherits_node_state,
+    )?;
     // Fold pure weight derivations before EP partitioning so they do not
     // allocate accelerator buffers or recompute constant weights on each run.
     if options.allow_weight_precomputation
@@ -170,7 +208,8 @@ fn place_graph(
         ep.as_ref(),
         model_path,
         preserve_single_opset,
-    )?;
+    )
+    .map_err(|error| candidate_preparation_error(error, ordered_probe))?;
     if ep.handles_ep_context_in_custom_passes() {
         let model_dir = model_path
             .and_then(std::path::Path::parent)
@@ -214,7 +253,15 @@ fn place_graph(
         artifact_transaction.rebind(Arc::clone(&cpu))?;
         *graph = graph_before_ep_passes;
         *ep = cpu;
-        optimize_candidate(graph, ep.as_ref(), options)?;
+        validate_native_execution_resources(ep.as_ref(), execution_resources.map(Arc::as_ref))?;
+        optimize_candidate(
+            graph,
+            ep.as_ref(),
+            options,
+            execution_resources,
+            artifact_transaction.scope(),
+            inherits_node_state,
+        )?;
         crate::run_ep_scoped_passes(
             graph,
             weights,

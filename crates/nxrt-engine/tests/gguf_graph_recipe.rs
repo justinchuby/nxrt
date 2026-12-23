@@ -4,10 +4,14 @@ use nxrt_ir::DataType;
 use nxrt_loader::KeyedWeightFile;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::collections::BTreeMap;
+
+#[path = "../../../tests/fixtures/gguf_graph_recipe/mod.rs"]
+mod graph_recipe;
+
 mod oracle {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/gguf_decoder_oracle.rs"
+        "/../onnx-gguf-importer/tests/support/gguf_decoder_oracle.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -15,7 +19,7 @@ mod oracle {
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../nxrt-mobius/tests/support/gguf_decoder_q4_source.rs"
+        "/../onnx-gguf-importer/tests/support/gguf_decoder_q4_source.rs"
     ));
 }
 use oracle::Fixture;
@@ -120,7 +124,7 @@ fn assert_fixture(fixture: Fixture, factors: bool, cache_dtype: DataType) {
             .map(|(past, present)| nxrt_session::kv_storage::CachePort {
                 input: Some(past),
                 output: Some(present),
-                dtype: cache_dtype,
+                storage: nxrt_session::kv_storage::CacheStorage::Scalar(cache_dtype),
             }),
     )
     .unwrap();

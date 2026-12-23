@@ -212,7 +212,8 @@ impl<R: Read> GgufHeaderSource for Header<R> {
 mod tests {
     use super::*;
 
-    const MODEL: &[u8] = include_bytes!("../../nxrt-mobius/tests/fixtures/python_llama_f32.gguf");
+    const MODEL: &[u8] =
+        include_bytes!("../../onnx-gguf-importer/tests/fixtures/python_llama_f32.gguf");
 
     #[test]
     fn group_inspection_stops_at_bounded_header_without_payload_access() {

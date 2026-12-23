@@ -20,6 +20,147 @@ The reviewed PyPI reference is ONNXScript 0.7.2, with module realization in
 Rust preserves that separation without reproducing Python reflection,
 attribute interception, dynamic module registries or a tracing DSL.
 
+## Authoring from another Rust crate
+
+These authoring APIs target `nxrt-mobius = "=0.1.0-dev.9"` and the same
+revision of `nxrt-ir` and any importer crate you use. Keep the versions in
+lockstep. They are Rust source APIs, not a native plugin ABI. Pre-release
+versions may require source changes.
+
+Implement `Module` for your own blocks; callers build their own topology and
+own public ports. A module keeps `Parameter` descriptors, not live `Value`s.
+Use `nn::Linear` for parameter-backed projections or `functional::linear`
+when the operands have already been bound in the caller's graph. Likewise,
+`nn::RmsNorm` binds its scale, while `functional::rms_norm` takes a resolved
+scale and emits the standard ONNX node after validating known geometry. The
+same lowering also handles first-party unit scales without changing their
+literal representation.
+`nn::LayerNorm` uses `functional::layer_norm` for the opset-29
+`LayerNormalization` contract: explicit axis and epsilon, optional bias, and
+the default Float32 stash for mean and inverse standard deviation. The module
+binds its own affine parameters or uses an interned scalar unit scale.
+
+Use `functional::conv` for forward convolution over already-bound batched
+channel-first tensors. Supply `ConvGeometry` with explicit stride, dilation,
+begin/end padding and groups. It checks known ranks, channels, kernels and
+bias shape and emits one standard ONNX `Conv`. Unknown ranks and symbolic
+extents can be refined later. Operand conversion, padding policy and streaming
+state stay with the caller.
+
+Use `functional::embedding` to select rows of an already resolved tensor
+with Int32 or Int64 indices. It preserves the full index shape followed by
+the table's trailing dimensions, in the table's dtype. Parameter-backed
+lookup keeps storage decisions outside this operation: packed tables decode
+before Gather, and plain tables gather before any compute cast.
+
+```rust
+use nxrt_mobius::{
+    Result,
+    builder::{Module, OpBuilder, Value},
+    nn::{Activation, Linear},
+};
+
+struct GatedBlock { gate: Linear, up: Linear, down: Linear }
+
+impl Module for GatedBlock {
+    type Inputs = Value;
+    type Outputs = Value;
+
+    fn forward(&self, op: &mut OpBuilder<'_>, x: Value) -> Result<Value> {
+        let gate = self.gate.forward(op, x.clone())?;
+        let gate = Activation::Silu.forward(op, gate)?;
+        let up = self.up.forward(op, x)?;
+        let mixed = op.mul(&gate, &up)?;
+        self.down.forward(op, mixed)
+    }
+}
+```
+
+In the task, create inputs with `GraphBuilder`, call `forward`, bind outputs
+and finish the graph. Use `ComponentArtifact` for its declaration and pass
+the original admitted weight owner into `ModelAssembly::finish` after the
+last rewrite. A stateless standard ONNX graph needs neither decoder metadata
+nor the author's module at execution time.
+
+For bound activation values, `functional::silu` and `functional::gelu` use the
+same standard lowering as Mobius modules and Torch. Pass the desired GELU
+approximation explicitly. Source-specific conversions, such as Torch promoting
+an integral SiLU input, remain in the frontend.
+
+For bound query, key, and value tensors, `functional::sdpa` emits one standard
+ONNX Attention output. Specify packed rank-3 head counts or explicit rank-4
+heads, an optional mask or bias, and a resolved positive scale or the ONNX
+default. ONNX causal masking is right-aligned; other alignments require an
+explicit mask. Layout transforms, signed scaling, and KV state stay outside
+this stateless operation.
+
+- **New Transformers architecture:** register a trusted resolver with
+  `ArchitectureResolvers::register` for a non-built-in `model_type` and an
+  exact positive `nxrt_config_revision`, then pass it to
+  `import_checkpoint_with_resolvers`. The resolver receives bounded
+  `config.json` bytes and read-only admitted tensor facts, and returns a
+  `DenseDefinition`. It must decode its own strict config schema. The
+  frontend verifies every returned binding against the original storage.
+  V1 supports dense causal topology on the existing local SafeTensors
+  layout; it does not allow overriding Llama or loading `auto_map` code.
+- **New PT2 operator:** call `extensions::TorchLowerings::register_pure` with
+  an exact `namespace.op.overload` and a host-selected source revision.
+  For example, return `vec![ops.mul(&ops_result, &inputs[1].value)?]` after
+  obtaining `ops_result = ops.silu(inputs[0].value.clone())?`. Use
+  `TorchLowerings::import_bytes` with that revision. V1 accepts top-level
+  tensor-only operators and exposes a bounded set of pure elementwise ops.
+  It rejects foreign handles and result arity, dtype, or symbolic shape
+  mismatches. Built-in namespaces, attributes, control-flow bodies, complex
+  tensors, aliasing/mutation, random operators, and effect tokens are not
+  part of this hook contract.
+
+Register only linked, trusted code; a model cannot discover, download or
+load an implementation. A source resolver or lowering identity never implies
+runtime semantic support. Typed required semantics go through
+`nxrt-metadata`'s existing consumer admission; device execution uses the
+separate EP claim/compile and plugin interfaces.
+
+When an application must select implementations at runtime, `import_host` is
+optional. Register a `SourceImporter` and, independently, any `ModelFactory`.
+The app supplies its admitted byte slice, source schema and cancellation flag.
+Auto selection probes only the bounded header for handlers of that schema and
+reports no match or ambiguity. Explicit selection skips probes, not schema
+and source validation. The host checks a factory's schema before its
+callback decodes the spec. Both adapters produce a `ModelAssembly` with
+caller-owned weights; neither owns package materialization. Provenance
+records the selected implementation versions and semantic options for use
+alongside the source identity in a cache key.
+
+The host cannot sandbox linked code or bound the memory it allocates
+internally. It limits admitted bytes, forwards graph construction limits, and
+checks aggregate emitted graph/inline/asset/metadata sizes before returning
+the result. This host accepts recognized default-domain operators through
+opset 29, including in nested graphs. That is not an EP support guarantee.
+V1 does not accept sparse constants, model-local functions or additional
+runtime semantic requirements. Direct assembly is independent of that policy.
+
+The [registry conformance examples](../../examples/mobius-authoring/README.md)
+use the versioned APIs from two separate crates, then reopen ONNX in an
+independent Native-only reader.
+
+### Where new formats plug in
+
+- **MLX checkpoints:** Start with a checkpoint adapter that resolves configuration,
+  parameter roles, storage layout, and quantization. Reuse an existing Mobius
+  topology when those facts describe the same computation. Keep original
+  weight dtypes, byte ranges, and tied storage; express logical transposes and
+  views in the graph. Add a storage codec only if the existing loader cannot
+  represent the source encoding.
+- **TFLite graphs:** Lower existing graph values through a graph frontend, like
+  PT2. Resolve source layout, padding, fused activations, and quantization before
+  calling shared functional ops. Share a lowering only when the observable
+  results, including rounding and any additional outputs, agree.
+
+Neither path needs a source-format switch in the runtime. An importer should
+return a precise diagnostic when it cannot express the source semantics; an
+execution provider still selects implementations from the resulting graph and
+its declared contracts. These are extension points, not support for either format.
+
 ## Layers
 
 1. **Input frontends** resolve container facts into validated semantic geometry
@@ -88,6 +229,105 @@ for individual handles, wrappers, module fields or names. Graph/source
 identity, actual backing ownership, cancellation and output commit semantics
 remain separate correctness requirements.
 
+## Composing a decoder in a caller-owned graph
+
+A task owns public ports and feedback. A module consumes graph-local versions
+and returns their successors. This lets an application fuse audio features
+with token embeddings before calling the same dense layers as a built-in task.
+The [independent checkpoint consumer](../../examples/mobius-authoring/checkpoint/tests/public.rs)
+exports that example and the [Native reader](../../examples/mobius-authoring/native/tests/portable.rs)
+runs it after the source directory has been deleted.
+
+```text
+  tokens → TokenEmbedding ─┐
+                          Add → DenseForward → logits
+  audio features ─────────┘          ↑    │
+                           KvCache ──┘    └─→ next KvCache
+                               ↑                    │
+                               └── caller feedback ─┘
+```
+
+1. Lower the decoder for its effective context once. Use
+   `cache_specs(batch)` to get actual participating layers in forward order.
+   The context, layer, heads and separate key and value widths must match.
+2. Choose append KV with a shared symbolic past length or indexed KV with
+   contiguous absolute positions and the declared capacity. Indexed KV
+   requires unpadded full attention, equal K/V widths and default scale.
+   A single forward uses one addressing policy. Use
+   `position_history_input` for a mask that needs prior coordinates.
+3. Pass `Vec<KvCache>` into `DenseInputs`. Bind returned versions to the
+   original declarations with `kv_output` and `PositionHistory::bind`.
+   Use `transient_kv` for a self-contained prefill. A transient pair can
+   participate in causal attention but cannot be published as persistent
+   feedback. Graph identity is checked in both cases.
+4. Finish the component and use `bind_weights` to give the graph to a
+   keyed loader while preserving the authored interface. Supply the retained
+   owner to `ModelAssembly`. Binding, assembly and export require no session.
+
+Standalone recurrent groups carry their algorithm in
+`StateGroupProperties`. The portable profiles identify the Philox4x32-10
+six-word stream, the window width, hop and tail policy, the convolution
+kernel and dilation, a linear-attention matrix or the recurrent cell kind.
+The workflow schema checks the profile against the state tuple. Heterogeneous
+groups with several layer roles keep their compound feedback contracts.
+A portable ONNX-only consumer sees explicit tensors. Persist the workflow
+metadata alongside the graph to retain semantic properties. This leaves
+`pkg.nxrt.state` experimental export disabled.
+
+## Final model assembly
+
+Hybrid QSA tasks bind two separate typed replacement edges: the pooled
+table is the indexer's fixed scatter or growing masked overwrite, and the
+compression tail is the unfinished raw key/rotary group selected by the
+completed-group count. Standalone indexer modules use the same lowering with
+caller-owned tensors. All-visible fixed QSA declares neither index edge.
+
+The streaming audio downsampler feeds a fixed Float32 `[1, C, F, kernel_y -
+stride]` overlap into each spatial convolution. The typed feedback is the raw
+time-axis tail of the same concatenation consumed by that convolution, before
+padding or activation. A zero-width overlap writes an empty slice.
+
+Hybrid gated-delta layers bind convolution history and the grouped recurrent
+matrix as one `GatedDeltaState`. For padded prefill, the convolution still
+evaluates the full chunk, but its typed history gathers the window ending at
+the valid prefix. The recurrent matrix stops advancing after that prefix.
+Verification trajectories and raw QKV are observations, not feedback ports.
+
+Hybrid PLE layers bind EOS-seeded raw token IDs and zero-seeded raw
+convolution samples as one `PleState`, in that order. The lookup and convolution
+advance their typed histories at the accepted prefix, not at the end of the
+padded chunk. The convolution verification trace still exposes the full
+token-major normalized input, not its activated output.
+
+Finish graph rewrites before publication. `ComponentArtifact` retains the local
+state contract and references to its own ports and parameters. A rewrite that
+replaces public values must supply its old-to-new mapping to `rebind_graph`;
+the new component rejects handles from the original builder. A frontend that
+starts with existing ONNX may adopt its final IR without changing its opset.
+
+`ModelAssembly::finish` binds the components to one typed
+`InferenceMetadata` declaration, checks port inventories and tensor contracts,
+and retains the original initializer owners supplied by the frontend. Each
+workflow must preserve the authored state properties, reuse and capabilities
+of the components it invokes, including nested branches and loop setup.
+These checks cover eviction, rollback, snapshot, fork, and cascade dependencies. Direct
+SSA links cannot connect incompatible fixed graph extents, even when the
+portable declarations leave those axes unconstrained. A plain
+stateless graph needs neither a workflow nor metadata. PT2 continues to declare
+source-specific mutations and defaults; `Never` omits metadata, not the
+mutation signature or original initializer. Engine workflow preparation submits
+its final graph interfaces and typed workflow to the same metadata finalizer.
+Transformers encoder, decoder and vision components pass through assembly
+after binding the original checkpoint. GGUF validates topology and state
+ports after function packaging. Its keyed files remain unresolved until
+session admission, so graph construction performs no extra weight mapping.
+
+Assembly does not open files, serialize an ONNX model, or select an execution
+provider. A separate directory writer can use the retained owner to encode
+relative ONNX external-data references without copying initializer payloads
+inline. Package selection, ZIP and compiled-cache policy are separate from
+portable assembly.
+
 ## Implementation and acceptance
 
 [`builder.rs`](../../crates/nxrt-mobius/src/builder.rs) owns Value identity,
@@ -127,7 +367,7 @@ checks 15 logits/full-KV arrays over prefill and two cached steps, maximum
 absolute error `1.1920928955078125e-6`; independent NumPy supplies all 18 arrays,
 including hidden state. The same-original-GGUF Native golden test also passed
 within that historical 86-test cohort, checking all committed reference arrays. See
-[provenance](../../crates/nxrt-mobius/tests/fixtures/QWEN3MOE_PROVENANCE.md).
+[provenance](../../crates/onnx-gguf-importer/tests/fixtures/QWEN3MOE_PROVENANCE.md).
 
 The shared primitives follow pinned
 [Qwen4 modeling equations](https://github.com/huggingface/transformers/blob/08641c5b43aff7e606734299c606e3a62171bc5f/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py)
@@ -138,7 +378,7 @@ composes these modules with canonical I64/nonzero state seeds and bounded
 replacement. Separate actual Native backbone and GGUF Task exports compare all
 50 whole/chunk output arrays each against the same-source independent NumPy
 reference. The committed Task golden checks dtype, full shape and every value;
-see [provenance](../../crates/nxrt-mobius/tests/fixtures/qwen4/PROVENANCE.md).
+see [provenance](../../crates/onnx-gguf-importer/tests/fixtures/qwen4/PROVENANCE.md).
 
 Builder facts retain partially known shape vectors, integer truncating division
 and unchanged Pad axes. Query shape relations use real graph operations; no
@@ -148,7 +388,7 @@ view during computation.
 
 StarCoder2 has bounded original-GGUF Native CPU and Engine acceptance, with
 same-source HF/NumPy output/cache comparisons; see its
-[original-source receipt](../../crates/nxrt-mobius/tests/fixtures/starcoder2/receipt.json).
+[original-source receipt](../../crates/onnx-gguf-importer/tests/fixtures/starcoder2/receipt.json).
 Later merged authored-F32 contracts include
 [Phi-2 projection layouts](../validation/2026-12-05-phi2/),
 [Gemma2 and explicit configuration companions](../validation/2026-12-05-gemma2/),

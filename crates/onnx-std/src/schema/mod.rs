@@ -1,4 +1,4 @@
-//! Declarative operator schemas and an opset-aware registry (ONNX_RS §7).
+//! Declarative operator schemas and an opset-aware registry.
 //!
 //! Schemas are authored as YAML and loaded into owned Rust values. The built-in
 //! registry embeds high-value standard operators and can expand the YAML
@@ -503,7 +503,7 @@ const BUILTIN_YAML: &[&str] = &[
     include_str!("../../schemas/standard/string_split.yaml"),
 ];
 
-// FOLLOW-UP §7.4: complete the standard and ONNX-ML YAML catalogues.
+// FOLLOW-UP: complete the standard and ONNX-ML YAML catalogues.
 
 mod data_types {
     use nxrt_ir::DataType;

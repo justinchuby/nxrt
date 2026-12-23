@@ -2,7 +2,7 @@
 use super::*;
 use nxrt_ep_api::{EpConfig, KernelMatch, resources::*, sources::ResourceMappingAdmission};
 use nxrt_ir::DeviceId;
-use nxrt_memory_api::DeviceKey;
+use nxrt_memory_api::{DeviceKey, Tier};
 use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
 use prost::Message;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,7 +12,9 @@ struct Probe {
     original: Arc<ExecutionResources>,
     prior: nxrt_loader::RetainedExternalMapping,
     certified: bool,
+    prebound: bool,
     calls: Arc<AtomicUsize>,
+    record_preparation: bool,
     weight_addresses: Arc<std::sync::Mutex<Vec<usize>>>,
 }
 struct ProbeKernel {
@@ -20,6 +22,7 @@ struct ProbeKernel {
     original: Arc<ExecutionResources>,
     prior: nxrt_loader::RetainedExternalMapping,
     certified: bool,
+    prebound: bool,
     calls: Arc<AtomicUsize>,
     weight_addresses: Arc<std::sync::Mutex<Vec<usize>>>,
 }
@@ -38,10 +41,16 @@ impl Kernel for ProbeKernel {
         if let Some(source) = source {
             assert_eq!(source.offset(), 64);
             assert_eq!(source.len(), 8);
-            assert!(
-                self.original.input_source(&inputs[1])?.is_none(),
-                "cold preparation must not mutate caller's Arc"
+            assert_eq!(
+                self.original.input_source(&inputs[1])?.is_some(),
+                self.prebound
             );
+            if self.prebound {
+                assert!(std::ptr::eq(
+                    context.resources().unwrap(),
+                    self.original.as_ref()
+                ));
+            }
         }
         let shape = [1];
         let strides = [1];
@@ -95,6 +104,18 @@ impl ExecutionProvider for Probe {
     fn supports_overridable_initializer_inputs(&self) -> bool {
         true
     }
+    fn optimize_graph(
+        &self,
+        _: &mut Graph,
+        _: &nxrt_ir::graph_rewrite::PassContext,
+        _: Option<&Arc<ExecutionResources>>,
+        _: nxrt_ep_api::GraphPreparationScope,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        if self.record_preparation {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
     fn host_payload_funding(&self) -> Option<nxrt_ep_api::HostPayloadFunding> {
         self.inner.host_payload_funding()
     }
@@ -119,6 +140,7 @@ impl ExecutionProvider for Probe {
             original: self.original.clone(),
             prior: self.prior.clone(),
             certified: self.certified,
+            prebound: self.prebound,
             calls: self.calls.clone(),
             weight_addresses: self.weight_addresses.clone(),
         }))
@@ -265,7 +287,9 @@ fn serialized_external_model_merges_sources_and_never_certifies_mutable_override
             original: original.clone(),
             prior,
             certified: !overridable,
+            prebound: false,
             calls: calls.clone(),
+            record_preparation: false,
             weight_addresses: Default::default(),
         });
         let mut session = crate::InferenceSession::builder()
@@ -331,6 +355,220 @@ fn serialized_external_model_merges_sources_and_never_certifies_mutable_override
 }
 
 #[test]
+fn borrowed_host_body_requires_the_prepared_mapping_envelope_before_build() {
+    use nxrt_ep_api::{
+        GraphKernelCompiler, GraphKernelScope, TensorBodyOutputStorage, TensorBodyRequest,
+    };
+
+    let files = Files::new();
+    let path = files.0.join("weights.bin");
+    let mut file_bytes = vec![0; 64];
+    file_bytes.extend([2_f32.to_le_bytes(), 3_f32.to_le_bytes()].concat());
+    std::fs::write(&path, file_bytes).unwrap();
+    let manager = ProcessMemoryManager::new().unwrap();
+    let inner = cpu(&manager);
+    let domain = inner.resource_domain().unwrap().clone();
+    let admission =
+        ResourceMappingAdmission::new(domain.funding(DeviceKey::HOST).unwrap()).unwrap();
+    let mut store = WeightStore::with_mapping_admission(Arc::new(admission));
+    store.map_external(&path).unwrap();
+    let store = Arc::new(store);
+    let mapping = store.retained_external_mappings().next().unwrap();
+    let weight_pointer = mapping.bytes().as_ptr() as usize + 64;
+    let mapped_bytes = manager.process_used(Tier::Host);
+    assert!(mapped_bytes >= 8);
+    let external_grants = || {
+        manager
+            .snapshot()
+            .unwrap()
+            .external_capacities
+            .into_iter()
+            .map(|record| (record.id, record.role, record.bytes))
+            .collect::<Vec<_>>()
+    };
+    let mapping_grants = external_grants();
+    assert_eq!(mapping_grants.len(), 1);
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, vec![Dim::Static(2)]);
+    let w = graph.create_named_value("w", DataType::Float32, vec![Dim::Static(2)]);
+    let y = graph.create_named_value("y", DataType::Float32, vec![Dim::Static(2)]);
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.set_initializer(
+        w,
+        WeightRef::External {
+            path,
+            offset: 64,
+            length: 8,
+            dtype: DataType::Float32,
+            dims: vec![2],
+        },
+    );
+    let add = graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(w)], vec![y]));
+    let nodes = [add];
+    let inputs = [x];
+    let outputs = [y];
+    let unbound = Arc::new(ExecutionResources::new(domain, Vec::new()).unwrap());
+    let prepared = unbound
+        .bind_initializer_sources(store.retained_external_mappings())
+        .unwrap();
+    let compiler = crate::NativeGraphCompiler::new(store.clone(), Default::default());
+    let request = |resources| TensorBodyRequest {
+        initializer_resolver: None,
+        execution_resources: Some(resources),
+        output_storage: TensorBodyOutputStorage::CallerProvided,
+        scope: GraphKernelScope::Unscoped,
+        graph: &graph,
+        nodes: &nodes,
+        inputs: &inputs,
+        outputs: &outputs,
+    };
+
+    let full_inputs = [x, w];
+    let original_resolver = crate::WeightStoreInitializerResolver(store.clone());
+    let full_request = TensorBodyRequest {
+        initializer_resolver: Some(&original_resolver),
+        inputs: &full_inputs,
+        ..request(&prepared)
+    };
+    assert_eq!(
+        compiler
+            .retained_host_initializers(&full_request, inner.as_ref(), &[w])
+            .unwrap(),
+        [w]
+    );
+    struct CopyResolver([u8; 8]);
+    impl nxrt_ir::graph_rewrite::InitializerResolver for CopyResolver {
+        fn bytes<'a>(&'a self, _: &WeightRef) -> Option<&'a [u8]> {
+            Some(&self.0)
+        }
+    }
+    let copied = CopyResolver(
+        [2_f32.to_le_bytes(), 3_f32.to_le_bytes()]
+            .concat()
+            .try_into()
+            .unwrap(),
+    );
+    assert!(
+        compiler
+            .retained_host_initializers(
+                &TensorBodyRequest {
+                    initializer_resolver: Some(&copied),
+                    ..full_request
+                },
+                inner.as_ref(),
+                &[w],
+            )
+            .unwrap()
+            .is_empty()
+    );
+    let mut overridden = graph.clone();
+    overridden.add_input(w);
+    assert!(
+        compiler
+            .retained_host_initializers(
+                &TensorBodyRequest {
+                    graph: &overridden,
+                    ..full_request
+                },
+                inner.as_ref(),
+                &[w],
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(external_grants(), mapping_grants);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let probe = Arc::new(Probe {
+        inner: inner.clone(),
+        original: unbound.clone(),
+        prior: mapping.clone(),
+        certified: false,
+        prebound: false,
+        calls: calls.clone(),
+        record_preparation: true,
+        weight_addresses: Default::default(),
+    });
+    let Err(error) = compiler.compile_tensor_body(request(&unbound), probe) else {
+        panic!("child must not extend an unprepared caller's source catalog");
+    };
+    assert!(error.to_string().contains("additional initializer sources"));
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        0,
+        "source authority must be checked before child preparation"
+    );
+    assert_eq!(manager.process_used(Tier::Host), mapped_bytes);
+
+    let same_domain_replacement = Arc::new(
+        prepared
+            .with_initializer_sources(store.retained_external_mappings())
+            .unwrap(),
+    );
+    let weight_addresses = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let body = compiler
+        .compile_host_region(
+            TensorBodyRequest {
+                inputs: &inputs,
+                ..full_request
+            },
+            Arc::new(Probe {
+                inner,
+                original: prepared.clone(),
+                prior: mapping,
+                certified: true,
+                prebound: true,
+                calls: calls.clone(),
+                record_preparation: false,
+                weight_addresses: weight_addresses.clone(),
+            }),
+            &nxrt_ir::graph_rewrite::PassContext::new().with_required_only(),
+        )
+        .unwrap();
+    let x = [4_f32, 5.];
+    let input = TensorView::new(
+        DevicePtr(x.as_ptr().cast()),
+        DataType::Float32,
+        &[2],
+        &[1],
+        DeviceId::cpu(),
+    );
+    let mut y = [f32::NAN; 2];
+    for (envelope, accepted) in [(&same_domain_replacement, false), (&prepared, true)] {
+        let output = TensorMut::new(
+            nxrt_ep_api::DevicePtrMut(y.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[2],
+            &[1],
+            DeviceId::cpu(),
+        );
+        let actual = body.execute_in_context(
+            std::slice::from_ref(&input),
+            &mut [output],
+            KernelExecutionContext::new(None, Some(envelope.as_ref())),
+        );
+        if accepted {
+            actual.unwrap();
+            assert_eq!(y, [6., 8.]);
+        } else {
+            assert!(
+                actual
+                    .unwrap_err()
+                    .to_string()
+                    .contains("resource envelope differs")
+            );
+            assert!(y.iter().all(|value| value.is_nan()));
+        }
+        assert_eq!(external_grants(), mapping_grants);
+    }
+    assert_eq!(*weight_addresses.lock().unwrap(), [weight_pointer]);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn temporary_arena_certifies_only_original_mapped_initializer_aliases() {
     for offset in [64, 65] {
         let files = Files::new();
@@ -359,7 +597,9 @@ fn temporary_arena_certifies_only_original_mapped_initializer_aliases() {
             original: original.clone(),
             prior,
             certified: offset == 64,
+            prebound: false,
             calls: calls.clone(),
+            record_preparation: false,
             weight_addresses: weight_addresses.clone(),
         });
         let mut session = crate::InferenceSession::builder()

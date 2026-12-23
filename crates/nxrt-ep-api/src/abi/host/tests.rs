@@ -931,7 +931,7 @@ fn cold_initializer_owners_survive_model_projection_and_all_runtime_release_call
             factory: Box::into_raw(factory).cast(),
             ep: Box::into_raw(ep).cast(),
             release_factory: Some(initializer_release_factory),
-            compute_infos: infos.clone(),
+            compute_infos: vec![infos.clone()],
             registered_device: None,
             device: None,
         });
@@ -2177,11 +2177,14 @@ fn strict_device_ports_allow_only_unused_initializers_not_unused_runtime_inputs(
 #[test]
 fn strict_device_ports_reject_incomplete_extra_or_duplicate_claims() {
     let (graph, claim, [weight, spare]) = strict_device_port_order_fixture();
+    assert!(matches!(
+        crate::abi::device::canonicalize_complete_claim(&graph, &mut []),
+        Err(EpError::DeviceClaimDeclined(_)),
+    ));
     let checked = |bad: &mut [SubgraphClaim], expected: &str| {
         let error = crate::abi::device::canonicalize_complete_claim(&graph, bad).unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
     };
-    checked(&mut [], "one complete claim");
     checked(&mut [claim.clone(), claim.clone()], "one complete claim");
     let mut bad = claim.clone();
     bad.node_ids.pop();

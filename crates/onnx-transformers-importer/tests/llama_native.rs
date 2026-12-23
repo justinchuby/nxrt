@@ -1,0 +1,2812 @@
+use nxrt_ir::{Attribute, DataType, Graph, WeightRef};
+use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource, WeightStore};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
+use nxrt_metadata::{
+    ComponentImplementation, MetadataBuilder, ModelCapabilities, ShapeRecurrence, StatePortRole,
+    StateUpdate, TensorDimension, TokenFacts, decoder_workflow::DECODER_COMPONENT,
+};
+use nxrt_mobius::{
+    assembly::ModelAssembly, component::ComponentArtifact, metadata::declare_decoder_metadata,
+};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use onnx_gguf_importer::BuildOptions;
+use onnx_transformers_importer::{
+    ArchitectureResolvers, ImportOptions, ImportedCheckpoint, import_checkpoint,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+#[path = "support/learned_decoder_native.rs"]
+mod learned_decoder;
+
+#[path = "support/gptj_native.rs"]
+mod gptj;
+
+#[path = "support/gpt_neox_native.rs"]
+mod gpt_neox;
+
+#[path = "support/falcon_native.rs"]
+mod falcon;
+
+#[path = "support/opt_native.rs"]
+mod opt;
+
+#[path = "support/opt_projected_native.rs"]
+mod opt_projected;
+
+#[path = "support/nemotron_native.rs"]
+mod nemotron;
+
+#[path = "support/cohere_native.rs"]
+mod cohere;
+
+#[path = "support/olmo3_native.rs"]
+mod olmo3;
+
+#[path = "support/mpt_native.rs"]
+mod mpt;
+
+#[path = "support/arcee_native.rs"]
+mod arcee;
+
+#[path = "support/olmoe_native.rs"]
+mod olmoe;
+
+#[path = "support/split_moe_native.rs"]
+mod split_moe;
+
+#[path = "support/granite_moe_native.rs"]
+mod granite_moe;
+
+#[path = "support/phi3_native.rs"]
+mod phi3;
+
+#[path = "support/glm_native.rs"]
+mod glm;
+
+#[path = "support/qwen2_moe_native.rs"]
+mod qwen2_moe;
+
+#[path = "support/apertus_native.rs"]
+mod apertus;
+
+#[path = "support/bloom_native.rs"]
+mod bloom;
+
+mod oracle {
+    #![allow(
+        dead_code,
+        reason = "These tests use only the dense subset of the shared scalar oracle."
+    )]
+    include!("../../onnx-gguf-importer/tests/support/gguf_decoder_oracle.rs");
+    include!("../../onnx-gguf-importer/tests/support/stablelm_source.rs");
+    include!("../../onnx-gguf-importer/tests/support/gptneox_fixture.rs");
+    include!("../../onnx-gguf-importer/tests/support/command_r_source.rs");
+    include!("../../onnx-gguf-importer/tests/support/command_r_conditioning.rs");
+    include!("../../onnx-gguf-importer/tests/support/arcee_source.rs");
+
+    pub fn yarn_divisors(
+        width: usize,
+        upper: usize,
+        base: f32,
+        original: usize,
+        factor: f32,
+    ) -> Vec<f32> {
+        let rotations = |turns: f64| {
+            width as f64 * (original as f64 / (turns * std::f64::consts::TAU)).ln()
+                / (2. * f64::from(base).ln())
+        };
+        let low = rotations(32.).floor().max(0.);
+        let high = rotations(1.).ceil().min(upper as f64);
+        let span = if low == high { 0.001 } else { high - low };
+        (0..width / 2)
+            .map(|band| {
+                let blend = ((band as f64 - low) / span).clamp(0., 1.);
+                (1. - blend + blend / f64::from(factor)).recip() as f32
+            })
+            .collect()
+    }
+
+    pub fn arcee(biased: bool, tied: bool) -> Fixture {
+        let mut f = ArceeSource::new(24, 2, 8, 41, biased, tied, None).canonical;
+        f.rotary_split_half = true;
+        if biased {
+            for i in 0..super::LAYERS {
+                for (role, width) in [
+                    ("attn_output", f.hidden),
+                    ("ffn_up", 41),
+                    ("ffn_down", f.hidden),
+                ] {
+                    f.add(format!("blk.{i}.{role}.bias"), &[width], false);
+                }
+            }
+        }
+        f
+    }
+
+    pub fn apertus() -> Fixture {
+        let mut fixture = super::fixture();
+        fixture.rotary_split_half = true;
+        fixture.per_head_qk_norm = true;
+        fixture.plain_mlp = true;
+        fixture.plain_activation = Some(PlainActivation::XIelu);
+        fixture
+            .wire
+            .retain(|(n, ..)| !n.contains(".ffn_gate.weight"));
+        for layer in 0..super::LAYERS {
+            for role in ["attn_q_norm", "attn_k_norm"] {
+                fixture.add(format!("blk.{layer}.{role}.weight"), &[HEAD], true);
+            }
+            for (name, value, shape) in [
+                ("alpha_p", 0.38 + 0.29 * layer as f32, &[1][..]),
+                ("alpha_n", -0.46 + 0.76 * layer as f32, &[1][..]),
+                ("beta", 0.32 + 0.28 * layer as f32, &[][..]),
+                ("eps", -0.08 - 0.18 * layer as f32, &[][..]),
+            ] {
+                let role = format!("blk.{layer}.ffn_act.{name}");
+                fixture.add(role.clone(), shape, false);
+                fixture.weights.get_mut(&role).unwrap()[0] = value;
+            }
+        }
+        fixture
+    }
+
+    pub fn gguf(fixture: &Fixture) -> Vec<u8> {
+        let u32_fact = |name: &str, value: usize| {
+            (
+                format!("llama.{name}"),
+                4,
+                u32::try_from(value).unwrap().to_le_bytes().to_vec(),
+            )
+        };
+        wire::container(
+            &[
+                ("general.architecture".into(), 8, wire::string("llama")),
+                u32_fact("embedding_length", fixture.hidden),
+                u32_fact("context_length", super::CONTEXT),
+                u32_fact("block_count", fixture.head_dims.len()),
+                u32_fact("attention.head_count", fixture.hidden / HEAD),
+                u32_fact("attention.head_count_kv", fixture.kv_heads),
+                u32_fact("feed_forward_length", 2 * fixture.hidden),
+                u32_fact("rope.dimension_count", HEAD),
+                (
+                    "llama.attention.layer_norm_rms_epsilon".into(),
+                    6,
+                    1e-5f32.to_le_bytes().to_vec(),
+                ),
+            ],
+            &fixture.wire,
+        )
+    }
+
+    pub fn qwen(qwen3: bool, qwen3_bias: bool) -> Fixture {
+        let mut fixture = super::fixture();
+        fixture.rotary_split_half = true;
+        // The scalar oracle starts from a base of 10,000; adjust it to 1,000,000.
+        fixture.rotary_frequency_factors = Some(
+            (0..HEAD / 2)
+                .map(|pair| 100f32.powf(2. * pair as f32 / HEAD as f32))
+                .collect(),
+        );
+        fixture.per_head_qk_norm = qwen3;
+        if qwen3 {
+            fixture.query_heads = Some(3);
+        }
+        for layer in 0..super::LAYERS {
+            let query = fixture.query_heads.unwrap_or(fixture.hidden / HEAD) * HEAD;
+            if qwen3 {
+                for (role, shape) in [
+                    ("attn_q", [query, fixture.hidden]),
+                    ("attn_output", [fixture.hidden, query]),
+                ] {
+                    let name = format!("blk.{layer}.{role}.weight");
+                    fixture.wire.retain(|(key, ..)| key != &name);
+                    fixture.add(name, &shape, false);
+                }
+                for role in ["attn_q_norm", "attn_k_norm"] {
+                    fixture.add(format!("blk.{layer}.{role}.weight"), &[HEAD], false);
+                }
+            }
+            if !qwen3 || qwen3_bias {
+                for (role, width) in [("attn_q", query), ("attn_k", HEAD), ("attn_v", HEAD)] {
+                    fixture.add(format!("blk.{layer}.{role}.bias"), &[width], false);
+                }
+            }
+            if qwen3_bias {
+                fixture.add(
+                    format!("blk.{layer}.attn_output.bias"),
+                    &[fixture.hidden],
+                    false,
+                );
+            }
+        }
+        fixture
+    }
+
+    pub fn bloom(tied: bool) -> Fixture {
+        let hidden = super::HIDDEN;
+        let heads = 3;
+        let width = hidden / heads;
+        let mut fixture = Fixture::new(hidden, vec![width; super::LAYERS]);
+        fixture.kv_heads = heads;
+        fixture.layer_norm = true;
+        fixture.embedding_layer_norm = true;
+        fixture.plain_mlp = true;
+        fixture.feed_forward_width = Some(4 * hidden);
+        fixture.layers_without_rotary = (0..super::LAYERS).collect();
+        fixture.append_linear_bias = Some(vec![1. / 16., 1. / 256., 1. / 4.]);
+        fixture.add("embedding_norm.weight".into(), &[hidden], false);
+        fixture.add("embedding_norm.bias".into(), &[hidden], false);
+        fixture.add("output_norm.bias".into(), &[hidden], false);
+        if tied {
+            fixture.wire.retain(|(n, ..)| n != "output.weight");
+            fixture.weights.insert(
+                "output.weight".into(),
+                fixture.weights["token_embd.weight"].clone(),
+            );
+        }
+        fixture.wire.retain(|(n, ..)| {
+            ![
+                "attn_q", "attn_k", "attn_v", "ffn_gate", "ffn_up", "ffn_down",
+            ]
+            .iter()
+            .any(|role| n.ends_with(&format!(".{role}.weight")))
+        });
+        for layer in 0..super::LAYERS {
+            let stem = format!("blk.{layer}");
+            for role in ["attn_k", "attn_v"] {
+                fixture.add(format!("{stem}.{role}.weight"), &[hidden, hidden], false);
+            }
+            for role in [
+                "attn_q",
+                "attn_k",
+                "attn_v",
+                "attn_output",
+                "attn_norm",
+                "ffn_norm",
+            ] {
+                fixture.add(format!("{stem}.{role}.bias"), &[hidden], false);
+            }
+            fixture.add(
+                format!("{stem}.ffn_up.weight"),
+                &[4 * hidden, hidden],
+                false,
+            );
+            fixture.add(
+                format!("{stem}.ffn_down.weight"),
+                &[hidden, 4 * hidden],
+                false,
+            );
+            fixture.add(format!("{stem}.ffn_up.bias"), &[4 * hidden], false);
+            fixture.add(format!("{stem}.ffn_down.bias"), &[hidden], false);
+            for (suffix, cols, shape) in [
+                ("weight", hidden, vec![3 * hidden, hidden]),
+                ("bias", 1, vec![3 * hidden]),
+            ] {
+                let mut packed = Vec::new();
+                for head in 0..heads {
+                    for role in ["attn_q", "attn_k", "attn_v"] {
+                        let start = head * width * cols;
+                        let values = &fixture.weights[&format!("{stem}.{role}.{suffix}")];
+                        packed.extend_from_slice(&values[start..start + width * cols]);
+                    }
+                }
+                let name = format!("{stem}.attn_qkv.{suffix}");
+                fixture.add(name.clone(), &shape, false);
+                fixture.weights.insert(name, packed);
+            }
+        }
+        fixture.wire.retain(|(n, ..)| {
+            !["attn_q", "attn_k", "attn_v"]
+                .iter()
+                .any(|role| n.contains(&format!(".{role}.")))
+        });
+        fixture
+    }
+
+    pub fn granite(bias: bool) -> Fixture {
+        let mut fixture = super::fixture();
+        fixture.rotary_split_half = true;
+        if bias {
+            let hidden = fixture.hidden;
+            for layer in 0..super::LAYERS {
+                for (role, width) in [
+                    ("attn_q", hidden),
+                    ("attn_k", HEAD),
+                    ("attn_v", HEAD),
+                    ("attn_output", hidden),
+                    ("ffn_gate", 2 * hidden),
+                    ("ffn_up", 2 * hidden),
+                    ("ffn_down", hidden),
+                ] {
+                    fixture.add(format!("blk.{layer}.{role}.bias"), &[width], false);
+                }
+            }
+        }
+        fixture
+    }
+
+    pub fn glm(sandwich: bool, biased: bool) -> Fixture {
+        let hidden = 16;
+        let head = 8;
+        let mut fixture = Fixture::new(hidden, vec![head; super::LAYERS]);
+        fixture.rotary_width = Some(head / 2);
+        fixture.post_attention_norm = sandwich;
+        fixture.post_ffn_norm = sandwich;
+        for layer in 0..super::LAYERS {
+            if biased {
+                for (role, width) in [("attn_q", hidden), ("attn_k", head), ("attn_v", head)] {
+                    fixture.add(format!("blk.{layer}.{role}.bias"), &[width], false);
+                }
+            }
+            if sandwich {
+                for role in ["post_attention_norm", "post_ffw_norm"] {
+                    let name = format!("blk.{layer}.{role}.weight");
+                    fixture.add(name.clone(), &[hidden], false);
+                    for value in fixture.weights.get_mut(&name).unwrap() {
+                        *value += 0.8;
+                    }
+                }
+            }
+        }
+        fixture
+    }
+
+    pub fn starcoder2(bias: bool) -> Fixture {
+        let mut fixture = Fixture::stablelm(false, false);
+        fixture.rotary_width = None;
+        fixture.plain_mlp = true;
+        fixture.attention_window = bias.then_some(2);
+        fixture
+            .wire
+            .retain(|(name, ..)| !name.ends_with("ffn_gate.weight"));
+        let hidden = fixture.hidden;
+        for layer in 0..super::LAYERS {
+            if bias {
+                for (role, width) in [
+                    ("attn_output", hidden),
+                    ("ffn_up", 2 * hidden),
+                    ("ffn_down", hidden),
+                ] {
+                    fixture.add(format!("blk.{layer}.{role}.bias"), &[width], false);
+                }
+            } else {
+                for role in ["attn_q", "attn_k", "attn_v"] {
+                    let name = format!("blk.{layer}.{role}.bias");
+                    fixture.wire.retain(|(key, ..)| key != &name);
+                    fixture.weights.remove(&name);
+                }
+            }
+        }
+        fixture.wire.retain(|(name, ..)| name != "output.weight");
+        fixture.weights.remove("output.weight");
+        fixture
+    }
+
+    pub fn phi(tied: bool) -> Fixture {
+        let mut fixture = Fixture::stablelm(true, false);
+        fixture.plain_mlp = true;
+        let hidden = fixture.hidden;
+        for layer in 0..super::LAYERS {
+            for (role, width) in [
+                ("attn_output", hidden),
+                ("ffn_up", 2 * hidden),
+                ("ffn_down", hidden),
+            ] {
+                fixture.add(format!("blk.{layer}.{role}.bias"), &[width], false);
+            }
+        }
+        fixture
+            .wire
+            .retain(|(name, ..)| !name.ends_with("ffn_gate.weight"));
+        fixture.add("output.bias".into(), &[fixture.vocab], false);
+        if tied {
+            fixture.wire.retain(|(name, ..)| name != "output.weight");
+            let embedding = fixture.weights["token_embd.weight"].clone();
+            fixture.weights.insert("output.weight".into(), embedding);
+        }
+        fixture
+    }
+
+    pub fn gptj(tied: bool) -> Fixture {
+        let mut fixture = phi(tied);
+        fixture.rotary_split_half = false;
+        if tied {
+            fixture.rotary_width = None;
+        }
+        fixture.kv_heads = fixture.hidden / fixture.head_dims[0];
+        let hidden = fixture.hidden;
+        for layer in 0..super::LAYERS {
+            for role in ["attn_q", "attn_k", "attn_v", "attn_output"] {
+                let name = format!("blk.{layer}.{role}.bias");
+                fixture.wire.retain(|(key, ..)| key != &name);
+                fixture.weights.remove(&name);
+            }
+            for role in ["attn_k", "attn_v"] {
+                let name = format!("blk.{layer}.{role}.weight");
+                fixture.wire.retain(|(key, ..)| key != &name);
+                fixture.add(name, &[hidden, hidden], false);
+            }
+        }
+        fixture
+    }
+
+    pub fn falcon(
+        heads: usize,
+        kv: usize,
+        residual: ResidualLayout,
+        bias: bool,
+        tied: bool,
+    ) -> Fixture {
+        let width = 8;
+        let hidden = heads * width;
+        let mut f = Fixture::new(hidden, vec![width; super::LAYERS]);
+        f.kv_heads = kv;
+        f.residual_layout = residual;
+        f.layer_norm = true;
+        f.plain_mlp = true;
+        f.rotary_split_half = true;
+        for i in 0..super::LAYERS {
+            for role in ["attn_k", "attn_v"] {
+                let key = format!("blk.{i}.{role}.weight");
+                f.wire.retain(|(n, ..)| n != &key);
+                f.add(key, &[kv * width, hidden], false);
+            }
+            f.add(format!("blk.{i}.attn_norm.bias"), &[hidden], false);
+            if residual == ResidualLayout::ParallelSharedNorm {
+                let key = format!("blk.{i}.ffn_norm.weight");
+                f.weights.remove(&key);
+                f.wire.retain(|(n, ..)| n != &key);
+            } else {
+                f.add(format!("blk.{i}.ffn_norm.bias"), &[hidden], false);
+            }
+            let gate = format!("blk.{i}.ffn_gate.weight");
+            f.wire.retain(|(n, ..)| n != &gate);
+            if bias {
+                for (role, rows) in [
+                    ("attn_q", hidden),
+                    ("attn_k", kv * width),
+                    ("attn_v", kv * width),
+                    ("attn_output", hidden),
+                    ("ffn_up", 2 * hidden),
+                    ("ffn_down", hidden),
+                ] {
+                    f.add(format!("blk.{i}.{role}.bias"), &[rows], false);
+                }
+            }
+        }
+        f.add("output_norm.bias".into(), &[hidden], false);
+        if tied {
+            f.wire.retain(|(n, ..)| n != "output.weight");
+            f.weights.insert(
+                "output.weight".into(),
+                f.weights["token_embd.weight"].clone(),
+            );
+        }
+        f
+    }
+
+    pub fn cohere(layers: usize, qk_norm: bool, logit_scale: f32, base: f32) -> Fixture {
+        let mut f = CommandRSource::new(CommandRSpec {
+            hidden: 32,
+            kv: 2,
+            ff: 23,
+            layers,
+            rotary: 8,
+            bias: qk_norm,
+            qk_norm,
+            defaults: false,
+            logit_scale: Some(logit_scale),
+        })
+        .canonical;
+        if qk_norm {
+            let hidden = f.hidden;
+            for i in 0..layers {
+                f.add(format!("blk.{i}.attn_output.bias"), &[hidden], false);
+            }
+        }
+        f.rotary_layer_parameters = Some(vec![(base, 1.); layers]);
+        f
+    }
+
+    pub fn mpt(tied: bool, clip: Option<f32>, scale: Option<f32>) -> Fixture {
+        let hidden = 24;
+        let mut f = Fixture::new(hidden, vec![8; super::LAYERS]);
+        f.kv_heads = 3;
+        f.layer_norm = true;
+        f.plain_mlp = true;
+        f.plain_activation = Some(PlainActivation::GeluErf);
+        f.layers_without_rotary = (0..super::LAYERS).collect();
+        f.feed_forward_width = Some(4 * hidden);
+        f.append_linear_bias = Some(vec![1. / 16., 1. / 256., 1. / 4.]);
+        f.qkv_clip = clip;
+        f.attention_scale = scale;
+        for i in 0..super::LAYERS {
+            for (role, shape) in [
+                ("attn_k", [hidden, hidden]),
+                ("attn_v", [hidden, hidden]),
+                ("ffn_up", [4 * hidden, hidden]),
+                ("ffn_down", [hidden, 4 * hidden]),
+            ] {
+                let key = format!("blk.{i}.{role}.weight");
+                f.wire.retain(|(n, ..)| n != &key);
+                f.add(key, &shape, false);
+            }
+            f.wire
+                .retain(|(key, ..)| key != &format!("blk.{i}.ffn_gate.weight"));
+        }
+        if tied {
+            f.wire.retain(|(key, ..)| key != "output.weight");
+            f.weights.insert(
+                "output.weight".into(),
+                f.weights["token_embd.weight"].clone(),
+            );
+        }
+        f
+    }
+
+    pub fn gemma2(explicit: bool) -> Fixture {
+        let mut fixture = super::fixture();
+        fixture.rotary_split_half = true;
+        fixture.gelu_tanh = true;
+        fixture.embedding_gain = (fixture.hidden as f64).sqrt() as f32;
+        fixture.post_attention_norm = true;
+        fixture.post_ffn_norm = true;
+        fixture.attention_scale = Some(0.2);
+        fixture.attention_softcap = (!explicit).then_some(0.3);
+        fixture.final_softcap = (!explicit).then_some(0.4);
+        fixture.layer_windows = Some(if explicit {
+            vec![None, Some(2)]
+        } else {
+            vec![Some(2), None]
+        });
+        for layer in 0..super::LAYERS {
+            for role in ["post_attention_norm", "post_ffw_norm"] {
+                fixture.add(
+                    format!("blk.{layer}.{role}.weight"),
+                    &[fixture.hidden],
+                    false,
+                );
+            }
+        }
+        fixture
+    }
+
+    pub fn gemma3(nested: bool) -> Fixture {
+        let mut fixture = gemma2(true);
+        fixture.per_head_qk_norm = true;
+        fixture.attention_softcap = None;
+        fixture.final_softcap = None;
+        fixture.rotary_layer_parameters =
+            Some(vec![(10000., if nested { 3. } else { 1. }), (1000000., 2.)]);
+        fixture.layer_windows = Some(vec![Some(2), None]);
+        for layer in 0..super::LAYERS {
+            for role in ["attn_q_norm", "attn_k_norm"] {
+                fixture.add(format!("blk.{layer}.{role}.weight"), &[HEAD], false);
+            }
+        }
+        fixture
+    }
+
+    pub fn mixtral() -> Fixture {
+        let mut fixture = super::fixture();
+        fixture.rotary_split_half = true;
+        let intermediate = 2 * fixture.hidden;
+        grouped_experts(fixture, &[0, 1], intermediate, true)
+    }
+
+    pub fn qwen2_moe(layers: &[usize], width: usize, shared: usize, renormalize: bool) -> Fixture {
+        let mut fixture = grouped_experts(qwen(false, false), layers, width, renormalize);
+        fixture.routed_shared_width = Some(shared);
+        fixture.routed_shared_gate = true;
+        let hidden = fixture.hidden;
+        for &layer in layers {
+            for (role, shape) in [
+                ("ffn_gate_shexp", [shared, hidden]),
+                ("ffn_up_shexp", [shared, hidden]),
+                ("ffn_down_shexp", [hidden, shared]),
+                ("ffn_gate_inp_shexp", [1, hidden]),
+            ] {
+                fixture.add(format!("blk.{layer}.{role}.weight"), &shape, false);
+            }
+        }
+        fixture
+    }
+
+    pub fn granite_moe_shared(fixture: &mut Fixture, width: usize) {
+        fixture.routed_shared_width = Some(width);
+        for layer in 0..super::LAYERS {
+            fixture.add(
+                format!("blk.{layer}.ffn_gate_up_shexp.weight"),
+                &[2 * width, fixture.hidden],
+                false,
+            );
+            fixture.add(
+                format!("blk.{layer}.ffn_down_shexp.weight"),
+                &[fixture.hidden, width],
+                false,
+            );
+        }
+    }
+
+    pub fn grouped_experts(
+        mut fixture: Fixture,
+        layers: &[usize],
+        intermediate: usize,
+        renormalize: bool,
+    ) -> Fixture {
+        fixture.routed_experts = Some((3, 2));
+        fixture.routed_layers = Some(layers.to_vec());
+        fixture.renormalize_routed_weights = renormalize;
+        let hidden = fixture.hidden;
+        for &layer in layers {
+            let stem = format!("blk.{layer}");
+            fixture.wire.retain(|(name, ..)| {
+                !["ffn_gate", "ffn_up", "ffn_down"]
+                    .iter()
+                    .any(|role| *name == format!("{stem}.{role}.weight"))
+            });
+            let gate = format!("{stem}.ffn_gate_exps.weight");
+            let up = format!("{stem}.ffn_up_exps.weight");
+            fixture.add(format!("{stem}.ffn_gate_inp.weight"), &[3, hidden], false);
+            fixture.add(gate.clone(), &[3, intermediate, hidden], false);
+            fixture.add(up.clone(), &[3, intermediate, hidden], false);
+            fixture.add(
+                format!("{stem}.ffn_down_exps.weight"),
+                &[3, hidden, intermediate],
+                false,
+            );
+            let block = intermediate * hidden;
+            let stacked = fixture.weights[&gate]
+                .chunks_exact(block)
+                .zip(fixture.weights[&up].chunks_exact(block))
+                .flat_map(|(gate, up)| gate.iter().chain(up).copied())
+                .collect::<Vec<_>>();
+            let bank = format!("{stem}.ffn_gate_up_exps.weight");
+            fixture.wire.push((
+                bank.clone(),
+                0,
+                vec![3, (2 * intermediate) as u64, hidden as u64],
+                stacked
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect(),
+            ));
+            fixture.weights.insert(bank, stacked);
+            fixture
+                .wire
+                .retain(|(name, ..)| *name != gate && *name != up);
+        }
+        fixture
+    }
+
+    pub fn olmoe(renormalize: bool) -> Fixture {
+        let mut f = super::fixture();
+        f.rotary_split_half = true;
+        f.full_qk_norm = true;
+        f.qkv_clip = Some(0.35);
+        f.qkv_clip_after_qk_norm = true;
+        for layer in 0..super::LAYERS {
+            let q_width = f.hidden;
+            let k_width = f.kv_heads * f.head_dims[layer];
+            f.add(format!("blk.{layer}.attn_q_norm.weight"), &[q_width], true);
+            f.add(format!("blk.{layer}.attn_k_norm.weight"), &[k_width], true);
+        }
+        grouped_experts(f, &[0, 1], 13, renormalize)
+    }
+
+    pub fn olmo2() -> Fixture {
+        let mut fixture = super::fixture();
+        fixture.rotary_split_half = true;
+        fixture.query_heads = Some(4);
+        fixture.kv_heads = 2;
+        fixture.full_qk_norm = true;
+        fixture.identity_pre_norm = true;
+        fixture.post_attention_norm = true;
+        fixture.post_ffn_norm = true;
+        let hidden = fixture.hidden;
+        for layer in 0..super::LAYERS {
+            let stem = format!("blk.{layer}");
+            for role in ["attn_norm", "ffn_norm"] {
+                let name = format!("{stem}.{role}.weight");
+                fixture.wire.retain(|(key, ..)| key != &name);
+            }
+            for (role, shape) in [
+                ("attn_q", [4 * HEAD, hidden]),
+                ("attn_k", [2 * HEAD, hidden]),
+                ("attn_v", [2 * HEAD, hidden]),
+                ("attn_output", [hidden, 4 * HEAD]),
+            ] {
+                let name = format!("{stem}.{role}.weight");
+                fixture.wire.retain(|(key, ..)| key != &name);
+                fixture.add(name, &shape, false);
+            }
+            for (role, width) in [
+                ("attn_q_norm", 4 * HEAD),
+                ("attn_k_norm", 2 * HEAD),
+                ("post_attention_norm", hidden),
+                ("post_ffw_norm", hidden),
+            ] {
+                fixture.add(format!("{stem}.{role}.weight"), &[width], false);
+            }
+        }
+        fixture
+    }
+
+    pub fn exaone4(hybrid: bool) -> Fixture {
+        let mut fixture = qwen(true, false);
+        fixture.identity_pre_norm = true;
+        fixture.post_attention_norm = true;
+        fixture.post_ffn_norm = true;
+        fixture.rotary_frequency_factors = Some(super::llama3_reference_divisors());
+        if hybrid {
+            fixture.layer_windows = Some(vec![Some(2), None]);
+            fixture.layers_without_rotary = vec![1];
+        }
+        let hidden = fixture.hidden;
+        for layer in 0..super::LAYERS {
+            let stem = format!("blk.{layer}");
+            for role in ["attn_norm", "ffn_norm"] {
+                let name = format!("{stem}.{role}.weight");
+                fixture.wire.retain(|(key, ..)| key != &name);
+            }
+            for role in ["post_attention_norm", "post_ffw_norm"] {
+                fixture.add(format!("{stem}.{role}.weight"), &[hidden], false);
+            }
+        }
+        fixture
+    }
+
+    const HEAD: usize = super::HEAD;
+}
+
+const HEAD: usize = 6;
+const HIDDEN: usize = 12;
+const LAYERS: usize = 2;
+const CONTEXT: usize = 64;
+const EMBEDDING: &str = "model.embed_tokens.weight";
+const HEAD_KEY: &str = "lm_head.weight";
+const Q: &str = "model.layers.0.self_attn.q_proj.weight";
+const K: &str = "model.layers.0.self_attn.k_proj.weight";
+const V: &str = "model.layers.0.self_attn.v_proj.weight";
+const SINGLE: &str = "model.safetensors";
+const INDEX: &str = "model.safetensors.index.json";
+const SHARD_A: &str = "model-00001-of-00002.safetensors";
+const SHARD_B: &str = "model-00002-of-00002.safetensors";
+const ATOL: f32 = 0.00015;
+const RTOL: f32 = 0.00015;
+
+#[derive(Debug, Default)]
+struct Admission {
+    calls: AtomicUsize,
+    live: Arc<AtomicUsize>,
+}
+
+#[derive(Debug)]
+struct Lease(Arc<AtomicUsize>);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl ExternalMappingAdmission for Admission {
+    fn reserve(
+        &self,
+        _path: &Path,
+        _bytes: u64,
+    ) -> Result<Box<dyn ExternalMappingLease>, Box<dyn std::error::Error + Send + Sync>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.live.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(Lease(self.live.clone())))
+    }
+}
+
+fn config() -> Value {
+    json!({
+        "model_type": "llama", "architectures": ["LlamaForCausalLM"],
+        "hidden_size": HIDDEN, "intermediate_size": 2 * HIDDEN, "num_hidden_layers": LAYERS,
+        "num_attention_heads": HIDDEN / HEAD, "num_key_value_heads": 1,
+        "max_position_embeddings": CONTEXT, "vocab_size": 7, "rms_norm_eps": 1e-5,
+        "hidden_act": "silu", "rope_theta": 10000., "tie_word_embeddings": false,
+        "torch_dtype": "float32"
+    })
+}
+
+fn qwen_config(qwen3: bool, qwen3_bias: bool) -> Value {
+    let mut config = config();
+    config["rope_theta"] = json!(1_000_000.);
+    config["use_sliding_window"] = json!(false);
+    config["max_window_layers"] = json!(LAYERS);
+    if qwen3 {
+        config["model_type"] = json!("qwen3");
+        config["architectures"] = json!(["Qwen3ForCausalLM"]);
+        config["head_dim"] = json!(HEAD);
+        config["num_attention_heads"] = json!(3);
+        config["attention_bias"] = json!(qwen3_bias);
+        config["sliding_window"] = Value::Null;
+        config["layer_types"] = json!(["full_attention", "full_attention"]);
+    } else {
+        config["model_type"] = json!("qwen2");
+        config["architectures"] = json!(["Qwen2ForCausalLM"]);
+        config["sliding_window"] = json!(CONTEXT);
+    }
+    config
+}
+
+fn mixtral_config() -> Value {
+    let mut config = config();
+    config["model_type"] = json!("mixtral");
+    config["architectures"] = json!(["MixtralForCausalLM"]);
+    config["num_local_experts"] = json!(3);
+    config["num_experts_per_tok"] = json!(2);
+    config
+}
+
+fn fixture() -> oracle::Fixture {
+    let mut fixture = oracle::Fixture::new(HIDDEN, vec![HEAD; LAYERS]);
+    for (name, _, _, bytes) in &mut fixture.wire {
+        if name.contains("norm") {
+            let values = fixture.weights.get_mut(name).unwrap();
+            for (i, value) in values.iter_mut().enumerate() {
+                *value = 0.85 + i as f32 * 0.04;
+            }
+            *bytes = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+        }
+    }
+    fixture
+}
+
+#[derive(Clone)]
+struct SourceTensor {
+    name: String,
+    shape: Vec<usize>,
+    bytes: Vec<u8>,
+    dtype: &'static str,
+}
+
+fn fuse_source_projections(
+    tensors: &mut Vec<SourceTensor>,
+    layer: usize,
+    roles: &[&str],
+    target: &str,
+) {
+    let path = |role: &str| format!("model.layers.{layer}.{role}.weight");
+    let mut constituents = roles.iter().map(|role| {
+        let name = path(role);
+        let index = tensors.iter().position(|t| t.name == name).unwrap();
+        tensors.swap_remove(index)
+    });
+    let mut fused = constituents.next().unwrap();
+    for tensor in constituents {
+        assert_eq!(tensor.shape[1], fused.shape[1]);
+        assert_eq!(tensor.dtype, fused.dtype);
+        fused.shape[0] += tensor.shape[0];
+        fused.bytes.extend(tensor.bytes);
+    }
+    fused.name = path(target);
+    tensors.push(fused);
+}
+
+fn hf_key(gguf: &str) -> String {
+    match gguf {
+        "token_embd.weight" => EMBEDDING.into(),
+        "output.weight" => HEAD_KEY.into(),
+        "output.bias" => "lm_head.bias".into(),
+        "output_norm.weight" => "model.norm.weight".into(),
+        "output_norm.bias" => "model.norm.bias".into(),
+        name => {
+            let fields: Vec<_> = name.split('.').collect();
+            if let Some(role) = match fields[2] {
+                "ffn_gate_up_exps" => Some("mlp.experts.gate_up_proj"),
+                "ffn_down_exps" => Some("mlp.experts.down_proj"),
+                _ => None,
+            } {
+                return format!("model.layers.{}.{role}", fields[1]);
+            }
+            let role = match fields[2] {
+                "attn_norm" => "input_layernorm",
+                "attn_q" => "self_attn.q_proj",
+                "attn_k" => "self_attn.k_proj",
+                "attn_v" => "self_attn.v_proj",
+                "attn_output" => "self_attn.o_proj",
+                "attn_q_norm" => "self_attn.q_norm",
+                "attn_k_norm" => "self_attn.k_norm",
+                "post_attention_norm" => "post_attention_layernorm",
+                "post_ffw_norm" => "post_feedforward_layernorm",
+                "ffn_norm" => "post_attention_layernorm",
+                "ffn_gate" => "mlp.gate_proj",
+                "ffn_up" => "mlp.up_proj",
+                "ffn_down" => "mlp.down_proj",
+                "ffn_gate_inp" => "mlp.gate",
+                "ffn_gate_shexp" => "mlp.shared_expert.gate_proj",
+                "ffn_up_shexp" => "mlp.shared_expert.up_proj",
+                "ffn_down_shexp" => "mlp.shared_expert.down_proj",
+                "ffn_gate_inp_shexp" => "mlp.shared_expert_gate",
+                other => panic!("unexpected fixture role {other}"),
+            };
+            format!("model.layers.{}.{role}.{}", fields[1], fields[3])
+        }
+    }
+}
+
+// Per head, GGUF interleaves real/imaginary rows; Transformers stores them in halves.
+// The fixture writes native source rows, not a conversion performed by either importer.
+fn hf_tensors(fixture: &oracle::Fixture, permute: bool, dtype: &'static str) -> Vec<SourceTensor> {
+    hf_tensors_with_keys(fixture, permute, dtype, hf_key)
+}
+
+fn hf_tensors_with_keys(
+    fixture: &oracle::Fixture,
+    permute: bool,
+    dtype: &'static str,
+    key_map: impl Fn(&str) -> String,
+) -> Vec<SourceTensor> {
+    fixture
+        .wire
+        .iter()
+        .map(|(key, _, shape, _)| {
+            let values = &fixture.weights[key];
+            let values =
+                if permute && (key.ends_with("attn_q.weight") || key.ends_with("attn_k.weight")) {
+                    values
+                        .chunks_exact(HEAD * HIDDEN)
+                        .flat_map(|head| {
+                            (0..HEAD)
+                                .step_by(2)
+                                .chain((1..HEAD).step_by(2))
+                                .flat_map(move |row| {
+                                    head[row * HIDDEN..(row + 1) * HIDDEN].iter().copied()
+                                })
+                        })
+                        .collect()
+                } else {
+                    values.clone()
+                };
+            let bytes = match dtype {
+                "F32" => values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                "F16" => values
+                    .iter()
+                    .flat_map(|&x| half::f16::from_f32(x).to_le_bytes())
+                    .collect(),
+                "BF16" => values
+                    .iter()
+                    .flat_map(|&x| half::bf16::from_f32(x).to_le_bytes())
+                    .collect(),
+                other => panic!("unexpected fixture dtype {other}"),
+            };
+            SourceTensor {
+                name: key_map(key),
+                shape: shape.iter().map(|&x| x as usize).collect(),
+                bytes,
+                dtype,
+            }
+        })
+        .collect()
+}
+
+fn write_shard(path: &Path, tensors: &[&SourceTensor]) -> BTreeMap<String, usize> {
+    let mut header = serde_json::Map::new();
+    let mut payload = Vec::new();
+    let mut offsets = BTreeMap::new();
+    for tensor in tensors {
+        let start = payload.len();
+        payload.extend_from_slice(&tensor.bytes);
+        assert!(offsets.insert(tensor.name.clone(), start).is_none());
+        header.insert(
+            tensor.name.clone(),
+            json!({
+                "dtype": tensor.dtype, "shape": tensor.shape, "data_offsets": [start, payload.len()]
+            }),
+        );
+    }
+    let mut json = serde_json::to_vec(&header).unwrap();
+    json.resize(json.len().next_multiple_of(8), b' ');
+    let end = 8 + json.len();
+    let mut file = (json.len() as u64).to_le_bytes().to_vec();
+    file.extend(json);
+    file.extend(payload);
+    fs::write(path, file).unwrap();
+    for offset in offsets.values_mut() {
+        *offset += end;
+    }
+    offsets
+}
+
+fn write_config(root: &Path, config: &Value) {
+    fs::write(
+        root.join("config.json"),
+        serde_json::to_vec(config).unwrap(),
+    )
+    .unwrap();
+}
+
+fn write_checkpoint(
+    root: &Path,
+    config: &Value,
+    tensors: &[SourceTensor],
+    sharded: bool,
+) -> BTreeMap<String, (PathBuf, usize)> {
+    write_config(root, config);
+    let mut windows = BTreeMap::new();
+    let mut weight_map = BTreeMap::new();
+    let shards: &[&str] = if sharded {
+        &[SHARD_A, SHARD_B]
+    } else {
+        &[SINGLE]
+    };
+    for (i, &shard) in shards.iter().enumerate() {
+        let here: Vec<_> = tensors.iter().skip(i).step_by(shards.len()).collect();
+        let path = root.join(shard);
+        for (key, offset) in write_shard(&path, &here) {
+            weight_map.insert(key.clone(), shard);
+            windows.insert(key, (path.canonicalize().unwrap(), offset));
+        }
+    }
+    if sharded {
+        fs::write(
+            root.join(INDEX),
+            serde_json::to_vec(&json!({"weight_map":weight_map})).unwrap(),
+        )
+        .unwrap();
+    }
+    windows
+}
+
+fn import(root: &Path, admission: Arc<Admission>) -> ImportedCheckpoint {
+    import_checkpoint(root, admission, ImportOptions::default()).unwrap_or_else(|e| panic!("{e:#}"))
+}
+
+fn reject(root: &Path, required: &str) {
+    let admission = Arc::new(Admission::default());
+    let error = match import_checkpoint(root, admission.clone(), ImportOptions::default()) {
+        Ok(_) => panic!("unexpected successful import; expected {required:?}"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        error.contains(required),
+        "expected {required:?}, got {error}"
+    );
+    assert_eq!(admission.live.load(Ordering::SeqCst), 0);
+}
+
+fn assert_original(
+    imported: &ImportedCheckpoint,
+    expected: &[SourceTensor],
+    windows: &BTreeMap<String, (PathBuf, usize)>,
+    admission: &Admission,
+    shards: usize,
+    tied: bool,
+) {
+    let mut maps = BTreeMap::<_, usize>::new();
+    for tensor in expected {
+        let bound = imported.weights.named_initializer(&tensor.name);
+        if tied && tensor.name == HEAD_KEY {
+            assert!(
+                bound.is_none(),
+                "a tied head must share the original embedding initializer"
+            );
+            continue;
+        }
+        let bound = bound.unwrap_or_else(|| panic!("missing {}", tensor.name));
+        let weight = bound.weight();
+        assert_eq!(weight.dims(), tensor.shape);
+        assert_eq!(
+            weight.dtype(),
+            match tensor.dtype {
+                "F32" => DataType::Float32,
+                "F16" => DataType::Float16,
+                "BF16" => DataType::BFloat16,
+                other => panic!("unexpected fixture dtype {other}"),
+            }
+        );
+        assert_eq!(imported.weights.bytes(weight).unwrap(), tensor.bytes);
+        let (id, offset, length) = imported.weights.external_mmap_provenance(weight).unwrap();
+        let (expected_path, expected_offset) = &windows[&tensor.name];
+        assert!(matches!(weight, WeightRef::External { path, .. } if path == expected_path));
+        assert_eq!((offset, length), (*expected_offset, tensor.bytes.len()));
+        assert_eq!(*maps.entry(expected_path).or_insert(id), id);
+    }
+    assert_eq!(maps.values().collect::<BTreeSet<_>>().len(), shards);
+    assert_eq!(admission.calls.load(Ordering::SeqCst), shards);
+    assert_eq!(admission.live.load(Ordering::SeqCst), shards);
+}
+
+fn session(graph: Graph, weights: Arc<WeightStore>, optimization: &str) -> InferenceSession {
+    InferenceSession::builder()
+        .model_graph(graph, weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", optimization)
+        .build()
+        .unwrap()
+}
+
+fn near(actual: &[f32], expected: &[f32], label: &str) {
+    assert_eq!(actual.len(), expected.len(), "{label}");
+    for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+        assert!(
+            a.is_finite() && e.is_finite() && (a - e).abs() <= ATOL + RTOL * e.abs(),
+            "{label}[{i}] Native={a} reference={e}"
+        );
+    }
+}
+
+fn check_trace(
+    graph: Graph,
+    weights: Arc<WeightStore>,
+    optimization: &str,
+    fixture: &oracle::Fixture,
+    hf_basis: bool,
+) -> Vec<BTreeMap<String, Vec<f32>>> {
+    let mut session = session(graph, weights, optimization);
+    let ids = [1, 3, 2, 5, 4];
+    let position_ids = [0, 2, 5, 8, 11];
+    let mut before = 0;
+    let mut cache = BTreeMap::new();
+    let layers = fixture.head_dims.len();
+    for layer in 0..layers {
+        for role in ["key", "value"] {
+            cache.insert(
+                format!("past_key_values.{layer}.{role}"),
+                Tensor::zeros(
+                    DataType::Float32,
+                    vec![1, fixture.kv_heads, 0, fixture.head_dims[layer]],
+                )
+                .unwrap(),
+            );
+        }
+    }
+    let mut trace = Vec::new();
+    for after in [3, 4, 5] {
+        let count = after - before;
+        let input = Tensor::from_i64(&[1, count], &ids[before..after]).unwrap();
+        let positions = Tensor::from_i64(&[1, count], &position_ids[before..after]).unwrap();
+        let mut inputs = vec![("input_ids", &input), ("position_ids", &positions)];
+        inputs.extend(cache.iter().map(|(name, tensor)| (name.as_str(), tensor)));
+        let output_names: Vec<_> = session.outputs().iter().map(|p| p.name.clone()).collect();
+        let outputs = session.run(&inputs).unwrap();
+        let reference = fixture.reference_positions(
+            &ids[..after]
+                .iter()
+                .map(|&id| id as usize)
+                .collect::<Vec<_>>(),
+            &position_ids[..after],
+            1.,
+            DataType::Float32.to_onnx(),
+        );
+        let mut compared = BTreeMap::new();
+        cache.clear();
+        assert_eq!(outputs.len(), 2 + 2 * layers);
+        for (name, out) in output_names.into_iter().zip(outputs) {
+            assert_eq!(out.dtype, DataType::Float32, "{name}");
+            let mut values = out.to_vec_f32();
+            let expected = &reference[&name];
+            if name.starts_with("present.") {
+                let layer: usize = name.split('.').nth(1).unwrap().parse().unwrap();
+                let width = fixture.head_dims[layer];
+                assert_eq!(out.shape, [1, fixture.kv_heads, after, width], "{name}");
+                // Feed back the unmodified cache. Only normalize the compared K basis.
+                cache.insert(name.replacen("present.", "past_key_values.", 1), out);
+                if hf_basis && name.ends_with(".key") {
+                    for head in values.chunks_exact_mut(HEAD) {
+                        let adjacent = [head[0], head[3], head[1], head[4], head[2], head[5]];
+                        head.copy_from_slice(&adjacent);
+                    }
+                }
+                near(&values, expected, &name);
+            } else {
+                let width = if name == "logits" {
+                    fixture.vocab
+                } else {
+                    fixture.hidden
+                };
+                assert_eq!(out.shape, [1, count, width], "{name}");
+                near(&values, &expected[before * width..], &name);
+            }
+            compared.insert(name, values);
+        }
+        trace.push(compared);
+        before = after;
+    }
+    trace
+}
+
+#[test]
+fn paired_llama_matches_scalar_prefill_decode_and_both_cache_roles() {
+    let fixture = fixture();
+    let hf = tempfile::tempdir().unwrap();
+    let tensors = hf_tensors(&fixture, true, "F32");
+    let unpermuted = hf_tensors(&fixture, false, "F32");
+    for key in [Q, K, V] {
+        let tensor = tensors.iter().find(|t| t.name == key).unwrap();
+        let original = unpermuted.iter().find(|t| t.name == key).unwrap();
+        let row_bytes = HIDDEN * 4;
+        for (actual, source) in tensor
+            .bytes
+            .chunks_exact(HEAD * row_bytes)
+            .zip(original.bytes.chunks_exact(HEAD * row_bytes))
+        {
+            let row = |r: usize| &source[r * row_bytes..(r + 1) * row_bytes];
+            if key == V {
+                assert_eq!(actual, source);
+            } else {
+                assert_ne!(row(1), row(2));
+                assert_eq!(
+                    actual,
+                    [row(0), row(2), row(4), row(1), row(3), row(5)].concat()
+                );
+            }
+        }
+    }
+    let mut wrong_layout = fixture.clone();
+    wrong_layout.rotary_split_half = true;
+    let expected = fixture.reference(&[1, 3, 2, 5], 1., 1);
+    let wrong = wrong_layout.reference(&[1, 3, 2, 5], 1., 1);
+    assert!(
+        wrong["logits"]
+            .iter()
+            .zip(&expected["logits"])
+            .any(|(a, b)| (a - b).abs() > 0.005),
+        "the fixture must detect using identical Q/K rows with different rotary pairing"
+    );
+
+    let windows = write_checkpoint(hf.path(), &config(), &tensors, true);
+    let admission = Arc::new(Admission::default());
+    let imported = import(hf.path(), admission.clone());
+    assert_original(&imported, &tensors, &windows, &admission, 2, false);
+
+    let gguf = tempfile::tempdir().unwrap();
+    let member = "fixture.gguf";
+    fs::write(gguf.path().join(member), oracle::gguf(&fixture)).unwrap();
+    let gguf_admission = Arc::new(Admission::default());
+    let source = OpenedWeightSource::open_confined(gguf.path(), member, member)
+        .unwrap()
+        .admit_and_map(gguf_admission.clone(), || Ok(()))
+        .unwrap();
+    let group = AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
+    let gguf_model = onnx_gguf_importer::build(
+        &group,
+        BuildOptions {
+            sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
+            context_limit: None,
+            max_layers: 16,
+            max_tensors: 1000,
+            max_nodes: 2000,
+            max_inline_bytes: 65536,
+        },
+    )
+    .unwrap();
+    let hf_info = imported.model.graph_info().unwrap();
+    let gguf_info = gguf_model.graph_info().unwrap();
+    let hf_abi = imported.model.decoder_abi();
+    let gguf_abi = gguf_model.decoder_abi();
+    assert_eq!(hf_abi, gguf_abi);
+    assert_eq!(hf_info.inputs, gguf_info.inputs);
+    assert_eq!(hf_info.outputs, gguf_info.outputs);
+    assert_eq!(
+        hf_info
+            .inputs
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "input_ids",
+            "position_ids",
+            "past_key_values.0.key",
+            "past_key_values.0.value",
+            "past_key_values.1.key",
+            "past_key_values.1.value",
+        ]
+    );
+    assert_eq!(
+        hf_info
+            .outputs
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            "logits",
+            "last_hidden_state",
+            "present.0.key",
+            "present.0.value",
+            "present.1.key",
+            "present.1.value"
+        ])
+    );
+    for (graph, interleaved) in [(&imported.model.graph, 0), (&gguf_model.graph, 1)] {
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .filter(|(_, node)| node.op_type == "Gemm")
+                .count()
+                >= 7 * LAYERS + 1
+        );
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .filter(|(_, node)| node.op_type == "Gemm")
+                .all(|(_, node)| {
+                    matches!(node.attributes.get("transB"), Some(Attribute::Int(1)))
+                })
+        );
+        let rotations: Vec<_> = graph
+            .nodes()
+            .iter()
+            .filter(|(_, node)| node.op_type == "RotaryEmbedding")
+            .map(|(_, node)| node.attr("interleaved").and_then(Attribute::as_int))
+            .collect();
+        assert_eq!(rotations, vec![Some(interleaved); 2 * LAYERS]);
+    }
+    let (gguf_graph, gguf_weights) = nxrt_loader::bind_graph_keyed_weights(
+        gguf_model.graph,
+        &[KeyedWeightFile::gguf_source(source.clone())],
+        Some(gguf_admission.clone()),
+        &Default::default(),
+    )
+    .unwrap();
+    for (key, _, _, bytes) in &fixture.wire {
+        let bound = gguf_weights.named_initializer(key).unwrap();
+        assert_eq!(gguf_weights.bytes(bound.weight()).unwrap(), bytes);
+        assert_eq!(
+            gguf_weights
+                .external_mmap_provenance(bound.weight())
+                .unwrap()
+                .0,
+            source.mapping().identity()
+        );
+    }
+    assert_eq!(gguf_admission.calls.load(Ordering::SeqCst), 1);
+
+    let facts = MetadataBuilder::new()
+        .model(ModelCapabilities {
+            max_sequence_length: Some(CONTEXT),
+            vocab_size: Some(fixture.vocab),
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    // The synthetic checkpoint pair has no tokenizer artifacts.
+    let tokens = TokenFacts {
+        eos_token_id: vec![6],
+        ..Default::default()
+    };
+    let assemble = |graph, weights, abi| {
+        let component = ComponentArtifact::from_graph(graph);
+        let metadata = declare_decoder_metadata(
+            abi,
+            0,
+            &component.graph_info().unwrap(),
+            ComponentImplementation::Graph,
+            facts.clone(),
+            &tokens,
+        )
+        .unwrap();
+        ModelAssembly::new(DECODER_COMPONENT, component, weights)
+            .metadata(metadata)
+            .unwrap()
+            .finish()
+            .unwrap()
+    };
+    let hf_artifact = assemble(imported.model.graph, imported.weights, hf_abi);
+    let gguf_artifact = assemble(gguf_graph, gguf_weights, gguf_abi);
+    let metadata = hf_artifact
+        .metadata()
+        .expect("finalized Transformers metadata");
+    let gguf_metadata = gguf_artifact.metadata().expect("finalized GGUF metadata");
+    assert_eq!(
+        serde_json::to_value(metadata).unwrap(),
+        serde_json::to_value(gguf_metadata).unwrap(),
+    );
+    let decoder = metadata.decoder_io().expect("finalized decoder workflow");
+    assert_eq!(decoder.token_input.as_deref(), Some("input_ids"));
+    assert_eq!(decoder.logits_output.as_deref(), Some("logits"));
+    let [cache] = decoder.state_groups.as_slice() else {
+        panic!("expected exactly one decoder KV group");
+    };
+    assert_eq!(cache.update, Some(StateUpdate::Append));
+    assert_eq!(cache.ports.len(), 2 * LAYERS);
+    for layer in 0..LAYERS {
+        for role in [StatePortRole::Key, StatePortRole::Value] {
+            let port = cache
+                .ports
+                .iter()
+                .find(|port| port.layer == Some(layer) && port.role == Some(role))
+                .unwrap_or_else(|| panic!("missing layer {layer} {role:?} cache port"));
+            assert!(matches!(
+                port.recurrence,
+                ShapeRecurrence::Bounded { axis: 2, .. }
+            ));
+            assert_eq!(port.maximum_extent, Some(CONTEXT));
+            let seed = port.initializer.as_ref().expect("empty cache seed");
+            assert_eq!(seed.contract.shape[2], TensorDimension::Fixed(0));
+        }
+    }
+
+    let hf = hf_artifact.single().unwrap();
+    let gguf = gguf_artifact.single().unwrap();
+    for optimization in ["none", "all"] {
+        let hf_trace = check_trace(
+            hf.component().graph().clone(),
+            hf.weights().clone(),
+            optimization,
+            &fixture,
+            true,
+        );
+        let gguf_trace = check_trace(
+            gguf.component().graph().clone(),
+            gguf.weights().clone(),
+            optimization,
+            &fixture,
+            false,
+        );
+        for (hf, gguf) in hf_trace.iter().zip(&gguf_trace) {
+            for (name, expected) in gguf {
+                near(&hf[name], expected, name);
+            }
+        }
+    }
+}
+
+#[test]
+fn single_file_ties_keep_one_initializer_and_narrow_storage() {
+    for (dtype, name, explicit) in [("F16", "float16", false), ("BF16", "bfloat16", true)] {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config["tie_word_embeddings"] = json!(true);
+        config.as_object_mut().unwrap().remove("torch_dtype");
+        config["dtype"] = json!(name);
+        config.as_object_mut().unwrap().remove("rope_theta");
+        config["rope_parameters"] = json!({"rope_type":"default", "rope_theta":10000.});
+        let mut fixture = fixture();
+        fixture.weights.remove("output.weight");
+        fixture.wire.retain(|(key, ..)| key != "output.weight");
+        for weight in fixture.weights.values_mut().flatten() {
+            *weight = if dtype == "F16" {
+                half::f16::from_f32(*weight).to_f32()
+            } else {
+                half::bf16::from_f32(*weight).to_f32()
+            };
+        }
+        let mut tensors = hf_tensors(&fixture, true, dtype);
+        if explicit {
+            let mut copy = tensors
+                .iter()
+                .find(|t| t.name == EMBEDDING)
+                .unwrap()
+                .clone();
+            copy.name = HEAD_KEY.into();
+            tensors.push(copy);
+        }
+        let windows = write_checkpoint(root.path(), &config, &tensors, false);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(&imported, &tensors, &windows, &admission, 1, true);
+        assert!(
+            imported
+                .model
+                .graph
+                .nodes()
+                .iter()
+                .any(|(_, node)| node.op_type == "Cast")
+        );
+        check_trace(
+            imported.model.graph,
+            imported.weights,
+            "none",
+            &fixture,
+            true,
+        );
+        assert_eq!(admission.live.load(Ordering::SeqCst), 0);
+    }
+}
+
+fn check_qwen(qwen3: bool, qwen3_bias: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let mut fixture = oracle::qwen(qwen3, qwen3_bias);
+    let mut config = qwen_config(qwen3, qwen3_bias);
+    let dtype = if qwen3_bias {
+        "F32"
+    } else {
+        for value in fixture.weights.values_mut().flatten() {
+            *value = half::bf16::from_f32(*value).to_f32();
+        }
+        config["torch_dtype"] = json!("bfloat16");
+        "BF16"
+    };
+    let tensors = hf_tensors(&fixture, false, dtype);
+    let windows = write_checkpoint(root.path(), &config, &tensors, !qwen3);
+    let admission = Arc::new(Admission::default());
+    let imported = import(root.path(), admission.clone());
+    assert_original(
+        &imported,
+        &tensors,
+        &windows,
+        &admission,
+        if qwen3 { 1 } else { 2 },
+        false,
+    );
+    let graph = imported.model.graph;
+    assert_eq!(graph.opset_import(""), Some(29));
+    assert!(
+        graph
+            .nodes()
+            .iter()
+            .all(|(_, node)| node.is_default_domain())
+    );
+    assert_eq!(
+        graph
+            .nodes()
+            .iter()
+            .filter(|(_, node)| node.op_type == "Gemm"
+                && node.attr("transB").and_then(Attribute::as_int) == Some(1))
+            .count(),
+        7 * LAYERS + 1,
+    );
+    for optimization in ["none", "all"] {
+        check_trace(
+            graph.clone(),
+            imported.weights.clone(),
+            optimization,
+            &fixture,
+            false,
+        );
+    }
+}
+
+#[test]
+fn qwen2_preserves_separate_query_key_value_biases() {
+    check_qwen(false, false);
+}
+
+#[test]
+fn qwen3_normalizes_each_head_before_rotary_with_explicit_bias_policy() {
+    check_qwen(true, false);
+    check_qwen(true, true);
+}
+
+#[test]
+fn qwen_rejects_mismatched_checkpoint_semantics() {
+    let root = tempfile::tempdir().unwrap();
+    let single = root.path().join(SINGLE);
+    let q_bias = "model.layers.0.self_attn.q_proj.bias";
+    let q_norm = "model.layers.0.self_attn.q_norm.weight";
+    for (qwen3, missing) in [(false, q_bias), (true, q_norm)] {
+        let tensors = hf_tensors(&oracle::qwen(qwen3, false), false, "F32");
+        let config = qwen_config(qwen3, false);
+        write_checkpoint(root.path(), &config, &tensors, false);
+        let mut windowed = config.clone();
+        windowed["use_sliding_window"] = json!(true);
+        windowed.as_object_mut().unwrap().remove("layer_types");
+        write_config(root.path(), &windowed);
+        reject(root.path(), "requires explicit layer_types");
+        let mut mixed = config.clone();
+        mixed["layer_types"] = json!(["full_attention", "sliding_attention"]);
+        write_config(root.path(), &mixed);
+        reject(root.path(), "layer_types");
+        let mut wrong_class = config.clone();
+        wrong_class["architectures"] = json!(["LlamaForCausalLM"]);
+        write_config(root.path(), &wrong_class);
+        reject(root.path(), "architectures");
+        if qwen3 {
+            let mut implicit_width = config.clone();
+            implicit_width.as_object_mut().unwrap().remove("head_dim");
+            write_config(root.path(), &implicit_width);
+            reject(root.path(), "head_dim is required");
+        }
+        write_config(root.path(), &config);
+        let partial: Vec<_> = tensors.iter().filter(|t| t.name != missing).collect();
+        write_shard(&single, &partial);
+        reject(root.path(), missing);
+    }
+    for model_type in ["qwen2", "qwen3"] {
+        let error = ArchitectureResolvers::default()
+            .register(model_type, std::num::NonZeroU32::MIN, |_, _| unreachable!())
+            .unwrap_err();
+        assert!(error.to_string().contains("non-built-in"));
+    }
+}
+
+#[test]
+fn mistral_and_qwen_local_attention_match_across_the_window_boundary() {
+    let mistral_config = |width: Value| {
+        let mut config = config();
+        config["model_type"] = json!("mistral");
+        config["architectures"] = json!(["MistralForCausalLM"]);
+        config["sliding_window"] = width;
+        config
+    };
+    let qwen_local_config = |qwen3| {
+        let mut config = qwen_config(qwen3, false);
+        config["use_sliding_window"] = json!(true);
+        config["sliding_window"] = json!(2);
+        config["layer_types"] = json!(["full_attention", "sliding_attention"]);
+        config
+    };
+    for (config, mut fixture, schedule) in [
+        (mistral_config(json!(2)), fixture(), [Some(2); LAYERS]),
+        (mistral_config(Value::Null), fixture(), [None; LAYERS]),
+        (
+            qwen_local_config(false),
+            oracle::qwen(false, false),
+            [None, Some(2)],
+        ),
+        (
+            qwen_local_config(true),
+            oracle::qwen(true, false),
+            [None, Some(2)],
+        ),
+    ] {
+        fixture.rotary_split_half = true;
+        if schedule.iter().any(Option::is_some) {
+            let ids = [1, 3, 2, 5, 4];
+            let positions = [0, 2, 5, 8, 11];
+            let full = fixture.reference_positions(&ids, &positions, 1., 1);
+            fixture.layer_windows = Some(schedule.to_vec());
+            let windowed = fixture.reference_positions(&ids, &positions, 1., 1);
+            assert!(
+                full["logits"]
+                    .iter()
+                    .zip(&windowed["logits"])
+                    .any(|(a, b)| (a - b).abs() > 0.001),
+                "fixture must detect ignoring the sliding window: {}",
+                config["model_type"],
+            );
+        }
+        let root = tempfile::tempdir().unwrap();
+        let tensors = hf_tensors(&fixture, false, "F32");
+        let windows = write_checkpoint(root.path(), &config, &tensors, false);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(&imported, &tensors, &windows, &admission, 1, false);
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+    }
+}
+
+#[test]
+fn rejects_invalid_or_ambiguous_window_profiles() {
+    let root = tempfile::tempdir().unwrap();
+    let mut mistral = config();
+    mistral["model_type"] = json!("mistral");
+    mistral["architectures"] = json!(["MistralForCausalLM"]);
+    write_config(root.path(), &mistral);
+    reject(root.path(), "sliding_window is missing");
+    mistral["sliding_window"] = json!(0);
+    write_config(root.path(), &mistral);
+    reject(root.path(), "sliding_window=0");
+
+    let mut qwen = qwen_config(true, false);
+    qwen["use_sliding_window"] = json!(true);
+    qwen["layer_types"] = json!(["full_attention", "sliding_attention"]);
+    write_config(root.path(), &qwen);
+    reject(root.path(), "requires sliding_window");
+    qwen["layer_types"] = json!(["sliding_attention"]);
+    write_config(root.path(), &qwen);
+    reject(root.path(), "one attention type per layer");
+    qwen["layer_types"] = json!(["full_attention", "unknown_attention"]);
+    write_config(root.path(), &qwen);
+    reject(root.path(), "layer_types[1]");
+}
+
+#[test]
+fn granite_preserves_declared_gains_and_projection_biases() {
+    for bias in [false, true] {
+        let mut config = config();
+        config["model_type"] = json!("granite");
+        config["architectures"] = json!(["GraniteForCausalLM"]);
+        let mut fixture = oracle::granite(bias);
+        fixture.attention_scale = Some(1.);
+        if bias {
+            config["attention_bias"] = json!(true);
+            config["mlp_bias"] = json!(true);
+            config["embedding_multiplier"] = json!(2.5);
+            config["attention_multiplier"] = json!(0.21);
+            config["residual_multiplier"] = json!(0.35);
+            config["logits_scaling"] = json!(4.0);
+            fixture.embedding_gain = 2.5;
+            fixture.attention_scale = Some(0.21);
+            fixture.residual_gain = 0.35;
+            fixture.logits_gain = 0.25;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let tensors = hf_tensors(&fixture, false, "F32");
+        let windows = write_checkpoint(root.path(), &config, &tensors, bias);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(
+            &imported,
+            &tensors,
+            &windows,
+            &admission,
+            if bias { 2 } else { 1 },
+            false,
+        );
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        if bias {
+            let bias_key = "model.layers.0.mlp.down_proj.bias";
+            let partial: Vec<_> = tensors.iter().filter(|t| t.name != bias_key).collect();
+            let indices = root.path().join(INDEX);
+            drop(imported.weights);
+            fs::remove_file(indices).unwrap();
+            write_shard(&root.path().join(SINGLE), &partial);
+            reject(root.path(), bias_key);
+        }
+    }
+}
+
+#[test]
+fn rejects_invalid_or_misplaced_granite_scaling() {
+    let root = tempfile::tempdir().unwrap();
+    let mut invalid = config();
+    invalid["attention_multiplier"] = json!(0.25);
+    write_config(root.path(), &invalid);
+    reject(root.path(), "without Granite scaling fields");
+    invalid["model_type"] = json!("granite");
+    invalid["architectures"] = json!(["GraniteForCausalLM"]);
+    for divisor in [0., 1e-40] {
+        invalid["logits_scaling"] = json!(divisor);
+        write_config(root.path(), &invalid);
+        reject(root.path(), "finite Float32 reciprocal");
+    }
+}
+
+#[test]
+fn mixtral_grouped_expert_weights_match_scalar_top_k_routing() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = oracle::mixtral();
+    let tensors = hf_tensors(&fixture, false, "F32");
+    let windows = write_checkpoint(root.path(), &mixtral_config(), &tensors, true);
+    let admission = Arc::new(Admission::default());
+    let imported = import(root.path(), admission.clone());
+    assert_original(&imported, &tensors, &windows, &admission, 2, false);
+    let graph = imported.model.graph;
+    assert_eq!(graph.opset_import(""), Some(29));
+    assert!(
+        graph
+            .nodes()
+            .iter()
+            .all(|(_, node)| node.is_default_domain())
+    );
+    assert_eq!(
+        graph
+            .nodes()
+            .iter()
+            .filter(|(_, node)| node.op_type == "TopK")
+            .count(),
+        LAYERS,
+    );
+    for optimization in ["none", "all"] {
+        check_trace(
+            graph.clone(),
+            imported.weights.clone(),
+            optimization,
+            &fixture,
+            false,
+        );
+    }
+}
+
+#[test]
+fn mixtral_rejects_bad_routing_geometry_and_mixed_weight_layout() {
+    let root = tempfile::tempdir().unwrap();
+    let config = mixtral_config();
+    let mut invalid = config.clone();
+    invalid["num_experts_per_tok"] = json!(4);
+    write_config(root.path(), &invalid);
+    reject(root.path(), "num_experts_per_tok=4");
+    invalid = config.clone();
+    invalid["output_router_logits"] = json!(true);
+    write_config(root.path(), &invalid);
+    reject(root.path(), "output_router_logits=true");
+
+    let mut tensors = hf_tensors(&oracle::mixtral(), false, "F32");
+    let router = tensors
+        .iter_mut()
+        .find(|tensor| tensor.name == "model.layers.0.mlp.gate.weight")
+        .unwrap();
+    router.name = "model.layers.0.block_sparse_moe.gate.weight".into();
+    write_checkpoint(root.path(), &config, &tensors, false);
+    reject(root.path(), "mixes grouped and split expert weights");
+}
+
+#[test]
+fn olmo2_normalizes_full_qk_projections_and_both_residual_branches() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = oracle::olmo2();
+    let mut config = config();
+    config["model_type"] = json!("olmo2");
+    config["architectures"] = json!(["Olmo2ForCausalLM"]);
+    config["head_dim"] = json!(HEAD);
+    config["num_attention_heads"] = json!(4);
+    config["num_key_value_heads"] = json!(fixture.kv_heads);
+    let tensors = hf_tensors(&fixture, false, "F32");
+    let windows = write_checkpoint(root.path(), &config, &tensors, false);
+    let admission = Arc::new(Admission::default());
+    let imported = import(root.path(), admission.clone());
+    assert_original(&imported, &tensors, &windows, &admission, 1, false);
+    let graph = imported.model.graph;
+    assert_eq!(graph.opset_import(""), Some(29));
+    assert!(
+        graph
+            .nodes()
+            .iter()
+            .all(|(_, node)| node.is_default_domain())
+    );
+    let mut wrong = fixture.clone();
+    wrong.full_qk_per_head_control = true;
+    let ids = [1, 3, 2, 5, 4];
+    let expected = fixture.reference(&ids, 1., 1);
+    let wrong = wrong.reference(&ids, 1., 1);
+    assert!(
+        expected["present.0.key"]
+            .iter()
+            .zip(&wrong["present.0.key"])
+            .any(|(a, b)| (a - b).abs() > 0.001),
+        "the fixture must detect head-local normalization in place of full projection RMSNorm",
+    );
+    for optimization in ["none", "all"] {
+        check_trace(
+            graph.clone(),
+            imported.weights.clone(),
+            optimization,
+            &fixture,
+            false,
+        );
+    }
+    drop(imported.weights);
+    for key in [
+        "model.layers.0.self_attn.k_norm.weight",
+        "model.layers.0.post_feedforward_layernorm.weight",
+    ] {
+        let partial: Vec<_> = tensors.iter().filter(|tensor| tensor.name != key).collect();
+        write_shard(&root.path().join(SINGLE), &partial);
+        reject(root.path(), key);
+    }
+}
+
+#[test]
+fn original_olmo_preserves_weightless_layer_norm_and_pre_rotary_clipping() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config["model_type"] = json!("olmo");
+    config["architectures"] = json!(["OlmoForCausalLM"]);
+    config["clip_qkv"] = json!(0.22);
+    config["tie_word_embeddings"] = json!(true);
+    config.as_object_mut().unwrap().remove("rms_norm_eps");
+
+    let mut fixture = fixture();
+    fixture.rotary_split_half = true;
+    fixture.layer_norm = true;
+    fixture.non_affine_norm = true;
+    fixture.qkv_clip = Some(0.22);
+    fixture
+        .wire
+        .retain(|(name, ..)| !name.contains("norm") && name != "output.weight");
+    fixture
+        .weights
+        .retain(|name, _| !name.contains("norm") && name != "output.weight");
+    let tensors = hf_tensors(&fixture, false, "F32");
+    let windows = write_checkpoint(root.path(), &config, &tensors, false);
+    let admission = Arc::new(Admission::default());
+    let imported = import(root.path(), admission.clone());
+    assert_original(&imported, &tensors, &windows, &admission, 1, true);
+    let graph = imported.model.graph;
+    assert_eq!(graph.opset_import(""), Some(29));
+    assert!(
+        graph
+            .nodes()
+            .iter()
+            .all(|(_, node)| node.is_default_domain())
+    );
+    assert!(
+        imported
+            .weights
+            .named_initializer("model.norm.weight")
+            .is_none()
+    );
+    let mut wrong = fixture.clone();
+    wrong.qkv_clip_after_rotary_control = true;
+    let ids = [1, 3, 2, 5, 4];
+    let expected = fixture.reference(&ids, 1., 1);
+    let wrong = wrong.reference(&ids, 1., 1);
+    assert!(
+        expected["present.0.key"]
+            .iter()
+            .zip(&wrong["present.0.key"])
+            .any(|(a, b)| (a - b).abs() > 0.001),
+        "the fixture must detect clipping after RoPE",
+    );
+    for optimization in ["none", "all"] {
+        check_trace(
+            graph.clone(),
+            imported.weights.clone(),
+            optimization,
+            &fixture,
+            false,
+        );
+    }
+    let mut invalid = config.clone();
+    invalid["clip_qkv"] = json!(-0.2);
+    write_config(root.path(), &invalid);
+    reject(root.path(), "finite, nonnegative bound");
+    invalid = config;
+    invalid["rms_norm_eps"] = json!(1e-5);
+    write_config(root.path(), &invalid);
+    reject(root.path(), "uses non-affine LayerNorm");
+}
+
+#[test]
+fn qwen3_moe_preserves_mixed_routing_schedule_and_optional_renormalization() {
+    for (layer, renormalize) in [(0, true), (1, false)] {
+        let root = tempfile::tempdir().unwrap();
+        let fixture =
+            oracle::grouped_experts(oracle::qwen(true, false), &[layer], HIDDEN, renormalize);
+        let mut config = qwen_config(true, false);
+        config["model_type"] = json!("qwen3_moe");
+        config["architectures"] = json!(["Qwen3MoeForCausalLM"]);
+        config.as_object_mut().unwrap().remove("layer_types");
+        config["num_experts"] = json!(3);
+        config["num_experts_per_tok"] = json!(2);
+        config["moe_intermediate_size"] = json!(HIDDEN);
+        config["norm_topk_prob"] = json!(renormalize);
+        if layer == 0 {
+            config["mlp_only_layers"] = json!([1]);
+        } else {
+            config["decoder_sparse_step"] = json!(2);
+        }
+        let tensors = hf_tensors(&fixture, false, "F32");
+        let windows = write_checkpoint(root.path(), &config, &tensors, true);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(&imported, &tensors, &windows, &admission, 2, false);
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        assert_eq!(
+            graph
+                .nodes()
+                .iter()
+                .filter(|(_, node)| node.op_type == "TopK")
+                .count(),
+            1,
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        let mut invalid = config.clone();
+        invalid["decoder_sparse_step"] = json!(0);
+        write_config(root.path(), &invalid);
+        reject(root.path(), "decoder_sparse_step=0");
+        invalid = config;
+        invalid["mlp_only_layers"] = json!([2]);
+        write_config(root.path(), &invalid);
+        reject(root.path(), "invalid or repeated layer 2");
+    }
+}
+
+#[test]
+fn stablelm_matches_partial_rope_and_affine_sequential_and_parallel_residuals() {
+    for parallel in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut fixture = oracle::Fixture::stablelm(parallel, false);
+        fixture.rotary_width = Some(if parallel { 4 } else { 2 });
+        let mut config = config();
+        config["model_type"] = json!("stablelm");
+        config["architectures"] = json!(["StableLmForCausalLM"]);
+        config["hidden_size"] = json!(fixture.hidden);
+        config["intermediate_size"] = json!(2 * fixture.hidden);
+        config["use_qkv_bias"] = json!(true);
+        config["use_parallel_residual"] = json!(parallel);
+        config["layer_norm_eps"] = json!(1e-5);
+        config.as_object_mut().unwrap().remove("rms_norm_eps");
+        if parallel {
+            config["rope_parameters"] = json!({
+                "rope_type": "default", "rope_theta": 10000., "partial_rotary_factor": 0.5
+            });
+        }
+        let dtype = if parallel {
+            "F32"
+        } else {
+            config["torch_dtype"] = json!("float16");
+            for value in fixture.weights.values_mut().flatten() {
+                *value = half::f16::from_f32(*value).to_f32();
+            }
+            "F16"
+        };
+        let tensors = hf_tensors(&fixture, false, dtype);
+        let windows = write_checkpoint(root.path(), &config, &tensors, parallel);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(
+            &imported,
+            &tensors,
+            &windows,
+            &admission,
+            if parallel { 2 } else { 1 },
+            false,
+        );
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        let mut unsupported = config.clone();
+        unsupported["qk_layernorm"] = json!(true);
+        write_config(root.path(), &unsupported);
+        reject(root.path(), "individual per-head");
+        if !parallel {
+            let mut invalid = config;
+            invalid["partial_rotary_factor"] = json!(0.375);
+            write_config(root.path(), &invalid);
+            reject(root.path(), "give rotary width 3");
+            let partial: Vec<_> = tensors
+                .iter()
+                .filter(|tensor| tensor.name != "model.norm.bias")
+                .collect();
+            invalid
+                .as_object_mut()
+                .unwrap()
+                .remove("partial_rotary_factor");
+            drop(imported.weights);
+            write_config(root.path(), &invalid);
+            write_shard(&root.path().join(SINGLE), &partial);
+            reject(root.path(), "model.norm.bias");
+        }
+    }
+}
+
+fn llama3_reference_divisors() -> Vec<f32> {
+    let (context, stretch, low, high) = (256., 8., 1., 4.);
+    let wavelengths = (0..HEAD / 2)
+        .map(|pair| std::f32::consts::TAU * 10000f32.powf(2. * pair as f32 / HEAD as f32))
+        .collect::<Vec<_>>();
+    let divisors = wavelengths
+        .into_iter()
+        .map(|wavelength| {
+            if wavelength < context / high {
+                1.
+            } else if wavelength > context / low {
+                stretch
+            } else {
+                let unchanged = (context / wavelength - low) / (high - low);
+                (unchanged + (1. - unchanged) / stretch).recip()
+            }
+        })
+        .collect::<Vec<_>>();
+    divisors
+}
+
+fn llama3_scaling() -> Value {
+    json!({
+        "rope_type": "llama3", "factor": 8., "low_freq_factor": 1.,
+        "high_freq_factor": 4., "original_max_position_embeddings": 256
+    })
+}
+
+#[test]
+fn llama3_rotary_scales_low_and_middle_bands_in_both_source_schemas() {
+    let mut fixture = fixture();
+    fixture.rotary_split_half = true;
+    let divisors = llama3_reference_divisors();
+    assert_eq!((divisors[0], divisors[2]), (1., 8.));
+    assert!((1. ..8.).contains(&divisors[1]));
+    fixture.rotary_frequency_factors = Some(divisors);
+    let tensors = hf_tensors(&fixture, false, "F32");
+    for field in ["rope_scaling", "rope_parameters"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = config();
+        cfg["max_position_embeddings"] = json!(1024);
+        cfg[field] = llama3_scaling();
+        if field == "rope_parameters" {
+            cfg.as_object_mut().unwrap().remove("rope_theta");
+            cfg[field]["rope_theta"] = json!(10000.);
+        }
+        let windows = write_checkpoint(root.path(), &cfg, &tensors, false);
+        let admission = Arc::new(Admission::default());
+        let imported = import_checkpoint(
+            root.path(),
+            admission.clone(),
+            ImportOptions {
+                context_limit: std::num::NonZeroUsize::new(16),
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap_or_else(|error| panic!("{error:#}"));
+        assert_original(&imported, &tensors, &windows, &admission, 1, false);
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        cfg[field]["high_freq_factor"] = json!(0.5);
+        write_config(root.path(), &cfg);
+        reject(root.path(), "0 < low < high");
+    }
+}
+
+#[test]
+fn exaone4_keeps_rotary_on_sliding_layers_and_nope_on_hybrid_global_layers() {
+    for hybrid in [false, true] {
+        let fixture = oracle::exaone4(hybrid);
+        let root = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config["model_type"] = json!("exaone4");
+        config["architectures"] = json!(["Exaone4ForCausalLM"]);
+        config["max_position_embeddings"] = json!(1024);
+        config["num_attention_heads"] = json!(3);
+        config["head_dim"] = json!(HEAD);
+        config["rope_scaling"] = llama3_scaling();
+        if hybrid {
+            config["sliding_window"] = json!(2);
+            config["sliding_window_pattern"] = json!("LG");
+            config["layer_types"] = json!(["sliding_attention", "full_attention"]);
+        } else {
+            config["sliding_window"] = Value::Null;
+            config["sliding_window_pattern"] = Value::Null;
+            config["layer_types"] = json!(["full_attention", "full_attention"]);
+        }
+        let tensors = hf_tensors(&fixture, false, "F32");
+        let windows = write_checkpoint(root.path(), &config, &tensors, false);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(&imported, &tensors, &windows, &admission, 1, false);
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        assert_eq!(
+            graph
+                .nodes()
+                .iter()
+                .filter(|(_, node)| node.op_type == "RotaryEmbedding")
+                .count(),
+            if hybrid { 2 } else { 4 },
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        if hybrid {
+            config.as_object_mut().unwrap().remove("layer_types");
+            write_config(root.path(), &config);
+            reject(root.path(), "requires explicit layer_types");
+        }
+    }
+}
+
+#[test]
+fn smollm3_resolves_nope_and_local_masks_without_conflating_them() {
+    for explicit in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut fixture = fixture();
+        fixture.rotary_split_half = true;
+        fixture.layers_without_rotary = vec![if explicit { 0 } else { 1 }];
+        fixture.layer_windows = Some(vec![None, Some(2)]);
+        fixture.wire.retain(|(name, ..)| name != "output.weight");
+        fixture.weights.remove("output.weight");
+        let mut config = config();
+        config["model_type"] = json!("smollm3");
+        config["architectures"] = json!(["SmolLM3ForCausalLM"]);
+        config["pretraining_tp"] = json!(2);
+        config["use_sliding_window"] = json!(true);
+        config["sliding_window"] = json!(2);
+        config
+            .as_object_mut()
+            .unwrap()
+            .remove("tie_word_embeddings");
+        if explicit {
+            config["no_rope_layers"] = json!([0, 1]);
+            config["layer_types"] = json!(["full_attention", "sliding_attention"]);
+        } else {
+            config["no_rope_layer_interval"] = json!(2);
+        }
+        let tensors = hf_tensors(&fixture, false, "F32");
+        let windows = write_checkpoint(root.path(), &config, &tensors, false);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(&imported, &tensors, &windows, &admission, 1, true);
+        assert!(imported.weights.named_initializer(HEAD_KEY).is_none());
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        assert_eq!(
+            graph
+                .nodes()
+                .iter()
+                .filter(|(_, node)| node.op_type == "RotaryEmbedding")
+                .count(),
+            2,
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        if explicit {
+            config["no_rope_layers"] = json!([0, 2]);
+            write_config(root.path(), &config);
+            reject(root.path(), "flags (0 skips RoPE, 1 uses RoPE)");
+        } else {
+            config["no_rope_layer_interval"] = json!(0);
+            write_config(root.path(), &config);
+            reject(root.path(), "no_rope_layer_interval=0");
+        }
+    }
+}
+
+#[test]
+fn starcoder2_matches_plain_gelu_affine_layer_norm_and_windowed_decode() {
+    for bias in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = oracle::starcoder2(bias);
+        let mut config = config();
+        config["model_type"] = json!("starcoder2");
+        config["architectures"] = json!(["Starcoder2ForCausalLM"]);
+        config["hidden_size"] = json!(fixture.hidden);
+        config["intermediate_size"] = json!(2 * fixture.hidden);
+        config["use_bias"] = json!(bias);
+        config["hidden_act"] = json!("gelu_pytorch_tanh");
+        config["norm_epsilon"] = json!(1e-5);
+        config["norm_type"] = json!("layer_norm");
+        config["mlp_type"] = json!("default");
+        config["sliding_window"] = json!(fixture.attention_window);
+        for field in ["rms_norm_eps", "tie_word_embeddings"] {
+            config.as_object_mut().unwrap().remove(field);
+        }
+        let mut tensors = hf_tensors(&fixture, false, "F32");
+        for tensor in &mut tensors {
+            tensor.name = tensor
+                .name
+                .replace(".mlp.up_proj.", ".mlp.c_fc.")
+                .replace(".mlp.down_proj.", ".mlp.c_proj.");
+        }
+        let windows = write_checkpoint(root.path(), &config, &tensors, bias);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(
+            &imported,
+            &tensors,
+            &windows,
+            &admission,
+            if bias { 2 } else { 1 },
+            true,
+        );
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        if bias {
+            config["norm_type"] = json!("rms_norm");
+            write_config(root.path(), &config);
+            reject(root.path(), "use the original affine layer_norm");
+        }
+    }
+}
+
+#[test]
+fn phi_preserves_parallel_residual_partial_rope_and_logits_bias() {
+    for tied in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = oracle::phi(tied);
+        let mut config = config();
+        config["model_type"] = json!("phi");
+        config["architectures"] = json!(["PhiForCausalLM"]);
+        config["hidden_size"] = json!(fixture.hidden);
+        config["intermediate_size"] = json!(2 * fixture.hidden);
+        config["hidden_act"] = json!("gelu_new");
+        config["layer_norm_eps"] = json!(1e-5);
+        config["partial_rotary_factor"] = json!(0.55);
+        config["embd_pdrop"] = json!(0.0);
+        config["resid_pdrop"] = json!(0.1);
+        config["tie_word_embeddings"] = json!(tied);
+        config.as_object_mut().unwrap().remove("rms_norm_eps");
+        let mut tensors = hf_tensors(&fixture, false, "F32");
+        for tensor in &mut tensors {
+            tensor.name = tensor
+                .name
+                .replace(".mlp.up_proj.", ".mlp.fc1.")
+                .replace(".mlp.down_proj.", ".mlp.fc2.")
+                .replace(".self_attn.o_proj.", ".self_attn.dense.")
+                .replace("model.norm.", "model.final_layernorm.");
+        }
+        let windows = write_checkpoint(root.path(), &config, &tensors, tied);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(
+            &imported,
+            &tensors,
+            &windows,
+            &admission,
+            if tied { 2 } else { 1 },
+            tied,
+        );
+        assert_eq!(imported.weights.named_initializer(HEAD_KEY).is_none(), tied);
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        config["qk_layernorm"] = json!(true);
+        write_config(root.path(), &config);
+        reject(root.path(), "shared Q/K norm weights");
+    }
+}
+
+#[test]
+fn gemma_keeps_original_rms_scales_and_rounds_the_embedding_gain_in_graph() {
+    for (dtype, name, tied) in [("F32", "float32", false), ("BF16", "bfloat16", true)] {
+        let root = tempfile::tempdir().unwrap();
+        let mut fixture = fixture();
+        fixture.rotary_split_half = true;
+        fixture.gelu_tanh = true;
+        fixture.embedding_gain = (fixture.hidden as f64).sqrt() as f32;
+        for (key, values) in &mut fixture.weights {
+            if key.contains("norm") {
+                for (i, value) in values.iter_mut().enumerate() {
+                    *value = i as f32 * 0.06 - 0.21;
+                }
+            }
+            if tied {
+                for value in values {
+                    *value = half::bf16::from_f32(*value).to_f32();
+                }
+            }
+        }
+        if tied {
+            fixture.embedding_gain = half::bf16::from_f32(fixture.embedding_gain).to_f32();
+            fixture.wire.retain(|(key, ..)| key != "output.weight");
+            fixture.weights.remove("output.weight");
+        }
+        let tensors = hf_tensors(&fixture, false, dtype);
+        for (key, values) in &mut fixture.weights {
+            if key.contains("norm") {
+                for value in values {
+                    *value += 1.;
+                }
+            }
+        }
+        let mut config = config();
+        config["model_type"] = json!("gemma");
+        config["architectures"] = json!(["GemmaForCausalLM"]);
+        config["head_dim"] = json!(HEAD);
+        config["hidden_act"] = json!(if tied { "gelu" } else { "gelu_pytorch_tanh" });
+        config["hidden_activation"] = Value::Null;
+        config["torch_dtype"] = json!(name);
+        if tied {
+            config
+                .as_object_mut()
+                .unwrap()
+                .remove("tie_word_embeddings");
+        }
+        let windows = write_checkpoint(root.path(), &config, &tensors, tied);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(
+            &imported,
+            &tensors,
+            &windows,
+            &admission,
+            if tied { 2 } else { 1 },
+            tied,
+        );
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        assert_eq!(
+            graph
+                .nodes()
+                .iter()
+                .filter(|(_, node)| {
+                    node.op_type == "Cast"
+                        && node.attr("to").and_then(Attribute::as_int)
+                            == Some(i64::from(DataType::BFloat16.to_onnx()))
+                })
+                .count(),
+            usize::from(tied),
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        config["use_bidirectional_attention"] = json!(true);
+        write_config(root.path(), &config);
+        reject(
+            root.path(),
+            "incompatible with GemmaForCausalLM causal export",
+        );
+    }
+}
+
+#[test]
+fn gemma2_matches_sandwich_norm_alternating_windows_and_independent_caps() {
+    for explicit in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut fixture = oracle::gemma2(explicit);
+        let tensors = hf_tensors_with_keys(&fixture, false, "F32", gemma_sandwich_key);
+        for (key, values) in &mut fixture.weights {
+            if key.contains("norm") {
+                for value in values {
+                    *value += 1.;
+                }
+            }
+        }
+        let mut config = config();
+        config["model_type"] = json!("gemma2");
+        config["architectures"] = json!(["Gemma2ForCausalLM"]);
+        config["hidden_act"] = json!("gelu_pytorch_tanh");
+        config["head_dim"] = json!(HEAD);
+        config["sliding_window"] = json!(2);
+        config["cache_implementation"] = json!("hybrid");
+        config["query_pre_attn_scalar"] = json!(25.);
+        config["attn_logit_softcapping"] = json!(fixture.attention_softcap);
+        config["final_logit_softcapping"] = json!(fixture.final_softcap);
+        if explicit {
+            config.as_object_mut().unwrap().remove("hidden_act");
+            config["hidden_activation"] = json!("gelu_pytorch_tanh");
+            config["layer_types"] = json!(["full_attention", "sliding_attention"]);
+        }
+        let windows = write_checkpoint(root.path(), &config, &tensors, explicit);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(
+            &imported,
+            &tensors,
+            &windows,
+            &admission,
+            if explicit { 2 } else { 1 },
+            false,
+        );
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        if explicit {
+            config["final_logit_softcapping"] = json!(0);
+            write_config(root.path(), &config);
+            reject(root.path(), "finite and positive, or null");
+        }
+    }
+}
+
+fn gemma_sandwich_key(key: &str) -> String {
+    let name = hf_key(key);
+    if key.ends_with(".ffn_norm.weight") {
+        name.replace(".post_attention_layernorm.", ".pre_feedforward_layernorm.")
+    } else {
+        name
+    }
+}
+
+#[test]
+fn gemma3_text_preserves_independent_global_and_local_rope_and_original_qk_scales() {
+    for nested in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut fixture = oracle::gemma3(nested);
+        let tensors = hf_tensors_with_keys(&fixture, false, "F32", gemma_sandwich_key);
+        for (key, values) in &mut fixture.weights {
+            if key.contains("norm") {
+                for value in values {
+                    *value += 1.;
+                }
+            }
+        }
+        let mut config = config();
+        config["model_type"] = json!("gemma3_text");
+        config["architectures"] = json!(["Gemma3ForCausalLM"]);
+        config["hidden_act"] = json!("gelu_pytorch_tanh");
+        config["head_dim"] = json!(HEAD);
+        config["sliding_window"] = json!(2);
+        config["cache_implementation"] = json!("hybrid");
+        config["query_pre_attn_scalar"] = json!(25.);
+        config.as_object_mut().unwrap().remove("rope_theta");
+        if nested {
+            config["layer_types"] = json!(["sliding_attention", "full_attention"]);
+            config["rope_parameters"] = json!({
+                "full_attention": {"rope_type": "linear", "factor": 2., "rope_theta": 1000000.},
+                "sliding_attention": {"rope_type": "linear", "factor": 3., "rope_theta": 10000.},
+            });
+        } else {
+            config["rope_scaling"] = json!({"rope_type": "linear", "factor": 2.});
+            config["rope_local_base_freq"] = json!(10000.);
+            config["sliding_window_pattern"] = json!(2);
+        }
+        let windows = write_checkpoint(root.path(), &config, &tensors, nested);
+        let admission = Arc::new(Admission::default());
+        let imported = import(root.path(), admission.clone());
+        assert_original(
+            &imported,
+            &tensors,
+            &windows,
+            &admission,
+            if nested { 2 } else { 1 },
+            false,
+        );
+        let graph = imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        for optimization in ["none", "all"] {
+            check_trace(
+                graph.clone(),
+                imported.weights.clone(),
+                optimization,
+                &fixture,
+                false,
+            );
+        }
+        if nested {
+            config["rope_parameters"]["sliding_attention"]["factor"] = json!(0);
+            write_config(root.path(), &config);
+            reject(root.path(), "sliding_attention.factor=0");
+        }
+    }
+}
+
+#[test]
+fn rejects_unsupported_configuration_and_original_tensor_contracts() {
+    let root = tempfile::tempdir().unwrap();
+    let tensors = hf_tensors(&fixture(), true, "F32");
+    write_checkpoint(root.path(), &config(), &tensors, false);
+    for (field, value) in [
+        ("model_type", json!("custom")),
+        ("architectures", json!(["CustomCausalLM"])),
+        ("auto_map", json!({"AutoModel": "custom.Code"})),
+        ("num_key_value_heads", json!(3)),
+        ("head_dim", json!(3)),
+        ("hidden_act", json!("gelu")),
+        ("rms_norm_eps", json!(0)),
+        ("attention_bias", json!(true)),
+        ("mlp_bias", json!(true)),
+        ("rope_scaling", json!({"rope_type": "llama3"})),
+        (
+            "rope_parameters",
+            json!({"rope_type": "linear", "rope_theta": 10000.}),
+        ),
+        ("torch_dtype", json!("float8")),
+        ("dtype", json!("float16")),
+        ("quantization_config", json!({"quant_method": "awq"})),
+    ] {
+        let mut changed = config();
+        changed[field] = value;
+        write_config(root.path(), &changed);
+        reject(root.path(), field);
+    }
+    let mut undeclared = config();
+    undeclared.as_object_mut().unwrap().remove("torch_dtype");
+    write_config(root.path(), &undeclared);
+    reject(root.path(), "explicitly declared float32");
+    let mut tied = config();
+    tied["tie_word_embeddings"] = json!(true);
+    write_config(root.path(), &tied);
+    reject(root.path(), "explicit lm_head.weight differs");
+    write_config(root.path(), &config());
+    for (key, expected) in [(HEAD_KEY, "requires an independent lm_head.weight"), (Q, Q)] {
+        let missing: Vec<_> = tensors.iter().filter(|t| t.name != key).collect();
+        write_shard(&root.path().join(SINGLE), &missing);
+        reject(root.path(), expected);
+    }
+    for (key, shape) in [
+        (K, vec![HIDDEN, HEAD]),
+        (V, vec![HIDDEN, HEAD]),
+        (
+            "model.layers.0.mlp.down_proj.weight",
+            vec![2 * HIDDEN, HIDDEN],
+        ),
+    ] {
+        let mut transposed = tensors.clone();
+        transposed.iter_mut().find(|t| t.name == key).unwrap().shape = shape;
+        write_shard(
+            &root.path().join(SINGLE),
+            &transposed.iter().collect::<Vec<_>>(),
+        );
+        reject(root.path(), &format!("tensor {key:?} has"));
+    }
+    let mut wrong_layers = config();
+    wrong_layers["num_hidden_layers"] = json!(1);
+    write_checkpoint(root.path(), &wrong_layers, &tensors, false);
+    reject(
+        root.path(),
+        "unexpected checkpoint tensor \"model.layers.1.",
+    );
+}
+
+#[test]
+fn rejects_missing_duplicate_mismatched_and_unconfined_shards() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let params = hf_tensors(&fixture(), true, "F32");
+    write_checkpoint(root, &config(), &params, true);
+    let path = root.join(INDEX);
+    let original = fs::read(&path).unwrap();
+    let map: Value = serde_json::from_slice(&original).unwrap();
+    let mut bad = map.clone();
+    let previous = bad["weight_map"][K].as_str().unwrap();
+    bad["weight_map"][K] = json!(if previous == SHARD_A {
+        SHARD_B
+    } else {
+        SHARD_A
+    });
+    fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    reject(root, "but the index declares");
+    bad = map.clone();
+    bad["weight_map"]["extra.weight"] = json!(SHARD_A);
+    fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    reject(root, "that tensor is missing");
+    bad = map.clone();
+    bad["weight_map"][K] = json!("../escape.safetensors");
+    fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    reject(root, "confined");
+    fs::write(
+        &path,
+        format!(r#"{{"weight_map":{{"{K}":"{SHARD_A}","{K}":"{SHARD_B}"}}}}"#),
+    )
+    .unwrap();
+    reject(root, "duplicate weight_map key");
+    fs::write(&path, original).unwrap();
+    fs::remove_file(root.join(SHARD_B)).unwrap();
+    reject(root, SHARD_B);
+    write_shard(&root.join(SHARD_B), &[&params[0]]);
+    reject(root, "is duplicated in shard");
+    write_shard(&root.join(SINGLE), &params.iter().collect::<Vec<_>>());
+    reject(root, "exactly one of");
+}

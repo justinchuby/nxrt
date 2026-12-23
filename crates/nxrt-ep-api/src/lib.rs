@@ -1,9 +1,8 @@
 //! # `nxrt-ep-api`
 //!
-//! The Execution Provider (EP) interface for the ORT 2.0 runtime
-//! (see `docs/architecture/ORT2.md` §4). Every backend — CPU, CUDA, MLX, or a legacy ORT
-//! plugin loaded via `dlopen` — implements the same [`ExecutionProvider`]
-//! trait; only the loading mechanism differs.
+//! The Execution Provider (EP) interface for the ORT 2.0 runtime. Every
+//! backend — CPU, CUDA, MLX, or a legacy ORT plugin loaded via `dlopen` —
+//! implements the same [`ExecutionProvider`] trait; only the loading mechanism differs.
 //!
 //! Traits and types share the [`nxrt_ir`] contract across concrete
 //! backends. The native ORT plugin bridge implements graph claim/compile,
@@ -13,7 +12,7 @@
 //! * [`provider`] — [`ExecutionProvider`], [`EpConfig`], device buffers/fences.
 //! * [`kernel`] — [`Kernel`] trait, [`KernelMatch`], [`Cost`].
 //! * [`registry`] — [`OpRegistry`], [`OpKey`], [`KernelFactory`], [`EpRegistry`].
-//! * [`epcontext`] — [`EpContext`] runtime form + `source`-keyed [`EpContextRegistry`] (§55).
+//! * [`epcontext`] — [`EpContext`] runtime form + `source`-keyed [`EpContextRegistry`].
 //! * [`tensor`] — [`TensorView`] / [`TensorMut`] zero-copy device views.
 //! * [`weight`] — capability-negotiated lazy [`WeightHandle`] delivery.
 //! * [`abi`] — native Host for ORT plugin graph/compile/compute and configuration APIs.
@@ -66,6 +65,7 @@ pub mod reverse_sequence;
 pub mod rnn;
 pub mod routed_execution;
 pub mod routed_experts;
+pub mod shape_operands;
 pub mod shared_weights;
 pub mod slice;
 pub mod sources;
@@ -114,13 +114,15 @@ pub use kernel::{
 };
 pub use provider::{
     ArgmaxTieBreak, BoundBufferOwnership, BufferRetirement, CaptureRegionShapeStatus, DeviceBuffer,
-    DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken, DeviceValidationCompletion,
-    DeviceValidationOwner, DeviceValidationRegistration, DeviceValidationToken, EpConfig, EpId,
-    ExecutionProvider, ExternalDeviceAllocation, Fence, GraphKernelClaims, GraphKernelCompiler,
-    GraphKernelRequest, GraphKernelScope, HostPayloadFunding, HostToDeviceCopier,
-    HostWorkspaceExecutionProof, NestedGraphPolicy, RawDeviceAllocationSiteStats,
-    SealedDeviceAllocation, StableInputBacking, StructuralCaptureDecline, SynchronousHostWorkspace,
-    TensorBodyOutputStorage, TensorBodyRequest, WorkspaceAllocation, WorkspaceUpgradeAttempts,
+    DeviceGraphExecutable, DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken,
+    DeviceValidationCompletion, DeviceValidationOwner, DeviceValidationRegistration,
+    DeviceValidationToken, EpConfig, EpId, ExecutionProvider, ExternalDeviceAllocation, Fence,
+    GraphKernelClaims, GraphKernelCompiler, GraphKernelRequest, GraphKernelScope,
+    GraphPreparationScope, HostPayloadFunding, HostRegionCompiler, HostRegionSearch,
+    HostRootBuildResult, HostToDeviceCopier, HostWorkspaceExecutionProof, NestedGraphPolicy,
+    RawDeviceAllocationSiteStats, SealedDeviceAllocation, SourceRegionClaim, StableInputBacking,
+    StructuralCaptureDecline, SynchronousHostWorkspace, TensorBodyOutputStorage, TensorBodyRequest,
+    WorkspaceAllocation, WorkspaceUpgradeAttempts,
 };
 pub use shared_weights::{
     EpArtifactNamespace, SharedEpContextArtifact, SharedEpWeightArtifact, SharedWeightGroup,
@@ -162,7 +164,7 @@ mod error {
     pub type Result<T> = std::result::Result<T, EpError>;
 
     /// Errors produced by execution providers and kernels (subset of the
-    /// runtime top-level `Error`, `docs/architecture/ORT2.md` §22).
+    /// runtime top-level `Error`).
     #[derive(Debug, thiserror::Error)]
     pub enum EpError {
         #[error("no EP handler for {domain}::{op_type} at opset {opset} on any available device")]
@@ -174,6 +176,10 @@ mod error {
 
         #[error("kernel execution failed: {0}")]
         KernelFailed(String),
+
+        /// The source or discovered claim did not meet strict Device admission, before Compile.
+        #[error("{0}")]
+        DeviceClaimDeclined(String),
 
         /// Raw plugin Compute status, without inferring capacity or replay safety.
         #[error(

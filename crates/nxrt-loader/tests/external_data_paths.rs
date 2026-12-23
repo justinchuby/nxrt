@@ -1,4 +1,4 @@
-//! External initializer path-safety and mmap tests (§19.2).
+//! External initializer path-safety and mmap tests.
 
 use std::path::Path;
 

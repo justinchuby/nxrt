@@ -1,5 +1,5 @@
 //! Constant folding: replace a node whose inputs are *all* constant
-//! (initializers) with a precomputed initializer (see `docs/architecture/ORT2.md` §18.1).
+//! (initializers) with a precomputed initializer.
 //!
 //! ## Boundary (deliberately conservative)
 //!
@@ -91,6 +91,33 @@ const MAX_WEIGHT_FOLD_ELEMS: usize = 1 << 30;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ConstantFolding;
 
+impl ConstantFolding {
+    /// Materialize only selected static `Shape` expressions. This lets a
+    /// region compiler establish a metadata operand without enabling other
+    /// constant folds or changing the authored graph.
+    pub fn fold_static_shapes(graph: &mut Graph, nodes: impl IntoIterator<Item = NodeId>) {
+        for id in nodes {
+            let Some(node) = graph.try_node(id) else {
+                continue;
+            };
+            if !node.is_default_domain() || node.op_type != "Shape" || node.has_runtime_artifact() {
+                continue;
+            }
+            let [Some(output)] = node.outputs() else {
+                continue;
+            };
+            let output = *output;
+            // A compiled region still needs a producing kernel at its boundary.
+            if graph.value(output).is_graph_output() || !graph.has_uses(output) {
+                continue;
+            }
+            if let Some(tensor) = fold_shape(graph, node) {
+                replace_with_initializer(graph, id, output, tensor);
+            }
+        }
+    }
+}
+
 impl OptimizationPass for ConstantFolding {
     fn name(&self) -> &str {
         "ConstantFolding"
@@ -148,18 +175,9 @@ impl OptimizationPass for ConstantFolding {
                     continue;
                 };
 
-                graph.remove_node(nid);
-                // The output survives because it is needed; retype it to the
-                // folded tensor and back it with an inline initializer.
-                if graph.try_value(out).is_none() {
+                if !replace_with_initializer(graph, nid, out, tensor) {
                     continue;
                 }
-                let dims = tensor.dims.clone();
-                let dtype = tensor.dtype;
-                let mut v = graph.value_mut(out);
-                v.set_dtype(dtype);
-                v.set_shape(static_shape(dims));
-                graph.set_initializer(out, WeightRef::Inline(tensor.into()));
 
                 for consumer in dependents.remove(&out).unwrap_or_default() {
                     let Some(count) = unresolved.get_mut(&consumer) else {
@@ -181,6 +199,23 @@ impl OptimizationPass for ConstantFolding {
         fold_scatter_overwrites(graph);
         Ok(())
     }
+}
+
+fn replace_with_initializer(
+    graph: &mut Graph,
+    node: NodeId,
+    output: ValueId,
+    tensor: TensorData,
+) -> bool {
+    graph.remove_node(node);
+    if graph.try_value(output).is_none() {
+        return false;
+    }
+    let mut value = graph.value_mut(output);
+    value.set_dtype(tensor.dtype);
+    value.set_shape(static_shape(tensor.dims.iter().copied()));
+    graph.set_initializer(output, WeightRef::Inline(tensor.into()));
+    true
 }
 
 fn is_candidate(node: &nxrt_ir::Node) -> bool {
@@ -586,7 +621,7 @@ fn fold_shape(graph: &Graph, node: &nxrt_ir::Node) -> Option<TensorData> {
     let sliced = if start < end { &dims[start..end] } else { &[] };
     let mut data = Vec::with_capacity(sliced.len() * 8);
     for &d in sliced {
-        data.extend_from_slice(&(d as i64).to_le_bytes());
+        data.extend_from_slice(&i64::try_from(d).ok()?.to_le_bytes());
     }
     Some(TensorData::from_raw(
         DataType::Int64,

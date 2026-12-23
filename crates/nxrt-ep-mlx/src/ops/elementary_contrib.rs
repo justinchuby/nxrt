@@ -1,4 +1,4 @@
-//! Exact eager elementary com.microsoft v1 operators; see docs/ELEMENTARY_CONTRIB.md.
+//! Exact eager elementary com.microsoft v1 operators.
 
 use half::{bf16, f16};
 
@@ -335,10 +335,8 @@ pub fn register(registry: &mut OpRegistry) {
         registry.register_eager(
             OpRegistration {
                 semantic_state: crate::registry::SemanticState::Stateless,
-                domain: "com.microsoft",
+                domain: crate::registry::OpDomain::Exact("com.microsoft", 1),
                 op_type,
-                min_opset: 1,
-                max_opset: 1,
                 handler: execute,
                 claim,
             },

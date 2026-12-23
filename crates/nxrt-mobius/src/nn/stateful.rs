@@ -2,9 +2,11 @@
 use super::{compute_dtype, invalid, read_parameter};
 use crate::{
     Result,
-    builder::{Input, Module, OpBuilder, Parameter, Value},
+    builder::{GraphBuilder, Module, OpBuilder, Parameter, Value},
+    state::{ConvHistory, ConvHistorySpec, StateNames, emit_causal_conv, history_width},
 };
-use nxrt_ir::{Attribute, DataType};
+use nxrt_ir::{DataType, Dim};
+use std::num::NonZeroUsize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShortConvActivation {
     None,
@@ -19,7 +21,7 @@ pub struct CausalDepthwiseConv {
     bias: Option<Parameter>,
     channels: usize,
     kernel: usize,
-    dilation: i64,
+    dilation: NonZeroUsize,
     history: usize,
     dtype: DataType,
     activation: ShortConvActivation,
@@ -50,11 +52,9 @@ impl CausalDepthwiseConv {
                 ));
             }
         };
-        let dilation = i64::try_from(dilation)
-            .ok()
-            .filter(|n| *n > 0)
-            .ok_or_else(|| invalid("short-convolution dilation must be positive and fit INT64"))?;
-        let history=(kernel-1).checked_mul(usize::try_from(dilation).map_err(|_|invalid("dilation exceeds host indices"))?).filter(|n|i64::try_from(*n).is_ok_and(|n|n<i64::MAX)).ok_or_else(||invalid("short-convolution history (K-1)*dilation exceeds INT64; reduce its actual geometry"))?;
+        let history = history_width(kernel, dilation)?;
+        let dilation = NonZeroUsize::new(dilation)
+            .ok_or_else(|| invalid("short-convolution dilation must be positive"))?;
         if i64::try_from(channels).is_err() || i64::try_from(kernel).is_err() {
             return Err(invalid("short-convolution dimensions exceed INT64"));
         }
@@ -81,23 +81,84 @@ impl CausalDepthwiseConv {
     pub fn history_width(&self) -> usize {
         self.history
     }
-}
-impl Module for CausalDepthwiseConv {
-    type Inputs = ShortConvInputs;
-    type Outputs = ShortConvOutputs;
-    fn forward(&self, op: &mut OpBuilder<'_>, input: ShortConvInputs) -> Result<ShortConvOutputs> {
-        // Validate all origins and explicit activation/state precision before
-        // realizing any parameter or creating a reshape operation.
-        for value in std::iter::once(&input.input).chain(input.past.as_ref()) {
-            if let Some(ty) = op.type_info(value)?
-                && ty.dtype != self.dtype
-            {
-                return Err(invalid(format!(
-                    "short-convolution input/history needs explicit {:?} dtype, got {:?}; cast deliberately before calling the module",
-                    self.dtype, ty.dtype
-                )));
-            }
+
+    pub fn history_input(
+        &self,
+        graph: &mut GraphBuilder,
+        names: StateNames<'_>,
+        batch: Dim,
+    ) -> Result<ConvHistory> {
+        self.declare_history(graph, names, batch, None)
+    }
+
+    pub(crate) fn declare_history(
+        &self,
+        graph: &mut GraphBuilder,
+        names: StateNames<'_>,
+        batch: Dim,
+        layer: Option<usize>,
+    ) -> Result<ConvHistory> {
+        graph.declare_conv_history(names, self.history_spec(batch)?, layer)
+    }
+
+    pub(crate) fn history_spec(&self, batch: Dim) -> Result<ConvHistorySpec> {
+        Ok(ConvHistorySpec {
+            batch,
+            channels: NonZeroUsize::new(self.channels)
+                .ok_or_else(|| invalid("short-convolution channel count must be positive"))?,
+            kernel: NonZeroUsize::new(self.kernel)
+                .ok_or_else(|| invalid("short-convolution kernel must be positive"))?,
+            dilation: self.dilation,
+            dtype: self.dtype,
+        })
+    }
+
+    pub fn forward_with_history(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: &Value,
+        history: &ConvHistory,
+    ) -> Result<(Value, ConvHistory)> {
+        self.forward_with_prefix_history(op, input, history, None)
+    }
+
+    pub(crate) fn forward_with_prefix_history(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: &Value,
+        history: &ConvHistory,
+        prefix_history_indices: Option<&Value>,
+    ) -> Result<(Value, ConvHistory)> {
+        self.check_dtype(op, input)?;
+        self.check_history(op, history)?;
+        let (weight, bias) = self.parameters(op)?;
+        op.causal_conv_with_prefix(
+            input,
+            history,
+            &weight,
+            bias.as_ref(),
+            self.activation,
+            prefix_history_indices,
+        )
+    }
+
+    pub(crate) fn check_history(&self, op: &OpBuilder<'_>, history: &ConvHistory) -> Result<()> {
+        history.check_consumer(op, self.channels, self.kernel, self.dilation, self.dtype)
+    }
+
+    fn check_dtype(&self, op: &OpBuilder<'_>, value: &Value) -> Result<()> {
+        if let Some(ty) = op.type_info(value)?
+            && ty.dtype != self.dtype
+        {
+            return Err(invalid(format!(
+                "short-convolution input/history needs explicit {:?} dtype, got {:?}; cast deliberately before calling the module",
+                self.dtype, ty.dtype
+            )));
         }
+        Ok(())
+    }
+
+    fn parameters(&self, op: &mut OpBuilder<'_>) -> Result<(Value, Option<Value>)> {
         let mut weight = read_parameter(op, &self.weight, self.dtype)?;
         if self.weight.binding().logical_shape.len() == 2 {
             weight = op.reshape_to(&weight, &[self.channels as i64, 1, self.kernel as i64])?;
@@ -107,29 +168,26 @@ impl Module for CausalDepthwiseConv {
             .as_ref()
             .map(|p| read_parameter(op, p, self.dtype))
             .transpose()?;
-        let result = op.onnx_multi(
-            "CausalConvWithState",
-            2,
-            &[
-                Input::Value(&input.input),
-                Input::Value(&weight),
-                bias.as_ref().map_or(Input::Missing, Input::Value),
-                input.past.as_ref().map_or(Input::Missing, Input::Value),
-            ],
-            &[
-                ("dilation", Attribute::Int(self.dilation)),
-                (
-                    "activation",
-                    Attribute::String(match self.activation {
-                        ShortConvActivation::None => b"none".to_vec(),
-                        ShortConvActivation::Silu => b"silu".to_vec(),
-                    }),
-                ),
-            ],
+        Ok((weight, bias))
+    }
+}
+impl Module for CausalDepthwiseConv {
+    type Inputs = ShortConvInputs;
+    type Outputs = ShortConvOutputs;
+    fn forward(&self, op: &mut OpBuilder<'_>, input: ShortConvInputs) -> Result<ShortConvOutputs> {
+        for value in std::iter::once(&input.input).chain(input.past.as_ref()) {
+            self.check_dtype(op, value)?;
+        }
+        let (weight, bias) = self.parameters(op)?;
+        let (output, present) = emit_causal_conv(
+            op,
+            &input.input,
+            &weight,
+            bias.as_ref(),
+            input.past.as_ref(),
+            self.dilation.get() as i64,
+            self.activation,
         )?;
-        let [output, present]: [Value; 2] = result.try_into().map_err(|_| {
-            invalid("canonical CausalConvWithState must return output and present history")
-        })?;
         Ok(ShortConvOutputs { output, present })
     }
 }

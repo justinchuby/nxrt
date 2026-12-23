@@ -2260,6 +2260,11 @@ fn shared_provider_graphs_are_owner_scoped_repeatable_and_logical_shape_safe() {
         DeviceGraphCaptureResult::Captured(_)
     ));
     let first_token = first.cap().device_graph_token.unwrap();
+    let first_executable = first
+        .cap()
+        .device_graph_executable
+        .clone()
+        .expect("Native CUDA capture must publish a direct replay executable");
     assert!(matches!(
         second
             .try_capture_with_device_bindings(&[], &mut second_bindings)
@@ -2267,6 +2272,11 @@ fn shared_provider_graphs_are_owner_scoped_repeatable_and_logical_shape_safe() {
         DeviceGraphCaptureResult::Captured(_)
     ));
     let second_token = second.cap().device_graph_token.unwrap();
+    let second_executable = second
+        .cap()
+        .device_graph_executable
+        .clone()
+        .expect("independent capture must publish a direct replay executable");
     assert_ne!(first_token.owner(), second_token.owner());
 
     assert!(first.replay_device_graph(&mut first_bindings).unwrap());
@@ -2294,6 +2304,8 @@ fn shared_provider_graphs_are_owner_scoped_repeatable_and_logical_shape_safe() {
         DeviceGraphCaptureResult::Captured(_)
     ));
     let recaptured = first.cap().device_graph_token.unwrap();
+    assert!(!first_executable.is_live());
+    assert!(second_executable.is_live());
     assert_eq!(recaptured.owner(), first_token.owner());
     assert!(
         recaptured.generation() > first_token.generation(),

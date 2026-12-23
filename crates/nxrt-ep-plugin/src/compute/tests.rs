@@ -143,6 +143,13 @@ fn aggregate_recording_refuses_mixed_or_ordinary_compute_entries() {
     };
     let mut compiled = ExportedComputeInfo::new(vec![entry(Box::new(Recordable))], None);
     assert!(compiled.configure_device_recording(false).is_err());
+    compiled.set_host_accessible(true);
+    assert!(compiled.configure_device_recording(true).is_err());
+    compiled.set_host_accessible(false);
+    compiled.entries[0].absent_output_slots.insert(0);
+    let error = compiled.configure_device_recording(true).unwrap_err();
+    assert!(error.contains("entry 0 cannot participate"), "{error}");
+    compiled.entries[0].absent_output_slots.clear();
     compiled.entries.push(entry(Box::new(DeviceKernelSizedMock {
         prepares: Arc::new(AtomicUsize::new(0)),
         materializes: Arc::new(AtomicUsize::new(0)),
@@ -341,6 +348,7 @@ fn retained_context_preserves_query_geometry_without_reusing_carry_sinks() {
                 vec![DataType::Float32, DataType::Float16, DataType::Float16],
             ),
             entry(2, vec![DataType::Float32]),
+            entry(1, vec![DataType::Float32]),
         ],
         None,
     );
@@ -355,6 +363,7 @@ fn retained_context_preserves_query_geometry_without_reusing_carry_sinks() {
                 NodeInputSource::Ort(4),
             ],
             vec![NodeInputSource::Buffer(2), NodeInputSource::Weight(0)],
+            vec![NodeInputSource::Ort(5)],
         ],
         output_sinks: vec![
             vec![
@@ -363,6 +372,7 @@ fn retained_context_preserves_query_geometry_without_reusing_carry_sinks() {
                 NodeOutputSink::Ort(2),
             ],
             vec![NodeOutputSink::Ort(0)],
+            vec![NodeOutputSink::Ort(3)],
         ],
         num_intermediate_buffers: 3,
     };
@@ -389,6 +399,30 @@ fn retained_context_preserves_query_geometry_without_reusing_carry_sinks() {
         compiled.replay_boundary_source_for_weighted_result(1, &[mask, query, context]),
         Some(context)
     );
+    assert_eq!(
+        compiled.replay_terminal_weighted_result(1, &[mask, query, context]),
+        Some((context, 0))
+    );
+    for bad_route in [
+        {
+            let mut bad = routing.clone();
+            bad.input_sources[2][0] = NodeInputSource::OrtOutput(0);
+            bad
+        },
+        {
+            let mut bad = routing.clone();
+            bad.output_sinks[0][1] = NodeOutputSink::Ort(0);
+            bad
+        },
+    ] {
+        compiled.set_routing(bad_route);
+        assert!(
+            compiled
+                .replay_terminal_weighted_result(1, &[mask, query, context])
+                .is_none()
+        );
+    }
+    compiled.set_routing(routing.clone());
     assert!(
         compiled
             .replay_boundary_source_for_weighted_result(1, &[mask, query])
@@ -437,6 +471,11 @@ fn retained_context_preserves_query_geometry_without_reusing_carry_sinks() {
     assert!(
         compiled
             .replay_boundary_source_for_weighted_result(1, &[mask, query, context])
+            .is_none()
+    );
+    assert!(
+        compiled
+            .replay_terminal_weighted_result(1, &[mask, query, context])
             .is_none()
     );
 }
@@ -602,6 +641,95 @@ fn retained_scratch_geometry_needs_certified_source_and_owned_weight() {
         NodeInputSource::Weight(0),
     ));
     assert_eq!(compiled.replay_scratch_from_prior(0, &[prior], None), None);
+}
+
+#[test]
+fn retained_observable_result_requires_unique_sink_and_later_device_reader() {
+    use nxrt_ep_api::device_recording::ReplayScratchSpec;
+    let entry = || CompiledKernelEntry {
+        kernel: Box::new(DeviceKernelSizedMock {
+            prepares: Arc::new(AtomicUsize::new(0)),
+            materializes: Arc::new(AtomicUsize::new(0)),
+        }),
+        num_inputs: 2,
+        num_outputs: 1,
+        output_dtypes: vec![DataType::Float32],
+        absent_output_slots: Default::default(),
+        shape_inference: ShapeInference::StaticOutputs(vec![vec![1, 2, 64]]),
+        input_slots: Vec::new(),
+    };
+    let mut compiled = ExportedComputeInfo::new(vec![entry(), entry(), entry()], None);
+    let route = SubgraphRouting {
+        input_sources: vec![
+            vec![NodeInputSource::Ort(0), NodeInputSource::Weight(0)],
+            vec![NodeInputSource::Buffer(0), NodeInputSource::Weight(1)],
+            vec![NodeInputSource::OrtOutput(2), NodeInputSource::Weight(2)],
+        ],
+        output_sinks: vec![
+            vec![NodeOutputSink::Buffer(0)],
+            vec![NodeOutputSink::Ort(2)],
+            vec![NodeOutputSink::Ort(0)],
+        ],
+        num_intermediate_buffers: 1,
+    };
+    let prior = ReplayScratchSpec {
+        slot: 0,
+        source_input: 0,
+        onnx_dtype: DataType::Float32.to_onnx(),
+        trailing_width: 64,
+    };
+    compiled.set_routing(route.clone());
+    assert_eq!(
+        compiled.replay_observable_result_from_prior(1, &[prior]),
+        Some(2)
+    );
+    assert!(
+        compiled
+            .replay_scratch_from_prior(1, &[prior], None)
+            .is_none()
+    );
+    for wrong in [
+        ReplayScratchSpec { slot: 1, ..prior },
+        ReplayScratchSpec {
+            trailing_width: 0,
+            ..prior
+        },
+        ReplayScratchSpec {
+            onnx_dtype: DataType::Bool.to_onnx(),
+            ..prior
+        },
+    ] {
+        assert!(
+            compiled
+                .replay_observable_result_from_prior(1, &[wrong])
+                .is_none()
+        );
+    }
+
+    for (entry, operand, input) in [
+        (0, 0, NodeInputSource::OrtOutput(2)),
+        (1, 0, NodeInputSource::OrtOutput(2)),
+        (1, 1, NodeInputSource::Ort(1)),
+        (2, 0, NodeInputSource::OrtOutput(0)),
+        (2, 0, NodeInputSource::Buffer(0)),
+    ] {
+        let mut bad = route.clone();
+        bad.input_sources[entry][operand] = input;
+        compiled.set_routing(bad);
+        assert!(
+            compiled
+                .replay_observable_result_from_prior(1, &[prior])
+                .is_none()
+        );
+    }
+    let mut duplicate = route;
+    duplicate.output_sinks[2][0] = NodeOutputSink::Ort(2);
+    compiled.set_routing(duplicate);
+    assert!(
+        compiled
+            .replay_observable_result_from_prior(1, &[prior])
+            .is_none()
+    );
 }
 
 #[test]
@@ -2651,24 +2779,24 @@ fn squeeze_removes_ones() {
 fn immutable_axes_specialize_planning_without_mutating_schema_attributes() {
     use nxrt_ir::{Graph, TensorData, WeightRef, static_shape};
     let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
     let data = graph.create_value(DataType::Float32, static_shape([2]));
     let axes = graph.create_named_value("axes", DataType::Int64, static_shape([1]));
     let output = graph.create_value(DataType::Float32, static_shape([1, 2]));
-    let mut node = Node::new(
+    let node = Node::new(
         NodeId(0),
         "Unsqueeze",
         vec![Some(data), Some(axes)],
         vec![output],
     );
-    node.version = Some(13);
     let shapes = [vec![Some(2)], vec![Some(1)]];
     let dynamic = ShapeInference::for_graph_node(&node, &graph, None, &shapes, 1);
     assert!(matches!(
         dynamic,
         ShapeInference::NativeRegistry {
             shape_operands: &[1],
-            ..
-        }
+            node: planned,
+        } if planned.local_opset() == Some(29)
     ));
     graph.set_initializer(
         axes,
@@ -2678,9 +2806,16 @@ fn immutable_axes_specialize_planning_without_mutating_schema_attributes() {
     );
     let planned = ShapeInference::for_graph_node(&node, &graph, None, &shapes, 1);
     assert!(matches!(planned, ShapeInference::Unsqueeze { axes } if axes == vec![0]));
+    let mut legacy = Node::new(NodeId(0), "Unsqueeze", vec![Some(data)], vec![output]);
+    legacy.version = Some(11);
+    legacy
+        .attributes
+        .insert("axes".into(), Attribute::Ints(vec![1]));
+    let planned = ShapeInference::for_graph_node(&legacy, &graph, None, &shapes[..1], 1);
+    assert!(matches!(planned, ShapeInference::Unsqueeze { axes } if axes == vec![1]));
     assert!(
-        node.attributes.is_empty(),
-        "shape facts must not pollute structural matching"
+        node.attributes.is_empty() && node.local_opset().is_none(),
+        "resolving graph facts must not mutate the source node"
     );
     // An initializer exposed as an input can be overridden at runtime.
     graph.add_input(axes);

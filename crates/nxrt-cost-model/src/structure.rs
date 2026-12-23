@@ -123,7 +123,7 @@ pub enum WorkloadClass {
 /// dynamic batch dimension the EP could not resolve at match time). An unknown
 /// FLOP count must stay unknown so the model declines a compute-bound estimate
 /// rather than inventing one — the same discipline the rate side follows.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelStructure {
     /// Total memory traffic (bytes) read + written by the kernel. Derived from
     /// the real dtypes and shapes (sub-byte-aware), never assumed `elems * 4`.
@@ -256,7 +256,7 @@ mod opt_dtype_serde {
 
 /// An estimated cost: wall time plus the memory traffic it accounts for.
 ///
-/// This is the §6.3 `Cost { time, memory_bytes }`. It is produced *only* by
+/// This is the `Cost { time, memory_bytes }`. It is produced *only* by
 /// combining a [`KernelStructure`] with a device's rates, so it never contains
 /// a fabricated constant — if a rate is missing the model returns `None` and no
 /// `Cost` is produced at all.
@@ -293,6 +293,15 @@ pub struct Cost {
 }
 
 impl Cost {
+    /// Compose two sequential costs without turning a lower bound into a point estimate.
+    pub fn checked_add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            time: self.time.checked_add(other.time)?,
+            memory_bytes: self.memory_bytes.checked_add(other.memory_bytes)?,
+            is_lower_bound: self.is_lower_bound || other.is_lower_bound,
+        })
+    }
+
     /// The zero cost (a free op / same-device transfer). Exact, not a bound.
     pub fn zero() -> Self {
         Self {
