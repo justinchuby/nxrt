@@ -396,8 +396,12 @@ tag against both the declaration and the encoded executable body. The
 strict Device contract independently checks the canonical operation before
 Compile. The source plan retains the original node IDs and immutable weights.
 A missing matcher or a mismatched body cannot authorize a packed operation.
-Export, a different caller fallback or advanced execution resources keep
-the original exclusive path.
+An ordered candidate or a whole-graph assignment retains its original EP
+slot in the region plan. These candidates must claim the entire graph.
+A caller fallback distinct from the plugin's Host context also requires
+a complete program. It cannot authorize a compiler fork on the plugin's
+Host context. Export and advanced execution resources keep the original
+exclusive path.
 
 The built-in governed CUDA selector permits split discovery by default and
 uses the existing Device memory envelope as the maximum scratch allowance for
