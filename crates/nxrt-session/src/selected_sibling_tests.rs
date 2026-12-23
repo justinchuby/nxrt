@@ -83,7 +83,7 @@ fn cuda_verify_sibling_preserves_logical_narrow_attention() {
             )
             .unwrap()
         };
-        let primary = crate::session_plan::SessionPlan::direct(build(graph));
+        let mut primary = crate::session_plan::SessionPlan::direct(build(graph));
         let uses_storage_attention = |graph: &Graph| {
             graph.nodes().iter().any(|(_, node)| {
                 node.domain() == nxrt_ir::RUNTIME_DOMAIN
@@ -92,7 +92,7 @@ fn cuda_verify_sibling_preserves_logical_narrow_attention() {
         };
         assert!(uses_storage_attention(primary.graph()));
         let mut sibling =
-            session_build::build_verify_sibling(&primary, Default::default(), None).unwrap();
+            session_build::build_verify_sibling(&mut primary, Default::default(), None).unwrap();
         assert!(uses_storage_attention(sibling.graph()));
         let mut observed = build(observed);
         assert!(!uses_storage_attention(observed.graph()));

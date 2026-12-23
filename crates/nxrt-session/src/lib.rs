@@ -2757,17 +2757,8 @@ pub struct InferenceSession {
     /// shares `exec`'s `Arc<WeightStore>` and `Arc<dyn ExecutionProvider>`, so a
     /// decode step routed to it binds the identical persistent state buffers.
     decode_inline_exec: Option<sibling_storage::OwnedSibling>,
-    /// Verify-dedicated sibling executor for native MTP self-speculative decode
-    /// (built lazily by [`InferenceSession::enable_verify_sibling`]). Runs the
-    /// fixed M=k+1 verify forward with its OWN interior device-buffer arena so
-    /// the M=2 verify's JIT-sized interior scratch is never resized by the
-    /// interleaved M=1 base decode on `exec` (the shared-arena clobber that made
-    /// the verify capture decline). Shares `exec`'s `Arc<WeightStore>` and
-    /// `Arc<dyn ExecutionProvider>`, so a verify step routed here binds the
-    /// identical persistent external KV/recurrent-state buffers; it drives the
-    /// EP's [`DeviceGraphSlot::Verify`] slot, independent of `exec`'s `Primary`
-    /// M=1 decode graph. `None` (the default) for every non-MTP session, so an
-    /// ordinary session has no sibling heap backing or header grant.
+    /// Private verification context, allocated lazily. Direct captures
+    /// use the Verify slot. Routed recordings belong to execution lanes.
     verify_exec: Option<sibling_storage::OwnedSibling>,
     /// EPContext dump config parsed from the `ep.context_*` session options.
     /// Drives [`InferenceSession::export_ep_context`]; disabled by
@@ -3566,20 +3557,17 @@ impl InferenceSession {
             .unwrap_or(&[])
     }
 
-    /// Lazily build the verify-dedicated sibling executor for native MTP
-    /// self-speculative decode. Idempotent: a second call is a no-op. The
-    /// sibling is a structural clone of the main executor's graph with its own
-    /// interior device-buffer arena (so the fixed M=k+1 verify's interior scratch
-    /// is never resized by the interleaved M=1 decode on the main executor), and
-    /// it drives the [`DeviceGraphSlot::Verify`] slot. Also pins the sibling's
-    /// fixed-capacity KV sequence-axis symbols so its captured verify graph
-    /// admits the attention nodes, mirroring the main executor. The main/prefill
-    /// executor is left byte-identical.
+    /// Prepare private execution resources for speculative verification.
+    /// Direct executors use the Verify graph slot. Routed plans share the
+    /// selected region schedule and stateless Device calls. They rebuild
+    /// Native regions with the original providers and require an empty
+    /// implicit state inventory. Use distinct input and output bindings
+    /// for updates, since in-place approvals belong to the original writer.
+    /// Repeated calls reuse the same prepared context.
     pub fn enable_verify_sibling(&mut self) -> Result<bool> {
-        let selected = self.exec.require_persistent("verify sibling")?;
         if self.verify_exec.is_none() {
             let mut sibling = session_build::build_verify_sibling(
-                selected,
+                &mut self.exec,
                 self.runtime_policy,
                 self.sibling_storage.as_ref(),
             )?;
@@ -3594,11 +3582,9 @@ impl InferenceSession {
         self.verify_exec.is_some()
     }
 
-    /// Run one fixed M=k+1 verify forward through the verify-dedicated sibling
-    /// executor (eager), binding the identical persistent external device buffers
-    /// `bindings` supplies (KV cache, recurrent/conv state) while the sibling's
-    /// interior scratch stays private. Errors if
-    /// [`Self::enable_verify_sibling`] has not built a sibling.
+    /// Execute one verify step with the sibling's private workspace.
+    /// Requires [Self::enable_verify_sibling]. Routed plans validate each
+    /// binding against the corresponding writer in this context.
     pub fn run_verify_sibling_with_device_bindings(
         &mut self,
         inputs: &[(&str, &Tensor)],
@@ -3612,12 +3598,10 @@ impl InferenceSession {
         exec.run_with_device_bindings(inputs, bindings)
     }
 
-    /// Capture-record one fixed M=k+1 verify forward of the verify-dedicated
-    /// sibling into its `Verify`-slot device graph. Mirrors
-    /// [`Self::try_capture_with_device_bindings`] but drives the sibling executor,
-    /// whose interior arena is private so the captured graph's baked interior
-    /// pointers are not resized by the interleaved M=1 decode. Errors if
-    /// [`Self::enable_verify_sibling`] has not built a sibling.
+    /// Try to record one verification step after [Self::enable_verify_sibling].
+    /// Routed plans return [DeviceGraphCaptureResult::NotCapturable] before
+    /// executing the step. Use [Self::execution_lanes_with_verify] to retain
+    /// eligible region recordings across interleaved runs.
     pub fn try_capture_verify_sibling_with_device_bindings(
         &mut self,
         inputs: &[(&str, &Tensor)],

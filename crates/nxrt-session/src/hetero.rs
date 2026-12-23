@@ -752,7 +752,21 @@ pub struct SessionExecutionLane<'a> {
     device: DeviceLane,
 }
 
-impl SessionExecutionLane<'_> {
+impl<'a> SessionExecutionLane<'a> {
+    fn new(plan: &'a mut SessionPlan) -> Self {
+        let fixed_sequences = plan
+            .routing()
+            .and_then(|routes| routes.program.first_device)
+            .map(|_| FixedSequences::new(FixedSequencePolicy::Automatic));
+        Self {
+            plan,
+            device: DeviceLane {
+                fixed_sequences,
+                ..Default::default()
+            },
+        }
+    }
+
     /// Keep fixed bindings for eligible ordered Device sequences and dispatch
     /// them without automatically recording a graph. This cancels a pending
     /// default recording. It does not retire a live capture or override an
@@ -790,7 +804,7 @@ impl SessionExecutionLane<'_> {
         if self
             .plan
             .routing()
-            .and_then(|routes| routes.first_device)
+            .and_then(|routes| routes.program.first_device)
             .is_none()
         {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
@@ -896,8 +910,8 @@ impl SessionExecutionLane<'_> {
         let valid = self
             .plan
             .routing()
-            .and_then(|r| r.partitions.get(first_region))
-            .is_some_and(|part| matches!(part.runner, PartitionRunner::Device(_)));
+            .and_then(|r| r.program.steps.get(first_region))
+            .is_some_and(|part| matches!(part.runner, RegionTarget::Device(_)));
         if !valid {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
@@ -989,24 +1003,31 @@ impl crate::InferenceSession {
     /// Use `SessionExecutionLane::enable_fixed_sequence_reuse` before
     /// recording to keep fixed bindings without capture.
     pub fn execution_lane(&mut self) -> SessionExecutionLane<'_> {
-        let fixed_sequences = self
-            .exec
-            .routing()
-            .and_then(|routes| routes.first_device)
-            .map(|_| FixedSequences::new(FixedSequencePolicy::Automatic));
-        SessionExecutionLane {
-            plan: &mut self.exec,
-            device: DeviceLane {
-                fixed_sequences,
-                ..Default::default()
-            },
-        }
+        SessionExecutionLane::new(&mut self.exec)
+    }
+
+    /// Prepare verification and borrow both contexts on this thread, in
+    /// (primary, verify) order. Each lane retains only its own Device ports,
+    /// scratch loans and recordings. Interleave calls on the two lanes to
+    /// keep both sets of addresses stable across steps.
+    pub fn execution_lanes_with_verify(
+        &mut self,
+    ) -> Result<(SessionExecutionLane<'_>, SessionExecutionLane<'_>)> {
+        self.enable_verify_sibling()?;
+        let verify = self
+            .verify_exec
+            .as_deref_mut()
+            .expect("prepared verify context");
+        Ok((
+            SessionExecutionLane::new(&mut self.exec),
+            SessionExecutionLane::new(verify),
+        ))
     }
 
     /// Source placement for a region plan, including a full Device cover.
     /// A selected executor without a source cover returns `None`.
     pub fn heterogeneous_plan(&self) -> Option<&HeterogeneousPlan> {
-        self.exec.routing().map(|routes| &routes.plan)
+        self.exec.routing().map(|routes| &routes.program.plan)
     }
 
     /// Compile a complete cover on a governed strict Device plugin and
@@ -3698,11 +3719,13 @@ fn synchronous_device_cut_resident_input(
     Ok(None)
 }
 
-struct PartitionExecutor {
-    partition: Partition,
+/// One step per source partition in the same order. Keep the hot owner
+/// key here. Node lists and Host offers live only in the selected plan.
+struct RegionStep {
+    ep: EpId,
     input_feeds: Vec<RegionInput>,
     output_values: Vec<ValueId>,
-    runner: PartitionRunner,
+    runner: RegionTarget,
     release_after: Vec<RegionRelease>,
 }
 
@@ -3739,7 +3762,7 @@ impl CompletedBatch {
 #[derive(Clone, Copy)]
 struct NativeRegionId(usize);
 
-enum PartitionRunner {
+enum RegionTarget {
     Native(NativeRegionId),
     Device(DeviceCall),
 }
@@ -3768,7 +3791,7 @@ struct DeviceRun<'a, 'input> {
 
 impl DeviceRun<'_, '_> {
     fn advance(&mut self, executor: &mut RegionRouting, next: usize) {
-        let PartitionRunner::Device(last) = &executor.partitions[next - 1].runner else {
+        let RegionTarget::Device(last) = &executor.program.steps[next - 1].runner else {
             unreachable!("last submitted Device call");
         };
         // Caller writes are externally visible. Stop at the first such
@@ -4012,7 +4035,7 @@ struct Publication<'a, 'ports> {
     outputs: RegionOutputs<'a>,
 }
 
-fn plan_outputs(graph: &Graph, parts: &[PartitionExecutor]) -> Result<Box<[OutputSlot]>> {
+fn plan_outputs(graph: &Graph, parts: &[RegionStep]) -> Result<Box<[OutputSlot]>> {
     // Only a materialized Host copy of a Device result is a readback
     // destination. Never infer a mirror from matching device labels.
     let mut mirrors = HashMap::new();
@@ -4031,10 +4054,8 @@ fn plan_outputs(graph: &Graph, parts: &[PartitionExecutor]) -> Result<Box<[Outpu
         for &value in &part.output_values {
             if graph.value(value).is_graph_output() {
                 let owner = match part.runner {
-                    PartitionRunner::Device(_) => {
-                        mirrors.get(&value).copied().unwrap_or(part.partition.ep)
-                    }
-                    PartitionRunner::Native(_) => part.partition.ep,
+                    RegionTarget::Device(_) => mirrors.get(&value).copied().unwrap_or(part.ep),
+                    RegionTarget::Native(_) => part.ep,
                 };
                 owners.insert(value, owner);
             }
@@ -4067,37 +4088,40 @@ fn plan_outputs(graph: &Graph, parts: &[PartitionExecutor]) -> Result<Box<[Outpu
 /// Record every legal submission start, including suffixes needed when a
 /// stream declines a call in the middle. Never extend a Device lifetime past
 /// its scheduled release or move an upload before its original boundary.
-fn plan_device_submissions(parts: &mut [PartitionExecutor], native: &[Executor]) {
+fn plan_device_submissions(
+    plan: &HeterogeneousPlan,
+    parts: &mut [RegionStep],
+    native: &[Executor],
+) {
     for next in (1..parts.len()).rev() {
         let (before, after) = parts.split_at_mut(next);
         let current = &mut before[next - 1];
         let following = &after[0];
-        let PartitionRunner::Device(call) = &mut current.runner else {
+        let RegionTarget::Device(call) = &mut current.runner else {
             continue;
         };
         // The first import, queue edge or transfer ends the independent
         // prefix. Never reorder a later CPU call across a blocked region.
         call.independent_cpu = after
             .iter()
-            .take_while(|part| {
-                let PartitionRunner::Native(index) = part.runner else {
+            .zip(&plan.partitions[next..])
+            .take_while(|(part, source)| {
+                let RegionTarget::Native(index) = part.runner else {
                     return false;
                 };
-                matches!(
-                    part.partition.execution,
-                    PartitionExecution::CompiledHost(_)
-                ) && part.partition.device.is_host_accessible()
+                matches!(source.execution, PartitionExecution::CompiledHost(_))
+                    && source.device.is_host_accessible()
                     && part.input_feeds.iter().all(|input| {
-                        input.owner == part.partition.ep
+                        input.owner == part.ep
                             && matches!(input.source, InputSource::External | InputSource::Resident)
                     })
                     && native[index.0].require_stateless_inventory().is_ok()
             })
             .count();
-        if let PartitionRunner::Device(next_call) = &following.runner
-            && current.partition.ep == following.partition.ep
+        if let RegionTarget::Device(next_call) = &following.runner
+            && current.ep == following.ep
             && can_share_fence(
-                current.partition.ep,
+                current.ep,
                 &current.release_after,
                 &following.input_feeds,
                 |_| false,
@@ -4110,15 +4134,15 @@ fn plan_device_submissions(parts: &mut [PartitionExecutor], native: &[Executor])
 
 /// Track each realization through its last consumer. Publication extends
 /// only the selected backing, which can be a Host mirror of a Device output.
-fn plan_releases(outputs: &[OutputSlot], parts: &mut [PartitionExecutor]) {
+fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) {
     let mut last = HashMap::new();
     for (index, part) in parts.iter().enumerate() {
-        let staged = matches!(&part.runner, PartitionRunner::Device(call) if !call.invocation.kernel().supports_device_stream());
+        let staged = matches!(&part.runner, RegionTarget::Device(call) if !call.invocation.kernel().supports_device_stream());
         for input in &part.input_feeds {
             match input.source {
                 // External Host inputs are borrowed. Device uploads have
                 // their own lifetime even when the Host input is returned.
-                InputSource::External if matches!(part.runner, PartitionRunner::Native(_)) => {
+                InputSource::External if matches!(part.runner, RegionTarget::Native(_)) => {
                     continue;
                 }
                 InputSource::Materialize(transfer) => {
@@ -4129,8 +4153,8 @@ fn plan_releases(outputs: &[OutputSlot], parts: &mut [PartitionExecutor]) {
             // A synchronous upload lives inside Compute. Its Host source
             // still retires above, but there is no separate Device loan.
             if !staged {
-                let upload = matches!(part.runner, PartitionRunner::Device(_))
-                    && input.can_refill_from_host();
+                let upload =
+                    matches!(part.runner, RegionTarget::Device(_)) && input.can_refill_from_host();
                 last.entry((input.value, input.owner))
                     .or_insert((index, upload))
                     .0 = index;
@@ -4157,37 +4181,146 @@ fn plan_releases(outputs: &[OutputSlot], parts: &mut [PartitionExecutor]) {
     }
 }
 
-/// Port routing, opaque Device calls and cross-region lifetime information.
-/// Native regions live in the session in execution order, even for an
-/// unrouted singleton. No executor is embedded in a routing entry.
+/// Validated placement and immutable port and release schedules. A Device
+/// invocation is stateless and owns its compiled runtime. Each execution
+/// context supplies its own stream, storage, validation and publication.
+struct RegionProgram {
+    graph: Arc<Graph>,
+    weights: Arc<WeightStore>,
+    plan: HeterogeneousPlan,
+    primary: Option<EpId>,
+    providers: HashMap<EpId, Arc<dyn ExecutionProvider>>,
+    steps: Vec<RegionStep>,
+    outputs: Box<[OutputSlot]>,
+    first_device: Option<usize>,
+    placement_report: String,
+    device_scratch_bytes: usize,
+    build: NativeRegionBuild,
+}
+
+impl RegionProgram {
+    fn native_steps(&self) -> impl Iterator<Item = (&Partition, &RegionStep, NativeRegionId)> {
+        self.plan
+            .partitions
+            .iter()
+            .zip(&self.steps)
+            .filter_map(|(source, step)| match step.runner {
+                RegionTarget::Native(index) => Some((source, step, index)),
+                RegionTarget::Device(_) => None,
+            })
+    }
+}
+
+/// Keep the exact compiler policy, fallback and resource authority of
+/// the selected cover. Never run placement again for a verify context.
+struct NativeRegionBuild {
+    model_path: Option<PathBuf>,
+    limits: OnnxLoadLimits,
+    preparation: crate::PreparationOptions,
+    log_growing_symbols: bool,
+    execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
+    shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
+    legacy_host_fallback: Option<Arc<dyn ExecutionProvider>>,
+    fallback: Option<Arc<dyn ExecutionProvider>>,
+}
+
+/// Mutable resources for one execution context. In particular an alias
+/// authorization belongs to the exact writer that approved it.
 pub(crate) struct RegionRouting {
+    program: Arc<RegionProgram>,
     pub(crate) instance: nxrt_ep_api::executor_artifacts::ExecutorInstanceId,
     pub(crate) memory_owner: Arc<dyn ExecutionProvider>,
     pub(crate) workspace_locations: std::sync::OnceLock<Box<[String]>>,
     workspaces: nxrt_executor::selected::RegionWorkspaces,
     transfers: TransferRecovery,
     inputs: TensorInputPlan,
-    // Only Native consumers of an external feed can see its borrowed address.
-    // Opaque Device calls always stage feeds in runtime-owned upload storage.
     private_feed: Option<(NativeRegionId, ValueId)>,
     boundary_ports: std::sync::OnceLock<BoundaryPorts>,
-    outputs: Box<[OutputSlot]>,
     host_output_allocator: Option<crate::HostTensorAllocator>,
-    first_device: Option<usize>,
-    graph: Arc<Graph>,
-    weights: Arc<WeightStore>,
-    plan: HeterogeneousPlan,
-    primary: Option<EpId>,
-    providers: HashMap<EpId, Arc<dyn ExecutionProvider>>,
-    partitions: Vec<PartitionExecutor>,
     shared: SharedBoundaries,
     // Stays set after failed retirement, even if a prefix was restored.
     pub(crate) private_outputs: Option<crate::HostTensorAllocator>,
-    placement_report: String,
     last_transfer_count: usize,
     #[cfg(test)]
     last_release_counts: HashMap<(ValueId, EpId), usize>,
-    device_scratch_bytes: usize,
+}
+
+struct BuiltRegion {
+    executor: Executor,
+    inputs: Vec<(ValueId, String)>,
+    outputs: Vec<ValueId>,
+}
+
+impl NativeRegionBuild {
+    fn compile(
+        &self,
+        graph: &Graph,
+        weights: &Arc<WeightStore>,
+        partition: &Partition,
+        provider: &Arc<dyn ExecutionProvider>,
+        offer: Option<&SourceRegionClaim>,
+        host_preparation: &mut Option<nxrt_ir::graph_rewrite::PassContext>,
+    ) -> Result<BuiltRegion> {
+        let extraction = match offer {
+            None => extract_subgraph(graph, partition),
+            Some(offer) => extract_compiled_host_region(
+                graph,
+                partition,
+                offer,
+                provider.as_ref(),
+                host_preparation.get_or_insert_with(|| {
+                    let context = self.preparation.pass_context(weights, false);
+                    if let Some(path) = self.model_path.as_deref() {
+                        context.with_model_path(path)
+                    } else {
+                        context
+                    }
+                }),
+                self.execution_resources.as_ref(),
+            )?,
+        };
+        let extracted_fallback = self
+            .legacy_host_fallback
+            .as_ref()
+            .filter(|_| partition.execution == PartitionExecution::Extracted);
+        // A compiling facade cannot supply a legacy region's leaf kernels.
+        let fallback_ep = extracted_fallback
+            .filter(|provider| provider.host_region_compiler().is_none())
+            .cloned()
+            .or_else(|| self.fallback.clone());
+        let executor = crate::session_build::build_region(
+            extraction.graph,
+            Arc::clone(weights),
+            Arc::clone(provider),
+            self.preparation,
+            self.log_growing_symbols,
+            crate::executor::BuildEnvironment {
+                load_limits: self.limits,
+                fallback_ep,
+                execution_resources: self.execution_resources.clone(),
+                node_state_scope: None,
+                shared_weights: self.shared_weights.clone(),
+                model_path: self.model_path.clone(),
+            },
+        )
+        .map_err(
+            |error| match partition.build_error(graph, provider.name(), error) {
+                SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                    if extracted_fallback.is_some() =>
+                {
+                    SessionError::LegacyHostBoundaryDeclined {
+                        reason: placement_summary,
+                    }
+                }
+                error => error,
+            },
+        )?;
+        Ok(BuiltRegion {
+            executor,
+            inputs: extraction.input_feeds,
+            outputs: extraction.output_values,
+        })
+    }
 }
 
 pub(crate) enum RegionStateAccess<'a> {
@@ -4205,17 +4338,14 @@ impl RegionRouting {
     ) -> Result<()> {
         let mut states = nxrt_executor::RegionNodeStates::default();
         let mut native = native.enumerate();
-        for part in &self.partitions {
-            let PartitionRunner::Native(index) = &part.runner else {
-                continue;
-            };
+        for (partition, _, index) in self.program.native_steps() {
             let Some((_, executor)) = native.next().filter(|(i, _)| *i == index.0) else {
                 return Err(SessionError::Internal(
                     "region state inventory lost Native executor order; rebuild the session".into(),
                 ));
             };
             let source =
-                |local, graph: &Graph| part.partition.state_source(&self.graph, local, graph);
+                |local, graph: &Graph| partition.state_source(&self.program.graph, local, graph);
             match executor {
                 RegionStateAccess::Initial(exec) => states.add_initial(exec, source),
                 RegionStateAccess::Live(exec) => states.add_live(exec, source),
@@ -4243,28 +4373,30 @@ impl RegionRouting {
         &crate::PluginExecutionProvider,
         &nxrt_ep_api::abi::PluginCompiledKernel,
     )> {
-        let [part] = self.partitions.as_slice() else {
+        let [part] = self.program.steps.as_slice() else {
             return None;
         };
-        let PartitionRunner::Device(call) = &part.runner else {
+        let RegionTarget::Device(call) = &part.runner else {
             return None;
         };
         if !part
             .input_feeds
             .iter()
             .all(|f| matches!(f.source, InputSource::External))
-            || !part
-                .input_feeds
+            || !part.input_feeds.iter().map(|f| f.value).eq(self
+                .program
+                .graph
+                .inputs()
                 .iter()
-                .map(|f| f.value)
-                .eq(self.graph.inputs().iter().copied())
-            || part.output_values.as_slice() != self.graph.outputs()
+                .copied())
+            || part.output_values.as_slice() != self.program.graph.outputs()
         {
             return None;
         }
         let owner = self
+            .program
             .providers
-            .get(&part.partition.ep)?
+            .get(&part.ep)?
             .as_any()?
             .downcast_ref()?;
         Some((owner, call.invocation.kernel()))
@@ -4428,73 +4560,35 @@ impl SessionPlan {
             .partitions
             .iter()
             .any(|part| part.execution != PartitionExecution::Extracted);
+        let build = NativeRegionBuild {
+            preparation,
+            log_growing_symbols,
+            limits: *limits,
+            model_path: plan.host_model_path.clone(),
+            execution_resources,
+            shared_weights,
+            legacy_host_fallback: legacy_host_fallback.cloned(),
+            fallback: providers
+                .iter()
+                .find(|entry| {
+                    entry.provider.device_type() == DeviceType::Cpu
+                        && (!has_compiled_regions
+                            || entry.provider.host_region_compiler().is_none())
+                })
+                .map(|entry| Arc::clone(&entry.provider)),
+        };
         let mut host_preparation = None;
         let mut build_native = |partition: &Partition,
                                 provider: &Arc<dyn ExecutionProvider>,
-                                offer: Option<&SourceRegionClaim>|
-         -> Result<_> {
-            let extraction = match offer {
-                None => extract_subgraph(&graph, partition),
-                Some(offer) => extract_compiled_host_region(
-                    &graph,
-                    partition,
-                    offer,
-                    provider.as_ref(),
-                    host_preparation.get_or_insert_with(|| {
-                        let context = preparation.pass_context(weights, false);
-                        if let Some(path) = plan.host_model_path.as_deref() {
-                            context.with_model_path(path)
-                        } else {
-                            context
-                        }
-                    }),
-                    execution_resources.as_ref(),
-                )?,
-            };
-            let extracted_fallback = legacy_host_fallback
-                .filter(|_| partition.execution == PartitionExecution::Extracted);
-            // A compiling facade cannot supply a legacy region's leaf kernels.
-            let fallback_ep = extracted_fallback
-                .filter(|provider| provider.host_region_compiler().is_none())
-                .cloned()
-                .or_else(|| {
-                    providers
-                        .iter()
-                        .find(|entry| {
-                            entry.provider.device_type() == DeviceType::Cpu
-                                && (!has_compiled_regions
-                                    || entry.provider.host_region_compiler().is_none())
-                        })
-                        .map(|entry| Arc::clone(&entry.provider))
-                });
-            let executor = crate::session_build::build_region(
-                extraction.graph,
-                Arc::clone(weights),
-                Arc::clone(provider),
-                preparation,
-                log_growing_symbols,
-                crate::executor::BuildEnvironment {
-                    load_limits: *limits,
-                    fallback_ep,
-                    execution_resources: execution_resources.clone(),
-                    node_state_scope: None,
-                    shared_weights: shared_weights.clone(),
-                    model_path: plan.host_model_path.clone(),
-                },
+                                offer: Option<&SourceRegionClaim>| {
+            build.compile(
+                &graph,
+                weights,
+                partition,
+                provider,
+                offer,
+                &mut host_preparation,
             )
-            .map_err(|error| {
-                match partition.build_error(&graph, provider.name(), error) {
-                    SessionError::HeterogeneousExecutionUnsupported { placement_summary }
-                        if extracted_fallback.is_some() =>
-                    {
-                        SessionError::LegacyHostBoundaryDeclined {
-                            reason: placement_summary,
-                        }
-                    }
-                    error => error,
-                }
-            })?;
-            Ok((executor, extraction.input_feeds, extraction.output_values))
         };
         // Check the legacy boundaries before compiling any accepted Host offer.
         // Input materialization below still follows the original execution order.
@@ -4513,7 +4607,7 @@ impl SessionPlan {
         let mut native = smallvec::SmallVec::<[Executor; 1]>::with_capacity(
             plan.partitions.len().saturating_sub(device_kernels.len()),
         );
-        let mut partition_executors = Vec::with_capacity(plan.partitions.len());
+        let mut steps = Vec::with_capacity(plan.partitions.len());
         let mut device_ports = HashMap::new();
         let mut device_disposition = None;
         for (index, (partition, (provider, offer))) in
@@ -4568,12 +4662,12 @@ impl SessionPlan {
                         ),
                     });
                 }
-                partition_executors.push(PartitionExecutor {
-                    partition: partition.clone(),
+                steps.push(RegionStep {
+                    ep: partition.ep,
                     input_feeds,
                     output_values: partition.outputs.clone(),
                     release_after: Vec::new(),
-                    runner: PartitionRunner::Device(DeviceCall {
+                    runner: RegionTarget::Device(DeviceCall {
                         invocation: kernel.prepare_device_invocation(&dispositions)?,
                         ports,
                         max_calls: 1,
@@ -4582,12 +4676,16 @@ impl SessionPlan {
                 });
                 continue;
             }
-            let (executor, input_feeds, output_values) = match extracted.remove(&index) {
+            let BuiltRegion {
+                executor,
+                inputs: input_feeds,
+                outputs: output_values,
+            } = match extracted.remove(&index) {
                 Some(region) => region,
                 None => build_native(partition, provider, offer)?,
             };
-            partition_executors.push(PartitionExecutor {
-                partition: partition.clone(),
+            steps.push(RegionStep {
+                ep: partition.ep,
                 input_feeds: input_feeds
                     .into_iter()
                     .map(|(value, name)| {
@@ -4598,29 +4696,60 @@ impl SessionPlan {
                 runner: {
                     let index = NativeRegionId(native.len());
                     native.push(executor);
-                    PartitionRunner::Native(index)
+                    RegionTarget::Native(index)
                 },
                 release_after: Vec::new(),
             });
         }
 
-        let outputs = plan_outputs(&graph, &partition_executors)?;
-        plan_releases(&outputs, &mut partition_executors);
+        let outputs = plan_outputs(&graph, &steps)?;
+        plan_releases(&outputs, &mut steps);
         if device_disposition == Some(PluginOutputDisposition::Resident) {
-            plan_device_submissions(&mut partition_executors, &native);
+            plan_device_submissions(&plan, &mut steps, &native);
         }
-        let shared = SharedBoundaries::plan(&graph, &plan, &provider_by_ep)?;
-        let routes = RegionRouting {
+        let program = Arc::new(RegionProgram {
+            build,
+            outputs,
+            first_device: steps
+                .iter()
+                .position(|part| matches!(part.runner, RegionTarget::Device(_))),
+            placement_report: placement_summary(&plan, &graph, providers),
+            graph,
+            weights: Arc::clone(weights),
+            plan,
+            // A Device cover keeps the session-facing allocator on Host.
+            primary: providers.first().map(|slot| slot.ep),
+            providers: provider_by_ep,
+            steps,
+            device_scratch_bytes,
+        });
+        let routes = RegionRouting::new(program, &native, memory_owner.clone(), None)?;
+        eprintln!(
+            "[onnx-genai-info] heterogeneous placement: {}",
+            routes.placement_report()
+        );
+        Ok(Self::routed(native, routes))
+    }
+}
+
+impl RegionRouting {
+    fn new(
+        program: Arc<RegionProgram>,
+        native: &[Executor],
+        memory_owner: Arc<dyn ExecutionProvider>,
+        host_output_allocator: Option<crate::HostTensorAllocator>,
+    ) -> Result<Self> {
+        Ok(Self {
             instance: nxrt_executor::issue_executor_instance_id()?,
-            memory_owner: Arc::clone(memory_owner),
+            memory_owner,
             workspace_locations: Default::default(),
-            workspaces: nxrt_executor::selected::RegionWorkspaces::plan(&native),
-            shared,
+            workspaces: nxrt_executor::selected::RegionWorkspaces::plan(native),
+            shared: SharedBoundaries::plan(&program.graph, &program.plan, &program.providers)?,
             private_outputs: None,
             transfers: TransferRecovery::default(),
-            inputs: TensorInputPlan::new(&graph),
-            private_feed: partition_executors.iter().find_map(|part| {
-                let PartitionRunner::Native(index) = part.runner else {
+            inputs: TensorInputPlan::new(&program.graph),
+            private_feed: program.steps.iter().find_map(|part| {
+                let RegionTarget::Native(index) = part.runner else {
                     return None;
                 };
                 if native[index.0].device_id().is_host_accessible() {
@@ -4632,34 +4761,59 @@ impl SessionPlan {
                     .map(|feed| (index, feed.value))
             }),
             boundary_ports: Default::default(),
-            outputs,
-            host_output_allocator: None,
-            first_device: partition_executors
-                .iter()
-                .position(|p| matches!(p.runner, PartitionRunner::Device(_))),
-            placement_report: placement_summary(&plan, &graph, providers),
-            graph,
-            weights: Arc::clone(weights),
-            plan,
-            // The session-facing allocator stays on Host. Device regions
-            // advertise their execution ordinal on the individual partitions.
-            primary: providers.first().map(|slot| slot.ep),
-            providers: provider_by_ep,
-            partitions: partition_executors,
+            host_output_allocator,
+            program,
             last_transfer_count: 0,
             #[cfg(test)]
             last_release_counts: HashMap::new(),
-            device_scratch_bytes,
-        };
-        eprintln!(
-            "[onnx-genai-info] heterogeneous placement: {}",
-            routes.placement_report()
-        );
-        Ok(Self::routed(native, routes))
+        })
     }
-}
 
-impl RegionRouting {
+    /// Reuse validated Device calls and routing. Each Native executor owns a
+    /// fresh generation, its private compiler products and its own workspace.
+    pub(crate) fn verify_context(&self, native_count: usize) -> Result<SessionPlan> {
+        let program = &self.program;
+        let mut native = smallvec::SmallVec::<[Executor; 1]>::with_capacity(native_count);
+        let mut host_preparation = None;
+        for (partition, part, index) in program.native_steps() {
+            let provider = &program.providers[&partition.ep];
+            let offer = partition.selected_source_offer(&program.graph, provider)?;
+            let built = program.build.compile(
+                &program.graph,
+                &program.weights,
+                partition,
+                provider,
+                offer,
+                &mut host_preparation,
+            )?;
+            if index.0 != native.len()
+                || built.outputs != part.output_values
+                || !built
+                    .inputs
+                    .iter()
+                    .map(|(id, name)| (*id, name))
+                    .eq(part.input_feeds.iter().map(|feed| (feed.value, &feed.name)))
+            {
+                return Err(SessionError::Internal(format!(
+                    "verify region {} changed its ordered boundary ports. Rebuild the session with stable provider offers",
+                    index.0
+                )));
+            }
+            native.push(built.executor);
+        }
+        let routes = Self::new(
+            program.clone(),
+            &native,
+            self.memory_owner.clone(),
+            self.host_output_allocator.clone(),
+        )?;
+        let plan = SessionPlan::routed(native, routes);
+        // Revalidate the new compiler products before using a schedule
+        // that can overlap independent Host regions with pending Device work.
+        plan.require_stateless_regions()?;
+        Ok(plan)
+    }
+
     pub(crate) fn private_output_allocator(
         &self,
         native: &[Executor],
@@ -4670,15 +4824,17 @@ impl RegionRouting {
         let Some(first) = native.first() else {
             return Err(SessionError::UnsupportedModel { reason: "private Host replay needs an owning Native region. Use ordinary execution for a forwarding-only graph".into() });
         };
-        if self.first_device.is_some()
-            || !self.plan.transfers.is_empty()
+        if self.program.first_device.is_some()
+            || !self.program.plan.transfers.is_empty()
             || self
+                .program
                 .graph
                 .inputs()
                 .iter()
-                .any(|&v| self.graph.is_initializer(v))
-            || self.graph.outputs().iter().any(|&v| {
-                self.graph
+                .any(|&v| self.program.graph.is_initializer(v))
+            || self.program.graph.outputs().iter().any(|&v| {
+                self.program
+                    .graph
                     .value(v)
                     .tensor_dtype()
                     .is_none_or(|d| d.bit_size() == 0)
@@ -4717,8 +4873,8 @@ impl RegionRouting {
         for region in native {
             region.finish_pending_device_validation()?;
         }
-        for part in &self.partitions {
-            if let PartitionRunner::Device(call) = &part.runner {
+        for part in &self.program.steps {
+            if let RegionTarget::Device(call) = &part.runner {
                 call.invocation.ensure_not_quarantined()?;
             }
         }
@@ -4726,7 +4882,7 @@ impl RegionRouting {
     }
 
     pub(crate) fn capture_decline(&self) -> crate::CaptureDeclineReport {
-        crate::CaptureDeclineReport::graph(if self.first_device.is_some() {
+        crate::CaptureDeclineReport::graph(if self.program.first_device.is_some() {
             "Device regions require a retained execution_lane for replay. Run with current feeds and bindings on the lane or run eagerly"
         } else {
             "Routed Native regions require per-call binding and publication. Run this plan eagerly with the same bindings"
@@ -4739,12 +4895,13 @@ impl RegionRouting {
     }
 
     pub(crate) fn placement_report(&self) -> &str {
-        &self.placement_report
+        &self.program.placement_report
     }
 
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn compiled_host_partition_count(&self) -> usize {
-        self.plan
+        self.program
+            .plan
             .partitions
             .iter()
             .filter(|part| matches!(part.execution, PartitionExecution::CompiledHost(_)))
@@ -4752,32 +4909,33 @@ impl RegionRouting {
     }
 
     pub(crate) fn weights(&self) -> &Arc<WeightStore> {
-        &self.weights
+        &self.program.weights
     }
 
     pub(crate) fn graph(&self) -> &Graph {
-        &self.graph
+        &self.program.graph
     }
 
     fn ensure_device_stream(&self, lane: &mut DeviceLane) -> Result<()> {
-        if self.first_device.is_some() && lane.stream.is_none() {
+        if self.program.first_device.is_some() && lane.stream.is_none() {
             lane.stream = self.open_device_stream()?;
         }
         Ok(())
     }
 
     fn open_device_stream(&self) -> Result<Option<nxrt_ep_api::abi::PluginDeviceStream>> {
-        let partition = &self.partitions[self
+        let partition = &self.program.steps[self
+            .program
             .first_device
             .expect("selected Device cover has a Device partition")];
-        let PartitionRunner::Device(call) = &partition.runner else {
+        let RegionTarget::Device(call) = &partition.runner else {
             unreachable!("selected Device partition");
         };
         if !call.invocation.kernel().supports_device_stream() {
             return Ok(None);
         }
         call.invocation.open_device_stream().map(Some).map_err(|error| {
-            let provider = self.providers[&partition.partition.ep].name();
+            let provider = self.program.providers[&partition.ep].name();
             SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
                     "provider '{provider}' could not open the planned Device stream: {error}; select a stream-capable plugin or use a CPU session"
@@ -4787,14 +4945,18 @@ impl RegionRouting {
     }
 
     pub(crate) fn primary_device(&self) -> DeviceId {
-        self.primary
-            .map_or_else(DeviceId::cpu, |ep| self.providers[&ep].device_id())
+        self.program
+            .primary
+            .map_or_else(DeviceId::cpu, |ep| self.program.providers[&ep].device_id())
     }
 
     // device_cover_providers puts the Host allocator first even when the
     // Device slot is zero or all regions are compiled for the accelerator.
     fn readback_owner(&self) -> &Arc<dyn ExecutionProvider> {
-        &self.providers[&self.primary.expect("Device cover has a Host allocator")]
+        &self.program.providers[&self
+            .program
+            .primary
+            .expect("Device cover has a Host allocator")]
     }
 
     pub(super) fn set_host_output_allocator(&mut self, allocator: crate::HostTensorAllocator) {
@@ -4980,16 +5142,16 @@ impl RegionRouting {
         lane: Option<&DeviceLane>,
         mut caller: Option<&mut RegionBindings<'_>>,
     ) -> Result<()> {
-        let part = &mut self.partitions[partition_index];
-        let PartitionRunner::Native(index) = part.runner else {
+        let part = &self.program.steps[partition_index];
+        let RegionTarget::Native(index) = part.runner else {
             unreachable!("expected native partition runner");
         };
         let child = &mut native[index.0];
-        let ep = part.partition.ep;
-        let owner = self
-            .providers
-            .get(&ep)
-            .ok_or_else(|| SessionError::Internal(format!("missing partition EpId({})", ep.0)))?;
+        let ep = part.ep;
+        let owner =
+            self.program.providers.get(&ep).ok_or_else(|| {
+                SessionError::Internal(format!("missing partition EpId({})", ep.0))
+            })?;
         let input_feeds = &part.input_feeds;
         let mut batch = TransferBatch::new(residents, owner, &mut self.transfers);
         for input in input_feeds {
@@ -4997,7 +5159,7 @@ impl RegionRouting {
                 let lane = lane.ok_or_else(|| SessionError::Internal(format!(
                     "region {partition_index} cannot materialize value #{} while a Device submission is pending. Fence the producer first.", transfer.value.0
                 )))?;
-                Self::materialize_on(&self.graph, owner, transfer, &mut batch, lane)?;
+                Self::materialize_on(&self.program.graph, owner, transfer, &mut batch, lane)?;
                 self.last_transfer_count += 1;
             }
         }
@@ -5019,7 +5181,8 @@ impl RegionRouting {
                 continue;
             }
             if matches!(source, InputSource::External) {
-                match Self::producerless_source(&self.graph, *value, &self.inputs, inputs)? {
+                match Self::producerless_source(&self.program.graph, *value, &self.inputs, inputs)?
+                {
                     ProducerlessSource::ExternalInput(RegionFeed::Host(view))
                         if matches!(inputs, RegionInputs::ScopedHost(_)) =>
                     {
@@ -5036,7 +5199,7 @@ impl RegionRouting {
                         )));
                     }
                 }
-            } else if self.graph.value(*value).dtype() == DataType::String {
+            } else if self.program.graph.value(*value).dtype() == DataType::String {
                 let tensor = batch
                     .residents
                     .get(&(*value, *owner))
@@ -5056,7 +5219,7 @@ impl RegionRouting {
 
         let mut output_residents = Vec::with_capacity(output_values.len());
         for &value in output_values {
-            let metadata = self.graph.value(value);
+            let metadata = self.program.graph.value(value);
             if metadata.dtype() == DataType::String
                 || caller
                     .as_ref()
@@ -5093,7 +5256,7 @@ impl RegionRouting {
         } in input_feeds
         {
             if matches!(source, InputSource::External)
-                || self.graph.value(*value).dtype() == DataType::String
+                || self.program.graph.value(*value).dtype() == DataType::String
             {
                 continue;
             }
@@ -5168,7 +5331,7 @@ impl RegionRouting {
             ));
         }
         for (value, output) in output_values.iter().copied().zip(returned) {
-            match (self.graph.value(value).dtype(), output) {
+            match (self.program.graph.value(value).dtype(), output) {
                 (DataType::String, Some(tensor)) if tensor.dtype == DataType::String => {
                     residents.insert((value, ep), RegionValue::Strings(tensor));
                 }
@@ -5207,7 +5370,7 @@ impl RegionRouting {
             ))),
             InputSource::External => {
                 let ProducerlessSource::ExternalInput(tensor) =
-                    Self::producerless_source(&self.graph, *value, &self.inputs, inputs)?
+                    Self::producerless_source(&self.program.graph, *value, &self.inputs, inputs)?
                 else {
                     return Err(SessionError::Internal(format!(
                         "Device initializer '{name}' was projected as a runtime input; compile with owned immutable initializers"
@@ -5226,7 +5389,7 @@ impl RegionRouting {
                         transfer.from_ep.0,
                     )));
                 };
-                let metadata = self.graph.value(*value);
+                let metadata = self.program.graph.value(*value);
                 let shape = as_static_shape(metadata.shape()).expect("validated static shape");
                 let bytes = nxrt_ir::checked_expected_bytes(metadata.dtype(), &shape)
                     .expect("validated Device port");
@@ -5253,8 +5416,8 @@ impl RegionRouting {
         residents: &mut RegionValues,
         mut workspace: Option<&mut DeviceWorkspace>,
     ) -> Result<(nxrt_ep_api::abi::ResolvedDeviceInvocation<'_>, usize)> {
-        let part = &self.partitions[index];
-        let PartitionRunner::Device(call) = &part.runner else {
+        let part = &self.program.steps[index];
+        let RegionTarget::Device(call) = &part.runner else {
             unreachable!("selected Device partition runner");
         };
         let resolved = call
@@ -5270,10 +5433,7 @@ impl RegionRouting {
                 .as_deref_mut()
                 .and_then(|w| w.ports.take(bytes.len()));
             let tensor = resolved.upload_input(stream, slot, bytes, &mut port)?;
-            residents.insert(
-                (input.value, part.partition.ep),
-                RegionValue::Opaque(tensor),
-            );
+            residents.insert((input.value, part.ep), RegionValue::Opaque(tensor));
         }
         Ok((resolved, transfers))
     }
@@ -5286,7 +5446,7 @@ impl RegionRouting {
         append: Option<&mut fixed_append::Submission<'_, '_>>,
     ) -> Result<CompletedBatch> {
         if let Some(binding) = append {
-            let part = &self.partitions[index];
+            let part = &self.program.steps[index];
             let mut transfers = 0;
             let (value, bytes) = binding.run(
                 index,
@@ -5297,13 +5457,13 @@ impl RegionRouting {
             )?;
             self.last_transfer_count += transfers;
             run.residents
-                .insert((value, part.partition.ep), RegionValue::Readback(bytes));
+                .insert((value, part.ep), RegionValue::Readback(bytes));
             return Ok(CompletedBatch::PrivateIngress(1));
         }
         let Some(stream) = &lane.stream else {
             use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput};
-            let part = &self.partitions[index];
-            let PartitionRunner::Device(call) = &part.runner else {
+            let part = &self.program.steps[index];
+            let RegionTarget::Device(call) = &part.runner else {
                 unreachable!("selected Device region");
             };
             let mut transfers = 0;
@@ -5342,14 +5502,14 @@ impl RegionRouting {
                     )));
                 };
                 run.residents
-                    .insert((value, part.partition.ep), RegionValue::Readback(bytes));
+                    .insert((value, part.ep), RegionValue::Readback(bytes));
             }
             self.last_transfer_count += transfers;
             return Ok(CompletedBatch::Ordinary(1));
         };
         if let Some(sequences) = &mut lane.fixed_sequences
             && (sequences.policy != FixedSequencePolicy::Automatic
-                || self.first_device == Some(index))
+                || self.program.first_device == Some(index))
         {
             match self.try_run_fixed_sequence(
                 index,
@@ -5377,19 +5537,17 @@ impl RegionRouting {
             run.residents,
             workspace.as_deref_mut(),
         )?;
-        let part = &self.partitions[index];
-        let PartitionRunner::Device(call) = &part.runner else {
+        let part = &self.program.steps[index];
+        let RegionTarget::Device(call) = &part.runner else {
             unreachable!("selected Device partition runner");
         };
         // The exact stream is invocation-local. Recheck the certificate at
         // every boundary and stop at the first non-certified call.
-        let count = self.partitions[index..index + call.max_calls]
+        let count = self.program.steps[index..index + call.max_calls]
             .iter()
             .take_while(|part| match &part.runner {
-                PartitionRunner::Device(call) => {
-                    call.invocation.supports_ordered_dispatch_on(stream)
-                }
-                PartitionRunner::Native(_) => false,
+                RegionTarget::Device(call) => call.invocation.supports_ordered_dispatch_on(stream),
+                RegionTarget::Native(_) => false,
             })
             .count();
         if count != 0 {
@@ -5416,14 +5574,14 @@ impl RegionRouting {
             &inputs,
             &mut outputs,
             loans,
-            self.device_scratch_bytes,
+            self.program.device_scratch_bytes,
         )?;
         // Only this call can be in flight. Its fence still allows the same
         // independent Host prefix as an ordered sequence or fixed replay.
         self.last_transfer_count += transfers;
         let completed = dispatch.run_during(|| run.advance(self, index + 1))?;
         *loans = completed.scratch;
-        Self::publish_device_outputs(&self.partitions[index], completed.outputs, run.residents)?;
+        Self::publish_device_outputs(&self.program.steps[index], completed.outputs, run.residents)?;
         Ok(CompletedBatch::Ordinary(1))
     }
 
@@ -5452,7 +5610,7 @@ impl RegionRouting {
             .enumerate()
         {
             Self::publish_device_outputs(
-                &self.partitions[first + offset],
+                &self.program.steps[first + offset],
                 completed.outputs,
                 run.residents,
             )?;
@@ -5470,10 +5628,10 @@ impl RegionRouting {
     ) -> Result<Vec<nxrt_ep_api::abi::PreparedDeviceDispatch>> {
         use nxrt_ep_api::abi::DeviceDispatchInput;
 
-        let parts = &self.partitions[first..first + count];
+        let parts = &self.program.steps[first..first + count];
         let mut dispatches = Vec::with_capacity(parts.len());
         for part in parts {
-            let PartitionRunner::Device(call) = &part.runner else {
+            let RegionTarget::Device(call) = &part.runner else {
                 unreachable!("admitted Device sequence");
             };
             let inputs = part
@@ -5507,8 +5665,8 @@ impl RegionRouting {
         first: usize,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
     ) -> usize {
-        let front = &self.partitions[first];
-        let PartitionRunner::Device(_) = &front.runner else {
+        let front = &self.program.steps[first];
+        let RegionTarget::Device(_) = &front.runner else {
             return 0;
         };
         let ingress = &front.input_feeds;
@@ -5524,13 +5682,13 @@ impl RegionRouting {
         // Device readers must stay in this sequence. A planned Host mirror
         // can consume a fenced result even when the edge is internal.
         let mut output_lifetimes: HashMap<_, _> = self
-            .partitions
+            .program
+            .steps
             .iter()
             .enumerate()
             .skip(first)
             .take_while(|(_, part)| {
-                part.partition.ep == front.partition.ep
-                    && matches!(part.runner, PartitionRunner::Device(_))
+                part.ep == front.ep && matches!(part.runner, RegionTarget::Device(_))
             })
             .flat_map(|(index, part)| {
                 part.output_values
@@ -5538,21 +5696,21 @@ impl RegionRouting {
                     .map(move |&value| (value, (index, Some(index + 1))))
             })
             .collect();
-        for (index, part) in self.partitions.iter().enumerate() {
+        for (index, part) in self.program.steps.iter().enumerate() {
             for input in &part.input_feeds {
                 let Some((_, end)) = output_lifetimes.get_mut(&input.value) else {
                     continue;
                 };
                 match part.runner {
-                    PartitionRunner::Device(_)
-                        if input.owner == front.partition.ep
+                    RegionTarget::Device(_)
+                        if input.owner == front.ep
                             && matches!(input.source, InputSource::Resident) =>
                     {
                         *end = end.map(|prior| prior.max(index + 1));
                     }
-                    PartitionRunner::Native(_)
-                        if input.owner != front.partition.ep
-                            && self.providers[&input.owner]
+                    RegionTarget::Native(_)
+                        if input.owner != front.ep
+                            && self.program.providers[&input.owner]
                                 .device_id()
                                 .is_host_accessible() => {}
                     _ => *end = None,
@@ -5561,15 +5719,15 @@ impl RegionRouting {
         }
         let mut count = 0;
         let mut required_end = first;
-        for (offset, part) in self.partitions[first..].iter().enumerate() {
-            let PartitionRunner::Device(call) = &part.runner else {
+        for (offset, part) in self.program.steps[first..].iter().enumerate() {
+            let RegionTarget::Device(call) = &part.runner else {
                 break;
             };
-            if part.partition.ep != front.partition.ep
+            if part.ep != front.ep
                 || (offset != 0
                     && !can_share_fence(
-                        front.partition.ep,
-                        &self.partitions[first + offset - 1].release_after,
+                        front.ep,
+                        &self.program.steps[first + offset - 1].release_after,
                         &part.input_feeds,
                         |key| {
                             ingress_keys.contains(&key)
@@ -5649,7 +5807,7 @@ impl RegionRouting {
                 let mut sequence = stream.prepare_fixed_sequence(&mut dispatches)?;
                 // The sequence now owns the uploaded ports. Their Host
                 // sources keep their normal last uses, including publication.
-                for input in &self.partitions[first].input_feeds {
+                for input in &self.program.steps[first].input_feeds {
                     run.residents.remove(&(input.value, input.owner));
                 }
                 if sequences.policy == FixedSequencePolicy::Capture && !already_attempted {
@@ -5681,7 +5839,7 @@ impl RegionRouting {
                 recording,
             }) => {
                 let mut transfers = 0;
-                for (slot, input) in self.partitions[first].input_feeds.iter().enumerate() {
+                for (slot, input) in self.program.steps[first].input_feeds.iter().enumerate() {
                     let bytes =
                         self.device_input_bytes(input, run.inputs, run.residents, &mut transfers)?;
                     sequence.refill_input(0, slot, bytes)?;
@@ -5697,12 +5855,12 @@ impl RegionRouting {
                 *calls
             }
         };
-        for (call, part) in self.partitions[first..first + count].iter().enumerate() {
+        for (call, part) in self.program.steps[first..first + count].iter().enumerate() {
             for (output, &value) in part.output_values.iter().enumerate() {
                 // Last use removes this per-run index. The lane's fixed
                 // sequence keeps the backing across invocations.
                 run.residents.insert(
-                    (value, part.partition.ep),
+                    (value, part.ep),
                     RegionValue::FixedOutput {
                         sequence_start: first,
                         call,
@@ -5719,12 +5877,12 @@ impl RegionRouting {
         first: usize,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
     ) -> usize {
-        let PartitionRunner::Device(call) = &self.partitions[first].runner else {
+        let RegionTarget::Device(call) = &self.program.steps[first].runner else {
             return 0;
         };
-        if self.partitions[first + call.max_calls..]
+        if self.program.steps[first + call.max_calls..]
             .iter()
-            .any(|part| matches!(part.runner, PartitionRunner::Device(_)))
+            .any(|part| matches!(part.runner, RegionTarget::Device(_)))
         {
             return 0;
         }
@@ -5776,7 +5934,7 @@ impl RegionRouting {
     }
 
     fn publish_device_outputs(
-        part: &PartitionExecutor,
+        part: &RegionStep,
         outputs: Vec<nxrt_ep_api::abi::PluginDeviceTensor>,
         residents: &mut RegionValues,
     ) -> Result<()> {
@@ -5786,7 +5944,7 @@ impl RegionRouting {
             ));
         }
         for (&value, output) in part.output_values.iter().zip(outputs) {
-            residents.insert((value, part.partition.ep), RegionValue::Opaque(output));
+            residents.insert((value, part.ep), RegionValue::Opaque(output));
         }
         Ok(())
     }
@@ -5812,7 +5970,7 @@ impl RegionRouting {
     }
 
     fn initializer_output(&self, value: ValueId, weight: &WeightRef) -> Result<Tensor> {
-        let metadata = self.graph.value(value);
+        let metadata = self.program.graph.value(value);
         let shape = as_static_shape(metadata.shape()).expect("validated static shape");
         if weight.dtype() != metadata.dtype() || weight.dims() != shape {
             return Err(SessionError::Internal(format!(
@@ -5831,7 +5989,7 @@ impl RegionRouting {
                 value, weight,
             )?);
         }
-        let bytes = self.weights.bytes(weight).ok_or_else(|| {
+        let bytes = self.program.weights.bytes(weight).ok_or_else(|| {
             SessionError::Internal(format!(
                 "initializer graph output value {} ('{}') could not resolve its canonical weight \
                  bytes; keep the WeightStore and any external-data mapping alive for the session",
@@ -5882,6 +6040,7 @@ impl RegionRouting {
             && let Some((region, value)) = self.private_feed
         {
             let name = self
+                .program
                 .graph
                 .value(value)
                 .name
@@ -5935,7 +6094,7 @@ impl RegionRouting {
                 None,
             );
         };
-        if self.first_device.is_some() {
+        if self.program.first_device.is_some() {
             lane.workspace.get_or_insert_default();
         }
         let result = self.execute_bound_plan(native, inputs, extents, lane, target, None);
@@ -5971,7 +6130,8 @@ impl RegionRouting {
     ) -> Result<()> {
         // Retire only after the entire submission has completed.
         for (index, part) in self
-            .partitions
+            .program
+            .steps
             .iter()
             .enumerate()
             .skip(start)
@@ -6038,10 +6198,10 @@ impl RegionRouting {
         #[cfg(test)]
         self.last_release_counts.clear();
         let mut next = 0;
-        while next < self.partitions.len() {
+        while next < self.program.steps.len() {
             let start = next;
-            let (submitted, advanced) = match &self.partitions[start].runner {
-                PartitionRunner::Device(_) => {
+            let (submitted, advanced) = match &self.program.steps[start].runner {
+                RegionTarget::Device(_) => {
                     let mut run = DeviceRun {
                         native,
                         extents,
@@ -6053,7 +6213,7 @@ impl RegionRouting {
                     let device = self.run_device_regions(start, &mut run, lane, append.as_mut());
                     run.finish(start, device)?
                 }
-                PartitionRunner::Native(_) => {
+                RegionTarget::Native(_) => {
                     self.run_native_partition(
                         native,
                         start,
@@ -6080,11 +6240,11 @@ impl RegionRouting {
             next += advanced;
         }
 
-        if self.last_transfer_count != self.plan.transfers.len() {
+        if self.last_transfer_count != self.program.plan.transfers.len() {
             return Err(SessionError::Internal(format!(
                 "heterogeneous execution performed {} transfer(s), but the immutable plan has {}",
                 self.last_transfer_count,
-                self.plan.transfers.len()
+                self.program.plan.transfers.len()
             )));
         }
 
@@ -6094,7 +6254,7 @@ impl RegionRouting {
             }
             tensor
         };
-        for &slot in &self.outputs {
+        for &slot in &self.program.outputs {
             let tensor = match slot {
                 OutputSlot::Repeat(index) => {
                     publication.outputs.repeat_with(index, |tensor| {
@@ -6103,7 +6263,12 @@ impl RegionRouting {
                     continue;
                 }
                 OutputSlot::Forward(value) => {
-                    match Self::producerless_source(&self.graph, value, &self.inputs, inputs)? {
+                    match Self::producerless_source(
+                        &self.program.graph,
+                        value,
+                        &self.inputs,
+                        inputs,
+                    )? {
                         ProducerlessSource::ExternalInput(RegionFeed::Host(view)) => self
                             .copy_host_output_bytes(
                                 view.dtype(),
@@ -6111,7 +6276,7 @@ impl RegionRouting {
                                 view.try_as_bytes()?,
                             )?,
                         ProducerlessSource::ExternalInput(RegionFeed::Tensor(tensor)) => {
-                            let metadata = self.graph.value(value);
+                            let metadata = self.program.graph.value(value);
                             if metadata.dtype() == DataType::String
                                 && (tensor.dtype != DataType::String
                                     || as_static_shape(metadata.shape()).as_deref()
@@ -6156,7 +6321,7 @@ impl RegionRouting {
                         mut source @ (RegionValue::Readback(_)
                         | RegionValue::Opaque(_)
                         | RegionValue::FixedOutput { .. }) => {
-                            let metadata = self.graph.value(value);
+                            let metadata = self.program.graph.value(value);
                             let shape = metadata.shape().iter().map(|dim| match dim {
                                 nxrt_ir::Dim::Static(n) => Ok(*n),
                                 nxrt_ir::Dim::Symbolic(s) => extents.get(s).copied().ok_or_else(|| SessionError::Internal(format!(

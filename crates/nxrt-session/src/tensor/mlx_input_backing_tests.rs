@@ -1600,6 +1600,64 @@ fn mixed_fixture(with_factor: bool, scoped: bool) -> MixedFixture {
 
 #[test]
 #[ignore = "requires NXRT_MLX_PLUGIN_PATH, fresh trace and actual Metal"]
+fn mlx_routed_verify_interleaves_scoped_host_boundaries() {
+    let MixedFixture {
+        mut session,
+        shape,
+        memory,
+        manager,
+        books,
+    } = mixed_fixture(false, true);
+    session.warmup(&[]).unwrap();
+    session.enable_verify_sibling().unwrap();
+    let verify = session.verify_exec.as_deref().unwrap();
+    for (primary, sibling) in session.exec.native_regions().zip(verify.native_regions()) {
+        assert_ne!(primary.instance_id(), sibling.instance_id());
+        assert!(Arc::ptr_eq(
+            primary.execution_resources().unwrap(),
+            sibling.execution_resources().unwrap()
+        ));
+    }
+    let mut binding = session
+        .allocate_device_output_binding("y", DataType::Float32, shape.to_vec(), shape.to_vec())
+        .unwrap();
+    for (verify, byte, expected) in [
+        (false, 0x38, -1.),
+        (true, 0x40, -4.),
+        (false, 0x44, -9.),
+        (true, 0x38, -1.),
+    ] {
+        let x = Tensor::from_raw(
+            DataType::Float8E4M3FN,
+            shape.to_vec(),
+            &vec![byte; shape[0]],
+        )
+        .unwrap();
+        let feeds = [("x", &x)];
+        let ports = std::slice::from_mut(&mut binding);
+        let result = if verify {
+            session.run_verify_sibling_with_device_bindings(&feeds, ports)
+        } else {
+            session.run_with_device_bindings(&feeds, ports)
+        }
+        .unwrap();
+        assert!(result[0].is_none());
+        assert_eq!(
+            binding.read_bytes().unwrap(),
+            Tensor::from_f32(&shape, &vec![expected; shape[0]])
+                .unwrap()
+                .as_bytes()
+        );
+    }
+    drop(binding);
+    drop(session);
+    memory.trim_idle(u64::MAX).unwrap();
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    assert_eq!(books.used(Tier::Host), 0);
+}
+
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH, fresh trace and actual Metal"]
 fn mlx_mixed_session_imports_warmed_cpu_boundary() {
     check_mixed_imports(false);
 }
@@ -1936,6 +1994,27 @@ fn mlx_mixed_tensor_scatter_reuses_bound_state() {
             .unwrap();
         persistent.write_bytes(0, distinct.as_bytes()).unwrap();
         let address = persistent.device_ptr();
+        // A second compiled writer must never inherit the primary writer's
+        // range permission, even when both contexts use the same provider.
+        session.enable_verify_sibling().unwrap();
+        for offset in [0, 8 - rows, 0] {
+            let position = Tensor::from_i64(&[1], &[offset as i64]).unwrap();
+            let feeds = [("data", &state), ("raw", &raw), ("start", &position)];
+            let cpu = reference.run(&feeds).unwrap();
+            let verify = session
+                .run_verify_sibling_with_device_bindings(&feeds, &mut [])
+                .unwrap();
+            assert_eq!(verify[0].as_ref().unwrap().as_bytes(), cpu[0].as_bytes());
+            assert_eq!(verify[1].as_ref().unwrap().as_bytes(), raw.as_bytes());
+        }
+        let error = session
+            .run_verify_sibling_with_device_bindings(
+                &[("raw", &raw), ("start", &start)],
+                std::slice::from_mut(&mut persistent),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("prepare_host_alias"), "{error}");
+        assert_eq!(persistent.read_bytes().unwrap(), distinct.as_bytes());
         let mut lane = session.execution_lane();
         lane.prepare_with_device_bindings(
             &[("raw", &raw), ("start", &start)],
@@ -1984,7 +2063,8 @@ fn mlx_mixed_tensor_scatter_reuses_bound_state() {
     let mut expected = Vec::new();
     for count in [32, 64] {
         expected.extend([(Some(count), None); 4]);
-        expected.push((None, Some(256)));
+        // One distinct output and three full verification results.
+        expected.extend([(None, Some(256)); 4]);
         expected.extend([(Some(count), None); 2]);
     }
     assert_eq!(bytes, expected);
