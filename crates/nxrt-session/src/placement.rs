@@ -965,11 +965,16 @@ impl PlacementPlanner {
             return Ok(None);
         }
         let mut source = graph.clone();
-        context
-            .preparation
-            .normalize_validate_source(&mut source, false)?;
-        let analyses = analyze_graph(&source, self.control.phase).nodes;
-        let pinned = hard.resolve_pins(&source, &analyses)?;
+        // Keep discovery in canonical source coordinates. The ordinary
+        // session ingress and the selected provider still validate semantics.
+        source.normalize_domains();
+        let analyses =
+            (!hard.pins.is_empty()).then(|| analyze_graph(&source, self.control.phase).nodes);
+        let pinned = if let Some(analyses) = &analyses {
+            hard.resolve_pins(&source, analyses)?
+        } else {
+            HashMap::new()
+        };
         let unpinned = pinned.is_empty();
         if unpinned && !context.compare_unpinned_covers {
             return Ok(None);
@@ -1004,6 +1009,7 @@ impl PlacementPlanner {
                 return Ok(None);
             }
         }
+        let analyses = analyses.unwrap_or_else(|| analyze_graph(&source, self.control.phase).nodes);
         if pinned.iter().any(|(node, (ep, _))| {
             hardware_rejection(&analyses[node], &candidates[ep].hardware_profile).is_some()
         }) {

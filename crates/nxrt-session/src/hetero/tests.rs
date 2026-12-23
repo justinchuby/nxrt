@@ -1973,66 +1973,92 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
         },
     );
     let enabled = crate::session_build::hetero_placement_env_enabled(true);
-    for (has_model, has_dispatch, has_bandwidth, level) in [
-        (true, true, true, "none"),
-        (true, false, true, "none"),
-        (true, true, false, "none"),
-        (false, true, true, "none"),
-        (true, true, true, "basic"),
+    #[derive(Debug, PartialEq, Eq)]
+    enum Case {
+        Calibrated,
+        LowerBound,
+        Unknown,
+        NoModel,
+        Basic,
+        Budgeted,
+        MissingOffer,
+    }
+    for case in [
+        Case::Calibrated,
+        Case::LowerBound,
+        Case::Unknown,
+        Case::NoModel,
+        Case::Basic,
+        Case::Budgeted,
+        Case::MissingOffer,
     ] {
-        let query = enabled && has_model && level == "none";
-        let compiled = query && has_dispatch && has_bandwidth;
-        let provider = |bytes: [u64; 2]| {
+        let query = enabled && !matches!(case, Case::NoModel | Case::Basic | Case::Budgeted);
+        let compiled = query && case == Case::Calibrated;
+        let provider = |bytes: [u64; 2], first: bool| {
             let mut provider = AcceleratorEp::new(if compiled {
                 vec![]
             } else {
                 vec!["Neg", "Relu"]
             });
-            let profile = EpHardwareProfile::from_device_profile(if has_bandwidth {
-                profile.clone()
-            } else {
+            let mut profile = EpHardwareProfile::from_device_profile(if case == Case::Unknown {
                 DeviceProfile::new("uncalibrated Host memory")
-            });
-            provider.hardware_profile = Some(if has_dispatch {
-                profile.with_dispatch_overhead(Duration::ZERO)
             } else {
-                profile
+                profile.clone()
             });
+            if case != Case::LowerBound {
+                profile = profile.with_dispatch_overhead(Duration::ZERO);
+            }
+            if case == Case::Budgeted && !first {
+                profile = profile.with_memory_capacity_bytes(1 << 20);
+            }
+            provider.hardware_profile = Some(profile);
             provider.device = DeviceId::cpu();
             provider.host_model_paths = Some(ModelPathLog::default());
             provider.return_host_artifact = true;
+            provider.host_work_failure =
+                Some("work requested without complete independent coverage");
             provider.host_offers = Some(
                 nodes
                     .iter()
                     .zip(bytes)
+                    .filter(|&(id, _)| case != Case::MissingOffer || !first || *id == nodes[0])
                     .map(|(&id, bytes)| {
                         let node = graph.node(id);
                         SourceRegionClaim {
                             node_ids: vec![id],
                             input_values: node.input_values().collect(),
                             output_values: node.output_values().collect(),
-                            lowered_work: Some(Arc::from([KernelStructure::from_bytes(bytes)
-                                .with_flops(0)
-                                .with_launch_count(0)])),
+                            lowered_work: (case != Case::MissingOffer || first).then(|| {
+                                Arc::from([KernelStructure::from_bytes(bytes)
+                                    .with_flops(0)
+                                    .with_launch_count(0)])
+                            }),
                         }
                     })
                     .collect(),
             );
             Arc::new(provider)
         };
-        let neg = provider([10, 200]);
-        let relu = provider([200, 15]);
+        let neg = provider([10, 200], true);
+        let relu = provider([200, 15], false);
         let mut builder = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights())
             .execution_providers(crate::ExecutionProviderOrder::new(neg.clone()).then(relu.clone()))
-            .option("optimization", level)
+            .option(
+                "optimization",
+                if case == Case::Basic { "basic" } else { "none" },
+            )
             .placement_control(PlacementControl::new());
-        if has_model {
+        if case != Case::NoModel {
             builder = builder.placement_cost_model(model.clone());
         }
         let mut session = builder.build().unwrap();
         let plan = session.placement_plan().unwrap();
-        assert_eq!(plan.heterogeneous.is_compiled_host_cover(), compiled);
+        assert_eq!(
+            plan.heterogeneous.is_compiled_host_cover(),
+            compiled,
+            "{case:?}"
+        );
         if compiled {
             assert_eq!(plan.heterogeneous.node_placement[&nodes[0]], EpId(0));
             assert_eq!(plan.heterogeneous.node_placement[&nodes[1]], EpId(1));
@@ -2059,6 +2085,64 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
             [1., 0., 3., 0.]
         );
     }
+}
+
+#[test]
+fn unpinned_host_placement_keeps_required_provider_preparation_for_ineligible_candidates() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 11);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut expand = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![y]);
+    expand
+        .attributes
+        .insert("axes".into(), Attribute::Ints(vec![0]));
+    graph.insert_node(expand);
+    let mut primary = AcceleratorEp::new(vec!["Unsqueeze"]);
+    primary.device = DeviceId::cpu();
+    primary.host_model_paths = Some(ModelPathLog::default());
+    primary.host_root_probes = Some(Arc::new(AtomicUsize::new(0)));
+    let primary = Arc::new(primary);
+    let mut other = AcceleratorEp::new(vec![]);
+    other.device = DeviceId::cpu();
+    other.host_model_paths = Some(ModelPathLog::default());
+    other.hardware_profile = Some(
+        EpHardwareProfile::from_device_profile(DeviceProfile::new("bounded Host compiler"))
+            .with_memory_capacity_bytes(1 << 20),
+    );
+    let other = Arc::new(other);
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, weights())
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(primary.clone()).then(other.clone()),
+        )
+        .option("optimization", "none")
+        .placement_control(PlacementControl::new())
+        .placement_cost_model(PlacementCostModel::new())
+        .build()
+        .unwrap();
+    assert!(session.exec.adopted_native_host_program());
+    assert_eq!(
+        *primary.host_root_rewrite_limits.lock().unwrap(),
+        [(true, false)]
+    );
+    for provider in [primary, other] {
+        assert!(
+            provider
+                .host_model_paths
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let x = Tensor::from_f32(&[2], &[-1., 3.]).unwrap();
+    let output = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(output[0].shape, [1, 2]);
+    assert_eq!(output[0].to_vec_f32(), [-1., 3.]);
 }
 
 #[test]
