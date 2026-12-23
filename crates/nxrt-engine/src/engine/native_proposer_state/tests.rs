@@ -1594,7 +1594,7 @@ fn accepted_fixture(private: &str, kernel: Option<&str>) -> anyhow::Result<tempf
             let mut cell = metadata["pipeline"]["workflow"]["state"][&old].clone();
             cell["service_group"] = serde_yaml::Value::String("mtp_kv".into());
             metadata["pipeline"]["workflow"]["state"][&name] = cell;
-            let binding = group["ports"]["decoder"][&old].clone();
+            let binding = group["binding"]["ports"]["decoder"][&old].clone();
             let input = binding["input"]
                 .as_str()
                 .context("actual head input binding")?;
@@ -1618,7 +1618,7 @@ fn accepted_fixture(private: &str, kernel: Option<&str>) -> anyhow::Result<tempf
                 .context("rollback inventory")?
                 .push(serde_yaml::Value::String(name));
         }
-        group["ports"] =
+        group["binding"]["ports"] =
             serde_yaml::to_value(std::collections::BTreeMap::from([("mtp", aliases)]))?;
         metadata["pipeline"]["workflow"]["serving"]["state_service"]["groups"]["mtp_kv"] = group;
         metadata["speculative"]["proposal_execution"]["state"]["recurrent"] =

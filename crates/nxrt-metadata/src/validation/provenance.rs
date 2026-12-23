@@ -808,11 +808,11 @@ pub(super) fn validate_token_context_component(
 /// only owed by components the workflow says own attention state.
 pub(super) fn validate_attention_component_declares_sequence_role(
     group_name: &str,
-    group: &crate::schema::StateGroupContract,
+    group: &crate::schema::TensorStateGroup,
     workflow: &WorkflowSpec,
     errors: &mut Vec<String>,
 ) {
-    if !crate::decoder_abi::is_self_attention(group.kind) {
+    if !crate::decoder_abi::is_self_attention(group.binding.kind) {
         return;
     }
     // Only a package that depends on the single-decoder lowering can be hurt by
@@ -837,7 +837,7 @@ pub(super) fn validate_attention_component_declares_sequence_role(
     if neural_components != 1 {
         return;
     }
-    for component_name in group.ports.keys() {
+    for component_name in group.binding.ports.keys() {
         let Some(component) = workflow.components.get(component_name) else {
             continue;
         };

@@ -5631,12 +5631,11 @@
     },
     "StateGroupContract": {
       "additionalProperties": false,
-      "description": "One semantic group of model state sharing a kind, geometry, and graph ABI.",
+      "description": "Management facts shared by related slots. B describes the graph boundary\nindependently of retention, reuse, recovery and portable checkpoint policy.\nA group is neither a physical allocation nor a transaction boundary.",
       "properties": {
-        "aliasing": {
-          "$ref": "#/$defs/StateAliasing",
-          "default": "forbidden",
-          "description": "Whether the component may write `present` into the `past` buffer."
+        "binding": {
+          "$ref": "#/$defs/TensorStateBinding",
+          "description": "The selected graph interface. No implicit tensor expansion."
         },
         "checkpoint": {
           "anyOf": [
@@ -5649,17 +5648,6 @@
           ],
           "description": "The versioned checkpoint adapter through which this group's state may\nleave the process portably.\n\nAbsent means the group's state is private: it may still move between\nprocesses, but only through a private runtime protocol that requires a\nmatching protocol and build on both ends (prefill/decode disaggregation,\nencoder/decoder interchange). Those transfers are fast precisely because\nthey are not portable, and treating one as a portable export is how a\ncluster silently corrupts state across a rolling upgrade."
         },
-        "compression": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/CompressedRecordContract"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Token-to-record progression shared by a compressed stream and its carries."
-        },
         "extension": {
           "anyOf": [
             {
@@ -5670,52 +5658,6 @@
             }
           ],
           "description": "Required runtime service, admitted by exact identity and version."
-        },
-        "kind": {
-          "$ref": "#/$defs/StateKind",
-          "description": "Semantic kind of the state in this group."
-        },
-        "layout": {
-          "description": "Graph-visible element layout of the state tensors.",
-          "type": "string"
-        },
-        "logical_lengths": {
-          "description": "Semantic state cell holding the current logical length of each row.\n\nRequired only when the logical length is graph-visible. Absent means the\nruntime derives length from its private sequence table.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "port_templates": {
-          "additionalProperties": {
-            "items": {
-              "$ref": "#/$defs/StatePortTemplate"
-            },
-            "type": "array"
-          },
-          "description": "Compact layer-indexed port templates keyed by component name.\n\nExpanded once at load time into canonical `workflow.state` cells,\n`ports`, and component port contracts (unless the component uses\ngraph-inferred ONNX ports).",
-          "type": "object"
-        },
-        "ports": {
-          "additionalProperties": {
-            "additionalProperties": {
-              "$ref": "#/$defs/StatePortAlias"
-            },
-            "type": "object"
-          },
-          "default": {},
-          "type": "object"
-        },
-        "quantization": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/StateQuantizationContract"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Optional quantized state storage contract (e.g., FP8/INT8/INT4 KV cache\nstorage for long-context or edge serving). Absent means the state uses\nthe tensor contract's unquantized element dtype directly."
         },
         "recovery": {
           "$ref": "#/$defs/StateRecovery",
@@ -5742,38 +5684,10 @@
             "prefix_reusable": false
           },
           "description": "Prefix reuse and eviction semantics of this group."
-        },
-        "sequence_axis": {
-          "description": "Axis whose extent represents logical sequence positions.\n\nRequired for sequence-growing and indexed-scatter state. Fixed-size\nrecurrent state updated by replacement has no logical sequence extent\nand therefore omits this field.",
-          "format": "uint",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "total_length": {
-          "description": "Graph-visible total-length input, when the component reads one.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "update": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/StateUpdate"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "How the graph writes each step's positions into this group's buffers.\n\nAbsent means the buffer extends along `sequence_axis` as the sequence\ngrows, which is the historical behavior. `indexed_scatter` declares a\nbuffer of fixed capacity whose new positions are written at destinations\nthe graph reads from a declared value. That distinction is what makes\nrewind, row replacement, and inactive-row compaction expressible: in a\ngrowing buffer the valid region is the whole tensor, while in a\nfixed-capacity buffer it is a declared prefix that the shape cannot\nreveal.\n\nThis describes the GRAPH's update discipline, not an allocator. The\nphysical buffer and where it lives remain runtime-owned."
         }
       },
       "required": [
-        "kind",
-        "layout"
+        "binding"
       ],
       "type": "object"
     },
@@ -6206,7 +6120,7 @@
                 "type": "string"
               },
               "default": {},
-              "description": "Per-component input port that receives the destinations, keyed by\ncomponent name.\n\nThe same class of fact as [`StateGroupContract::ports`]: which port\nof which component carries this group's ABI. A runtime cannot\nrecover it from the step graph, because destinations are an ordinary\ninteger vector and are shape-indistinguishable from every other\ninteger control input.",
+              "description": "Per-component input port that receives the destinations, keyed by\ncomponent name.\n\nThe same class of fact as [`TensorStateBinding::ports`]: which port\nof which component carries this group's ABI. A runtime cannot\nrecover it from the step graph, because destinations are an ordinary\ninteger vector and are shape-indistinguishable from every other\ninteger control input.",
               "type": "object"
             }
           },
@@ -6468,6 +6382,106 @@
       "required": [
         "shard_axis",
         "max_shards"
+      ],
+      "type": "object"
+    },
+    "TensorStateBinding": {
+      "additionalProperties": false,
+      "description": "Observable tensor ABI. These constraints apply only to tensor ports.\nDevice storage, packing and allocation decisions stay with the executor.",
+      "properties": {
+        "aliasing": {
+          "$ref": "#/$defs/StateAliasing",
+          "default": "forbidden",
+          "description": "Whether the component may write `present` into the `past` buffer."
+        },
+        "compression": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CompressedRecordContract"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Token-to-record progression shared by a compressed stream and its carries."
+        },
+        "kind": {
+          "$ref": "#/$defs/StateKind",
+          "description": "Semantic kind of the state in this group."
+        },
+        "layout": {
+          "description": "Graph-visible element layout of the state tensors.",
+          "type": "string"
+        },
+        "logical_lengths": {
+          "description": "Semantic state cell holding the current logical length of each row.\n\nRequired only when the logical length is graph-visible. Absent means the\nruntime derives length from its private sequence table.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "port_templates": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/StatePortTemplate"
+            },
+            "type": "array"
+          },
+          "description": "Compact layer-indexed port templates keyed by component name.\n\nExpanded once at load time into canonical `workflow.state` cells,\n`ports`, and component port contracts (unless the component uses\ngraph-inferred ONNX ports).",
+          "type": "object"
+        },
+        "ports": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "$ref": "#/$defs/StatePortAlias"
+            },
+            "type": "object"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "quantization": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StateQuantizationContract"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional quantized state storage contract (e.g., FP8/INT8/INT4 KV cache\nstorage for long-context or edge serving). Absent means the state uses\nthe tensor contract's unquantized element dtype directly."
+        },
+        "sequence_axis": {
+          "description": "Axis whose extent represents logical sequence positions.\n\nRequired for sequence-growing and indexed-scatter state. Fixed-size\nrecurrent state updated by replacement has no logical sequence extent\nand therefore omits this field.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "total_length": {
+          "description": "Graph-visible total-length input, when the component reads one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "update": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StateUpdate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How the graph writes each step's positions into this group's buffers.\n\nAbsent means the buffer extends along `sequence_axis` as the sequence\ngrows, which is the historical behavior. `indexed_scatter` declares a\nbuffer of fixed capacity whose new positions are written at destinations\nthe graph reads from a declared value. That distinction is what makes\nrewind, row replacement, and inactive-row compaction expressible: in a\ngrowing buffer the valid region is the whole tensor, while in a\nfixed-capacity buffer it is a declared prefix that the shape cannot\nreveal.\n\nThis describes the GRAPH's update discipline, not an allocator. The\nphysical buffer and where it lives remain runtime-owned."
+        }
+      },
+      "required": [
+        "kind",
+        "layout"
       ],
       "type": "object"
     },

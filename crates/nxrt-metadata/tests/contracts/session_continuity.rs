@@ -365,10 +365,11 @@ fn a_session_cell_whose_group_has_no_alias_for_it_is_refused() {
       state_service:
         groups:
           decoder_cache:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            ports: {}
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              ports: {}
     state:
 "#;
     let group_without_alias = document(&conversation_cell(&[("service_group", "decoder_cache")]))

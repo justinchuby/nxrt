@@ -156,9 +156,9 @@ fn accepted_mtp_contract() -> InferenceMetadata {
         ("mtp_cache.value", "decoder_kv.0001"),
     ]
     .into_iter()
-    .map(|(state, source)| (state.into(), group.ports["decoder"][source].clone()))
+    .map(|(state, source)| (state.into(), group.binding.ports["decoder"][source].clone()))
     .collect();
-    group.ports.insert("mtp".into(), aliases);
+    group.binding.ports.insert("mtp".into(), aliases);
     let speculative = metadata.speculative.as_mut().expect("MTP declaration");
     speculative
         .rollback_state
@@ -203,6 +203,7 @@ fn mtp_accepted_prefix_requires_real_read_write_state_alias() {
         .groups
         .get_mut("decoder_kv")
         .unwrap()
+        .binding
         .ports
         .get_mut("mtp")
         .unwrap()
@@ -234,6 +235,7 @@ fn mtp_accepted_prefix_rejects_missing_and_mismatched_alias_before_execution() {
         .groups
         .get_mut("decoder_kv")
         .unwrap()
+        .binding
         .ports
         .remove("mtp");
     let errors = validate_metadata(&missing).expect_err("unowned recurrence must be rejected");
@@ -310,19 +312,19 @@ fn accepted_conditioning_contract() -> InferenceMetadata {
         "contract": contract, "role": {"kind":"opaque"}, "source":{"kind":"literal"}, "default":0.0,
     })).unwrap());
     let mut group = workflow.serving.as_ref().unwrap().state_service.groups["decoder_kv"].clone();
-    let mut alias = group.ports["mtp"]["mtp_cache.key"].clone();
+    let mut alias = group.binding.ports["mtp"]["mtp_cache.key"].clone();
     alias.input = "hidden_states".into();
     alias.output = Some("mtp_hidden".into());
     alias.role = None;
     alias.layer = None;
-    group.kind = StateKind::Recurrent;
-    group.sequence_axis = None;
-    group.layout = "BSH".into();
-    group.logical_lengths = None;
-    group.total_length = None;
-    group.update = Some(StateUpdate::Replace);
+    group.binding.kind = StateKind::Recurrent;
+    group.binding.sequence_axis = None;
+    group.binding.layout = "BSH".into();
+    group.binding.logical_lengths = None;
+    group.binding.total_length = None;
+    group.binding.update = Some(StateUpdate::Replace);
     group.reuse = Default::default();
-    group.ports = std::collections::BTreeMap::from([(
+    group.binding.ports = std::collections::BTreeMap::from([(
         "mtp".into(),
         std::collections::BTreeMap::from([("mtp.conditioning".into(), alias)]),
     )]);

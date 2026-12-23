@@ -76,6 +76,29 @@ pipeline:
 
 ## 2. Autoregressive Decoder LLM (Compact `port_templates` + Hybrid / Quantized State)
 
+### State groups and graph bindings
+
+A group describes what its owner must preserve across invocations. A binding
+describes what the graph exchanges. For example, the same retention policy
+can apply to caches whose head widths differ. Group membership comes from
+each slot's `service_group`. It does not authorize a write, imply shared
+storage or define which updates commit together.
+
+| Fact | Where to declare it |
+|---|---|
+| Retention, reuse, recovery dependencies, branch authorization, extension and portable checkpoint | `state_service.groups.<id>` |
+| Tensor kind, graph-visible layout, sequence axis, alias constraints, update, lengths, compressed records and numerical contract | `state_service.groups.<id>.binding` |
+| Explicit tensor aliases or layer templates | `binding.ports` or `binding.port_templates` |
+
+The Rust type `StateGroupContract<B>` keeps the management fields independent
+of the port contract. The tensor workflow uses `TensorStateGroup` with
+`B = TensorStateBinding`. Only the tensor binding needs a layout. Rebuild
+flat declarations with this nesting. Mixing flat and nested fields is an
+error even if the values agree. A per-component read-only alias has an
+input and no successor. A writable alias must bind its own output.
+
+
+
 Use `port_templates` with `layers: { kind: range, start, count }` or
 `{ kind: explicit, indices: [...] }`, omit `initializer` to auto-synthesize
 typed zero seeds, and wire entire groups with `state_groups` and
@@ -168,45 +191,47 @@ pipeline:
       state_service:
         groups:
           full_kv:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            aliasing: permitted
-            quantization: { dtype: float8_e4m3fn, group_size: 64, symmetric: true }
-            port_templates:
-              decoder:
-                - input: "past_key_values.{layer}.key"
-                  output: "present.{layer}.key"
-                  role: key
-                  contract: { dtype: float16, shape: [batch, 8, sequence, 128], batch_layout: { kind: request_aligned, axis: 0 } }
-                  recurrence: { kind: invariant }
-                  layers: { kind: explicit, indices: [3, 7, 11, 15] }
-                - input: "past_key_values.{layer}.value"
-                  output: "present.{layer}.value"
-                  role: value
-                  contract: { dtype: float16, shape: [batch, 8, sequence, 128], batch_layout: { kind: request_aligned, axis: 0 } }
-                  recurrence: { kind: invariant }
-                  layers: { kind: explicit, indices: [3, 7, 11, 15] }
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: permitted
+              quantization: { dtype: float8_e4m3fn, group_size: 64, symmetric: true }
+              port_templates:
+                decoder:
+                  - input: "past_key_values.{layer}.key"
+                    output: "present.{layer}.key"
+                    role: key
+                    contract: { dtype: float16, shape: [batch, 8, sequence, 128], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [3, 7, 11, 15] }
+                  - input: "past_key_values.{layer}.value"
+                    output: "present.{layer}.value"
+                    role: value
+                    contract: { dtype: float16, shape: [batch, 8, sequence, 128], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [3, 7, 11, 15] }
           sliding_kv:
-            kind: sliding_attention
             retention: { window_size: 4096, sink_tokens: 4 }
-            sequence_axis: 2
-            layout: bnsh
-            aliasing: permitted
-            port_templates:
-              decoder:
-                - input: "past_key_values.{layer}.key"
-                  output: "present.{layer}.key"
-                  role: key
-                  contract: { dtype: float16, shape: [batch, 8, sequence, 128], batch_layout: { kind: request_aligned, axis: 0 } }
-                  recurrence: { kind: invariant }
-                  layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
-                - input: "past_key_values.{layer}.value"
-                  output: "present.{layer}.value"
-                  role: value
-                  contract: { dtype: float16, shape: [batch, 8, sequence, 128], batch_layout: { kind: request_aligned, axis: 0 } }
-                  recurrence: { kind: invariant }
-                  layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
+            binding:
+              kind: sliding_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: permitted
+              port_templates:
+                decoder:
+                  - input: "past_key_values.{layer}.key"
+                    output: "present.{layer}.key"
+                    role: key
+                    contract: { dtype: float16, shape: [batch, 8, sequence, 128], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
+                  - input: "past_key_values.{layer}.value"
+                    output: "present.{layer}.value"
+                    role: value
+                    contract: { dtype: float16, shape: [batch, 8, sequence, 128], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
     steps:
       - kind: loop
         continue_when: active
@@ -941,7 +966,7 @@ instead of assembling untyped YAML/JSON maps by hand. Every document emitted by
 use std::num::NonZeroUsize;
 use nxrt_metadata::{
     HardwareRequirements, LayerIndices, MetadataBuilder, ShapeRecurrence,
-    StateAliasing, StateGroupBuilder, StateQuantizationContract,
+    StateAliasing, TensorStateGroupBuilder, StateQuantizationContract,
     StateQuantizationDType, TensorContract, WorkflowBuilder, dim_fixed, dim_sym,
 };
 
@@ -951,7 +976,7 @@ let kv_contract = TensorContract::new(
 )
 .request_aligned(0);
 
-let full_kv = StateGroupBuilder::full_attention("bnsh")
+let full_kv = TensorStateGroupBuilder::full_attention("bnsh")
     .aliasing(StateAliasing::Permitted)
     .quantization(StateQuantizationContract {
         dtype: StateQuantizationDType::Float8E4m3fn,

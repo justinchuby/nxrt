@@ -41,7 +41,7 @@ pub mod validation;
 pub mod version;
 
 pub use builder::{
-    MetadataBuilder, StateGroupBuilder, WorkflowBuilder, dim_any, dim_fixed, dim_sym,
+    MetadataBuilder, TensorStateGroupBuilder, WorkflowBuilder, dim_any, dim_fixed, dim_sym,
 };
 pub use cache::{CacheDependencies, cache_dependencies};
 pub use decoder_abi::{decoder_abi, named_state_kv_layout};
@@ -94,15 +94,15 @@ pub use schema::{
     StatePortAlias, StatePortRole, StatePortTemplate, StateQuantizationContract,
     StateQuantizationDType, StateRecovery, StateReleaseBoundary, StateReuse, StateServiceContract,
     StateUpdate, StaticCacheIoSpec, TargetVerification, TaskProfile, TensorContract,
-    TensorDimension, TokenEmbeddingSource, TokenFacts, TokenizerArtifactFormat, TokenizerFacts,
-    ToolProtocolDeclaration, VisionOutputBinding, VisionPreprocessingProgram, VisionSizeSpec,
-    VisionTransform, WindowRetention, WorkflowBranchOutput, WorkflowCarry, WorkflowComponent,
-    WorkflowEmitMode, WorkflowInput, WorkflowInputSource, WorkflowLoopCarry,
-    WorkflowLoopCarrySource, WorkflowLoopIteration, WorkflowLoopTermination, WorkflowManifest,
-    WorkflowNode, WorkflowOutput, WorkflowOutputFamily, WorkflowOutputRole,
-    WorkflowPublicationMode, WorkflowSpec, WorkflowStateCell, WorkflowStateClass,
-    WorkflowStateScope, WorkflowStep, WorkflowStoragePolicy, WorkflowView, WorkflowWindowEdge,
-    WorkflowWindowStartup,
+    TensorDimension, TensorStateBinding, TensorStateGroup, TokenEmbeddingSource, TokenFacts,
+    TokenizerArtifactFormat, TokenizerFacts, ToolProtocolDeclaration, VisionOutputBinding,
+    VisionPreprocessingProgram, VisionSizeSpec, VisionTransform, WindowRetention,
+    WorkflowBranchOutput, WorkflowCarry, WorkflowComponent, WorkflowEmitMode, WorkflowInput,
+    WorkflowInputSource, WorkflowLoopCarry, WorkflowLoopCarrySource, WorkflowLoopIteration,
+    WorkflowLoopTermination, WorkflowManifest, WorkflowNode, WorkflowOutput, WorkflowOutputFamily,
+    WorkflowOutputRole, WorkflowPublicationMode, WorkflowSpec, WorkflowStateCell,
+    WorkflowStateClass, WorkflowStateScope, WorkflowStep, WorkflowStoragePolicy, WorkflowView,
+    WorkflowWindowEdge, WorkflowWindowStartup,
 };
 pub use session_state::{
     SessionStateCarrier, SessionStateFacts, classify_session_state, session_group_aliases,

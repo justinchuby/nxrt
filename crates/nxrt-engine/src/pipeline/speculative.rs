@@ -73,10 +73,11 @@ fn dense_prefix_axes(
                 service.group
             )
         })?;
-        let coordinate = group.coordinate.with_context(|| format!(
+        let coordinate = group.binding.coordinate.with_context(|| format!(
                 "rollback_state cell '{name}' declares no sequence axis, supply an exact snapshot or replay"
             ))?;
         let variable_axis = match &group
+            .binding
             .members
             .get(name)
             .with_context(|| format!("state group '{}' lacks member '{name}'", service.group))?
@@ -88,10 +89,10 @@ fn dense_prefix_axes(
         };
         anyhow::ensure!(
             variable_axis == Some(coordinate.axis)
-                && group.logical_lengths.is_none()
+                && group.binding.logical_lengths.is_none()
                 && coordinate.domain == StateCoordinateDomain::Sequence
                 && cell.update == StateUpdateRelation::Append
-                && group.compression.is_none()
+                && group.binding.compression.is_none()
                 && group.retention.is_none()
                 && group.extension.is_none(),
             "rollback_state cell '{name}' requires recovery through its store, only full append histories support dense truncation"
@@ -454,6 +455,7 @@ impl CandidateTreeExecutionPlan {
             .values()
             .find_map(|group| {
                 group
+                    .binding
                     .ports
                     .get(component)?
                     .iter()
@@ -1556,6 +1558,7 @@ impl<'a> DFlashPlan<'a> {
             .iter()
             .find_map(|(_, group)| {
                 group
+                    .binding
                     .ports
                     .get(component)?
                     .iter()
@@ -1578,7 +1581,7 @@ impl<'a> DFlashPlan<'a> {
                 .as_ref()
                 .and_then(|serving| {
                     serving.state_service.groups.values().find_map(|group| {
-                        group.ports.iter().find_map(|(component, aliases)| {
+                        group.binding.ports.iter().find_map(|(component, aliases)| {
                             let alias = aliases.get(cell)?;
                             if alias.access != StatePortAccess::ReadWrite {
                                 return None;
@@ -1642,7 +1645,7 @@ impl<'a> DFlashPlan<'a> {
 
 /// Proposer ports that are read-only views of another component's state.
 ///
-/// `serving.state_service.groups[*].ports.<proposer>` declares an alias with
+/// `serving.state_service.groups[*].binding.ports.<proposer>` declares an alias with
 /// `access: read_only`: the port is not an input of the proposer's own, it *is*
 /// the cell some other component owns. Binding it from the value the pass
 /// started with hands a drafter the cache as it stood *before* the owner ran —
@@ -1664,7 +1667,7 @@ fn borrowed_state_bindings(
     };
     let mut bound = BTreeMap::new();
     for group in serving.state_service.groups.values() {
-        let Some(borrowed) = group.ports.get(proposer) else {
+        let Some(borrowed) = group.binding.ports.get(proposer) else {
             continue;
         };
         for (cell, alias) in borrowed {
@@ -1678,16 +1681,20 @@ fn borrowed_state_bindings(
             // is not a state transition — binding a drafter to another
             // drafter's discarded output would be the same silent wrong answer
             // this function exists to remove.
-            let mut owners = group.ports.iter().filter_map(|(component, aliases)| {
-                if component == proposer {
-                    return None;
-                }
-                let alias = aliases.get(cell)?;
-                if alias.access != StatePortAccess::ReadWrite {
-                    return None;
-                }
-                Some((component.as_str(), alias.output.as_ref()?.as_str()))
-            });
+            let mut owners = group
+                .binding
+                .ports
+                .iter()
+                .filter_map(|(component, aliases)| {
+                    if component == proposer {
+                        return None;
+                    }
+                    let alias = aliases.get(cell)?;
+                    if alias.access != StatePortAccess::ReadWrite {
+                        return None;
+                    }
+                    Some((component.as_str(), alias.output.as_ref()?.as_str()))
+                });
             // The speculative target is the owner a proposer borrows from when
             // more than one component advances the cell; picking whichever
             // component sorted first would reintroduce a stale borrow by a
@@ -4278,7 +4285,7 @@ impl WorkflowRuntime {
             };
             let accepted_value = match commit {
                 MaskedBlockStateCommit::Sequence { .. } => {
-                    let axis = group.sequence_axis.with_context(|| {
+                    let axis = group.binding.sequence_axis.with_context(|| {
                         format!("DFlash sequence state '{cell}' has no sequence axis")
                     })?;
                     let baseline = transaction.baseline.get(cell).with_context(|| {
@@ -5718,6 +5725,7 @@ fn target_state_output(workflow: &WorkflowSpec, component: &str, cell: &str) -> 
     let service = &workflow.serving.as_ref()?.state_service;
     service.groups.values().find_map(|group| {
         group
+            .binding
             .ports
             .get(component)
             .and_then(|ports| ports.get(cell))

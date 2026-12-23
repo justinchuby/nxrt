@@ -73,8 +73,8 @@ pipeline:
     serving:
       state_service:
         groups:
-          a: {kind: full_attention, layout: bhsd, sequence_axis: 2, ports: {m: {k: {role: key, layer: 2, input: ki, output: ko}, v: {role: value, layer: 2, input: vi, output: vo}}}}
-          b: {kind: recurrent, layout: bsh, sequence_axis: 1, ports: {m: {k: {role: key, layer: 0, input: x, output: y}, v: {role: value, layer: 0, input: q, output: r}}}}
+          a: {binding: {kind: full_attention, layout: bhsd, sequence_axis: 2, ports: {m: {k: {role: key, layer: 2, input: ki, output: ko}, v: {role: value, layer: 2, input: vi, output: vo}}}}}
+          b: {binding: {kind: recurrent, layout: bsh, sequence_axis: 1, ports: {m: {k: {role: key, layer: 0, input: x, output: y}, v: {role: value, layer: 0, input: q, output: r}}}}}
 `);
   const kv = H.kvLayers(value);
   assert.equal(kv.length, 2); assert.ok(kv[0].layers[2].key); assert.ok(kv[0].layers[2].value);

@@ -107,10 +107,10 @@ for offset, node in enumerate([
 # Inserted into the fixture generator before final serialization. These authored
 # ONNX programs own sequence inputs; the server supplies no guessed masks/KV.
 state_items = [
-    (cell, port, group["sequence_axis"])
+    (cell, port, group["binding"]["sequence_axis"])
     for group in workflow["serving"]["state_service"]["groups"].values()
-    if group["kind"] == "full_attention"
-    for cell, port in group["ports"].get("decoder", {}).items()
+    if group["binding"]["kind"] == "full_attention"
+    for cell, port in group["binding"]["ports"].get("decoder", {}).items()
 ]
 assert state_items
 sequence_port = next(name for name, role in ports["roles"].items() if role == "token_ids")

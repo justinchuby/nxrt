@@ -1290,7 +1290,7 @@ impl WorkflowRuntime {
                 capacity,
                 write_indices_ports,
                 ..
-            }) = &group.update
+            }) = &group.binding.update
             else {
                 continue;
             };
@@ -1310,7 +1310,7 @@ impl WorkflowRuntime {
                 "state service group '{group_name}' declares capacity '{capacity}' = 0, so no \
                  write destination is legal"
             );
-            let axis = group.sequence_axis.with_context(|| {
+            let axis = group.binding.sequence_axis.with_context(|| {
                 format!(
                     "state service group '{group_name}' uses indexed_scatter without a \
                      sequence_axis"
@@ -1321,7 +1321,7 @@ impl WorkflowRuntime {
             // computed against. A capacity that disagrees with the bound tensor
             // means either the declaration or the caller is wrong, and guessing
             // which would turn a detectable mismatch into a memory error.
-            for (cell_name, alias) in group.ports.get(component).into_iter().flatten() {
+            for (cell_name, alias) in group.binding.ports.get(component).into_iter().flatten() {
                 let Some(value_name) = inputs.get(&alias.input) else {
                     continue;
                 };
@@ -1374,6 +1374,7 @@ impl WorkflowRuntime {
             // length past the buffer exposes uninitialized slots as if they
             // were history.
             if let Some(lengths) = group
+                .binding
                 .logical_lengths
                 .as_deref()
                 .filter(|lengths| values.contains_key(*lengths))

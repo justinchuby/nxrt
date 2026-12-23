@@ -77,8 +77,8 @@ mismatch[vocab["tok21"]] = 14
 state_ports = [
     port
     for group in workflow["serving"]["state_service"]["groups"].values()
-    if group["kind"] == "full_attention"
-    for port in group["ports"].get("decoder", {}).values()
+    if group["binding"]["kind"] == "full_attention"
+    for port in group["binding"]["ports"].get("decoder", {}).values()
 ]
 assert state_ports
 kv_nodes = []

@@ -16,14 +16,14 @@ use crate::schema::{
     KeyedWeightFileSpec, LayerIndices, LiteralValue, MediaOutputContract, ModelCapabilities,
     OutputStage, OwnershipLevel, PackageFacts, PaddedDimension, PipelineSpec, PortRole,
     PreprocessingSpec, QuantizationIntent, RuntimeInputRole, ScalarValue, SemanticInputRole,
-    ServingServiceContract, ShapeRecurrence, SpeculativeContract, StateAliasing,
-    StateGroupContract, StateKind, StatePortAccess, StatePortAlias, StatePortRole,
-    StatePortTemplate, StateQuantizationContract, StateRecovery, StateReleaseBoundary, StateReuse,
-    StateServiceContract, StateUpdate, TaskProfile, TensorContract, TensorDimension,
-    WindowRetention, WorkflowCarry, WorkflowComponent, WorkflowEmitMode, WorkflowInput,
-    WorkflowInputSource, WorkflowLoopTermination, WorkflowManifest, WorkflowOutput,
-    WorkflowOutputFamily, WorkflowOutputRole, WorkflowPublicationMode, WorkflowSpec,
-    WorkflowStateCell, WorkflowStateScope, WorkflowStep, WorkflowStoragePolicy,
+    ServingServiceContract, ShapeRecurrence, SpeculativeContract, StateAliasing, StateKind,
+    StatePortAccess, StatePortAlias, StatePortRole, StatePortTemplate, StateQuantizationContract,
+    StateRecovery, StateReleaseBoundary, StateReuse, StateServiceContract, StateUpdate,
+    TaskProfile, TensorContract, TensorDimension, TensorStateGroup, WindowRetention, WorkflowCarry,
+    WorkflowComponent, WorkflowEmitMode, WorkflowInput, WorkflowInputSource,
+    WorkflowLoopTermination, WorkflowManifest, WorkflowOutput, WorkflowOutputFamily,
+    WorkflowOutputRole, WorkflowPublicationMode, WorkflowSpec, WorkflowStateCell,
+    WorkflowStateScope, WorkflowStep, WorkflowStoragePolicy,
 };
 use crate::{MetadataError, SCHEMA_VERSION};
 
@@ -99,13 +99,13 @@ impl TensorContract {
     }
 }
 
-/// Fluent builder for one semantic [`StateGroupContract`].
+/// Fluent builder for one semantic [`TensorStateGroup`].
 #[derive(Debug, Clone)]
-pub struct StateGroupBuilder {
-    group: StateGroupContract,
+pub struct TensorStateGroupBuilder {
+    group: TensorStateGroup,
 }
 
-impl StateGroupBuilder {
+impl TensorStateGroupBuilder {
     /// Start a full-context causal attention KV group (`sequence_axis = Some(2)`).
     pub fn full_attention(layout: impl Into<String>) -> Self {
         Self::new(StateKind::FullAttention, layout, Some(2))
@@ -140,7 +140,7 @@ impl StateGroupBuilder {
         indexed: bool,
     ) -> Self {
         let mut builder = Self::new(StateKind::CompressedAttention, layout, Some(2));
-        builder.group.compression = Some(CompressedRecordContract {
+        builder.group.binding.compression = Some(CompressedRecordContract {
             ratio,
             record_format,
             indexed,
@@ -153,7 +153,7 @@ impl StateGroupBuilder {
     /// replacement (`sequence_axis = None`).
     pub fn recurrent(layout: impl Into<String>) -> Self {
         let mut builder = Self::new(StateKind::Recurrent, layout, None);
-        builder.group.update = Some(StateUpdate::Replace);
+        builder.group.binding.update = Some(StateUpdate::Replace);
         builder
     }
 
@@ -169,49 +169,51 @@ impl StateGroupBuilder {
 
     fn new(kind: StateKind, layout: impl Into<String>, sequence_axis: Option<usize>) -> Self {
         Self {
-            group: StateGroupContract {
-                kind,
+            group: TensorStateGroup {
                 retention: None,
-                compression: None,
                 extension: None,
-                sequence_axis,
-                layout: layout.into(),
-                logical_lengths: None,
-                aliasing: StateAliasing::Forbidden,
-                update: None,
-                total_length: None,
                 reuse: StateReuse::default(),
                 recovery: StateRecovery::default(),
                 checkpoint: None,
-                quantization: None,
-                ports: BTreeMap::new(),
-                port_templates: BTreeMap::new(),
+                binding: crate::schema::TensorStateBinding {
+                    kind,
+                    compression: None,
+                    sequence_axis,
+                    layout: layout.into(),
+                    logical_lengths: None,
+                    aliasing: StateAliasing::Forbidden,
+                    update: None,
+                    total_length: None,
+                    quantization: None,
+                    ports: BTreeMap::new(),
+                    port_templates: BTreeMap::new(),
+                },
             },
         }
     }
 
     pub fn sequence_axis(mut self, axis: Option<usize>) -> Self {
-        self.group.sequence_axis = axis;
+        self.group.binding.sequence_axis = axis;
         self
     }
 
     pub fn aliasing(mut self, aliasing: StateAliasing) -> Self {
-        self.group.aliasing = aliasing;
+        self.group.binding.aliasing = aliasing;
         self
     }
 
     pub fn update(mut self, update: StateUpdate) -> Self {
-        self.group.update = Some(update);
+        self.group.binding.update = Some(update);
         self
     }
 
     pub fn logical_lengths(mut self, cell: impl Into<String>) -> Self {
-        self.group.logical_lengths = Some(cell.into());
+        self.group.binding.logical_lengths = Some(cell.into());
         self
     }
 
     pub fn total_length(mut self, value: impl Into<String>) -> Self {
-        self.group.total_length = Some(value.into());
+        self.group.binding.total_length = Some(value.into());
         self
     }
 
@@ -234,7 +236,7 @@ impl StateGroupBuilder {
     }
 
     pub fn quantization(mut self, quantization: StateQuantizationContract) -> Self {
-        self.group.quantization = Some(quantization);
+        self.group.binding.quantization = Some(quantization);
         self
     }
 
@@ -246,6 +248,7 @@ impl StateGroupBuilder {
         alias: StatePortAlias,
     ) -> Self {
         self.group
+            .binding
             .ports
             .entry(component.into())
             .or_default()
@@ -260,6 +263,7 @@ impl StateGroupBuilder {
         template: StatePortTemplate,
     ) -> Self {
         self.group
+            .binding
             .port_templates
             .entry(component.into())
             .or_default()
@@ -310,8 +314,8 @@ impl StateGroupBuilder {
             .port_template(component, value_template)
     }
 
-    /// Finish constructing the [`StateGroupContract`].
-    pub fn build(self) -> StateGroupContract {
+    /// Finish constructing the [`TensorStateGroup`].
+    pub fn build(self) -> TensorStateGroup {
         self.group
     }
 }
@@ -389,7 +393,7 @@ impl WorkflowBuilder {
     pub fn autoregressive_decoder(
         decoder_artifact: impl Into<String>,
         logits_dtype: impl Into<String>,
-        state_groups: impl IntoIterator<Item = (String, StateGroupContract)>,
+        state_groups: impl IntoIterator<Item = (String, TensorStateGroup)>,
     ) -> Self {
         let logits_dtype = logits_dtype.into();
         let batch_bool = TensorContract::new("bool", [dim_sym("batch")]).request_aligned(0);
@@ -907,7 +911,7 @@ impl WorkflowBuilder {
         self
     }
 
-    pub fn state_group(mut self, name: impl Into<String>, group: StateGroupContract) -> Self {
+    pub fn state_group(mut self, name: impl Into<String>, group: TensorStateGroup) -> Self {
         let serving = self
             .spec
             .serving
@@ -1200,7 +1204,7 @@ mod tests {
         )
         .request_aligned(0);
 
-        let full_kv = StateGroupBuilder::full_attention("bnsh")
+        let full_kv = TensorStateGroupBuilder::full_attention("bnsh")
             .aliasing(StateAliasing::Permitted)
             .reuse(true, false)
             .branch_access(crate::schema::BranchAccess::Allowed)
@@ -1224,7 +1228,7 @@ mod tests {
             .build();
 
         let sliding_kv =
-            StateGroupBuilder::sliding_attention("bnsh", NonZeroUsize::new(4096).unwrap(), 4)
+            TensorStateGroupBuilder::sliding_attention("bnsh", NonZeroUsize::new(4096).unwrap(), 4)
                 .aliasing(StateAliasing::Permitted)
                 .reuse(true, true)
                 .kv_pair_templates(
@@ -1286,6 +1290,12 @@ mod tests {
             .iter()
             .find(|g| g.name == "full_kv")
             .expect("full_kv group in ABI");
+        let resolved =
+            crate::state_plan::resolve_state_plan(&reparsed.pipeline.as_ref().unwrap().workflow);
+        let full = resolved.group("full_kv").unwrap();
+        assert_eq!(full.binding.quantization, full_abi_group.quantization);
+        assert_eq!(full.recovery, full_abi_group.recovery);
+        assert_eq!(full.reuse, full_abi_group.reuse);
         assert_eq!(
             full_abi_group.quantization,
             Some(StateQuantizationContract {
@@ -1327,7 +1337,10 @@ mod tests {
         )
         .expect("rebuilds canonical workflow from ABI");
         let rebuilt_full = &rebuilt.serving.as_ref().unwrap().state_service.groups["full_kv"];
-        assert_eq!(rebuilt_full.quantization, full_abi_group.quantization);
+        assert_eq!(
+            rebuilt_full.binding.quantization,
+            full_abi_group.quantization
+        );
     }
 
     #[test]
@@ -1409,36 +1422,37 @@ pipeline:
       state_service:
         groups:
           kv:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            quantization: { dtype: int8 }
-            port_templates:
-              decoder:
-                - input: "k_in_{layer}"
-                  output: "k_out_{layer}"
-                  role: key
-                  contract: { dtype: float16, shape: [batch, 2, sequence, 8], batch_layout: { kind: request_aligned, axis: 0 } }
-                  recurrence: { kind: invariant }
-                  layers: { kind: range, start: 0, count: 1 }
-                - input: "v_in_{layer}"
-                  output: "v_out_{layer}"
-                  role: value
-                  contract: { dtype: float16, shape: [batch, 2, sequence, 8], batch_layout: { kind: request_aligned, axis: 0 } }
-                  recurrence: { kind: invariant }
-                  layers: { kind: range, start: 0, count: 1 }
-                - input: "k_f32_in_{layer}"
-                  output: "k_f32_out_{layer}"
-                  role: key
-                  contract: { dtype: float32, shape: [batch, 2, sequence, 8], batch_layout: { kind: request_aligned, axis: 0 } }
-                  recurrence: { kind: invariant }
-                  layers: { kind: range, start: 1, count: 1 }
-                - input: "v_f32_in_{layer}"
-                  output: "v_f32_out_{layer}"
-                  role: value
-                  contract: { dtype: float32, shape: [batch, 2, sequence, 8], batch_layout: { kind: request_aligned, axis: 0 } }
-                  recurrence: { kind: invariant }
-                  layers: { kind: range, start: 1, count: 1 }
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              quantization: { dtype: int8 }
+              port_templates:
+                decoder:
+                  - input: "k_in_{layer}"
+                    output: "k_out_{layer}"
+                    role: key
+                    contract: { dtype: float16, shape: [batch, 2, sequence, 8], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: range, start: 0, count: 1 }
+                  - input: "v_in_{layer}"
+                    output: "v_out_{layer}"
+                    role: value
+                    contract: { dtype: float16, shape: [batch, 2, sequence, 8], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: range, start: 0, count: 1 }
+                  - input: "k_f32_in_{layer}"
+                    output: "k_f32_out_{layer}"
+                    role: key
+                    contract: { dtype: float32, shape: [batch, 2, sequence, 8], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: range, start: 1, count: 1 }
+                  - input: "v_f32_in_{layer}"
+                    output: "v_f32_out_{layer}"
+                    role: value
+                    contract: { dtype: float32, shape: [batch, 2, sequence, 8], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: range, start: 1, count: 1 }
     steps:
       - kind: loop
         continue_when: active
@@ -1572,7 +1586,7 @@ pipeline:
         )
         .request_aligned(0);
         let bad_sliding =
-            StateGroupBuilder::sliding_attention("bnsh", NonZeroUsize::new(64).unwrap(), 64)
+            TensorStateGroupBuilder::sliding_attention("bnsh", NonZeroUsize::new(64).unwrap(), 64)
                 .kv_pair_templates(
                     "decoder",
                     LayerIndices::Range { start: 0, count: 1 },
@@ -1598,7 +1612,7 @@ pipeline:
         assert!(err.to_string().contains("sink_tokens"), "{err}");
 
         // Mismatched retention on FullAttention must fail closed.
-        let mut bad_full = StateGroupBuilder::full_attention("bnsh")
+        let mut bad_full = TensorStateGroupBuilder::full_attention("bnsh")
             .kv_pair_templates(
                 "decoder",
                 LayerIndices::Range { start: 0, count: 1 },
@@ -1742,7 +1756,7 @@ pipeline:
         .request_aligned(0);
 
         let sliding =
-            StateGroupBuilder::sliding_attention("bnsh", NonZeroUsize::new(2048).unwrap(), 4)
+            TensorStateGroupBuilder::sliding_attention("bnsh", NonZeroUsize::new(2048).unwrap(), 4)
                 .aliasing(StateAliasing::Permitted)
                 .coordinate_with("ssm_state")
                 .kv_pair_templates(
@@ -1759,7 +1773,7 @@ pipeline:
                 )
                 .build();
 
-        let ssm = StateGroupBuilder::recurrent("bnhw")
+        let ssm = TensorStateGroupBuilder::recurrent("bnhw")
             .aliasing(StateAliasing::Permitted)
             .coordinate_with("sliding_kv")
             .port_template(

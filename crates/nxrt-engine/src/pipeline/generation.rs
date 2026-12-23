@@ -2524,10 +2524,10 @@ mod generic_auxiliary_contract_tests {
             .state_service
             .groups
             .values_mut()
-            .find(|g| g.ports.contains_key(decoder))
+            .find(|g| g.binding.ports.contains_key(decoder))
             .unwrap();
-        let ports = group.ports[decoder].clone();
-        group.ports.insert("helper".into(), ports);
+        let ports = group.binding.ports[decoder].clone();
+        group.binding.ports.insert("helper".into(), ports);
         assert!(
             validate_generation_workflow(&causal)
                 .err()

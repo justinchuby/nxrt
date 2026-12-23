@@ -161,15 +161,15 @@ fn fixture() -> InferenceMetadata {
         .get("causal_conv_history")
         .expect("fixture has convolution state group")
         .clone();
-    token_group.kind = StateKind::Recurrent;
-    token_group.layout = "bt".to_string();
-    token_group.update = Some(StateUpdate::Replace);
+    token_group.binding.kind = StateKind::Recurrent;
+    token_group.binding.layout = "bt".to_string();
+    token_group.binding.update = Some(StateUpdate::Replace);
     token_group.recovery = StateRecovery {
         branch_access: nxrt_metadata::BranchAccess::Allowed,
         ..Default::default()
     };
     token_group.checkpoint = None;
-    token_group.ports = BTreeMap::from([(
+    token_group.binding.ports = BTreeMap::from([(
         "model".to_string(),
         BTreeMap::from([(
             "token_history".to_string(),
@@ -537,7 +537,7 @@ fn graph_internal_token_context_uses_generic_ports_and_state_groups() {
         assert_eq!(state.semantic_role, StateSemanticRole::TokenContextHistory);
         let service = state.service.as_ref().expect("history has a state service");
         assert_eq!(
-            service.recovery.branch_access,
+            plan.group(&service.group).unwrap().recovery.branch_access,
             nxrt_metadata::BranchAccess::Allowed
         );
         assert_eq!(state.update, StateUpdateRelation::Replace);

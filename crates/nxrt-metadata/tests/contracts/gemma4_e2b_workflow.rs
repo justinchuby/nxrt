@@ -63,8 +63,8 @@ fn target_owns_hybrid_dense_decoder() {
         .groups;
     let full = &groups["full_attention"];
     let sliding = &groups["sliding_attention"];
-    assert_eq!(full.kind, StateKind::FullAttention);
-    assert_eq!(sliding.kind, StateKind::SlidingAttention);
+    assert_eq!(full.binding.kind, StateKind::FullAttention);
+    assert_eq!(sliding.binding.kind, StateKind::SlidingAttention);
     assert!(
         !full.reuse.evictable_prefix,
         "global context is never evicted"
@@ -87,7 +87,7 @@ fn target_owns_hybrid_dense_decoder() {
     // Fewer physical KV owners than logical attention layers: the full group
     // names two owner layers, the sliding group one; borrowing layers expose no
     // ports at all.
-    let layers: std::collections::BTreeSet<usize> = full.ports["decoder"]
+    let layers: std::collections::BTreeSet<usize> = full.binding.ports["decoder"]
         .values()
         .filter_map(|alias| alias.layer)
         .collect();
@@ -142,7 +142,7 @@ fn assistant_is_cacheless_read_only_reader() {
         .state_service
         .groups;
     for group in ["full_attention", "sliding_attention"] {
-        let ports = &groups[group].ports;
+        let ports = &groups[group].binding.ports;
         for alias in ports["target"].values() {
             assert_eq!(
                 alias.access,
@@ -161,14 +161,14 @@ fn assistant_is_cacheless_read_only_reader() {
 
     // The assistant reads a single merged representative of each group, so it
     // binds fewer aliases than the target owns.
-    let full_target_ports = groups["full_attention"].ports["target"].len();
-    let full_assistant_ports = groups["full_attention"].ports["assistant"].len();
+    let full_target_ports = groups["full_attention"].binding.ports["target"].len();
+    let full_assistant_ports = groups["full_attention"].binding.ports["assistant"].len();
     assert!(
         full_assistant_ports < full_target_ports,
         "assistant borrows a single merged representative"
     );
     // The merged borrow carries no layer index (it maps to no specific owner).
-    for alias in groups["full_attention"].ports["assistant"].values() {
+    for alias in groups["full_attention"].binding.ports["assistant"].values() {
         assert!(
             alias.layer.is_none(),
             "a merged representative carries no layer"
@@ -600,7 +600,7 @@ fn a_folded_carry_token_embedding_must_resolve_to_a_real_target_initializer() {
 }
 
 /// A recurrence must resolve to a state-service alias the proposer owns: a
-/// binding whose cell has no `groups.*.ports.<proposer>` alias is rejected, so
+/// binding whose cell has no `groups.*.binding.ports.<proposer>` alias is rejected, so
 /// a "recurrence" that is never actually carried cannot slip through.
 #[test]
 fn a_recurrence_needs_a_proposer_state_service_alias() {

@@ -503,7 +503,7 @@ impl CandidateTreeExecutionPlan {
         if let Some(serving) = &workflow.serving {
             for group in serving.state_service.groups.values() {
                 for component in [&self.proposer, &self.target] {
-                    for (cell, alias) in group.ports.get(component).into_iter().flatten() {
+                    for (cell, alias) in group.binding.ports.get(component).into_iter().flatten() {
                         if alias.access == StatePortAccess::ReadWrite
                             && !self.rollback_state.contains(cell)
                         {
@@ -531,7 +531,7 @@ impl CandidateTreeExecutionPlan {
             .state_service
             .groups
             .values()
-            .find_map(|group| group.ports.get(component)?.get(cell))
+            .find_map(|group| group.binding.ports.get(component)?.get(cell))
             .filter(|alias| alias.access == StatePortAccess::ReadWrite)
     }
 }

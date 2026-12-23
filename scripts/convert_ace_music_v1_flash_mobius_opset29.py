@@ -1370,105 +1370,117 @@ pipeline:
       state_service:
         groups:
           prelude_kv:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            aliasing: permitted
-            port_templates:
-              lm_prelude:
-                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
-                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: permitted
+              port_templates:
+                lm_prelude:
+                  - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                  - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
           prelude_ssm:
-            kind: recurrent
-            layout: bnhw
-            aliasing: permitted
-            update: { kind: replace }
-            port_templates:
-              lm_prelude:
-                - { input: "ssm_in.{layer}", output: "ssm_out.{layer}", contract: { dtype: float32, shape: [batch, 16, 128, 128], batch_layout: { kind: request_aligned, axis: 0 } }, recurrence: { kind: invariant }, layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] } }
+            binding:
+              kind: recurrent
+              layout: bnhw
+              aliasing: permitted
+              update: { kind: replace }
+              port_templates:
+                lm_prelude:
+                  - { input: "ssm_in.{layer}", output: "ssm_out.{layer}", contract: { dtype: float32, shape: [batch, 16, 128, 128], batch_layout: { kind: request_aligned, axis: 0 } }, recurrence: { kind: invariant }, layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] } }
           prelude_conv:
-            kind: recurrent
-            layout: bck
-            aliasing: permitted
-            update: { kind: replace }
-            port_templates:
-              lm_prelude:
-                - { input: "conv_in.{layer}", output: "conv_out.{layer}", contract: { dtype: float32, shape: [batch, 6144, 3], batch_layout: { kind: request_aligned, axis: 0 } }, recurrence: { kind: invariant }, layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] } }
+            binding:
+              kind: recurrent
+              layout: bck
+              aliasing: permitted
+              update: { kind: replace }
+              port_templates:
+                lm_prelude:
+                  - { input: "conv_in.{layer}", output: "conv_out.{layer}", contract: { dtype: float32, shape: [batch, 6144, 3], batch_layout: { kind: request_aligned, axis: 0 } }, recurrence: { kind: invariant }, layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] } }
           recur_pass0_kv:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            aliasing: permitted
-            port_templates:
-              lm_recurrent_block:
-                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
-                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: permitted
+              port_templates:
+                lm_recurrent_block:
+                  - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                  - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
           recur_pass0_ssm:
-            kind: recurrent
-            layout: bnhw
-            aliasing: permitted
-            update: { kind: replace }
-            port_templates:
-              lm_recurrent_block:
-                - { input: "ssm_in.{layer}", output: "ssm_out.{layer}", contract: { dtype: float32, shape: [batch, 16, 128, 128], batch_layout: { kind: request_aligned, axis: 0 } }, recurrence: { kind: invariant }, layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] } }
+            binding:
+              kind: recurrent
+              layout: bnhw
+              aliasing: permitted
+              update: { kind: replace }
+              port_templates:
+                lm_recurrent_block:
+                  - { input: "ssm_in.{layer}", output: "ssm_out.{layer}", contract: { dtype: float32, shape: [batch, 16, 128, 128], batch_layout: { kind: request_aligned, axis: 0 } }, recurrence: { kind: invariant }, layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] } }
           recur_pass0_conv:
-            kind: recurrent
-            layout: bck
-            aliasing: permitted
-            update: { kind: replace }
-            port_templates:
-              lm_recurrent_block:
-                - { input: "conv_in.{layer}", output: "conv_out.{layer}", contract: { dtype: float32, shape: [batch, 6144, 3], batch_layout: { kind: request_aligned, axis: 0 } }, recurrence: { kind: invariant }, layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] } }
+            binding:
+              kind: recurrent
+              layout: bck
+              aliasing: permitted
+              update: { kind: replace }
+              port_templates:
+                lm_recurrent_block:
+                  - { input: "conv_in.{layer}", output: "conv_out.{layer}", contract: { dtype: float32, shape: [batch, 6144, 3], batch_layout: { kind: request_aligned, axis: 0 } }, recurrence: { kind: invariant }, layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] } }
           recur_pass1_kv:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            aliasing: permitted
-            port_templates:
-              lm_recurrent_block:
-                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
-                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: permitted
+              port_templates:
+                lm_recurrent_block:
+                  - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                  - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
           recur_pass1_ssm:
-            kind: recurrent
-            layout: bnhw
-            aliasing: permitted
-            update: { kind: replace }
-            port_templates:
-              lm_recurrent_block:
-                - { input: "ssm_in.{layer}", output: "ssm_out.{layer}", contract: { dtype: float32, shape: [batch, 16, 128, 128], batch_layout: { kind: request_aligned, axis: 0 } }, recurrence: { kind: invariant }, layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] } }
+            binding:
+              kind: recurrent
+              layout: bnhw
+              aliasing: permitted
+              update: { kind: replace }
+              port_templates:
+                lm_recurrent_block:
+                  - { input: "ssm_in.{layer}", output: "ssm_out.{layer}", contract: { dtype: float32, shape: [batch, 16, 128, 128], batch_layout: { kind: request_aligned, axis: 0 } }, recurrence: { kind: invariant }, layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] } }
           recur_pass1_conv:
-            kind: recurrent
-            layout: bck
-            aliasing: permitted
-            update: { kind: replace }
-            port_templates:
-              lm_recurrent_block:
-                - { input: "conv_in.{layer}", output: "conv_out.{layer}", contract: { dtype: float32, shape: [batch, 6144, 3], batch_layout: { kind: request_aligned, axis: 0 } }, recurrence: { kind: invariant }, layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] } }
+            binding:
+              kind: recurrent
+              layout: bck
+              aliasing: permitted
+              update: { kind: replace }
+              port_templates:
+                lm_recurrent_block:
+                  - { input: "conv_in.{layer}", output: "conv_out.{layer}", contract: { dtype: float32, shape: [batch, 6144, 3], batch_layout: { kind: request_aligned, axis: 0 } }, recurrence: { kind: invariant }, layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] } }
           coda_kv:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            aliasing: permitted
-            port_templates:
-              lm_coda:
-                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
-                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: permitted
+              port_templates:
+                lm_coda:
+                  - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                  - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
           coda_ssm:
-            kind: recurrent
-            layout: bnhw
-            aliasing: permitted
-            update: { kind: replace }
-            port_templates:
-              lm_coda:
-                - { input: "ssm_in.{layer}", output: "ssm_out.{layer}", contract: { dtype: float32, shape: [batch, 16, 128, 128], batch_layout: { kind: request_aligned, axis: 0 } }, recurrence: { kind: invariant }, layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] } }
+            binding:
+              kind: recurrent
+              layout: bnhw
+              aliasing: permitted
+              update: { kind: replace }
+              port_templates:
+                lm_coda:
+                  - { input: "ssm_in.{layer}", output: "ssm_out.{layer}", contract: { dtype: float32, shape: [batch, 16, 128, 128], batch_layout: { kind: request_aligned, axis: 0 } }, recurrence: { kind: invariant }, layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] } }
           coda_conv:
-            kind: recurrent
-            layout: bck
-            aliasing: permitted
-            update: { kind: replace }
-            port_templates:
-              lm_coda:
-                - { input: "conv_in.{layer}", output: "conv_out.{layer}", contract: { dtype: float32, shape: [batch, 6144, 3], batch_layout: { kind: request_aligned, axis: 0 } }, recurrence: { kind: invariant }, layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] } }
+            binding:
+              kind: recurrent
+              layout: bck
+              aliasing: permitted
+              update: { kind: replace }
+              port_templates:
+                lm_coda:
+                  - { input: "conv_in.{layer}", output: "conv_out.{layer}", contract: { dtype: float32, shape: [batch, 6144, 3], batch_layout: { kind: request_aligned, axis: 0 } }, recurrence: { kind: invariant }, layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] } }
     steps:
       - kind: loop
         continue_when: active

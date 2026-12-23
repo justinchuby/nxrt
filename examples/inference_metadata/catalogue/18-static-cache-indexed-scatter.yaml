@@ -258,22 +258,23 @@ pipeline:
       state_service:
         groups:
           static_cache:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            logical_lengths: cache_lengths
-            update:
-              kind: indexed_scatter
-              write_indices: write_indices
-              capacity: package.capacity
-              write_indices_ports:
-                decoder: write_indices
-              kv_length_ports:
-                decoder: cache_lengths
-            ports:
-              decoder:
-                cache:
-                  input: past_cache
-                  output: present_cache
-                  role: combined
-                  layer: 0
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              logical_lengths: cache_lengths
+              update:
+                kind: indexed_scatter
+                write_indices: write_indices
+                capacity: package.capacity
+                write_indices_ports:
+                  decoder: write_indices
+                kv_length_ports:
+                  decoder: cache_lengths
+              ports:
+                decoder:
+                  cache:
+                    input: past_cache
+                    output: present_cache
+                    role: combined
+                    layer: 0

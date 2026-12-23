@@ -567,31 +567,34 @@ pipeline:
       state_service:
         groups:
           recurrent:
-            kind: recurrent
-            layout: bf
-            update: {{ kind: replace }}
             recovery: {{ branch_access: allowed }}
-            ports:
-              target_component:
-                recurrent: {{ input: recurrent, output: recurrent_prefixes }}
+            binding:
+              kind: recurrent
+              layout: bf
+              update: {{ kind: replace }}
+              ports:
+                target_component:
+                  recurrent: {{ input: recurrent, output: recurrent_prefixes }}
           token_history:
-            kind: full_attention
-            sequence_axis: 1
-            layout: batch_sequence
-            update: {{ kind: append }}
             recovery: {{ branch_access: allowed, coordinate_with: [draft_history, recurrent] }}
-            ports:
-              target_component:
-                token_history: {{ input: token_history, output: token_history_out }}
+            binding:
+              kind: full_attention
+              sequence_axis: 1
+              layout: batch_sequence
+              update: {{ kind: append }}
+              ports:
+                target_component:
+                  token_history: {{ input: token_history, output: token_history_out }}
           draft_history:
-            kind: full_attention
-            sequence_axis: 1
-            layout: batch_sequence
-            update: {{ kind: append }}
             recovery: {{ branch_access: allowed, coordinate_with: [token_history, recurrent] }}
-            ports:
-              proposer_component:
-                draft_history: {{ input: draft_history, output: draft_history_out }}
+            binding:
+              kind: full_attention
+              sequence_axis: 1
+              layout: batch_sequence
+              update: {{ kind: append }}
+              ports:
+                proposer_component:
+                  draft_history: {{ input: draft_history, output: draft_history_out }}
 speculative:
   identity: onnx-genai.speculative
   version: "1"
