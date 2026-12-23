@@ -300,8 +300,16 @@ keeps the original allocator alive through its own drop. Other buffers use
 the copy path. Caller inputs and initializers retain their original owners.
 
 - Native numeric boundaries use provider-owned `DeviceBuffer` storage.
-  H2D and D2D copies wait on a fence before use. D2H copies write into
-  the destination Host buffer.
+  H2D and D2D copies order the receiving provider's compute queue with
+  transfer fences. A Host reader or a different provider instance needs
+  a completion check for the batch before reading. On the same private
+  device queue, the scoped region's completion covers the transfers.
+  D2H copies write into the destination Host buffer.
+  If submission or a wait fails, the session drains the destination before
+  retiring either endpoint. A failed drain quarantines the affected buffers
+  and their grants. A later invocation must complete that drain before
+  dispatch. If teardown still cannot establish completion, the session
+  retains those allocations for the lifetime of the process.
 - Compiled Device ports use opaque plugin tensors. A Host consumer needs a
   completed readback. Publication can reuse this Host copy.
 - Managed strings stay in Host tensors and never use raw byte transfers.
