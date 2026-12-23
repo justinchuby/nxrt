@@ -259,6 +259,26 @@ fn reference_encoder(
     epsilon: f32,
     activation: impl Fn(f32) -> f32,
 ) -> Vec<f32> {
+    reference_encoder_with_layout(
+        weights,
+        ids,
+        types,
+        positions,
+        keep,
+        epsilon,
+        (activation, false),
+    )
+}
+
+fn reference_encoder_with_layout(
+    weights: &Weights,
+    ids: &[i64],
+    types: Option<&[i64]>,
+    positions: Option<&[usize]>,
+    keep: &[i64],
+    epsilon: f32,
+    (activation, pre_norm): (impl Fn(f32) -> f32, bool),
+) -> Vec<f32> {
     let row = |table: &str, row: usize| &weights[table].values[row * HIDDEN..(row + 1) * HIDDEN];
     let state: Vec<_> = ids
         .iter()
@@ -275,13 +295,31 @@ fn reference_encoder(
             } else {
                 add(word, position)
             };
-            norm(weights, "embeddings.LayerNorm", &embedding, epsilon)
+            if pre_norm {
+                embedding
+            } else {
+                norm(weights, "embeddings.LayerNorm", &embedding, epsilon)
+            }
         })
         .collect();
-    reference_blocks(weights, state, keep, epsilon, activation, 0..LAYERS)
-        .into_iter()
-        .flatten()
-        .collect()
+    reference_blocks_with_layout(
+        weights,
+        state,
+        keep,
+        epsilon,
+        0..LAYERS,
+        (activation, |_, _, _| 0.),
+        pre_norm,
+    )
+    .into_iter()
+    .flat_map(|x| {
+        if pre_norm {
+            norm(weights, "encoder.LayerNorm", &x, epsilon)
+        } else {
+            x
+        }
+    })
+    .collect()
 }
 
 fn reference_blocks(
@@ -305,17 +343,47 @@ fn reference_blocks(
 
 fn reference_blocks_with_bias(
     weights: &Weights,
-    mut state: Vec<Vec<f32>>,
+    state: Vec<Vec<f32>>,
     keep: &[i64],
     epsilon: f32,
     activation: impl Fn(f32) -> f32,
     layer_order: impl IntoIterator<Item = usize>,
     bias: impl Fn(usize, usize, usize) -> f32,
 ) -> Vec<Vec<f32>> {
+    reference_blocks_with_layout(
+        weights,
+        state,
+        keep,
+        epsilon,
+        layer_order,
+        (activation, bias),
+        false,
+    )
+}
+
+fn reference_blocks_with_layout(
+    weights: &Weights,
+    mut state: Vec<Vec<f32>>,
+    keep: &[i64],
+    epsilon: f32,
+    layer_order: impl IntoIterator<Item = usize>,
+    (activation, bias): (impl Fn(f32) -> f32, impl Fn(usize, usize, usize) -> f32),
+    pre_norm: bool,
+) -> Vec<Vec<f32>> {
     for layer in layer_order {
         let role = |name| format!("encoder.layer.{layer}.{name}");
+        let normalized;
+        let attention_input = if pre_norm {
+            normalized = state
+                .iter()
+                .map(|x| norm(weights, &role("attention.output.LayerNorm"), x, epsilon))
+                .collect::<Vec<_>>();
+            &normalized
+        } else {
+            &state
+        };
         let projection = |name| {
-            state
+            attention_input
                 .iter()
                 .map(|x| linear(weights, &role(name), x))
                 .collect::<Vec<_>>()
@@ -362,28 +430,40 @@ fn reference_blocks_with_bias(
                     }
                 }
                 let branch = linear(weights, &role("attention.output.dense"), &attended);
-                norm(
-                    weights,
-                    &role("attention.output.LayerNorm"),
-                    &add(&state[token], &branch),
-                    epsilon,
-                )
+                let residual = add(&state[token], &branch);
+                if pre_norm {
+                    residual
+                } else {
+                    norm(
+                        weights,
+                        &role("attention.output.LayerNorm"),
+                        &residual,
+                        epsilon,
+                    )
+                }
             })
             .collect();
         state = attention
             .iter()
             .map(|x| {
-                let mut hidden = linear(weights, &role("intermediate.dense"), x);
+                let normalized;
+                let input = if pre_norm {
+                    normalized = norm(weights, &role("output.LayerNorm"), x, epsilon);
+                    &normalized
+                } else {
+                    x
+                };
+                let mut hidden = linear(weights, &role("intermediate.dense"), input);
                 for value in &mut hidden {
                     *value = activation(*value);
                 }
                 let branch = linear(weights, &role("output.dense"), &hidden);
-                norm(
-                    weights,
-                    &role("output.LayerNorm"),
-                    &add(x, &branch),
-                    epsilon,
-                )
+                let residual = add(x, &branch);
+                if pre_norm {
+                    residual
+                } else {
+                    norm(weights, &role("output.LayerNorm"), &residual, epsilon)
+                }
             })
             .collect();
     }

@@ -510,6 +510,12 @@ static ENCODERS: &[EncoderProfile] = &[
         attention_mask: true,
         token_type_ids: true,
     },
+    EncoderProfile {
+        model_type: "xlm-roberta-xl",
+        prepare: roberta::prepare_xlm_xl,
+        attention_mask: true,
+        token_type_ids: true,
+    },
 ];
 
 pub(crate) fn encoder(model_type: &str) -> Option<&'static EncoderProfile> {

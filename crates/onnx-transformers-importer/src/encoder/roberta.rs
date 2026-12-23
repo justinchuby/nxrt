@@ -1,6 +1,9 @@
 use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
-    absolute::{AbsoluteEncoder, BERT_LAYERS, hidden_states_head, omit, qualified},
+    absolute::{
+        AbsoluteEncoder, AbsoluteNormalization, BERT_LAYERS, LayerRoles, hidden_states_head, omit,
+        qualified,
+    },
     checkpoint_head,
     classification::{ClassifierRoles, label_count, token_classifier},
     masked_lm::MaskedLmRoles,
@@ -61,6 +64,8 @@ struct RobertaConfig {
     _classifier_dropout: Option<IgnoredAny>,
     #[serde(rename = "problem_type")]
     _problem_type: Option<IgnoredAny>,
+    #[serde(rename = "tokenizer_class")]
+    _tokenizer_class: Option<IgnoredAny>,
 }
 
 const HEAD: MaskedLmRoles = MaskedLmRoles {
@@ -75,30 +80,74 @@ const CLASSIFIER: ClassifierRoles = ClassifierRoles {
     activation: ClassifierActivation::Tanh,
 };
 
+struct Profile {
+    namespace: &'static str,
+    class_stem: &'static str,
+    layers: &'static LayerRoles,
+    normalization: AbsoluteNormalization,
+}
+
+impl Profile {
+    fn post_residual(namespace: &'static str, class_stem: &'static str) -> Self {
+        Self {
+            namespace,
+            class_stem,
+            layers: &BERT_LAYERS,
+            normalization: AbsoluteNormalization::PostResidual,
+        }
+    }
+}
+
+const XLM_XL_LAYERS: LayerRoles = LayerRoles {
+    attention_norm: "attention.self_attn_layer_norm",
+    ffn_norm: "LayerNorm",
+    ..BERT_LAYERS
+};
+
 pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
-    prepare_profile(bytes, task, "roberta", "Roberta")
+    prepare_profile(bytes, task, Profile::post_residual("roberta", "Roberta"))
 }
 
 pub(crate) fn prepare_xlm(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
-    prepare_profile(bytes, task, "xlm-roberta", "XLMRoberta")
+    prepare_profile(
+        bytes,
+        task,
+        Profile::post_residual("xlm-roberta", "XLMRoberta"),
+    )
+}
+
+pub(crate) fn prepare_xlm_xl(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
+    prepare_profile(
+        bytes,
+        task,
+        Profile {
+            namespace: "xlm-roberta-xl",
+            class_stem: "XLMRobertaXL",
+            layers: &XLM_XL_LAYERS,
+            normalization: AbsoluteNormalization::PreResidual {
+                embedding: None,
+                final_norm: "encoder.LayerNorm",
+            },
+        },
+    )
 }
 
 pub(crate) fn prepare_camembert(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
-    prepare_profile(bytes, task, "camembert", "Camembert")
+    prepare_profile(
+        bytes,
+        task,
+        Profile::post_residual("camembert", "Camembert"),
+    )
 }
 
-fn prepare_profile(
-    bytes: &[u8],
-    task: EncoderTask,
-    namespace: &'static str,
-    class_stem: &str,
-) -> Result<PreparedEncoder> {
+fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<PreparedEncoder> {
+    let namespace = profile.namespace;
     let config: RobertaConfig = serde_json::from_slice(bytes).with_context(|| {
         format!(
             "read {namespace} config.json; supply the original data-only absolute-position config"
         )
     })?;
-    let head = checkpoint_head(config.architectures.as_deref(), class_stem)?;
+    let head = checkpoint_head(config.architectures.as_deref(), profile.class_stem)?;
     task.validate_checkpoint(head, namespace)?;
     let labels = head
         .uses_label_mapping()
@@ -182,6 +231,7 @@ fn prepare_profile(
             embedding_projection: None,
             shared_groups: None,
             relative_bias: None,
+            normalization: profile.normalization,
             namespace,
             weight_prefix: "roberta",
             hidden,
@@ -196,7 +246,7 @@ fn prepare_profile(
             activation,
         };
         let model =
-            encoder.definition(source, dtype, &BERT_LAYERS, |roles, prefix, embedding| {
+            encoder.definition(source, dtype, profile.layers, |roles, prefix, embedding| {
                 if task == EncoderTask::MaskedLanguage {
                     return HEAD.bind(
                         roles,

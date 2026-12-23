@@ -51,6 +51,16 @@ pub(super) struct SharedRelativeBias {
     pub max_distance: usize,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) enum AbsoluteNormalization {
+    #[default]
+    PostResidual,
+    PreResidual {
+        embedding: Option<&'static str>,
+        final_norm: &'static str,
+    },
+}
+
 pub(super) struct AbsoluteEncoder {
     pub namespace: &'static str,
     pub weight_prefix: &'static str,
@@ -65,6 +75,7 @@ pub(super) struct AbsoluteEncoder {
     pub context: usize,
     pub token_types: Option<usize>,
     pub relative_bias: Option<SharedRelativeBias>,
+    pub normalization: AbsoluteNormalization,
     pub epsilon: f32,
     pub activation: Activation,
 }
@@ -147,7 +158,26 @@ impl AbsoluteEncoder {
                 epsilon: self.epsilon,
             })
         };
-        let embedding_norm = norm(&mut roles, &key("embeddings.LayerNorm"), embedding_width)?;
+        let (pre_norm, embedding_role, final_role) = match self.normalization {
+            AbsoluteNormalization::PostResidual => (false, Some("embeddings.LayerNorm"), None),
+            AbsoluteNormalization::PreResidual {
+                embedding,
+                final_norm,
+            } => (true, embedding, Some(final_norm)),
+        };
+        let embedding_norm = embedding_role
+            .map(|role| norm(&mut roles, &key(role), embedding_width))
+            .transpose()?;
+        let final_norm = final_role
+            .map(|role| norm(&mut roles, &key(role), hidden))
+            .transpose()?;
+        let place = |norm| {
+            if pre_norm {
+                (Some(norm), None)
+            } else {
+                (None, Some(norm))
+            }
+        };
         let token_embd_proj = self
             .embedding_projection
             .map(|(width, name)| {
@@ -172,6 +202,9 @@ impl AbsoluteEncoder {
                 None => key(&format!("{}.{index}", layer.root)),
             };
             let path = |role: &str| format!("{stem}.{role}");
+            let (attn_norm, attn_post_norm) =
+                place(norm(&mut roles, &path(layer.attention_norm), hidden)?);
+            let (ffn_norm, ffn_post_norm) = place(norm(&mut roles, &path(layer.ffn_norm), hidden)?);
             physical_layers.push(EncoderLayerDefinition {
                 heads,
                 kv_heads: heads,
@@ -186,11 +219,11 @@ impl AbsoluteEncoder {
                 attn_out: roles.linear(&path(layer.attention_output), hidden, hidden, true)?,
                 positional: positional.clone(),
                 symmetric_window: None,
-                attn_norm: None,
-                attn_post_norm: Some(norm(&mut roles, &path(layer.attention_norm), hidden)?),
+                attn_norm,
+                attn_post_norm,
                 attn_norm_2: None,
-                ffn_norm: None,
-                ffn_post_norm: Some(norm(&mut roles, &path(layer.ffn_norm), hidden)?),
+                ffn_norm,
+                ffn_post_norm,
                 ffn_pre_dwconv: None,
                 ffn: EncoderFfn::Plain {
                     up: roles.linear(&path(layer.ffn_up), intermediate, hidden, true)?,
@@ -228,11 +261,15 @@ impl AbsoluteEncoder {
             token_embd_proj,
             token_types,
             position_embedding: Some(position),
-            embedding_norm: Some(embedding_norm),
-            norm_placement: EncoderNormPlacement::PostNorm,
+            embedding_norm,
+            norm_placement: if pre_norm {
+                EncoderNormPlacement::PreNorm
+            } else {
+                EncoderNormPlacement::PostNorm
+            },
             per_layer_input: None,
             layers,
-            final_norm: None,
+            final_norm,
             head,
             pooling: EncoderPooling::None,
             t5_decoder: None,

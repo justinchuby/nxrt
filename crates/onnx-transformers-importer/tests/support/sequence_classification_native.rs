@@ -1,6 +1,4 @@
-use super::{
-    Admission, EPSILON, HIDDEN, masked_lm::Family, reference_encoder, write_mapped_checkpoint,
-};
+use super::{Admission, HIDDEN, masked_lm::Family, write_mapped_checkpoint};
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
@@ -58,6 +56,12 @@ fn classifiers_use_first_token_original_projection_and_source_activation() {
             "classifier.out_proj",
         ),
         (
+            Family::XlmRobertaXl,
+            "XLMRobertaXLForSequenceClassification",
+            "classifier.dense",
+            "classifier.out_proj",
+        ),
+        (
             Family::Camembert,
             "CamembertForSequenceClassification",
             "classifier.dense",
@@ -109,16 +113,7 @@ fn classifiers_use_first_token_original_projection_and_source_activation() {
         }
 
         let distil = matches!(family, Family::DistilBert);
-        let padded_positions = family.padding_offset();
-        let hidden = reference_encoder(
-            &weights,
-            &ids,
-            (!distil).then_some(&types[..]),
-            padded_positions.then_some(&pad_positions[..]),
-            &mask,
-            if distil { 1e-12 } else { EPSILON },
-            family.encoder_activation(),
-        );
+        let hidden = family.reference(&weights, &ids, &types, &mask, &pad_positions);
         let predict = |token, relu| {
             let mut projected = project(
                 &transform,
@@ -215,6 +210,7 @@ fn token_classifiers_project_all_rows_without_pooling_or_activation() {
         (Family::DistilBert, "DistilBertForTokenClassification"),
         (Family::Roberta, "RobertaForTokenClassification"),
         (Family::XlmRoberta, "XLMRobertaForTokenClassification"),
+        (Family::XlmRobertaXl, "XLMRobertaXLForTokenClassification"),
         (Family::Camembert, "CamembertForTokenClassification"),
     ] {
         let weights = family.fixture();
@@ -280,16 +276,7 @@ fn token_classifiers_project_all_rows_without_pooling_or_activation() {
         );
 
         let distil = matches!(family, Family::DistilBert);
-        let pad_offset = family.padding_offset();
-        let hidden = reference_encoder(
-            &weights,
-            &ids,
-            (!distil).then_some(&types[..]),
-            pad_offset.then_some(&pad_positions[..]),
-            &mask,
-            if distil { 1e-12 } else { EPSILON },
-            family.encoder_activation(),
-        );
+        let hidden = family.reference(&weights, &ids, &types, &mask, &pad_positions);
         let expected = hidden
             .chunks_exact(HIDDEN)
             .flat_map(|x| project(&classifier, &bias, x))
