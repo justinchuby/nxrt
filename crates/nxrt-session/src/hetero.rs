@@ -587,7 +587,7 @@ pub(crate) fn plan_automatic_host_split(
 pub(crate) type PrepareHostFallback<'a> =
     dyn Fn() -> Result<Option<Arc<dyn ExecutionProvider>>> + 'a;
 
-pub(crate) fn plan_ordered_host_split(
+pub(crate) fn plan_ordered_host_cover(
     graph: &Graph,
     providers: &mut [ProviderPlacement],
     weights: &WeightStore,
@@ -622,10 +622,9 @@ pub(crate) fn plan_ordered_host_split(
     if let Some(slot) = prepared.into_inner() {
         *providers.last_mut().expect("validated provider list") = slot;
     }
-    if regions.len() < 2
-        || !regions
-            .iter()
-            .any(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
+    if !regions
+        .iter()
+        .any(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
     {
         return Ok(None);
     }

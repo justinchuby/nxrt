@@ -50,10 +50,12 @@ including managed strings and the bodies of control-flow nodes executed by the
 runtime. In eligible default sessions, each Host candidate can compile the
 whole source graph privately before its legacy compatibility path is tried.
 A root decline keeps that candidate's existing coverage check; an accepted
-root that fails compilation is terminal. If no provider covers the whole
-graph, the session permits eligible static splits by default
-across the configured EPs and the CPU fallback. Managed-string splits for a
-CUDA primary still use the existing CUDA/host placement path. Control-flow
+root that fails compilation is terminal. If no whole-provider probe wins,
+ordered placement can also accept a single closed Host offer covering the
+entire graph without a legacy whole-graph or standalone kernel. With mixed
+placement enabled, the cover can also span configured EPs and the CPU
+fallback. Managed-string splits for a CUDA primary still use the existing
+CUDA/host placement path. Control-flow
 and sequence graphs cannot split; they use the existing CUDA-to-CPU fallback
 or an explicitly configured CPU fallback for other primaries. Only a
 capability decline advances provider selection; other provider build errors
