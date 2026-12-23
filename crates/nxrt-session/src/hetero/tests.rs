@@ -6301,8 +6301,7 @@ fn repeated_string_results_match_across_whole_and_mixed_plans() {
     }
 }
 
-#[test]
-fn scoped_views_and_aliased_state_share_one_invocation() {
+fn state_graph() -> (Graph, ValueId, ValueId) {
     let mut graph = build_chain(&["Relu"]);
     let activated = graph.outputs()[0];
     let past = graph.create_named_value("past", DataType::Float32, static_shape([4]));
@@ -6314,6 +6313,165 @@ fn scoped_views_and_aliased_state_share_one_invocation() {
         vec![Some(activated), Some(past)],
         vec![present],
     ));
+    (graph, present, activated)
+}
+
+fn persistent_state_sessions() -> [crate::InferenceSession; 2] {
+    let (mut graph, present, activated) = state_graph();
+    graph.set_outputs(vec![present, activated, present]);
+    let whole = crate::InferenceSession::from_graph(graph.clone()).unwrap();
+    // The fixture delegates allocation to CPU. Match that device for
+    // persistent bindings, while retaining two independent allocators.
+    let mut first = AcceleratorEp::new(vec!["Relu"]);
+    first.device = DeviceId::cpu();
+    let providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: Arc::new(first),
+        },
+        cpu_slot(1),
+    ];
+    let limits = OnnxLoadLimits::default();
+    let regions = SessionPlan::build(
+        plan(&graph, &providers, &limits).unwrap(),
+        &graph,
+        &weights(),
+        &providers,
+        &providers[0].provider,
+        None,
+        &limits,
+    )
+    .unwrap();
+    let mixed = crate::InferenceSession::from_region_plan(regions);
+    assert!(mixed.heterogeneous_plan().is_some());
+    [whole, mixed]
+}
+
+#[test]
+fn persistent_region_state_keeps_original_names_addresses_and_output_order() {
+    for mut session in persistent_state_sessions() {
+        let state = session
+            .allocate_device_output_binding("present", DataType::Float32, vec![4], vec![4])
+            .unwrap();
+        let feed = session
+            .allocate_device_binding("x", None::<String>, DataType::Float32, vec![4], vec![4])
+            .unwrap();
+        let past = session
+            .allocate_device_binding("past", None::<String>, DataType::Float32, vec![4], vec![4])
+            .unwrap();
+        let mut bindings = [state, past, feed];
+        let addresses = bindings.each_ref().map(|binding| binding.device_ptr());
+        let tensor = |values: [f32; 4]| Tensor::from_f32(&[4], &values).unwrap();
+        bindings[1]
+            .write_bytes(0, tensor([7.; 4]).as_bytes())
+            .unwrap();
+        bindings[2]
+            .write_bytes(0, tensor([1., -2., 3., 4.]).as_bytes())
+            .unwrap();
+        let before = bindings.each_ref().map(|binding| binding.transfer_stats());
+        let outputs = session
+            .run_with_device_bindings(&[], &mut bindings)
+            .unwrap();
+        assert!(outputs[0].is_none() && outputs[2].is_none());
+        assert_eq!(outputs[1].as_ref().unwrap().to_vec_f32(), [1., 0., 3., 4.]);
+        assert_eq!(
+            bindings.each_ref().map(|binding| binding.transfer_stats()),
+            before
+        );
+        assert_eq!(
+            bindings[0].read_bytes().unwrap(),
+            tensor([8., 7., 10., 11.]).as_bytes()
+        );
+        let x = tensor([2.; 4]);
+        session
+            .run_host_inputs_with_device_bindings(
+                &[("x", x.borrow_host().unwrap())],
+                &mut bindings[..2],
+            )
+            .unwrap();
+        assert_eq!(
+            bindings[0].read_bytes().unwrap(),
+            tensor([9.; 4]).as_bytes()
+        );
+        bindings[2]
+            .write_bytes(0, tensor([3.; 4]).as_bytes())
+            .unwrap();
+        let outputs = session
+            .execution_lane()
+            .run_with_device_bindings(RegionInputs::Tensors(&[]), &mut bindings)
+            .unwrap();
+        assert_eq!(outputs[1].as_ref().unwrap().to_vec_f32(), [3.; 4]);
+        assert_eq!(
+            bindings[0].read_bytes().unwrap(),
+            tensor([10.; 4]).as_bytes()
+        );
+        assert_eq!(bindings[1].input_name(), "past");
+        assert_eq!(bindings[0].output_name(), Some("present"));
+        assert_eq!(bindings[2].input_name(), "x");
+        assert_eq!(
+            bindings.each_ref().map(|binding| binding.device_ptr()),
+            addresses
+        );
+    }
+}
+
+#[test]
+fn persistent_region_rejects_ambiguous_ports_and_foreign_allocators_before_writing() {
+    let [whole, mut mixed] = persistent_state_sessions();
+    let allocate = |session: &crate::InferenceSession, input, output| {
+        session.allocate_device_binding(input, output, DataType::Float32, vec![4], vec![4])
+    };
+    assert!(
+        allocate(&mixed, "x", Some("present"))
+            .unwrap_err()
+            .to_string()
+            .contains("exclusively")
+    );
+    assert!(
+        mixed
+            .allocate_device_output_binding("t0", DataType::Float32, vec![4], vec![4])
+            .is_err()
+    );
+    assert!(
+        mixed
+            .allocate_device_binding("x", None::<String>, DataType::Float32, vec![4], vec![3])
+            .is_err()
+    );
+    assert!(
+        mixed
+            .prepare_host_alias("past", "present", "x", 0, 1)
+            .is_err()
+    );
+    assert!(
+        allocate(&mixed, "past", Some("present"))
+            .unwrap_err()
+            .to_string()
+            .contains("prepare_host_alias")
+    );
+    let state = mixed
+        .allocate_device_output_binding("present", DataType::Float32, vec![4], vec![4])
+        .unwrap();
+    let foreign = allocate(&whole, "x", None).unwrap();
+    let mut bindings = [state, foreign];
+    let sentinel = Tensor::from_f32(&[4], &[7.; 4]).unwrap();
+    bindings[0].write_bytes(0, sentinel.as_bytes()).unwrap();
+    let err = mixed
+        .run_with_device_bindings(&[], &mut bindings)
+        .unwrap_err();
+    assert!(err.to_string().contains("allocation domain"), "{err}");
+    bindings[1] = mixed
+        .allocate_device_output_binding("present", DataType::Float32, vec![4], vec![4])
+        .unwrap();
+    let err = mixed
+        .run_with_device_bindings(&[], &mut bindings)
+        .unwrap_err();
+    assert!(err.to_string().contains("duplicate binding"), "{err}");
+    assert_eq!(bindings[0].read_bytes().unwrap(), sentinel.as_bytes());
+}
+
+#[test]
+fn scoped_views_and_aliased_state_share_one_invocation() {
+    let (mut graph, present, _) = state_graph();
     graph.set_outputs(vec![present]);
 
     let whole = crate::InferenceSession::from_graph(graph.clone()).unwrap();
@@ -8272,11 +8430,13 @@ fn default_executor_opt_in_uses_mixed_plan_instead_of_whole_cpu_fallback() {
     assert_eq!(ran.entries, warmed.entries);
     assert_eq!(ran.misses, warmed.misses);
     assert!(ran.hits + ran.prebind_hits > warmed.hits + warmed.prebind_hits);
-    let binding_error = executor
+    let unbound = executor
         .run_with_device_bindings(&[("x", &x)], &mut [])
-        .unwrap_err()
-        .to_string();
-    assert!(binding_error.contains("persistent device bindings"));
+        .unwrap();
+    assert_eq!(
+        unbound[0].as_ref().unwrap().to_vec_f32(),
+        [-0., -2., -0., -4.]
+    );
     let capture_error = match executor.try_capture_with_device_bindings(&[("x", &x)], &mut []) {
         Err(error) => error.to_string(),
         Ok(_) => panic!("mixed-provider capture must fail closed"),
@@ -11425,6 +11585,38 @@ fn check_terminal_host_writers(profile: &str) {
     assert_eq!(outputs[1].as_ref().unwrap().to_vec_f32(), [3.]);
     assert_eq!(out.to_vec_f32(), [11.]);
     assert_eq!(transfers, [crate::DeviceBindingTransferStats::default()]);
+    assert_eq!(ledger.used(Tier::Device), 0);
+
+    let before = stats();
+    assert!(
+        session
+            .allocate_device_output_binding("y", DataType::Float32, vec![1], vec![1])
+            .is_err()
+    );
+    assert_eq!(stats(), before);
+    {
+        let mut z = session
+            .allocate_device_output_binding("z", DataType::Float32, vec![1], vec![1])
+            .unwrap();
+        let sentinel = 91f32.to_ne_bytes();
+        z.write_bytes(0, &sentinel).unwrap();
+        let mut lane = session.execution_lane();
+        let failed = Tensor::from_f32(&[1], &[-1.]).unwrap();
+        let bad = [("a", &a), ("x", &failed), ("idx", &idx), ("past", &past)];
+        let error = lane
+            .run_with_device_bindings(RegionInputs::Tensors(&bad), std::slice::from_mut(&mut z))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("failed after enqueue"),
+            "{error}"
+        );
+        assert_eq!(z.read_bytes().unwrap(), sentinel);
+        let outputs = lane
+            .run_with_device_bindings(RegionInputs::Tensors(&inputs), std::slice::from_mut(&mut z))
+            .unwrap();
+        assert!(outputs[0].is_none());
+        assert_eq!(z.read_bytes().unwrap(), 11f32.to_ne_bytes());
+    }
     assert_eq!(ledger.used(Tier::Device), 0);
 
     let mut lane = session.execution_lane();

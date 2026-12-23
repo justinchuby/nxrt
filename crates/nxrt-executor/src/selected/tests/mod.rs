@@ -1173,7 +1173,7 @@ fn independent_region_inside_kernel_owns_validation() {
     provider.independent_region = Some(|| {
         let (mut inner, ep, mut bindings) = deferred_validation_bound_fixture();
         let error = inner
-            .run_region(&[], &[], &mut bindings)
+            .run_region(&[], &[], &mut bindings, &mut [])
             .expect_err("an independent executor must consume its own device error");
         assert!(
             error
@@ -1203,9 +1203,9 @@ fn scoped_region_validates_before_temporary_bindings_disappear() {
         let loans = [("input", input.borrow_host().unwrap())];
         let mut run = || {
             if host_loan {
-                executor.run_region(&[], &loans, &mut bindings[1..])
+                executor.run_region(&[], &loans, &mut bindings[1..], &mut [])
             } else {
-                executor.run_region(&[], &[], &mut bindings)
+                executor.run_region(&[], &[], &mut bindings, &mut [])
             }
         };
         // No later binding read exists to discover the injected failure.
