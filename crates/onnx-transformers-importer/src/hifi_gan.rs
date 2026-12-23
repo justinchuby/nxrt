@@ -12,8 +12,9 @@ use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 pub use nxrt_mobius::models::hifi_gan::VocoderGeometry;
-use nxrt_mobius::models::hifi_gan::{
-    HifiGanVocoder, VocoderConvolution, VocoderNormalization, VocoderResidualPair, VocoderUpsample,
+use nxrt_mobius::models::{
+    audio_convolution::AudioConvolution,
+    hifi_gan::{HifiGanVocoder, VocoderNormalization, VocoderResidualPair, VocoderUpsample},
 };
 use serde::{Deserialize, de::IgnoredAny};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
@@ -449,8 +450,8 @@ fn convolution(
     stem: &str,
     shape: [usize; 3],
     output: usize,
-) -> Result<VocoderConvolution> {
-    Ok(VocoderConvolution {
+) -> Result<AudioConvolution> {
+    Ok(AudioConvolution {
         weight: roles.take_parameter(&format!("{stem}.weight"), &shape)?,
         bias: roles.take_parameter(&format!("{stem}.bias"), &[output])?,
     })
