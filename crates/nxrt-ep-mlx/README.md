@@ -89,8 +89,17 @@ An `mlx.eval` span measures host wall time including GPU completion.
 * The optional [Host alias query](../nxrt-ep-api/include/nxrt_host_alias.h)
   checks the compiled ports and exact row count. A terminal replacement scatter
   can publish dense axis-2 updates directly into the exclusive Host destination.
-  The input and output must share an address. No GPU work reads the old cache
-  on this path. A distinct output still evaluates the full MLX graph.
+  This alias path requires identical addresses. A separate full output
+  still evaluates the ordinary MLX graph.
+* The [retained KV tail query](../nxrt-ep-api/include/nxrt_host_kv_tail.h)
+  accepts the same terminal writers for batch-one FP16 history and an
+  explicit contiguous position per update row. The draft must be shorter
+  than the cache. Native binds the original registered history and a separate
+  draft-sized destination. MLX verifies the actual backing range and live
+  extents, then copies the updates directly on the Host. These writes use
+  no MLX stream. Trace `mlx.retained_kv_tail` for the exact bytes published.
+  This capability excludes partitions that read the updated cache internally,
+  including fused attention. The caller owns prefix acceptance and rollback.
 * Certified plans have static rank-four FP32, FP16 or BF16 data and one output.
   They support single-batch linear TensorScatter starting at an INT64 index
   or the first column of positions, and ScatterElements with immutable axes
