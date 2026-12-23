@@ -11,9 +11,13 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::nn::Activation;
+use nxrt_mobius::{
+    component::LinearWeights,
+    models::absolute_seq2seq::{AbsoluteSequence, EncoderStack},
+    nn::Activation,
+};
 use serde::{Deserialize, de::IgnoredAny};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
@@ -40,39 +44,8 @@ pub fn import_siglip_text_checkpoint(
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let (cfg, paired) = Profile::read(&bytes)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    ensure!(
-        source.tensors().count() <= 16_384,
-        "SigLIP checkpoint exceeds the 16384-tensor limit; select a smaller original model"
-    );
-    let prefixed = format!("text_model.{TOKENS}");
-    let prefix = match (
-        source.tensor_bytes(TOKENS).is_some(),
-        source.tensor_bytes(&prefixed).is_some(),
-    ) {
-        (true, false) if !paired => "",
-        (false, true) => "text_model.",
-        _ => anyhow::bail!(
-            "SigLIP text requires one original embedding namespace; paired checkpoints require text_model. keys"
-        ),
-    };
-    let (stack, mut roles) = cfg.backbone.bind(&source, prefix)?;
-    let projection = roles.linear(
-        &format!("{prefix}head"),
-        cfg.projected_width,
-        cfg.backbone.hidden,
-        true,
-    )?;
-    if let Some(extra) = roles.source.keys().find(|key| {
-        !paired
-            || !(key.starts_with("vision_model.") || matches!(**key, "logit_scale" | "logit_bias"))
-    }) {
-        anyhow::bail!(
-            "unexpected SigLIP text tensor {extra:?}; restore the original SigLIP text weights"
-        );
-    }
-    let graph = cfg
-        .backbone
-        .finish(roles)
+    let (sequence, stack, projection) = cfg.bind(&source, paired)?;
+    let graph = sequence
         .build_last_token_text(&stack, &projection, options.graph_limits)
         .context("build the standard ONNX SigLIP text tower")?;
     let (artifact, weights) = bind_component(
@@ -84,12 +57,8 @@ pub fn import_siglip_text_checkpoint(
     Ok(ImportedSiglipText {
         graph: artifact.into_parts().0,
         weights,
-        max_sequence_length: options
-            .context_limit
-            .map_or(cfg.backbone.positions, |limit| {
-                limit.get().min(cfg.backbone.positions)
-            }),
-        vocab_size: cfg.backbone.vocab,
+        max_sequence_length: cfg.context_length(options),
+        vocab_size: cfg.vocab(),
         projected_width: cfg.projected_width,
     })
 }
@@ -134,9 +103,9 @@ struct TextConfig {
     metadata: BTreeMap<String, IgnoredAny>,
 }
 
-struct Profile {
+pub(crate) struct Profile {
     backbone: PreNormText,
-    projected_width: usize,
+    pub(crate) projected_width: usize,
 }
 
 fn validate_metadata(fields: &BTreeMap<String, IgnoredAny>) -> Result<()> {
@@ -149,7 +118,7 @@ fn validate_metadata(fields: &BTreeMap<String, IgnoredAny>) -> Result<()> {
 }
 
 impl Profile {
-    fn read(bytes: &[u8]) -> Result<(Self, bool)> {
+    pub(crate) fn read(bytes: &[u8]) -> Result<(Self, bool)> {
         let identity = checkpoint_identity(bytes)?;
         let (cfg, outer_dtype, paired) = match identity.model_type.as_str() {
             "siglip" => {
@@ -253,5 +222,56 @@ impl Profile {
             },
             paired,
         ))
+    }
+
+    pub(crate) fn context_length(&self, options: ImportOptions) -> usize {
+        options
+            .context_limit
+            .map_or(self.backbone.positions, |limit| {
+                limit.get().min(self.backbone.positions)
+            })
+    }
+
+    pub(crate) fn vocab(&self) -> usize {
+        self.backbone.vocab
+    }
+
+    pub(crate) fn bind(
+        &self,
+        source: &AdmittedSafeTensors,
+        paired: bool,
+    ) -> Result<(AbsoluteSequence, EncoderStack, LinearWeights)> {
+        ensure!(
+            source.tensors().count() <= 16_384,
+            "SigLIP checkpoint exceeds the 16384-tensor limit; select a smaller original model"
+        );
+        let prefixed = format!("text_model.{TOKENS}");
+        let prefix = match (
+            source.tensor_bytes(TOKENS).is_some(),
+            source.tensor_bytes(&prefixed).is_some(),
+        ) {
+            (true, false) if !paired => "",
+            (false, true) => "text_model.",
+            _ => anyhow::bail!(
+                "SigLIP text requires one original embedding namespace; paired checkpoints require text_model. keys"
+            ),
+        };
+        let (stack, mut roles) = self.backbone.bind(source, prefix)?;
+        let projection = roles.linear(
+            &format!("{prefix}head"),
+            self.projected_width,
+            self.backbone.hidden,
+            true,
+        )?;
+        if let Some(extra) = roles.source.keys().find(|key| {
+            !paired
+                || !(key.starts_with("vision_model.")
+                    || matches!(**key, "logit_scale" | "logit_bias"))
+        }) {
+            anyhow::bail!(
+                "unexpected SigLIP text tensor {extra:?}; restore the original SigLIP text weights"
+            );
+        }
+        Ok((self.backbone.finish(roles), stack, projection))
     }
 }

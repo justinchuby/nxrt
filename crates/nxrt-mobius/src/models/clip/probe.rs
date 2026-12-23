@@ -153,6 +153,19 @@ impl ProbeVisionTower {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
         let mut graph = GraphBuilder::new(limits);
         graph.set_name("probe_vision");
+        let (hidden, pooled) = self.encode_images(&mut graph)?;
+        graph.output("last_hidden_state", &hidden)?;
+        if let Some(pooled) = pooled {
+            graph.output("pooler_output", &pooled)?;
+        }
+        graph.finish()
+    }
+
+    pub(super) fn pooler_width(&self) -> Option<usize> {
+        self.pooler.as_ref().map(|pool| pool.hidden)
+    }
+
+    pub(super) fn encode_images(&self, graph: &mut GraphBuilder) -> Result<(Value, Option<Value>)> {
         let batch = graph.symbol("images")?;
         let pixel = graph.input(
             "pixel_values",
@@ -170,10 +183,6 @@ impl ProbeVisionTower {
             .as_ref()
             .map(|pool| pool.encode(&mut op, &hidden))
             .transpose()?;
-        graph.output("last_hidden_state", &hidden)?;
-        if let Some(pooled) = pooled {
-            graph.output("pooler_output", &pooled)?;
-        }
-        graph.finish()
+        Ok((hidden, pooled))
     }
 }

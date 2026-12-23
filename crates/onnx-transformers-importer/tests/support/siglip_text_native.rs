@@ -6,7 +6,7 @@ use std::{fs, path::Path, sync::Arc};
 
 const HIDDEN: usize = 6;
 
-fn config(paired: bool) -> Value {
+pub(super) fn config(paired: bool) -> Value {
     let text = json!({
         "model_type": "siglip_text_model",
         "vocab_size": 12, "max_position_embeddings": 7, "hidden_size": HIDDEN,
@@ -27,7 +27,7 @@ fn config(paired: bool) -> Value {
     }
 }
 
-fn fixture(width: usize) -> Weights {
+pub(super) fn fixture(width: usize) -> Weights {
     let mut weights = clip_text::fixture(false);
     for (name, shape, step) in [
         ("head.weight", vec![width, HIDDEN], 0.083),
