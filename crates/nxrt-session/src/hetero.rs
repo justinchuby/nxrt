@@ -683,8 +683,9 @@ pub struct SessionExecutionLane<'a> {
 
 impl SessionExecutionLane<'_> {
     /// Allow capture of eligible ordered sequences with private ingress and
-    /// graph outputs. The plugin must separately admit ordered dispatch and
-    /// capture. If it declines capture, keep the bindings for ordinary dispatch.
+    /// intermediates whose readers are all in the sequence. The plugin must
+    /// separately admit ordered dispatch and capture. If it declines capture,
+    /// keep the bindings for ordinary dispatch.
     pub fn enable_fixed_sequence_capture(&mut self) -> Result<()> {
         if !matches!(&*self.plan, crate::session_plan::SessionPlan::Mixed { execution, .. } if execution.first_device.is_some())
         {
@@ -2949,17 +2950,17 @@ impl RegionValue {
     }
 }
 
-/// Do not stage an input early or delay a Device release. Fixed capture
-/// may retain only the private ingress bindings it already owns for refill.
+/// Do not stage an input early or delay a Device release unless the fixed
+/// sequence owns the backing independently of per-run residency.
 fn can_share_fence(
     ep: EpId,
     release_after: &[(ValueId, EpId)],
     next: &[RegionInput],
-    retain_ingress: impl Fn((ValueId, EpId)) -> bool,
+    retain_binding: impl Fn((ValueId, EpId)) -> bool,
 ) -> bool {
     !release_after
         .iter()
-        .any(|&key| key.1 == ep && !retain_ingress(key))
+        .any(|&key| key.1 == ep && !retain_binding(key))
         && next
             .iter()
             .all(|input| input.owner == ep && matches!(input.source, InputSource::Resident))
@@ -4089,17 +4090,26 @@ impl HeterogeneousExecutor {
             .collect();
         let mut live_ingress = ingress_keys.clone();
 
-        // Every Device reader of a retained output must be inside the actual
-        // recording. A planned Host realization may outlive that recording.
-        let mut output_ends: HashMap<_, _> = self
-            .graph
-            .outputs()
+        // A private output is local to the recording. Only public graph
+        // outputs can escape it, via a planned Host realization or readback.
+        let mut output_lifetimes: HashMap<_, _> = self
+            .partitions
             .iter()
-            .map(|&value| (value, Some(0)))
+            .enumerate()
+            .skip(first)
+            .take_while(|(_, part)| {
+                part.partition.ep == front.partition.ep
+                    && matches!(part.runner, PartitionRunner::Device(_))
+            })
+            .flat_map(|(index, part)| {
+                part.output_values
+                    .iter()
+                    .map(move |&value| (value, (index, Some(index + 1))))
+            })
             .collect();
         for (index, part) in self.partitions.iter().enumerate() {
             for input in &part.input_feeds {
-                let Some(end) = output_ends.get_mut(&input.value) else {
+                let Some((_, end)) = output_lifetimes.get_mut(&input.value) else {
                     continue;
                 };
                 match part.runner {
@@ -4110,7 +4120,8 @@ impl HeterogeneousExecutor {
                         *end = end.map(|prior| prior.max(index + 1));
                     }
                     PartitionRunner::Native(_)
-                        if input.owner != front.partition.ep
+                        if self.graph.value(input.value).is_graph_output()
+                            && input.owner != front.partition.ep
                             && self.providers[&input.owner]
                                 .device_id()
                                 .is_host_accessible() => {}
@@ -4130,7 +4141,14 @@ impl HeterogeneousExecutor {
                         front.partition.ep,
                         &self.partitions[first + offset - 1].release_after,
                         &part.input_feeds,
-                        |key| ingress_keys.contains(&key),
+                        |key| {
+                            ingress_keys.contains(&key)
+                                || output_lifetimes
+                                    .get(&key.0)
+                                    .is_some_and(|&(producer, end)| {
+                                        producer < first + offset && end.is_some()
+                                    })
+                        },
                     ))
                 || !call.invocation.supports_ordered_dispatch_on(stream)
                 || !part.input_feeds.iter().enumerate().all(|(slot, input)| {
@@ -4146,11 +4164,7 @@ impl HeterogeneousExecutor {
                 .output_values
                 .iter()
                 .try_fold(required_end, |end, value| {
-                    output_ends
-                        .get(value)
-                        .copied()
-                        .flatten()
-                        .map(|reader| end.max(reader))
+                    output_lifetimes[value].1.map(|reader| end.max(reader))
                 })
             else {
                 break;
@@ -4239,6 +4253,8 @@ impl HeterogeneousExecutor {
         };
         for (call, part) in self.partitions[first..first + count].iter().enumerate() {
             for (output, &value) in part.output_values.iter().enumerate() {
+                // Last use removes this per-run index, not the backing owned
+                // by the lane's fixed sequence.
                 residents.insert(
                     (value, part.partition.ep),
                     RegionValue::FixedOutput {

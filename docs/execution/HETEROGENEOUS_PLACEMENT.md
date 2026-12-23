@@ -353,16 +353,17 @@ the copy path. Caller inputs and initializers retain their original owners.
   Capture uses a prefix of at least two calls from a liveness-safe ordered
   sequence. Its calls may read the first region's private graph inputs and
   forward outputs of earlier calls in the same capture. No Device reader of
-  these bindings may be outside the sequence. Capture may cross the early
-  release of private ingress that it retains for refill. These bindings
-  remain charged to the governed Device allocator. Other releases and
-  uploads still end the sequence, and ordinary eager submissions do not
-  extend any Device lifetime.
+  these bindings may be outside the sequence. Capture may cross the eager
+  release of refillable private ingress or a private output produced and
+  consumed entirely in the sequence. These allocations remain charged to
+  the governed Device allocator. Other releases and uploads still end the
+  sequence, and ordinary eager submissions do not extend any Device lifetime.
   If the extra retained backing does not fit, the lane reports the allocation
   failure and disables capture at that start. A later invocation can try the
   ordinary submission without those retained bindings.
-  Their outputs must be graph outputs. Later Host consumers use their
-  planned Device-to-Host copies, which also serve public output publication.
+  A captured private output has no Host readers and requires no readback.
+  Later Host readers of public outputs use planned Device-to-Host copies,
+  which also serve public output publication.
   The lane refills inputs in place, owns private Device storage, and releases
   captures on drop. Ineligible sequences
   keep their ordinary placement. The first eligible run warms the sequence
@@ -379,7 +380,7 @@ the copy path. Caller inputs and initializers retain their original owners.
   `retire_fixed_sequence_capture` takes the sequence's first region index
   from the mixed plan. It releases that executable only; its bindings still
   stay live for certified eager dispatch and other captures keep replaying.
-  Drop the lane to release its retained ingress and restore eager lifetimes.
+  Drop the lane to release its retained ingress and outputs and restore eager lifetimes.
   `request_fixed_sequence_recapture` schedules one warm-and-record attempt
   when the prepared sequence next runs. It does not recreate its bindings or
   retry a recording decline automatically.
