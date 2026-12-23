@@ -291,6 +291,18 @@ impl CpuExecutionProvider {
         self
     }
 
+    /// Create a compile-only Host facade over this initialized CPU context.
+    /// Its region compiler borrows the same allocator, registry and workspace
+    /// authorities; it does not initialize an independent CPU fallback.
+    pub fn fork_with_host_region_compiler(
+        &self,
+        compiler: std::sync::Arc<dyn nxrt_ep_api::GraphKernelCompiler>,
+    ) -> Result<std::sync::Arc<Self>> {
+        Ok(std::sync::Arc::new(
+            self.compiler_context()?.with_host_region_compiler(compiler),
+        ))
+    }
+
     /// Explicit expert eligibility and placement policy for factories that
     /// export complete programs. StaticEligible preserves fixed placement;
     /// EstimatedCosts selects once per complete routed group. All other
@@ -403,10 +415,14 @@ impl CpuExecutionProvider {
     }
 
     fn compiler_leaf(&self) -> Result<std::sync::Arc<Self>> {
+        Ok(std::sync::Arc::new(self.compiler_context()?))
+    }
+
+    fn compiler_context(&self) -> Result<Self> {
         if !self.initialized {
             return Err(EpError::KernelFailed("cannot fork an uninitialized CPU execution context; initialize the provider before compiling native graphs".into()));
         }
-        Ok(std::sync::Arc::new(Self {
+        Ok(Self {
             standalone: self.standalone,
             device: self.device,
             initialized: true,
@@ -414,7 +430,7 @@ impl CpuExecutionProvider {
             graph_compiler: None,
             compile_host_regions: false,
             expert_target: self.expert_target.clone(),
-        }))
+        })
     }
 
     /// Construct and initialize a CPU EP with explicit session memory resources.

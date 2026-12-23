@@ -39,6 +39,7 @@ pub struct PluginExecutionProvider {
     function_matcher: std::sync::OnceLock<Option<PluginFunctionMatcher>>,
     fusion_min_net_score: i64,
     ep_context_override: Option<EpContextOverride>,
+    mixed_device_scratch_bytes: Option<usize>,
 }
 
 /// A strict Device offer bound to its provider, source projection, and
@@ -202,6 +203,19 @@ fn isolate_strict_device_region(
             .collect(),
     );
     Ok(region)
+}
+
+fn resolve_device_model_path(model_path: Option<&Path>) -> nxrt_ep_api::Result<Option<Arc<Path>>> {
+    model_path
+        .map(|path| {
+            std::path::absolute(path).map(Arc::from).map_err(|error| {
+                EpError::KernelFailed(format!(
+                    "cannot resolve strict Device model path '{}': {error}; supply an absolute source path",
+                    path.display(),
+                ))
+            })
+        })
+        .transpose()
 }
 
 struct PluginFunctionMatcher {
@@ -378,8 +392,10 @@ impl PluginExecutionProvider {
         &'a self,
         graph: &'a Graph,
         initializers: &'a dyn InitializerResolver,
+        model_path: Option<&Path>,
     ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
         use nxrt_ep_api::abi::{OrtGraphView, SubgraphClaim};
+        let model_path = resolve_device_model_path(model_path)?;
         let NativePluginProfile::StrictDevice { geometry, .. } = self.spec().profile() else {
             return Err(EpError::KernelFailed(format!(
                 "provider '{}' needs a strict Device registration to discover mixed offers",
@@ -406,13 +422,16 @@ impl PluginExecutionProvider {
             runtime_inputs,
             verification: changed_plugin_verification(graph, region),
             initializers,
-            model_path: None,
+            model_path: model_path.clone(),
             geometry: *geometry,
         };
 
-        if let StrictDeviceRegionDiscovery::Complete(claim) =
-            probe.confirm(&projection, Some(initializers), None, domain)?
-        {
+        if let StrictDeviceRegionDiscovery::Complete(claim) = probe.confirm(
+            &projection,
+            Some(initializers),
+            model_path.as_deref(),
+            domain,
+        )? {
             let runtime_inputs = claim.input_values.clone();
             let members: Vec<_> = view.nodes().collect();
             let source = SourceRegionClaim::from_membership(&view, &members, |_| true);
@@ -431,7 +450,7 @@ impl PluginExecutionProvider {
             Some(initializers),
             &library,
             spec.registration(),
-            None,
+            model_path.as_deref(),
             domain,
         )?;
         // Isolating a proposal currently clones source arenas; bound this
@@ -451,7 +470,7 @@ impl PluginExecutionProvider {
                 )));
             }
             let region = isolate_strict_device_region(&projection, &claim)?;
-            match probe.confirm(&region, Some(initializers), None, domain)? {
+            match probe.confirm(&region, Some(initializers), model_path.as_deref(), domain)? {
                 StrictDeviceRegionDiscovery::Complete(accepted) => {
                     Ok(Some(offer(&region, claim, accepted.input_values, false)))
                 }
@@ -539,16 +558,7 @@ impl PluginExecutionProvider {
                 self.name(),
             )));
         };
-        let model_path: Option<Arc<Path>> = model_path
-            .map(|path| {
-                std::path::absolute(path).map(Arc::from).map_err(|error| {
-                    EpError::KernelFailed(format!(
-                        "cannot resolve strict Device model path '{}': {error}; supply an absolute source path",
-                        path.display(),
-                    ))
-                })
-            })
-            .transpose()?;
+        let model_path = resolve_device_model_path(model_path)?;
         let cache = nxrt_ir::GraphViewCache::build(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
         let (spec, library) = self
@@ -728,6 +738,7 @@ impl PluginExecutionProvider {
             function_matcher: std::sync::OnceLock::new(),
             fusion_min_net_score: 0,
             ep_context_override: None,
+            mixed_device_scratch_bytes: None,
         })
     }
 
@@ -737,6 +748,58 @@ impl PluginExecutionProvider {
     pub fn with_fusion_min_net_score(mut self, min_net_score: i64) -> Self {
         self.fusion_min_net_score = min_net_score;
         self
+    }
+
+    /// Permit automatic Host/Device region placement for this governed
+    /// strict-static registration when the session enables heterogeneous
+    /// placement. A whole Device graph remains preferred. An incomplete
+    /// mixed cover does not authorize an ordinary CPU fallback.
+    ///
+    /// # Safety
+    /// The configured plugin must preserve all earlier compute infos across
+    /// subsequent GetCapability and Compile callbacks, including failure.
+    pub unsafe fn with_mixed_device_placement(
+        &self,
+        scratch_bytes_per_region: usize,
+    ) -> nxrt_ep_api::Result<Self> {
+        use nxrt_ep_api::abi::PluginDeviceFactory;
+        if !matches!(
+            self.spec().profile(),
+            NativePluginProfile::StrictDevice {
+                factory: PluginDeviceFactory::Governed(_),
+                geometry: PluginDeviceGeometry::Static,
+            },
+        ) {
+            return Err(EpError::KernelFailed(format!(
+                "provider '{}' needs a governed strict static Device registration for ordinary mixed placement; select that profile or keep the whole-provider path",
+                self.name(),
+            )));
+        }
+        Ok(Self {
+            cpu: self.cpu.clone(),
+            identity: self.identity.clone(),
+            function_matcher: OnceLock::new(),
+            fusion_min_net_score: self.fusion_min_net_score,
+            ep_context_override: self.ep_context_override.clone(),
+            mixed_device_scratch_bytes: Some(scratch_bytes_per_region),
+        })
+    }
+
+    pub(crate) fn mixed_device_scratch_bytes(&self) -> Option<usize> {
+        if self.ep_context_override.is_some()
+            || self
+                .spec()
+                .options()
+                .get("ep.context_enable")
+                .is_some_and(|value| value != "0")
+        {
+            return None;
+        }
+        self.mixed_device_scratch_bytes
+    }
+
+    pub(crate) fn host_context(&self) -> &Arc<dyn ExecutionProvider> {
+        &self.cpu
     }
 
     /// Return this provider's immutable plugin configuration.
@@ -765,6 +828,7 @@ impl PluginExecutionProvider {
             function_matcher: std::sync::OnceLock::new(),
             fusion_min_net_score: self.fusion_min_net_score,
             ep_context_override: Some(EpContextOverride::DumpTo(ctx_path.to_path_buf())),
+            mixed_device_scratch_bytes: self.mixed_device_scratch_bytes,
         })
     }
 
@@ -779,6 +843,7 @@ impl PluginExecutionProvider {
             function_matcher: std::sync::OnceLock::new(),
             fusion_min_net_score: self.fusion_min_net_score,
             ep_context_override: Some(EpContextOverride::SuppressDump),
+            mixed_device_scratch_bytes: self.mixed_device_scratch_bytes,
         })
     }
 
