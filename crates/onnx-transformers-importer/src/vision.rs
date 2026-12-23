@@ -180,6 +180,30 @@ pub struct ImportedImageClassifier {
     pub num_labels: usize,
 }
 
+pub struct ImportedSegformerSegmentation {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub num_labels: usize,
+}
+
+/// Import SegFormer semantic segmentation. Supply batch-one Float32 NCHW
+/// `pixel_values`. `logits` is Float32 `[1, labels, first_stage_height,
+/// first_stage_width]`, before caller-side resize or label decoding.
+pub fn import_segformer_segmentation_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedSegformerSegmentation> {
+    let bytes = vision_config(directory, options)?;
+    let define = spatial_reduction::prepare_segformer_segmentation(&bytes)?;
+    let (built, graph, weights) = build_vision(directory, admission, options, define)?;
+    Ok(ImportedSegformerSegmentation {
+        graph,
+        weights,
+        num_labels: built.projected_width,
+    })
+}
+
 pub struct ImportedBeitMaskedImage {
     pub graph: Graph,
     pub weights: Arc<WeightStore>,

@@ -260,6 +260,15 @@ impl DecodeCudaState {
         self.graph_growth_decision = Some(format!("{verb}: {reason}"));
     }
 
+    fn growth_target(&self, current: usize, required: usize) -> anyhow::Result<Option<usize>> {
+        use nxrt_kv::KvCapacityPlan;
+        match nxrt_kv::plan_kv_capacity(current, required, self.capacity.max_len) {
+            KvCapacityPlan::Exceeded => bail!("{}", self.capacity_exceeded_error(required)),
+            KvCapacityPlan::Unchanged => Ok(None),
+            KvCapacityPlan::GrowTo(target) => Ok(Some(target.get())),
+        }
+    }
+
     /// Grow the seq-major fixed full-context stride KV cache by committing more
     /// token stripes on demand, keeping the captured decode graph alive.
     ///
@@ -275,14 +284,10 @@ impl DecodeCudaState {
         session: &mut InferenceSession,
         required: usize,
     ) -> anyhow::Result<bool> {
-        if required > self.capacity.max_len {
-            bail!("{}", self.capacity_exceeded_error(required));
-        }
-        if required <= self.kv_committed_len {
-            return Ok(false);
-        }
         let old_committed = self.kv_committed_len;
-        let new_committed = nxrt_kv::kv_capacity_bucket(required, self.capacity.max_len);
+        let Some(new_committed) = self.growth_target(old_committed, required)? else {
+            return Ok(false);
+        };
 
         // Defense in depth: snapshot the dependency signature before mutating any
         // mapping so we can prove nothing the captured graph baked in moved.
@@ -352,14 +357,10 @@ impl DecodeCudaState {
             return self.ensure_capacity_seq_major_fixed(session, required);
         }
         if self.kv_commits_on_demand {
-            if required > self.capacity.max_len {
-                bail!("{}", self.capacity_exceeded_error(required));
-            }
-            if required <= self.max_len {
-                return Ok(false);
-            }
             let old_capacity = self.max_len;
-            let new_capacity = nxrt_kv::kv_capacity_bucket(required, self.capacity.max_len);
+            let Some(new_capacity) = self.growth_target(old_capacity, required)? else {
+                return Ok(false);
+            };
             let valid_len = self.logical_len;
             let mapped_growth_bytes = self.vmm_growth_mapped_bytes(new_capacity)?;
             let mut grant = session

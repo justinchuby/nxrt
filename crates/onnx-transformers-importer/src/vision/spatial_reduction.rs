@@ -2,6 +2,8 @@
 //!
 //! Topology and legacy renames follow Transformers 7c10499824af65dad91c0f7e0122ab6282d5994c.
 
+mod segmentation;
+
 use super::{PreparedVision, VisionDefinition, VisionKind, label_rows, spatial_projection};
 use crate::{Roles, config::declared_dtype, family_registry::FamilyRegistration};
 use anyhow::{Context, Result, ensure};
@@ -68,8 +70,7 @@ struct Config {
     _drop_path_rate: Option<f64>,
     #[serde(rename = "initializer_range")]
     _initializer_range: Option<f64>,
-    #[serde(rename = "decoder_hidden_size")]
-    _decoder_hidden_size: Option<usize>,
+    decoder_hidden_size: Option<usize>,
     #[serde(rename = "semantic_loss_ignore_index")]
     _semantic_loss_ignore_index: Option<i64>,
     #[serde(rename = "downsampling_rates")]
@@ -219,12 +220,16 @@ enum SourceOutput {
         classifier_labels: Option<usize>,
         layout: SpatialFeatureLayout,
     },
+    Segmentation {
+        labels: usize,
+        decoder_width: usize,
+    },
 }
 
 impl SourceOutput {
     fn wrapped(self) -> bool {
         match self {
-            Self::Classification(_) => true,
+            Self::Classification(_) | Self::Segmentation { .. } => true,
             Self::Features {
                 classifier_labels, ..
             } => classifier_labels.is_some(),
@@ -237,6 +242,25 @@ fn positive_dim(n: usize) -> bool {
 }
 
 fn prepare(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<PreparedVision> {
+    let task = match kind {
+        VisionKind::Classification => Task::Classification,
+        VisionKind::Features => Task::Features,
+    };
+    prepare_task(bytes, task, profile)
+}
+
+pub(super) fn prepare_segformer_segmentation(bytes: &[u8]) -> Result<PreparedVision> {
+    prepare_task(bytes, Task::Segmentation, SEGFORMER_SOURCE)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Task {
+    Classification,
+    Features,
+    Segmentation,
+}
+
+fn prepare_task(bytes: &[u8], task: Task, profile: Profile) -> Result<PreparedVision> {
     let family = profile.family;
     let c: Config = serde_json::from_slice(bytes).with_context(|| {
         format!("read {family} config.json; supply the original data-only vision config")
@@ -246,18 +270,29 @@ fn prepare(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<PreparedV
         Some([name]) if name == profile.classifier
     );
     let base = matches!(c.architectures.as_deref(), Some([name]) if name == profile.encoder);
-    let features = kind == VisionKind::Features;
+    let segmentation_class = "SegformerForSemanticSegmentation";
+    let admissible = match task {
+        Task::Classification => classifier,
+        Task::Features => classifier || base,
+        Task::Segmentation => {
+            matches!(c.architectures.as_deref(), Some([name]) if name == segmentation_class)
+        }
+    };
     ensure!(
-        c.model_type == profile.key && (classifier || (features && base)),
-        "{family} import requires model_type={} and architecture {}, got {:?} / {:?}; supply the original image classifier or a base checkpoint for feature import",
+        c.model_type == profile.key && admissible,
+        "{family} import requires model_type={} and architecture {}, got {:?} / {:?}; use the importer for the checkpoint's original task",
         profile.key,
-        if features {
-            format!("{} or {}", profile.encoder, profile.classifier)
-        } else {
-            profile.classifier.to_owned()
+        match task {
+            Task::Classification => format!("{} (image classifier)", profile.classifier),
+            Task::Features => format!("{} or {}", profile.encoder, profile.classifier),
+            Task::Segmentation => segmentation_class.to_owned(),
         },
         c.model_type,
         c.architectures
+    );
+    ensure!(
+        task != Task::Segmentation || c.reshape_last_stage != Some(false),
+        "SegFormer segmentation requires reshape_last_stage=true so the decode head receives spatial feature maps; supply the original segmentation checkpoint"
     );
     ensure!(
         !c.output_attentions.unwrap_or(false) && !c.output_hidden_states.unwrap_or(false),
@@ -376,7 +411,7 @@ fn prepare(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<PreparedV
             "{family} hidden_act={value:?} is unsupported; supply a GELU, ReLU or SiLU classifier"
         ),
     };
-    let labels = classifier
+    let labels = (classifier || task == Task::Segmentation)
         .then(|| {
             label_rows(
                 family,
@@ -386,12 +421,9 @@ fn prepare(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<PreparedV
             )
         })
         .transpose()?;
-    let output = match (kind, labels) {
-        (VisionKind::Classification, Some(labels)) => SourceOutput::Classification(labels),
-        (VisionKind::Classification, None) => {
-            anyhow::bail!("{family} classification requires the original affine head")
-        }
-        (VisionKind::Features, classifier_labels) => SourceOutput::Features {
+    let output = match (task, labels) {
+        (Task::Classification, Some(labels)) => SourceOutput::Classification(labels),
+        (Task::Features, classifier_labels) => SourceOutput::Features {
             classifier_labels,
             layout: if profile.supports_token_features && c.reshape_last_stage == Some(false) {
                 SpatialFeatureLayout::Tokens
@@ -399,6 +431,19 @@ fn prepare(bytes: &[u8], kind: VisionKind, profile: Profile) -> Result<PreparedV
                 SpatialFeatureLayout::Nchw
             },
         },
+        (Task::Segmentation, Some(labels)) => {
+            let decoder_width = c.decoder_hidden_size.unwrap_or(256);
+            ensure!(
+                positive_dim(decoder_width)
+                    && decoder_width.checked_mul(count).is_some_and(positive_dim),
+                "SegFormer decoder_hidden_size={decoder_width} and {count} stages must give a positive Int64 fusion width; restore the original decode head geometry"
+            );
+            SourceOutput::Segmentation {
+                labels,
+                decoder_width,
+            }
+        }
+        (_, None) => anyhow::bail!("{family} prediction requires the original label head"),
     };
     let geometry = Geometry {
         pixel_channels: channels,
@@ -462,7 +507,7 @@ fn define(
     let mut roles = Roles::new(source, &key, Some(DataType::Float32))?;
     let mut channels = geometry.pixel_channels;
     let mut stages = Vec::with_capacity(geometry.stages.len());
-    for (i, stage) in geometry.stages.into_iter().enumerate() {
+    for (i, stage) in geometry.stages.iter().enumerate() {
         let width = stage.width;
         let patch = original_name((layout.patch)(i));
         let patch_norm = norm(&mut roles, &format!("{patch}.layer_norm"), width)?;
@@ -559,6 +604,15 @@ fn define(
             }
             SpatialVisionOutput::Features(layout)
         }
+        SourceOutput::Segmentation {
+            labels,
+            decoder_width,
+        } => SpatialVisionOutput::Segmentation(segmentation::bind(
+            &mut roles,
+            geometry.stages.iter().map(|stage| stage.width),
+            decoder_width,
+            labels,
+        )?),
     };
     if let Some(name) = roles.source.keys().next() {
         anyhow::bail!(

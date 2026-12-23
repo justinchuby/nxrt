@@ -1,5 +1,7 @@
 //! Hierarchical vision encoder with spatial key/value reduction and convolutional MLPs.
 
+mod segmentation;
+
 use super::spatial_conv::{SpatialProjection, parameter, shaped_parameter};
 use crate::{
     MobiusError, Result,
@@ -8,6 +10,7 @@ use crate::{
     nn::{Activation, LayerNorm, Linear},
 };
 use nxrt_ir::{Attribute, DataType, Graph};
+pub use segmentation::SpatialSegmentation;
 use std::collections::BTreeMap;
 
 pub struct ChannelNorm {
@@ -66,6 +69,7 @@ pub enum SpatialFeatureLayout {
 pub enum SpatialVisionOutput {
     Classifier(LinearWeights),
     Features(SpatialFeatureLayout),
+    Segmentation(SpatialSegmentation),
 }
 
 pub struct SpatialReductionVision {
@@ -343,6 +347,7 @@ impl SpatialReductionVision {
         let scope = match self.output {
             SpatialVisionOutput::Classifier(_) => "visual_classifier",
             SpatialVisionOutput::Features(_) => "visual_encoder",
+            SpatialVisionOutput::Segmentation(_) => "visual_segmentation",
         };
         let keep_final_tokens = !matches!(
             self.output,
@@ -351,26 +356,35 @@ impl SpatialReductionVision {
         let (name, output, width) = graph.ops().with_scope(scope, |op| {
             let mut x = pixels;
             let mut width = self.pixel_channels;
+            let mut stage_outputs = Vec::new();
+            let collect_stages = matches!(self.output, SpatialVisionOutput::Segmentation(_));
             for (i, stage) in self.stages.iter().enumerate() {
-                (x, width) = op.with_scope(format!("stages/{i}"), |op| {
-                    let (grid, channels) = stage.patch.forward(op, &self.tensors, &x, width)?;
-                    let height_width =
-                        op.onnx("Shape", &[(&grid).into()], &[("start", Attribute::Int(2))])?;
-                    let tokens = to_tokens(op, &grid, channels)?;
-                    let mut tokens = self.normalize(op, tokens, channels, &stage.patch_norm)?;
-                    for (j, block) in stage.blocks.iter().enumerate() {
-                        tokens = op.with_scope(format!("blocks/{j}"), |op| {
-                            self.block(op, tokens, channels, &height_width, block)
-                        })?;
-                    }
-                    let tokens = self.normalize(op, tokens, channels, &stage.output_norm)?;
-                    let output = if i + 1 == self.stages.len() && keep_final_tokens {
-                        tokens
-                    } else {
-                        to_grid(op, &tokens, channels, &height_width)?
-                    };
-                    Ok((output, channels))
-                })?;
+                let (tokens, channels, height_width) =
+                    op.with_scope(format!("stages/{i}"), |op| {
+                        let (grid, channels) = stage.patch.forward(op, &self.tensors, &x, width)?;
+                        let height_width =
+                            op.onnx("Shape", &[(&grid).into()], &[("start", Attribute::Int(2))])?;
+                        let tokens = to_tokens(op, &grid, channels)?;
+                        let mut tokens = self.normalize(op, tokens, channels, &stage.patch_norm)?;
+                        for (j, block) in stage.blocks.iter().enumerate() {
+                            tokens = op.with_scope(format!("blocks/{j}"), |op| {
+                                self.block(op, tokens, channels, &height_width, block)
+                            })?;
+                        }
+                        let tokens = self.normalize(op, tokens, channels, &stage.output_norm)?;
+                        Ok((tokens, channels, height_width))
+                    })?;
+                if collect_stages {
+                    stage_outputs.push((tokens.clone(), channels, height_width.clone()));
+                }
+                x = if i + 1 == self.stages.len() && keep_final_tokens {
+                    tokens
+                } else {
+                    op.with_scope(format!("stages/{i}"), |op| {
+                        to_grid(op, &tokens, channels, &height_width)
+                    })?
+                };
+                width = channels;
             }
             match &self.output {
                 SpatialVisionOutput::Classifier(classifier) => {
@@ -387,6 +401,10 @@ impl SpatialReductionVision {
                     ))
                 }
                 SpatialVisionOutput::Features(_) => Ok(("hidden_states", x, width)),
+                SpatialVisionOutput::Segmentation(head) => {
+                    let (logits, labels) = head.forward(self, op, &stage_outputs)?;
+                    Ok(("logits", logits, labels))
+                }
             }
         })?;
         graph.output(name, &output)?;

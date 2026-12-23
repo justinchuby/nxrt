@@ -172,8 +172,8 @@ pub use native_decode_device::{
     StrictDevicePluginSpec,
 };
 pub use nxrt_kv::{
-    Applicability, CachePriority, KvDType, KvNotApplicable, KvTelemetry, KvTelemetrySnapshot,
-    LocalTieredConfig,
+    Applicability, CachePriority, KvCapacityGrowth, KvDType, KvNotApplicable, KvTelemetry,
+    KvTelemetrySnapshot, LocalTieredConfig,
 };
 pub use nxrt_metadata::GenerationDefaults;
 /// Re-exported so every caller reads one classification. This is layer 1 —
