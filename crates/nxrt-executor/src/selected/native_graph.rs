@@ -350,11 +350,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         {
             return Ok(Vec::new());
         }
-        let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
-            EpError::KernelFailed(format!(
-                "cannot discover native Host regions: {error}; provide a valid source graph"
-            ))
-        })?;
+        let cache = nxrt_ir::GraphViewCache::build(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
         let partition = OrtGraphView::new(&view);
         let allow_random = output_storage == TensorBodyOutputStorage::KernelOwned

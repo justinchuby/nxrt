@@ -116,7 +116,12 @@ pub(crate) fn try_compile_cpu_program(
             |error| match error.downcast::<nxrt_executor::RuntimeError>() {
                 Ok(error) => SessionError::from(*error),
                 Err(error) => match error.downcast::<nxrt_ep_api::EpError>() {
-                    Ok(error) => SessionError::Ep(*error),
+                    Ok(error) => match *error {
+                        nxrt_ep_api::EpError::Ir(nxrt_ir::IrError::CycleDetected) => {
+                            SessionError::Graph(nxrt_ir::GraphError::CycleDetected)
+                        }
+                        error => SessionError::Ep(error),
+                    },
                     Err(source) => SessionError::Optimize(
                         nxrt_ir::graph_rewrite::OptimizerError::ProviderOperationFailed {
                             provider: cpu.name().into(),

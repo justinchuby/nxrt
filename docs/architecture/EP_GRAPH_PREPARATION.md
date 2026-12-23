@@ -292,8 +292,9 @@ include these private streams.
 Incomplete covers or portable export requests decline before any source
 nodes are replaced. An operational failure compiling an accepted region is
 reported to the caller, not retried on the next provider. The default CPU
-path for eligible file-backed models with known-rank tensor ports now probes one
-complete Host region. Symbolic dimensions, initializer defaults, tensor
+path for eligible models with known-rank tensor ports probes one complete
+Host region, whether the source is file-backed, encoded in memory, or supplied
+as IR with its original weights. Symbolic dimensions, initializer defaults, tensor
 control flow, and portable state for top-level or nested random streams
 remain part of the session interface. It adopts the compiled executor as the
 session root instead of wrapping it as an opaque node, preserving graph inspection,
@@ -301,7 +302,7 @@ bindings, and sibling executors. If the offer lacks coverage, the original
 standalone single-provider build runs unchanged; the root probe does not
 try partial regions. Flat root programs also support managed string tensor
 ports through the ordinary executor. Strings in nested graphs, container
-ports, explicit providers, in-memory graphs, and export builds are unchanged.
+ports, explicit providers, and export builds are unchanged.
 
 For example, implement this method on a concrete Rust EP to use the same
 pipeline as native CPU under both enabled levels.
