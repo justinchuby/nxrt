@@ -41,7 +41,7 @@ pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
         }
         versions.roots.insert(past, past);
         versions.ops.push(KvOp::Import {
-            pair: past,
+            state: past,
             capacity: capacity.get(),
         });
     }
@@ -122,7 +122,7 @@ struct Versions {
     roots: HashMap<Pair, Pair>,
     projected: HashSet<ValueId>,
     indexed: HashSet<Pair>,
-    ops: Vec<KvOp>,
+    ops: Vec<KvOp<Pair>>,
 }
 
 impl Versions {

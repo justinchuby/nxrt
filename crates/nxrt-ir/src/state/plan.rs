@@ -4,7 +4,7 @@ use super::*;
 /// IDs refer to this plan's source graph only. It carries no mutable history.
 #[derive(Debug)]
 pub struct KvPlan {
-    pub(super) ops: Vec<KvOp>,
+    effects: KvEffects<Pair>,
     ports: HashMap<ValueId, Port>,
     offsets: HashMap<ValueId, (String, Dim)>,
 }
@@ -37,11 +37,21 @@ pub struct Binding<'a> {
 }
 
 impl KvPlan {
-    pub fn operations(&self) -> &[KvOp] {
-        &self.ops
+    pub fn operations(&self) -> &[KvOp<StateValueId>] {
+        self.effects.operations()
     }
 
-    pub(super) fn new(g: &Graph, ops: Vec<KvOp>) -> Result<Self, String> {
+    /// Project verified versions back to K,V tensor operands for graph
+    /// rewriting and validation of the source tensor ABI.
+    pub fn tensor_operations(&self) -> impl Iterator<Item = KvOp<Pair>> + '_ {
+        self.effects.source_operations()
+    }
+
+    pub(super) fn tensor_pair(&self, id: StateValueId) -> Pair {
+        self.effects.source(id)
+    }
+
+    pub(super) fn new(g: &Graph, ops: Vec<KvOp<Pair>>) -> Result<Self, String> {
         let mut ports = HashMap::new();
         let mut offsets = HashMap::new();
         let mut names = HashSet::new();
@@ -81,7 +91,7 @@ impl KvPlan {
         };
         for &op in &ops {
             match op {
-                KvOp::Import { pair, .. } => {
+                KvOp::Import { state: pair, .. } => {
                     for id in pair {
                         add(id, DataType::Float32, Role::Input)?;
                     }
@@ -138,7 +148,7 @@ impl KvPlan {
             }
         }
         let plan = Self {
-            ops,
+            effects: KvEffects::resolve(ops)?,
             ports,
             offsets,
         };
@@ -157,8 +167,9 @@ impl KvPlan {
 
     /// Both histories and fixed banks require the full supplied tensor. An unrelated feedback slot may use separate capacity and length.
     pub fn imports_history(&self, input: &str) -> bool {
-        self.ops.iter().any(|op| match op {
-            KvOp::Import { pair, .. } => pair
+        self.operations().iter().any(|op| match op {
+            KvOp::Import { state, .. } => self
+                .tensor_pair(*state)
                 .iter()
                 .any(|id| matches!(&self.ports[id].source, Source::Feed(name, _) if name == input)),
             _ => false,
@@ -181,23 +192,27 @@ impl KvPlan {
         }
         let mut roots = HashMap::new();
         let mut pending = HashSet::new();
-        for &op in &self.ops {
+        for &op in self.operations() {
             match op {
-                KvOp::Import { pair, .. } => {
-                    let names = pair.map(|id| match &self.ports[&id].source {
-                        Source::Feed(name, _) => name.as_str(),
-                        _ => unreachable!("validated import is a graph input"),
-                    });
-                    roots.insert(pair, names);
+                KvOp::Import { state, .. } => {
+                    let names = self
+                        .tensor_pair(state)
+                        .map(|id| match &self.ports[&id].source {
+                            Source::Feed(name, _) => name.as_str(),
+                            _ => unreachable!("validated import is a graph input"),
+                        });
+                    roots.insert(state, names);
                     pending.extend(names.into_iter().filter(|name| inputs.contains(name)));
                 }
                 KvOp::Update { past, next, .. } => {
                     let names = roots[&past];
                     roots.insert(next, names);
-                    let sources = next.map(|id| match &self.ports[&id].source {
-                        Source::Produced(Some(name)) => outputs.get(name.as_str()).copied(),
-                        _ => None,
-                    });
+                    let sources = self
+                        .tensor_pair(next)
+                        .map(|id| match &self.ports[&id].source {
+                            Source::Produced(Some(name)) => outputs.get(name.as_str()).copied(),
+                            _ => None,
+                        });
                     if sources != [None, None] {
                         if sources != names.map(Some) {
                             return Err(error(format!(
@@ -302,22 +317,18 @@ impl KvPlan {
             }
             Ok((k, v))
         };
-        let mut caps = HashMap::new();
-        for &op in &self.ops {
+        let mut versions = Vec::new();
+        for &op in self.operations() {
             match op {
-                KvOp::Import {
-                    pair: ids,
-                    capacity,
-                } => {
-                    let (k, _) = pair(ids, &facts)?;
-                    if ids[0] == ids[1]
-                        || k[2].is_some_and(|len| len > capacity)
-                        || caps.insert(ids, capacity).is_some()
-                    {
+                KvOp::Import { state, capacity } => {
+                    let ids = self.tensor_pair(state);
+                    let (k, v) = pair(ids, &facts)?;
+                    if ids[0] == ids[1] || k[2].is_some_and(|len| len > capacity) {
                         return Err(error(format!(
-                            "KVImport {ids:?} needs distinct ports, a unique version and length <= capacity {capacity}"
+                            "KVImport {ids:?} needs distinct ports and length <= capacity {capacity}"
                         )));
                     }
+                    versions.push((capacity, k, v));
                 }
                 KvOp::Update {
                     past,
@@ -325,8 +336,7 @@ impl KvPlan {
                     next,
                     write,
                 } => {
-                    let capacity = caps[&past];
-                    let (k, v) = pair(past, &facts)?;
+                    let (capacity, mut k, mut v) = versions[past.index()];
                     let (nk, nv) = pair(step, &facts)?;
                     if nk[2] == Some(0)
                         || nk[2].is_some_and(|t| t > capacity)
@@ -377,12 +387,14 @@ impl KvPlan {
                             _ => None,
                         },
                     };
-                    for (id, mut expected) in [(next[0], k), (next[1], v)] {
-                        expected[2] = length;
+                    k[2] = length;
+                    v[2] = length;
+                    let [key, value] = self.tensor_pair(next);
+                    for (id, expected) in [(key, k), (value, v)] {
                         verify(id, &self.ports[&id], expected, &mut symbols)?;
                         facts.insert(id, expected);
                     }
-                    caps.insert(next, capacity);
+                    versions.push((capacity, k, v));
                 }
                 KvOp::Attention {
                     state,
@@ -390,7 +402,7 @@ impl KvPlan {
                     mask,
                     output,
                 } => {
-                    let (k, v) = pair(state, &facts)?;
+                    let (_, k, v) = versions[state.index()];
                     let q = facts[&query];
                     if q.contains(&Some(0))
                         || k[2] == Some(0)
