@@ -1,6 +1,4 @@
-use crate::executor::{
-    Executor, caller_sized_kv_tail_shapes, scoped_device_binding_error, scoped_host_graph_error,
-};
+use crate::executor::{Executor, caller_sized_kv_tail_shapes, scoped_device_binding_error};
 use crate::hetero::HeterogeneousExecutor;
 use crate::{
     CacheStats, ControlFlowStats, DeviceBindingOutputs, DeviceGraphCaptureResult, DeviceIoBinding,
@@ -281,8 +279,10 @@ impl SessionPlan {
         &mut self,
         inputs: &[(&str, HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        let exec = self.require_selected_mut(|| scoped_host_graph_error().into())?;
-        Ok(exec.run_scoped_host_inputs(inputs)?)
+        match self {
+            Self::Selected(exec) => Ok(exec.run_scoped_host_inputs(inputs)?),
+            Self::Mixed { execution, .. } => execution.run_scoped_host_inputs(inputs),
+        }
     }
 
     pub(crate) fn run_with_device_bindings(
