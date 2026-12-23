@@ -440,9 +440,15 @@ graphs additionally take `token_type_ids`;
 DistilBERT, ModernBERT, and MPNet have no segment input. RoBERTa, XLM-R,
 CamemBERT, MPNet, and Data2VecText count non-padding tokens from `pad_token_id + 1` independently
 of the mask.
-All profiles return Float32 `hidden_states`. As with the decoder importer, an
+These profiles return Float32 `hidden_states`. As with the decoder importer, an
 original Float32 checkpoint requires an explicit `dtype` or `torch_dtype`
 declaration.
+
+DPR question and context checkpoints (`DPRQuestionEncoder` and
+`DPRContextEncoder`) use the same encoder entry point with `input_ids`,
+`attention_mask`, and `token_type_ids`. They return `pooler_output`
+`[1, projection_dim or hidden_size]`: the first token's final state, with
+the original `encode_proj` when present. `DPRReader` is not supported.
 
 FNet supports features, masked-language logits, and sequence, token and
 span prediction. It takes `input_ids` and `token_type_ids` without an

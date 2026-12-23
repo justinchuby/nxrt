@@ -216,6 +216,8 @@ pub enum EncoderHead {
         projections: Vec<LinearWeights>,
         output_dim: usize,
     },
+    /// Retrieve a first-token embedding, with an optional linear projection.
+    FirstTokenEmbedding { projection: Option<LinearWeights> },
     /// Emit per-token vocabulary logits after the checkpoint's masked-language transform.
     MaskedLanguageModel(Box<MaskedLanguageHead>),
     /// Emit both per-token vocabulary logits and the first-token sentence relationship logits.
@@ -1520,6 +1522,16 @@ impl NonCausalEncoder {
                             x = self.make_linear(proj)?.forward(scope, x)?;
                         }
                         Ok((HeadValues::Single(x), "hidden_states", *output_dim, false, None))
+                    }
+                    EncoderHead::FirstTokenEmbedding { projection } => {
+                        let pooled = first_token(scope, &x)?;
+                        let (pooled, width) = if let Some(projection) = projection {
+                            let projection = self.make_linear(projection)?;
+                            (projection.forward(scope, pooled)?, projection.output_width())
+                        } else {
+                            (pooled, self.def.hidden)
+                        };
+                        Ok((HeadValues::Single(pooled), "pooler_output", width, false, None))
                     }
                     EncoderHead::MaskedLanguageModel(head) => {
                         let logits = self.masked_language_logits(scope, head, x)?;
