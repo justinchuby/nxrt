@@ -962,6 +962,8 @@ impl Default for ExecutionPolicy {
     }
 }
 
+type HostCoverAdmission = Box<dyn FnMut(&hetero::HeterogeneousPlan) -> Result<bool> + Send + Sync>;
+
 /// Builder for advanced session configuration.
 #[derive(Default)]
 pub struct SessionBuilder {
@@ -985,6 +987,7 @@ pub struct SessionBuilder {
     weight_sharing_profile_name: Option<String>,
     placement_control: Option<PlacementControl>,
     placement_cost_model: Option<PlacementCostModel>,
+    compiled_host_placement: Option<HostCoverAdmission>,
     options: HashMap<String, String>,
 }
 
@@ -1256,6 +1259,22 @@ impl SessionBuilder {
         self
     }
 
+    /// Select a complete Host cover from the explicitly configured providers'
+    /// compiled offers, instead of assigning individual nodes. Uses any hard
+    /// `placement_control` and `placement_cost_model` supplied to this builder.
+    /// Requires `optimization=none` so ranking reflects the compiled work.
+    /// `admit_resources` checks memory and residency for complete alternatives
+    /// before pricing. It must not compile, mutate providers, or reserve
+    /// resources for a trial cover.
+    /// Inspect the result with `heterogeneous_plan` and `lowered_cover_cost`.
+    pub fn compiled_host_placement(
+        mut self,
+        admit_resources: impl FnMut(&hetero::HeterogeneousPlan) -> Result<bool> + Send + Sync + 'static,
+    ) -> Self {
+        self.compiled_host_placement = Some(Box::new(admit_resources));
+        self
+    }
+
     /// Set a namespaced option. Unknown keys — and unknown values for a known
     /// key — are rejected at [`Self::build`].
     ///
@@ -1523,6 +1542,55 @@ impl SessionBuilder {
         Vec<nxrt_ir::parameter_overlay::ParameterInputLayout>,
     )> {
         let (level, ep_context_config, opset_conversion) = Self::parse_options(&self.options)?;
+        if self.compiled_host_placement.is_some() {
+            let unsupported = [
+                (
+                    level != OptimizationLevel::None,
+                    "set optimization=none so the modeled work matches compilation",
+                ),
+                (
+                    !matches!(self.execution_policy, ExecutionPolicy::Explicit(_)),
+                    "configure an explicit order of Host compilers",
+                ),
+                (
+                    ep_context_config.enable || self.ep_context_cache_dir.is_some(),
+                    "disable EPContext export and caching",
+                ),
+                (
+                    self.runtime_policy.require_cuda,
+                    "disable require_cuda for a Host-only cover",
+                ),
+                (
+                    self.runtime_policy.log_growing_symbols,
+                    "disable growing-symbol diagnostics for compiled Host covers",
+                ),
+                (
+                    self.cpu_fallback_provider.is_some(),
+                    "include any CPU compiler in the explicit provider order instead of configuring a separate fallback",
+                ),
+                (
+                    self.weight_sharing_group.is_some(),
+                    "omit the shared-weight group for a compiled Host cover",
+                ),
+                (
+                    self.sibling_storage.is_some(),
+                    "omit sibling storage for a compiled Host cover",
+                ),
+                (
+                    !self.varying_boundary_extents.is_empty(),
+                    "use fixed Host boundary extents",
+                ),
+                (
+                    sources.is_some_and(|sources| !sources.is_empty()),
+                    "omit parameter overlays for a compiled Host cover",
+                ),
+            ];
+            if let Some((_, reason)) = unsupported.into_iter().find(|&(blocked, _)| blocked) {
+                return Err(SessionError::HeterogeneousExecutionUnsupported {
+                    placement_summary: format!("compiled Host placement: {reason}"),
+                });
+            }
+        }
 
         let prefer_compiled_host_root = level == OptimizationLevel::All
             && opset_conversion == OpsetConversionPolicy::Auto
@@ -1611,6 +1679,20 @@ impl SessionBuilder {
             },
         )?;
 
+        if let Some(admit_resources) = self.compiled_host_placement.take() {
+            let mut session = self.build_compiled_host_cover(
+                graph,
+                weights,
+                model_path.as_deref(),
+                providers,
+                admit_resources,
+            )?;
+            session.model_metadata = model_metadata;
+            session.ep_context_config = ep_context_config;
+            warmup_configured_session(&mut session, &self.warmup_shapes)?;
+            return Ok((session, parameter_inputs));
+        }
+
         let mut providers = providers;
         let shared_weight_guard: Option<std::sync::Arc<SharedWeightSessionGuard>> =
             if let Some(group) = &self.weight_sharing_group {
@@ -1691,16 +1773,7 @@ impl SessionBuilder {
             {
                 control.shared_weight_group = Some(group.clone());
             }
-            let candidates: Vec<EpCandidate> = std::iter::once(&providers.primary)
-                .chain(providers.additional.iter())
-                .enumerate()
-                .map(|(idx, ep)| {
-                    EpCandidate::from_provider(
-                        nxrt_ep_api::EpId(idx as u32),
-                        std::sync::Arc::clone(ep),
-                    )
-                })
-                .collect();
+            let candidates = placement_candidates(&providers);
             let mut planner = PlacementPlanner::new(candidates).with_control(control);
             if let Some(cost_model) = self.placement_cost_model.take() {
                 planner = planner.with_cost_model(cost_model);
@@ -1879,15 +1952,94 @@ impl SessionBuilder {
                     })?;
             }
         }
-        if !self.warmup_shapes.is_empty() {
-            let mut span = trace_span("session.warmup", "session");
-            session.warmup(&self.warmup_shapes)?;
-            if let Some(span) = span.as_mut() {
-                span.set_args(Args::new().with("shape_count", self.warmup_shapes.len() as u64));
-            }
-        }
+        warmup_configured_session(&mut session, &self.warmup_shapes)?;
         Ok((session, parameter_inputs))
     }
+
+    fn build_compiled_host_cover(
+        &mut self,
+        mut graph: nxrt_ir::Graph,
+        weights: std::sync::Arc<nxrt_loader::WeightStore>,
+        model_path: Option<&Path>,
+        providers: ExecutionProviderOrder,
+        admit_resources: HostCoverAdmission,
+    ) -> Result<InferenceSession> {
+        executor::prepare_execution(&mut graph)?;
+        graph.normalize_domains();
+        nxrt_loader::validate_model_for_native_execution(&graph)?;
+        let mut control = self.placement_control.take().unwrap_or_default();
+        let model = self.placement_cost_model.take().unwrap_or_default();
+        let candidates = placement_candidates(&providers);
+        let resources = self.execution_resources.take();
+        let mut incompatible = Vec::new();
+        if let Some(resources) = &resources {
+            for candidate in &candidates {
+                if !control.excluded_eps.contains(&candidate.ep)
+                    && let Err(error) = resources.validate_provider(candidate.provider.as_ref())
+                {
+                    control.excluded_eps.insert(candidate.ep);
+                    incompatible.push(format!("EpId({}): {error}", candidate.ep.0));
+                }
+            }
+        }
+        let with_resource_context = |error| {
+            if incompatible.is_empty() {
+                return error;
+            }
+            let detail = incompatible.join("; ");
+            match error {
+                SessionError::HeterogeneousExecutionUnsupported { placement_summary } => {
+                    SessionError::HeterogeneousExecutionUnsupported {
+                        placement_summary: format!(
+                            "{placement_summary}. Incompatible resources: {detail}"
+                        ),
+                    }
+                }
+                SessionError::Internal(reason) => {
+                    SessionError::Internal(format!("{reason}. Incompatible resources: {detail}"))
+                }
+                error => error,
+            }
+        };
+        let offers = hetero::HostRegionOffers::query_with_control(
+            &graph,
+            weights,
+            model_path,
+            candidates,
+            &self.load_limits,
+            control.clone(),
+        )
+        .map_err(&with_resource_context)?;
+        let allow_split = session_build::hetero_placement_env_enabled(true);
+        let selected = offers
+            .search_with_policy(model, control, allow_split, admit_resources)
+            .map_err(with_resource_context)?;
+        match resources {
+            Some(resources) => selected.into_session_with_resources(resources),
+            None => selected.into_session(),
+        }
+    }
+}
+
+fn placement_candidates(providers: &ExecutionProviderOrder) -> Vec<EpCandidate> {
+    std::iter::once(&providers.primary)
+        .chain(&providers.additional)
+        .enumerate()
+        .map(|(index, provider)| {
+            EpCandidate::from_provider(nxrt_ep_api::EpId(index as u32), provider.clone())
+        })
+        .collect()
+}
+
+fn warmup_configured_session(session: &mut InferenceSession, shapes: &[WarmupShape]) -> Result<()> {
+    if !shapes.is_empty() {
+        let mut span = trace_span("session.warmup", "session");
+        session.warmup(shapes)?;
+        if let Some(span) = span.as_mut() {
+            span.set_args(Args::new().with("shape_count", shapes.len() as u64));
+        }
+    }
+    Ok(())
 }
 
 /// Whether a [`DevicePreference`] targets a GPU / accelerator (non-host) device.
@@ -2609,6 +2761,7 @@ pub struct InferenceSession {
     /// Explicit inspectable [`PlacementPlan`] when built with
     /// [`SessionBuilder::placement_control`].
     placement_plan: Option<PlacementPlan>,
+    lowered_cover_cost: Option<LoweredCoverCost>,
 }
 
 fn io_meta(graph: &nxrt_ir::Graph, values: &[nxrt_ir::ValueId]) -> Vec<IoMeta> {
@@ -2944,6 +3097,7 @@ impl InferenceSession {
             ep_context_config: EpContextDumpConfig::default(),
             shared_weights: None,
             placement_plan: None,
+            lowered_cover_cost: None,
         }
     }
 
@@ -2954,10 +3108,16 @@ impl InferenceSession {
             .map(SharedWeightSessionGuard::group)
     }
 
-    /// Return the inspectable [`PlacementPlan`] computed during session build,
-    /// if [`SessionBuilder::placement_control`] was supplied.
+    /// Return the inspectable [`PlacementPlan`] from the legacy assignment
+    /// planner. Compiled Host placement uses [`Self::heterogeneous_plan`] and
+    /// [`Self::lowered_cover_cost`] instead.
     pub fn placement_plan(&self) -> Option<&PlacementPlan> {
         self.placement_plan.as_ref()
+    }
+
+    /// The estimates used to choose this compiled Host cover, when present.
+    pub fn lowered_cover_cost(&self) -> Option<&LoweredCoverCost> {
+        self.lowered_cover_cost.as_ref()
     }
 
     /// Start a configuration builder.

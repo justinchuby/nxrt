@@ -1507,7 +1507,9 @@ impl SelectedHostCover {
             &self.limits,
             resources,
         )?;
-        Ok(crate::InferenceSession::from_region_plan(execution))
+        let mut session = crate::InferenceSession::from_region_plan(execution);
+        session.lowered_cover_cost = Some(self.cost);
+        Ok(session)
     }
 }
 
@@ -1741,6 +1743,16 @@ impl HostRegionOffers {
         &self,
         model: PlacementCostModel,
         control: PlacementControl,
+        admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
+    ) -> Result<SelectedHostCover> {
+        self.search_with_policy(model, control, true, admit_resources)
+    }
+
+    pub(super) fn search_with_policy(
+        &self,
+        model: PlacementCostModel,
+        control: PlacementControl,
+        allow_split: bool,
         mut admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
     ) -> Result<SelectedHostCover> {
         let planner = PlacementPlanner::new(self.candidates.clone())
@@ -1782,6 +1794,7 @@ impl HostRegionOffers {
             .map(|candidate| (candidate.ep, candidate.provider.as_ref()))
             .collect();
         let mut exclusive_decline = None;
+        let mut blocked_split = false;
         let limit_reached = visit_disjoint_covers(
             &nodes,
             &by_node,
@@ -1793,6 +1806,10 @@ impl HostRegionOffers {
                 };
                 if first.ep() == next.ep() {
                     return true;
+                }
+                if !allow_split {
+                    blocked_split = true;
+                    return false;
                 }
                 for ep in [first.ep(), next.ep()] {
                     if let Some(provider) = exclusive.get(&ep) {
@@ -1846,6 +1863,7 @@ impl HostRegionOffers {
         best.map(|selected| self.bind_plan(selected)).ok_or_else(|| {
             let reason = if limit_reached { "within its trial limit" } else { "from the available offers" };
             let detail = first_decline.or(exclusive_decline)
+                .or_else(|| blocked_split.then(|| "NXRT_HETERO=0 forbids mixed covers; allow heterogeneous placement or select a whole Host cover".into()))
                 .map_or_else(String::new, |reason| format!(" Incompatible offers: {reason}."));
             SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
