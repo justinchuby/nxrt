@@ -1080,7 +1080,13 @@ impl HeterogeneousExecutor {
             .iter()
             .map(|offer| partition_from_offer(&providers[1], offer.claim().clone()))
             .collect();
-        let selected = select_host_offers(&ports, &retained, &occupied, &host_offers);
+        let selected = select_host_offers(
+            &ports,
+            &retained,
+            &occupied,
+            &host_offers,
+            Some((graph, &providers[0])),
+        )?;
         if occupied.len()
             + selected
                 .iter()
@@ -1479,38 +1485,43 @@ impl HostRegionOffers {
             });
         }
         let mut best = None;
-        let limit_reached = visit_host_covers(&nodes, &by_node, |selected| {
-            if !ports.source_regions_are_schedulable(
-                selected.iter().map(|offer| offer.claim.node_ids.as_slice()),
-            ) {
-                return Ok(true);
-            }
-            let regions = selected
-                .iter()
-                .map(|offer| {
-                    compiled_host_partition(
-                        &offer.provider,
-                        offer.claim.clone(),
-                        Some(&self.source),
-                    )
-                })
-                .collect();
-            let candidate = match self.finalize_cover(regions) {
-                Ok(candidate) => candidate,
-                Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
-                    tracing::trace!(%placement_summary, "declining a complete Host cover");
+        let limit_reached = visit_disjoint_covers(
+            &nodes,
+            &by_node,
+            |offer| &offer.claim.node_ids,
+            |selected| {
+                if !ports.source_regions_are_schedulable(
+                    selected.iter().map(|offer| offer.claim.node_ids.as_slice()),
+                ) {
                     return Ok(true);
                 }
-                Err(error) => return Err(error),
-            };
-            if admit_resources(&candidate)? {
-                self.consider_cover(&planner, &mut best, candidate)?;
-            }
-            // An unpriced or lower-bound winner can never be displaced.
-            Ok(best
-                .as_ref()
-                .is_none_or(|winner| winner.comparable_time().is_some()))
-        })?;
+                let regions = selected
+                    .iter()
+                    .map(|offer| {
+                        compiled_host_partition(
+                            &offer.provider,
+                            offer.claim.clone(),
+                            Some(&self.source),
+                        )
+                    })
+                    .collect();
+                let candidate = match self.finalize_cover(regions) {
+                    Ok(candidate) => candidate,
+                    Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
+                        tracing::trace!(%placement_summary, "declining a complete Host cover");
+                        return Ok(true);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if admit_resources(&candidate)? {
+                    self.consider_cover(&planner, &mut best, candidate)?;
+                }
+                // An unpriced or lower-bound winner can never be displaced.
+                Ok(best
+                    .as_ref()
+                    .is_none_or(|winner| winner.comparable_time().is_some()))
+            },
+        )?;
         if limit_reached {
             tracing::debug!(
                 source_nodes = nodes.len(),
@@ -1594,10 +1605,11 @@ impl HostRegionOffers {
 }
 
 /// Visit disjoint complete covers, returning whether the trial limit was hit.
-fn visit_host_covers<'a>(
+fn visit_disjoint_covers<'a, T>(
     nodes: &[NodeId],
-    by_node: &HashMap<NodeId, Vec<&'a HostRegionOffer>>,
-    mut visit: impl FnMut(&[&'a HostRegionOffer]) -> Result<bool>,
+    by_node: &HashMap<NodeId, Vec<&'a T>>,
+    members: impl Fn(&'a T) -> &'a [NodeId],
+    mut visit: impl FnMut(&[&'a T]) -> Result<bool>,
 ) -> Result<bool> {
     const EXTRA_HOST_COVER_TRIALS: usize = 64;
     if nodes.is_empty() {
@@ -1606,7 +1618,7 @@ fn visit_host_covers<'a>(
     }
     let mut remaining = nodes.len().saturating_add(EXTRA_HOST_COVER_TRIALS);
     let mut covered = HashSet::with_capacity(nodes.len());
-    let mut selected: Vec<&HostRegionOffer> = Vec::new();
+    let mut selected: Vec<&T> = Vec::new();
     // Each frame tries offers for the first uncovered node. Its parent
     // owns the last selected offer, undone when this frame is exhausted.
     let mut frames = vec![(0, 0)];
@@ -1618,7 +1630,7 @@ fn visit_host_covers<'a>(
         let Some(offer) = next else {
             frames.pop();
             if let Some(parent) = selected.pop() {
-                for id in &parent.claim.node_ids {
+                for id in members(parent) {
                     covered.remove(id);
                 }
             }
@@ -1629,10 +1641,11 @@ fn visit_host_covers<'a>(
         }
         remaining -= 1;
         *choice += 1;
-        if offer.claim.node_ids.iter().any(|id| covered.contains(id)) {
+        let member_ids = members(offer);
+        if member_ids.iter().any(|id| covered.contains(id)) {
             continue;
         }
-        covered.extend(offer.claim.node_ids.iter().copied());
+        covered.extend(member_ids.iter().copied());
         selected.push(offer);
         if let Some(next_pivot) =
             ((*pivot + 1)..nodes.len()).find(|&index| !covered.contains(&nodes[index]))
@@ -1643,7 +1656,7 @@ fn visit_host_covers<'a>(
                 return Ok(false);
             }
             selected.pop();
-            for id in &offer.claim.node_ids {
+            for id in member_ids {
                 covered.remove(id);
             }
         }
@@ -1720,7 +1733,8 @@ fn select_host_offers<'a>(
     retained: &[Partition],
     covered: &HashSet<NodeId>,
     offers: &'a [SourceRegionClaim],
-) -> Vec<&'a SourceRegionClaim> {
+    completion: Option<(&Graph, &ProviderPlacement)>,
+) -> Result<Vec<&'a SourceRegionClaim>> {
     let eligible = || {
         offers.iter().filter(|offer| {
             offer.node_ids.iter().all(|id| !covered.contains(id)) && view.closed_source_ports(offer)
@@ -1746,23 +1760,71 @@ fn select_host_offers<'a>(
             true
         })
         .collect();
-    if chosen.is_empty() || schedulable(&chosen) {
-        return chosen;
-    }
-    chosen.clear();
-    occupied.clear();
-    for offer in eligible() {
-        if offer.node_ids.iter().any(|id| occupied.contains(id)) {
-            continue;
+    if !chosen.is_empty() && !schedulable(&chosen) {
+        chosen.clear();
+        occupied.clear();
+        for offer in eligible() {
+            if offer.node_ids.iter().any(|id| occupied.contains(id)) {
+                continue;
+            }
+            chosen.push(offer);
+            if schedulable(&chosen) {
+                occupied.extend(offer.node_ids.iter().copied());
+            } else {
+                chosen.pop();
+            }
         }
-        chosen.push(offer);
-        if schedulable(&chosen) {
-            occupied.extend(offer.node_ids.iter().copied());
-        } else {
-            chosen.pop();
+    }
+
+    // At the last provider a partial greedy result cannot execute. Keep the
+    // earlier providers' regions fixed and retry whole offers for the remainder.
+    if let Some((graph, provider)) = completion
+        && covered.len() + occupied.len() < graph.num_nodes()
+    {
+        let mut by_node = HashMap::<_, Vec<_>>::new();
+        for offer in eligible() {
+            for &node in &offer.node_ids {
+                by_node.entry(node).or_default().push(offer);
+            }
+        }
+        if covered.len() + by_node.len() == graph.num_nodes() {
+            let mut nodes = graph.topological_order()?;
+            nodes.retain(|node| !covered.contains(node));
+            let limit_reached = visit_disjoint_covers(
+                &nodes,
+                &by_node,
+                |offer| &offer.node_ids,
+                |candidate| {
+                    if !schedulable(candidate) {
+                        return Ok(true);
+                    }
+                    let tail: Vec<_> = candidate
+                        .iter()
+                        .map(|&offer| compiled_host_partition(provider, offer.clone(), None))
+                        .collect();
+                    match validate_host_cover_shapes(graph, retained.iter().chain(&tail)) {
+                        Ok(()) => {}
+                        Err(SessionError::HeterogeneousExecutionUnsupported {
+                            placement_summary,
+                        }) => {
+                            tracing::trace!(%placement_summary, "declining a Host completion");
+                            return Ok(true);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    chosen = candidate.to_vec();
+                    Ok(false)
+                },
+            )?;
+            if limit_reached {
+                tracing::debug!(
+                    remaining_nodes = nodes.len(),
+                    "Host completion reached its trial limit"
+                );
+            }
         }
     }
-    chosen
+    Ok(chosen)
 }
 
 fn source_view_cache(graph: &Graph) -> Result<GraphViewCache> {
@@ -1806,7 +1868,7 @@ fn select_priority_regions<'a>(
     let mut covered = HashSet::with_capacity(graph.num_nodes());
     covered.extend(regions.iter().flat_map(|part| part.nodes.iter().copied()));
     let mut declines: HashMap<NodeId, Vec<(&str, Cow<'static, str>)>> = HashMap::new();
-    for slot in providers {
+    for (index, slot) in providers.iter().enumerate() {
         if covered.len() == graph.num_nodes() {
             break;
         }
@@ -1835,7 +1897,13 @@ fn select_priority_regions<'a>(
             if discovery.automatic {
                 offers.retain(|offer| compiler.prefers_automatic_host_offer(graph, offer));
             }
-            let selected = select_host_offers(&offer_view, &regions, &covered, &offers);
+            let selected = select_host_offers(
+                &offer_view,
+                &regions,
+                &covered,
+                &offers,
+                (index + 1 == providers.len()).then_some((graph, slot)),
+            )?;
             for offer in selected {
                 for id in &offer.node_ids {
                     covered.insert(*id);
@@ -2140,15 +2208,7 @@ fn plan_host_cover<'a>(
 ) -> Result<HeterogeneousPlan> {
     let graph = source.into();
     let mut plan = plan_selected_regions(Arc::clone(&graph), true, regions)?;
-    if plan
-        .partitions
-        .iter()
-        .all(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
-    {
-        validate_compiled_host_shapes(&graph, &plan.partitions)?;
-    } else {
-        validate_static_values(&graph, graph.values().keys())?;
-    }
+    validate_host_cover_shapes(&graph, plan.partitions.iter())?;
     validate_extracted_graph_claims(&graph, &plan.partitions, &provider)?;
     let mut checked = HashMap::new();
     plan.transfers.retain(|transfer| {
@@ -2170,18 +2230,27 @@ fn plan_host_cover<'a>(
     Ok(plan)
 }
 
-fn validate_compiled_host_shapes(graph: &Graph, partitions: &[Partition]) -> Result<()> {
+fn validate_host_cover_shapes<'a>(
+    graph: &Graph,
+    partitions: impl Iterator<Item = &'a Partition> + Clone,
+) -> Result<()> {
+    if !partitions
+        .clone()
+        .all(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
+    {
+        return validate_static_values(graph, graph.values().keys());
+    }
     validate_static_values(
         graph,
         partitions
-            .iter()
+            .clone()
             .flat_map(|region| region.inputs.iter().chain(&region.outputs))
             .copied(),
     )?;
     // A region can resolve its own symbols, but separate executions cannot
     // check source shape relations between their private intermediates.
     let mut owners = HashMap::new();
-    for (index, region) in partitions.iter().enumerate() {
+    for (index, region) in partitions.enumerate() {
         for &node in &region.nodes {
             for value in graph.node(node).output_values() {
                 for dim in graph.value(value).tensor_shape().into_iter().flatten() {
@@ -2834,6 +2903,56 @@ struct DeviceCall {
     ports: DevicePorts,
     // Largest contiguous eager submission starting here, before stream certification.
     max_calls: usize,
+    // CPU-only suffix after THIS call, including when a stream declines
+    // the next candidate and shortens a planned submission.
+    independent_cpu: usize,
+}
+
+/// Borrow one invocation's bindings for the entire submission. Keep the
+/// Host result separate until the Device receipt arrives. A CPU failure must
+/// neither abandon an unfenced stream nor invalidate a healthy capture.
+struct DeviceRun<'a, 'input> {
+    inputs: RegionInputs<'input>,
+    residents: &'a mut RegionValues,
+    cpu: Result<usize>,
+}
+
+impl DeviceRun<'_, '_> {
+    fn advance(&mut self, executor: &mut HeterogeneousExecutor, next: usize) {
+        let PartitionRunner::Device(last) = &executor.partitions[next - 1].runner else {
+            unreachable!("last submitted Device call");
+        };
+        let count = last.independent_cpu;
+        if count == 0 {
+            return;
+        }
+        let _span = nxrt_tracer::current_context()
+            .or_else(nxrt_tracer::global_context)
+            .map(|trace| {
+                let mut span = trace.span("session.independent_cpu_regions", "session");
+                span.set_args(nxrt_tracer::Args::new().with("regions", count as u64));
+                span
+            });
+        for index in next..next + count {
+            let result = executor
+                .run_native_partition(index, self.inputs, self.residents, None, None)
+                .and_then(|()| executor.retire_regions(index, index + 1, false, self.residents));
+            if let Err(error) = result {
+                self.cpu = Err(error);
+                return;
+            }
+        }
+        self.cpu = Ok(count);
+    }
+
+    fn finish(self, start: usize, device: Result<usize>) -> Result<(usize, usize)> {
+        match (device, self.cpu) {
+            (Err(device), Err(host)) => Err(SessionError::Internal(format!(
+                "Device region {start} failed: {device}. Independent CPU execution also failed: {host}"
+            ))),
+            (calls, cpu) => Ok((calls?, cpu?)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3076,8 +3195,25 @@ fn plan_device_submissions(parts: &mut [PartitionExecutor]) {
         let (before, after) = parts.split_at_mut(next);
         let current = &mut before[next - 1];
         let following = &after[0];
-        if let (PartitionRunner::Device(call), PartitionRunner::Device(next_call)) =
-            (&mut current.runner, &following.runner)
+        let PartitionRunner::Device(call) = &mut current.runner else {
+            continue;
+        };
+        // The first import, queue edge or transfer ends the independent
+        // prefix. Never reorder a later CPU call across a blocked region.
+        call.independent_cpu = after
+            .iter()
+            .take_while(|part| {
+                matches!(
+                    part.partition.execution,
+                    PartitionExecution::CompiledHost(_)
+                ) && part.partition.device.is_host_accessible()
+                    && part.input_feeds.iter().all(|input| {
+                        input.owner == part.partition.ep
+                            && matches!(input.source, InputSource::External | InputSource::Resident)
+                    })
+            })
+            .count();
+        if let PartitionRunner::Device(next_call) = &following.runner
             && current.partition.ep == following.partition.ep
             && can_share_fence(
                 current.partition.ep,
@@ -3406,6 +3542,7 @@ impl HeterogeneousExecutor {
                         invocation: kernel.prepare_device_invocation(&dispositions)?,
                         ports,
                         max_calls: 1,
+                        independent_cpu: 0,
                     }),
                 });
                 continue;
@@ -3670,7 +3807,7 @@ impl HeterogeneousExecutor {
         partition_index: usize,
         inputs: RegionInputs<'_>,
         residents: &mut RegionValues,
-        lane: &DeviceLane,
+        lane: Option<&DeviceLane>,
         mut caller: Option<&mut RegionBindings>,
     ) -> Result<()> {
         let part = &mut self.partitions[partition_index];
@@ -3686,6 +3823,9 @@ impl HeterogeneousExecutor {
         let mut batch = TransferBatch::new(residents, owner, &mut self.transfers);
         for input in input_feeds {
             if let InputSource::Materialize(transfer) = input.source {
+                let lane = lane.ok_or_else(|| SessionError::Internal(format!(
+                    "region {partition_index} cannot materialize value #{} while a Device submission is pending. Fence the producer first.", transfer.value.0
+                )))?;
                 Self::materialize_on(&self.graph, owner, transfer, &mut batch, lane)?;
                 self.last_transfer_count += 1;
             }
@@ -3937,13 +4077,12 @@ impl HeterogeneousExecutor {
     fn run_device_regions(
         &mut self,
         index: usize,
-        inputs: RegionInputs<'_>,
-        residents: &mut RegionValues,
+        run: &mut DeviceRun<'_, '_>,
         lane: &mut DeviceLane,
     ) -> Result<usize> {
         let stream = lane.stream.as_ref().expect("prepared mixed Device stream");
         if let Some(sequences) = &mut lane.fixed_sequences {
-            match self.try_run_fixed_sequence(index, inputs, residents, stream, sequences) {
+            match self.try_run_fixed_sequence(index, run, stream, sequences) {
                 Ok(0) => {}
                 Ok(count) => return Ok(count),
                 Err(error) => {
@@ -3954,7 +4093,7 @@ impl HeterogeneousExecutor {
                 }
             }
         }
-        self.upload_device_inputs(index, inputs, residents)?;
+        self.upload_device_inputs(index, run.inputs, run.residents)?;
         let part = &self.partitions[index];
         let PartitionRunner::Device(call) = &part.runner else {
             unreachable!("selected Device partition runner");
@@ -3971,14 +4110,14 @@ impl HeterogeneousExecutor {
             })
             .count();
         if count != 0 {
-            self.run_device_sequence(index, count, residents, stream)?;
+            self.run_device_sequence(index, count, run, stream)?;
             return Ok(count);
         }
 
         let inputs = part
             .input_feeds
             .iter()
-            .map(|input| input.device_tensor(residents))
+            .map(|input| input.device_tensor(run.residents))
             .collect::<Result<Vec<_>>>()?;
         let mut outputs = call.ports.allocate(stream)?;
         // A static boundary does not promise stable scratch requests.
@@ -3993,19 +4132,18 @@ impl HeterogeneousExecutor {
                 None,
             )?
             .run()?;
-        Self::publish_device_outputs(part, completed.outputs, residents)?;
+        Self::publish_device_outputs(part, completed.outputs, run.residents)?;
         Ok(1)
     }
 
     fn run_device_sequence(
-        &self,
+        &mut self,
         first: usize,
         count: usize,
-        residents: &mut RegionValues,
+        run: &mut DeviceRun<'_, '_>,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
     ) -> Result<()> {
-        let parts = &self.partitions[first..first + count];
-        let mut dispatches = self.prepare_device_sequence(first, count, residents, stream)?;
+        let mut dispatches = self.prepare_device_sequence(first, count, run.residents, stream)?;
         let _span = nxrt_tracer::current_context()
             .or_else(nxrt_tracer::global_context)
             .map(|trace| {
@@ -4014,11 +4152,17 @@ impl HeterogeneousExecutor {
                 span
             });
         for (offset, completed) in stream
-            .run_certified_dispatches(&mut dispatches)?
+            .run_certified_dispatches_during(&mut dispatches, || {
+                run.advance(self, first + count);
+            })?
             .into_iter()
             .enumerate()
         {
-            Self::publish_device_outputs(&parts[offset], completed.outputs, residents)?;
+            Self::publish_device_outputs(
+                &self.partitions[first + offset],
+                completed.outputs,
+                run.residents,
+            )?;
         }
         Ok(())
     }
@@ -4183,21 +4327,20 @@ impl HeterogeneousExecutor {
     fn try_run_fixed_sequence(
         &mut self,
         first: usize,
-        inputs: RegionInputs<'_>,
-        residents: &mut RegionValues,
+        run: &mut DeviceRun<'_, '_>,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
         sequences: &mut HashMap<usize, FixedSequence>,
     ) -> Result<usize> {
         let count = match sequences.get_mut(&first) {
             Some(FixedSequence::Declined) => return Ok(0),
             None => {
-                let count = self.fixed_capture_len(first, inputs, residents, stream);
+                let count = self.fixed_capture_len(first, run.inputs, run.residents, stream);
                 if count < 2 {
                     sequences.insert(first, FixedSequence::Declined);
                     return Ok(0);
                 }
                 let mut private = RegionValues::new();
-                self.upload_device_inputs(first, inputs, &mut private)?;
+                self.upload_device_inputs(first, run.inputs, &mut private)?;
                 // Like an eager certified submission, every call is prepared
                 // with an empty scratch loan on this exact stream.
                 let mut dispatches =
@@ -4221,7 +4364,7 @@ impl HeterogeneousExecutor {
                 recapture_requested,
             }) => {
                 for (slot, input) in self.partitions[first].input_feeds.iter().enumerate() {
-                    let tensor = self.inputs.feed(input.value, inputs).ok_or_else(|| {
+                    let tensor = self.inputs.feed(input.value, run.inputs).ok_or_else(|| {
                     SessionError::Internal(format!(
                         "fixed Device input '{}' must be a graph input; rebuild the execution lane",
                         input.name
@@ -4246,16 +4389,18 @@ impl HeterogeneousExecutor {
                             span.set_args(nxrt_tracer::Args::new().with("calls", *calls as u64));
                             span
                         });
-                    sequence.run()?;
+                    sequence.run_during(|| {
+                        run.advance(self, first + *calls);
+                    })?;
                 }
                 *calls
             }
         };
         for (call, part) in self.partitions[first..first + count].iter().enumerate() {
             for (output, &value) in part.output_values.iter().enumerate() {
-                // Last use removes this per-run index, not the backing owned
-                // by the lane's fixed sequence.
-                residents.insert(
+                // Last use removes this per-run index. The lane's fixed
+                // sequence keeps the backing across invocations.
+                run.residents.insert(
                     (value, part.partition.ep),
                     RegionValue::FixedOutput {
                         sequence_start: first,
@@ -4397,6 +4542,40 @@ impl HeterogeneousExecutor {
         Ok(outputs)
     }
 
+    fn retire_regions(
+        &mut self,
+        start: usize,
+        next: usize,
+        private_ingress: bool,
+        residents: &mut RegionValues,
+    ) -> Result<()> {
+        // Retire only after the entire submission has completed.
+        for (index, part) in self.partitions.iter().enumerate().take(next).skip(start) {
+            for &key @ (value, owner) in &part.release_after {
+                if private_ingress
+                    && owner == part.partition.ep
+                    && self.graph.value(value).producer().is_none()
+                {
+                    // The fixed sequence owns this private input across
+                    // runs; no ordinary residency was published for it.
+                    continue;
+                }
+                let resident = residents.remove(&key).ok_or_else(|| {
+                    SessionError::Internal(format!(
+                        "region {index} completed without planned value #{} on EpId({})",
+                        value.0, owner.0
+                    ))
+                })?;
+                resident.release()?;
+                #[cfg(test)]
+                {
+                    *self.last_release_counts.entry(key).or_default() += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn execute_bound_plan(
         &mut self,
         inputs: RegionInputs<'_>,
@@ -4416,55 +4595,42 @@ impl HeterogeneousExecutor {
         let mut next = 0;
         while next < self.partitions.len() {
             let start = next;
-            next += match (&self.partitions[start].runner, append.as_mut()) {
+            let (submitted, advanced) = match (&self.partitions[start].runner, append.as_mut()) {
                 (PartitionRunner::Device(_), Some(binding)) => {
                     let (value, bytes) = binding.run(&self.inputs, inputs)?;
                     let owner = self.partitions[start].partition.ep;
                     residents.insert((value, owner), RegionValue::Readback(bytes));
-                    1
+                    (1, 0)
                 }
                 (PartitionRunner::Device(_), None) => {
-                    self.run_device_regions(start, inputs, &mut residents, lane)?
+                    let mut run = DeviceRun {
+                        inputs,
+                        residents: &mut residents,
+                        cpu: Ok(0),
+                    };
+                    let device = self.run_device_regions(start, &mut run, lane);
+                    run.finish(start, device)?
                 }
                 (PartitionRunner::Native(_), _) => {
                     self.run_native_partition(
                         start,
                         inputs,
                         &mut residents,
-                        lane,
+                        Some(lane),
                         publication.region(start),
                     )?;
-                    1
+                    (1, 0)
                 }
             };
-            // Retire only after the entire submission has completed.
-            for (index, part) in self.partitions.iter().enumerate().take(next).skip(start) {
-                for &key @ (value, owner) in &part.release_after {
-                    let private_ingress = (append.is_some() && self.first_device == Some(index))
-                        || lane.fixed_sequences.as_ref().is_some_and(|sequences| {
-                            matches!(sequences.get(&start), Some(FixedSequence::Prepared { .. }))
-                        });
-                    if private_ingress
-                        && owner == part.partition.ep
-                        && self.graph.value(value).producer().is_none()
-                    {
-                        // The fixed sequence owns this private input across
-                        // runs; no ordinary residency was published for it.
-                        continue;
-                    }
-                    let resident = residents.remove(&key).ok_or_else(|| {
-                        SessionError::Internal(format!(
-                            "region {index} completed without planned value #{} on EpId({})",
-                            value.0, owner.0
-                        ))
-                    })?;
-                    resident.release()?;
-                    #[cfg(test)]
-                    {
-                        *self.last_release_counts.entry(key).or_default() += 1;
-                    }
-                }
-            }
+            next += submitted;
+            let private_ingress = (append.is_some() && self.first_device == Some(start))
+                || lane.fixed_sequences.as_ref().is_some_and(|sequences| {
+                    matches!(sequences.get(&start), Some(FixedSequence::Prepared { .. }))
+                });
+            self.retire_regions(start, next, private_ingress, &mut residents)?;
+            // CPU regions executed during the Device submission retired
+            // their own last uses immediately, including on long Host tails.
+            next += advanced;
         }
 
         if self.last_transfer_count != self.plan.transfers.len() {

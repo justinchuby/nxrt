@@ -1,5 +1,6 @@
 //! Read-only token-major projection of immutable histories. The source pool
 //! keeps page authority. A replica owns its allocations and local slot map.
+mod bound;
 mod dispatch;
 pub use dispatch::ReplicaRowSession;
 
@@ -23,6 +24,35 @@ pub struct ReplicaLayout {
     pub batch: usize,
     pub blocks_per_sequence: usize,
     pub queries: usize,
+}
+
+impl ReplicaLayout {
+    fn validate(self, size: usize) -> Result<()> {
+        let Self {
+            blocks,
+            batch,
+            blocks_per_sequence: width,
+            queries,
+        } = self;
+        ensure!(
+            nxrt_kv::is_valid_paged_block_size(size),
+            "paged replica needs a power-of-two block size of at least 16, got {size}"
+        );
+        let max = i32::MAX as usize;
+        ensure!(
+            blocks > 0
+                && blocks <= max / size
+                && batch > 0
+                && batch <= queries
+                && queries <= max
+                && width > 0
+                && width <= blocks
+                && batch <= max / width
+                && queries <= batch.saturating_mul(width * size),
+            "invalid replica shape ({blocks} blocks, batch {batch}, width {width}, queries {queries}), use positive INT32 extents and at least one query per sequence within capacity"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -143,23 +173,7 @@ impl PagedKvStore {
             blocks_per_sequence: width,
             queries,
         } = layout;
-        ensure!(
-            nxrt_kv::is_valid_paged_block_size(size),
-            "paged replica needs a power-of-two block size of at least 16, got {size}"
-        );
-        let max = i32::MAX as usize;
-        ensure!(
-            blocks > 0
-                && blocks <= max / size
-                && batch > 0
-                && batch <= queries
-                && queries <= max
-                && width > 0
-                && width <= blocks
-                && batch <= max / width
-                && queries <= batch.saturating_mul(width * size),
-            "invalid replica shape ({blocks} blocks, batch {batch}, width {width}, queries {queries}), use positive INT32 extents and at least one query per sequence within capacity"
-        );
+        layout.validate(size)?;
         let mut payload_bytes = 0usize;
         let mut tensor = |dtype, shape: Vec<usize>| -> Result<_> {
             payload_bytes = nxrt_ir::checked_expected_bytes(dtype, &shape)
@@ -205,52 +219,15 @@ impl PagedReplica {
     /// present tensor. Reordering alone does not move resident KV pages.
     pub fn bind(&mut self, inputs: &[ReplicaInput<'_>]) -> Result<ReplicaView<'_>> {
         let layout = self.layout;
-        ensure!(
-            inputs.len() == layout.batch,
-            "replica expects {} sequences, got {}, select a matching layout",
-            layout.batch,
-            inputs.len()
-        );
         let store = PagedKvStore(self.store.upgrade().ok_or(StateConflict::Foreign)?);
         let mut loan = store.borrow()?;
         let cache = loan.cache();
-        let size = cache.page_table.page_size;
-        let mut requests = Vec::with_capacity(inputs.len());
-        let mut total = 0usize;
-        for (i, input) in inputs.iter().enumerate() {
-            let history = input.history;
-            if !Arc::ptr_eq(&store.0, &history.store.0) {
-                return Err(StateConflict::Foreign.into());
-            }
-            ensure!(
-                history.rows().div_ceil(size) <= layout.blocks_per_sequence,
-                "sequence {i} needs {} blocks, increase replica row width beyond {}",
-                history.rows().div_ceil(size),
-                layout.blocks_per_sequence
-            );
-            let query_len = input.queries.get();
-            total = total
-                .checked_add(query_len)
-                .context("replica query count overflow, reduce the batch")?;
-            requests.push(PagedRequest {
-                seq: history.sequence,
-                query_len,
-            });
-        }
-        ensure!(
-            total == layout.queries,
-            "replica expects {} query rows, got {total}, select a matching layout",
-            layout.queries
-        );
-        let plan = cache.emit_paged_index_plan(&requests)?;
+        let plan = index_plan(&store, cache, layout, inputs)?;
         let placement = Placement::build(cache, &plan, layout, self.resident.as_deref())?;
         let old = self.resident.take();
         let mut writes = ReplicaWrites::default();
         for (slot, &source) in placement.slots.iter().enumerate() {
-            if let Some(previous) = &old
-                && previous[slot] == source
-                && source.is_none_or(|s| s.generation.is_some())
-            {
+            if unchanged(old.as_ref().map(|slots| slots[slot]), source) {
                 continue;
             }
             for (i, pair) in self.layers.iter_mut().enumerate() {
@@ -286,6 +263,53 @@ impl PagedReplica {
             writes,
         })
     }
+}
+
+fn index_plan(
+    store: &PagedKvStore,
+    cache: &PagedKvCache,
+    layout: ReplicaLayout,
+    inputs: &[ReplicaInput<'_>],
+) -> Result<PagedIndexPlan> {
+    ensure!(
+        inputs.len() == layout.batch,
+        "replica expects {} sequences, got {}, select a matching layout",
+        layout.batch,
+        inputs.len()
+    );
+    let size = cache.page_table.page_size;
+    let mut requests = Vec::with_capacity(inputs.len());
+    let mut total = 0usize;
+    for (i, input) in inputs.iter().enumerate() {
+        let history = input.history;
+        if !Arc::ptr_eq(&store.0, &history.store.0) {
+            return Err(StateConflict::Foreign.into());
+        }
+        ensure!(
+            history.rows().div_ceil(size) <= layout.blocks_per_sequence,
+            "sequence {i} needs {} blocks, increase replica row width beyond {}",
+            history.rows().div_ceil(size),
+            layout.blocks_per_sequence
+        );
+        let query_len = input.queries.get();
+        total = total
+            .checked_add(query_len)
+            .context("replica query count overflow, reduce the batch")?;
+        requests.push(PagedRequest {
+            seq: history.sequence,
+            query_len,
+        });
+    }
+    ensure!(
+        total == layout.queries,
+        "replica expects {} query rows, got {total}, select a matching layout",
+        layout.queries
+    );
+    Ok(cache.emit_paged_index_plan(&requests)?)
+}
+
+fn unchanged(old: Option<Option<Source>>, next: Option<Source>) -> bool {
+    old == Some(next) && next.is_none_or(|s| s.generation.is_some())
 }
 
 fn update(target: &mut Tensor, data: impl ExactSizeIterator<Item = i32>) -> Result<usize> {

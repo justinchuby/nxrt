@@ -60,7 +60,7 @@ static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
     if (mode == 18) current->pending = NULL;
     return NULL;
 }
-static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 18 || mode == 19; }
+static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 18 || mode == 19 || mode == 20; }
 static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *device,
                                 const OrtKeyValuePairs *options, OrtSyncStreamImpl **out) {
     if (mode == 11 && retained_allocations)
@@ -102,18 +102,18 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     OrtStatus *status = api->Graph_GetNumNodes(graph, &count);
     if (status)
         return status;
-    if ((mode == 17 || mode == 19) ? count > 4 : count != (mode == 10 ? 4 : 2))
+    if ((mode == 17 || mode == 19 || mode == 20) ? count > 4 : count != (mode == 10 ? 4 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture received the wrong graph node count");
     if (mode == 13)
         CHECK(check_model_path(graph, 1));
     status = api->Graph_GetNodes(graph, nodes, count);
     if (status)
         return status;
-    if (mode == 17 || mode == 19) {
+    if (mode == 17 || mode == 19 || mode == 20) {
         for (size_t i = 0; i < count; ++i) {
             const char *op = NULL;
             CHECK(api->Node_GetOperatorType(nodes[i], &op));
-            if (!strcmp(op, mode == 19 ? "TestAppend" : "Add"))
+            if (!strcmp(op, mode == 19 ? "TestAppend" : mode == 20 ? "Deferred" : "Add"))
                 return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, &nodes[i], 1, NULL);
         }
         return NULL;
@@ -148,6 +148,26 @@ static void submit_pair(const struct PairCall *call) {
 }
 
 static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContext *context) {
+    if (mode == 20) {
+        const OrtValue *input;
+        const void *x;
+        void *stream, *y;
+        OrtValue *output;
+        const int64_t shape[] = {1};
+        CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
+        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->GetTensorData(input, &x));
+        CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
+        CHECK(api->GetTensorMutableData(output, &y));
+        if (!stream) return api->CreateStatus(ORT_FAIL, "missing ordered stream");
+        struct ResidentStream *queue = stream;
+        *(float *)y = *(const float *)x;
+        queue->pending = y; // The increment only happens during Flush.
+        queue->fail_flush = *(const float *)x == -2;
+        if (*(const float *)x == -1)
+            return api->CreateStatus(ORT_FAIL, "ordered fixture failed after enqueue");
+        return NULL;
+    }
     if (mode == 19) {
         const void *src[6];
         void *dst[3];
@@ -216,7 +236,7 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
             submit_pair(&call);
         return NULL;
     }
-    if (mode == 17 || mode == 19) {
+    if (mode == 17) {
         const OrtValue *input;
         const void *a, *b;
         OrtValue *output;
@@ -516,7 +536,7 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
     OrtStatus *status = api->Graph_GetNumNodes(graphs[0], &nodes);
     if (status)
         return status;
-    if (nodes != (mode == 10 ? 4 : (mode == 6 || mode == 17 || mode == 19) ? 1 : 2))
+    if (nodes != (mode == 10 ? 4 : (mode == 6 || mode == 17 || mode == 19 || mode == 20) ? 1 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture compiled region had the wrong node count");
     if (mode == 13)
         CHECK(check_model_path(graphs[0], 0));
@@ -747,7 +767,7 @@ static OrtStatus *create_allocator(OrtEpFactory *factory, const OrtMemoryInfo *i
         return api->CreateStatus(ORT_FAIL, "fixture allocator allocation failed");
     *allocator = (struct Allocator){{.version = ORT_API_VERSION, .Alloc = alloc,
                                      .Free = dealloc, .Info = memory}, info};
-    if (mode == 19) allocator->governor = &((struct GovernedFactory *)factory)->governor;
+    if (mode == 19 || mode == 20) allocator->governor = &((struct GovernedFactory *)factory)->governor;
     *out = &allocator->api;
     return NULL;
 }
@@ -757,7 +777,7 @@ static bool can_copy(const OrtDataTransferImpl *transfer, const OrtMemoryDevice 
                      const OrtMemoryDevice *dst) { return true; }
 static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtValue **dst,
                        OrtSyncStream **streams, size_t count) {
-    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && mode != 9 && mode != 10 && mode != 11 && mode != 19 && streams != NULL))
+    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && mode != 9 && mode != 10 && mode != 11 && mode != 19 && mode != 20 && streams != NULL))
         return api->CreateStatus(ORT_FAIL, "expected one synchronous boundary copy");
     if (mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10) {
         if (streams && *streams)
@@ -875,11 +895,11 @@ OrtStatus *nxrt_ep_create_governed_factory_v1(const struct Governance *g, const 
     OrtEpFactory *standard = NULL;
     size_t count = 0;
     CHECK(CreateEpFactories(name, base, NULL, &standard, 1, &count));
-    if (!g || g->ordinal != 7 || !name || strcmp(name, "fixed-append") || count != 1)
-        return api->CreateStatus(ORT_FAIL, "expected governed append fixture");
+    if (!g || g->ordinal != 7 || !name || (strcmp(name, "fixed-append") && strcmp(name, "ordered")) || count != 1)
+        return api->CreateStatus(ORT_FAIL, "expected governed append or ordered fixture");
     struct GovernedFactory *factory = malloc(sizeof(*factory));
     if (!factory) return api->CreateStatus(ORT_FAIL, "fixture factory allocation failed");
-    mode = 19;
+    mode = !strcmp(name, "ordered") ? 20 : 19;
     g->retain(g->context);
     *factory = (struct GovernedFactory){*standard, *g};
     *out = &factory->api;
@@ -887,7 +907,7 @@ OrtStatus *nxrt_ep_create_governed_factory_v1(const struct Governance *g, const 
 }
 
 OrtStatus *ReleaseEpFactory(OrtEpFactory *factory) {
-    if (mode == 19) {
+    if (mode == 19 || mode == 20) {
         struct GovernedFactory *owned = (struct GovernedFactory *)factory;
         owned->governor.release(owned->governor.context);
         free(owned);
