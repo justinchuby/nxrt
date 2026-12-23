@@ -334,7 +334,7 @@ Heterogeneous placement must be enabled. Explicit and automatic placement
 produce the same session type. For mixed Device plans, ordinary `run` opens
 a stream after input validation and before the first region executes.
 `InferenceSession::execution_lane` retains that stream on the calling thread
-across invocations. Only `enable_fixed_pair_capture` requests pair capture.
+across invocations. Only `enable_fixed_sequence_capture` requests capture.
 The plugin must admit the ordered sequence and capture separately. Dropping
 the lane releases its captures and stream before another thread can run the session.
 
