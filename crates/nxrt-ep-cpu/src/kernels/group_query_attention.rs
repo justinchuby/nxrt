@@ -383,10 +383,6 @@ const GROUP_FUSED_CALIBRATED_MIN_KV_BYTES: usize = 8 << 20;
 
 /// Bytes of the largest cache level shared by this thread's CPU, read once from
 /// `/sys/devices/system/cpu/cpu0/cache/index*`.
-///
-/// std-only on purpose: `nxrt-cpuinfo` is a cmake+bindgen FFI crate that
-/// nothing in the EP depends on, and pulling it in for one integer would put a
-/// native build step on the CPU EP's critical path.
 fn last_level_cache_bytes() -> usize {
     static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| probe_last_level_cache_bytes().unwrap_or(DEFAULT_LAST_LEVEL_CACHE_BYTES))

@@ -150,8 +150,7 @@ line by default; use `--profile` for their timing and throughput diagnostics.
 ### Tests
 
 Always name packages explicitly. A bare `--workspace` pulls in `mlas-sys`, whose
-build script is x86-64-Linux-only, and `nxrt-cpuinfo`, which needs its
-git submodule checked out:
+build script is x86-64-Linux-only:
 
 ```bash
 cargo test -p nxrt-cli

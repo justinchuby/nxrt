@@ -8,7 +8,6 @@ nxrt-ir
 nxrt-cost-model
 onnx-model-package
 nxrt-shape-inference
-nxrt-cpuinfo
 nxrt-memory-api
 nxrt-loader
 onnx-std

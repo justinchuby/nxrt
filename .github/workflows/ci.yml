@@ -357,7 +357,6 @@ jobs:
           -p onnx-std
           -p nxrt-router
           -p nxrt-memory -p nxrt-virtual-memory -p nxrt-memory-api -p nxrt-memory-governor -p nxrt-cuda-memory
-          -p nxrt-cpuinfo
           -p nxrt-eager
           -p nxrt-capi
           -p nxrt-dlpack
@@ -735,26 +734,17 @@ jobs:
       # are only reachable from cfg(target_arch="x86_64") code look live in all
       # of them and are dead code on ARM64 (#1037 broke both ARM64 lanes that
       # way).  That pass needs a real cross toolchain, not just a rustup
-      # target. The nxrt-cpuinfo build needs arm64 headers and a C compiler for
-      # the target.  Without them the script hard-fails on CI rather than
+      # target: crates with C build scripts need arm64 headers and a C compiler
+      # for the target.  Without them the script hard-fails on CI rather than
       # quietly checking a subset that excludes nxrt-ep-cpu.
       - name: Install the aarch64 cross toolchain for the cross-arch pass
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross
-      # The gate's submodule precondition, tested against fixture repository
-      # roots with cargo/rustup shimmed -- about a second, and it is the only
-      # thing that proves the check refuses BEFORE spending a clippy run rather
-      # than after one. One of its cells runs the gate against this checkout,
-      # so a precondition that started rejecting correct trees fails here
-      # instead of on every developer's box. #1816.
-      - name: Cross-compile gate preconditions (self-test)
-        if: ${{ !cancelled() }}
-        run: |
-          shellcheck scripts/check_cross_compile.sh scripts/check_cross_compile_test.sh
-          bash scripts/check_cross_compile_test.sh
       - name: Cross-target compile check (catches os- and arch-gating errors)
-        run: bash scripts/check_cross_compile.sh
+        run: |
+          shellcheck scripts/check_cross_compile.sh
+          bash scripts/check_cross_compile.sh
 
       # The Miri lane and the native oracle steps above select tests by name, and
       # libtest exits 0 on a filter that matches nothing -- so a renamed test

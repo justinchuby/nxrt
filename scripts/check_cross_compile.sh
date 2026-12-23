@@ -50,15 +50,15 @@
 # 1. Cannot catch RUNTIME dispatch errors (e.g. a backend enum arm that
 #    compiles but is never reached).  That is dispatch-reachability territory
 #    (check_dispatch_reachability.py).
-# 2. On macOS local dev, crates with FFI build scripts (cpuinfo) fail
+# 2. On macOS local dev, crates with FFI build scripts fail
 #    cross-compilation because Linux system headers are unavailable.  The
 #    script falls back to the FFI-free subset.  CI (Linux) runs the full
 #    set.
 # 3. Windows-specific cfg issues (target_os = "windows") are not exercised.
 #    The portable test matrix covers Windows; this script covers "not macOS."
 # 4. The aarch64 pass needs a cross toolchain, not just a rustup target:
-#    nxrt-cpuinfo uses bindgen with arm64 libc headers and its CMake script
-#    compiles C for the target.  ubuntu-latest ships neither, so the workflow
+#    crates with C build scripts compile C for the target and need its libc
+#    headers.  ubuntu-latest ships neither, so the workflow
 #    installs gcc-aarch64-linux-gnu and libc6-dev-arm64-cross.  Without them
 #    the pass drops to the FFI-free subset — which excludes nxrt-ep-cpu
 #    and therefore cannot see the bug class this was written for — so the drop
@@ -68,8 +68,7 @@
 # ----------
 #   0 — all checked crates compiled cleanly
 #   1 — compilation errors detected (the interesting case)
-#   2 — setup failure (target not installable, cargo missing, vendored cpuinfo
-#       submodule not populated, etc.)
+#   2 — setup failure (target not installable, cargo missing, etc.)
 
 set -euo pipefail
 
@@ -99,7 +98,6 @@ CRATES_FULL=(
     onnx-std
     nxrt-router
     nxrt-memory
-    nxrt-cpuinfo
     nxrt-eager
     nxrt-capi
     nxrt-dlpack
@@ -159,10 +157,9 @@ if [ "$HOST_OS" = "Linux" ]; then
     CRATES=("${CRATES_FULL[@]}")
     SCOPE_NOTE="full offline set (native target)"
     # Same-OS cross, so no foreign sysroot is needed and every pure-Rust crate
-    # still checks.  nxrt-cpuinfo is the exception: its cmake build
-    # script compiles C *for the target*, so it needs an aarch64 cross gcc.
-    # It has arch-gated Rust of its own (src/lib.rs:129, :144), so include it
-    # whenever the toolchain is there and say so plainly when it is not.
+    # still checks.  Crates with C build scripts are the exception: they
+    # compile C *for the target*, so they need an aarch64 cross gcc.  Include
+    # them whenever the toolchain is there and say so plainly when it is not.
     ARCH_SKIPPED=""
     ARCH_SKIP_HINT=""
     if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 \
@@ -177,8 +174,8 @@ if [ "$HOST_OS" = "Linux" ]; then
         # exports CI=1 for unrelated reasons does not get this failure.
         echo "✗ aarch64 cross toolchain missing on GitHub Actions." >&2
         echo "  The cross-arch pass needs gcc-aarch64-linux-gnu and" >&2
-        echo "  libc6-dev-arm64-cross: nxrt-cpuinfo uses target headers and" >&2
-        echo "  clang needs arm64 libc headers to parse cpuinfo.h." >&2
+        echo "  libc6-dev-arm64-cross: crates with C build scripts compile" >&2
+        echo "  for the target and need its libc headers." >&2
         echo "  Add them to the workflow step that runs this script." >&2
         exit 2
     else
@@ -188,12 +185,12 @@ if [ "$HOST_OS" = "Linux" ]; then
         ARCH_SCOPE_NOTE="FFI-free subset (no aarch64 cross toolchain)"
     fi
 else
-    # On macOS (or other non-Linux hosts), cpuinfo needs Linux
+    # On macOS (or other non-Linux hosts), FFI crates need Linux
     # system headers that are unavailable without a cross-sysroot.  Fall back
     # to the FFI-free subset.  This still catches os-gating errors in the IR,
     # optimizer, and loader crates — and CI (Linux) covers the rest.
     CRATES=("${CRATES_NO_FFI[@]}")
-    SCOPE_NOTE="FFI-free subset (cpuinfo excluded — CI covers the full set)"
+    SCOPE_NOTE="FFI-free subset (CI covers the full set)"
     ARCH_CRATES=("${CRATES_NO_FFI[@]}")
     ARCH_SCOPE_NOTE="$SCOPE_NOTE"
     ARCH_SKIPPED="nxrt-ep-cpu and the other FFI crates"
@@ -202,61 +199,6 @@ else
     echo "   To check nxrt-ep-cpu locally, install a Linux sysroot or"
     echo "   rely on CI (ubuntu-latest) where this script runs the full set."
     echo ""
-fi
-
-# ─── Preconditions: the vendored cpuinfo submodule ────────────────────────
-#
-# `git worktree add` does not populate submodules, and neither does a clone
-# without `--recurse-submodules`.  Every agent on this repo works from a
-# worktree, so this is on almost everyone's path, repeatedly.
-# nxrt-cpuinfo's build script then hands an empty directory to cmake,
-# which reports a missing CMakeLists.txt inside a third-party vendor tree and
-# never says "submodule" — classifying that as environmental rather than a
-# code or toolchain break has cost a full benchmark validation-matrix re-run
-# (#1816).
-#
-# The crate's build script now names the cause itself, so this check is not
-# the only thing standing between a reader and the answer.  It is here because
-# a gate should be able to say it cannot run at full scope BEFORE it starts,
-# rather than by failing several minutes into a clippy run — the same
-# principle as the reduced-scope warnings above.
-#
-# Exit 2 (setup failure), never 1: an environment fault must stay separable
-# from a genuine compile error in automation.
-#
-# Checked against both crate lists because the two passes select scope
-# independently: on a Linux host without the aarch64 cross toolchain the OS
-# pass includes nxrt-cpuinfo while the arch pass does not.
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CPUINFO_VENDOR="crates/nxrt-cpuinfo/vendor/cpuinfo"
-
-if printf '%s\n' "${CRATES[@]}" "${ARCH_CRATES[@]}" | grep -qx nxrt-cpuinfo; then
-    # The same two files the crate's build script requires: cmake opens the
-    # first, bindgen parses the second.  A tree with only one of them fails
-    # later and just as opaquely, so both are named.
-    CPUINFO_MISSING=()
-    for f in CMakeLists.txt include/cpuinfo.h; do
-        [ -f "$REPO_ROOT/$CPUINFO_VENDOR/$f" ] || CPUINFO_MISSING+=("$f")
-    done
-    if [ ${#CPUINFO_MISSING[@]} -ne 0 ]; then
-        echo "✗ Vendored cpuinfo submodule is not populated." >&2
-        echo "" >&2
-        echo "  directory: $REPO_ROOT/$CPUINFO_VENDOR" >&2
-        echo "  missing:   ${CPUINFO_MISSING[*]}" >&2
-        echo "" >&2
-        echo "  'git worktree add' does not populate submodules, and neither" >&2
-        echo "  does a clone without --recurse-submodules.  nxrt-cpuinfo" >&2
-        echo "  is in scope for this run, so cmake would fail on a missing" >&2
-        echo "  CMakeLists.txt in a third-party directory without ever" >&2
-        echo "  mentioning submodules." >&2
-        echo "" >&2
-        echo "  This is an environment fault, not a compile error." >&2
-        echo "" >&2
-        echo "  Fix, from the repository root:" >&2
-        echo "" >&2
-        echo "      git submodule update --init $CPUINFO_VENDOR" >&2
-        exit 2
-    fi
 fi
 
 # ─── Build the -p flags ───────────────────────────────────────────────────
