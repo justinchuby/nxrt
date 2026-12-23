@@ -2033,19 +2033,7 @@ impl Executor {
     /// initializers), plus the full name → value id map over every named value
     /// (used to resolve a nested subgraph's outer-scope captures by name).
     fn build_name_indexes(graph: &Graph) -> NameIndexes {
-        let mut input_index = HashMap::new();
-        let mut required_inputs = Vec::new();
-        for &vid in graph.inputs() {
-            if graph.is_constant_initializer(vid) {
-                continue;
-            }
-            if !graph.is_initializer(vid) {
-                required_inputs.push(vid);
-            }
-            if let Some(name) = &graph.value(vid).name {
-                input_index.insert(name.clone(), vid);
-            }
-        }
+        let (input_index, required_inputs) = super::input_presence::index_inputs(graph);
 
         let mut output_index = HashMap::with_capacity(graph.outputs().len());
         for &vid in graph.outputs() {
