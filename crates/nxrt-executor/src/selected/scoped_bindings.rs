@@ -235,20 +235,13 @@ struct ScopedBindings<'exec, 'input, Source> {
 }
 impl<'exec, 'input, Source> ScopedBindings<'exec, 'input, Source> {
     fn new(executor: &'exec mut Executor, source: Source) -> Self {
-        let mut bindings = std::mem::take(&mut executor.scratch_external_bindings);
-        bindings.lifetime = RunBindingLifetime::Scoped;
-        bindings.outputs.clear();
-        Self {
-            executor,
-            bindings,
-            _source: source,
-        }
+        let mut scope = Self::from_scratch(executor, source);
+        scope.bindings.outputs.clear();
+        scope
     }
-    fn with_external(
-        executor: &'exec mut Executor,
-        mut bindings: ExternalBindings<'input>,
-        source: Source,
-    ) -> Self {
+
+    fn from_scratch(executor: &'exec mut Executor, source: Source) -> Self {
+        let mut bindings = std::mem::take(&mut executor.scratch_external_bindings);
         bindings.lifetime = RunBindingLifetime::Scoped;
         Self {
             executor,
@@ -260,11 +253,10 @@ impl<'exec, 'input, Source> ScopedBindings<'exec, 'input, Source> {
     fn bind_host_inputs(
         &mut self,
         inputs: &'input [(&'input str, crate::HostTensorRef<'input>)],
-        preserved: HashSet<ValueId>,
     ) -> Result<SmallVec<[(&'input str, crate::HostTensorRef<'input>); 8]>> {
         self.bindings.host_inputs = inputs;
-        let mut bound = preserved;
-        let mut provided = bound.clone();
+        // Staged views have no loan slot. Only that fallback needs a set.
+        let mut staged = FastSet::default();
         let mut copied = SmallVec::new();
         for (source_index, &(name, input)) in inputs.iter().enumerate() {
             let id = *self
@@ -273,7 +265,13 @@ impl<'exec, 'input, Source> ScopedBindings<'exec, 'input, Source> {
                 .index
                 .get(name)
                 .ok_or_else(|| RuntimeError::InputNotFound { name: name.into() })?;
-            if !provided.insert(id) {
+            if self
+                .bindings
+                .inputs
+                .get(&id)
+                .is_some_and(|value| value.backing_source.is_some())
+                || staged.contains(&id)
+            {
                 return Err(RuntimeError::Internal(format!(
                     "scoped graph input '{name}' is bound more than once across Host inputs/device bindings; supply exactly one input owner per graph port"
                 )));
@@ -303,12 +301,12 @@ impl<'exec, 'input, Source> ScopedBindings<'exec, 'input, Source> {
                     .get_mut(&id)
                     .expect("bound Host input metadata exists")
                     .backing_source = Some(RunBackingSource::HostInput(source_index));
-                bound.insert(id);
             } else {
+                staged.insert(id);
                 copied.push((name, input));
             }
         }
-        self.bindings.inputs.retain(|id, _| bound.contains(id));
+        self.bindings.finish_input_ports();
         Ok(copied)
     }
 
@@ -458,14 +456,6 @@ impl<'exec, 'input, Source> ScopedBindings<'exec, 'input, Source> {
 }
 impl<Source> Drop for ScopedBindings<'_, '_, Source> {
     fn drop(&mut self) {
-        for value in self
-            .bindings
-            .inputs
-            .values_mut()
-            .chain(self.bindings.outputs.values_mut())
-        {
-            value.ptr = 0;
-        }
         // Keep only geometry/capacity for the next call. The backing borrow is
         // still held by _source throughout cleanup, including unwind.
         self.executor.scratch_external_bindings = std::mem::take(&mut self.bindings).into_scratch();
@@ -591,7 +581,7 @@ impl Executor {
             });
         }
         let mut scope = ScopedBindings::new(self, (inputs, outputs));
-        let copied = scope.bind_host_inputs(inputs, HashSet::new())?;
+        let copied = scope.bind_host_inputs(inputs)?;
         if let Some(outputs) = outputs {
             scope.bind_host_outputs(inputs, outputs)?;
         }
@@ -644,14 +634,12 @@ impl Executor {
         }
         let submission =
             self.begin_device_validation_submission_for_bindings(bindings, regional)?;
-        let external = self.prepare_region_bindings(bindings, regional)?;
-        let external = ExternalBindings {
-            compact_tail_full_shapes,
-            ..external
-        };
-        let preserved = external.inputs.keys().copied().collect();
-        let mut scope = ScopedBindings::with_external(self, external, inputs);
-        let copied = scope.bind_host_inputs(inputs, preserved)?;
+        let mut scope = ScopedBindings::from_scratch(self, inputs);
+        scope.bindings.compact_tail_full_shapes = compact_tail_full_shapes;
+        scope
+            .executor
+            .bind_device_ports(&mut scope.bindings, bindings, regional, false)?;
+        let copied = scope.bind_host_inputs(inputs)?;
         if feeds.is_empty() {
             return scope
                 .executor

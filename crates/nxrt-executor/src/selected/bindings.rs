@@ -67,6 +67,61 @@ fn ports<'a>(
         }))
 }
 
+/// Local and projected ports share the same backing index space.
+struct DevicePort<'a> {
+    binding: &'a DeviceIoBinding,
+    binding_index: usize,
+    ptr: usize,
+}
+
+impl DevicePort<'_> {
+    fn bind<'a>(
+        &self,
+        slots: &'a mut FastMap<ValueId, ExternalValue>,
+        id: ValueId,
+        role: &str,
+        name: &str,
+    ) -> Result<&'a mut ExternalValue> {
+        let binding = self.binding;
+        let value = slots.entry(id).or_insert_with(|| ExternalValue {
+            backing_source: None,
+            dtype: binding.dtype,
+            shape: Vec::new(),
+            accepts_subshape: false,
+            strides: None,
+            fixed_stride_shape: None,
+            ptr: self.ptr,
+            len: binding.allocation_bytes(),
+            alignment: binding.allocation_alignment(),
+            device: binding.device(),
+        });
+        // into_scratch clears every source. A populated slot therefore belongs
+        // to this invocation, even when a projection renamed the port.
+        if value.backing_source.is_some() {
+            return Err(RuntimeError::Internal(format!(
+                "duplicate device {role} binding '{name}'"
+            )));
+        }
+        value.backing_source = Some(RunBackingSource::DeviceBinding(self.binding_index));
+        value.dtype = binding.dtype;
+        value.ptr = self.ptr;
+        value.len = binding.allocation_bytes();
+        value.alignment = binding.allocation_alignment();
+        value.device = binding.device();
+        if binding.fixed_physical_strides() {
+            let physical = binding.physical_shape();
+            dispatch::refill_contiguous_strides(value.strides.get_or_insert_default(), physical)?;
+            let stable_shape = value.fixed_stride_shape.get_or_insert_default();
+            stable_shape.clear();
+            stable_shape.extend_from_slice(physical);
+        } else {
+            value.strides = None;
+            value.fixed_stride_shape = None;
+        }
+        Ok(value)
+    }
+}
+
 /// Cold metadata identity includes the provider context and collection policy.
 #[derive(Clone, Copy)]
 struct WorkspaceMetadataQuery {
@@ -2437,88 +2492,37 @@ impl Executor {
         bindings: &'input mut [DeviceIoBinding],
         regional: &'input mut [RegionBinding<'_>],
     ) -> Result<ExternalBindings<'input>> {
-        let external = std::mem::take(&mut self.scratch_external_bindings);
-        self.refill_external_bindings(external, bindings, regional, false)
+        self.refill_external_bindings(bindings, regional, false)
     }
 
-    /// As [`Self::prepare_external_bindings`], but when `plan_capacity` is set the
-    /// input value shapes bind a growing/logical-exposing input at its *physical
-    /// capacity* rather than its current logical prefix.
-    ///
-    /// This is used only by prepare-only workspace planning
-    /// ([`Self::prepare_with_device_bindings`]), which never executes a node: a
-    /// governed kernel workspace must be reserved for the *maximum* extent an
-    /// input reaches across the session, not the logical prefix bound at
-    /// preparation time. A binding that exposes its logical prefix
-    /// ([`DeviceIoBinding::exposes_logical_input_shape`]) — e.g. a growing-KV
-    /// decode cache that cannot be frozen to capacity — otherwise binds its
-    /// sequence symbol to the current (0/prefill) length, so the reserved
-    /// SessionPersistent decode workspace is sized far below what steady-state
-    /// decode consumes and later steps fault on the workspace invariant (#1179).
-    /// Sizing against physical capacity over-reserves (reserve ≥ consume), which
-    /// is exactly correct for a reservation; execution still binds the logical
-    /// prefix and fits under it. For logical-exposing bindings, declared static
-    /// axes remain fixed after logical/capacity validation; padding on those
-    /// axes still contributes to physical strides/backing, not logical growth.
-    pub(super) fn prepare_external_bindings_mode<'input>(
-        &self,
-        bindings: &'input mut [DeviceIoBinding],
-        plan_capacity: bool,
-    ) -> Result<ExternalBindings<'input>> {
-        self.refill_external_bindings(
-            ExternalBindings::default(),
-            bindings,
-            &mut [],
-            plan_capacity,
-        )
-    }
-
-    fn refill_external_bindings<'input>(
-        &self,
-        mut external: ExternalBindings<'input>,
+    pub(super) fn refill_external_bindings<'input>(
+        &mut self,
         bindings: &'input mut [DeviceIoBinding],
         regional: &'input mut [RegionBinding<'_>],
         plan_capacity: bool,
     ) -> Result<ExternalBindings<'input>> {
+        let mut external = std::mem::take(&mut self.scratch_external_bindings);
         external.lifetime = RunBindingLifetime::Persistent;
-        let mut seen_inputs: FastSet<&str> =
-            FastSet::with_capacity_and_hasher(bindings.len() + regional.len(), Default::default());
-        let mut seen_outputs: FastSet<&str> =
-            FastSet::with_capacity_and_hasher(bindings.len() + regional.len(), Default::default());
-        for (binding, input, output) in ports(bindings, regional) {
-            if binding.binds_input() && !seen_inputs.insert(input) {
-                return Err(RuntimeError::Internal(format!(
-                    "duplicate device input binding '{input}'"
-                )));
-            }
-            if let Some(output) = output
-                && !seen_outputs.insert(output)
-            {
-                return Err(RuntimeError::Internal(format!(
-                    "duplicate device output binding '{output}'"
-                )));
-            }
-        }
-        if !external.inputs.is_empty() {
-            external.inputs.retain(|vid, _| {
-                self.graph
-                    .value(*vid)
-                    .name
-                    .as_deref()
-                    .is_some_and(|name| seen_inputs.contains(name))
-            });
-        }
-        if !external.outputs.is_empty() {
-            external.outputs.retain(|vid, _| {
-                self.graph
-                    .value(*vid)
-                    .name
-                    .as_deref()
-                    .is_some_and(|name| seen_outputs.contains(name))
-            });
-        }
-        drop(seen_inputs);
-        drop(seen_outputs);
+        self.bind_device_ports(&mut external, bindings, regional, plan_capacity)?;
+        external.finish_input_ports();
+        Ok(external)
+    }
+
+    /// Add device ports before scoped Host loans. Call finish_input_ports
+    /// after both sources have had a chance to reclaim their shape storage.
+    ///
+    /// Workspace planning (#1179) sets `plan_capacity` to reserve for the
+    /// largest growing KV prefix even if the current logical length is zero.
+    /// Static axes still use their declared extent after validation. Padding
+    /// affects only physical strides and backing. Execution uses the current
+    /// kernel-visible prefix and never inherits the reservation's extent.
+    pub(super) fn bind_device_ports<'input>(
+        &mut self,
+        external: &mut ExternalBindings<'input>,
+        bindings: &'input mut [DeviceIoBinding],
+        regional: &'input mut [RegionBinding<'_>],
+        plan_capacity: bool,
+    ) -> Result<()> {
         for (binding, _, _) in ports(bindings, regional) {
             binding.require_usable()?;
         }
@@ -2536,7 +2540,6 @@ impl Executor {
             let bind_input = binding.binds_input();
             let dtype = binding.dtype;
             let len = binding.allocation_bytes();
-            let alignment = binding.allocation_alignment();
             let device = binding.device();
             if device != self.ep.device_id() {
                 return Err(RuntimeError::Internal(format!(
@@ -2545,7 +2548,11 @@ impl Executor {
                 )));
             }
             let physical_shape = binding.physical_shape();
-            let fixed_physical_strides = binding.fixed_physical_strides();
+            let port = DevicePort {
+                binding,
+                binding_index,
+                ptr: ptr as usize,
+            };
             let name = crate::tensor::binding_name(bind_input, input_name, output_name)?;
             let required = crate::tensor::required_binding_bytes(dtype, physical_shape, name)?;
             crate::tensor::validate_binding_capacity(name, dtype, physical_shape, required, len)?;
@@ -2555,23 +2562,7 @@ impl Executor {
                         name: input_name.to_string(),
                     }
                 })?;
-                let value = external
-                    .inputs
-                    .entry(input_vid)
-                    .or_insert_with(|| ExternalValue {
-                        backing_source: None,
-                        dtype,
-                        shape: Vec::new(),
-                        accepts_subshape: false,
-                        strides: None,
-                        fixed_stride_shape: None,
-                        ptr: ptr as usize,
-                        len,
-                        alignment,
-                        device,
-                    });
-                value.backing_source = Some(RunBackingSource::DeviceBinding(binding_index));
-                value.dtype = dtype;
+                let value = port.bind(&mut external.inputs, input_vid, "input", input_name)?;
                 if plan_capacity {
                     refill_binding_capacity_shape(
                         input_name,
@@ -2586,22 +2577,6 @@ impl Executor {
                     value.shape.extend_from_slice(binding.kernel_input_shape());
                 }
                 value.accepts_subshape = false;
-                if fixed_physical_strides {
-                    dispatch::refill_contiguous_strides(
-                        value.strides.get_or_insert_default(),
-                        physical_shape,
-                    )?;
-                    let stable_shape = value.fixed_stride_shape.get_or_insert_default();
-                    stable_shape.clear();
-                    stable_shape.extend_from_slice(physical_shape);
-                } else {
-                    value.strides = None;
-                    value.fixed_stride_shape = None;
-                }
-                value.ptr = ptr as usize;
-                value.len = len;
-                value.alignment = alignment;
-                value.device = device;
             }
             if let Some(output_name) = output_name {
                 let output_vid = *self.output_index.get(output_name).ok_or_else(|| {
@@ -2620,44 +2595,15 @@ impl Executor {
                     });
                 }
                 self.validate_binding_dtype(output_name, output_vid, dtype)?;
-                let value = external
-                    .outputs
-                    .entry(output_vid)
-                    .or_insert_with(|| ExternalValue {
-                        backing_source: None,
-                        dtype,
-                        shape: Vec::new(),
-                        accepts_subshape: false,
-                        strides: None,
-                        fixed_stride_shape: None,
-                        ptr: ptr as usize,
-                        len,
-                        alignment,
-                        device,
-                    });
-                value.backing_source = Some(RunBackingSource::DeviceBinding(binding_index));
-                value.dtype = dtype;
+                let value = port.bind(&mut external.outputs, output_vid, "output", output_name)?;
                 value.shape.clear();
-                value.shape.extend_from_slice(binding.physical_shape());
-                value.accepts_subshape = binding.logical_shape() != binding.physical_shape();
-                if fixed_physical_strides {
-                    dispatch::refill_contiguous_strides(
-                        value.strides.get_or_insert_default(),
-                        physical_shape,
-                    )?;
-                    let stable_shape = value.fixed_stride_shape.get_or_insert_default();
-                    stable_shape.clear();
-                    stable_shape.extend_from_slice(physical_shape);
-                } else {
-                    value.strides = None;
-                    value.fixed_stride_shape = None;
-                }
-                value.ptr = ptr as usize;
-                value.len = len;
-                value.alignment = alignment;
-                value.device = device;
+                value.shape.extend_from_slice(physical_shape);
+                value.accepts_subshape = binding.logical_shape() != physical_shape;
             }
         }
+        external
+            .outputs
+            .retain(|_, value| value.backing_source.is_some());
         // If this run mixes logical-exposing and capacity-exposing device input
         // bindings that share a non-batch symbolic dimension (e.g., an input-only
         // binding and an output-aliasing binding sharing `past_tokens`), align the
@@ -2669,7 +2615,8 @@ impl Executor {
             && ports(bindings, regional)
                 .any(|(b, _, _)| b.binds_input() && !b.exposes_logical_input_shape())
         {
-            let mut logical_symbols = std::collections::HashSet::new();
+            let logical_symbols = &mut self.scratch_logical_symbols;
+            logical_symbols.clear();
             for (binding, input, _) in ports(bindings, regional) {
                 if !binding.binds_input() || !binding.exposes_logical_input_shape() {
                     continue;
@@ -2708,7 +2655,7 @@ impl Executor {
         }
         external.device_bindings = bindings;
         external.regional = regional;
-        Ok(external)
+        Ok(())
     }
 }
 

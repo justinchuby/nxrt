@@ -1395,6 +1395,7 @@ impl Executor {
             scratch_output_strides: Vec::new(),
             scratch_materialized_inputs: Vec::new(),
             scratch_external_bindings: ExternalBindings::default(),
+            scratch_logical_symbols: FastSet::default(),
             scratch_resolved_shapes: FastMap::default(),
             buffer_candidate_ids,
             output_positions,
