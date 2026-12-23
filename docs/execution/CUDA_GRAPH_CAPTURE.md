@@ -103,15 +103,18 @@ Supply only ordinary inputs to `lane.run(RegionInputs::Tensors(...))`.
 Private outputs remain `None` in graph order. A whole compiled region can
 bind a symbolic query width. A mixed cover requires static Device writers
 with exclusive external state inputs and terminal state outputs. Other
-inputs may come from the caller or a stateless Host region. Each writer
-needs its own fresh uploads. Its fenced Y readback can feed Host regions
+inputs may come from the caller or a stateless Host region. Writers in the
+same runtime can share one sealed position upload. Other inputs need fresh
+uploads per writer. A fenced Y readback can feed Host regions
 and graph outputs together. See [mixed state publication](HETEROGENEOUS_PLACEMENT.md#fixed-device-append)
 for multiple writers, retry and truncation.
 
 Use `configured_cuda_fixed_pair_appends_across_widths` in the command below
 to compare against `configured_cuda_fixed_pair_replays_flash_width_transition`.
 The append fixture first tests partial acceptance and reset, then runs the
-same width sequence. Check stable K/V addresses and one graph per width.
+same width sequence. It also compares two retained banks sharing positions
+against the independent result for two-row and one-row queries. Check stable
+K/V addresses and one graph per width per bank.
 This choice is limited to the explicit retained route. It does not enable
 decoder-wide in-place updates.
 

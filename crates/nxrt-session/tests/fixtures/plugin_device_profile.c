@@ -38,6 +38,10 @@ static size_t retained_allocations;
 static size_t append_allocations, append_upload_bytes, append_download_bytes;
 // Addresses only. The fixture never dereferences a destination after CopyTensors.
 static uintptr_t last_downloads[2];
+static uintptr_t append_positions[2];
+uintptr_t fixture_append_positions(size_t age) {
+    return age < 2 ? append_positions[age] : 0;
+}
 uintptr_t fixture_readback_address(size_t age) {
     return age < 2 ? last_downloads[age] : 0;
 }
@@ -354,6 +358,8 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
             CHECK(api->GetTensorMutableData(output, &dst[i]));
         }
         const int64_t *positions = src[5];
+        append_positions[1] = append_positions[0];
+        append_positions[0] = (uintptr_t)positions;
         if (!stream || src[0] != dst[0] || src[1] != dst[1])
             return api->CreateStatus(ORT_FAIL, "fixture expected private in-place append");
         // Treat fp16 payloads as tags to detect stale rows.
@@ -369,6 +375,7 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
             ((float *)dst[2])[r] = sum;
         }
         ((struct ResidentStream *)stream)->pending = dst[2];
+        ((struct ResidentStream *)stream)->fail_flush = ((const uint16_t *)src[2])[0] == 98;
         ++staged_compute_calls;
         // Inject failure after writing both provisional rows. Flush still
         // has to drain the queued output before the caller can retry.

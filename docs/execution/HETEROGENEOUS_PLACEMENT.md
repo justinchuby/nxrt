@@ -362,9 +362,13 @@ let outputs = lane.run(RegionInputs::Tensors(&feeds))?;
 Each compiled Device writer must authorize private, in-place updates of
 both buffers. Omit past tensors from the feeds. Each writer checks its own
 positions against its committed length. Supply the same contiguous range to
-each. The lane rejects uncovered writers, shared Device inputs (including a
-single positions port planned for reuse), and unknown or mutable Native
-state. It never duplicates a planned upload or inserts an extra Host bridge.
+each. When writers share one position input, the first uploads and seals it
+once. Later writers borrow that exact read-only Device allocation after its
+fence. Each requires the same runtime, certified position ports, position
+capacity and current row range. Distinct graph inputs keep independent
+uploads even if their values match. The lane rejects other shared Device
+inputs, uncovered writers and unknown or mutable Native state. It never
+duplicates a planned upload or inserts an extra Host bridge.
 
 Only after all regions, fences and output conversions succeed does the
 lane publish a common prefix. A failed step can leave bytes in the private

@@ -78,7 +78,7 @@ mod weights;
 #[doc(hidden)]
 pub use device::{
     AuthoredRecurrentReplace, DeviceReplayTurnOwner, OwnedPreparedDeviceReplayTurn,
-    PreparedDeviceReplay, PreparedDeviceReplayTurn, RecurrentReplaceRole,
+    PreparedDeviceReplay, PreparedDeviceReplayTurn, RecurrentReplaceRole, SharedReplayPositions,
 };
 pub use device::{
     CompletedDeviceDispatch, DeviceDispatchInput, FixedDeviceFeedback, FixedDeviceSequence,

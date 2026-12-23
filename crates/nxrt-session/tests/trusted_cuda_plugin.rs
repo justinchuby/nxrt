@@ -798,7 +798,7 @@ fn check_configured_fixed_pair_replay(
             .into_iter()
             .collect::<HashMap<_, _>>()
     };
-    let mut replay = invocation.prepare_fixed_pair_replay(&extents(2), &pairs, storage)?;
+    let mut replay = invocation.prepare_fixed_pair_replay(&extents(2), &pairs, storage, None)?;
     let mut reference = InferenceSession::from_graph(source)?;
     let f16 = fixed_pair_f16;
     let cache = [1, 2, capacity, 2];
@@ -1047,7 +1047,7 @@ fn check_configured_fixed_pair_replay(
         // with a larger ceiling, metadata admission must reject Q=3 before
         // recording or replaying a graph or exposing output.
         let mut over_reserved =
-            invocation.prepare_fixed_pair_replay(&extents(3), &pairs, storage)?;
+            invocation.prepare_fixed_pair_replay(&extents(3), &pairs, storage, None)?;
         let positions = encode_positions(&[0, 1, 2]);
         let updates = [0; 24];
         let q = [0; 48];
@@ -1113,7 +1113,7 @@ fn check_configured_fixed_pair_replay(
         }
         let invocation = ordinary.prepare_resident_invocation(&dispositions)?;
         let error = invocation
-            .prepare_fixed_pair_replay(&HashMap::new(), &pairs, storage)
+            .prepare_fixed_pair_replay(&HashMap::new(), &pairs, storage, None)
             .err()
             .expect("ordinary compilation must not authorize the private fixed pair");
         assert!(
@@ -1122,6 +1122,46 @@ fn check_configured_fixed_pair_replay(
                 .contains("does not authorize fixed-pair replay"),
             "{error}"
         );
+    }
+    if provisional {
+        use nxrt_ep_api::abi::{PreparedDeviceReplayTurn, SharedReplayPositions};
+
+        // Two independent banks on one compiled runtime. The second writer
+        // borrows only the sealed positions, including after partial acceptance.
+        let slot = in_slot("position_ids");
+        let y = out_slot("y");
+        let host: Arc<dyn nxrt_ep_api::ExecutionProvider> = cpu.clone();
+        let mut first = invocation.prepare_fixed_pair_replay(&extents(2), &pairs, storage, None)?;
+        let mut second = invocation.prepare_fixed_pair_replay(
+            &extents(2),
+            &pairs,
+            storage,
+            Some(SharedReplayPositions {
+                source: &first,
+                source_input: slot,
+                destination_input: slot,
+            }),
+        )?;
+        for (step, (uk, uv, q, position, expected)) in session_checks.iter().enumerate() {
+            if step == 2 {
+                first.truncate_fixed_prefix(1)?;
+                second.truncate_fixed_prefix(1)?;
+            }
+            let mut feeds = [None; 6];
+            feeds[in_slot("uk")] = Some(uk.as_bytes());
+            feeds[in_slot("uv")] = Some(uv.as_bytes());
+            feeds[in_slot("q")] = Some(q.as_bytes());
+            feeds[slot] = Some(position.as_bytes());
+            let shape = extents(q.shape[2]);
+            let mut uploader = first.begin_turn()?;
+            let mut reader = second.begin_turn()?;
+            let a = uploader.run_in(&feeds, &shape, &host, None)?;
+            feeds[slot] = None;
+            let b = reader.run_in(&feeds, &shape, &host, Some(&uploader))?;
+            assert_eq!(a[y].as_deref(), Some(expected.as_slice()));
+            assert_eq!(b[y].as_deref(), Some(expected.as_slice()));
+            PreparedDeviceReplayTurn::commit_fixed_appends(vec![uploader, reader])?;
+        }
     }
     drop(invocation);
     if provisional {
