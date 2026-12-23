@@ -18,20 +18,56 @@ pub(super) struct MaskedLmRoles {
     pub decoder_biases: &'static [&'static str],
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct MaskedLmGeometry {
+    pub hidden: usize,
+    pub width: usize,
+    pub vocab: usize,
+    pub epsilon: f32,
+    pub transform_bias: bool,
+    pub norm_bias: bool,
+    pub decoder_bias: bool,
+}
+
+impl From<&AbsoluteEncoder> for MaskedLmGeometry {
+    fn from(encoder: &AbsoluteEncoder) -> Self {
+        Self {
+            hidden: encoder.hidden,
+            width: encoder.embedding_width(),
+            vocab: encoder.vocab,
+            epsilon: encoder.epsilon,
+            transform_bias: true,
+            norm_bias: true,
+            decoder_bias: true,
+        }
+    }
+}
+
 impl MaskedLmRoles {
-    pub(super) fn omit(&self, roles: &mut Roles<'_>, encoder: &AbsoluteEncoder) -> Result<()> {
-        let width = encoder.embedding_width();
+    pub(super) fn omit(
+        &self,
+        roles: &mut Roles<'_>,
+        encoder: impl Into<MaskedLmGeometry>,
+    ) -> Result<()> {
+        let encoder = encoder.into();
+        let width = encoder.width;
         omit(
             roles,
             &format!("{}.weight", self.transform),
             &[width, encoder.hidden],
         )?;
-        omit(roles, &format!("{}.bias", self.transform), &[width])?;
+        if encoder.transform_bias {
+            omit(roles, &format!("{}.bias", self.transform), &[width])?;
+        }
         omit(roles, &format!("{}.weight", self.norm), &[width])?;
-        omit(roles, &format!("{}.bias", self.norm), &[width])?;
+        if encoder.norm_bias {
+            omit(roles, &format!("{}.bias", self.norm), &[width])?;
+        }
         omit(roles, self.decoder_weight, &[encoder.vocab, width])?;
-        for &name in self.decoder_biases {
-            omit(roles, name, &[encoder.vocab])?;
+        if encoder.decoder_bias {
+            for &name in self.decoder_biases {
+                omit(roles, name, &[encoder.vocab])?;
+            }
         }
         Ok(())
     }
@@ -40,18 +76,27 @@ impl MaskedLmRoles {
         &self,
         roles: &mut Roles<'_>,
         source: &AdmittedSafeTensors,
-        encoder: &AbsoluteEncoder,
+        encoder: impl Into<MaskedLmGeometry>,
         embedding: &str,
         tied: bool,
         activation: Activation,
     ) -> Result<EncoderHead> {
-        let width = encoder.embedding_width();
+        let encoder = encoder.into();
+        let width = encoder.width;
         let vocab = encoder.vocab;
-        let transform = roles.linear(self.transform, width, encoder.hidden, true)?;
+        let transform = roles.linear(
+            self.transform,
+            width,
+            encoder.hidden,
+            encoder.transform_bias,
+        )?;
         let norm = NormSpec {
             kind: NormalizationKind::Layer,
             weight: roles.take(&format!("{}.weight", self.norm), &[width])?,
-            bias: Some(roles.take(&format!("{}.bias", self.norm), &[width])?),
+            bias: encoder
+                .norm_bias
+                .then(|| roles.take(&format!("{}.bias", self.norm), &[width]))
+                .transpose()?,
             epsilon: encoder.epsilon,
         };
         let weight = if tied {
@@ -68,28 +113,32 @@ impl MaskedLmRoles {
         } else {
             roles.take(self.decoder_weight, &[vocab, width])?
         };
-        let mut bias = None::<String>;
-        for &name in self.decoder_biases {
-            if !roles.source.contains_key(name) {
-                continue;
+        let bias = if encoder.decoder_bias {
+            let mut bias = None::<String>;
+            for &name in self.decoder_biases {
+                if !roles.source.contains_key(name) {
+                    continue;
+                }
+                let key = roles.take(name, &[vocab])?;
+                if let Some(original) = &bias {
+                    ensure!(
+                        source.tensor_bytes(original) == source.tensor_bytes(name),
+                        "masked-language decoder bias aliases {original:?} and {name:?} differ; restore their original identical tensor bytes"
+                    );
+                    roles.bindings.remove(name);
+                } else {
+                    bias = Some(key);
+                }
             }
-            let key = roles.take(name, &[vocab])?;
-            if let Some(original) = &bias {
-                ensure!(
-                    source.tensor_bytes(original) == source.tensor_bytes(name),
-                    "masked-language decoder bias aliases {original:?} and {name:?} differ; restore their original identical tensor bytes"
-                );
-                roles.bindings.remove(name);
-            } else {
-                bias = Some(key);
-            }
-        }
-        let bias = bias.with_context(|| {
-            format!(
-                "missing masked-language decoder bias; restore one original tensor from {:?}",
-                self.decoder_biases
-            )
-        })?;
+            Some(bias.with_context(|| {
+                format!(
+                    "missing masked-language decoder bias; restore one original tensor from {:?}",
+                    self.decoder_biases
+                )
+            })?)
+        } else {
+            None
+        };
         Ok(EncoderHead::MaskedLanguageModel(Box::new(
             MaskedLanguageHead {
                 transform,
@@ -97,7 +146,7 @@ impl MaskedLmRoles {
                 norm,
                 decoder: LinearWeights {
                     weight,
-                    bias: Some(bias),
+                    bias,
                     scale: None,
                 },
                 vocab_size: vocab,

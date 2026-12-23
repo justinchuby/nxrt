@@ -9,6 +9,8 @@ use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 mod albert;
 #[path = "support/masked_lm_native.rs"]
 mod masked_lm;
+#[path = "support/modernbert_native.rs"]
+mod modernbert;
 #[path = "support/sequence_classification_native.rs"]
 mod sequence_classification;
 #[path = "support/t5_native.rs"]

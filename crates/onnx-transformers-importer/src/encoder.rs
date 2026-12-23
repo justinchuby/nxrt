@@ -4,6 +4,7 @@ pub(crate) mod bert;
 mod classification;
 pub(crate) mod distilbert;
 mod masked_lm;
+pub(crate) mod modernbert;
 pub(crate) mod roberta;
 
 use crate::{

@@ -220,11 +220,12 @@ registry reserves all built-in keys from custom registration.
 `import_encoder_checkpoint` exports the encoder trunk from local `AlbertModel`,
 `AlbertForMaskedLM`, `BertModel`,
 `BertForMaskedLM`, `DistilBertModel`, `DistilBertForMaskedLM`, `RobertaModel`,
-`RobertaForMaskedLM`, `XLMRobertaModel`, and `XLMRobertaForMaskedLM` checkpoints,
+`RobertaForMaskedLM`, `XLMRobertaModel`, `XLMRobertaForMaskedLM`,
+`ModernBertModel`, and `ModernBertForMaskedLM` checkpoints,
 without their pooler or language model head. Their opset-29 graphs take
 batch-one Int64 `input_ids` and `attention_mask` (nonzero marks a visible key).
-ALBERT, BERT, and RoBERTa-family graphs additionally take `token_type_ids`; DistilBERT
-has no segment input. Positions use the original table. RoBERTa and XLM-R
+ALBERT, BERT, and RoBERTa-family graphs additionally take `token_type_ids`;
+DistilBERT and ModernBERT have no segment input. RoBERTa and XLM-R
 count non-padding tokens from `pad_token_id + 1` independently of the mask.
 All profiles return Float32 `hidden_states`. As with the decoder importer, an
 original Float32 checkpoint requires an explicit `dtype` or `torch_dtype`
@@ -234,6 +235,11 @@ ALBERT sums and normalizes its original narrow word, position and segment
 embeddings before the learned hidden-width projection. Its encoder reuses
 each original layer group's parameters across the declared logical depths.
 Masking and segment IDs retain the same contract as BERT.
+
+ModernBERT preserves fused Q/K/V and GeGLU weights, with separate rotary bases
+for its global and bidirectional local layers. The local mask includes both
+boundaries at distance `local_attention / 2` and combines with the padding
+mask. Both the legacy periodic schedule and resolved `layer_types` are supported.
 
 `import_masked_lm_checkpoint` selects the logits task for the supported
 `ForMaskedLM` architectures. It takes the same encoder inputs and returns
