@@ -339,6 +339,17 @@ empty. The result list keeps the original indices without rebuilding an
 output permutation per invocation. Each unique Device output is read back
 at most once during publication, including fixed-sequence replay.
 
+The executor and the mixed scheduler publish directly into the requested
+tensor, typed value or externally bound result collection. A synchronous
+Host region with every output bound needs no result list. A lexical body
+uses its parent's submission and publishes tensors through the same writer.
+The plan records the first sequence or map output during preparation.
+Tensor calls and graph capture decline that output before kernel dispatch.
+Use `run_outputs` for containers. An empty map input list has the same
+placement requirements as ordinary inputs. Only a successful invocation
+returns its collected values. Caller-owned storage still follows the
+separate write and rollback contracts.
+
 Once all scoped bindings have ended, a completed, contiguous Host allocation
 can move directly to its output tensor. The allocation must be owned, agree
 with its provider's device and have the exact storage length. The tensor

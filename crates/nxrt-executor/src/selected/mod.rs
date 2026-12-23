@@ -69,7 +69,6 @@ use nxrt_ep_api::{
 use smallvec::SmallVec;
 
 type OptionalTensorSpecs = Vec<Option<(DataType, Vec<usize>)>>;
-type ScopedOutputs = SmallVec<[Option<SessionOutput>; 16]>;
 
 use crate::{FastMap, FastSet, FxBuildHasher};
 #[cfg(test)]
@@ -1010,6 +1009,8 @@ mod ml_maps;
 mod optional_ops;
 mod platform;
 mod prefetch;
+mod publication;
+pub use publication::RegionOutputs;
 mod run;
 pub use run::OutputPositions;
 mod sequence_ops;

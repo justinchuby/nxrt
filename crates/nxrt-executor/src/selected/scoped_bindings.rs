@@ -480,10 +480,7 @@ impl Executor {
         &mut self,
         inputs: &[(&str, crate::HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        self.run_scoped_host_io(inputs, None)?.into_iter().map(|output| match output {
-            Some(SessionOutput::Tensor(tensor)) => Ok(tensor),
-            _ => Err(RuntimeError::UnsupportedModel { reason: "scoped host graph execution requires tensor graph outputs; preserve fixed-width output metadata before claiming it".into() }),
-        }).collect()
+        self.run_inputs(RegionInputs::ScopedHost(inputs))
     }
 
     pub(super) fn run_scoped_host_into(
@@ -499,23 +496,15 @@ impl Executor {
                 ),
             });
         }
-        if self
-            .run_scoped_host_io(inputs, Some(outputs))?
-            .into_iter()
-            .any(|output| output.is_some())
-        {
-            return Err(RuntimeError::Internal(
-                "scoped Host region returned owned outputs while all output ports were bound; compile a region with caller-owned Host outputs".into(),
-            ));
-        }
-        Ok(())
+        self.run_scoped_host_io(inputs, Some(outputs), RegionOutputs::all_bound())
     }
 
-    fn run_scoped_host_io(
+    pub(super) fn run_scoped_host_io(
         &mut self,
         inputs: &[(&str, crate::HostTensorRef<'_>)],
         outputs: Option<&[TensorMut<'_>]>,
-    ) -> Result<ScopedOutputs> {
+        publication: RegionOutputs<'_>,
+    ) -> Result<()> {
         if !self.ep.device_id().is_host_accessible() {
             return Err(scoped_host_graph_error());
         }
@@ -526,7 +515,7 @@ impl Executor {
         }
         scope
             .executor
-            .execute_eager_region(&copied, &scope.bindings, None)
+            .execute_eager_region(&copied, &scope.bindings, None, publication)
     }
 
     /// One synchronous Host-input loan plus caller-owned persistent device I/O.
@@ -601,7 +590,7 @@ impl Executor {
         &mut self,
         inputs: &[(&str, &Tensor)],
         captures: &ChildCaptureScope<'_>,
-    ) -> Result<ScopedOutputs> {
+    ) -> Result<Vec<Tensor>> {
         if captures.source.lifetime != RunBindingLifetime::Scoped {
             return self.run_scoped(inputs, captures.owned, &ExternalBindings::default());
         }

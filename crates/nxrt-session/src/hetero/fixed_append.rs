@@ -179,14 +179,18 @@ impl FixedAppendLane<'_> {
             extents: &extents,
             turn: &mut turn,
         };
-        let mut outputs = crate::DeviceBindingOutputs::with_capacity(self.execution.outputs.len());
-        self.execution.execute_bound_plan(
-            inputs,
-            &extents,
-            &mut DeviceLane::default(),
-            Publication::Bound(&mut self.bindings, &mut outputs),
-            Some(binding),
-        )?;
+        let outputs = RegionOutputs::bound(self.execution.outputs.len(), |outputs| {
+            self.execution.execute_bound_plan(
+                inputs,
+                &extents,
+                &mut DeviceLane::default(),
+                Publication {
+                    bindings: Some(&mut self.bindings),
+                    outputs,
+                },
+                Some(binding),
+            )
+        })?;
         turn.commit()?;
         Ok(outputs)
     }

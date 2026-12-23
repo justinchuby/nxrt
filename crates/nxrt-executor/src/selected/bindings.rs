@@ -1717,38 +1717,43 @@ impl Executor {
     }
 
     pub fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
-        self.run_tensors("run", inputs)
+        self.run_inputs(RegionInputs::Tensors(inputs))
     }
 
     pub fn run_host_inputs(
         &mut self,
         inputs: &[(&str, crate::HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        self.run_tensors("run_host_inputs", inputs)
+        self.run_inputs(RegionInputs::Host(inputs))
     }
 
-    fn run_tensors<I: RunInput>(
+    pub(super) fn run_inputs(&mut self, inputs: RegionInputs<'_>) -> Result<Vec<Tensor>> {
+        RegionOutputs::tensors(self.graph.outputs().len(), inputs.operation(), |outputs| {
+            self.execute_inputs(inputs, outputs)
+        })
+    }
+
+    /// Execute an unbound region directly into the session's output collection.
+    pub fn execute_inputs(
         &mut self,
-        operation: &'static str,
-        inputs: &[(&str, I)],
-    ) -> Result<Vec<Tensor>> {
-        self.execute_eager_region(inputs, &ExternalBindings::default(), None)?
-            .into_iter()
-            .map(|output| match output {
-                Some(SessionOutput::Tensor(tensor)) => Ok(tensor),
-                Some(_) => Err(RuntimeError::SequenceOp {
-                    op: "<graph output>".into(),
-                    reason: format!("{operation} returns only tensors and received a container graph output. Use InferenceSession::run_outputs with owned Tensor inputs to preserve it."),
-                }),
-                None => Err(RuntimeError::Internal(format!(
-                    "{operation} suppressed an unbound graph output. Inspect the output binding plan."
-                ))),
-            })
-            .collect()
+        inputs: RegionInputs<'_>,
+        outputs: RegionOutputs<'_>,
+    ) -> Result<()> {
+        match inputs {
+            RegionInputs::Tensors(values) => {
+                self.execute_eager_region(values, &ExternalBindings::default(), None, outputs)
+            }
+            RegionInputs::Host(values) => {
+                self.execute_eager_region(values, &ExternalBindings::default(), None, outputs)
+            }
+            RegionInputs::ScopedHost(values) => self.run_scoped_host_io(values, None, outputs),
+        }
     }
 
     pub fn run_outputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<SessionOutput>> {
-        self.run_outputs_with_maps(inputs, &[])
+        RegionOutputs::values(self.graph.outputs().len(), |outputs| {
+            self.execute_inputs(RegionInputs::Tensors(inputs), outputs)
+        })
     }
 
     pub fn run_outputs_with_maps(
@@ -1793,16 +1798,9 @@ impl Executor {
             map_inputs: &bound_maps,
             ..Default::default()
         };
-        self.execute_eager_region(inputs, &external, None)?
-            .into_iter()
-            .map(|output| {
-                output.ok_or_else(|| {
-                    RuntimeError::Internal(
-                        "ordinary run unexpectedly suppressed a bound graph output".into(),
-                    )
-                })
-            })
-            .collect()
+        RegionOutputs::values(self.graph.outputs().len(), |outputs| {
+            self.execute_eager_region(inputs, &external, None, outputs)
+        })
     }
 
     pub fn run_with_device_bindings(
@@ -1867,17 +1865,9 @@ impl Executor {
         external: &ExternalBindings<'_>,
         submission: DeviceValidationSubmission,
     ) -> Result<crate::DeviceBindingOutputs> {
-        self.execute_eager_region(inputs, external, Some(submission))?
-            .into_iter()
-            .map(|output| match output {
-                None => Ok(None),
-                Some(SessionOutput::Tensor(tensor)) => Ok(Some(tensor)),
-                Some(SessionOutput::Sequence(_) | SessionOutput::MapSequence(_) | SessionOutput::Map(_)) => Err(RuntimeError::SequenceOp {
-                    op: "<graph output>".to_string(),
-                    reason: "run_with_device_bindings cannot return an unbound Sequence graph output; use run_outputs without tensor device bindings".to_string(),
-                }),
-            })
-            .collect()
+        RegionOutputs::bound(self.graph.outputs().len(), |outputs| {
+            self.execute_eager_region(inputs, external, Some(submission), outputs)
+        })
     }
 
     pub fn arm_block_quantized_moe_traffic(&mut self, request_id: u32) -> Result<usize> {
@@ -1925,16 +1915,16 @@ impl Executor {
             self.reset_device_graph()?;
         }
         let external = self.prepare_external_bindings(bindings)?;
+        let mut outputs = crate::DeviceBindingOutputs::with_capacity(self.graph.outputs().len());
         let result = self.run_scoped_mode(
             inputs,
             &HashMap::new(),
             &external,
-            RunMode::Capture,
-            run::RunBoundary::Region(None),
-            None,
+            run::RunBoundary::Capture,
+            RegionOutputs::device(&mut outputs),
         );
         self.scratch_external_bindings = external.into_scratch();
-        let captured = self.finish_capture_with_bindings(result, bindings);
+        let captured = self.finish_capture_with_bindings(result, outputs, bindings);
         if let Some(token) = self.cap().device_graph_token {
             for binding in bindings {
                 // SAFETY: this exact recording started against these bindings.
@@ -1948,6 +1938,7 @@ impl Executor {
     fn finish_capture_with_bindings(
         &mut self,
         result: Result<ScopedRunResult>,
+        outputs: crate::DeviceBindingOutputs,
         bindings: &[DeviceIoBinding],
     ) -> Result<DeviceGraphCaptureResult> {
         if let Err(error @ RuntimeError::DeviceGraphCleanupFailed { .. }) = result {
@@ -1955,26 +1946,7 @@ impl Executor {
         }
         self.release_workspaces()?;
         match result? {
-            ScopedRunResult::Executed(outputs) => {
-                let mut tensors = Vec::with_capacity(outputs.len());
-                for output in outputs {
-                    match output {
-                        None => tensors.push(None),
-                        Some(SessionOutput::Tensor(tensor)) => tensors.push(Some(tensor)),
-                        Some(
-                            SessionOutput::Sequence(_)
-                            | SessionOutput::MapSequence(_)
-                            | SessionOutput::Map(_),
-                        ) => {
-                            self.reset_device_graph()?;
-                            return Ok(DeviceGraphCaptureResult::NotCapturable(
-                                CaptureDeclineReport::one(CaptureDecline::graph(
-                                    "device graph capture cannot return a Sequence graph output",
-                                )),
-                            ));
-                        }
-                    }
-                }
+            ScopedRunResult::Executed => {
                 let installation = (|| {
                     let token = self.cap().device_graph_token.ok_or_else(|| {
                         RuntimeError::Internal(
@@ -2012,7 +1984,7 @@ impl Executor {
                 self.cap_mut().device_graph_executable = executable;
                 self.cap_mut().provider_artifact_requirement = Some(requirement);
                 self.cap_mut().device_graph_signature = Some(Self::binding_signature(bindings));
-                Ok(DeviceGraphCaptureResult::Captured(tensors))
+                Ok(DeviceGraphCaptureResult::Captured(outputs.into_vec()))
             }
             ScopedRunResult::NotCapturable(reason) => {
                 Ok(DeviceGraphCaptureResult::NotCapturable(reason))
@@ -2122,20 +2094,20 @@ impl Executor {
         let validation_submission =
             self.begin_device_validation_submission_for_bindings(bindings)?;
         let external = self.prepare_external_bindings(bindings)?;
+        let mut outputs = crate::DeviceBindingOutputs::with_capacity(self.graph.outputs().len());
         let result = self.run_scoped_mode::<&Tensor>(
             &[],
             &HashMap::new(),
             &external,
-            RunMode::Replay,
-            run::RunBoundary::Region(Some(validation_submission)),
-            Some(artifact_requirement),
+            run::RunBoundary::Replay(validation_submission, artifact_requirement),
+            RegionOutputs::device(&mut outputs),
         );
         self.scratch_external_bindings = external.into_scratch();
         self.release_workspaces()?;
         match result? {
             // `run_scoped_mode` clears `capture_schedule` when a branch flip
             // retired the graph this step; report that so the caller re-arms.
-            ScopedRunResult::Executed(_) => Ok(self.cap().capture_schedule.is_some()),
+            ScopedRunResult::Executed => Ok(self.cap().capture_schedule.is_some()),
             ScopedRunResult::NotCapturable(reason) => {
                 self.reset_device_graph()?;
                 Err(RuntimeError::Internal(format!(
