@@ -11,9 +11,10 @@ use nxrt_mobius::{
     models::{
         dense::{NormalizationKind, QkvWeights},
         encoder::{
-            ClassifierActivation, DisentangledPosition, EncoderDefinition, EncoderFfn,
-            EncoderLayerDefinition, EncoderNormPlacement, EncoderPooling, EncoderPosEncoding,
-            EncoderPositions, EncoderQkNorm, NormSpec, RelativeProjection,
+            DisentangledPosition, EmbeddingProjectionOrder, EncoderActivation, EncoderDefinition,
+            EncoderEmbeddingProjection, EncoderFfn, EncoderLayerDefinition, EncoderNormPlacement,
+            EncoderPooling, EncoderPosEncoding, EncoderPositions, EncoderQkNorm,
+            FirstLayerConvolution, NormSpec, RelativeProjection,
         },
     },
     nn::Activation,
@@ -51,6 +52,8 @@ struct Config {
     norm_rel_ebd: Option<String>,
     share_att_key: Option<bool>,
     conv_kernel_size: Option<usize>,
+    conv_groups: Option<usize>,
+    conv_act: Option<String>,
     hidden_act: Option<String>,
     pooler_hidden_act: Option<String>,
     pooler_hidden_size: Option<usize>,
@@ -94,6 +97,9 @@ const MLM: MaskedLmRoles = MaskedLmRoles {
 };
 
 struct Geometry {
+    embedding_width: usize,
+    type_vocab: usize,
+    convolution: Option<(usize, usize, EncoderActivation)>,
     c2p: bool,
     p2c: bool,
     max_distance: usize,
@@ -115,7 +121,17 @@ fn activation(name: &str, field: &str) -> Result<Activation> {
     })
 }
 
+fn encoder_activation(name: &str, field: &str) -> Result<EncoderActivation> {
+    if name == "tanh" {
+        Ok(EncoderActivation::Tanh)
+    } else {
+        activation(name, field).map(EncoderActivation::Elementwise)
+    }
+}
+
 fn geometry(c: &Config) -> Result<Geometry> {
+    let embedding_width = c.embedding_size.unwrap_or(c.hidden_size);
+    let type_vocab = c.type_vocab_size.unwrap_or(0);
     for (field, n) in [
         ("hidden_size", c.hidden_size),
         ("intermediate_size", c.intermediate_size),
@@ -123,6 +139,7 @@ fn geometry(c: &Config) -> Result<Geometry> {
         ("num_attention_heads", c.num_attention_heads),
         ("vocab_size", c.vocab_size),
         ("max_position_embeddings", c.max_position_embeddings),
+        ("embedding_size", embedding_width),
     ] {
         ensure!(
             n > 0 && i64::try_from(n).is_ok(),
@@ -134,15 +151,35 @@ fn geometry(c: &Config) -> Result<Geometry> {
     ensure!(
         c.num_hidden_layers <= 512
             && hidden.is_multiple_of(heads)
-            && c.attention_head_size.is_none_or(|n| n == hidden / heads)
-            && c.embedding_size.is_none_or(|n| n == hidden)
-            && c.type_vocab_size.unwrap_or(0) == 0,
-        "DeBERTa requires at most 512 layers, unprojected embeddings, equal head widths summing to hidden_size, and no segment table; restore the original supported geometry"
+            && c.attention_head_size.is_none_or(|n| n == hidden / heads),
+        "DeBERTa requires at most 512 layers and equal head widths summing to hidden_size; restore the original supported geometry"
     );
     ensure!(
-        c.relative_attention == Some(true) && c.conv_kernel_size.unwrap_or(0) == 0,
-        "DeBERTa requires disentangled relative attention without a convolution layer; supply a convolution-free v2/v3 checkpoint"
+        i64::try_from(type_vocab).is_ok(),
+        "DeBERTa type_vocab_size={type_vocab} exceeds ONNX Int64; restore the original segment table"
     );
+    ensure!(
+        c.relative_attention == Some(true),
+        "DeBERTa requires disentangled relative attention; supply an original relative-attention v2/v3 checkpoint"
+    );
+    let kernel = c.conv_kernel_size.unwrap_or(0);
+    let convolution = if kernel == 0 {
+        None
+    } else {
+        let groups = c.conv_groups.unwrap_or(1);
+        ensure!(
+            !kernel.is_multiple_of(2)
+                && i64::try_from(kernel).is_ok()
+                && groups > 0
+                && hidden.is_multiple_of(groups),
+            "DeBERTa conv_kernel_size={kernel} and conv_groups={groups} require an odd Int64 kernel and positive groups dividing hidden_size={hidden}; restore the original convolution geometry"
+        );
+        Some((
+            kernel,
+            groups,
+            encoder_activation(c.conv_act.as_deref().unwrap_or("tanh"), "conv_act")?,
+        ))
+    };
     let mut c2p = false;
     let mut p2c = false;
     let mut admit = |term: &str| {
@@ -190,6 +227,9 @@ fn geometry(c: &Config) -> Result<Geometry> {
         "DeBERTa layer_norm_eps={epsilon} must be finite and positive; restore the original normalization epsilon"
     );
     Ok(Geometry {
+        embedding_width,
+        type_vocab,
+        convolution,
         c2p,
         p2c,
         max_distance,
@@ -210,15 +250,21 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
     let classifier = ClassifierRoles {
         transform: "pooler.dense",
         output: "classifier",
-        activation: match c.pooler_hidden_act.as_deref().unwrap_or("gelu") {
-            "tanh" => ClassifierActivation::Tanh,
-            value => ClassifierActivation::Elementwise(activation(value, "pooler_hidden_act")?),
-        },
+        activation: encoder_activation(
+            c.pooler_hidden_act.as_deref().unwrap_or("gelu"),
+            "pooler_hidden_act",
+        )?,
     };
     ensure!(
         head != CheckpointHead::SequenceClassification
             || c.pooler_hidden_size.is_none_or(|n| n == c.hidden_size),
         "DeBERTa pooler_hidden_size must match hidden_size; restore the original classifier geometry"
+    );
+    ensure!(
+        head != CheckpointHead::MaskedLanguage
+            || c.legacy.unwrap_or(true)
+            || g.embedding_width == c.hidden_size,
+        "non-legacy DeBERTa masked-language projection requires embedding_size equal to hidden_size; restore the original compatible MLM head"
     );
     let dtype = declared_dtype(c.dtype.as_deref(), c.torch_dtype.as_deref())?;
     Ok(Box::new(move |source| {
@@ -248,7 +294,29 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                 epsilon: g.epsilon,
             })
         };
-        let embedding = roles.take(&key(WORDS), &[c.vocab_size, hidden])?;
+        let embedding = roles.take(&key(WORDS), &[c.vocab_size, g.embedding_width])?;
+        let token_types = (g.type_vocab > 0)
+            .then(|| {
+                roles.take(
+                    &key("embeddings.token_type_embeddings.weight"),
+                    &[g.type_vocab, g.embedding_width],
+                )
+            })
+            .transpose()?;
+        let token_embd_proj = (g.embedding_width != hidden)
+            .then(|| -> Result<_> {
+                Ok(EncoderEmbeddingProjection {
+                    input_width: g.embedding_width,
+                    weights: roles.linear(
+                        &key("embeddings.embed_proj"),
+                        hidden,
+                        g.embedding_width,
+                        false,
+                    )?,
+                    order: EmbeddingProjectionOrder::ProjectThenNormalize,
+                })
+            })
+            .transpose()?;
         let embedding_norm = Some(norm(&mut roles, &key("embeddings.LayerNorm"))?);
         let position_embedding = c
             .position_biased_input
@@ -256,7 +324,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
             .then(|| {
                 roles.take(
                     &key("embeddings.position_embeddings.weight"),
-                    &[c.max_position_embeddings, hidden],
+                    &[c.max_position_embeddings, g.embedding_width],
                 )
             })
             .transpose()?;
@@ -273,6 +341,21 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         let relative_norm = g
             .norm_relative
             .then(|| norm(&mut roles, &key("encoder.LayerNorm")))
+            .transpose()?;
+        let first_layer_convolution = g
+            .convolution
+            .map(|(kernel, groups, activation)| -> Result<_> {
+                Ok(FirstLayerConvolution {
+                    weight: roles.take(
+                        &key("encoder.conv.conv.weight"),
+                        &[hidden, hidden / groups, kernel],
+                    )?,
+                    bias: roles.take(&key("encoder.conv.conv.bias"), &[hidden])?,
+                    groups,
+                    activation,
+                    norm: norm(&mut roles, &key("encoder.conv.LayerNorm"))?,
+                })
+            })
             .transpose()?;
         let mut layers = Vec::with_capacity(c.num_hidden_layers);
         for i in 0..c.num_hidden_layers {
@@ -371,7 +454,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                 let mlm = if legacy { &BERT_HEAD } else { &MLM };
                 let geometry = MaskedLmGeometry {
                     hidden,
-                    width: hidden,
+                    width: g.embedding_width,
                     vocab: c.vocab_size,
                     epsilon: g.epsilon,
                     transform_bias: true,
@@ -424,14 +507,15 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                 input_vocab: c.vocab_size,
                 embedding,
                 embedding_scale: 1.,
-                token_embd_proj: None,
-                token_types: None,
+                token_embd_proj,
+                token_types,
                 position_embedding,
                 embedding_norm,
                 mask_embeddings: true,
                 norm_placement: EncoderNormPlacement::PostNorm,
                 per_layer_input: None,
                 layers,
+                first_layer_convolution,
                 final_norm: None,
                 head: task_head,
                 pooling: EncoderPooling::None,

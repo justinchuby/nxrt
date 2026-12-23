@@ -8,7 +8,7 @@ use super::{
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
 use nxrt_mobius::{
-    models::encoder::{ClassifierActivation, EncoderHead, EncoderPositions, TokenScoreHead},
+    models::encoder::{EncoderActivation, EncoderHead, EncoderPositions, TokenScoreHead},
     nn::Activation,
 };
 use serde::{Deserialize, de::IgnoredAny};
@@ -86,7 +86,7 @@ const GENERATOR: MaskedLmRoles = MaskedLmRoles {
 const CLASSIFIER: ClassifierRoles = ClassifierRoles {
     transform: "classifier.dense",
     output: "classifier.out_proj",
-    activation: ClassifierActivation::Elementwise(Activation::GeluErf),
+    activation: EncoderActivation::Elementwise(Activation::GeluErf),
 };
 
 const DISC_TRANSFORM: &str = "discriminator_predictions.dense";

@@ -316,12 +316,15 @@ attention mask: all positions, including padding, participate in the
 two-axis Fourier transform. The graph uses standard `DFT`, then selects
 the real part before the original residual normalization.
 
-The convolution-free DeBERTa-v2/v3 profile supports features, masked-language
+DeBERTa-v2/v3 supports features, masked-language
 logits and sequence, token and span classification. It retains the original
 relative embeddings and uses standard ONNX operations for content-to-position
 and position-to-content attention, including signed logarithmic buckets.
-Its attention mask covers both queries and keys. This profile requires
-unprojected word embeddings, no segment table, and matching per-head widths.
+Its attention mask covers both queries and keys. The optional grouped
+convolution mixes the original masked embeddings into the first layer's
+output. Projected embeddings apply the original bias-free projection before
+normalization; a token-type input is present only when the checkpoint has the
+corresponding table.
 
 XLM-RoBERTa-XL and RoBERTa-PreLayerNorm normalize before attention and
 feed-forward branches and after the last encoder layer. RoBERTa-PreLayerNorm
