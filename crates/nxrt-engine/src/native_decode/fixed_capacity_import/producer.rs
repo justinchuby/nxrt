@@ -93,12 +93,17 @@ fn admit(sources: &[AdmittedWeightSource]) -> Result<AdmittedGgufGroup<'_>, Stri
     Ok(group)
 }
 
+pub(super) struct FixedGraph {
+    pub(super) model: BuiltModel,
+    pub(super) producer_limit: usize,
+}
+
 fn build(
     group: &AdmittedGgufGroup<'_>,
     options: BuildOptions,
     types: crate::KvStoragePlan,
     capacity: usize,
-) -> Result<BuiltModel, String> {
+) -> Result<FixedGraph, String> {
     let options = BuildOptions {
         context_limit: NonZeroUsize::new(capacity),
         ..options
@@ -127,7 +132,10 @@ fn build(
                 .into(),
         );
     }
-    Ok(model)
+    Ok(FixedGraph {
+        model,
+        producer_limit: resolved.fixed_attention_capacity_limit(),
+    })
 }
 
 fn lower(model: &mut BuiltModel, limits: Limits) -> Result<(), String> {
@@ -156,17 +164,17 @@ pub(super) fn produce(
     options: BuildOptions,
     types: crate::KvStoragePlan,
     capacity: NonZeroUsize,
-) -> Result<(BuiltModel, Vec<KeyedWeightFile>), String> {
+) -> Result<(FixedGraph, Vec<KeyedWeightFile>), String> {
     let group = admit(sources)?;
-    let mut model = build(&group, options, types, capacity.get())?;
+    let mut graph = build(&group, options, types, capacity.get())?;
     lower(
-        &mut model,
+        &mut graph.model,
         Limits {
             max_nodes: options.max_nodes,
             max_inline_bytes: options.max_inline_bytes,
         },
     )?;
-    Ok((model, group.keyed_files()))
+    Ok((graph, group.keyed_files()))
 }
 
 #[cfg(test)]
@@ -281,8 +289,8 @@ impl CapacityPair {
         let group = admit(sources)?;
         Ok(Self {
             keyed_files: group.keyed_files(),
-            old: build(&group, options, types, old)?,
-            new: build(&group, options, types, new)?,
+            old: build(&group, options, types, old)?.model,
+            new: build(&group, options, types, new)?.model,
             max_nodes: options.max_nodes,
             max_inline_bytes: options.max_inline_bytes,
         })
