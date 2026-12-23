@@ -1,0 +1,39 @@
+# Starts heavy CI when the `ci:full` label is added to a pull request.
+#
+# On a pull request, heavy jobs run only once it is ready for review and carries
+# `ci:full` (see .github/scripts/heavy_ci.py). Those workflows do not listen for
+# `labeled` themselves: every unrelated label would start a run whose skipped
+# checks replace the earlier results on the pull request, hiding a red check.
+# This workflow re-runs their latest runs instead; their gates read the label
+# from the live pull request, so the re-run picks it up.
+name: CI full label
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  rerun:
+    name: Start heavy CI
+    if: github.event.label.name == 'ci:full' && github.event.pull_request.draft != true
+    # Cancelling an in-progress run takes seconds; the script gives up on each
+    # after 15 minutes.
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Re-run heavy workflows for the head commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: python3 .github/scripts/heavy_ci.py rerun

@@ -46,8 +46,9 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # A pull request keeps only its newest run. Other events keep at most one run
-  # in progress and one pending per ref, instead of one run per commit.
+  # A pull request keeps only its newest run. These jobs are heavy, so other
+  # events keep at most one run in progress and one waiting per ref: main tests
+  # its newest waiting commit rather than every one.
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -55,9 +56,34 @@ permissions:
   contents: read
 
 jobs:
+  gate:
+    name: Heavy CI gate
+    # The jobs below run unless this says `false`; see .github/scripts/heavy_ci.py.
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      heavy: ${{ steps.heavy.outputs.heavy }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Decide whether heavy jobs run
+        id: heavy
+        continue-on-error: true
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/heavy_ci.py gate
+
   miri:
     name: Miri unsafe-crate soundness
-    if: github.event.pull_request.draft != true
+    needs: gate
+    if: needs.gate.outputs.heavy != 'false'
     # 90min hard bound: ~3x the slowest of the last 12 green runs
     # (25.0min), so it cannot fire on a slow-but-healthy run. Without one a
     # hung job runs to GitHub's 360min default. An unbounded wait presents
