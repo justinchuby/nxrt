@@ -49,6 +49,22 @@ append must consume the corresponding preparation; a stale preparation is not a
 license to mutate a changed owner. Immutable sharing is not a promise that
 later mutation is allocation-free.
 
+For [buffered Native appends](../validation/state-kv/delta.md), the session
+keeps its committed length until publication. An exclusive, unshifted history
+array can stage input in its unused tail when Host funding matches. The
+decoder sees the longer view. Cancellation drops that view and a retry
+overwrites the unpublished slots. The CPU rollback boundary retains physical
+state and conditioning after the continuation check. The session keeps the
+logical prefix. A full checkpoint still owns both.
+
+Before writing the sampled suffix the engine checks exclusivity again.
+A pinned history, immutable import, different funding or insufficient space
+requires a private array. The allocator charges its full capacity, including
+optional growth to the next power of two above the requested length, capped
+by the context for spare slots. A capacity refusal retries at the exact
+length. If sampling outgrows a private prompt, the engine releases it before
+rebuilding from the committed prefix, supplied input and generated tokens.
+
 [`PreparedPublicationDecoder`](../../crates/nxrt-engine/src/publication_decoder.rs)
 retains prepared decoding capability. Decoder snapshots use fallible
 `TokenTextDecoder::try_clone`, admitting independent mutable state before
