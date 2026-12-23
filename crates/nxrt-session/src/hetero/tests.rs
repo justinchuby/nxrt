@@ -8721,6 +8721,157 @@ fn ordinary_governed_session_records_one_complete_device_region() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn ordered_device_region_keeps_the_winning_slot_and_replays() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "ordered-device-slot",
+        "plugin_ordered_regions.c",
+    );
+    let (provider, _, stats) = deferred_region_provider(path, "record");
+    let device = Arc::new(provider.with_mixed_device_placement(0).unwrap());
+    let order = crate::ExecutionProviderOrder::new(accel_slot(0, vec![]).provider)
+        .then(accel_slot(1, vec![]).provider)
+        .then(device.clone());
+    let (graph, writer) = deferred_device_graph();
+    let mut session = crate::InferenceSession::from_graph_with_providers(
+        graph,
+        weights(),
+        Path::new("."),
+        order,
+        Some(cpu_slot(3).provider),
+    )
+    .unwrap();
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(plan.node_placement[&writer], EpId(2));
+    assert_eq!(plan.partitions.len(), 1);
+    assert_eq!(
+        plan.partitions[0].execution,
+        PartitionExecution::CompiledDevice
+    );
+    assert_eq!(
+        plan.partitions[0].device,
+        DeviceId::new(DeviceType::Custom(42), 7)
+    );
+    assert!(plan.transfers.is_empty());
+    assert!(session.execution_provider_fallback_report().is_none());
+    device.resident_program_source(&session).unwrap();
+    let mut lane = session.execution_lane();
+    lane.enable_fixed_sequence_capture().unwrap();
+    for value in [3., 8.] {
+        let x = Tensor::from_f32(&[1], &[value]).unwrap();
+        assert_eq!(
+            lane.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [value + 1.]
+        );
+        assert_eq!(lane.captured_device_sequence_count(), 1);
+    }
+    assert_eq!(stats()[3], 1);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordered_device_region_only_advances_on_decline() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "ordered-device-errors",
+        "plugin_ordered_regions.c",
+    );
+    let (provider, _, stats) = deferred_region_provider(path, "fail-compile");
+    let device = Arc::new(provider.with_mixed_device_placement(0).unwrap());
+    let build = |graph| {
+        let order = crate::ExecutionProviderOrder::new(accel_slot(0, vec![]).provider)
+            .then(device.clone())
+            .then(cpu_slot(2).provider);
+        crate::InferenceSession::from_graph_with_providers(
+            graph,
+            weights(),
+            Path::new("."),
+            order,
+            None,
+        )
+    };
+    let mut session = build(build_chain(&["Relu"])).unwrap();
+    let x = Tensor::from_f32(&[4], &[-1., 0., 1., 2.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [0., 0., 1., 2.]
+    );
+    let error = build(build_chain(&["Relu"; 5]))
+        .err()
+        .expect("capability failure");
+    assert!(
+        error
+            .to_string()
+            .contains("fixture received the wrong graph node count"),
+        "{error}"
+    );
+    assert_eq!(stats(), [0; 4]);
+    let error = build(deferred_device_graph().0)
+        .err()
+        .expect("compile failure");
+    assert!(
+        error
+            .to_string()
+            .contains("injected Deferred Compile failure"),
+        "{error}"
+    );
+    assert_eq!(stats(), [0, 0, 0, 1]);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn assigned_device_region_owns_slot_zero_and_cannot_advance() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "assigned-device-slot",
+        "plugin_ordered_regions.c",
+    );
+    let (provider, _, stats) = deferred_region_provider(path, "ordered");
+    let device = Arc::new(provider.with_mixed_device_placement(0).unwrap());
+    let build = |graph: Graph| {
+        let slots = [
+            ProviderPlacement {
+                ep: EpId(0),
+                provider: device.clone(),
+            },
+            cpu_slot(1),
+        ];
+        let placement = graph.nodes().keys().map(|id| (id, EpId(0))).collect();
+        let plan = plan_assigned(graph.clone(), false, &slots, placement).unwrap();
+        let order =
+            crate::ExecutionProviderOrder::new(device.clone()).then(slots[1].provider.clone());
+        crate::session_build::build_ordered(
+            graph,
+            weights(),
+            order,
+            None,
+            None,
+            Default::default(),
+            Default::default(),
+            false,
+            &Default::default(),
+            None,
+            None,
+            Some(plan),
+        )
+    };
+    let (graph, writer) = deferred_device_graph();
+    let crate::session_plan::SessionPlan::Mixed { execution, .. } = build(graph).unwrap() else {
+        panic!("assigned slot must use the region plan");
+    };
+    assert_eq!(execution.plan.node_placement[&writer], EpId(0));
+    assert_eq!(
+        execution.plan.partitions[0].execution,
+        PartitionExecution::CompiledDevice
+    );
+    assert!(matches!(
+        build(build_chain(&["Relu"])),
+        Err(SessionError::Optimize(
+            nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+        ))
+    ));
+    assert_eq!(stats()[3], 1);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn ordinary_governed_compile_failure_never_retries_or_falls_back() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "ordinary-failure",
@@ -8741,6 +8892,44 @@ fn ordinary_governed_compile_failure_never_retries_or_falls_back() {
     );
     assert_eq!(stats(), [0, 0, 0, 1]);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordinary_governed_distinct_fallback_authorizes_only_a_complete_program() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "distinct-device-host",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, stats) = deferred_region_provider(path, "ordered");
+    let host = CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap();
+    let provider =
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), Arc::new(host)).unwrap();
+    let device = Arc::new(provider.with_mixed_device_placement(0).unwrap());
+    let build = |graph| {
+        crate::InferenceSession::from_graph_with_providers(
+            graph,
+            weights(),
+            Path::new("."),
+            crate::ExecutionProviderOrder::new(device.clone()),
+            Some(cpu_slot(1).provider),
+        )
+    };
+    let (mut graph, _) = deferred_device_graph();
+    let session = build(graph.clone()).unwrap();
+    assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 1);
+    device.resident_program_source(&session).unwrap();
+    let middle = graph.outputs()[0];
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([1]));
+    graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(middle)], vec![z]));
+    graph.set_outputs(vec![z]);
+    assert!(matches!(
+        build(graph),
+        Err(SessionError::Optimize(
+            nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+        ))
+    ));
+    assert_eq!(stats()[3], 1);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

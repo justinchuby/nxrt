@@ -155,7 +155,7 @@ pub(super) fn emit(
         ""
     };
     let (tile, guaranteed) = projection_tile(rows);
-    // Preserve the cached shader source for single-row decode.
+    // A single-row dispatch needs no shared-prefix predicate.
     let live = if rows == 1 {
         format!("first + r < {rows}u")
     } else {
@@ -172,6 +172,9 @@ pub(super) fn emit(
         String::new()
     };
     let multiply = rounded_product(elem);
+    // Decode four adjacent weights once, then stream one packed activation
+    // vector per live row. Keep each accumulator in depth order, including
+    // both rounding points of the original low-precision Mul and Add.
     let src = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -188,23 +191,20 @@ MAIN_FUNCTION($0) {{
     uint word_bits = w[col * {words}u + j];
     uint group = (col * {words}u + j) / {group_words}u;
     float scale = float(scales[group]), offset = float(offsets[group]);
-    // Packed vectors require only scalar alignment. Each complete word
-    // consumes 4, 8 or 16 contiguous activations per live row.
-    {elem}4 block[{tile}][{per_word} / 4];
-    for (uint r = 0; r < {tile}u; ++r) {{
-      if ({live}) {{
-        uint start = ((first+r)*{k}u + j*{per_word}u) / 4u;
-        for (uint v = 0; v < {per_word}u / 4u; ++v)
-          block[r][v] = as_type<{elem}4>(ushort4(x[start+v]));
+    for (uint v = 0; v < {per_word}u / 4u; ++v) {{
+      float4 weights;
+      for (uint d = 0; d < 4u; ++d) {{
+        float code = float((word_bits >> ((4u*v+d) * {bits}u)) & {mask}u);
+        {multiply}
+        weights[d] = float({elem}(float(scaled) + offset));
       }}
-    }}
-    for (uint d = 0; d < {per_word}u; ++d) {{
-      float code = float((word_bits >> (d * {bits}u)) & {mask}u);
-      {multiply}
-      float weight = float({elem}(float(scaled) + offset));
       for (uint r = 0; r < {tile}u; ++r) {{
-        if ({live})
-          acc[r] = fma(float(block[r][d/4u][d%4u]), weight, acc[r]);
+        if ({live}) {{
+          uint start = ((first+r)*{k}u + j*{per_word}u) / 4u;
+          float4 block = float4(as_type<{elem}4>(ushort4(x[start+v])));
+          for (uint d = 0; d < 4u; ++d)
+            acc[r] = fma(block[d], weights[d], acc[r]);
+        }}
       }}
     }}
   }}
@@ -234,11 +234,11 @@ MAIN_FUNCTION($0) {{
     Ok(result[0].clone())
 }
 
-// Keep the four-row kernel's dispatch count but minimize per-lane storage
-// (e.g. 3+2 instead of 4+1). The last group is the shortest, so its live
-// prefix can load and accumulate unconditionally in every group.
+// Five accumulators let short blocks share a single weight traversal.
+// Balance larger blocks so the shortest group defines a common live prefix
+// (e.g. two groups of three instead of five rows followed by one).
 fn projection_tile(rows: usize) -> (usize, usize) {
-    let groups = rows.div_ceil(4);
+    let groups = rows.div_ceil(5);
     let tile = rows.div_ceil(groups);
     (tile, rows - (groups - 1) * tile)
 }
@@ -622,14 +622,14 @@ mod tests {
     }
 
     #[test]
-    fn projection_tiles_preserve_dispatch_count_and_live_prefix() {
-        assert_eq!(projection_tile(5), (3, 2));
+    fn projection_tiles_reuse_one_weight_traversal_for_short_blocks() {
+        assert_eq!(projection_tile(5), (5, 5));
         assert_eq!(projection_tile(6), (3, 3));
         for rows in 1usize..=128 {
             let (tile, guaranteed) = projection_tile(rows);
-            assert!((1..=4).contains(&tile));
+            assert!((1..=5).contains(&tile));
             assert!((1..=tile).contains(&guaranteed));
-            assert_eq!(rows.div_ceil(tile), rows.div_ceil(4));
+            assert_eq!(rows.div_ceil(tile), rows.div_ceil(5));
             assert_eq!((rows.div_ceil(tile) - 1) * tile + guaranteed, rows);
         }
     }
@@ -650,7 +650,7 @@ mod tests {
     fn one_shader_consumes_packed_words_for_decode_and_prefill() -> anyhow::Result<()> {
         for dtype in [DataType::Float16, DataType::BFloat16] {
             for bits in [2, 4, 8] {
-                for (rows, cols) in [(1, 5), (3, 7), (7, 5), (33, 37)] {
+                for (rows, cols) in [(1, 5), (3, 7), (5, 9), (7, 5), (33, 37)] {
                     crate::drift::tests::assert_single_shader(&projection(
                         dtype, rows, cols, bits,
                     ))?;
@@ -785,6 +785,7 @@ mod tests {
                     (5, 7, 61.),
                     (6, 5, 61.),
                     (7, 5, 61.),
+                    (9, 5, 61.),
                     (33, 37, 64.),
                     (9, 17, 61.),
                 ] {
