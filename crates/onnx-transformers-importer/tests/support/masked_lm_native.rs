@@ -12,15 +12,28 @@ use std::{path::Path, sync::Arc};
 #[derive(Clone, Copy)]
 pub(super) enum Family {
     Bert,
+    MegatronBert,
     DistilBert,
     Roberta,
     XlmRoberta,
     XlmRobertaXl,
     RobertaPreLayerNorm,
     Camembert,
+    Data2VecText,
 }
 
 impl Family {
+    fn has_embedding_norm(self) -> bool {
+        !matches!(self, Self::XlmRobertaXl | Self::MegatronBert)
+    }
+
+    fn pre_residual_norm(self) -> bool {
+        matches!(
+            self,
+            Self::XlmRobertaXl | Self::RobertaPreLayerNorm | Self::MegatronBert
+        )
+    }
+
     pub(super) fn fixture(self) -> Weights {
         let mut weights = weights();
         if matches!(
@@ -33,7 +46,7 @@ impl Family {
             segments.shape[0] = 1;
             segments.values.truncate(HIDDEN);
         }
-        if matches!(self, Self::XlmRobertaXl) {
+        if !self.has_embedding_norm() {
             for suffix in ["weight", "bias"] {
                 let value = weights
                     .remove(&format!("embeddings.LayerNorm.{suffix}"))
@@ -77,6 +90,7 @@ impl Family {
                 | Self::XlmRobertaXl
                 | Self::Camembert
                 | Self::RobertaPreLayerNorm
+                | Self::Data2VecText
         )
     }
 
@@ -109,8 +123,8 @@ impl Family {
             if distil { 1e-12 } else { EPSILON },
             (
                 self.encoder_activation(),
-                matches!(self, Self::XlmRobertaXl | Self::RobertaPreLayerNorm),
-                !matches!(self, Self::XlmRobertaXl),
+                self.pre_residual_norm(),
+                self.has_embedding_norm(),
             ),
         )
     }
@@ -119,6 +133,12 @@ impl Family {
         let mut cfg = config(true);
         match self {
             Self::Bert => {}
+            Self::MegatronBert => {
+                cfg["model_type"] = json!("megatron-bert");
+                cfg["architectures"] = json!(["MegatronBertForMaskedLM"]);
+                cfg["position_embedding_type"] = json!("absolute");
+                cfg["tokenizer_type"] = json!("BertWordPieceCase");
+            }
             Self::DistilBert => {
                 cfg = json!({
                     "model_type":"distilbert","architectures":["DistilBertForMaskedLM"],
@@ -131,7 +151,8 @@ impl Family {
             | Self::XlmRoberta
             | Self::XlmRobertaXl
             | Self::Camembert
-            | Self::RobertaPreLayerNorm => {
+            | Self::RobertaPreLayerNorm
+            | Self::Data2VecText => {
                 let (model, class) = match self {
                     Self::Roberta => ("roberta", "RobertaForMaskedLM"),
                     Self::XlmRoberta => ("xlm-roberta", "XLMRobertaForMaskedLM"),
@@ -140,6 +161,7 @@ impl Family {
                         ("roberta-prelayernorm", "RobertaPreLayerNormForMaskedLM")
                     }
                     Self::Camembert => ("camembert", "CamembertForMaskedLM"),
+                    Self::Data2VecText => ("data2vec-text", "Data2VecTextForMaskedLM"),
                     _ => unreachable!(),
                 };
                 cfg["model_type"] = json!(model);
@@ -160,6 +182,9 @@ impl Family {
                     cfg["position_embedding_type"] = json!("absolute");
                     cfg["hidden_act"] = json!("gelu");
                 }
+                if matches!(self, Self::Data2VecText) {
+                    cfg["mask_token_id"] = json!(4);
+                }
             }
         }
         cfg["tie_word_embeddings"] = json!(tied);
@@ -169,8 +194,15 @@ impl Family {
     pub(super) fn key(self, key: &str) -> Option<String> {
         match self {
             Self::Bert => Some(format!("bert.{key}")),
+            Self::MegatronBert => Some(format!(
+                "bert.{}",
+                key.replace(".attention.output.LayerNorm.", ".attention.ln.")
+                    .replace(".output.LayerNorm.", ".ln.")
+                    .replace("encoder.LayerNorm.", "encoder.ln.")
+            )),
             Self::DistilBert => distilbert_weight_key(key).map(|name| format!("distilbert.{name}")),
             Self::Roberta | Self::XlmRoberta | Self::Camembert => Some(format!("roberta.{key}")),
+            Self::Data2VecText => Some(format!("data2vec_text.{key}")),
             Self::XlmRobertaXl => Some(format!(
                 "roberta.{}",
                 key.replace(
@@ -197,7 +229,7 @@ impl Family {
         &'static [&'static str],
     ) {
         match self {
-            Self::Bert => (
+            Self::Bert | Self::MegatronBert => (
                 "cls.predictions.transform.dense",
                 "cls.predictions.transform.LayerNorm",
                 "cls.predictions.decoder.weight",
@@ -213,7 +245,8 @@ impl Family {
             | Self::XlmRoberta
             | Self::XlmRobertaXl
             | Self::Camembert
-            | Self::RobertaPreLayerNorm => (
+            | Self::RobertaPreLayerNorm
+            | Self::Data2VecText => (
                 "lm_head.dense",
                 "lm_head.layer_norm",
                 "lm_head.decoder.weight",
@@ -279,16 +312,18 @@ impl HeadWeights {
             extras.push((alias, &[VOCAB], &self.logits_bias));
         }
         let positions: Vec<_> = (0..POSITIONS as i64).collect();
+        let legacy_positions = match family {
+            Family::RobertaPreLayerNorm => Some("roberta_prelayernorm.embeddings.position_ids"),
+            Family::MegatronBert => Some("bert.embeddings.position_ids"),
+            _ => None,
+        };
         write_mapped_checkpoint_with_positions(
             root,
             weights,
             &family.config(tied),
             |key| family.key(key),
             &extras,
-            matches!(family, Family::RobertaPreLayerNorm).then_some((
-                "roberta_prelayernorm.embeddings.position_ids",
-                positions.as_slice(),
-            )),
+            legacy_positions.map(|name| (name, positions.as_slice())),
         );
     }
 
@@ -330,17 +365,23 @@ impl HeadWeights {
 fn masked_lm_exports_logits_with_original_tied_or_independent_decoders() {
     let head = HeadWeights::new();
     let ids = [2, 1, 3];
-    let mask = [1, 0, 1];
     let pad_positions = [2, 1, 3];
     for (family, tied, explicit_tied) in [
         (Family::Bert, true, true),
+        (Family::MegatronBert, true, false),
         (Family::DistilBert, true, false),
         (Family::Roberta, false, false),
         (Family::XlmRoberta, true, false),
         (Family::XlmRobertaXl, true, false),
         (Family::RobertaPreLayerNorm, true, false),
         (Family::Camembert, true, false),
+        (Family::Data2VecText, true, false),
     ] {
+        let mask = if matches!(family, Family::Data2VecText) {
+            [0, 1, 1]
+        } else {
+            [1, 0, 1]
+        };
         let weights = family.fixture();
         let types = family.segment_ids();
         let root = tempfile::tempdir().unwrap();
@@ -375,7 +416,7 @@ fn masked_lm_exports_logits_with_original_tied_or_independent_decoders() {
                     &weights["embeddings.word_embeddings.weight"].values,
                     tied,
                     eps,
-                    if matches!(family, Family::Bert) {
+                    if matches!(family, Family::Bert | Family::MegatronBert) {
                         tanh_gelu
                     } else {
                         gelu_exact

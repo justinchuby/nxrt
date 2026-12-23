@@ -516,6 +516,12 @@ static ENCODERS: &[EncoderProfile] = &[
         token_type_ids: true,
     },
     EncoderProfile {
+        model_type: "megatron-bert",
+        prepare: bert::prepare_megatron,
+        attention_mask: true,
+        token_type_ids: true,
+    },
+    EncoderProfile {
         model_type: "distilbert",
         prepare: distilbert::prepare,
         attention_mask: true,
@@ -530,6 +536,12 @@ static ENCODERS: &[EncoderProfile] = &[
     EncoderProfile {
         model_type: "roberta",
         prepare: roberta::prepare,
+        attention_mask: true,
+        token_type_ids: true,
+    },
+    EncoderProfile {
+        model_type: "data2vec-text",
+        prepare: roberta::prepare_data2vec_text,
         attention_mask: true,
         token_type_ids: true,
     },
