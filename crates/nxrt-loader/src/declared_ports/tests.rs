@@ -219,3 +219,197 @@ fn declaration_paths_keep_typed_io_errors_and_explain_empty_models() {
         Err(LoaderError::GraphBuild(_))
     ));
 }
+
+// A source-format test. The loader does not decide execution support.
+mod opaque {
+    use super::*;
+    use crate::{Model, encode_model, load_model_ir_bytes};
+
+    const DOMAIN: &str = "pkg.nxrt.state";
+
+    fn ty(domain: &str, name: &str) -> onnx::TypeProto {
+        onnx::TypeProto {
+            value: Some(type_proto::Value::OpaqueType(type_proto::Opaque {
+                domain: domain.into(),
+                name: name.into(),
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn fixture() -> onnx::ModelProto {
+        let cache = |name| port(name, Some(ty(DOMAIN, "KVCache")));
+        let row = |name| {
+            port(
+                name,
+                Some(onnx::TypeProto {
+                    value: Some(type_proto::Value::TensorType(type_proto::Tensor {
+                        elem_type: 1,
+                        shape: Some(onnx::TensorShapeProto {
+                            dim: (0..4)
+                                .map(|_| onnx::tensor_shape_proto::Dimension {
+                                    value: Some(
+                                        onnx::tensor_shape_proto::dimension::Value::DimValue(1),
+                                    ),
+                                    ..Default::default()
+                                })
+                                .collect(),
+                        }),
+                    })),
+                    ..Default::default()
+                }),
+            )
+        };
+        let node = |op: &str, inputs: &[&str], output: &str| onnx::NodeProto {
+            domain: DOMAIN.into(),
+            op_type: op.into(),
+            input: inputs.iter().map(|s| s.to_string()).collect(),
+            output: vec![output.into()],
+            ..Default::default()
+        };
+        onnx::ModelProto {
+            ir_version: 14,
+            opset_import: [("", 29), (DOMAIN, 2)]
+                .map(|(domain, version)| onnx::OperatorSetIdProto {
+                    domain: domain.into(),
+                    version,
+                })
+                .to_vec(),
+            graph: Some(onnx::GraphProto {
+                name: "state_edges".into(),
+                input: vec![row("k"), cache("previous"), row("v"), row("q")],
+                node: vec![
+                    node("KVAppend", &["previous", "k", "v"], "middle"),
+                    node("KVAttention", &["q", "middle"], "first"),
+                    node("KVAppend", &["middle", "k", "v"], "next"),
+                    node("KVAttention", &["q", "middle"], "second"),
+                ],
+                value_info: vec![cache("middle")],
+                output: vec![row("second"), cache("next"), row("first")],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn qualified_ports_and_shared_intermediate_survive_region_export_without_a_manifest() {
+        let mut bytes = fixture().encode_to_vec();
+        for _ in 0..2 {
+            let declarations = declared_graph_ports(&bytes, &Default::default()).unwrap();
+            for port in [&declarations.inputs[1], &declarations.outputs[1]] {
+                let opaque = port.declared_type.as_ref().unwrap().opaque_type().unwrap();
+                assert_eq!((&*opaque.domain, &*opaque.name), (DOMAIN, "KVCache"));
+                assert!(!port.has_initializer);
+            }
+            let graph = load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+            assert!(graph.model_metadata_props.is_empty());
+            assert_eq!(graph.ir_version, Some(14));
+            assert_eq!(graph.opset_import(DOMAIN), Some(2));
+            let previous = graph.inputs()[1];
+            let next = graph.outputs()[1];
+            let append = graph.value(next).producer().unwrap();
+            let middle = graph.node(append).inputs()[0].unwrap();
+            assert_eq!(graph.consumers(middle).len(), 3);
+            for (id, name) in [(previous, "previous"), (middle, "middle"), (next, "next")] {
+                let v = graph.value(id);
+                assert_eq!(v.name.as_deref(), Some(name));
+                assert_eq!(v.declared_type, Some(ty(DOMAIN, "KVCache")));
+                assert!(v.tensor_dtype().is_none() && v.tensor_shape().is_none());
+            }
+            for (i, name) in [(0, "second"), (2, "first")] {
+                let output = graph.value(graph.outputs()[i]);
+                assert_eq!(output.name.as_deref(), Some(name));
+                assert_eq!(
+                    graph.node(output.producer().unwrap()).inputs()[1],
+                    Some(middle)
+                );
+            }
+            let region = graph
+                .isolate_region(
+                    &graph.topological_order().unwrap(),
+                    graph.inputs(),
+                    graph.outputs(),
+                )
+                .unwrap();
+            bytes = encode_model(&Model::new(&region)).unwrap();
+        }
+    }
+
+    #[test]
+    fn missing_hints_cannot_erase_tensor_evidence() {
+        let mut model = fixture();
+        let graph = model.graph.as_mut().unwrap();
+        graph.value_info.push(port("next", None));
+        graph.value_info.push(port("next", Some(tensor(None))));
+        let err = load_model_ir_bytes(&model.encode_to_vec(), &Default::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("next") && err.contains("KVCache"), "{err}");
+
+        let mut model = fixture();
+        let graph = model.graph.as_mut().unwrap();
+        graph.value_info.push(port("first", None));
+        let loaded = load_model_ir_bytes(&model.encode_to_vec(), &Default::default()).unwrap();
+        let first = loaded.value(loaded.outputs()[2]);
+        assert_eq!(first.tensor_dtype(), Some(nxrt_ir::DataType::Float32));
+        assert_eq!(first.rank(), Some(4));
+    }
+
+    #[test]
+    fn opaque_output_cannot_retype_a_tensor_initializer() {
+        let mut model = fixture();
+        let graph = model.graph.as_mut().unwrap();
+        graph.initializer.push(onnx::TensorProto {
+            name: "seed".into(),
+            data_type: 1,
+            float_data: vec![0.],
+            ..Default::default()
+        });
+        graph.output.push(port("seed", Some(ty(DOMAIN, "KVCache"))));
+        let err = load_model_ir_bytes(&model.encode_to_vec(), &Default::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("seed") && err.contains("KVCache"), "{err}");
+    }
+
+    #[test]
+    fn a_hint_cannot_hide_or_retype_an_opaque_boundary() {
+        for conflict in [ty("other", "KVCache"), ty(DOMAIN, "RNGState"), tensor(None)] {
+            for name in ["previous", "next"] {
+                let mut model = fixture();
+                model
+                    .graph
+                    .as_mut()
+                    .unwrap()
+                    .value_info
+                    .push(port(name, Some(conflict.clone())));
+                let err = load_model_ir_bytes(&model.encode_to_vec(), &Default::default())
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains(name) && err.contains("KVCache") && err.contains("qualified type"),
+                    "{err}"
+                );
+            }
+        }
+        for hint in [
+            None,
+            Some(onnx::TypeProto::default()),
+            Some(ty(DOMAIN, "KVCache")),
+        ] {
+            let mut model = fixture();
+            model
+                .graph
+                .as_mut()
+                .unwrap()
+                .value_info
+                .push(port("next", hint));
+            let graph = load_model_ir_bytes(&model.encode_to_vec(), &Default::default()).unwrap();
+            assert_eq!(
+                graph.value(graph.outputs()[1]).declared_type,
+                Some(ty(DOMAIN, "KVCache"))
+            );
+        }
+    }
+}
