@@ -528,3 +528,27 @@ fn ordinary_session_cannot_bypass_explicit_domain_admission() -> Result<()> {
     assert!(cpu().model_bytes(bytes).build().is_err());
     Ok(())
 }
+
+#[test]
+fn reject_undeclared_state_nodes_and_lossy_session_overrides() -> Result<()> {
+    use nxrt_session::{DecodePrecision, SessionError};
+    let cpu = || InferenceSession::builder().device(DevicePreference::Cpu);
+    let mut malformed = branch_graph(false, StateEncoding::ExperimentalV1)?;
+    malformed.remove_opset_import(nxrt_ir::state::DOMAIN);
+    let result = cpu()
+        .model_graph(malformed, Arc::new(WeightStore::new()))
+        .build();
+    assert!(matches!(
+        result,
+        Err(SessionError::UnsupportedExecutionState { .. })
+    ));
+    let graph = branch_graph(false, StateEncoding::ExperimentalV1)?;
+    let result = cpu()
+        .decode_precision(DecodePrecision::Fp16)
+        .build_state_graph(graph, Arc::new(WeightStore::new()));
+    assert!(matches!(
+        result,
+        Err(SessionError::UnsupportedExecutionState { .. })
+    ));
+    Ok(())
+}

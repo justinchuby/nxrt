@@ -28,6 +28,27 @@ fn rejected(reason: String) -> SessionError {
     SessionError::UnsupportedExecutionState { reason }
 }
 
+/// Check imported requirements and malformed nodes lacking a domain import
+/// before dead code, local function or control-flow rewriting can hide them.
+pub(super) fn require_portable(graph: &Graph) -> Result<()> {
+    let version = graph.opset_import(state::DOMAIN);
+    if version.is_some() || graph.nodes().values().any(|n| n.domain() == state::DOMAIN) {
+        let revision = version.map_or_else(|| "missing".into(), |v| v.to_string());
+        return Err(rejected(format!(
+            "{} opset {revision} requires explicit admission via build_state_graph, or supply portable ONNX",
+            state::DOMAIN
+        )));
+    }
+    for nested in graph
+        .subgraphs()
+        .values()
+        .chain(graph.model_functions.values().map(|f| &f.body))
+    {
+        require_portable(nested)?;
+    }
+    Ok(())
+}
+
 impl SessionBuilder {
     /// Request guarded KV semantics on a portable tensor graph. A structural
     /// miss fails this explicit request. Use ordinary model_graph for unbound
@@ -65,6 +86,13 @@ impl StateSession {
         weights: Arc<WeightStore>,
         plan: KvPlan,
     ) -> Result<Self> {
+        // Refuse the option even on a device where it would currently be a
+        // no-op. Placement must never change a promised lossless KV export.
+        if builder.decode_precision != crate::DecodePrecision::Model {
+            return Err(rejected(
+                "FP32 KV requires model precision, disable decoder precision rewriting".into(),
+            ));
+        }
         let session = builder.model_graph(graph, weights).build()?;
         Ok(Self {
             session,

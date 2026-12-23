@@ -70,6 +70,10 @@ ExperimentalV1                          |
 ## Wire contract
 
 Flat ONNX IR 14 or newer, standard opset 29 and `pkg.nxrt.state` opset 1.
+Guarded execution requires model precision. An explicit FP16 decoder
+rewrite is rejected even where it would currently be a no-op. Ordinary
+sessions reject the domain before optimization, including a node missing
+its opset import and uses in nested graphs or local functions.
 Only internal SSA edges may have `Opaque(pkg.nxrt.state, KVCache)` type.
 All public ports remain tensors. Functions, control flow, unknown operators
 in the experimental domain, additional domains and overloads are outside this

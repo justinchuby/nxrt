@@ -1511,13 +1511,7 @@ impl SessionBuilder {
         } = self.load_model_source(&providers.primary)?;
         // A provider rewrite or dead-code elimination must never silently drop
         // an experimental state requirement before its admission checks.
-        if let Some(version) = graph.opset_import(nxrt_ir::state::DOMAIN) {
-            return Err(SessionError::UnsupportedExecutionState {
-                reason: format!(
-                    "pkg.nxrt.state opset {version} requires explicit admission via build_state_graph, or supply portable ONNX"
-                ),
-            });
-        }
+        state::require_portable(&graph)?;
         executor::prepare_execution(&mut graph)?;
         apply_dimension_overrides(&mut graph, &self.dimension_overrides)?;
         shape_specialization::declare_varying_extents(&mut graph, &self.varying_boundary_extents)?;
