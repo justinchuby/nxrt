@@ -3880,7 +3880,8 @@ impl InferenceSession {
     /// Pre-compile kernels for common shapes to avoid first-inference latency.
     /// Phase-1 minimal: the compiled plan's shapes already key the
     /// cache, so this repopulates it for the plan; `shapes` are validated to
-    /// name real inputs.
+    /// name real inputs. Mixed Host plans also prepare eligible private
+    /// boundaries for reuse within the session's admitted Host budget.
     pub fn warmup(&mut self, shapes: &[WarmupShape]) -> Result<()> {
         validate_warmup_shapes(&self.inputs, shapes)?;
         self.exec.warmup()

@@ -122,9 +122,9 @@ pub use provider::{
     GraphKernelClaims, GraphKernelCompiler, GraphKernelRequest, GraphKernelScope,
     GraphPreparationScope, HostPayloadFunding, HostRegionCompiler, HostRegionSearch,
     HostRootBuildResult, HostToDeviceCopier, HostWorkspaceExecutionProof, NestedGraphPolicy,
-    RawDeviceAllocationSiteStats, SealedDeviceAllocation, SourceRegionClaim, StableInputBacking,
-    StructuralCaptureDecline, SynchronousHostWorkspace, TensorBodyOutputStorage, TensorBodyRequest,
-    WorkspaceAllocation, WorkspaceUpgradeAttempts,
+    RawDeviceAllocationSiteStats, SealedDeviceAllocation, SharedHostAllocator, SourceRegionClaim,
+    StableInputBacking, StructuralCaptureDecline, SynchronousHostWorkspace,
+    TensorBodyOutputStorage, TensorBodyRequest, WorkspaceAllocation, WorkspaceUpgradeAttempts,
 };
 pub use shared_weights::{
     EpArtifactNamespace, SharedEpContextArtifact, SharedEpWeightArtifact, SharedWeightGroup,
