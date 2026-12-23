@@ -1018,7 +1018,7 @@ impl Spec {
     /// Add the recurrent kernel and its state outputs to the enclosing graph.
     /// Dense FP32 bytes can be bound directly in this layout for both the
     /// single-token kernel and the `prefill_simd_sum` multi-token kernel
-    /// (`key_width == 128`, `window == 0`, `!trajectory`), without a spatial
+    /// (`key_width == 128`, `window == 0`), without a spatial
     /// reshape or host copy.
     pub(crate) fn supports_prefill_simd_sum(&self, state: &[usize]) -> bool {
         let &[_, _, key_width, value_width] = state else {
@@ -1071,6 +1071,30 @@ impl Spec {
             5 if self.beta && self.heads.state > 1 => Some(self.heads.state),
             _ => None,
         }
+    }
+
+    /// Keep the required ONNX present slot through validation, but avoid
+    /// allocating and writing another state when only the trajectory is live.
+    pub(crate) fn graph_outputs(
+        mut self,
+        graph: &nxrt_ir::Graph,
+        node: &Node,
+    ) -> (Self, Vec<nxrt_ir::ValueId>) {
+        let mut ids: Vec<_> = node.output_values().collect();
+        if self.trajectory
+            && self.present
+            && let [_, present, trace] = ids.as_slice()
+            && !graph.outputs().contains(present)
+            && graph.uses(*present).is_empty()
+            // The surviving trajectory is checked against the inferred
+            // geometry. Preserve normal validation for inconsistent ports.
+            && let [batch, _, heads, key, value] = graph.value(*trace).shape()
+            && graph.value(*present).shape() == [*batch, *heads, *key, *value]
+        {
+            self.present = false;
+            ids.remove(1);
+        }
+        (self, ids)
     }
 
     pub(crate) fn supports_valid_tokens_fusion(&self) -> bool {
@@ -1883,4 +1907,66 @@ pub(super) fn stage_outputs(
             result
         })
     }
+}
+
+#[test]
+fn trajectory_only_elides_unobserved_final_state() {
+    use nxrt_ir::{Attribute, Graph, NodeId, static_shape};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [q, k, v, y] =
+        [(); 4].map(|()| graph.create_value(DataType::Float32, static_shape([1, 3, 4])));
+    let [past, present, copy] =
+        [(); 3].map(|()| graph.create_value(DataType::Float32, static_shape([1, 1, 4, 4])));
+    let trace = graph.create_value(DataType::Float32, static_shape([1, 3, 1, 4, 4]));
+    graph.set_inputs(vec![q, k, v, past]);
+    let mut node = Node::new(
+        NodeId(0),
+        "LinearAttention",
+        vec![Some(q), Some(k), Some(v), Some(past)],
+        vec![y, present, trace],
+    );
+    for key in ["q_num_heads", "kv_num_heads", "v_num_heads"] {
+        node.attributes.insert(key.into(), Attribute::Int(1));
+    }
+    node.attributes
+        .insert("update_rule".into(), Attribute::String(b"linear".to_vec()));
+    graph.insert_node(node);
+    let check = |graph: &Graph, live: bool| {
+        graph.validate().unwrap();
+        let node = graph.node(NodeId(0));
+        let spec = Spec::parse(node, 29).unwrap();
+        assert!(spec.present && spec.trajectory);
+        let (shader, outputs) = spec.graph_outputs(graph, node);
+        assert_eq!(shader.present, live);
+        assert!(shader.trajectory);
+        assert_eq!(
+            outputs,
+            if live {
+                vec![y, present, trace]
+            } else {
+                vec![y, trace]
+            }
+        );
+    };
+    graph.set_outputs(vec![y, trace]);
+    check(&graph, false);
+    graph
+        .value_mut(present)
+        .set_shape(static_shape([1, 1, 4, 3]));
+    check(&graph, true);
+    graph
+        .value_mut(present)
+        .set_shape(static_shape([1, 1, 4, 4]));
+    graph.set_outputs(vec![y, present, trace]);
+    check(&graph, true);
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Identity",
+        vec![Some(present)],
+        vec![copy],
+    ));
+    graph.set_outputs(vec![y, trace, copy]);
+    check(&graph, true);
 }
