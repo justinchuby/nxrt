@@ -309,8 +309,7 @@ with ordinary feedback needs no registration in the metadata crate.
 An equal tensor shape does not establish semantic interchangeability. Share
 only through explicitly identified workflow cells and compatible component
 bindings. The model graph remains part of the identity of any reusable state.
-Portable exports use ONNX feedback ports. The experimental `pkg.nxrt.state`
-wire profile remains disabled.
+Portable exports use ONNX feedback ports. See [experimental state operators](STATE_OPERATORS.md) for opt-in bounded FP32 KV export and its invocation guards.
 
 ## Final model assembly
 

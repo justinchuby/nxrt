@@ -237,3 +237,149 @@ fn native_reopens_manifest_assembly_with_shared_original_weights() -> anyhow::Re
     );
     Ok(())
 }
+
+fn kv_variant(encoding: nxrt_mobius::state::StateEncoding) -> anyhow::Result<Graph> {
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Limits, Parameter},
+        component::TensorBinding,
+        state::KvSpec,
+    };
+    use std::num::NonZeroUsize;
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 12,
+        max_inline_bytes: 0,
+    });
+    let p = g.symbol("past")?;
+    let cache = g.kv_input(
+        "kv",
+        0,
+        KvSpec {
+            batch: 1.into(),
+            heads: NonZeroUsize::MIN,
+            key_width: NonZeroUsize::MIN,
+            value_width: NonZeroUsize::new(4).unwrap(),
+            capacity: NonZeroUsize::new(8).unwrap(),
+        },
+        p,
+    )?;
+    let q = g.input("q", DataType::Float32, vec![1.into(); 4])?;
+    let k = g.input("k", DataType::Float32, vec![1.into(); 4])?;
+    let v = g.input(
+        "v",
+        DataType::Float32,
+        vec![1.into(), 1.into(), 1.into(), 4.into()],
+    )?;
+    let next = g.ops().kv_append(&cache, &k, &v)?;
+    let y = g.ops().kv_attention(&q, &next, None)?;
+    let bias = g.ops().parameter(&Parameter::new(TensorBinding {
+        name: "bias".into(),
+        storage_dtype: DataType::Float32,
+        storage_shape: vec![4],
+        logical_shape: vec![4],
+        packed_format: None,
+    }))?;
+    let result = g.ops().add(&y, &bias)?;
+    g.output("out", &result)?;
+    g.kv_output(&cache, &next)?;
+    Ok(g.finish_component_with_encoding(encoding)?.into_parts().0)
+}
+
+#[test]
+fn portable_and_explicit_kv_variants_share_one_packaged_weight_range() -> anyhow::Result<()> {
+    use nxrt_mobius::state::StateEncoding;
+    use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+    use onnx_model_package::{ModelPackage, SelectionRequest};
+    let source = tempfile::tempdir()?;
+    let original = source.path().join(WEIGHTS);
+    fs::write(
+        &original,
+        stateless_linear::safetensors_from([("bias", &[4][..], &stateless_linear::BIAS[..])]),
+    )?;
+    let dir = tempfile::tempdir()?;
+    let shared = dir.path().join("shared");
+    fs::create_dir(&shared)?;
+    let locations = [(original.canonicalize()?, WEIGHTS.to_owned())].into();
+    for (file, encoding) in [
+        ("portable.onnx", StateEncoding::Portable),
+        ("state.onnx", StateEncoding::ExperimentalV1),
+    ] {
+        let (graph, owner) = bind_graph_keyed_weights(
+            kv_variant(encoding)?,
+            &[KeyedWeightFile::safetensors(&original)],
+            None,
+            &Default::default(),
+        )?;
+        let model = Model::new(&graph).with_weights(&owner);
+        fs::write(
+            shared.join(file),
+            encode_model_with_external_data(&model, &locations)?,
+        )?;
+    }
+    fs::copy(&original, shared.join(WEIGHTS))?;
+    source.close()?;
+    let variant = |file: &str| serde_json::json!({"variant_directory":"shared","executor_info":{"nxrt":{"model_file":file}}});
+    fs::write(
+        dir.path().join("manifest.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version":"1.0","components":{"model":{"component_name":"model",
+                "variants":{"portable":variant("portable.onnx"),"state":variant("state.onnx")}}}
+        }))?,
+    )?;
+    let package = ModelPackage::open(dir.path())?;
+    let cpu = || InferenceSession::builder().device(DevicePreference::Cpu);
+    let state = package.select("model", &SelectionRequest::named("state"))?;
+    let (explicit, owner) =
+        nxrt_loader::load_model_ir_with_weights(state.model_path, &Default::default())?;
+    let weight = explicit.initializers().values().next().unwrap();
+    let range = owner.external_backing_location(weight).unwrap();
+    assert_eq!(
+        range.0.canonicalize()?,
+        shared.join(WEIGHTS).canonicalize()?
+    );
+    assert_eq!(range.2, 16);
+    let identity = owner.external_mapping_key(weight).unwrap();
+    let mut mappings = nxrt_loader::WeightStore::new();
+    mappings.seed_shared_external_mappings_from(&owner);
+    let mut guarded = cpu().build_state_graph(explicit, owner)?;
+    let portable = package.select("model", &SelectionRequest::default())?;
+    let (graph, owner) =
+        nxrt_loader::load_model_bytes_with_keyed_weights_filtered_and_shared_mappings(
+            &fs::read(&portable.model_path)?,
+            &portable.variant_directory,
+            &[],
+            &|_, _, _, _, _| false,
+            None,
+            &std::sync::Mutex::new(mappings),
+            &Default::default(),
+        )?;
+    assert!(graph.opset_import(nxrt_ir::state::DOMAIN).is_none());
+    let weight = graph.initializers().values().next().unwrap();
+    assert_eq!(owner.external_mapping_key(weight), Some(identity));
+    let mut plain = cpu().model_graph(graph, owner).build()?;
+    drop(package);
+    let pk = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 1])?;
+    let pv = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 4])?;
+    let q = Tensor::zeros(DataType::Float32, vec![1; 4])?;
+    let k = Tensor::from_f32(&[1; 4], &[1.0])?;
+    let v = Tensor::from_f32(&[1, 1, 1, 4], &[2.0; 4])?;
+    let inputs = [
+        ("past_key_values.0.key", &pk),
+        ("past_key_values.0.value", &pv),
+        ("q", &q),
+        ("k", &k),
+        ("v", &v),
+    ];
+    let expected = plain.run(&inputs)?;
+    let actual = guarded.run(&inputs)?;
+    assert_eq!(expected.len(), 3);
+    assert_eq!(actual.len(), 3);
+    assert_eq!(
+        actual[0].to_vec_f32(),
+        stateless_linear::BIAS.map(|b| b + 2.0)
+    );
+    for (a, b) in actual.iter().zip(expected) {
+        assert_eq!(a.shape, b.shape);
+        assert_eq!(a.to_vec_f32(), b.to_vec_f32());
+    }
+    Ok(())
+}

@@ -142,6 +142,17 @@ fn branch_graph(old_reader: bool, encoding: StateEncoding) -> Result<Graph> {
 
 fn check_branches(graph: Graph, old_reader: bool) {
     let mut s = session(graph);
+    let cpu = || InferenceSession::builder().device(DevicePreference::Cpu);
+    let portable = branch_graph(old_reader, StateEncoding::Portable).unwrap();
+    let binding = feedback(&portable);
+    let mut recognized = cpu()
+        .build_kv_graph(portable, Arc::new(WeightStore::new()), binding)
+        .unwrap();
+    let explicit = branch_graph(old_reader, StateEncoding::ExperimentalV1).unwrap();
+    let mut guarded = cpu()
+        .build_state_graph(explicit, Arc::new(WeightStore::new()))
+        .unwrap();
+
     let mut seed = 19;
     for (p, t, u) in [
         (0, 1, 1),
@@ -186,8 +197,13 @@ fn check_branches(graph: Graph, old_reader: bool) {
         if old_reader {
             expected.push(parent.read(&q, true));
         }
-        for _ in 0..2 {
-            let result = s.run(&inputs).unwrap();
+        for result in [
+            s.run(&inputs),
+            recognized.run(&inputs),
+            guarded.run(&inputs),
+            guarded.run(&inputs),
+        ] {
+            let result = result.unwrap();
             assert_eq!(result.len(), expected.len() + 2);
             for (actual, want) in result.iter().zip(&expected) {
                 assert_eq!(actual.shape, [1, Q_HEADS, u, DV]);
@@ -208,5 +224,225 @@ fn append_forks_and_old_readers_match_immutable_reference() -> Result<()> {
     for old in [false, true] {
         check_branches(branch_graph(old, StateEncoding::Portable)?, old);
     }
+    Ok(())
+}
+
+#[test]
+fn explicit_kv_wire_roundtrips_to_standard_onnx_and_retains_branch_versions() -> Result<()> {
+    for old in [false, true] {
+        let graph = branch_graph(old, StateEncoding::ExperimentalV1)?;
+        let names = |g: &Graph| {
+            g.inputs()
+                .iter()
+                .chain(g.outputs())
+                .map(|&id| g.value(id).name.clone())
+                .collect::<Vec<_>>()
+        };
+        let expected = names(&graph);
+        assert_eq!(graph.opset_import("pkg.nxrt.state"), Some(1));
+        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
+        let loaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+        let (portable, plan) = nxrt_ir::state::expand_kv(loaded).unwrap();
+        assert_eq!(plan.operations().len(), 5 + usize::from(old));
+        assert_eq!(names(&portable), expected);
+        assert!(portable.opset_import(nxrt_ir::state::DOMAIN).is_none());
+        assert!(portable.nodes().values().all(|n| n.is_default_domain()));
+        check_branches(portable, old);
+    }
+    Ok(())
+}
+
+#[test]
+fn admission_rejects_bad_versions_ops_types_and_stale_provenance() -> Result<()> {
+    use nxrt_ir::state::{DOMAIN, KvOp, encode_kv, expand_kv};
+    let source = || branch_graph(false, StateEncoding::ExperimentalV1);
+    let fails = |g, expected: &str| {
+        let err = expand_kv(g).expect_err("malformed graph admitted");
+        assert!(err.contains(expected), "{err}");
+    };
+    let mut g = source()?;
+    g.set_opset_import(DOMAIN, 2);
+    fails(g, "opset 1");
+    let mut g = source()?;
+    g.ir_version = Some(13);
+    fails(g, "IR >= 14");
+    let mut g = source()?;
+    let import = |g: &Graph| {
+        g.nodes()
+            .iter()
+            .find_map(|(id, n)| (n.op_type == "KVImport").then(|| (id, n.outputs()[0].unwrap())))
+            .unwrap()
+    };
+    let (_, state) = import(&g);
+    g.value_mut(state).set_declared_type(None);
+    fails(g, "Opaque");
+    let mut g = source()?;
+    let (id, _) = import(&g);
+    g.node_mut(id).set_op_type("Unknown");
+    fails(g, "Unknown");
+    let mut g = source()?;
+    let (id, _) = import(&g);
+    g.node_mut(id)
+        .attributes_mut()
+        .insert("capacity".into(), nxrt_ir::Attribute::Int(0));
+    fails(g, "positive");
+    let mut g = source()?;
+    let query = g.inputs()[2];
+    g.value_mut(query).set_dim(1, 3.into());
+    fails(g, "grouped heads");
+    let mut g = source()?;
+    let key = g.inputs()[0];
+    g.value_mut(key).set_dtype(DataType::Float16);
+    fails(g, "Float32");
+    let mut g = source()?;
+    let (_, state) = import(&g);
+    g.add_output(state);
+    fails(g, "Opaque");
+    let g = branch_graph(false, StateEncoding::Portable)?;
+    let err = encode_kv(
+        g,
+        &[KvOp::Import {
+            pair: [nxrt_ir::ValueId(9999); 2],
+            capacity: 1,
+        }],
+    )
+    .err()
+    .unwrap();
+    assert!(err.contains("input pair"));
+    Ok(())
+}
+
+#[test]
+fn guarded_session_rejects_invalid_bindings_and_retries_from_same_parent() -> Result<()> {
+    let g = branch_graph(true, StateEncoding::ExperimentalV1)?;
+    let mut session = InferenceSession::builder()
+        .device(DevicePreference::Cpu)
+        .build_state_graph(g, Arc::new(WeightStore::new()))
+        .unwrap();
+    assert_eq!(session.plan().operations().len(), 6);
+    let mut seed = 1;
+    let [ka, va] = History::random(1, &mut seed).tensors();
+    let [kb, vb] = History::random(1, &mut seed).tensors();
+    let q = Tensor::zeros(DataType::Float32, vec![1, Q_HEADS, 1, D]).unwrap();
+    let mut run = |p, visible, count| {
+        let [k, v] = History::random(p, &mut 11).tensors();
+        let mask = Tensor::from_raw(DataType::Bool, vec![1, 1, 1, p], &vec![visible; p]).unwrap();
+        let feeds = [
+            ("past_key_values.0.key", &k),
+            ("past_key_values.0.value", &v),
+            ("ka", &ka),
+            ("va", &va),
+            ("kb", &kb),
+            ("vb", &vb),
+            ("q", &q),
+            ("visible", &mask),
+            ("q", &q),
+        ];
+        session
+            .run(&feeds[..count])
+            .map(|v| v[0].to_vec_f32())
+            .map_err(|e| e.to_string())
+    };
+    let before = run(2, 1, 8).unwrap();
+    for (p, visible, count, reason) in [
+        (2, 0, 8, "visible key"),
+        (CAP, 1, 8, "capacity"),
+        (2, 1, 7, "missing binding"),
+        (2, 1, 9, "duplicate"),
+        (0, 1, 8, "nonempty"),
+    ] {
+        let err = run(p, visible, count).unwrap_err();
+        assert!(err.contains(reason), "{err}");
+    }
+    assert_eq!(before, run(2, 1, 8).unwrap());
+    Ok(())
+}
+
+fn feedback(g: &Graph) -> nxrt_ir::state::KvFeedback {
+    nxrt_ir::state::KvFeedback {
+        past: g.inputs()[..2].try_into().unwrap(),
+        present: g.outputs()[g.outputs().len() - 2..].try_into().unwrap(),
+        capacity: NonZeroUsize::new(CAP).unwrap(),
+    }
+}
+
+#[test]
+fn portable_recognition_is_structural_and_never_rewrites_on_miss() -> Result<()> {
+    use nxrt_ir::state::recognize_kv;
+    let mut g = branch_graph(true, StateEncoding::Portable)?;
+    let binding = feedback(&g);
+    g.value_mut(binding.past[0])
+        .set_name(Some("unrelated".into()));
+    let plan = recognize_kv(&g, binding).unwrap();
+    assert_eq!(plan.operations().len(), 6);
+    let mut swapped = binding;
+    swapped.present.swap(0, 1);
+    assert!(recognize_kv(&g, swapped).is_none());
+    let id = g.value(binding.present[0]).producer().unwrap();
+    g.node_mut(id)
+        .attributes_mut()
+        .insert("axis".into(), nxrt_ir::Attribute::Int(1));
+    let bytes = |g: &Graph| nxrt_loader::encode_model(&nxrt_loader::Model::new(g)).unwrap();
+    let original = bytes(&g);
+    assert!(recognize_kv(&g, binding).is_none());
+    assert_eq!(bytes(&g), original);
+    g.node_mut(id)
+        .attributes_mut()
+        .insert("axis".into(), nxrt_ir::Attribute::Int(2));
+    let reader = *g.consumers(binding.present[0]).first().unwrap();
+    g.node_mut(reader)
+        .attributes_mut()
+        .insert("is_causal".into(), nxrt_ir::Attribute::Int(1));
+    assert!(recognize_kv(&g, binding).is_none());
+    Ok(())
+}
+
+#[test]
+fn experimental_import_respects_the_construction_budget() -> Result<()> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 2,
+        max_inline_bytes: 0,
+    });
+    let p = g.symbol("past")?;
+    let cache = g.kv_input("kv", 0, spec(), p)?;
+    let k = g.input("key", DataType::Float32, vec![1.into(); 4])?;
+    let v = g.input("value", DataType::Float32, vec![1.into(); 4])?;
+    let next = g.ops().kv_append(&cache, &k, &v)?;
+    g.kv_output(&cache, &next)?;
+    let err = g
+        .finish_component_with_encoding(StateEncoding::ExperimentalV1)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("max_nodes"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn repeated_signatures_do_not_cache_payloads_or_bypass_length_checks() -> Result<()> {
+    let graph = branch_graph(false, StateEncoding::ExperimentalV1)?;
+    let mut s = InferenceSession::builder()
+        .device(DevicePreference::Cpu)
+        .build_state_graph(graph, Arc::new(WeightStore::new()))
+        .unwrap();
+    let q = Tensor::zeros(DataType::Float32, vec![1, Q_HEADS, 1, D]).unwrap();
+    let mut run = |p, mut seed| {
+        let [pk, pv] = History::random(p, &mut 17).tensors();
+        let [k, v] = History::random(1, &mut seed).tensors();
+        s.run(&[
+            ("past_key_values.0.key", &pk),
+            ("past_key_values.0.value", &pv),
+            ("ka", &k),
+            ("va", &v),
+            ("kb", &k),
+            ("vb", &v),
+            ("q", &q),
+        ])
+        .map(|out| out[3].to_vec_f32())
+        .map_err(|e| e.to_string())
+    };
+    let first = run(1, 42).unwrap();
+    assert_ne!(run(1, 43).unwrap(), first);
+    assert!(run(CAP, 43).unwrap_err().contains("capacity"));
+    assert_eq!(run(1, 42).unwrap(), first);
     Ok(())
 }

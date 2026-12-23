@@ -408,7 +408,7 @@ fn kv_guard_rejects_update_larger_than_bound_or_mismatched_tuple() {
 }
 
 #[test]
-fn ordinary_component_has_no_state_domain_and_experimental_state_refuses_export() {
+fn ordinary_component_has_no_state_domain_and_rng_refuses_experimental_kv_export() {
     let mut plain = builder();
     let x = plain.input("x", DataType::Int64, vec![]).unwrap();
     plain.output("y", &x).unwrap();

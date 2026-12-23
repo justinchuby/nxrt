@@ -27,6 +27,7 @@ use crate::{
     component::ComponentArtifact,
     nn::SlidingWindowMask,
 };
+use nxrt_ir::state::KvOp;
 use nxrt_ir::{Attribute, DataType, Dim, Shape, ValueId};
 use nxrt_metadata::{
     BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin,
@@ -50,11 +51,15 @@ pub enum StateEncoding {
 }
 
 #[derive(Default)]
-pub(crate) struct Declarations(Vec<Declaration>);
+pub(crate) struct Declarations {
+    groups: Vec<Declaration>,
+    // IDs already issued by the typed builder. No graph search or second forward.
+    kv: Vec<KvOp>,
+}
 
 impl Declarations {
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.groups.is_empty()
     }
 }
 
@@ -187,7 +192,13 @@ impl GraphBuilder {
         mut group: DecoderStateGroup,
         ports: [Port; N],
     ) -> Result<Edge<N>> {
-        if group.name.is_empty() || self.states.0.iter().any(|d| d.group.name == group.name) {
+        if group.name.is_empty()
+            || self
+                .states
+                .groups
+                .iter()
+                .any(|d| d.group.name == group.name)
+        {
             return Err(invalid(format!(
                 "group {:?} is empty or already declared; use a distinct component-local state name",
                 group.name
@@ -210,7 +221,7 @@ impl GraphBuilder {
                 if !names.insert(name)
                     || self
                         .states
-                        .0
+                        .groups
                         .iter()
                         .any(|d| d.group.ports.iter().any(|p| p.output == *name))
                 {
@@ -277,8 +288,8 @@ impl GraphBuilder {
         let values = values
             .try_into()
             .map_err(|_| invalid("state port count changed during declaration"))?;
-        let declaration = self.states.0.len();
-        self.states.0.push(Declaration {
+        let declaration = self.states.groups.len();
+        self.states.groups.push(Declaration {
             group,
             inputs,
             outputs: None,
@@ -294,7 +305,7 @@ impl GraphBuilder {
     fn check_edge<const N: usize>(&self, state: &Edge<N>) -> Result<&Declaration> {
         let anchor = self.check(&state.anchor)?;
         self.states
-            .0
+            .groups
             .get(state.declaration)
             .filter(|d| d.inputs.first() == Some(&anchor))
             .ok_or_else(|| {
@@ -316,7 +327,7 @@ impl GraphBuilder {
     fn bind<const N: usize>(&mut self, input: &Edge<N>, next: &Edge<N>) -> Result<()> {
         self.check_write(input)?;
         self.check_edge(next)?;
-        let decl = &self.states.0[input.declaration];
+        let decl = &self.states.groups[input.declaration];
         if !input.is_input || next.is_input || input.anchor != next.anchor {
             return Err(invalid(format!(
                 "incompatible or stale feedback for group {:?}; bind its original input to a successor from the same declaration",
@@ -371,7 +382,7 @@ impl GraphBuilder {
             .iter()
             .map(|v| self.check(v))
             .collect::<Result<_>>()?;
-        self.states.0[input.declaration].outputs = Some(outputs);
+        self.states.groups[input.declaration].outputs = Some(outputs);
         Ok(())
     }
 
@@ -384,15 +395,45 @@ impl GraphBuilder {
         mut self,
         encoding: StateEncoding,
     ) -> Result<ComponentArtifact> {
-        if matches!(encoding, StateEncoding::ExperimentalV1) && !self.states.is_empty() {
-            return Err(MobiusError::UnsupportedStateExport(
-                "pkg.nxrt.state v1 is not enabled; use the portable opset-29 tensor graph and its feedback contract",
-            ));
+        let Declarations {
+            groups: declarations,
+            kv,
+        } = std::mem::take(&mut self.states);
+        let explicit =
+            matches!(encoding, StateEncoding::ExperimentalV1) && !declarations.is_empty();
+        if explicit {
+            // Each import adds one node. Append and projection replace two
+            // Concats, and each read replaces one Attention.
+            self.check_extra_nodes(
+                kv.iter()
+                    .filter(|op| matches!(op, KvOp::Import { .. }))
+                    .count(),
+            )?;
+            let successors: std::collections::HashSet<_> = kv
+                .iter()
+                .filter_map(|op| match op {
+                    KvOp::Append { next, .. } => Some(*next),
+                    _ => None,
+                })
+                .collect();
+            if declarations.iter().any(|d| {
+                d.outputs
+                    .as_deref()
+                    .is_none_or(|out| !matches!(out, [k,v] if successors.contains(&[*k,*v])))
+            }) {
+                return Err(MobiusError::UnsupportedStateExport(
+                    "pkg.nxrt.state v1 requires a bounded kv_input and a kv_append successor for each feedback group; use Portable for other transitions",
+                ));
+            }
         }
-        let declarations = std::mem::take(&mut self.states).0;
         let origin = self.origin();
         let parameters = self.parameter_requirements();
         let graph = self.finish_graph()?;
+        let graph = if explicit {
+            nxrt_ir::state::encode_kv(graph, &kv).map_err(invalid)?
+        } else {
+            graph
+        };
         let groups = declarations
             .into_iter()
             .map(|decl| {
@@ -795,6 +836,13 @@ impl GraphBuilder {
                 port("value", StatePortRole::Value, spec.value_width),
             ],
         )?;
+        if update == KvUpdate::Append {
+            let [k, v] = &edge.values;
+            self.states.kv.push(KvOp::Import {
+                pair: [self.check(k)?, self.check(v)?],
+                capacity: spec.capacity.get(),
+            });
+        }
         Ok(KvCache(KvVersion::Feedback(DeclaredKv {
             edge,
             update,
@@ -869,9 +917,14 @@ impl OpBuilder<'_> {
     pub fn kv_append(&mut self, past: &KvCache, key: &Value, value: &Value) -> Result<KvCache> {
         self.kv_write_check(past, key, value, KvUpdate::Append)?;
         let [pk, pv] = past.operands();
-        let key = append_component(self, pk, key)?;
-        let value = append_component(self, pv, value)?;
-        Ok(past.successor([key, value]))
+        let k = append_component(self, pk, key)?;
+        let v = append_component(self, pv, value)?;
+        self.builder.states.kv.push(KvOp::Append {
+            past: [self.builder.check(pk)?, self.builder.check(pv)?],
+            step: [self.builder.check(key)?, self.builder.check(value)?],
+            next: [self.builder.check(&k)?, self.builder.check(&v)?],
+        });
+        Ok(past.successor([k, v]))
     }
 
     /// Advance through Attention's own past/present ports. Local state keeps
@@ -1056,7 +1109,16 @@ impl OpBuilder<'_> {
         let state = state.declared()?;
         self.builder.check_edge(&state.edge)?;
         let [key, value] = &state.edge.values;
-        self.kv_read(query, key, value, mask)
+        let result = self.kv_read(query, key, value, mask)?;
+        if state.update == KvUpdate::Append {
+            self.builder.states.kv.push(KvOp::Attention {
+                state: [self.builder.check(key)?, self.builder.check(value)?],
+                query: self.builder.check(query)?,
+                mask: mask.map(|v| self.builder.check(v)).transpose()?,
+                output: self.builder.check(&result)?,
+            });
+        }
+        Ok(result)
     }
 
     /// Read only the valid prefix of each fixed buffer. The caller provides

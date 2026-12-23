@@ -1,0 +1,111 @@
+# Experimental functional state operators
+
+**Any Model, Anywhere. Keep the core small. Make capabilities composable. Pay only for what you use.**
+
+A stateful computation describes a transition. For instance, two decoders can
+extend one prefix differently while a third request reads the original. Choosing
+one result, cancelling a request and reclaiming a page are separate decisions.
+The caller retains the old version until it chooses a successful successor.
+A model never obtains a writable pointer, a session identity or a page table.
+
+```text
+                     s0 = KVImport(past K, past V)
+                      |           |              |
+                append A      append B      read old
+                      |           |              |
+                     sA          sB              Y0
+                    /  \        /  \
+                 read export  read export ------> present K,V
+                   |            |
+                   YA           YB
+```
+
+Each edge is immutable. Dropping A cannot change B or the old read. A projection
+can stay internal when its tensors are only needed for decomposition.
+
+## How to opt in
+
+```text
+Mobius typed builder                 External standard ONNX
+   |            |                       | + caller's KvFeedback
+   |            +-- Portable            |   paired Concat + Attention proof
+   |                (default)           |
+ExperimentalV1                          |
+   | validated domain v1                |
+   +--------------------+---------------+
+                        v
+                 KvPlan + tensor graph
+                        |
+                concrete binding checks
+                        |
+            ordinary EP preparation and run
+                        |
+                caller-owned candidates
+```
+
+- `GraphBuilder::finish_component()` emits standard ONNX opset 29.
+  `finish_component_with_encoding(StateEncoding::ExperimentalV1)` records the
+  author's exact operand IDs and validates them against the completed graph.
+  An unsupported state transition fails the explicit request. A stateless
+  component needs no domain import.
+- For an experimental graph use `SessionBuilder::build_state_graph`. For a
+  portable graph use ordinary `model_graph`, or request additional checks with
+  `build_kv_graph` and the exact past and present pairs plus a positive bound.
+  Use `nxrt_ir::state::recognize_kv` to probe without consuming the graph.
+  A miss leaves ordinary execution available. Names never establish identity.
+- `StateSession::run` checks actual bindings before provider execution. One
+  session can service unrelated histories. Passing returned tensors to another
+  session requires compatible model semantics and an explicit caller choice.
+  This path expands once and uses ordinary tensor kernels. It offers no implicit
+  publication, in-place mutation, paged storage or physical sharing guarantee.
+- Tools may call `nxrt_ir::state::expand_kv` directly. Keep the returned plan
+  for guarded execution. A standalone ONNX graph is equivalent on the admitted
+  input domain. Standard Concat alone cannot enforce an application capacity.
+  Plan IDs are local to the source graph and cannot identify optimized nodes.
+
+## Wire contract
+
+Flat ONNX IR 14 or newer, standard opset 29 and `pkg.nxrt.state` opset 1.
+Only internal SSA edges may have `Opaque(pkg.nxrt.state, KVCache)` type.
+All public ports remain tensors. Functions, control flow, unknown operators
+in the experimental domain, additional domains and overloads are outside this
+profile. Every append has one lossless projection. Any number of readers
+may consume a version. Concrete shapes must agree with all declared symbols.
+
+|Operation|Contract|Standard expansion|
+|---|---|---|
+|`KVImport(K0,V0) → S`|Positive INT64 `capacity`. FP32 inputs [B,H,P,D] and [B,H,P,Dv]. P may be zero.|Pair of input edges|
+|`KVAppend(S,K,V) → S'`|FP32 step tensors with T positive rows. Checked P+T ≤ capacity. B,H,D,Dv agree with the parent.|Two past-first Concat operations on axis 2|
+|`KVAttention(Q,S,mask?) → Y`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional contiguous host Boolean [B,1,U,L] with at least one visible key per row. Y [B,Hq,U,Dv].|Attention on complete K,V, default scaling and precision, is_causal=0|
+|`KVExport(S') → K',V'`|Lossless projection of the successor. Public and internal tensor readers retain their SSA values.|Use both Concat results|
+
+Q, step K/V and optional mask are graph inputs in this initial profile. Positive
+batch, head counts, widths and query length are required. Internal projections,
+indexed overwrites, causal offsets, quantized caches, recurrent tuples, windows
+and RNG have their own semantics. Keep using their standard tensor paths.
+See [Mobius modeling](MOBIUS_MODELING.md) for the broader authoring API.
+
+## Reproduce the checks
+
+```sh
+NXRT_ORT_LIB=/nonexistent/nxrt-no-ort cargo test --locked -p nxrt-mobius --lib state::tests
+cargo run --locked -p nxrt-mobius --example state_kv -- target/state-kv
+uv run --no-project --with onnx==1.24.0 python scripts/verify_state_kv.py target/state-kv
+```
+
+The Rust suite checks branches, invalid inputs and retries on Native CPU.
+ONNX checks all three files structurally. NXRT owns custom schema validation.
+The independent Python check runs strict shape inference and the ONNX
+reference evaluator on both standard files, comparing five steps to NumPy.
+K and V must match exactly. Context uses absolute and relative tolerance 2e-5.
+The [CPU and Metal probe](../validation/state-kv/README.md) records placement,
+latency, memory and transfer counters. Repeated unmasked invocations may reuse
+the most recent successful shape, dtype and port-order check. No tensor bytes
+are retained. Mask values are always checked again.
+
+The Engine tests `mobius_assembly_package` and `state_kv_pages` separately
+exercise shared external mappings after source removal and compare the existing
+paged GQA path against a guarded tensor session for one append before, on and
+after a page boundary. The latter deliberately selects equivalent geometry.
+Automatic paged dispatch, rollback across multiple resources and device-resident
+KV handoff are outside this initial tensor execution path.

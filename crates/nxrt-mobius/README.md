@@ -37,9 +37,8 @@ history for kernel width one. Sequential Mamba layers likewise bind convolution
 history and the gated (not gated-delta) LinearAttention matrix together. DSA
 Mamba-2 keeps its separately declared ports under the existing coalesced state
 group. Decision graphs still supply explicit zero Mamba state without publishing
-feedback ports. LSTM H and C are bound together. No stateful
-component can export the experimental
-`pkg.nxrt.state` wire profile yet.
+feedback ports. LSTM H and C are bound together. Standard ONNX 29 remains the default. Bounded FP32 KV components can opt into the
+[experimental state profile](../../docs/architecture/STATE_OPERATORS.md).
 
 Sparse indexer history appends new index keys along the sequence axis. The
 same full key tensor feeds scoring and the declared history output.

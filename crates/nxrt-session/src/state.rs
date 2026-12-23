@@ -1,0 +1,136 @@
+//! Explicit admission and guarded tensor execution of functional state graphs.
+//! The caller owns all histories, including which successful outputs to publish.
+use crate::{InferenceSession, Result, SessionBuilder, SessionError, Tensor};
+use nxrt_ir::{
+    DataType, Graph,
+    state::{self, Binding, KvPlan},
+};
+use nxrt_loader::WeightStore;
+use std::sync::Arc;
+
+/// A plan and its matching private session. Keeping them together prevents
+/// accidentally running the decomposition without the original domain guards.
+pub struct StateSession {
+    session: InferenceSession,
+    plan: KvPlan,
+    // One successful unmasked signature, never data, pointers or a sequence.
+    // A Boolean feed always takes the full check, even at identical shapes.
+    signature: Vec<InputSignature>,
+}
+
+struct InputSignature {
+    name: String,
+    dtype: DataType,
+    shape: Vec<usize>,
+}
+
+fn rejected(reason: String) -> SessionError {
+    SessionError::UnsupportedExecutionState { reason }
+}
+
+impl SessionBuilder {
+    /// Request guarded KV semantics on a portable tensor graph. A structural
+    /// miss fails this explicit request. Use ordinary model_graph for unbound
+    /// tensor execution, which does not require a match or allocate a plan.
+    pub fn build_kv_graph(
+        self,
+        graph: Graph,
+        weights: Arc<WeightStore>,
+        feedback: state::KvFeedback,
+    ) -> Result<StateSession> {
+        let plan = state::recognize_kv(&graph, feedback).ok_or_else(|| {
+            rejected(format!(
+                "cannot prove paired Concat + Attention for {feedback:?}, use ordinary tensor execution"
+            ))
+        })?;
+        StateSession::build(self, graph, weights, plan)
+    }
+
+    /// Admit an explicit pkg.nxrt.state v1 graph, expand it once, then let
+    /// each provider prepare the standard graph using its normal policy.
+    pub fn build_state_graph(
+        self,
+        graph: Graph,
+        weights: Arc<WeightStore>,
+    ) -> Result<StateSession> {
+        let (graph, plan) = state::expand_kv(graph).map_err(rejected)?;
+        StateSession::build(self, graph, weights, plan)
+    }
+}
+
+impl StateSession {
+    fn build(
+        builder: SessionBuilder,
+        graph: Graph,
+        weights: Arc<WeightStore>,
+        plan: KvPlan,
+    ) -> Result<Self> {
+        let session = builder.model_graph(graph, weights).build()?;
+        Ok(Self {
+            session,
+            plan,
+            signature: Vec::new(),
+        })
+    }
+
+    /// Inspect provider placement on the prepared graph. Its IDs are local
+    /// to this graph and may differ from those in the source plan.
+    pub fn graph(&self) -> &Graph {
+        self.session.graph()
+    }
+
+    pub fn plan(&self) -> &KvPlan {
+        &self.plan
+    }
+
+    /// No state is retained across calls. Dropping an unsuccessful candidate
+    /// leaves the caller's previous version available for retry.
+    pub fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
+        if !self.signature.is_empty()
+            && self.signature.len() == inputs.len()
+            && self.signature.iter().zip(inputs).all(|(sig, &(name, t))| {
+                sig.name == name && sig.dtype == t.dtype && sig.shape == t.shape
+            })
+        {
+            return self.session.run(inputs);
+        }
+        let mut feeds = std::collections::HashMap::with_capacity(inputs.len());
+        for &(name, tensor) in inputs {
+            if feeds.insert(name, tensor).is_some() {
+                return Err(rejected(format!("duplicate state graph input {name:?}")));
+            }
+        }
+        self.plan
+            .bind(|name| {
+                let t = feeds.get(name)?;
+                Some(Binding {
+                    dtype: t.dtype,
+                    shape: &t.shape,
+                    mask: if t.dtype == DataType::Bool {
+                        t.try_as_host_bytes().ok()
+                    } else {
+                        None
+                    },
+                })
+            })
+            .map_err(rejected)?;
+        let outputs = self.session.run(inputs)?;
+        if inputs.iter().all(|(_, t)| t.dtype != DataType::Bool) {
+            self.signature.truncate(inputs.len());
+            for (index, &(name, t)) in inputs.iter().enumerate() {
+                if let Some(s) = self.signature.get_mut(index) {
+                    name.clone_into(&mut s.name);
+                    s.dtype = t.dtype;
+                    t.shape.as_slice().clone_into(&mut s.shape);
+                } else {
+                    self.signature.push(InputSignature {
+                        name: name.to_owned(),
+                        dtype: t.dtype,
+                        shape: t.shape.to_vec(),
+                    });
+                }
+            }
+        }
+        Ok(outputs)
+    }
+}

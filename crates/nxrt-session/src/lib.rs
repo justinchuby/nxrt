@@ -123,6 +123,7 @@ mod fp16_decode;
 pub mod hetero;
 pub mod placement;
 mod plugin_provider;
+pub mod state;
 pub use nxrt_ep_api::HostTensorRef;
 pub use nxrt_tensor::map_sequence;
 pub use nxrt_tensor::sequence;
