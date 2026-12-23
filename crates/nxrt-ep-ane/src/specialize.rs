@@ -158,7 +158,7 @@ impl Compiler<'_> {
         }
         let v = embed(
             &self.b,
-            &dims(self.g, id)?,
+            &lower::constant_shape(self.g, id, dims(self.g, id)?),
             floats(self.g, id)?.iter().copied(),
         )?;
         self.values.insert(id, v);
@@ -175,7 +175,7 @@ impl Compiler<'_> {
             return movement::gather(g, &self.b, n);
         }
         if n.op_type == "Transpose"
-            && let Some(raw) = lower::filter_source(g, out)
+            && let Some((raw, transposed)) = lower::filter_source(g, out)
         {
             let shape: [usize; 4] = dims(g, out)?
                 .try_into()
@@ -184,7 +184,7 @@ impl Compiler<'_> {
             return embed(
                 &self.b,
                 &shape,
-                lower::filter_indices(shape).map(|i| data[i]),
+                lower::filter_indices(shape, transposed).map(|i| data[i]),
             );
         }
         let x = self.value(id)?;
@@ -267,13 +267,10 @@ impl Compiler<'_> {
                 reshape(b, &x, &[prefix.iter().product(), suffix.iter().product()])
             }
             "Gemm" => vision::gemm(g, b, n, &x),
-            "Conv"
-                if n.input_values().skip(1).any(|v| {
-                    !g.is_constant_initializer(v) && lower::filter_source(g, v).is_none()
-                }) =>
-            {
-                Err("Conv requires immutable weights and bias".into())
-            }
+            "Conv" | "ConvTranspose" if !lower::static_convolution(g, n) => Err(format!(
+                "{op} requires immutable filters matching input rank and optional constant bias"
+            )
+            .into()),
             "MatMul"
                 if n.inputs().len() == 2
                     && n.attributes.is_empty()
@@ -285,9 +282,8 @@ impl Compiler<'_> {
                 };
                 project(b, &x, floats(g, w)?, width, 0, width)
             }
-            "Pad" | "ReduceL2" => {
-                Err(format!("unsupported {op} outside a framed transform").into())
-            }
+            "Pad" => movement::pad(g, b, n, &x),
+            "ReduceL2" => Err(format!("unsupported {op} outside a framed transform").into()),
             "Expand" | "Tile" if n.attributes.is_empty() && n.inputs().len() == 2 => {
                 let requested = param(1)?
                     .into_iter()
