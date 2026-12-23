@@ -1758,6 +1758,9 @@ impl PlacementPlanner {
             )?,
         };
         let final_graph = heterogeneous.legalized_graph.as_deref().unwrap_or(graph);
+        let lowered_cost = declared
+            .then(|| self.lowered_cover_cost(final_graph, &heterogeneous))
+            .transpose()?;
 
         // Pass 4: build rich per-partition and per-EP summaries.
         let mut partition_records = Vec::with_capacity(heterogeneous.partitions.len());
@@ -1767,7 +1770,8 @@ impl PlacementPlanner {
         let mut pending_transfers: HashMap<_, _> = heterogeneous
             .transfers
             .iter()
-            .map(|transfer| ((transfer.value, transfer.to_ep), transfer))
+            .enumerate()
+            .map(|(index, transfer)| ((transfer.value, transfer.to_ep), index))
             .collect();
 
         let mut ep_partition_counts: HashMap<EpId, usize> = HashMap::new();
@@ -1862,19 +1866,21 @@ impl PlacementPlanner {
                 0
             };
 
-            let estimated_compute_cost = if part_comp_known {
+            let estimated_compute_cost = if let Some(cost) = &lowered_cost {
+                cost.regions[p_idx]
+            } else if part_comp_known {
                 let cost = if part_comp_lb {
                     Cost::lower_bound(part_comp_time, part_comp_bytes)
                 } else {
                     Cost::estimate(part_comp_time, part_comp_bytes)
                 };
                 total_time += cost.time;
-                has_lower_bound |= cost.is_lower_bound;
                 Some(cost)
             } else {
                 all_partitions_timed = false;
                 None
             };
+            has_lower_bound |= estimated_compute_cost.is_some_and(|cost| cost.is_lower_bound);
 
             // The first consumer pays for the shared device realization.
             // The finalized transfer DAG retains it for later consumers.
@@ -1884,16 +1890,20 @@ impl PlacementPlanner {
             let mut xfer_lb = false;
             let mut any_xfer = false;
             for value in &part.inputs {
-                let Some(xfer) = pending_transfers.remove(&(*value, part.ep)) else {
+                let Some(index) = pending_transfers.remove(&(*value, part.ep)) else {
                     continue;
                 };
                 any_xfer = true;
-                if let Some(c) =
+                let copy_cost = if let Some(cost) = &lowered_cost {
+                    cost.transfers[index]
+                } else {
+                    let xfer = &heterogeneous.transfers[index];
                     self.estimate_realized_copy(final_graph.value(xfer.value), xfer.from, xfer.to)
-                {
-                    xfer_time += c.time;
-                    xfer_bytes = xfer_bytes.saturating_add(c.memory_bytes);
-                    xfer_lb |= c.is_lower_bound;
+                };
+                if let Some(cost) = copy_cost {
+                    xfer_time += cost.time;
+                    xfer_bytes = xfer_bytes.saturating_add(cost.memory_bytes);
+                    xfer_lb |= cost.is_lower_bound;
                 } else {
                     xfer_known = false;
                 }
@@ -1906,7 +1916,9 @@ impl PlacementPlanner {
                 } else {
                     Cost::estimate(xfer_time, xfer_bytes)
                 };
-                total_time += cost.time;
+                if lowered_cost.is_none() {
+                    total_time += cost.time;
+                }
                 has_lower_bound |= cost.is_lower_bound;
                 Some(cost)
             } else {
@@ -1941,7 +1953,8 @@ impl PlacementPlanner {
             });
         }
 
-        if let Some(transfer) = pending_transfers.values().next() {
+        if let Some(&index) = pending_transfers.values().next() {
+            let transfer = &heterogeneous.transfers[index];
             return Err(SessionError::Internal(format!(
                 "transfer of value #{} to EpId({}) has no consuming partition; rebuild the placement cover before estimating its cost",
                 transfer.value.0, transfer.to_ep.0,
@@ -1974,7 +1987,10 @@ impl PlacementPlanner {
             heterogeneous,
             partitions: partition_records,
             ep_summaries,
-            total_estimated_time: all_partitions_timed.then_some(total_time),
+            total_estimated_time: match lowered_cost {
+                Some(cost) => cost.total.map(|total| total.time),
+                None => all_partitions_timed.then_some(total_time),
+            },
             has_lower_bound_estimates: has_lower_bound,
             phase,
             kv_placement: kv_pref,
