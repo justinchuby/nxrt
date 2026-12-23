@@ -532,7 +532,7 @@ struct ReplayOwner {
     // its own staging, including the exact bytes checked by the index seals.
     uploads: Box<[Option<HostOrtValue>]>,
     transfer: Transfer,
-    stream: Option<InvocationStream>,
+    stream: Rc<InvocationStream>,
     generation: u64,
     last: Option<ReplayPosition>,
 }
@@ -740,18 +740,6 @@ pub struct PreparedDeviceReplay {
     index_plans: [Option<IndexPlan>; REPLAY_INDEX_LIMIT],
     host_slots: Box<[usize]>,
     mode: ReplayMode,
-}
-
-fn available(boundary: &DeviceBoundary) -> Result<std::sync::MutexGuard<'_, DeviceTransaction>> {
-    let guard = boundary.transaction.lock().map_err(|_| {
-        kernel_error("retained Device transaction lock is poisoned; restart before replay")
-    })?;
-    if *guard != DeviceTransaction::Idle {
-        return Err(kernel_error(
-            "retained Device replay cannot enter a reserved or quarantined runtime; wait for acquisition or restart after unproven completion",
-        ));
-    }
-    Ok(guard)
 }
 
 fn require_replay_partition(shared: &PluginKernelShared) -> Result<()> {
@@ -1580,7 +1568,8 @@ fn prepare_layout(
         scratch: capacity,
         ..
     } = backing;
-    let _transaction = available(boundary)?;
+    let _reservation =
+        bound::DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
     let stream = InvocationStream::create(runtime, boundary)?.ok_or_else(|| {
         kernel_error(
             "retained replay requires the exact Device stream and Flush; use a compatible plugin",
@@ -1684,7 +1673,7 @@ fn prepare_layout(
             uploads: std::iter::repeat_with(|| None).take(inputs.len()).collect(),
             inputs,
             transfer,
-            stream: Some(stream),
+            stream,
             generation: 0,
             last: None,
         }),
@@ -1934,14 +1923,15 @@ impl PreparedDeviceReplay {
                     .map(|logical| (buffer.clone(), logical))
             })
             .collect::<Result<_>>()?;
-        // The Host allocation domain may invoke external code. Allocate before
-        // taking the transaction lock and drop after releasing it on rejection.
+        // Host funding may invoke external code. Reserve all destinations
+        // before acquiring the submission right or changing the replay bank.
         let mut readbacks = self
             .host_slots
             .iter()
             .map(|&index| Ok((index, target.prepare_readback(&partition.outputs[index])?)))
             .collect::<Result<Vec<_>>>()?;
-        let mut transaction = available(boundary)?;
+        let reservation =
+            bound::DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
         let generation = owner.generation.checked_add(1).ok_or_else(|| {
             kernel_error("retained Device generation is exhausted; recreate the plan")
         })?;
@@ -1972,7 +1962,7 @@ impl PreparedDeviceReplay {
             slot: bank.slot,
             generation,
         });
-        let stream = owner.stream.take().expect("retained stream");
+        context.stream = Some(owner.stream.clone());
         owner.generation = generation;
         let upload = (|| -> Result<()> {
             // Merge transient and reusable sources in compiled input order.
@@ -1992,7 +1982,7 @@ impl PreparedDeviceReplay {
                     context.device_inputs_mut()[index]
                         .as_mut()
                         .expect("bound input"),
-                    Some(&stream),
+                    Some(&owner.stream),
                 )?;
                 if self.layout.replace.is_some() && self.layout.carry[index].is_some() {
                     let Some(HostOrtValue {
@@ -2027,20 +2017,18 @@ impl PreparedDeviceReplay {
             context.device_index_seals = index_seals;
             Ok(())
         })();
-        context.stream = Some(ComputeStream::Owned(stream));
-        let outcome = (|| -> std::result::Result<(), ComputeFailure> {
+        let outcome = (|| -> std::result::Result<(), SubmissionFailure> {
             upload?;
-            compute_and_flush(&mut context, runtime, shared.index, |context| unsafe {
-                (shared.compute)(shared.info, state.raw, context)
+            state.compute_and_flush(&mut context)?;
+            let written = context.acquired_device_outputs().map_err(|error| {
+                // Only these layouts can discard the successor or overwrite
+                // provisional rows after a fenced descriptor rejection.
+                if self.mode.is_turn() || append.is_some() {
+                    SubmissionFailure::Retire(error)
+                } else {
+                    SubmissionFailure::Quarantine(error)
+                }
             })?;
-            let written = context
-                .acquired_device_outputs()
-                .map_err(|error| ComputeFailure {
-                    error,
-                    // This is descriptor validation after a proven fence, not a
-                    // transfer failure. Preserve the existing compact Step policy.
-                    completed: self.mode.is_turn() || append.is_some(),
-                })?;
             for (index, host) in &mut readbacks {
                 owner.transfer.copy(
                     shared.index,
@@ -2051,19 +2039,17 @@ impl PreparedDeviceReplay {
             }
             Ok(())
         })();
-        if let Err(failure) = outcome {
-            if failure.completed {
-                // Disjoint successors can be discarded. An in-place writer
-                // touched only provisional rows, overwritten before reuse.
+        match outcome {
+            Ok(()) => {}
+            Err(SubmissionFailure::Retire(error)) => {
                 bank.state = None;
-                owner.stream = context.stream.take().map(ComputeStream::into_owned);
-                return Err(failure.error);
+                return Err(error);
             }
-            return Err(quarantine_submission(
-                &mut transaction,
-                (self.owner.take(), context, seeds, readbacks),
-                failure.error,
-            ));
+            Err(SubmissionFailure::Quarantine(error)) => {
+                return Err(
+                    reservation.quarantine((self.owner.take(), context, seeds, readbacks), error)
+                );
+            }
         }
         let mut result: Vec<_> = std::iter::repeat_with(|| None)
             .take(partition.outputs.len())
@@ -2071,7 +2057,6 @@ impl PreparedDeviceReplay {
         for (index, host) in readbacks {
             result[index] = Some(target.finish(host));
         }
-        owner.stream = context.stream.take().map(ComputeStream::into_owned);
         shared.calls.fetch_add(1, Ordering::Relaxed);
         Ok((
             result,
