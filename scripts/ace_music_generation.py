@@ -647,7 +647,7 @@ def _bind_state_precision(groups, stage, graph):
              onnx.TensorProto.BFLOAT16: "bfloat16"}
     for group in groups.values():
         templates = group.get("port_templates", {})
-        if group["kind"] != "recurrent" or stage not in templates:
+        if group["kind"] not in ("recurrent", "full_attention") or stage not in templates:
             continue
         bound = []
         for port in templates[stage]:
@@ -660,6 +660,11 @@ def _bind_state_precision(groups, stage, graph):
                     raise ValueError(
                         f"{stage} requires matching floating state ports {source} and {target}. "
                         "Re-export LM graphs and metadata together."
+                    )
+                if group["kind"] == "full_attention" and names[dtype] != port["contract"]["dtype"]:
+                    raise ValueError(
+                        f"{stage} cache {source} has {names[dtype]}, expected {port['contract']['dtype']} "
+                        "to match the empty seed. Re-export LM graphs and metadata together."
                     )
                 by_type.setdefault(names[dtype], []).append(layer)
             for dtype, indices in by_type.items():

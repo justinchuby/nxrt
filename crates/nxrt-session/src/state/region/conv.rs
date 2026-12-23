@@ -282,3 +282,68 @@ fn unsafe_claims_decline_and_bad_bindings_or_completions_fail_closed() {
     let (g, ports) = graph(3, 1, false, "relu", None);
     assert!(ConvRegion::probe(&g, ports).is_none());
 }
+
+#[test]
+fn external_taps_and_bias_survive_mapping_drop_and_partial_setup_failure() {
+    use crate::{SharedWeightGroup, state::ConvChain};
+    use nxrt_ir::{WeightRef, state::ConvChainPlan};
+    use nxrt_loader::WeightStore;
+    use std::io::Write;
+
+    let (mut g, ports) = graph(2, 1, true, "none", None);
+    let path = std::env::temp_dir().join(format!(
+        "nxrt-conv-{}-{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    file.write_all(&[0]).unwrap();
+    for n in [1f32, 2., 3., 4., 5., 6.] {
+        file.write_all(&n.to_le_bytes()).unwrap();
+    }
+    drop(file);
+    let mut store = WeightStore::new();
+    store.map_external(&path).unwrap();
+    let [w, b] = [g.remove_input(1), g.remove_input(1)];
+    for (id, offset, length, dims) in [(w, 1, 16, vec![2, 1, 2]), (b, 17, 8, vec![2])] {
+        g.set_initializer(
+            id,
+            WeightRef::External {
+                path: path.clone(),
+                offset,
+                length,
+                dtype: Float32,
+                dims,
+            },
+        );
+    }
+    let cpu = CpuExecutionProvider::new().unwrap();
+    let group = SharedWeightGroup::new("mapped");
+    let select = |limit| {
+        ConvChain::select(
+            ConvChainPlan::probe(&g, &[ports]).unwrap(),
+            &[&cpu],
+            &store,
+            &group,
+            limit,
+        )
+    };
+    // The taps fit and are registered, then bias admission fails.
+    assert!(select(23).is_err());
+    assert_eq!(group.active_session_count(), 0);
+    assert_eq!(group.stats().unique_weights, 0);
+    assert_eq!(group.stats().ep_weight_artifacts, 0);
+    let program = select(24).unwrap().program.unwrap();
+    assert_eq!(group.stats().ep_weight_artifacts, 2);
+    drop((store, g));
+    std::fs::remove_file(path).unwrap();
+    let base = program.initial(vec![vec![1.; ROWS]]).unwrap();
+    let step = program.stage(&base, &[2.; ROWS], 1, 32).unwrap();
+    assert_eq!(step.signal, [10., 17., 10., 17.]);
+    assert_eq!(step.state.histories(), [vec![2.; ROWS]]);
+    drop(program);
+    assert_eq!(group.stats().ep_weight_artifacts, 0);
+}

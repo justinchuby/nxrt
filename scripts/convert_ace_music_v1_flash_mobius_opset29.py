@@ -50,7 +50,7 @@ if __package__:
     from . import ace_music_dspark, ace_music_generation, export_precision, safetensor_export
     from .onnx_projections import (
         OPSET, keep_native_state_precision, remove_identity_casts, use_gated_activations,
-        use_linear_gemm, use_optional_state_inputs,
+        use_half_attention_cache, use_linear_gemm, use_optional_state_inputs,
     )
     from .onnx_affine import AffineMatrix, lower_affine_matrices
     from .onnx_verify import prefix_commit
@@ -59,7 +59,7 @@ else:
     import ace_music_dspark, ace_music_generation, export_precision, safetensor_export
     from onnx_projections import (
         OPSET, keep_native_state_precision, remove_identity_casts, use_gated_activations,
-        use_linear_gemm, use_optional_state_inputs,
+        use_half_attention_cache, use_linear_gemm, use_optional_state_inputs,
     )
     from onnx_affine import AffineMatrix, lower_affine_matrices
     from onnx_verify import prefix_commit
@@ -228,6 +228,7 @@ def _save_model_external(model: ir.Model, path: Path, *, check: bool = True, sta
     lower_affine_matrices(model.graph)
     if state_pairs:
         keep_native_state_precision(model.graph, state_pairs)
+        use_half_attention_cache(model.graph, state_pairs)
     if verify:
         by_name = {value.name: value for value in model.graph.outputs}
         commit = prefix_commit(model.graph, [(past, by_name[name]) for past, name in state_pairs])
@@ -1303,7 +1304,7 @@ pipeline:
         source: { kind: literal }
         required: false
       package.kv_empty_seed:
-        contract: { dtype: float32, shape: [batch, 2, 0, 256], batch_layout: { kind: request_aligned, axis: 0 } }
+        contract: { dtype: float16, shape: [batch, 2, 0, 256], batch_layout: { kind: request_aligned, axis: 0 } }
         role: { kind: opaque }
         source: { kind: literal }
         required: false
@@ -1375,8 +1376,8 @@ pipeline:
             aliasing: permitted
             port_templates:
               lm_prelude:
-                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float32, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
-                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float32, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
           prelude_ssm:
             kind: recurrent
             layout: bnhw
@@ -1400,8 +1401,8 @@ pipeline:
             aliasing: permitted
             port_templates:
               lm_recurrent_block:
-                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float32, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
-                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float32, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
           recur_pass0_ssm:
             kind: recurrent
             layout: bnhw
@@ -1425,8 +1426,8 @@ pipeline:
             aliasing: permitted
             port_templates:
               lm_recurrent_block:
-                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float32, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
-                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float32, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
           recur_pass1_ssm:
             kind: recurrent
             layout: bnhw
@@ -1450,8 +1451,8 @@ pipeline:
             aliasing: permitted
             port_templates:
               lm_coda:
-                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float32, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
-                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float32, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
           coda_ssm:
             kind: recurrent
             layout: bnhw
