@@ -18,7 +18,7 @@ struct Port {
 enum Source {
     Feed(String, DataType),
     Projected(projection::Projection),
-    Produced,
+    Produced(Option<String>),
 }
 
 #[derive(Clone, Copy)]
@@ -68,7 +68,7 @@ impl KvPlan {
                 .ok_or_else(|| error(format!("{id:?} requires known rank 4")))?;
             let source = match (role,v.is_graph_input()) {
                 (Role::Input | Role::Row, true) => Source::Feed(v.name.clone().ok_or_else(||error(format!("unnamed operand {id:?}")))?,dtype),
-                (Role::Output,false) => Source::Produced,
+                (Role::Output,false) => Source::Produced(v.name.clone().filter(|_| v.is_graph_output())),
                 (Role::Row,false) => Source::Projected(projection::prove(g,id,shape).ok_or_else(||error(format!(
                     "{id:?} needs a graph input or a proven FP32 Gemm projection with head split and transpose"
                 )))?),
@@ -111,6 +111,61 @@ impl KvPlan {
         Ok(plan)
     }
 
+    /// Check a one-to-one input -> output mapping against source identities,
+    /// before using graph results as feedback. A caller can choose any one
+    /// exported descendant, but both halves must come from the same append.
+    /// Unrelated tensor feedback and unbound KV pairs remain legal.
+    pub fn validate_feedback(&self, links: &[(&str, &str)]) -> Result<(), String> {
+        let mut inputs = HashSet::new();
+        let mut outputs = HashMap::new();
+        for &(input, output) in links {
+            if !inputs.insert(input) || outputs.insert(output, input).is_some() {
+                return Err(error(format!(
+                    "duplicate feedback port {input:?} -> {output:?}"
+                )));
+            }
+        }
+        let mut roots = HashMap::new();
+        let mut pending = HashSet::new();
+        for &op in &self.ops {
+            match op {
+                KvOp::Import { pair, .. } => {
+                    let names = pair.map(|id| match &self.ports[&id].source {
+                        Source::Feed(name, _) => name.as_str(),
+                        _ => unreachable!("validated import is a graph input"),
+                    });
+                    roots.insert(pair, names);
+                    pending.extend(names.into_iter().filter(|name| inputs.contains(name)));
+                }
+                KvOp::Append { past, next, .. } => {
+                    let names = roots[&past];
+                    roots.insert(next, names);
+                    let sources = next.map(|id| match &self.ports[&id].source {
+                        Source::Produced(Some(name)) => outputs.get(name.as_str()).copied(),
+                        _ => None,
+                    });
+                    if sources != [None, None] {
+                        if sources != names.map(Some) {
+                            return Err(error(format!(
+                                "bind both K,V outputs of {next:?} to their original inputs {names:?} in order"
+                            )));
+                        }
+                        for name in names {
+                            pending.remove(name);
+                        }
+                    }
+                }
+                KvOp::Attention { .. } => {}
+            }
+        }
+        if let Some(name) = pending.into_iter().next() {
+            return Err(error(format!(
+                "KV input {name:?} needs a complete exported append pair"
+            )));
+        }
+        Ok(())
+    }
+
     /// Resolve dynamic lengths, GQA geometry and mask visibility before a
     /// provider sees any inputs. Never infer a request identity from its shape.
     pub fn bind<'a>(&self, inputs: impl Fn(&str) -> Option<Binding<'a>>) -> Result<(), String> {
@@ -134,7 +189,7 @@ impl KvPlan {
                     Source::Projected(proj) => {
                         (&proj.input, DataType::Float32, proj.shape.as_slice())
                     }
-                    Source::Produced => {
+                    Source::Produced(_) => {
                         facts.insert(id, shape);
                         continue;
                     }
