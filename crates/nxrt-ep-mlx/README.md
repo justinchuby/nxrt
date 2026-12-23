@@ -48,6 +48,11 @@ After warmup, the next two calls create and reuse a registered import.
 A shared Host boundary or a compiled cache hit alone cannot establish
 that MLX borrowed the original storage.
 
+`mlx.compute[eager]` describes the outer partition. Check `mlx.region[general]`
+and its `cache` field for compiled regions inside it. The Metal check exercises
+a packed MoE region with changing weights and TopK routes across two row counts.
+Both shapes must replay after their first trace.
+
 An `mlx.eval` span measures host wall time including GPU completion.
 
 ## Implementation
