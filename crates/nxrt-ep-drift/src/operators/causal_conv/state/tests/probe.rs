@@ -64,8 +64,9 @@ fn measure(gpu: bool, typed: bool) -> anyhow::Result<()> {
             ConvChain::select(plan, &[provider.as_ref()], &store, &group, CHANNELS * 3 * 4)?
                 .program
                 .unwrap();
-        assert_eq!(chain.programs().len(), 2);
-        assert!(chain.programs().all(|p| p.provider() == provider.name()));
+        assert_eq!(chain.regions().len(), 2);
+        assert_eq!(chain.provider(), provider.name());
+        assert_eq!(chain.is_fused(), gpu && crate::whole_partition_enabled());
         let head = StateHandle::new(chain.initial(histories.into())?);
         setup = begin.elapsed();
         for (i, time) in steps {

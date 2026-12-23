@@ -265,7 +265,7 @@ fn chain(
     let chain = ConvChain::select(plan, &[ep], &WeightStore::new(), group, 36)?
         .program
         .unwrap();
-    assert!(chain.programs().all(|p| p.provider() == ep.name()));
+    assert_eq!(chain.provider(), ep.name());
     Ok(chain)
 }
 
@@ -277,6 +277,8 @@ fn metal_typed_chain_cancels_and_resumes_between_providers() -> anyhow::Result<(
     let ep = metal()?;
     let gpu = chain(13, ep.as_ref(), &group)?;
     let single = chain(1, &cpu, &group)?;
+    assert_eq!(gpu.is_fused(), crate::whole_partition_enabled());
+    assert!(!single.is_fused());
     drop(ep);
     let head = StateHandle::new(single.initial(vec![data(6), data(12)])?);
     let first = head.reserve(&head.version()?)?;
@@ -321,5 +323,142 @@ fn metal_typed_chain_cancels_and_resumes_between_providers() -> anyhow::Result<(
     assert_eq!(next.signal, expected.signal);
     assert_eq!(next.state.histories(), expected.state.histories());
     assert_eq!(branch.pin()?.get().histories(), prefix.get().histories());
+    Ok(())
+}
+
+#[test]
+fn chain_contract_rejects_partial_bindings_and_incomplete_results() {
+    use nxrt_ep_api::state_region::{
+        ConvChainDispatch, ConvChainOutput, ConvOperands, StateRegion,
+    };
+    use nxrt_ir::state::ConvChainRegion;
+
+    let taps = data(9);
+    let (g, pairs) = chain_graph(5, &taps);
+    let (proof, _) = ConvChainPlan::probe(&g, &pairs).unwrap().into_parts();
+    assert_eq!(proof.nodes(), g.topological_order().unwrap());
+    let x = data(15);
+    let raw = data(6);
+    let filtered = data(12);
+    let ports = || {
+        Vec::from([&raw, &filtered].map(|history| ConvOperands {
+            weights: &taps,
+            bias: None,
+            history,
+        }))
+    };
+    assert!(ConvChainDispatch::bind(&proof, &x, vec![], 0).is_err());
+    assert!(ConvChainDispatch::bind(&proof, &x, ports(), 6).is_err());
+    assert!(ConvChainDispatch::bind(&proof, &x[1..], ports(), 2).is_err());
+    let mut swapped = ports();
+    swapped.swap(0, 1);
+    assert!(ConvChainDispatch::bind(&proof, &x, swapped, 2).is_err());
+    let call = ConvChainDispatch::bind(&proof, &x, ports(), 2).unwrap();
+    let mut out = ConvChainOutput {
+        signal: x.clone(),
+        histories: vec![raw.clone(), filtered.clone()],
+    };
+    ConvChainRegion::validate_completion(&call, &out).unwrap();
+    out.histories.swap(0, 1);
+    assert!(ConvChainRegion::validate_completion(&call, &out).is_err());
+    out.histories.swap(0, 1);
+    out.signal.pop();
+    assert!(ConvChainRegion::validate_completion(&call, &out).is_err());
+    out.signal.push(0.);
+    out.histories.pop();
+    assert!(ConvChainRegion::validate_completion(&call, &out).is_err());
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_typed_chain_handles_short_chunks_bias_and_empty_ports() -> anyhow::Result<()> {
+    let ep = metal()?;
+    let cpu = CpuExecutionProvider::new()?;
+    let group = SharedWeightGroup::new("short");
+    for kernels in [[1, 1, 1], [1, 3, 2], [3, 1, 3]] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let shape = static_shape([2, 3, 1]);
+        let mut x = g.create_value(Float32, shape.clone());
+        g.add_input(x);
+        let mut pairs = Vec::new();
+        let mut h = Vec::new();
+        for (i, k) in kernels.into_iter().enumerate() {
+            let d = i + 1;
+            let width = (k - 1) * d;
+            let y = g.create_value(Float32, shape.clone());
+            let [p, n] = [(); 2].map(|_| g.create_value(Float32, static_shape([2, 3, width])));
+            g.add_input(p);
+            pairs.push([p, n]);
+            h.push(data(ROWS * width));
+            let mut constant = |dims: Vec<usize>| {
+                let id = g.create_value(Float32, static_shape(dims.iter().copied()));
+                let bytes = data(dims.iter().product())
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect();
+                g.set_initializer(
+                    id,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(Float32, dims, bytes))),
+                );
+                id
+            };
+            let w = constant(vec![3, 1, k]);
+            let b = (i != 1).then(|| constant(vec![3]));
+            let mut node = Node::new(
+                NodeId(0),
+                "CausalConvWithState",
+                vec![Some(x), Some(w), b, Some(p)],
+                vec![y, n],
+            );
+            node.attributes
+                .insert("dilation".into(), Attribute::Int(d as i64));
+            if i == 2 {
+                node.attributes
+                    .insert("activation".into(), Attribute::String("silu".into()));
+            }
+            g.insert_node(node);
+            x = y;
+        }
+        g.add_output(x);
+        for pair in &pairs {
+            g.add_output(pair[1]);
+        }
+        let select = |providers: &[&dyn ExecutionProvider]| {
+            ConvChain::select(
+                ConvChainPlan::probe(&g, &pairs).unwrap(),
+                providers,
+                &WeightStore::new(),
+                &group,
+                512,
+            )
+            .unwrap()
+            .program
+            .unwrap()
+        };
+        // Respect caller order even though only the second EP offers fusion.
+        let host = select(&[&cpu, ep.as_ref()]);
+        let gpu = select(&[ep.as_ref(), &cpu]);
+        assert_eq!(host.provider(), cpu.name());
+        assert_eq!(gpu.provider(), ep.name());
+        assert_eq!(gpu.is_fused(), crate::whole_partition_enabled());
+        let limit =
+            (h.iter().map(Vec::len).sum::<usize>() + ROWS * if gpu.is_fused() { 1 } else { 2 }) * 4;
+        let base = host.initial(h)?;
+        let input = data(ROWS);
+        assert!(gpu.stage(&base, &input, 1, limit - 1).is_err());
+        for cut in [1, 0, 1] {
+            let actual = gpu.stage(&base, &input, cut, limit)?;
+            let expected = host.stage(&base, &input, cut, 512)?;
+            assert_eq!(actual.state.histories(), expected.state.histories());
+            assert_eq!(actual.signal.len(), expected.signal.len());
+            for (a, b) in actual.signal.iter().zip(expected.signal) {
+                assert!(
+                    (a - b).abs() < 2e-6,
+                    "{a} vs {b} for {kernels:?}, cut {cut}"
+                );
+            }
+        }
+    }
     Ok(())
 }

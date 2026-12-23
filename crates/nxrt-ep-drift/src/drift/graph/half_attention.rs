@@ -311,6 +311,9 @@ pub(super) fn emit(
     } else {
         (begin, end)
     };
+    // Overlap independent key and value reads across a small block. Keep
+    // the online softmax in key order, with at most 32 half values per lane.
+    let block = if splits > 1 { 4 } else { 1 };
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -326,22 +329,41 @@ MAIN_FUNCTION($0) {{
   {history}
   float acc[{chunks}] = {{0}};
   float peak = -INFINITY, norm = 0.0f;
-  for (int i = {begin}; i < {end}; ++i) {{
-    {select}
-    float score = 0.0f;
-    for (int d = lane; d < {width}; d += {lanes})
-      score = fma(float(q[row * {width} + d]), float(key_data[index * {width} + d]), score);
-    {sum}
-    score *= {scale:e}f;
-    {clip}
-    float next = max(peak, score);
-    float decay = exp(peak - next);
-    float weight = exp(score - next);
-    norm = fma(norm, decay, weight);
-    peak = next;
-    for (int j = 0; j < {chunks}; ++j) {{
-      int d = first + lane + j * {lanes};
-      if (d < {vd}) acc[j] = fma(weight, float(value_data[index * {vd} + d]), acc[j] * decay);
+  int end = {end};
+  for (int start = {begin}; start < end; start += min({block}, end - start)) {{
+    float scores[{block}];
+    {elem} values[{block}][{chunks}];
+    bool live[{block}];
+    for (int slot = 0; slot < {block}; ++slot) {{
+      live[slot] = false;
+      if (slot >= end - start) continue;
+      int i = start + slot;
+      {select}
+      live[slot] = true;
+      float score = 0.0f;
+      for (int d = lane; d < {width}; d += {lanes})
+        score = fma(float(q[row * {width} + d]), float(key_data[index * {width} + d]), score);
+      {sum}
+      score *= {scale:e}f;
+      {clip}
+      scores[slot] = score;
+      for (int j = 0; j < {chunks}; ++j) {{
+        int d = first + lane + j * {lanes};
+        if (d < {vd}) values[slot][j] = value_data[index * {vd} + d];
+      }}
+    }}
+    for (int slot = 0; slot < {block}; ++slot) {{
+      if (!live[slot]) continue;
+      float score = scores[slot];
+      float next = max(peak, score);
+      float decay = exp(peak - next);
+      float weight = exp(score - next);
+      norm = fma(norm, decay, weight);
+      peak = next;
+      for (int j = 0; j < {chunks}; ++j) {{
+        int d = first + lane + j * {lanes};
+        if (d < {vd}) acc[j] = fma(weight, float(values[slot][j]), acc[j] * decay);
+      }}
     }}
   }}
   {store}
@@ -529,6 +551,8 @@ mod tests {
             };
             for (dims, causal, sequence_first) in [
                 ([1, 8, 2, 8, 33, 256, 256], false),
+                // 33 keys per split, with a short final split and value stripe.
+                ([1, 4, 2, 3, 259, 128, 129], false),
                 ([1, 4, 2, 3, 513, 16, 65], false),
                 ([1, 8, 2, 2, 4096, 256, 256], false),
                 ([1, 1, 1, 1, 257, 7, 3], false),

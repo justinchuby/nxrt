@@ -1095,7 +1095,18 @@ fn metal_read_only_half_history_preserves_heads_and_rewinds() -> anyhow::Result<
             .unwrap();
         let mut executable = None;
         // Switch to different values at the same length, then rewind.
-        for (past, shift) in [(3, 0.), (15, 0.), (1, 0.), (7, 0.), (7, 8.), (3, 0.)] {
+        for (past, shift) in [
+            (3, 0.),
+            (15, 0.),
+            (31, 0.),
+            (32, 0.),
+            (33, 0.),
+            (1022, 0.),
+            (1, 0.),
+            (7, 0.),
+            (7, 8.),
+            (3, 0.),
+        ] {
             let shapes = [
                 [2, 4, 3, 4],
                 [2, 2, past, 4],

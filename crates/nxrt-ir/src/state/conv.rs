@@ -139,10 +139,31 @@ impl ConvRegion {
 
 /// One signal through a nonempty chain of filters with immutable taps and
 /// optional biases. Each feedback pair is independent and in signal order.
-pub struct ConvChainPlan<'g>(Vec<ConvStage<'g>>);
+pub struct ConvChainPlan<'g> {
+    region: ConvChainRegion,
+    sources: Vec<ConvSource<'g>>,
+}
 
-pub struct ConvStage<'g> {
-    pub region: ConvRegion,
+/// The closed signal path, independent of the graph and parameter backing.
+/// Only the structural proof can construct this nonempty sequence.
+pub struct ConvChainRegion {
+    stages: Vec<ConvRegion>,
+    nodes: Vec<NodeId>,
+}
+
+impl ConvChainRegion {
+    pub fn stages(&self) -> &[ConvRegion] {
+        &self.stages
+    }
+    pub fn nodes(&self) -> &[NodeId] {
+        &self.nodes
+    }
+    pub fn into_stages(self) -> Vec<ConvRegion> {
+        self.stages
+    }
+}
+
+pub struct ConvSource<'g> {
     pub weights: (ValueId, &'g WeightRef),
     pub bias: Option<(ValueId, &'g WeightRef)>,
 }
@@ -184,6 +205,7 @@ impl<'g> ConvChainPlan<'g> {
             Some((id, weight))
         };
         let mut stages = Vec::with_capacity(feedback.len());
+        let mut sources = Vec::with_capacity(feedback.len());
         let mut x = signal;
         for (id, &pair) in g.topological_order().ok()?.into_iter().zip(feedback) {
             let region = ConvRegion::prove(g, id, pair)?;
@@ -195,8 +217,8 @@ impl<'g> ConvChainPlan<'g> {
             if g.initializer(x).is_some() {
                 return None;
             }
-            stages.push(ConvStage {
-                region,
+            stages.push(region);
+            sources.push(ConvSource {
                 weights: parameter(node.inputs()[1]?)?,
                 bias: match node.inputs()[2] {
                     Some(b) => Some(parameter(b)?),
@@ -204,10 +226,16 @@ impl<'g> ConvChainPlan<'g> {
                 },
             });
         }
-        (x == result && seen.len() == g.initializers().len()).then_some(Self(stages))
+        (x == result && seen.len() == g.initializers().len()).then(|| Self {
+            region: ConvChainRegion {
+                nodes: stages.iter().map(|s| s.nodes()[0]).collect(),
+                stages,
+            },
+            sources,
+        })
     }
 
-    pub fn into_stages(self) -> Vec<ConvStage<'g>> {
-        self.0
+    pub fn into_parts(self) -> (ConvChainRegion, Vec<ConvSource<'g>>) {
+        (self.region, self.sources)
     }
 }

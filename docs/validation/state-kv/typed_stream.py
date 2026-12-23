@@ -13,6 +13,7 @@ from pathlib import Path
 
 PREFIX = "causal_conv::state::tests::probe::"
 METAL = ("metal_tensors", "metal_split", "metal_typed")
+SPLIT = {"metal_split": "metal_tensors", "metal_split_typed": "metal_typed"}
 METRICS = (
     "setup_ns",
     "first_ns",
@@ -65,11 +66,11 @@ def run(artifacts, case, log, trace=False):
         NXRT_ORT_LIB="/nonexistent/nxrt-no-ort",
         NXRT_TEST_PLUGIN_PATH=str(plugin),
         NXRT_ML_DRIFT_BACKEND_LIBRARY=str(backend),
-        NXRT_DRIFT_COMPILE_PARTITION="0" if case == "metal_split" else "1",
+        NXRT_DRIFT_COMPILE_PARTITION="0" if case in SPLIT else "1",
     )
     if trace:
         env.update(NXRT_DRIFT_METAL_TIMING="1", NXRT_DRIFT_METAL_TRANSFER_TIMING="1")
-    name = PREFIX + ("metal_tensors" if case == "metal_split" else case)
+    name = PREFIX + SPLIT.get(case, case)
     cmd = [
         "/usr/bin/time",
         "-l",
@@ -106,7 +107,7 @@ def counters(case, text):
         for line in text.splitlines()
         if line.startswith("drift-metal inputs=")
     ]
-    per_call = 1 if case == "metal_tensors" else 2
+    per_call = 2 if case in SPLIT else 1
     if len(records) != 74 * per_call:
         raise ValueError(
             f"{case} expected {74 * per_call} Metal records, got {len(records)}"
@@ -139,7 +140,7 @@ def sweep(binary, folder):
     with (folder / "copies.csv").open("w") as out:
         writer = csv.writer(out, lineterminator="\n")
         writer.writerow(["case", "step", "runs", *COUNTERS])
-        for case in METAL:
+        for case in (*METAL, "metal_split_typed"):
             _, text = run(artifacts, case, folder / f"{case}.trace", trace=True)
             writer.writerows(counters(case, text))
     with (folder / "typed_stream.csv").open("w") as out:
@@ -147,7 +148,10 @@ def sweep(binary, folder):
         writer.writerow(["round", "case", *METRICS, "peak_rss_bytes", "gpu_before_pct"])
         for i, order in enumerate(itertools.permutations(METAL), 1):
             cpu = ("cpu_tensors", "cpu_typed")
-            for case in (*(cpu if i % 2 else reversed(cpu)), *order):
+            # Keep the two typed paths adjacent and alternate which goes first.
+            cases = list(order)
+            cases.insert(cases.index("metal_typed") + i % 2, "metal_split_typed")
+            for case in (*(cpu if i % 2 else reversed(cpu)), *cases):
                 log = folder / f"{i}-{case}.log"
                 idle, text = run(artifacts, case, log)
                 metrics = [

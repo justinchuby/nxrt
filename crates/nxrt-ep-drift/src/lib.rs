@@ -1122,6 +1122,13 @@ fn current_opset(graph: &nxrt_ir::Graph) -> Result<std::borrow::Cow<'_, nxrt_ir:
 }
 
 impl ExecutionProvider for DriftProvider {
+    fn conv_chain_compiler(
+        &self,
+    ) -> Option<&dyn nxrt_ep_api::state_region::StateCompiler<nxrt_ir::state::ConvChainRegion>>
+    {
+        whole_partition_enabled().then_some(self)
+    }
+
     fn conv_chunk_compiler(
         &self,
     ) -> Option<&dyn nxrt_ep_api::state_region::StateCompiler<nxrt_ir::state::ConvRegion>> {

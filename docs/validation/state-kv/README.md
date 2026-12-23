@@ -631,7 +631,8 @@ output values and 192 history values exactly on each of 74 calls.
 
 ```text
 ordinary    signal + two histories → InferenceSession → signal + two histories
-typed       ticket → filter 1 → Host signal → filter 2 → publish both histories
+typed split ticket → filter 1 → Host signal → filter 2 → publish both histories
+typed fused ticket → [filter 1 → filter 2] at one cut → publish both histories
 ```
 
 The ordinary controls move the two output tensors into the next call.
@@ -642,14 +643,12 @@ provider. Each measured step includes reservation, staging and publication.
 Inputs already have their native representation at the start of each timer.
 Input generation and all correctness checks run outside the timed step.
 
-### Findings on Apple M5 Ultra
+### Before whole-chain placement on Apple M5 Ultra
 
 On macOS 27.2.1, the typed CPU path had lower warm p50 in all six pairs.
 On Metal, the whole tensor graph won all six pairs. Keep whole-graph
-execution available when placing a typed region. A useful next step is
-one EP offer for all filters with a common accepted cut. Keep intermediate
-signals on the accelerator and export the required histories. A later
-decision may still need the single-filter path or retained samples.
+execution available when placing a typed region. These results motivated
+the [whole-chain comparison](#whole-chain-comparison) below.
 
 [All 30 process measurements](typed_stream.csv) used production sources at
 `86d5011c8` with this test fixture, release mode, and ORT unavailable.
@@ -672,7 +671,7 @@ dynamic plugin layers. The typed path uses an in-process Rust compiler.
 These comparisons describe complete paths for this small graph. They
 cannot isolate the overhead of a write ticket, or predict another model.
 
-### What crossed the boundary
+#### What crossed the boundary before fusion
 
 Separate traces recorded 74 calls in each arm. Each row below describes
 one chunk. `host_input_bytes` counts copies into the backend and
@@ -707,6 +706,44 @@ cannot remove the intermediate transfer. No zero-copy claim follows.
 |Drift plugin|`6950598a46e993a3441db062756abe491925680393b8913c6bf6fd2519bdc645`|
 |Metal backend|`a21b9ace21a33f507b22b9d7ddc22b1183ce8a27197209ee2e44f84c56d6753d`|
 
+### Whole-chain comparison
+
+The [36 process measurements](fused_stream.csv) use `15e517a76` plus the
+whole-chain change on the same M5 Ultra and OS. Use the controls from this
+run for comparisons. The two typed Metal cases run the same test with
+`NXRT_DRIFT_COMPILE_PARTITION` off and on. The test verifies the selection.
+Both accept all samples. The columns use the definitions above.
+
+|Path|Setup ms|First µs|Cold total ms|Warm p50 µs (range)|Warm p95 µs|Peak RSS MiB|
+|---|---:|---:|---:|---:|---:|---:|
+|CPU tensors|5.94|71.90|6.01|6.48 (5.04–6.67)|6.83|18.14|
+|CPU typed|0.27|16.46|0.28|4.50 (4.38–4.83)|4.67|10.71|
+|Metal tensors, whole|73.29|9,672|82.71|283 (262–294)|1,010|158.16|
+|Metal tensors, split|38.82|39,168|77.94|452 (431–463)|1,777|150.29|
+|Metal typed, split|68.11|5,912|74.02|441 (401–477)|1,531|140.09|
+|Metal typed, fused|67.88|5,153|73.02|250 (232–268)|944|140.38|
+
+Fusion reduced the median warm p50 by 43% relative to split typed execution.
+It beat both that control and whole tensor execution in all six p50 pairs.
+CPU was still faster for this small chunk. The experiment measures complete
+paths and cannot attribute the difference solely to bytes copied. It gives
+no placement threshold for larger chunks or other devices.
+
+Separate traces reproduced the tensor and split counts above. Every fused
+call ran one two-node executable. It copied 17,924 input bytes into the
+backend, including 4 repacked bytes for the shared cut. Removing the
+16,384-byte intermediate signal and adding that cut saved 16,380 bytes per
+chunk. The remaining inputs include the initial signal, 768 bytes of taps
+and 768 bytes of history. The typed graph still returns the final signal
+and both histories through Host pointers. It reports no graph download
+counter. Publication relocated zero bytes in all 36 address checks.
+
+|Release artifact|SHA-256|
+|---|---|
+|Unit test executable|`d8a99ce73f30e12fd07764a7caa3e5151635812d7f52b4974ee43be0ea1ffeec`|
+|Drift plugin|`765059b441d35f04aa19130474bb1339d8109ff5614d52b7ae575b1abe21e13f`|
+|Metal backend|`a21b9ace21a33f507b22b9d7ddc22b1183ce8a27197209ee2e44f84c56d6753d`|
+
 ### Reproduce the comparison
 
 Use Apple Silicon with a trusted ML Drift v5 Metal backend. All arms use
@@ -728,7 +765,10 @@ and waits for local Rust and Clang compilation to finish. The idle check
 is a sample. Other desktop activity may still occur during a call.
 The driver collects transfer traces separately, then runs six rounds
 without tracing, reversing CPU order and using each permutation of the
-three Metal cases once. Every case gets a fresh process. System and shader
+two Metal tensor paths and the typed pair once. The typed paths stay
+adjacent and alternate which runs first. Use the driver and fixture at
+`15e517a76` for the earlier three Metal cases. Every case gets a fresh
+process. System and shader
 caches may already be warm. Setup covers graph and provider construction,
 placement and any eager compilation. First call includes lazy compilation.
 Skip eight more calls and take nearest-rank p50 and p95 over 64 calls.

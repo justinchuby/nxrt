@@ -99,12 +99,16 @@ class CodePolicyTest(FloatWorkflowTest):
             cases, sort_keys=True, separators=(",", ":"), ensure_ascii=False
         ).encode()).hexdigest()
         suite = dict(samples=rows, version=2, duration_policy="model", sha256=digest)
-        with patch.object(bench, "SUITE_SHA256", digest):
+        with patch.dict(bench.SUITE_DIGESTS, {2: digest}):
             self.assertEqual(bench.load_cases(suite, texts), cases)
             with self.assertRaisesRegex(ValueError, "Missing example"):
                 bench.load_cases(suite, texts[:1])
             with self.assertRaisesRegex(ValueError, "suite-v2"):
+                bench.load_cases(dict(suite, version=4), texts)
+            with self.assertRaisesRegex(ValueError, "suite v3"):
                 bench.load_cases(dict(suite, version=3), texts)
+            with patch.dict(bench.SUITE_DIGESTS, {3: digest}):
+                self.assertEqual(bench.load_cases(dict(suite, version=3), texts), cases)
             with self.assertRaisesRegex(ValueError, "order"):
                 bench.load_cases(dict(suite, samples=rows[::-1]), texts)
             with self.assertRaisesRegex(ValueError, "prompts"):
@@ -123,7 +127,9 @@ class CodePolicyTest(FloatWorkflowTest):
             root = Path(directory)
             routes = root / "trusted routes.json"
             routes.write_text('{"components":{"decoder":{"provider":"test","library":"test.so"}}}')
-            argv = [str(root), str(routes), str(routes), str(root), "--component-plugins", str(routes)]
+            suite = root / "suite.json"
+            suite.write_text('{"version":3}')
+            argv = [str(root), str(suite), str(routes), str(root), "--component-plugins", str(routes)]
             with self.assertRaises(SystemExit), patch("sys.stderr"):
                 bench.parse_args(argv + ["--mapped-plugin", "test", "test.so"])
             args = bench.parse_args(argv)
@@ -142,6 +148,8 @@ class CodePolicyTest(FloatWorkflowTest):
                 args.runner, "--variant", "planned", "--component-plugins", routes, root.resolve(), "-",
             ])
             report = json.loads((root / "results.json").read_text())
+            self.assertEqual(report["suite_version"], 3)
+            self.assertEqual(report["suite_sha256"], bench.SUITE_DIGESTS[3])
             self.assertEqual(report["provider"], "component_plugins")
             self.assertEqual(report["component_plugins"], str(routes.resolve()))
             self.assertEqual(report["component_plugins_sha256"], hashlib.sha256(routes.read_bytes()).hexdigest())
@@ -155,7 +163,7 @@ class CodePolicyTest(FloatWorkflowTest):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             data = root / "fixture.json"
-            data.write_text("{}")
+            data.write_text('{"version":2}')
             args = bench.parse_args([str(root), str(data), str(data), str(root), "--fixed-duration"])
             cases = [dict(id=str(n), caption="piano", lyrics="[Intro]", language=None, seed=n) for n in (1, 2)]
             inputs = {"package.solver_evaluations": {"default": 2},
@@ -199,7 +207,7 @@ class CodePolicyTest(FloatWorkflowTest):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             case = {"id": "01", "seed": 9}
-            report = {"suite_sha256": bench.SUITE_SHA256, "status": "complete",
+            report = {"suite_sha256": bench.SUITE_DIGESTS[2], "status": "complete",
                       "mode": "until_stop", "samples": [case]}
             (root / "results.json").write_text(json.dumps(report))
             folder = root / "01"
@@ -207,15 +215,17 @@ class CodePolicyTest(FloatWorkflowTest):
             (folder / "plan.txt").write_text("plan")
             (folder / "abc.txt").write_text("score")
             (folder / "codes.json").write_text('{"prompt_tokens":[2,3],"inputs":["unused"]}')
-            self.assertEqual(bench.frozen_scores(root, [case])["01"], {
+            self.assertEqual(bench.frozen_scores(root, [case], bench.SUITE_DIGESTS[2])["01"], {
                 "plan": "plan", "abc": "score", "prompt_tokens": [2, 3],
             })
             with self.assertRaisesRegex(ValueError, "seeds"):
-                bench.frozen_scores(root, [dict(case, seed=10)])
+                bench.frozen_scores(root, [dict(case, seed=10)], bench.SUITE_DIGESTS[2])
+            with self.assertRaisesRegex(ValueError, "same suite"):
+                bench.frozen_scores(root, [case], bench.SUITE_DIGESTS[3])
             case["music_prompt_sha256"] = bench.music_prompt_digest([2, 4])
             (root / "results.json").write_text(json.dumps(report))
             with self.assertRaisesRegex(ValueError, "Saved prompt"):
-                bench.frozen_scores(root, [case])
+                bench.frozen_scores(root, [case], bench.SUITE_DIGESTS[2])
 
     def test_verification_summary_weights_by_proposals_and_rounds(self):
         from benchmark_ace_music import summarize
@@ -251,6 +261,14 @@ class CodePolicyTest(FloatWorkflowTest):
         result = summarize(rows)
         self.assertEqual(result["realtime"], 1.25)
         self.assertEqual(result["rtf"], 0.8)
+        self.assertAlmostEqual(result["mean_rtf"], 11 / 12)
+        self.assertAlmostEqual(result["single_request_realtime"], 12 / 11)
+        self.assertAlmostEqual(result["stdev_rtf"], (1.5 - 1 / 3) / np.sqrt(2))
+        self.assertAlmostEqual(result["stdev_seconds"], np.sqrt(8))
+        self.assertEqual(result["mean_audio_seconds"], 5)
+        self.assertAlmostEqual(result["stdev_audio_seconds"], np.sqrt(2))
+        self.assertIsNone(summarize(rows[:1])["stdev_rtf"])
+        self.assertIsNone(summarize([])["single_request_realtime"])
         self.assertEqual(result["median_seconds"], 4)
         self.assertEqual(result["stages"]["music"]["tok_s"], 62.5)
         rows[0]["stages_ms"] = {"planned": {"run": 1500}}
