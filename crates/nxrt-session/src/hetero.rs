@@ -1082,17 +1082,22 @@ impl HostRegionOffers {
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
         let mut offers = Vec::new();
         for provider in providers {
-            require_host_region_compiler(&provider)?;
+            let compiler = require_host_region_compiler(&provider)?;
             let claims = SourceRegionClaim::query(
                 provider.provider.as_ref(),
                 &source,
                 &resolver,
                 model_path,
             )?;
-            offers.extend(claims.into_iter().map(|claim| HostRegionOffer {
-                provider: provider.clone(),
-                claim,
-            }));
+            for mut claim in claims {
+                if claim.lowered_work.is_none() {
+                    claim.lowered_work = compiler.required_host_work(&source, &claim)?;
+                }
+                offers.push(HostRegionOffer {
+                    provider: provider.clone(),
+                    claim,
+                });
+            }
         }
         Ok(Self {
             source,
@@ -1372,18 +1377,18 @@ fn visit_host_covers<'a>(
     Ok(false)
 }
 
-fn require_host_region_compiler(slot: &ProviderPlacement) -> Result<()> {
-    if !slot.provider.device_id().is_host_accessible()
-        || slot.provider.host_region_compiler().is_none()
-    {
-        return Err(SessionError::HeterogeneousExecutionUnsupported {
+fn require_host_region_compiler(
+    slot: &ProviderPlacement,
+) -> Result<&dyn nxrt_ep_api::HostRegionCompiler> {
+    slot.provider
+        .host_region_compiler()
+        .filter(|_| slot.provider.device_id().is_host_accessible())
+        .ok_or_else(|| SessionError::HeterogeneousExecutionUnsupported {
             placement_summary: format!(
                 "provider '{}' cannot compile a selected Host region; choose a Host compiler with caller-owned boundaries",
                 slot.provider.name(),
             ),
-        });
-    }
-    Ok(())
+        })
 }
 
 fn selected_host_partitions(
