@@ -2636,6 +2636,9 @@ impl InferenceSession {
                 reason: "initial node state requires explicit sibling provenance; implement a complete logical-node inventory before resetting this session".into(),
             });
         }
+        if self.exec.is_stateless_device_program() {
+            return Ok(());
+        }
         let exec = self.exec.require_selected(|| SessionError::UnsupportedExecutionState {
             reason: "initial heterogeneous state requires explicit provider-state transfer participants before capture or restore".into(),
         })?;
@@ -2656,6 +2659,9 @@ impl InferenceSession {
             return Err(SessionError::UnsupportedExecutionState {
                 reason: "node execution-state access requires explicit sibling provenance; disable inline/verify executors or supply a complete shared logical-node inventory before capture or restore".into(),
             });
+        }
+        if self.exec.is_stateless_device_program() {
+            return Ok(());
         }
         let exec = self.exec.require_selected_mut(|| SessionError::UnsupportedExecutionState {
             reason: "heterogeneous state requires explicit provider-state transfer participants before capture or restore".into(),
@@ -2913,9 +2919,9 @@ impl InferenceSession {
             exec
         };
         Ok(Self {
-            // Mixed placement permits Host regions even when the primary device is CUDA.
+            // A complete Device region retains the caller's strict policy.
             runtime_policy: runtime_policy
-                .with_require_cuda(runtime_policy.require_cuda && !exec.is_mixed()),
+                .with_require_cuda(runtime_policy.require_cuda && !exec.has_host_partitions()),
             sibling_storage,
             ep_context_config,
             shared_weights,

@@ -100,8 +100,14 @@ impl SessionPlan {
             .is_some_and(Executor::adopted_native_host_program)
     }
 
-    pub(crate) fn is_mixed(&self) -> bool {
-        matches!(self, Self::Mixed { .. })
+    /// Independent Device invocations require a complete stateless inventory
+    /// at preparation. There can be no other participants on this boundary.
+    pub(crate) fn is_stateless_device_program(&self) -> bool {
+        matches!(self, Self::Mixed { execution, .. } if execution.whole_device_kernel().is_some())
+    }
+
+    pub(crate) fn has_host_partitions(&self) -> bool {
+        matches!(self, Self::Mixed { execution, .. } if execution.native_regions().next().is_some())
     }
 
     pub(crate) fn into_selected(self, error: impl FnOnce() -> SessionError) -> Result<Executor> {

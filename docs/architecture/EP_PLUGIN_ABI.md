@@ -367,23 +367,32 @@ Ordinary single-provider Native sessions use this search for governed static
 Device registrations explicitly certified with
 `CAP_INDEPENDENT_COMPUTE_INFOS_V1` from the exact pinned plugin image and
 configured with `PluginExecutionProvider::with_mixed_device_placement`.
-Older plugins stay exclusive. The setting supplies a per-region scratch
-allowance, not permission to fall back to an all-CPU graph. Without a
-complete mixed cover, ordinary strict selection still
-applies. The Host regions share the plugin's configured CPU context; a separate
-caller fallback or advanced resource configuration keeps the original path.
+The planner checks a complete claim first. On acceptance, the session keeps
+the source graph and binds the one compiled Device region on the same execution
+lane as a split graph. The configured CPU context supplies Host memory. The
+planner requests a Host compiler only for uncovered source nodes. A malformed
+complete boundary, failed capability callback or failed Compile ends construction.
+A coverage miss permits a search for cuts, never an all-CPU fallback.
+
+A session with a shared weight group accepts only the complete governed
+Device claim. It retains the original group guard. Preparing that invocation
+proves the plugin's semantic inventory is stateless, so explicit feedback can
+use the normal publication protocol. Plans with other participants retain
+their state inventory restrictions. Older plugins, a different caller
+fallback or advanced execution resources keep the original exclusive path.
 The built-in governed CUDA selector requests this placement by default and
 uses the existing Device memory envelope as the maximum scratch allowance for
 one region. A plugin that does not advertise the guarantee remains strict. The
-session tries the ordinary whole-provider build first and searches the original
-source for a mixed cover only on a coverage decline, never after failed Compile.
+session exposes the actual assignment through `heterogeneous_plan()` even for
+one region. The source graph need not contain a synthetic plugin node.
 Built-in ROCm keeps its standard factory for the whole-provider attempt. On
 a coverage decline, a supporting image reports the selected ordinal's free
 physical memory through `CAP_PROBE_DEVICE_MEMORY_V1`; the same pinned image
 then uses a governed factory funded by that snapshot for the mixed retry.
 An older ROCm image without the probe keeps its original strict path.
-Heterogeneous placement must be enabled. Explicit and automatic placement
-produce the same session type. `from_selected_device_regions` can discover
+Disabling heterogeneous placement with `NXRT_HETERO=0` or requiring CUDA
+prevents a split. An eligible complete governed program still uses the
+single-region lane. Explicit and automatic placement produce the same session type. `from_selected_device_regions` can discover
 the remaining Device regions or confirm exact proposed Device cuts. Exact
 cuts must form a complete disjoint, acyclic cover with the Host offers;
 each cut is admitted privately before any region compiles. For mixed Device
