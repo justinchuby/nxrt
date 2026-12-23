@@ -808,6 +808,25 @@ impl PreparedDeviceInvocation {
         )
     }
 
+    /// Fill one exact, zero-initialized Host staging range and upload it
+    /// synchronously. The callback runs before taking the Device transaction
+    /// lock. A callback error submits nothing. An ambiguous transfer retains
+    /// both endpoints under the same quarantine as [Self::upload_input].
+    pub fn upload_input_with(
+        &self,
+        slot: usize,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<super::PluginDeviceTensor> {
+        let shared = &self.kernel.shared;
+        let contract = shared
+            .device_contract
+            .as_ref()
+            .expect("prepared Device invocation")
+            .invocation_partition(extents)?;
+        super::device::upload_filled_input(shared, &contract, slot, fill)
+    }
+
     /// Synchronously upload a nonempty input into exact caller-owned Device
     /// backing without allocating a new Device buffer. Validation or busy
     /// rejection keeps the loan. Once a transfer starts, a failed completion

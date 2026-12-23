@@ -463,6 +463,7 @@ fn bind_pair(
         .unwrap()
 }
 
+mod growth;
 mod handoff;
 
 fn paired_feedback(plugin: StrictDevicePluginSpec) {

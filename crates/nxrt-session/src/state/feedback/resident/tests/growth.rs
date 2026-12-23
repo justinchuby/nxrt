@@ -1,0 +1,451 @@
+use super::*;
+use crate::state::PrefixGrowth;
+
+const LIMITS: ResidentGrowthLimits = ResidentGrowthLimits {
+    host_staging: 48,
+    device_inputs: 36,
+};
+
+fn profiles() -> (SharedWeightGroup, TensorStateSpec) {
+    let group = SharedWeightGroup::new("feedback-growth");
+    let spec = schema_for(&group);
+    (group, spec)
+}
+
+fn schema_for(group: &SharedWeightGroup) -> TensorStateSpec {
+    TensorStateSpec::new(
+        group,
+        vec![
+            TensorSlot {
+                name: "v".into(),
+                dtype: DataType::Float32,
+                shape: vec![StateExtent::Fixed(1)],
+            },
+            TensorSlot {
+                name: "x".into(),
+                dtype: DataType::Float32,
+                shape: vec![StateExtent::Fixed(2), StateExtent::AtMost(4)],
+            },
+        ],
+    )
+    .unwrap()
+}
+
+struct Fixture {
+    plan: ResidentFeedbackSession,
+    image: libloading::Library,
+}
+
+impl Fixture {
+    fn bytes(&self) -> usize {
+        // SAFETY: this fixture exports exactly the no-argument size_t accessor.
+        unsafe {
+            self.image
+                .get::<unsafe extern "C" fn() -> usize>(b"fixture_growth_bytes\0")
+                .unwrap()()
+        }
+    }
+
+    fn outputs(&self) -> Vec<PluginDeviceAllocation> {
+        outputs(&self.plan)
+    }
+}
+
+fn outputs(plan: &ResidentFeedbackSession) -> Vec<PluginDeviceAllocation> {
+    let mut sizes = [0; 2];
+    for (pair, dims) in &plan.layout.slots {
+        sizes[pair.output] = dims.iter().product::<usize>() * 4;
+    }
+    sizes
+        .into_iter()
+        .map(|n| plan.stream().allocate(n).unwrap())
+        .collect()
+}
+
+fn fixture(
+    label: &str,
+    name: &str,
+    group: &SharedWeightGroup,
+    spec: &TensorStateSpec,
+    capacity: usize,
+) -> (impl Drop, Fixture) {
+    let (dir, path) = crate::plugin_provider::domain_tests::device_fixture(label);
+    // SAFETY: the test's local C image implements these static two-Add graphs.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    let plugin = unsafe {
+        StrictDevicePluginSpec::new(
+            path,
+            Some(name.into()),
+            "fixture",
+            DeviceType::Custom(42),
+            Default::default(),
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Static,
+        )
+    }
+    .unwrap();
+    let plan = build_plan(plugin, group, spec, capacity);
+    (dir, Fixture { plan, image })
+}
+
+fn build_plan(
+    plugin: StrictDevicePluginSpec,
+    group: &SharedWeightGroup,
+    spec: &TensorStateSpec,
+    capacity: usize,
+) -> ResidentFeedbackSession {
+    let provider = Arc::new(
+        PluginExecutionProvider::new(
+            plugin,
+            Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
+        )
+        .unwrap(),
+    );
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, x1] = ["x", "x1"]
+        .map(|n| g.create_named_value(n, DataType::Float32, static_shape([2, capacity])));
+    let [v, v1] =
+        ["v", "v1"].map(|n| g.create_named_value(n, DataType::Float32, static_shape([1])));
+    g.set_inputs(vec![x, v]);
+    g.set_outputs(if capacity == 2 {
+        vec![x1, v1]
+    } else {
+        vec![v1, x1]
+    });
+    for (a, out) in [(x, x1), (v, v1)] {
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(a), Some(v)],
+            vec![out],
+        ));
+    }
+    let session = InferenceSession::builder()
+        .model_graph(g, Default::default())
+        .execution_provider(provider.clone())
+        .weight_sharing_group(group)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    bind_pair(&provider, &session, spec, false)
+}
+
+fn start(a: &ResidentFeedbackSession, spec: &TensorStateSpec) -> StateHandle<ResidentState> {
+    let source = spec
+        .initial(vec![
+            (
+                "x",
+                Tensor::from_f32(&[2, 2], &[1., 91., -1., 92.]).unwrap(),
+            ),
+            ("v", Tensor::from_f32(&[1], &[2.]).unwrap()),
+        ])
+        .unwrap();
+    StateHandle::new(a.upload(&source).unwrap())
+}
+
+fn check_values(pin: &VersionPin<ResidentState>, x: &[f32], v: f32) {
+    let host = pin
+        .get()
+        .download(&HostTensorAllocator::standalone())
+        .unwrap();
+    assert_eq!(host.get("x").unwrap().to_vec_f32(), x);
+    assert_eq!(host.get("v").unwrap().to_vec_f32(), [v]);
+}
+
+fn initializer() -> Tensor {
+    Tensor::from_f32(&[2, 4], &[0., 11., 12., 13., 0., 21., 22., 23.]).unwrap()
+}
+
+fn change(seed: &Tensor) -> PrefixGrowth<'_> {
+    PrefixGrowth {
+        slot: "x",
+        axis: 1,
+        live: 1,
+        initializer: seed,
+    }
+}
+
+#[test]
+fn growth_binds_destination_order_and_commits_only_after_its_first_fence() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("growth-ready-a", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("growth-ready-b", "growth-target", &group, &spec, 4);
+    let head = start(&a.plan, &spec);
+    let pin = head.pin().unwrap();
+    let fork = pin.fork();
+    let seed = initializer();
+    let changes = [change(&seed)];
+    let plan = || b.plan.plan_growth(reserve(&head), &changes).unwrap();
+    assert!(b.plan.plan_handoff(&pin).is_err());
+    assert_eq!(
+        plan().cost(),
+        ResidentGrowthCost {
+            shared_bytes: 0,
+            readback_bytes: 20,
+            upload_bytes: 36,
+            peak_staging_bytes: 48,
+        }
+    );
+    for (host, device) in [(47, 36), (48, 35)] {
+        let error = plan()
+            .stage(ResidentGrowthLimits {
+                host_staging: host,
+                device_inputs: device,
+            })
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("48 Host staging bytes"),
+            "{error}"
+        );
+    }
+    assert_eq!((a.bytes(), b.bytes()), (20, 0));
+    let ready = plan().stage(LIMITS).unwrap();
+    assert_eq!((a.bytes(), b.bytes()), (40, 36));
+    assert_eq!(head.version().unwrap(), *pin.version());
+    let step = ready.warmup(&[], &mut b.outputs(), 65536).unwrap();
+    assert_eq!(head.version().unwrap(), *pin.version());
+    let next = step.publish().unwrap().state;
+    assert_eq!(next.version().epoch(), 1);
+    check_values(&next, &[3., 13., 14., 15., 1., 23., 24., 25.], 4.);
+    drop(a);
+    let next = b
+        .plan
+        .enqueue(reserve(&head), &[], &mut b.outputs(), &mut vec![])
+        .unwrap()
+        .finish()
+        .unwrap()
+        .publish()
+        .unwrap()
+        .state;
+    check_values(&next, &[7., 17., 18., 19., 5., 27., 28., 29.], 8.);
+    check_values(&fork.pin().unwrap(), &[1., 91., -1., 92.], 2.);
+    reserve(&head).restore(&pin).unwrap();
+    let staged = plan().stage(LIMITS).unwrap();
+    let pending = staged.enqueue(&[], &mut b.outputs(), &mut vec![]).unwrap();
+    let restored = head.version().unwrap();
+    assert_eq!(restored.epoch(), 3);
+    let step = pending.finish().unwrap();
+    assert_eq!(head.version().unwrap(), restored);
+    let next = step.publish().unwrap().state;
+    check_values(&next, &[3., 13., 14., 15., 1., 23., 24., 25.], 4.);
+}
+
+#[test]
+fn cancellation_drains_the_destination_without_losing_the_source_or_a_new_writer() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("growth-cancel-a", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("growth-cancel-b", "growth-target", &group, &spec, 4);
+    let head = start(&a.plan, &spec);
+    let pin = head.pin().unwrap();
+    let seed = initializer();
+    let c = change(&seed);
+    let bad = Tensor::from_f32(&[2, 3], &[0.; 6]).unwrap();
+    for changes in [
+        vec![],
+        vec![c, c],
+        vec![change(&bad)],
+        vec![PrefixGrowth { live: 3, ..c }],
+    ] {
+        assert!(b.plan.plan_growth(reserve(&head), &changes).is_err());
+    }
+    let ticket = reserve(&head);
+    let cancel = ticket.cancellation();
+    let plan = b.plan.plan_growth(ticket, &[c]).unwrap();
+    cancel.cancel();
+    assert!(matches!(
+        plan.stage(LIMITS),
+        Err(SessionError::StateConflict(StateConflict::Cancelled))
+    ));
+    assert_eq!((a.bytes(), b.bytes()), (20, 0));
+    let ticket = reserve(&head);
+    let cancel = ticket.cancellation();
+    let pending = b
+        .plan
+        .plan_growth(ticket, &[c])
+        .unwrap()
+        .stage(LIMITS)
+        .unwrap()
+        .enqueue(&[], &mut b.outputs(), &mut vec![])
+        .unwrap();
+    cancel.cancel();
+    assert!(b.plan.stream().ensure_idle().is_err());
+    // Overlap the original source dispatch with the cancelled destination.
+    let replacement = a
+        .plan
+        .enqueue(reserve(&head), &[], &mut a.outputs(), &mut vec![])
+        .unwrap();
+    let next = replacement.finish().unwrap().publish().unwrap().state;
+    assert!(matches!(
+        pending.finish(),
+        Err(SessionError::StateConflict(StateConflict::Cancelled))
+    ));
+    b.plan.stream().ensure_idle().unwrap();
+    assert_eq!(head.version().unwrap(), *next.version());
+    check_values(&next, &[3., 93., 1., 94.], 4.);
+    check_values(&pin, &[1., 91., -1., 92.], 2.);
+}
+
+#[test]
+fn empty_prefix_skips_readback_and_new_inputs_require_exact_scope() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("growth-empty-a", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("growth-empty-b", "growth-target", &group, &spec, 4);
+    let seed = initializer();
+    let empty = PrefixGrowth {
+        live: 0,
+        ..change(&seed)
+    };
+    let head = start(&a.plan, &spec);
+    let foreign = schema_for(&group);
+    let (_c, other) = fixture("growth-empty-c", "growth-target", &group, &foreign, 4);
+    assert!(other.plan.plan_growth(reserve(&head), &[empty]).is_err());
+    assert_eq!(other.bytes(), 0);
+    let plan = b.plan.plan_growth(reserve(&head), &[empty]).unwrap();
+    assert_eq!(plan.cost().peak_staging_bytes, 32);
+    assert_eq!(plan.cost().readback_bytes, 4);
+    let step = plan
+        .stage(ResidentGrowthLimits {
+            host_staging: 32,
+            ..LIMITS
+        })
+        .unwrap()
+        .warmup(&[], &mut b.outputs(), 65536)
+        .unwrap();
+    assert_eq!((a.bytes(), b.bytes()), (24, 36));
+    let pin = step.publish().unwrap().state;
+    check_values(&pin, &[2., 13., 14., 15., 2., 23., 24., 25.], 4.);
+}
+
+#[test]
+fn quarantine_only_the_runtime_that_lost_a_transfer_or_first_fence() {
+    for failure in [
+        "growth-read-failure",
+        "growth-upload-failure",
+        "growth-fence-failure",
+    ] {
+        let (group, spec) = profiles();
+        let read = failure == "growth-read-failure";
+        let a_label = format!("{failure}-a");
+        let b_label = format!("{failure}-b");
+        let (_a, a) = fixture(
+            &a_label,
+            if read { failure } else { "growth-source" },
+            &group,
+            &spec,
+            2,
+        );
+        let (_b, b) = fixture(
+            &b_label,
+            if read { "growth-target" } else { failure },
+            &group,
+            &spec,
+            4,
+        );
+        let head = start(&a.plan, &spec);
+        let pin = head.pin().unwrap();
+        let seed = initializer();
+        let staged = b
+            .plan
+            .plan_growth(reserve(&head), &[change(&seed)])
+            .unwrap()
+            .stage(LIMITS);
+        if failure == "growth-fence-failure" {
+            let pending = staged
+                .unwrap()
+                .enqueue(&[], &mut b.outputs(), &mut vec![])
+                .unwrap();
+            let error = pending
+                .finish()
+                .err()
+                .expect("fixture loses its first fence");
+            assert!(
+                error.to_string().contains("fixture replay fence failed"),
+                "{error}"
+            );
+        } else {
+            let error = staged.err().expect("fixture fails on the changing slot");
+            assert!(
+                matches!(&error,SessionError::ResidentHandoff{slot,..} if slot=="x"),
+                "{error}"
+            );
+            assert!(error.to_string().contains("quarantined"), "{error}");
+        }
+        assert_eq!(head.version().unwrap(), *pin.version());
+        assert_eq!(a.plan.stream().ensure_idle().is_err(), read);
+        assert_eq!(b.plan.stream().ensure_idle().is_err(), !read);
+        if read {
+            assert!(
+                pin.get()
+                    .download(&HostTensorAllocator::standalone())
+                    .is_err()
+            );
+            drop(reserve(&head));
+        } else {
+            let next = a
+                .plan
+                .warmup(reserve(&head), &[], &mut a.outputs(), 65536)
+                .unwrap()
+                .publish()
+                .unwrap()
+                .state;
+            check_values(&next, &[3., 93., 1., 94.], 4.);
+            check_values(&pin, &[1., 91., -1., 92.], 2.);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires NVIDIA hardware and a matching trusted NXRT_CUDA_PLUGIN_PATH"]
+fn cuda_growth_across_static_profiles() {
+    let (group, spec) = profiles();
+    let source = build_plan(cuda_plugin(), &group, &spec, 2);
+    let target = build_plan(cuda_plugin(), &group, &spec, 4);
+    let head = start(&source, &spec);
+    let old = head.pin().unwrap();
+    drop(source);
+    let seed = initializer();
+    let next = target
+        .plan_growth(reserve(&head), &[change(&seed)])
+        .unwrap()
+        .stage(LIMITS)
+        .unwrap()
+        .warmup(&[], &mut outputs(&target), 65536)
+        .unwrap()
+        .publish()
+        .unwrap()
+        .state;
+    check_values(&next, &[3., 13., 14., 15., 1., 23., 24., 25.], 4.);
+    check_values(&old, &[1., 91., -1., 92.], 2.);
+}
+
+#[test]
+fn a_later_lost_fence_cannot_replace_a_healthy_head_with_quarantined_storage() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("growth-late-a", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("growth-late-b", "growth-late-failure", &group, &spec, 4);
+    let head = start(&a.plan, &spec);
+    let pin = head.pin().unwrap();
+    let branch = pin.fork();
+    let seed = initializer();
+    let run = |head| {
+        b.plan
+            .plan_growth(reserve(head), &[change(&seed)])
+            .unwrap()
+            .stage(LIMITS)
+            .unwrap()
+            .warmup(&[], &mut b.outputs(), 65536)
+    };
+    let ready = run(&head).unwrap();
+    let error = run(&branch).err().unwrap();
+    assert!(
+        error.to_string().contains("fixture replay fence failed"),
+        "{error}"
+    );
+    let error = ready.publish().err().unwrap();
+    assert!(error.to_string().contains("Quarantined"), "{error}");
+    assert_eq!(head.version().unwrap(), *pin.version());
+    check_values(&head.pin().unwrap(), &[1., 91., -1., 92.], 2.);
+    drop(reserve(&head));
+}

@@ -148,6 +148,15 @@ the model and writes a partial `results.json` after each song.
 python scripts/benchmark_ace_music.py "$MODEL" "$SUITE" "$EXAMPLES" out/ten --mapped-plugin ml_drift:metal "$DRIFT_PLUGIN"
 ```
 
+Both the benchmark and single-song runner accept `--component-plugins routes.json`
+as an alternative to `--mapped-plugin`. Use a trusted deployment file in the
+[workflow runner format](../../../crates/nxrt-engine/examples/run_workflow_package.rs).
+The benchmark records its absolute path and SHA-256 in the report. Keep it
+unchanged throughout the run. A fixed decoder profile must match every call,
+including short songs. For example, a 64-frame profile works with
+`--buffered-chunk-frames 64` when each song contains at least 64 codes.
+For unrestricted lengths use a decoder that accepts dynamic shapes.
+
 The benchmark runs sequential whole songs in one process and uses the
 reference model-selected duration by default. Use `--fixed-duration` to
 compare against the length in the plan. The first request includes model

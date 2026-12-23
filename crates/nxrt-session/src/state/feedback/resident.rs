@@ -16,6 +16,8 @@ use std::{rc::Rc, sync::Arc};
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests;
 
+mod growth;
+pub use growth::{ResidentGrowth, ResidentGrowthCost, ResidentGrowthLimits, StagedResidentGrowth};
 mod handoff;
 pub use handoff::{ResidentHandoff, ResidentReplica, ResidentTransfer};
 
@@ -253,16 +255,27 @@ impl ResidentFeedbackSession {
         outputs: &mut Vec<PluginDeviceAllocation>,
         scratch_byte_limit: usize,
     ) -> Result<ReadyResidentStep> {
+        self.warmup_from(ticket, None, feeds, outputs, scratch_byte_limit)
+    }
+
+    fn warmup_from(
+        &self,
+        ticket: WriteTicket<ResidentState>,
+        grown: Option<&ResidentState>,
+        feeds: &[&PluginDeviceTensor],
+        outputs: &mut Vec<PluginDeviceAllocation>,
+        scratch_byte_limit: usize,
+    ) -> Result<ReadyResidentStep> {
         ticket.ensure_active()?;
         let mut bound = self.plan.prepare_bound_warmup(
             &self.layout.stream,
-            &self.inputs(ticket.base().get(), feeds)?,
+            &self.inputs(grown.unwrap_or_else(|| ticket.base().get()), feeds)?,
             outputs,
             scratch_byte_limit,
             None,
         )?;
         ticket.ensure_active()?;
-        ReadyResidentStep::new(ticket, bound.run()?)
+        ReadyResidentStep::new(ticket, self.layout.clone(), bound.run()?)
     }
 
     /// Supply only non-feedback inputs, in graph order. Supply a separate
@@ -275,10 +288,21 @@ impl ResidentFeedbackSession {
         outputs: &mut Vec<PluginDeviceAllocation>,
         scratch: &mut Vec<PluginDeviceAllocation>,
     ) -> Result<PendingResidentStep> {
+        self.enqueue_from(ticket, None, feeds, outputs, scratch)
+    }
+
+    fn enqueue_from(
+        &self,
+        ticket: WriteTicket<ResidentState>,
+        grown: Option<&ResidentState>,
+        feeds: &[&PluginDeviceTensor],
+        outputs: &mut Vec<PluginDeviceAllocation>,
+        scratch: &mut Vec<PluginDeviceAllocation>,
+    ) -> Result<PendingResidentStep> {
         ticket.ensure_active()?;
         let mut bound = self.plan.prepare_bound_dispatch(
             &self.layout.stream,
-            &self.inputs(ticket.base().get(), feeds)?,
+            &self.inputs(grown.unwrap_or_else(|| ticket.base().get()), feeds)?,
             outputs,
             scratch,
             None,
@@ -286,6 +310,7 @@ impl ResidentFeedbackSession {
         ticket.ensure_active()?;
         let dispatch = bound.enqueue()?;
         Ok(PendingResidentStep {
+            layout: self.layout.clone(),
             submitted: Some((ticket, dispatch)),
         })
     }
@@ -327,7 +352,7 @@ impl ResidentFeedbackCycle {
             ));
         }
         let completed = self.cycle.run(&base.values)?;
-        ReadyResidentStep::new(ticket, completed)
+        ReadyResidentStep::new(ticket, self.layout.clone(), completed)
     }
 }
 
@@ -336,6 +361,9 @@ impl ResidentFeedbackCycle {
 /// Dropping an unfinished step cancels and synchronously drains its stream.
 #[must_use = "finish the dispatch to check completion and release loans"]
 pub struct PendingResidentStep {
+    // A growth step runs on the destination, while the ticket still pins
+    // the source profile until publication.
+    layout: Rc<Layout>,
     submitted: Option<(WriteTicket<ResidentState>, PendingDeviceDispatch)>,
 }
 
@@ -343,14 +371,17 @@ impl PendingResidentStep {
     pub fn finish(mut self) -> Result<ReadyResidentStep> {
         let (ticket, dispatch) = self.submitted.take().expect("pending dispatch");
         // Always settle Compute and Flush first, even after losing the ticket.
-        ReadyResidentStep::new(ticket, dispatch.finish_with_scratch()?)
+        ReadyResidentStep::new(ticket, self.layout.clone(), dispatch.finish_with_scratch()?)
     }
 }
 
 impl ReadyResidentStep {
-    fn new(ticket: WriteTicket<ResidentState>, completed: CompletedDeviceDispatch) -> Result<Self> {
+    fn new(
+        ticket: WriteTicket<ResidentState>,
+        layout: Rc<Layout>,
+        completed: CompletedDeviceDispatch,
+    ) -> Result<Self> {
         ticket.ensure_active()?;
-        let layout = ticket.base().get().layout.clone();
         if completed.outputs.len() != layout.outputs.len() {
             return Err(rejected(format!(
                 "resident feedback expected {} completed outputs, got {}. Discard this step and check the compiled partition",
@@ -418,6 +449,12 @@ impl ReadyResidentStep {
     }
 
     pub fn publish(self) -> Result<PublishedResidentStep> {
+        // A later submission can quarantine the destination after this
+        // step's own fence. Never migrate a healthy head to that runtime.
+        if !Rc::ptr_eq(&self.ticket.base().get().layout, &self.state.layout) {
+            self.ticket.ensure_active()?;
+            self.state.layout.stream.ensure_idle()?;
+        }
         Ok(PublishedResidentStep {
             state: self.ticket.publish_pinned(self.state)?,
             outputs: self.outputs,
