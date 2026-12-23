@@ -110,10 +110,13 @@ admission rejects the experimental graph before invoking it with `--state`.
 |Four-step verification|2|[NumPy recurrence](../../../scripts/verify_state_recovery.py) with FP64 accumulation and the cancellation example above|
 |Per-row selection|29|25 valid pairs, three invalid batches and the cancellation example|
 |One-step continuation|26|Every valid pair and the distinguishing query|
+|RNN, GRU and LSTM|15|[NumPy gate equations](../../../scripts/verify_state_stream.py), unequal lengths, reordered lanes, reset and inactive carries|
+|Window with Drop or ZeroPad|22|Absolute slices of the original signal, split and whole pushes, repeated flush and invalid checkpoints|
 
-All 91 datasets passed on Native CPU with ORT unavailable, using Python
+All 128 datasets passed on Native CPU with ORT unavailable, using Python
 3.12.16, ONNX 1.24.0 and NumPy 2.5.5 on macOS arm64. Stock ONNX
-ReferenceEvaluator runs the nine standard graphs. The custom graph needs
+ReferenceEvaluator exercises all 14 standard graphs with the limitations
+below. The custom graph needs
 the supplied Python definitions. The recovery check clears exported output
 types and intermediate annotations before strict shape inference. It then
 compares each inferred output type and shape to the declaration.
@@ -134,6 +137,35 @@ tolerances of 2e−5. Normal samples use 2e−6. These are small FP32 correctnes
 checks. They do not establish a GPU speedup, general reduced-precision
 equivalence or direct support for these models in other runtimes.
 
+### Stream checkpoints across calls
+
+The [stream exporter](../../../crates/nxrt-mobius/examples/state_stream.rs)
+uses three forward lanes, time-major input and width two. RNN and LSTM
+return the full sequence. GRU omits that output. The first lengths are
+`[3, 1, 0]`. The oracle supplies that successor to a continuation, a
+sibling with lane order `[2, 0, 1]` and its last lane reset, another
+continuation of the original checkpoint and an entirely inactive batch.
+Each serialized case stands alone. H and C travel together. Native and ORT
+must preserve inactive state bytes exactly and return zero padding.
+Active sequences and computed carries use absolute and relative tolerances
+of 2e−5 against FP64 gate calculations rounded to FP32 at the call boundary.
+
+ONNX 1.24.0 ReferenceEvaluator produced nonzero values at padded RNN and
+LSTM positions and a different GRU successor for the short lane. For this
+additional check, truncate X to each distinct positive length, set every
+length to that extent and compare the corresponding lanes only. Native
+and ORT run the complete padded batches with the original lengths.
+
+Window cases use width four and hop two. Push 3, 0, 2 and 4 samples,
+then flush. Also run all nine samples with the end flag set. Compare
+frames, absolute origins, acceptance and all four feedback tensors exactly.
+The tests include a closed stream with pending overlap, a premature
+advance and a cursor too close to INT64_MAX. Invalid checkpoints must
+leave the old state intact. A Boolean-result Where for phase validation
+passed full ONNX checking but prevented ORT CPU 1.32.0 from loading both
+converted models. Mobius now combines the open and closed conditions with
+Boolean And and Or. No window-specific conversion is needed.
+
 ## Independent CPU replay at opset 28
 
 With the vectors from the preceding commands, install ONNX Runtime 1.32.0
@@ -144,14 +176,14 @@ python conformance/run_state_ort.py target/state-conformance/backend
 ```
 
 On macOS arm64, the default ORT 1.32.0 CPU session rejected all
-nine unchanged standard opset 29 graphs at load time. Its diagnostic
+14 unchanged standard opset 29 graphs at load time. Its diagnostic
 reported support through opset 28. The [independent replay](../../../conformance/run_state_ort.py)
 uses the ONNX version converter on in-memory graphs and the original
 serialized tensors. The same output checks apply to both runners.
 
 |Route to ORT CPU|Datasets passed|What this checks|
 |---|---:|---|
-|ONNX converter alone|58|Three KV graphs, raw and tensor Philox, the five Loop cases including both empty scans, and selection at all tested cuts|
+|ONNX converter alone|95|Three KV graphs, raw and tensor Philox, the five Loop cases including both empty scans, selection at all tested cuts, three recurrent cells and two window policies|
 |Expand the recovery fixture, then convert|28|Two verification cases and 26 one-step continuations including the distinguishing query|
 |Experimental v1|Excluded|The standard expansion is among the three KV graphs. ORT never executes the private operators here.|
 
@@ -164,7 +196,7 @@ step and value head, compute `M = exp(decay) * M + key * filtered_value`
 and reduce `M * query` along the key dimension. Stack the intermediate
 matrices only when the graph requests a trajectory.
 
-All 86 converted datasets passed. This demonstrates a decomposition for
+All 123 converted datasets passed. This demonstrates a decomposition for
 these fixed examples. Native still receives the original 29 graphs and
 the explicitly admitted v1 graph with ORT disabled. No conversion happens
 in production or during the default conformance check.

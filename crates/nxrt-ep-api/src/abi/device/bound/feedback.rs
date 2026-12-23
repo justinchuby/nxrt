@@ -12,7 +12,7 @@ pub struct FixedDeviceFeedback {
 }
 
 fn partition(call: &BoundCall) -> &Partition {
-    let Some(DeviceContract::Static(partition)) = &call.state.shared.device_contract else {
+    let Some(DeviceGeometry::Static(partition)) = call.state.shared.ports.device() else {
         unreachable!("fixed admission requires a static contract")
     };
     partition

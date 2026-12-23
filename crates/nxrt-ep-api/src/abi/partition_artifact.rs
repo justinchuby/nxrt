@@ -42,7 +42,7 @@ impl PluginGraphCompilation<'_> {
                 "a Host resource binding requires exactly one compiled region. Compile the selected claim independently".into(),
             ));
         };
-        if kernel.device_contract.is_some() {
+        if kernel.ports.device().is_some() {
             return Err(EpError::KernelFailed(
                 "a Device kernel cannot accept a Host region binding. Bind the strict Device program before preparing calls".into(),
             ));
