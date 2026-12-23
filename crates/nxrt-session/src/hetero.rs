@@ -546,32 +546,68 @@ fn discover_host_region_cover(
     )
 }
 
-/// Plan an explicit set of already selected Host offers, filling uncovered
-/// nodes with leaf-backed providers in priority order. Offers are kept whole
-/// and checked against the source graph before compilation.
+fn validate_host_offer_path(model_path: Option<&Path>) -> Result<()> {
+    if model_path.is_some_and(|path| !path.is_absolute()) {
+        return Err(SessionError::Internal(
+            "Host offer discovery requires the absolute source model path; resolve the path before querying file-backed offers".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Plan an explicit set of already selected Host offers. Providers named in
+/// `selected` are restricted to those offers. Other providers may offer
+/// further compiled regions around them in priority order, or use the legacy
+/// leaf adapter if they have no Host compiler. All compiled offers use this
+/// original source, model path and initializer store.
 pub fn plan_with_selected_host_regions(
     graph: &Graph,
     providers: &[ProviderPlacement],
     selected: Vec<(EpId, SourceRegionClaim)>,
+    weights: &Arc<WeightStore>,
+    model_path: Option<&Path>,
     limits: &OnnxLoadLimits,
 ) -> Result<HeterogeneousPlan> {
     if selected.is_empty() {
         return plan(graph, providers, limits);
     }
+    validate_host_offer_path(model_path)?;
     validate_source_for_host_regions(graph, providers, limits)?;
+    let seeded: HashSet<_> = selected.iter().map(|(ep, _)| *ep).collect();
     let regions = selected_host_partitions(providers, selected)?;
-    let leaf_providers: Vec<_> = providers
+    let fallback_providers: Vec<_> = providers
         .iter()
-        .filter(|slot| slot.provider.host_region_compiler().is_none())
+        .filter(|slot| !seeded.contains(&slot.ep))
         .cloned()
         .collect();
-    if leaf_providers.is_empty() {
-        return plan_selected_regions(graph.clone(), true, regions);
+    let source = Arc::new(graph.clone());
+    let mut regions = if fallback_providers.is_empty() {
+        regions
+    } else {
+        let cache = source_view_cache(&source)?;
+        let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+        select_priority_regions(
+            &source,
+            &cache,
+            &fallback_providers,
+            regions,
+            Some(HostOfferDiscovery {
+                initializers: &resolver,
+                model_path,
+                automatic: false,
+            }),
+        )?
+        .into_cover(&source, &cache)
+    };
+    for region in &mut regions {
+        if let PartitionExecution::CompiledHost(offer) = &mut region.execution {
+            offer.source = Some(Arc::downgrade(&source));
+        }
     }
-    let cache = source_view_cache(graph)?;
-    let regions = select_priority_regions(graph, &cache, &leaf_providers, regions, None)?
-        .into_cover(graph, &cache);
-    plan_selected_regions(graph.clone(), true, regions)
+    let mut plan = plan_selected_regions(source, true, regions)?;
+    plan.host_model_path = model_path.map(Path::to_path_buf);
+    plan.host_offer_weights = Some(Arc::downgrade(weights));
+    Ok(plan)
 }
 
 /// An explicit static mixed cover. Host assignments are supplied by the
@@ -1011,11 +1047,7 @@ impl HostRegionOffers {
         candidates: Vec<EpCandidate>,
         limits: &OnnxLoadLimits,
     ) -> Result<Self> {
-        if model_path.is_some_and(|path| !path.is_absolute()) {
-            return Err(SessionError::Internal(
-                "Host offer discovery requires the absolute source model path; resolve the path before querying file-backed offers".into(),
-            ));
-        }
+        validate_host_offer_path(model_path)?;
         let providers: Vec<_> = candidates
             .iter()
             .map(|candidate| ProviderPlacement {

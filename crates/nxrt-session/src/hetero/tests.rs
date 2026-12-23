@@ -3082,10 +3082,13 @@ fn compiled_host_partition_passes_the_original_offer_to_compile() {
         ])),
     };
     let limits = OnnxLoadLimits::default();
+    let weights = weights();
     let plan = plan_with_selected_host_regions(
         &graph,
         std::slice::from_ref(&slot),
         vec![(slot.ep, claim.clone())],
+        &weights,
+        None,
         &limits,
     )
     .unwrap();
@@ -3094,7 +3097,7 @@ fn compiled_host_partition_passes_the_original_offer_to_compile() {
     let error = execute(
         &changed,
         &graph,
-        &weights(),
+        &weights,
         std::slice::from_ref(&slot),
         &[],
         &limits,
@@ -3108,11 +3111,97 @@ fn compiled_host_partition_passes_the_original_offer_to_compile() {
     );
     assert!(host.compiled_host_claims.lock().unwrap().is_empty());
 
-    let error = execute(&plan, &graph, &weights(), &[slot], &[], &limits)
+    let error = execute(&plan, &graph, &weights, &[slot], &[], &limits)
         .err()
         .expect("the fixture must stop at compilation");
     assert!(error.to_string().contains("recorded model source path"));
     assert_eq!(*host.compiled_host_claims.lock().unwrap(), [claim]);
+}
+
+#[test]
+fn selected_host_regions_discover_compiled_fallback_without_reassigning_the_seed() {
+    let graph = primitive_add_relu_graph();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let path = std::path::absolute("selected-host-source.onnx").unwrap();
+    let providers = [
+        ProviderPlacement {
+            ep: EpId(17),
+            provider: linked_compile_only_cpu(&weights, limits),
+        },
+        ProviderPlacement {
+            ep: EpId(9),
+            provider: linked_compile_only_cpu(&weights, limits),
+        },
+    ];
+    let nodes = graph.topological_order().unwrap();
+    let [add, relu] = nodes.as_slice() else {
+        panic!("fixture requires Add followed by Relu");
+    };
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let seed = SourceRegionClaim::query_with_retained_regions(
+        providers[0].provider.as_ref(),
+        &graph,
+        &resolver,
+        Some(&path),
+        &[&[*relu]],
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
+    assert_eq!(seed.node_ids, [*add]);
+    let relative_path = plan_with_selected_host_regions(
+        &graph,
+        &providers,
+        vec![(providers[0].ep, seed.clone())],
+        &weights,
+        Some(Path::new("relative.onnx")),
+        &limits,
+    )
+    .unwrap_err();
+    assert!(
+        relative_path
+            .to_string()
+            .contains("absolute source model path")
+    );
+    let plan = plan_with_selected_host_regions(
+        &graph,
+        &providers,
+        vec![(providers[0].ep, seed.clone())],
+        &weights,
+        Some(&path),
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(plan.host_model_path.as_deref(), Some(path.as_path()));
+    assert_eq!(plan.partitions.len(), 2);
+    for (index, part) in plan.partitions.iter().enumerate() {
+        assert_eq!(part.ep, providers[index].ep);
+        assert_eq!(part.nodes, [nodes[index]]);
+        assert!(matches!(
+            part.execution,
+            PartitionExecution::CompiledHost(_)
+        ));
+    }
+    let source = plan.legalized_graph.as_deref().unwrap();
+    assert_eq!(
+        plan.partitions[0]
+            .selected_source_offer(source, &providers[0].provider)
+            .unwrap(),
+        Some(&seed),
+    );
+    let x = Tensor::from_f32(&[4], &[-5., 4., -12., 30.]).unwrap();
+    let inputs = [("x", &x)];
+    let unrelated = Arc::new(WeightStore::new());
+    let wrong_weights =
+        execute(&plan, &graph, &unrelated, &providers, &inputs, &limits).unwrap_err();
+    assert!(
+        wrong_weights
+            .to_string()
+            .contains("initializer store from discovery")
+    );
+    let outputs = execute(&plan, &graph, &weights, &providers, &inputs, &limits).unwrap();
+    assert_eq!(outputs[0].to_vec_f32(), [0., 1., 0., 10.]);
 }
 
 #[test]

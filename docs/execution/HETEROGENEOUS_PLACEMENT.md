@@ -86,8 +86,10 @@ later leaf-backed offers. It leaves later regions split if grouping them would
 create a cycle in the selected execution graph.
 
 For static Host graphs, `hetero::plan_with_selected_host_regions` accepts
-whole offers from providers exposing a Host region compiler, then uses ordinary
-leaf providers for the remaining nodes. It validates the full source cover
+whole offers from providers exposing a Host region compiler. It keeps those
+providers restricted to their selected offers, then asks other providers for
+closed regions around them. Only providers without a Host compiler use the
+leaf adapter. It validates the full source cover
 before execution. The mixed executor confirms each selected offer against
 discovery before compiling it, then runs the artifact through the same
 partition executor and transfer plan. Call `hetero::plan_with_host_region_discovery`
