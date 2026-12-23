@@ -25,10 +25,12 @@ When a mixed plan needs a compiled Host fallback, the session either uses
 the configured provider's compiler or asks it for a compiling fork of the
 same execution context. The fork must retain the device and resource domain;
 a configured fallback is never replaced with an independently funded CPU.
-Ordered Host covers can use that fallback's compiled regions alongside
-legacy extracted regions. Legacy regions still require static geometry and
-cannot carry graph-backed claims into a different executor. The executor
-checks their boundaries before compiling the accepted Host offers.
+Host covers can use compiled fallback regions alongside legacy extracted
+regions. Legacy regions still require static geometry; ordered placement
+also rejects legacy graph-backed claims that cannot be carried into a
+different executor. For both automatic and ordered selection, legacy
+boundary checks run before accepted Host offers compile. A legacy boundary
+decline may retry ordinary placement; a compiled-region failure is terminal.
 
 Standalone Rust callers can configure initialized native EPs with
 `SessionBuilder::execution_providers(ExecutionProviderOrder::new(primary).then(secondary))`
