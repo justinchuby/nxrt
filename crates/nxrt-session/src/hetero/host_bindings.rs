@@ -88,8 +88,7 @@ pub(super) struct RegionBindings {
 #[derive(Default)]
 pub(super) struct HostBindings {
     pub(super) regions: HashMap<usize, RegionBindings>,
-    pub(super) unbound: Vec<OutputSlot>,
-    positions: Vec<usize>,
+    pub(super) bound: HashSet<ValueId>,
 }
 
 impl HeterogeneousExecutor {
@@ -120,7 +119,6 @@ impl HeterogeneousExecutor {
         self.require_host_schedule()?;
         let mut plan = HostBindings::default();
         let mut past = HashSet::new();
-        let mut bound = HashSet::new();
         let ports = self.host_ports();
         for (index, binding) in external.iter_mut().enumerate() {
             let (input, output) = binding.host_ports().ok_or_else(|| {
@@ -130,7 +128,7 @@ impl HeterogeneousExecutor {
                 ))
             })?;
             let (region, input, out) = ports.route(input, output)?;
-            if !bound.insert(out) || input.is_some_and(|id| !past.insert(id)) {
+            if !plan.bound.insert(out) || input.is_some_and(|id| !past.insert(id)) {
                 return Err(unsupported(format!(
                     "duplicate binding for '{}' or '{output}'",
                     binding.name()
@@ -169,30 +167,12 @@ impl HeterogeneousExecutor {
         self.inputs
             .bind_with_external(inputs, |id| past.contains(&id))?;
 
-        // Keep the normal publication path compact. Remap repeated unbound
-        // positions after suppressing every caller-owned output occurrence.
-        let mut remap: Vec<Option<usize>> = Vec::with_capacity(self.outputs.len());
-        for (position, &slot) in self.outputs.iter().enumerate() {
-            let keep = match slot {
-                OutputSlot::Resident(id, _) if bound.contains(&id) => None,
-                OutputSlot::Repeat(first) => remap[first].map(OutputSlot::Repeat),
-                _ => Some(slot),
-            };
-            remap.push(keep.map(|slot| {
-                plan.positions.push(position);
-                plan.unbound.push(slot);
-                plan.unbound.len() - 1
-            }));
-        }
-        let returned = self.execute_bound_plan(
+        let mut outputs = DeviceBindingOutputs::with_capacity(self.outputs.len());
+        self.execute_bound_plan(
             RegionInputs::Tensors(inputs),
             &mut DeviceLane::default(),
-            Some(&mut plan),
+            Publication::Bound(&mut plan, &mut outputs),
         )?;
-        let mut outputs: DeviceBindingOutputs = (0..self.outputs.len()).map(|_| None).collect();
-        for (position, tensor) in plan.positions.into_iter().zip(returned) {
-            outputs[position] = Some(tensor);
-        }
         let mut stats = vec![DeviceBindingTransferStats::default(); external.len()];
         for group in plan.regions.values() {
             for (&index, loan) in group.order.iter().zip(&group.loans) {

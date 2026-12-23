@@ -1,6 +1,43 @@
 use super::*;
 use smallvec::SmallVec;
 
+/// Index the finalized graph once. Every occurrence of one source value
+/// refers to its first result, including when that slot belongs to the caller.
+pub struct OutputPositions {
+    first: FastMap<ValueId, usize>,
+    has_repeats: bool,
+}
+
+impl OutputPositions {
+    pub fn new(graph: &Graph) -> Self {
+        let mut first =
+            FastMap::with_capacity_and_hasher(graph.outputs().len(), Default::default());
+        for (position, &value) in graph.outputs().iter().enumerate() {
+            first.entry(value).or_insert(position);
+        }
+        Self {
+            has_repeats: first.len() != graph.outputs().len(),
+            first,
+        }
+    }
+
+    pub(super) fn contains(&self, value: &ValueId) -> bool {
+        self.first.contains_key(value)
+    }
+
+    /// Return the original position for a repeat. Unique-output graphs
+    /// need no index lookups during publication.
+    pub fn repeated_from(&self, position: usize, value: ValueId) -> Option<usize> {
+        if !self.has_repeats {
+            return None;
+        }
+        self.first
+            .get(&value)
+            .copied()
+            .filter(|&first| first < position)
+    }
+}
+
 /// A control-flow body shares its parent's submission. An independent
 /// region owns completion even if invoked from another executor's kernel.
 pub(super) enum RunBoundary {
@@ -839,7 +876,7 @@ impl Executor {
         for &vid in &self.buffer_candidate_ids {
             if external.inputs.contains_key(&vid)
                 || external.outputs.contains_key(&vid)
-                || self.graph_output_set.contains(&vid)
+                || self.output_positions.contains(&vid)
             {
                 continue;
             }
@@ -888,7 +925,7 @@ impl Executor {
                 if buf.is_borrowed()
                     || external.inputs.contains_key(&vid)
                     || external.outputs.contains_key(&vid)
-                    || self.graph_output_set.contains(&vid)
+                    || self.output_positions.contains(&vid)
                     || self.shared_buffers.contains_key(&vid)
                     || self.seq_elem_values.contains_key(&vid)
                 {
@@ -1055,7 +1092,7 @@ impl Executor {
                 // A graph output's buffer can be *moved* out to the caller
                 // (`try_move_host_output`), which would hand back — and later
                 // free — memory this executor does not own.
-                && !self.graph_output_set.contains(&vid)
+                && !self.output_positions.contains(&vid)
                 // Activation-memory planning can alias another value's storage
                 // onto this one, and that other value is written.
                 && !self.shared_buffers.contains_key(&vid)
@@ -1510,6 +1547,29 @@ impl Executor {
         let mut host_output_bytes = 0usize;
         for output_index in 0..self.graph.outputs().len() {
             let vid = self.graph.outputs()[output_index];
+            if let Some(first) = self.output_positions.repeated_from(output_index, vid) {
+                // The original slot may already own the producer's allocation
+                // or a completed readback. Never consume the producer twice.
+                let duplicate = match &results[first] {
+                    None => None,
+                    Some(SessionOutput::Tensor(tensor)) => {
+                        let copy = self.mark_private_tensor(tensor.try_clone()?);
+                        if copy.dtype != DataType::String {
+                            host_output_bytes += copy.as_bytes().len();
+                        }
+                        Some(SessionOutput::Tensor(copy))
+                    }
+                    Some(SessionOutput::Sequence(value)) => {
+                        Some(SessionOutput::Sequence(value.clone()))
+                    }
+                    Some(SessionOutput::MapSequence(value)) => {
+                        Some(SessionOutput::MapSequence(value.clone()))
+                    }
+                    Some(SessionOutput::Map(value)) => Some(SessionOutput::Map(value.clone())),
+                };
+                results.push(duplicate);
+                continue;
+            }
             if self.value_dtypes.get(&vid) == Some(&DataType::String) {
                 let tensor = self.string_values.remove(&vid).map(Ok).unwrap_or_else(|| {
                     self.string_initializers

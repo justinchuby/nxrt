@@ -495,7 +495,7 @@ impl Executor {
     fn try_release_dead_buffer(&mut self, vid: ValueId, external: &ExternalBindings<'_>) {
         if external.inputs.contains_key(&vid)
             || external.outputs.contains_key(&vid)
-            || self.graph_output_set.contains(&vid)
+            || self.output_positions.contains(&vid)
             || self.shared_buffers.contains_key(&vid)
             || self.seq_elem_values.contains_key(&vid)
         {
@@ -1434,7 +1434,7 @@ impl Executor {
                             || !ctx.shared_buffers.contains_key(&owner))
                         && (self.seq_elem_values.is_empty()
                             || !self.seq_elem_values.contains_key(&owner))
-                        && !self.graph_output_set.contains(&owner)
+                        && !self.output_positions.contains(&owner)
                         && ctx.buffers.get(&owner).is_some_and(|b| !b.is_borrowed()))
                     .then_some(owner)
                 })
