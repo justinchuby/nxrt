@@ -1,0 +1,268 @@
+//! Constant projections and depthwise causal filtering in explicit FP16 compute mode.
+use super::*;
+
+// Pack from the original typed byte range into MIL output rows. The only
+// reordered buffer is the final FP16 constant, even for BF16 checkpoints.
+pub(super) fn projection_constant(
+    g: &Graph,
+    b: &Builder,
+    id: ValueId,
+    shape: &[usize],
+    transpose: bool,
+) -> Result<Tensor> {
+    let dtype = g.value(id).dtype();
+    let shape = if shape.is_empty() { &[1][..] } else { shape };
+    let data = &constant(g, id, dtype)?.data;
+    let count = nxrt_ir::checked_numel(shape).ok_or("projection constant size overflow")?;
+    if count.checked_mul(dtype.byte_size()) != Some(data.len()) || (transpose && shape.len() != 2) {
+        return Err(format!("projection constant {id:?} cannot be packed as {shape:?}").into());
+    }
+    let source = |i: usize| {
+        if transpose {
+            (i % shape[1]) * shape[0] + i / shape[1]
+        } else {
+            i
+        }
+    };
+    match dtype {
+        DataType::Float32 => {
+            let values = floats(g, id)?;
+            embed(b, shape, (0..count).map(|i| values[source(i)]))
+        }
+        DataType::Float16 | DataType::BFloat16 => {
+            let bits = |i: usize| {
+                let offset = 2 * source(i);
+                u16::from_le_bytes([data[offset], data[offset + 1]])
+            };
+            if dtype == DataType::Float16 && !transpose {
+                if (0..count).any(|i| !f16::from_bits(bits(i)).is_finite()) {
+                    return Err(
+                        format!("projection constant {id:?} requires finite FP16 values").into(),
+                    );
+                }
+                return Ok(lower::source(b, shape, Some(data))?);
+            }
+            embed(
+                b,
+                shape,
+                (0..count).map(|i| {
+                    if dtype == DataType::BFloat16 {
+                        half::bf16::from_bits(bits(i)).to_f32()
+                    } else {
+                        f16::from_bits(bits(i)).to_f32()
+                    }
+                }),
+            )
+        }
+        _ => Err(
+            format!("projection constant {id:?} requires floating-point data, got {dtype:?}")
+                .into(),
+        ),
+    }
+}
+
+pub(super) fn gemm(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
+    let nd = g
+        .effective_opset(n)
+        .is_some_and(|v| v >= nxrt_ir::gemm::ND_GEMM_OPSET);
+    let trans_b = if nd {
+        nxrt_ir::gemm::linear_trans_b(g, n)
+            .ok_or("Gemm requires unit coefficients and untransposed A")?
+    } else {
+        if !(2..=3).contains(&n.inputs().len())
+            || n.attr("transB").and_then(|a| a.as_int()) != Some(1)
+            || !n.attributes.iter().all(|(key, a)| match key.as_str() {
+                "transB" => true,
+                "transA" => a.as_int() == Some(0),
+                "alpha" | "beta" => a.as_float() == Some(1.),
+                _ => false,
+            })
+        {
+            return Err("legacy Gemm requires transposed weights and unit coefficients".into());
+        }
+        true
+    };
+    let weight = input(n, 1)?;
+    let dtype = g.value(weight).dtype();
+    if !n
+        .input_values()
+        .chain(n.outputs().iter().flatten().copied())
+        .all(|v| g.value(v).dtype() == dtype)
+        || x.shape() != dims(g, input(n, 0)?)?
+    {
+        return Err("Gemm requires matching operand and result types and an untiled input".into());
+    }
+    let shape = dims(g, weight)?;
+    let geometry = nxrt_ir::gemm::GemmGeometry::new(x.shape(), &shape, false, trans_b, nd)?;
+    let result = n
+        .outputs()
+        .first()
+        .copied()
+        .flatten()
+        .ok_or("Gemm requires one output")?;
+    geometry.validate_output(x.shape(), &shape, &dims(g, result)?)?;
+    let (out, k) = (geometry.n, geometry.k);
+    let bias = if n.inputs().len() == 3 {
+        let id = input(n, 2)?;
+        if dims(g, id)? != [out] {
+            return Err("expected Gemm channel bias".into());
+        }
+        Some(projection_constant(g, b, id, &[out], false)?)
+    } else {
+        None
+    };
+    let w = projection_constant(g, b, weight, &[out, k], !trans_b)?;
+    Ok(b.linear(x, &w, bias.as_ref())?)
+}
+
+pub(super) fn rms_norm(b: &Builder, n: &Node, x: &Tensor, scale: &Tensor) -> Result<Tensor> {
+    let mut epsilon = 1e-5;
+    for (name, a) in &n.attributes {
+        match name.as_str() {
+            "epsilon" => {
+                epsilon = a
+                    .as_float()
+                    .ok_or("expected floating point RMSNormalization epsilon")?
+            }
+            "axis"
+                if a.as_int()
+                    .is_some_and(|v| v == -1 || v == x.shape().len() as i64 - 1) => {}
+            "stash_type" if a.as_int() == Some(1) => {}
+            _ => {
+                return Err(format!(
+                    "unsupported RMSNormalization {name}, expected last axis and stash_type 1"
+                )
+                .into());
+            }
+        }
+    }
+    let eps = f16::from_f32(epsilon);
+    if !eps.is_finite() || eps <= f16::ZERO {
+        return Err("RMSNormalization requires positive finite FP16 epsilon".into());
+    }
+    let square = b.multiplication(x, x)?;
+    let mean = b.reduction_mean(&square, &[-1])?;
+    let inv = b.reciprocal_square_root(&mean, epsilon)?;
+    Ok(b.multiplication(&b.multiplication(x, &inv)?, scale)?)
+}
+
+impl Compiler<'_> {
+    pub(super) fn causal_conv(&mut self, n: &Node, live: &HashSet<ValueId>) -> Result<()> {
+        use nxrt_ir::causal_conv_with_state::Dilation;
+        let g = self.g;
+        let version = g
+            .effective_opset(n)
+            .ok_or("missing CausalConvWithState opset")?;
+        let id = input(n, 0)?;
+        let filter = input(n, 1)?;
+        let dtype = g.value(id).dtype();
+        let [batch, c, len] = dims(g, id)?[..] else {
+            return Err("expected NCW activations".into());
+        };
+        let [channels, 1, k] = dims(g, filter)?[..] else {
+            return Err("expected [C,1,K] depthwise filters".into());
+        };
+        if version < 27
+            || channels != c
+            || !(2..=4).contains(&n.inputs().len())
+            || !(1..=2).contains(&n.outputs().len())
+            || n.attributes
+                .keys()
+                .any(|k| !matches!(k.as_str(), "activation" | "ndim" | "dilation"))
+            || n.attr("ndim").is_some_and(|a| a.as_int() != Some(1))
+            || !n
+                .input_values()
+                .chain(n.outputs().iter().flatten().copied())
+                .all(|v| g.value(v).dtype() == dtype)
+        {
+            return Err(
+                "expected opset 27+ depthwise convolution with matching channels and data types"
+                    .into(),
+            );
+        }
+        let activated = match n.attr("activation").map(|a| a.as_str()) {
+            None | Some(Some("none")) => false,
+            Some(Some("silu" | "swish")) => true,
+            _ => return Err("expected activation none, silu or swish".into()),
+        };
+        let dilation = Dilation::parse(n, version)?;
+        let history = dilation.history_usize(k)?;
+        if history > i32::MAX as usize - len || dilation.value() > i32::MAX as i64 {
+            return Err("causal history exceeds MIL shape limits".into());
+        }
+        let x = self.value(id)?;
+        if x.shape() != [batch, c, len] {
+            return Err("expected untiled NCW input".into());
+        }
+        let past = if let Some(Some(previous)) = n.inputs().get(3).copied() {
+            let v = self.value(previous)?;
+            if v.shape() != [batch, c, history] {
+                return Err("expected [batch,channels,history] state".into());
+            }
+            Some(v)
+        } else {
+            None
+        };
+        let b = &self.b;
+        let seq = if let Some(prev) = past {
+            b.concat(&[&prev, &x], 2, false)?
+        } else {
+            x
+        };
+        let pad = if past.is_none() { history } else { 0 };
+        if let Some(Some(state)) = n.outputs().get(1)
+            && live.contains(state)
+        {
+            if dims(g, *state)? != [batch, c, history] {
+                return Err("incorrect causal history output shape".into());
+            }
+            // State is the unactivated input suffix, including prior history
+            // when this chunk is shorter than the receptive field.
+            let count = history.min(seq.shape()[2]);
+            let tail = b.slice(&seq, [0, 0, seq.shape()[2] - count], [batch, c, count])?;
+            let tail = if count < history {
+                let t = b.reshape(&tail, [batch, c, 1, count])?;
+                b.reshape(
+                    &b.pad(
+                        &t,
+                        [0, 0, history - count, 0],
+                        ane::PadFillMode::Constant,
+                        0.,
+                    )?,
+                    [batch, c, history],
+                )?
+            } else {
+                tail
+            };
+            self.values.insert(*state, tail);
+        }
+        let out = n.outputs()[0].ok_or("missing causal convolution result")?;
+        if dims(g, out)? != [batch, c, len] {
+            return Err("expected causal output matching NCW input".into());
+        }
+        let w = projection_constant(g, b, filter, &[c, 1, 1, k], false)?;
+        let bias = if let Some(Some(id)) = n.inputs().get(2).copied() {
+            if dims(g, id)? != [c] {
+                return Err("expected causal convolution channel bias".into());
+            }
+            Some(projection_constant(g, b, id, &[c], false)?)
+        } else {
+            None
+        };
+        let desc = ane::Convolution2dDescriptor {
+            groups: c,
+            dilations: [1, dilation.value() as usize],
+            padding: [0, 0, pad, 0],
+            ..Default::default()
+        };
+        let seq = b.reshape(&seq, [batch, c, 1, seq.shape()[2]])?;
+        let y = b.convolution_2d(&seq, &w, bias.as_ref(), &desc)?;
+        let y = if activated {
+            b.multiplication(&y, &logistic(b, &y)?)?
+        } else {
+            y
+        };
+        self.values.insert(out, b.reshape(&y, [batch, c, len])?);
+        Ok(())
+    }
+}

@@ -1743,3 +1743,225 @@ fn native_overlap_add_preserves_logical_output() {
     }
     assert_eq!(actual, expected[6..70]);
 }
+
+fn mixed_projection(dtype: DataType, coefficient: f32) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let f = DataType::Float32;
+    let x = g.create_value(f, static_shape([1, 4, 8]));
+    g.add_input(x);
+    let scale = weight(&mut g, f, &[8], &[1f32; 8]);
+    let x = op(
+        &mut g,
+        "RMSNormalization",
+        &[x, scale],
+        &[1, 4, 8],
+        &[("epsilon", Attribute::Float(1e-6))],
+    );
+    let mut h = g.create_value(dtype, static_shape([1, 4, 8]));
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![h]);
+    cast.attributes
+        .insert("to".into(), Attribute::Int(dtype.to_onnx().into()));
+    g.insert_node(cast);
+    let encode = |v| {
+        if dtype == DataType::Float16 {
+            f16::from_f32(v).to_bits()
+        } else {
+            half::bf16::from_f32(v).to_bits()
+        }
+    };
+    for (k, out, trans) in [(8, 16, false), (16, 8, true)] {
+        let mut data = vec![0u16; out * k];
+        for j in 0..out {
+            let i = (j + 1) % k;
+            data[if trans { j * k + i } else { i * out + j }] = encode(coefficient);
+        }
+        let w = weight(
+            &mut g,
+            dtype,
+            &if trans { [out, k] } else { [k, out] },
+            &data,
+        );
+        let bias = weight(&mut g, dtype, &[out], &vec![encode(0.125); out]);
+        let y = g.create_value(dtype, static_shape([1, 4, out]));
+        let mut gemm = Node::new(
+            NodeId(0),
+            "Gemm",
+            vec![Some(h), Some(w), Some(bias)],
+            vec![y],
+        );
+        gemm.attributes
+            .insert("transB".into(), Attribute::Int(trans.into()));
+        g.insert_node(gemm);
+        h = y;
+    }
+    let y = op(
+        &mut g,
+        "Cast",
+        &[h],
+        &[1, 4, 8],
+        &[("to", Attribute::Int(1))],
+    );
+    g.add_output(y);
+    g
+}
+
+fn causal_history(past: bool) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let f = DataType::Float32;
+    let x = g.create_value(f, static_shape([1, 8, 2]));
+    g.add_input(x);
+    let w = weight(&mut g, f, &[8, 1, 3], &[1f32, 0.5, 0.25].repeat(8));
+    let mut inputs = vec![Some(x), Some(w)];
+    if past {
+        let prev = g.create_value(f, static_shape([1, 8, 4]));
+        g.add_input(prev);
+        inputs.extend([None, Some(prev)]);
+    }
+    let y = g.create_value(f, static_shape([1, 8, 2]));
+    let state = g.create_value(f, static_shape([1, 8, 4]));
+    let mut n = Node::new(NodeId(0), "CausalConvWithState", inputs, vec![y, state]);
+    n.attributes.insert("dilation".into(), Attribute::Int(2));
+    n.attributes
+        .insert("activation".into(), Attribute::String(b"silu".to_vec()));
+    g.insert_node(n);
+    g.set_outputs(vec![y, state]);
+    g
+}
+
+#[test]
+fn mixed_projection_requires_private_finite_parameters() {
+    for dtype in [DataType::BFloat16, DataType::Float16] {
+        let mut g = mixed_projection(dtype, 1.);
+        let p = plan(&g).unwrap();
+        let program = p.graph.program(&p.outputs, &[Float32]).unwrap();
+        assert_eq!(program.feed_tensors().len(), 1);
+        let mil = program.mil().unwrap();
+        assert_eq!(mil.text.matches("linear(").count(), 2);
+        assert!(!mil.text.contains("transpose("));
+        assert!(mil.text.contains("rsqrt("));
+        let w = g.node(NodeId(2)).inputs()[1].unwrap();
+        g.add_input(w);
+        assert!(plan(&g).is_err());
+        let mut g = mixed_projection(dtype, 1.);
+        g.add_output(g.node(NodeId(3)).outputs()[0].unwrap());
+        assert!(plan(&g).is_err());
+        let error = plan(&mixed_projection(dtype, 1e10))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("finite FP16"), "{error}");
+        let mut g = mixed_projection(dtype, 1.);
+        g.node_mut(NodeId(2))
+            .attributes_mut()
+            .insert("alpha".into(), Attribute::Float(0.5));
+        assert!(plan(&g).is_err());
+    }
+    let mut g = mixed_projection(DataType::BFloat16, 1.);
+    g.node_mut(NodeId(0))
+        .attributes_mut()
+        .insert("axis".into(), Attribute::Int(1));
+    assert!(plan(&g).is_err());
+}
+
+#[test]
+fn causal_state_checks_dilation_and_live_history() {
+    for past in [true, false] {
+        let mut g = causal_history(past);
+        let p = plan(&g).unwrap();
+        assert_eq!(p.outputs[1].shape(), [1, 8, 4]);
+        g.node_mut(NodeId(0))
+            .attributes_mut()
+            .insert("dilation".into(), Attribute::Int(1));
+        assert!(plan(&g).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_projection_and_history_match_reference() {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::{DeviceId, compute_contiguous_strides};
+    let run = |g: Graph, data: &[&[f32]]| {
+        let k = crate::AneExecutionProvider
+            .compile_fp32_with_fp16_compute(&g)
+            .unwrap();
+        let layout = |&id| {
+            let d = dims(&g, id).unwrap();
+            let s = compute_contiguous_strides(&d).unwrap();
+            (d, s)
+        };
+        let feeds = g.inputs().iter().map(layout).collect::<Vec<_>>();
+        let dst = g.outputs().iter().map(layout).collect::<Vec<_>>();
+        let inputs = feeds
+            .iter()
+            .zip(data)
+            .map(|((d, s), x)| {
+                assert_eq!(d.iter().product::<usize>(), x.len());
+                TensorView::new(
+                    DevicePtr(x.as_ptr().cast()),
+                    DataType::Float32,
+                    d,
+                    s,
+                    DeviceId::cpu(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut out = dst
+            .iter()
+            .map(|(d, _)| vec![0f32; d.iter().product()])
+            .collect::<Vec<_>>();
+        let mut outputs = dst
+            .iter()
+            .zip(&mut out)
+            .map(|((d, s), x)| {
+                TensorMut::new(
+                    DevicePtrMut(x.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    d,
+                    s,
+                    DeviceId::cpu(),
+                )
+            })
+            .collect::<Vec<_>>();
+        k.execute(&inputs, &mut outputs).unwrap();
+        out
+    };
+    let x = (0..32)
+        .map(|i| if i < 8 { 0. } else { (i as f32 - 16.) / 16. })
+        .collect::<Vec<_>>();
+    for dtype in [DataType::BFloat16, DataType::Float16] {
+        let out = run(mixed_projection(dtype, 1.), &[&x]);
+        for (row, actual) in x.chunks(8).zip(out[0].chunks(8)) {
+            let rms = (row.iter().map(|v| v * v).sum::<f32>() / 8. + 1e-6).sqrt();
+            for (i, &v) in actual.iter().enumerate() {
+                let expected = row[(i + 2) % 8] / rms + 0.25;
+                assert!((v - expected).abs() < 0.005, "{v} vs {expected}");
+            }
+        }
+    }
+    for past in [false, true] {
+        let previous = [0.25f32, -0.25, 0.5, -0.5].repeat(8);
+        let mut args = vec![&x[..16]];
+        if past {
+            args.push(&previous);
+        }
+        let out = run(causal_history(past), &args);
+        for (i, &v) in out[0].iter().enumerate() {
+            let j = i / 2 * 4 + i % 2;
+            let z = x[i] * 0.25
+                + if past {
+                    previous[j] + previous[j + 2] * 0.5
+                } else {
+                    0.
+                };
+            assert!(
+                (v - z / (1. + (-z).exp())).abs() < 0.003,
+                "{v} vs input {z}"
+            );
+            assert_eq!(out[1][j], if past { previous[j + 2] } else { 0. });
+            assert_eq!(out[1][j + 2], x[i]);
+        }
+    }
+}

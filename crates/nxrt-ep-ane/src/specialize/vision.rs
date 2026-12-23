@@ -72,41 +72,6 @@ pub(super) fn batch_norm(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result
     Ok(b.addition(&b.multiplication(x, &mul)?, &add)?)
 }
 
-pub(super) fn gemm(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
-    if x.shape().len() != 2
-        || !(2..=3).contains(&n.inputs().len())
-        || n.attr("transB").and_then(|a| a.as_int()) != Some(1)
-        || !n.attributes.iter().all(|(k, a)| match k.as_str() {
-            "transB" => true,
-            "transA" => a.as_int() == Some(0),
-            "alpha" | "beta" => a.as_float() == Some(1.),
-            _ => false,
-        })
-    {
-        return Err(
-            "Gemm requires a matrix, transposed constant weights and unit coefficients".into(),
-        );
-    }
-    let weight = input(n, 1)?;
-    let [out, k] = dims(g, weight)?[..] else {
-        return Err("expected Gemm weight matrix".into());
-    };
-    if x.shape()[1] != k {
-        return Err("Gemm input width mismatch".into());
-    }
-    let w = embed(b, &[out, k], floats(g, weight)?.iter().copied())?;
-    let bias = if n.inputs().len() == 3 {
-        let id = input(n, 2)?;
-        if dims(g, id)? != [out] {
-            return Err("expected Gemm channel bias".into());
-        }
-        Some(embed(b, &[out], floats(g, id)?.iter().copied())?)
-    } else {
-        None
-    };
-    Ok(b.linear(x, &w, bias.as_ref())?)
-}
-
 /// Admit only mappings that MIL can represent exactly. A rounded output
 /// extent alone does not recover the coordinate scale in the source graph.
 pub(super) fn resize(
