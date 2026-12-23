@@ -737,6 +737,14 @@ impl MlxTracer {
         s.copy_wrap_bytes += bytes;
     }
 
+    /// A terminal Host scatter with no old-cache import or evaluation.
+    pub(crate) fn record_row_write(&self, bytes: u64, dur: Duration) {
+        self.record_copyout(true, bytes, dur);
+        if self.is_enabled() {
+            self.push_counter("mlx.write_only_scatter", "bytes", bytes as f64);
+        }
+    }
+
     /// **Memory view + timing** — record one boundary output copy-out: whether it was a delta
     /// write (new-rows-only, the shared-KV win) or a full copy, the bytes moved, and the copy
     /// wall time. Folds into the summary (`copy` phase + delta/full split); emits a
