@@ -154,6 +154,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
             max_distance: MAX_DISTANCE,
         }),
         normalization: Default::default(),
+        norm_names: Default::default(),
         epsilon,
         activation,
     };

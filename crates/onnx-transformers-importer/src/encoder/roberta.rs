@@ -278,6 +278,7 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
             shared_groups: None,
             position_encoding: Default::default(),
             normalization: profile.normalization,
+            norm_names: Default::default(),
             namespace,
             weight_prefix: profile.weight_prefix,
             hidden,
