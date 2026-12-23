@@ -463,12 +463,41 @@ impl Bucket {
             kernel,
         }))
     }
+    // Width changes affect the output delta, not padded history. Move the
+    // scratch with its comparison bound. run still checks every live prefix.
+    pub(super) fn take_history(&mut self, old: &mut Self) -> Result<()> {
+        let compatible = self.cap == old.cap
+            && self.ports.len() == old.ports.len()
+            && self.ports.iter().zip(&old.ports).all(|(a, b)| {
+                a.input == b.input
+                    && self.kernel.input_shapes[a.input] == old.kernel.input_shapes[b.input]
+            });
+        let prior = old
+            .kernel
+            .execution
+            .get_mut()
+            .map_err(|_| invalid("Drift KV execution lock poisoned"))?;
+        let next = self
+            .kernel
+            .execution
+            .get_mut()
+            .map_err(|_| invalid("Drift KV execution lock poisoned"))?;
+        if compatible && std::rc::Rc::ptr_eq(&prior.device.0, &next.device.0) {
+            next.history = std::mem::take(&mut prior.history);
+            self.populated = old.populated;
+        } else {
+            prior.history.clear();
+        }
+        old.populated = 0;
+        Ok(())
+    }
+
     pub(super) fn retained_bytes(&self) -> usize {
         self.ports
             .iter()
             .fold(self.kernel.repack_bytes, |sum, port| {
-                // Build checked this extent including the appended block.
-                sum.saturating_add(port.rows * (self.cap + self.width) * port.row_bytes)
+                // Inactive profiles retain only the output delta.
+                sum.saturating_add(port.write.as_ref().map_or(0, |w| w.dst.len() * 4))
             })
     }
 
@@ -905,13 +934,14 @@ fn check_append(width: usize) -> anyhow::Result<()> {
         let alternate_handle = {
             let cache = symbolic.specializations.lock().unwrap();
             cache
-                .alternate
-                .as_ref()
-                .filter(|b| b.cap == expected_cap)
+                .alternates
+                .iter()
+                .find(|b| b.cap == expected_cap)
                 .map(|b| {
                     let exec = b.kernel.execution.lock().unwrap();
                     assert!(exec.inputs.iter().all(Option::is_none));
                     assert!(exec.mappings.is_empty());
+                    assert!(exec.history.is_empty());
                     exec.executable.handle.ptr()
                 })
         };
@@ -987,14 +1017,14 @@ fn check_append(width: usize) -> anyhow::Result<()> {
             }
         }
     }
-    assert_eq!(alternate_hits, 3);
+    assert_eq!(alternate_hits, 5);
     // Simulate a large pack without allocating it. The active bucket's
-    // retained history would push this over the shared inactive budget.
+    // retained delta would push this over the shared inactive budget.
     let mut cache = symbolic.specializations.lock().unwrap();
     cache.bucket.as_mut().unwrap().kernel.repack_bytes = MAX_INACTIVE_PROFILE_BYTES;
-    let next = cache.alternate.take().unwrap();
+    let next = cache.alternates.pop().unwrap();
     cache.activate_bucket(next)?;
-    assert!(cache.alternate.is_none());
+    assert!(cache.alternates.is_empty());
     Ok(())
 }
 
@@ -1167,13 +1197,15 @@ fn early_publication_requires_disjoint_dense_views() {
 }
 
 #[cfg(test)]
-fn half_append_graph(dtype: DataType, width: usize) -> Graph {
+fn half_append_graph(dtype: DataType, width: Option<usize>) -> Graph {
     use nxrt_ir::{Attribute, Dim};
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let past = Dim::Symbolic(g.intern_symbol("past"));
     let total = Dim::Symbolic(g.intern_symbol("total"));
-    let [q, x, k, v, y] = [(); 5].map(|_| g.create_value(dtype, static_shape([1, width, 8])));
+    let width = width.map_or_else(|| Dim::Symbolic(g.intern_symbol("width")), Dim::Static);
+    let [q, x, k, v, y] =
+        [(); 5].map(|_| g.create_value(dtype, vec![Dim::Static(1), width, Dim::Static(8)]));
     let [pk, pv, nk, nv] = [past, past, total, total].map(|t| {
         g.create_value(
             dtype,
@@ -1201,7 +1233,7 @@ fn half_append_graph(dtype: DataType, width: usize) -> Graph {
 
 #[test]
 fn half_append_checks_cache_precision_and_rank() {
-    let mut g = half_append_graph(DataType::Float16, 3);
+    let mut g = half_append_graph(DataType::Float16, Some(3));
     let id = g
         .nodes()
         .values()
@@ -1231,10 +1263,12 @@ fn metal_half_append_causal_cache() -> anyhow::Result<()> {
                 half::bf16::from_f32(v).to_bits()
             }
         };
-        for width in [1, 3, 33] {
-            let g = half_append_graph(f, width);
+        for fixed in [Some(1), Some(3), Some(33), None] {
+            let g = half_append_graph(f, fixed);
             let kernel = prepare(backend.primitive_api.clone(), &g)?;
-            for t in [0, 2, 7, 1, 1024] {
+            let mut history = None;
+            for (t, block) in [(0, 3), (2, 5), (7, 3), (1, 1), (4, 5), (1024, 3)] {
+                let width = fixed.unwrap_or(block);
                 let one = [1, width, 8];
                 let prev = [1, 2, t, 4];
                 let next = [1, 2, t + width, 4];
@@ -1310,7 +1344,16 @@ fn metal_half_append_causal_cache() -> anyhow::Result<()> {
                         .as_any()
                         .downcast_ref::<SymbolicGraph>()
                         .unwrap();
-                    assert!(symbolic.specializations.lock().unwrap().bucket.is_some());
+                    let cache = symbolic.specializations.lock().unwrap();
+                    let bucket = cache.bucket.as_ref().unwrap();
+                    if t < 1024 {
+                        let mut exec = bucket.kernel.execution.lock().unwrap();
+                        let address = exec.history.get_mut(&2).unwrap().host_bytes()?.as_ptr();
+                        assert_eq!(*history.get_or_insert(address), address);
+                        if fixed.is_none() && t == 4 {
+                            assert_eq!(cache.alternates.len(), 2);
+                        }
+                    }
                 }
             }
         }
