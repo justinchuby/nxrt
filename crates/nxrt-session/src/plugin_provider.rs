@@ -3388,7 +3388,7 @@ mod domain_tests {
 
         // The unscoped CPU compiler cannot own RNG state. This is a
         // discovery decline, so the existing mixed leaf path stays available.
-        source.node_mut(cpu_node).op_type = "RandomUniformLike".into();
+        source.node_mut(cpu_node).set_op_type("RandomUniformLike");
         let mut plan = build(source);
         let crate::session_plan::SessionPlan::Mixed { execution, .. } = &plan else {
             panic!(
