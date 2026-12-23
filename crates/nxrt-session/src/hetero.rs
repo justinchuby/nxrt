@@ -66,6 +66,8 @@ use crate::executor::{Executor, executor_owns_node};
 use crate::placement::{EpCandidate, PlacementControl, PlacementPlanner};
 use crate::tensor::{DeviceIoBinding, ExternalMemorySpec, Tensor};
 
+mod transfers;
+use transfers::{TransferBatch, TransferRecovery};
 mod host_bindings;
 use host_bindings::{HostBindings, HostPorts, RegionBindings};
 
@@ -2946,6 +2948,7 @@ fn plan_releases(graph: &Graph, parts: &mut [PartitionExecutor]) {
 /// Persistent executor for an ordered cover. Individual regions may use the
 /// native executor or a compiled plugin. Both use the same boundary lifetimes.
 pub(crate) struct HeterogeneousExecutor {
+    transfers: TransferRecovery,
     inputs: TensorInputPlan,
     host_ports: std::sync::OnceLock<HostPorts>,
     outputs: Box<[OutputSlot]>,
@@ -3252,6 +3255,7 @@ impl HeterogeneousExecutor {
         let shared = SharedBoundaries::plan(&graph, &plan, &provider_by_ep)?;
         Ok(Self {
             shared,
+            transfers: TransferRecovery::default(),
             inputs: TensorInputPlan::new(&graph),
             host_ports: Default::default(),
             outputs: plan_outputs(&graph, &partition_executors)?,
@@ -3275,6 +3279,7 @@ impl HeterogeneousExecutor {
     }
 
     pub(crate) fn warmup_boundaries(&mut self) -> Result<()> {
+        self.transfers.settle()?;
         self.shared.warmup()
     }
 
@@ -3352,7 +3357,6 @@ impl HeterogeneousExecutor {
     }
 
     fn with_device_readback<T>(
-        &self,
         source: &RegionValue,
         lane: &DeviceLane,
         consume: impl FnOnce(&[u8]) -> Result<T>,
@@ -3390,12 +3394,14 @@ impl HeterogeneousExecutor {
     }
 
     fn materialize_on(
-        &self,
+        graph: &Graph,
+        owner: &Arc<dyn ExecutionProvider>,
         transfer: Transfer,
-        residents: &mut RegionValues,
+        batch: &mut TransferBatch<'_>,
         lane: &DeviceLane,
     ) -> Result<()> {
         let Transfer { value, to_ep, .. } = transfer;
+        let residents = &mut *batch.residents;
         let source = residents.get(&(value, transfer.from_ep)).ok_or_else(|| {
             SessionError::Internal(format!(
                 "authoritative value {} on EpId({}) is not resident",
@@ -3405,18 +3411,17 @@ impl HeterogeneousExecutor {
         let source = match source {
             RegionValue::Buffer(source) => source,
             RegionValue::Opaque(_) | RegionValue::FixedOutput { .. } => {
-                let owner = self.providers[&to_ep].clone();
                 if !transfer.to.is_host_accessible() || !owner.device_id().is_host_accessible() {
                     return Err(SessionError::Internal(format!(
                         "selected Device value #{} requires a non-Host destination; this cover supports only Device-to-Host transfer edges",
                         value.0,
                     )));
                 }
-                let metadata = self.graph.value(value);
+                let metadata = graph.value(value);
                 let shape = as_static_shape(metadata.shape()).expect("validated static shape");
                 let mut destination =
                     ResidentValue::allocate(metadata.dtype(), shape, owner.clone())?;
-                self.with_device_readback(source, lane, |bytes| {
+                Self::with_device_readback(source, lane, |bytes| {
                     owner.copy_from_host(bytes, destination.buffer_mut())?;
                     Ok(())
                 })?;
@@ -3430,10 +3435,8 @@ impl HeterogeneousExecutor {
                 )));
             }
         };
-        let owner = Arc::clone(self.providers.get(&to_ep).ok_or_else(|| {
-            SessionError::Internal(format!("missing destination EpId({})", to_ep.0))
-        })?);
-        let mut destination = ResidentValue::allocate(source.dtype, source.shape.clone(), owner)?;
+        let mut destination =
+            ResidentValue::allocate(source.dtype, source.shape.clone(), Arc::clone(owner))?;
         let logical_bytes = source
             .shape
             .iter()
@@ -3469,13 +3472,7 @@ impl HeterogeneousExecutor {
             let host = unsafe { std::slice::from_raw_parts_mut(ptr, logical_bytes) };
             source.owner.copy_to_host_uninit(source.buffer(), host)?;
         } else {
-            let destination_owner = Arc::clone(&destination.owner);
-            let fence = destination_owner.copy_async(
-                source.buffer(),
-                destination.buffer_mut(),
-                logical_bytes,
-            )?;
-            destination_owner.wait_fence(&fence)?;
+            return batch.submit(transfer, destination, logical_bytes);
         }
         residents.insert((value, to_ep), RegionValue::Buffer(destination));
         Ok(())
@@ -3489,21 +3486,24 @@ impl HeterogeneousExecutor {
         lane: &DeviceLane,
         mut caller: Option<&mut RegionBindings>,
     ) -> Result<()> {
-        let ep = self.partitions[partition_index].partition.ep;
-        let input_feeds = &self.partitions[partition_index].input_feeds;
-
-        for input in input_feeds {
-            if let InputSource::Materialize(transfer) = input.source {
-                self.materialize_on(transfer, residents, lane)?;
-                self.last_transfer_count += 1;
-            }
-        }
-
         let part = &mut self.partitions[partition_index];
         let PartitionRunner::Native(child) = &mut part.runner else {
             unreachable!("expected native partition runner");
         };
+        let ep = part.partition.ep;
+        let owner = self
+            .providers
+            .get(&ep)
+            .ok_or_else(|| SessionError::Internal(format!("missing partition EpId({})", ep.0)))?;
         let input_feeds = &part.input_feeds;
+        let mut batch = TransferBatch::new(residents, owner, &mut self.transfers);
+        for input in input_feeds {
+            if let InputSource::Materialize(transfer) = input.source {
+                Self::materialize_on(&self.graph, owner, transfer, &mut batch, lane)?;
+                self.last_transfer_count += 1;
+            }
+        }
+        batch.before_consumer(child.provider())?;
         let output_values = &part.output_values;
         let mut normal_inputs = Vec::new();
         let mut loans = smallvec::SmallVec::<[(&str, crate::HostTensorRef<'_>); 4]>::new();
@@ -3539,7 +3539,8 @@ impl HeterogeneousExecutor {
                     }
                 }
             } else if self.graph.value(*value).dtype() == DataType::String {
-                let tensor = residents
+                let tensor = batch
+                    .residents
                     .get(&(*value, *owner))
                     .and_then(|r| match r {
                         RegionValue::Strings(t) => Some(t),
@@ -3566,12 +3567,9 @@ impl HeterogeneousExecutor {
                 continue;
             }
             let shape = as_static_shape(metadata.shape()).expect("validated static shape");
-            let owner = Arc::clone(self.providers.get(&ep).ok_or_else(|| {
-                SessionError::Internal(format!("missing partition EpId({})", ep.0))
-            })?);
-            let resident = self
-                .shared
-                .resident(value, metadata.dtype(), shape, owner)?;
+            let resident =
+                self.shared
+                    .resident(value, metadata.dtype(), shape, Arc::clone(owner))?;
             output_residents.push((value, resident));
         }
 
@@ -3593,7 +3591,8 @@ impl HeterogeneousExecutor {
             {
                 continue;
             }
-            let resident = residents
+            let resident = batch
+                .residents
                 .get(&(*value, *resident_ep))
                 .and_then(RegionValue::buffer_owner)
                 .ok_or_else(|| {
@@ -3642,6 +3641,7 @@ impl HeterogeneousExecutor {
         }
 
         let returned = child.run_region(&normal_inputs, &loans, &mut bindings)?;
+        batch.completed();
         // Retire all interior descriptors before their residents move.
         bindings.truncate(caller_count);
         if let Some(ports) = caller {
@@ -4107,6 +4107,7 @@ impl HeterogeneousExecutor {
         lane: &mut DeviceLane,
         mut publication: Publication<'_>,
     ) -> Result<()> {
+        self.transfers.settle()?;
         if self.first_device.is_some() && lane.stream.is_none() {
             lane.stream = Some(self.open_cover_stream()?);
         }
@@ -4228,7 +4229,7 @@ impl HeterogeneousExecutor {
                             let metadata = self.graph.value(value);
                             let shape =
                                 as_static_shape(metadata.shape()).expect("validated static shape");
-                            self.with_device_readback(&source, lane, |bytes| {
+                            Self::with_device_readback(&source, lane, |bytes| {
                                 Ok(Tensor::from_raw(metadata.dtype(), shape, bytes)?)
                             })?
                         }
