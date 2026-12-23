@@ -19,6 +19,7 @@
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -171,7 +172,8 @@ impl fmt::Display for EpArtifactNamespace {
 /// Examples: repacked CPU quantized weight tiles, sealed CUDA device buffers,
 /// Metal shared buffers, or NPU context-resident weight handles.
 pub trait SharedEpWeightArtifact: Send + Sync + Any {
-    /// Device or host memory footprint in bytes owned by this compiled artifact.
+    /// Device or host memory footprint in bytes owned by this immutable artifact.
+    /// The registry records this value once, before publishing a successful build.
     fn byte_size(&self) -> usize;
 
     /// Downcast hook so the owning EP recovers its concrete artifact type.
@@ -247,23 +249,35 @@ struct WeightEntry {
     sessions: BTreeSet<u64>,
 }
 
-struct EpWeightArtifactEntry {
-    artifact: Arc<dyn SharedEpWeightArtifact>,
-    sessions: BTreeSet<u64>,
-}
-
+type EpWeightKey = (EpArtifactNamespace, WeightId);
 type EpContextKey = (EpArtifactNamespace, String);
+type EpWeightEntry = ArtifactEntry<dyn SharedEpWeightArtifact, (), usize>;
+type EpContextEntry =
+    ArtifactEntry<dyn SharedEpContextArtifact, BTreeSet<String>, BTreeSet<WeightId>>;
 
-#[derive(Default)]
-struct EpContextArtifactEntry {
-    creation: Arc<Mutex<()>>,
+// Profiles belong to each attached session. Residency describes the shared
+// artifact itself (its packed size or the set of weights in a context).
+struct ArtifactEntry<A: ?Sized, Profile, Residency> {
+    creation: Option<Arc<Mutex<()>>>,
     pending: usize,
-    artifact: Option<Arc<dyn SharedEpContextArtifact>>,
-    sessions: BTreeMap<u64, BTreeSet<String>>,
-    owned_weights: BTreeSet<WeightId>,
+    artifact: Option<Arc<A>>,
+    sessions: BTreeMap<u64, Profile>,
+    residency: Residency,
 }
 
-impl EpContextArtifactEntry {
+impl<A: ?Sized, P, R: Default> Default for ArtifactEntry<A, P, R> {
+    fn default() -> Self {
+        Self {
+            creation: None,
+            pending: 0,
+            artifact: None,
+            sessions: BTreeMap::new(),
+            residency: R::default(),
+        }
+    }
+}
+
+impl<A: ?Sized, P, R> ArtifactEntry<A, P, R> {
     fn is_referenced(&self) -> bool {
         self.pending != 0 || !self.sessions.is_empty()
     }
@@ -275,8 +289,8 @@ type MappingDigestKey = (usize, usize, usize, i32, Vec<usize>);
 struct SharedWeightGroupState {
     sessions: BTreeMap<u64, String>,
     weights: HashMap<WeightId, WeightEntry>,
-    ep_weights: HashMap<(EpArtifactNamespace, WeightId), EpWeightArtifactEntry>,
-    ep_contexts: HashMap<EpContextKey, EpContextArtifactEntry>,
+    ep_weights: HashMap<EpWeightKey, EpWeightEntry>,
+    ep_contexts: HashMap<EpContextKey, EpContextEntry>,
     /// Verified content digests cached per immutable process-unique
     /// `(mapping_id, offset, length, dtype_onnx, dims)` so sibling sessions
     /// sharing an admitted mmap never re-hash multi-GB weights.
@@ -291,29 +305,83 @@ struct SharedWeightGroupInner {
     state: Mutex<SharedWeightGroupState>,
 }
 
-// Pending callers pin the slot before waiting so the creator can leave without
-// retiring the context before they can attach. Release the pin on error and unwind too.
-struct PendingEpContext<'a> {
+type Registry<K, A, P, R> =
+    fn(&mut SharedWeightGroupState) -> &mut HashMap<K, ArtifactEntry<A, P, R>>;
+
+// Pin before waiting. Even if the creator detaches immediately, a waiting
+// sibling can still attach. On failure or unwind the final pin retires an
+// empty slot. No per-key mutex survives the last concurrent miss.
+struct PendingBuild<'a, K: Eq + Hash, A: ?Sized, P, R> {
     group: &'a SharedWeightGroupInner,
-    key: &'a EpContextKey,
-    creation: Arc<Mutex<()>>,
+    key: &'a K,
+    registry: Registry<K, A, P, R>,
 }
 
-impl Drop for PendingEpContext<'_> {
+impl<K: Eq + Hash, A: ?Sized, P, R> Drop for PendingBuild<'_, K, A, P, R> {
     fn drop(&mut self) {
         let retired = {
             let mut state = self.group.state.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = state
-                .ep_contexts
+            let entries = (self.registry)(&mut state);
+            let entry = entries
                 .get_mut(self.key)
-                .expect("pending EP context must retain its registry entry");
+                .expect("pending build pins its slot");
             entry.pending -= 1;
+            if entry.pending == 0 {
+                entry.creation = None;
+            }
             if entry.is_referenced() {
                 return;
             }
-            state.ep_contexts.remove(self.key)
+            entries.remove(self.key)
         };
         drop(retired);
+    }
+}
+
+impl SharedWeightGroupInner {
+    fn acquire<K: Eq + Hash + Clone, A: ?Sized, P, R: Default, E>(
+        &self,
+        key: K,
+        registry: Registry<K, A, P, R>,
+        build: impl FnOnce() -> std::result::Result<Arc<A>, E>,
+        attach: impl FnOnce(&mut ArtifactEntry<A, P, R>),
+        residency: impl FnOnce(&A) -> R,
+    ) -> std::result::Result<(Arc<A>, bool), E> {
+        let creation = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let entries = registry(&mut state);
+            if let Some(entry) = entries.get_mut(&key)
+                && let Some(ready) = entry.artifact.clone()
+            {
+                attach(entry);
+                return Ok((ready, true));
+            }
+            let entry = entries.entry(key.clone()).or_default();
+            entry.pending += 1;
+            entry.creation.get_or_insert_with(Default::default).clone()
+        };
+        let _pin = PendingBuild {
+            group: self,
+            key: &key,
+            registry,
+        };
+        let _creator = creation.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = registry(&mut state).get_mut(&key).expect("pinned slot");
+        if let Some(ready) = entry.artifact.clone() {
+            attach(entry);
+            return Ok((ready, true));
+        }
+        drop(state);
+        // Provider callbacks (including size queries) can re-enter the group.
+        let built = build()?;
+        let footprint = residency(&built);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = registry(&mut state).get_mut(&key).expect("pinned slot");
+        entry.residency = footprint;
+        attach(entry);
+        entry.artifact = Some(built.clone());
+        Ok((built, false))
     }
 }
 
@@ -448,11 +516,11 @@ impl SharedWeightGroup {
 
             state.ep_weights.retain(|_, entry| {
                 entry.sessions.remove(&session_id);
-                if entry.sessions.is_empty() {
-                    dropped_ep_weights.push(Arc::clone(&entry.artifact));
-                    false
-                } else {
+                if entry.is_referenced() {
                     true
+                } else {
+                    dropped_ep_weights.extend(entry.artifact.take());
+                    false
                 }
             });
 
@@ -582,10 +650,10 @@ impl SharedWeightGroup {
     /// Look up or compile an EP-specific compiled weight artifact for
     /// `(namespace, weight_id)` and bind its lifetime to `session`.
     ///
-    /// Returns `(artifact, was_cache_hit)`. `compile` runs outside the group
-    /// lock so concurrent compilations on distinct weights never serialize on
-    /// the mutex; if two threads race on the exact same key, the first winner
-    /// is retained and both callers receive the identical canonical `Arc`.
+    /// Returns `(artifact, was_cache_hit)`. At most one callback runs per
+    /// key, outside the group lock. Waiters reuse the first successful build
+    /// or retry with their own callback on failure. As with contexts, avoid
+    /// recursive dependencies on a key that is already being built.
     pub fn get_or_compile_ep_weight<F, E>(
         &self,
         session: &SharedWeightSessionGuard,
@@ -600,31 +668,15 @@ impl SharedWeightGroup {
             self.ptr_eq(&session.group),
             "SharedWeightSessionGuard must belong to this SharedWeightGroup"
         );
-        let key = (namespace.clone(), weight_id);
-        {
-            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = state.ep_weights.get_mut(&key) {
-                existing.sessions.insert(session.session_id);
-                return Ok((Arc::clone(&existing.artifact), true));
-            }
-        }
-
-        let built = compile()?;
-        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = state.ep_weights.get_mut(&key) {
-            existing.sessions.insert(session.session_id);
-            return Ok((Arc::clone(&existing.artifact), true));
-        }
-        let mut sessions = BTreeSet::new();
-        sessions.insert(session.session_id);
-        state.ep_weights.insert(
-            key,
-            EpWeightArtifactEntry {
-                artifact: Arc::clone(&built),
-                sessions,
+        self.inner.acquire(
+            (namespace.clone(), weight_id),
+            |s| &mut s.ep_weights,
+            compile,
+            |entry| {
+                entry.sessions.insert(session.session_id, ());
             },
-        );
-        Ok((built, false))
+            |artifact| artifact.byte_size(),
+        )
     }
 
     /// Look up an existing EP-compiled weight artifact without compiling one.
@@ -637,7 +689,7 @@ impl SharedWeightGroup {
         state
             .ep_weights
             .get(&(namespace.clone(), weight_id))
-            .map(|e| Arc::clone(&e.artifact))
+            .and_then(|e| e.artifact.clone())
     }
 
     /// Whether an EP-compiled weight artifact for `(namespace, weight_id)` is
@@ -646,7 +698,8 @@ impl SharedWeightGroup {
         let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .ep_weights
-            .contains_key(&(namespace.clone(), weight_id))
+            .get(&(namespace.clone(), weight_id))
+            .is_some_and(|e| e.artifact.is_some())
     }
 
     /// Look up a verified content [`WeightId`] previously cached for an
@@ -701,13 +754,17 @@ impl SharedWeightGroup {
             if !seen.insert(wid) {
                 continue;
             }
-            if let Some(ep_entry) = state.ep_weights.get(&(namespace.clone(), wid)) {
-                bytes = bytes.saturating_add(ep_entry.artifact.byte_size() as u64);
+            if let Some(ep_entry) = state
+                .ep_weights
+                .get(&(namespace.clone(), wid))
+                .filter(|e| e.artifact.is_some())
+            {
+                bytes = bytes.saturating_add(ep_entry.residency as u64);
             } else if let Some(w_entry) = state.weights.get(&wid) {
                 let owned_by_ns_context = state
                     .ep_contexts
                     .iter()
-                    .any(|((ns, _), ctx)| ns == namespace && ctx.owned_weights.contains(&wid));
+                    .any(|((ns, _), ctx)| ns == namespace && ctx.residency.contains(&wid));
                 if owned_by_ns_context {
                     bytes = bytes.saturating_add(w_entry.byte_len as u64);
                 }
@@ -744,39 +801,19 @@ impl SharedWeightGroup {
         let key = (namespace.clone(), context_key.into());
         let profile_name = profile_name.into();
         let owned: BTreeSet<WeightId> = owned_weights.into_iter().collect();
-        let pending = {
-            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = state.ep_contexts.entry(key.clone()).or_default();
-            entry.pending += 1;
-            PendingEpContext {
-                group: &self.inner,
-                key: &key,
-                creation: Arc::clone(&entry.creation),
-            }
-        };
-
-        let _creation = pending.creation.lock().unwrap_or_else(|e| e.into_inner());
-        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (artifact, was_cache_hit) = match state.ep_contexts[&key].artifact.clone() {
-            Some(existing) => (existing, true),
-            None => {
-                drop(state);
-                let built = create()?;
-                state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                (built, false)
-            }
-        };
-        let entry = state
-            .ep_contexts
-            .get_mut(&key)
-            .expect("pending EP context must retain its registry entry");
-        entry.artifact.get_or_insert_with(|| Arc::clone(&artifact));
-        let profiles = entry.sessions.entry(session.session_id).or_default();
-        if !profile_name.is_empty() {
-            profiles.insert(profile_name);
-        }
-        entry.owned_weights.extend(owned);
-        Ok((artifact, was_cache_hit))
+        self.inner.acquire(
+            key,
+            |s| &mut s.ep_contexts,
+            create,
+            |entry| {
+                let profiles = entry.sessions.entry(session.session_id).or_default();
+                if !profile_name.is_empty() {
+                    profiles.insert(profile_name);
+                }
+                entry.residency.extend(owned);
+            },
+            |_| BTreeSet::new(),
+        )
     }
 
     /// Look up an existing shared EP binary context by `(namespace, context_key)`.
@@ -829,7 +866,11 @@ impl SharedWeightGroup {
             deduplicated_hits: state.deduplicated_hits,
             deduplicated_bytes_saved: state.deduplicated_bytes_saved,
             active_sessions: state.sessions.len(),
-            ep_weight_artifacts: state.ep_weights.len(),
+            ep_weight_artifacts: state
+                .ep_weights
+                .values()
+                .filter(|e| e.artifact.is_some())
+                .count(),
             ep_shared_contexts: state
                 .ep_contexts
                 .values()
@@ -890,6 +931,180 @@ mod tests {
         }
         fn as_any(&self) -> &dyn Any {
             self
+        }
+    }
+
+    #[test]
+    fn immutable_size_is_sampled_once_outside_the_registry_lock() {
+        struct Measured {
+            group: SharedWeightGroup,
+            calls: Arc<AtomicUsize>,
+        }
+        impl SharedEpWeightArtifact for Measured {
+            fn byte_size(&self) -> usize {
+                assert!(self.group.inner.state.try_lock().is_ok());
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                64
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+        let group = SharedWeightGroup::new("size");
+        let same_label = SharedWeightGroup::new("size");
+        let ns = EpArtifactNamespace::new("ep", DeviceId::cpu(), "packed");
+        let wid = WeightId::from_digest([3; 32]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let session = group.attach_session("one");
+        group
+            .get_or_compile_ep_weight::<_, EpError>(&session, &ns, wid, || {
+                Ok(Arc::new(Measured {
+                    group: group.clone(),
+                    calls: calls.clone(),
+                }))
+            })
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for _ in 0..3 {
+            assert_eq!(group.resident_weight_bytes_for_namespace(&ns, &[wid]), 64);
+            assert!(!same_label.has_ep_weight(&ns, wid));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(session);
+        assert_eq!(group.stats().ep_weight_artifacts, 0);
+    }
+
+    #[test]
+    fn concurrent_weight_misses_share_only_a_successful_compatible_build() {
+        let timeout = Duration::from_secs(10);
+        let group = SharedWeightGroup::new("concurrent");
+        let ns = EpArtifactNamespace::new("ep", DeviceId::cuda(0), "packed-a");
+        let wid = WeightId::from_digest([7; 32]);
+        let creator = group.attach_session("creator");
+        let waiter = group.attach_session("waiter");
+        let drops = Arc::new(AtomicUsize::new(0));
+        let build = || -> Result<Arc<dyn SharedEpWeightArtifact>> {
+            Ok(Arc::new(DummyEpWeight {
+                bytes: 99,
+                drops: drops.clone(),
+            }))
+        };
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let (group, ns, waiter) = (&group, &ns, &waiter);
+            let first = scope.spawn(move || {
+                let result = group
+                    .get_or_compile_ep_weight(&creator, ns, wid, || {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv_timeout(timeout).unwrap();
+                        build()
+                    })
+                    .unwrap();
+                drop(creator);
+                result
+            });
+            started_rx.recv_timeout(timeout).unwrap();
+            let second = scope.spawn(move || {
+                group
+                    .get_or_compile_ep_weight::<_, EpError>(waiter, ns, wid, || {
+                        panic!("duplicate compile")
+                    })
+                    .unwrap()
+            });
+            let key = (ns.clone(), wid);
+            let deadline = Instant::now() + timeout;
+            while group.inner.state.lock().unwrap().ep_weights[&key].pending != 2 {
+                assert!(Instant::now() < deadline, "waiter did not pin its slot");
+                std::thread::yield_now();
+            }
+            assert!(group.get_ep_weight(ns, wid).is_none());
+            assert!(!group.has_ep_weight(ns, wid));
+            assert_eq!(group.stats().ep_weight_artifacts, 0);
+            assert_eq!(group.resident_weight_bytes_for_namespace(ns, &[wid]), 0);
+            let peer = group.attach_session("independent");
+            let other = EpArtifactNamespace::new("ep", DeviceId::cuda(0), "packed-b");
+            for (namespace, id) in [(ns, WeightId::from_digest([8; 32])), (&other, wid)] {
+                let (_, hit) = group
+                    .get_or_compile_ep_weight(&peer, namespace, id, build)
+                    .unwrap();
+                assert!(!hit);
+            }
+            drop(peer);
+            release_tx.send(()).unwrap();
+            let (a, first_hit) = first.join().unwrap();
+            let (b, second_hit) = second.join().unwrap();
+            assert!(!first_hit && second_hit);
+            assert!(Arc::ptr_eq(&a, &b));
+            assert!(
+                group.inner.state.lock().unwrap().ep_weights[&key]
+                    .creation
+                    .is_none()
+            );
+        });
+        assert!(group.has_ep_weight(&ns, wid));
+        assert_eq!(
+            group.resident_weight_bytes_for_namespace(&ns, &[wid, wid]),
+            99
+        );
+        drop(waiter);
+        assert_eq!(group.stats().ep_weight_artifacts, 0);
+        assert_eq!(group.resident_weight_bytes_for_namespace(&ns, &[wid]), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn failed_weight_creator_unblocks_a_waiter_without_attaching_the_failed_session() {
+        for unwind in [false, true] {
+            let group = SharedWeightGroup::new("retry");
+            let ns = EpArtifactNamespace::new("ep", DeviceId::cuda(0), "format");
+            let wid = WeightId::from_digest([5; 32]);
+            let failed = group.attach_session("failed");
+            let retry = group.attach_session("retry");
+            let (started_tx, started_rx) = mpsc::channel();
+            let timeout = Duration::from_secs(10);
+            std::thread::scope(|scope| {
+                let (group, ns, failed) = (&group, &ns, &failed);
+                let first = scope.spawn(move || {
+                    group.get_or_compile_ep_weight(failed, ns, wid, || {
+                        started_tx.send(()).unwrap();
+                        let key = (ns.clone(), wid);
+                        let deadline = Instant::now() + timeout;
+                        while group.inner.state.lock().unwrap().ep_weights[&key].pending != 2 {
+                            assert!(Instant::now() < deadline, "no waiter");
+                            std::thread::yield_now();
+                        }
+                        if unwind {
+                            panic!("injected provider unwind");
+                        }
+                        Err("injected failure")
+                    })
+                });
+                started_rx.recv_timeout(timeout).unwrap();
+                let (_, hit) = group
+                    .get_or_compile_ep_weight::<_, EpError>(&retry, ns, wid, || {
+                        assert_eq!(group.stats().ep_weight_artifacts, 0);
+                        Ok(Arc::new(DummyEpWeight {
+                            bytes: 42,
+                            drops: Arc::default(),
+                        }))
+                    })
+                    .unwrap();
+                assert!(!hit);
+                if unwind {
+                    assert!(first.join().is_err());
+                } else {
+                    assert!(matches!(first.join().unwrap(), Err("injected failure")));
+                }
+            });
+            drop(retry);
+            assert!(group.inner.state.lock().unwrap().ep_weights.is_empty());
+            assert!(
+                group
+                    .get_or_compile_ep_weight(&failed, &ns, wid, || Err("last attempt"))
+                    .is_err()
+            );
+            assert!(group.inner.state.lock().unwrap().ep_weights.is_empty());
         }
     }
 
