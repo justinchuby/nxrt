@@ -1080,7 +1080,13 @@ impl HeterogeneousExecutor {
             .iter()
             .map(|offer| partition_from_offer(&providers[1], offer.claim().clone()))
             .collect();
-        let selected = select_host_offers(&ports, &retained, &occupied, &host_offers);
+        let selected = select_host_offers(
+            &ports,
+            &retained,
+            &occupied,
+            &host_offers,
+            Some((graph, &providers[0])),
+        )?;
         if occupied.len()
             + selected
                 .iter()
@@ -1479,38 +1485,43 @@ impl HostRegionOffers {
             });
         }
         let mut best = None;
-        let limit_reached = visit_host_covers(&nodes, &by_node, |selected| {
-            if !ports.source_regions_are_schedulable(
-                selected.iter().map(|offer| offer.claim.node_ids.as_slice()),
-            ) {
-                return Ok(true);
-            }
-            let regions = selected
-                .iter()
-                .map(|offer| {
-                    compiled_host_partition(
-                        &offer.provider,
-                        offer.claim.clone(),
-                        Some(&self.source),
-                    )
-                })
-                .collect();
-            let candidate = match self.finalize_cover(regions) {
-                Ok(candidate) => candidate,
-                Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
-                    tracing::trace!(%placement_summary, "declining a complete Host cover");
+        let limit_reached = visit_disjoint_covers(
+            &nodes,
+            &by_node,
+            |offer| &offer.claim.node_ids,
+            |selected| {
+                if !ports.source_regions_are_schedulable(
+                    selected.iter().map(|offer| offer.claim.node_ids.as_slice()),
+                ) {
                     return Ok(true);
                 }
-                Err(error) => return Err(error),
-            };
-            if admit_resources(&candidate)? {
-                self.consider_cover(&planner, &mut best, candidate)?;
-            }
-            // An unpriced or lower-bound winner can never be displaced.
-            Ok(best
-                .as_ref()
-                .is_none_or(|winner| winner.comparable_time().is_some()))
-        })?;
+                let regions = selected
+                    .iter()
+                    .map(|offer| {
+                        compiled_host_partition(
+                            &offer.provider,
+                            offer.claim.clone(),
+                            Some(&self.source),
+                        )
+                    })
+                    .collect();
+                let candidate = match self.finalize_cover(regions) {
+                    Ok(candidate) => candidate,
+                    Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
+                        tracing::trace!(%placement_summary, "declining a complete Host cover");
+                        return Ok(true);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if admit_resources(&candidate)? {
+                    self.consider_cover(&planner, &mut best, candidate)?;
+                }
+                // An unpriced or lower-bound winner can never be displaced.
+                Ok(best
+                    .as_ref()
+                    .is_none_or(|winner| winner.comparable_time().is_some()))
+            },
+        )?;
         if limit_reached {
             tracing::debug!(
                 source_nodes = nodes.len(),
@@ -1594,10 +1605,11 @@ impl HostRegionOffers {
 }
 
 /// Visit disjoint complete covers, returning whether the trial limit was hit.
-fn visit_host_covers<'a>(
+fn visit_disjoint_covers<'a, T>(
     nodes: &[NodeId],
-    by_node: &HashMap<NodeId, Vec<&'a HostRegionOffer>>,
-    mut visit: impl FnMut(&[&'a HostRegionOffer]) -> Result<bool>,
+    by_node: &HashMap<NodeId, Vec<&'a T>>,
+    members: impl Fn(&'a T) -> &'a [NodeId],
+    mut visit: impl FnMut(&[&'a T]) -> Result<bool>,
 ) -> Result<bool> {
     const EXTRA_HOST_COVER_TRIALS: usize = 64;
     if nodes.is_empty() {
@@ -1606,7 +1618,7 @@ fn visit_host_covers<'a>(
     }
     let mut remaining = nodes.len().saturating_add(EXTRA_HOST_COVER_TRIALS);
     let mut covered = HashSet::with_capacity(nodes.len());
-    let mut selected: Vec<&HostRegionOffer> = Vec::new();
+    let mut selected: Vec<&T> = Vec::new();
     // Each frame tries offers for the first uncovered node. Its parent
     // owns the last selected offer, undone when this frame is exhausted.
     let mut frames = vec![(0, 0)];
@@ -1618,7 +1630,7 @@ fn visit_host_covers<'a>(
         let Some(offer) = next else {
             frames.pop();
             if let Some(parent) = selected.pop() {
-                for id in &parent.claim.node_ids {
+                for id in members(parent) {
                     covered.remove(id);
                 }
             }
@@ -1629,10 +1641,11 @@ fn visit_host_covers<'a>(
         }
         remaining -= 1;
         *choice += 1;
-        if offer.claim.node_ids.iter().any(|id| covered.contains(id)) {
+        let member_ids = members(offer);
+        if member_ids.iter().any(|id| covered.contains(id)) {
             continue;
         }
-        covered.extend(offer.claim.node_ids.iter().copied());
+        covered.extend(member_ids.iter().copied());
         selected.push(offer);
         if let Some(next_pivot) =
             ((*pivot + 1)..nodes.len()).find(|&index| !covered.contains(&nodes[index]))
@@ -1643,7 +1656,7 @@ fn visit_host_covers<'a>(
                 return Ok(false);
             }
             selected.pop();
-            for id in &offer.claim.node_ids {
+            for id in member_ids {
                 covered.remove(id);
             }
         }
@@ -1720,7 +1733,8 @@ fn select_host_offers<'a>(
     retained: &[Partition],
     covered: &HashSet<NodeId>,
     offers: &'a [SourceRegionClaim],
-) -> Vec<&'a SourceRegionClaim> {
+    completion: Option<(&Graph, &ProviderPlacement)>,
+) -> Result<Vec<&'a SourceRegionClaim>> {
     let eligible = || {
         offers.iter().filter(|offer| {
             offer.node_ids.iter().all(|id| !covered.contains(id)) && view.closed_source_ports(offer)
@@ -1746,23 +1760,71 @@ fn select_host_offers<'a>(
             true
         })
         .collect();
-    if chosen.is_empty() || schedulable(&chosen) {
-        return chosen;
-    }
-    chosen.clear();
-    occupied.clear();
-    for offer in eligible() {
-        if offer.node_ids.iter().any(|id| occupied.contains(id)) {
-            continue;
+    if !chosen.is_empty() && !schedulable(&chosen) {
+        chosen.clear();
+        occupied.clear();
+        for offer in eligible() {
+            if offer.node_ids.iter().any(|id| occupied.contains(id)) {
+                continue;
+            }
+            chosen.push(offer);
+            if schedulable(&chosen) {
+                occupied.extend(offer.node_ids.iter().copied());
+            } else {
+                chosen.pop();
+            }
         }
-        chosen.push(offer);
-        if schedulable(&chosen) {
-            occupied.extend(offer.node_ids.iter().copied());
-        } else {
-            chosen.pop();
+    }
+
+    // At the last provider a partial greedy result cannot execute. Keep the
+    // earlier providers' regions fixed and retry whole offers for the remainder.
+    if let Some((graph, provider)) = completion
+        && covered.len() + occupied.len() < graph.num_nodes()
+    {
+        let mut by_node = HashMap::<_, Vec<_>>::new();
+        for offer in eligible() {
+            for &node in &offer.node_ids {
+                by_node.entry(node).or_default().push(offer);
+            }
+        }
+        if covered.len() + by_node.len() == graph.num_nodes() {
+            let mut nodes = graph.topological_order()?;
+            nodes.retain(|node| !covered.contains(node));
+            let limit_reached = visit_disjoint_covers(
+                &nodes,
+                &by_node,
+                |offer| &offer.node_ids,
+                |candidate| {
+                    if !schedulable(candidate) {
+                        return Ok(true);
+                    }
+                    let tail: Vec<_> = candidate
+                        .iter()
+                        .map(|&offer| compiled_host_partition(provider, offer.clone(), None))
+                        .collect();
+                    match validate_host_cover_shapes(graph, retained.iter().chain(&tail)) {
+                        Ok(()) => {}
+                        Err(SessionError::HeterogeneousExecutionUnsupported {
+                            placement_summary,
+                        }) => {
+                            tracing::trace!(%placement_summary, "declining a Host completion");
+                            return Ok(true);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    chosen = candidate.to_vec();
+                    Ok(false)
+                },
+            )?;
+            if limit_reached {
+                tracing::debug!(
+                    remaining_nodes = nodes.len(),
+                    "Host completion reached its trial limit"
+                );
+            }
         }
     }
-    chosen
+    Ok(chosen)
 }
 
 fn source_view_cache(graph: &Graph) -> Result<GraphViewCache> {
@@ -1806,7 +1868,7 @@ fn select_priority_regions<'a>(
     let mut covered = HashSet::with_capacity(graph.num_nodes());
     covered.extend(regions.iter().flat_map(|part| part.nodes.iter().copied()));
     let mut declines: HashMap<NodeId, Vec<(&str, Cow<'static, str>)>> = HashMap::new();
-    for slot in providers {
+    for (index, slot) in providers.iter().enumerate() {
         if covered.len() == graph.num_nodes() {
             break;
         }
@@ -1835,7 +1897,13 @@ fn select_priority_regions<'a>(
             if discovery.automatic {
                 offers.retain(|offer| compiler.prefers_automatic_host_offer(graph, offer));
             }
-            let selected = select_host_offers(&offer_view, &regions, &covered, &offers);
+            let selected = select_host_offers(
+                &offer_view,
+                &regions,
+                &covered,
+                &offers,
+                (index + 1 == providers.len()).then_some((graph, slot)),
+            )?;
             for offer in selected {
                 for id in &offer.node_ids {
                     covered.insert(*id);
@@ -2140,15 +2208,7 @@ fn plan_host_cover<'a>(
 ) -> Result<HeterogeneousPlan> {
     let graph = source.into();
     let mut plan = plan_selected_regions(Arc::clone(&graph), true, regions)?;
-    if plan
-        .partitions
-        .iter()
-        .all(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
-    {
-        validate_compiled_host_shapes(&graph, &plan.partitions)?;
-    } else {
-        validate_static_values(&graph, graph.values().keys())?;
-    }
+    validate_host_cover_shapes(&graph, plan.partitions.iter())?;
     validate_extracted_graph_claims(&graph, &plan.partitions, &provider)?;
     let mut checked = HashMap::new();
     plan.transfers.retain(|transfer| {
@@ -2170,18 +2230,27 @@ fn plan_host_cover<'a>(
     Ok(plan)
 }
 
-fn validate_compiled_host_shapes(graph: &Graph, partitions: &[Partition]) -> Result<()> {
+fn validate_host_cover_shapes<'a>(
+    graph: &Graph,
+    partitions: impl Iterator<Item = &'a Partition> + Clone,
+) -> Result<()> {
+    if !partitions
+        .clone()
+        .all(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
+    {
+        return validate_static_values(graph, graph.values().keys());
+    }
     validate_static_values(
         graph,
         partitions
-            .iter()
+            .clone()
             .flat_map(|region| region.inputs.iter().chain(&region.outputs))
             .copied(),
     )?;
     // A region can resolve its own symbols, but separate executions cannot
     // check source shape relations between their private intermediates.
     let mut owners = HashMap::new();
-    for (index, region) in partitions.iter().enumerate() {
+    for (index, region) in partitions.enumerate() {
         for &node in &region.nodes {
             for value in graph.node(node).output_values() {
                 for dim in graph.value(value).tensor_shape().into_iter().flatten() {

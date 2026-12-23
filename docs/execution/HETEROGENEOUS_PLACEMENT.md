@@ -130,7 +130,12 @@ to select whole Host offers in provider priority order instead of supplying
 them explicitly. Discovery uses the original graph and its weight store,
 without expanding model-local functions. The first compatible offer wins;
 missing boundary ports, overlaps, and cycles leave the affected nodes eligible
-for later offers or leaf providers. A fully compiled Host cover may keep a
+for later offers or leaf providers. If the last Host provider's greedy
+selection leaves gaps, a bounded search tries its alternative whole offers
+for the remaining nodes without changing earlier assignments. A candidate
+that exposes a symbolic boundary or violates shape relations is skipped.
+This also applies when completing automatic Device offers with a Host fallback.
+A fully compiled Host cover may keep a
 symbolic or data-dependent tensor inside a region. Its shape relations must
 stay private to that region. Graph I/O and region ports still need fixed
 shapes; covers with legacy leaf regions still need a fully static graph.
