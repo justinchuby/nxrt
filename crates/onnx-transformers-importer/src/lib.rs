@@ -18,7 +18,7 @@ mod registry;
 mod resolver;
 mod t5;
 mod vision;
-mod wav2vec2;
+mod waveform;
 mod whisper;
 
 use anyhow::{Context, Result, ensure};
@@ -70,7 +70,10 @@ pub use vision::{
     ImageFeatureLayout, ImportedImageClassifier, ImportedImageFeatures,
     import_image_classification_checkpoint, import_image_feature_checkpoint,
 };
-pub use wav2vec2::{ImportedWav2Vec2, WaveformGeometry, WaveformMask, import_wav2vec2_checkpoint};
+pub use waveform::{
+    ImportedWaveformCtc, ImportedWaveformFeatures, WaveformGeometry, WaveformMask,
+    import_hubert_checkpoint, import_wav2vec2_checkpoint, import_waveform_ctc_checkpoint,
+};
 pub use whisper::{
     ImportedWhisperCheckpoint, ImportedWhisperEncoder, import_whisper_checkpoint,
     import_whisper_encoder_checkpoint,

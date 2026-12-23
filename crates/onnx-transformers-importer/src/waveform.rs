@@ -1,4 +1,4 @@
-//! Evaluation-only base waveform model from Transformers
+//! Evaluation-only waveform models from Transformers
 //! 7c10499824af65dad91c0f7e0122ab6282d5994c.
 use crate::{
     CONFIG, ComponentArtifact, ImportOptions, Roles, bind_component, config::declared_dtype,
@@ -9,9 +9,10 @@ use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
+    component::LinearWeights,
     models::waveform_transformer_encoder::{
-        AffineNorm, Ports, PositionConv, StemConv, StemNorm, TransformerLayer,
-        WaveformTransformerEncoder,
+        AffineNorm, EncoderNormalization, FrameOutput, Ports, PositionConv, StemConv, StemNorm,
+        TransformerLayer, WaveformTransformerEncoder,
     },
     nn::Activation,
 };
@@ -20,9 +21,12 @@ use std::{path::Path, sync::Arc};
 
 pub use nxrt_mobius::models::waveform_transformer_encoder::WaveformGeometry;
 
-pub(crate) const REGISTRATION: crate::family_registry::FamilyRegistration =
+pub(crate) const WAV2VEC2: crate::family_registry::FamilyRegistration =
     crate::family_registry::FamilyRegistration::new("wav2vec2")
         .with_explicit_component("import_wav2vec2_checkpoint");
+pub(crate) const HUBERT: crate::family_registry::FamilyRegistration =
+    crate::family_registry::FamilyRegistration::new("hubert")
+        .with_explicit_component("import_hubert_checkpoint");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaveformMask {
@@ -38,14 +42,21 @@ pub enum WaveformMask {
 /// audio preprocessing. Batch is nonempty and the input width must be at least
 /// `geometry.minimum_samples(batch)`. Mask mode selects the graph input schema.
 ///
-/// Outputs, in order: Float32 `last_hidden_state` `[batch, frames, hidden_size]`
-/// and Float32 `extract_features` `[batch, frames, conv_dim[-1]]` (normalized,
-/// not linearly projected). Both have `geometry.frames(samples)` frames,
-/// including padded queries when present. No logits or text decoding.
-pub struct ImportedWav2Vec2 {
+/// Output `last_hidden_state` is Float32 `[batch, frames, hidden_size]`.
+/// Wav2Vec2 also returns normalized `extract_features` before projection.
+/// Outputs have `geometry.frames(samples)` frames, including padded queries.
+pub struct ImportedWaveformFeatures {
     pub graph: Graph,
     pub weights: Arc<WeightStore>,
     pub geometry: WaveformGeometry,
+}
+
+pub struct ImportedWaveformCtc {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub geometry: WaveformGeometry,
+    pub vocab_size: usize,
+    pub blank_token_id: usize,
 }
 
 /// Import the original local SafeTensors for an eval-mode `Wav2Vec2Model`.
@@ -58,35 +69,168 @@ pub fn import_wav2vec2_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
     mask: WaveformMask,
-) -> Result<ImportedWav2Vec2> {
-    ensure!(
-        options.context_limit.is_none(),
-        "Wav2Vec2 waveform import does not take a text context_limit; omit that option"
-    );
-    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    let define = prepare(&bytes)?;
-    let source = open_checkpoint_weights(directory, admission.clone())?;
-    let definition = define(&source)?;
-    let (graph, geometry) = definition.build(
+) -> Result<ImportedWaveformFeatures> {
+    import_features(directory, admission, options, mask, Family::Wav2Vec2)
+}
+
+/// Import the original local SafeTensors for an eval-mode `HubertModel`.
+/// Input preprocessing and optional right-padding follow the waveform feature contract.
+pub fn import_hubert_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    mask: WaveformMask,
+) -> Result<ImportedWaveformFeatures> {
+    import_features(directory, admission, options, mask, Family::Hubert)
+}
+
+/// Import raw Float32 frame `logits` for adapter-free Wav2Vec2 or HuBERT CTC.
+/// The caller supplies waveform preprocessing, crops to valid frames using
+/// the same input lengths, and performs CTC collapse or beam search.
+pub fn import_waveform_ctc_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    mask: WaveformMask,
+) -> Result<ImportedWaveformCtc> {
+    let (definition, source) = open_waveform(directory, &admission, options, Task::Ctc)?;
+    let Output::Ctc {
+        head,
+        vocab_size,
+        blank_token_id,
+    } = definition.output
+    else {
+        anyhow::bail!("waveform CTC import must select a frame-projection head");
+    };
+    let (graph, geometry) = definition.encoder.build(
         options.graph_limits,
-        Ports {
-            waveform: "input_values",
-            attention_mask: (mask == WaveformMask::RightPadded).then_some("attention_mask"),
-            hidden: "last_hidden_state",
-            features: "extract_features",
-        },
+        ports(
+            mask,
+            FrameOutput::Projection {
+                name: "logits",
+                weights: &head,
+            },
+        ),
     )?;
-    let (component, weights) = bind_component(
-        "Wav2Vec2 waveform features",
+    let (artifact, weights) = bind_component(
+        "waveform_ctc",
         ComponentArtifact::from_graph(graph),
         &source,
         admission,
     )?;
-    Ok(ImportedWav2Vec2 {
+    Ok(ImportedWaveformCtc {
+        graph: artifact.into_parts().0,
+        weights,
+        geometry,
+        vocab_size,
+        blank_token_id,
+    })
+}
+
+fn import_features(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    mask: WaveformMask,
+    family: Family,
+) -> Result<ImportedWaveformFeatures> {
+    let (definition, source) =
+        open_waveform(directory, &admission, options, Task::Features(family))?;
+    let (graph, geometry) = definition.encoder.build(
+        options.graph_limits,
+        ports(
+            mask,
+            FrameOutput::Features {
+                hidden: "last_hidden_state",
+                extracted: (family == Family::Wav2Vec2).then_some("extract_features"),
+            },
+        ),
+    )?;
+    let (component, weights) = bind_component(
+        "waveform_features",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedWaveformFeatures {
         graph: component.into_parts().0,
         weights,
         geometry,
     })
+}
+
+fn ports(mask: WaveformMask, output: FrameOutput<'_>) -> Ports<'_> {
+    Ports {
+        waveform: "input_values",
+        attention_mask: (mask == WaveformMask::RightPadded).then_some("attention_mask"),
+        output,
+    }
+}
+
+fn open_waveform(
+    directory: &Path,
+    admission: &Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    task: Task,
+) -> Result<(Definition, AdmittedSafeTensors)> {
+    ensure!(
+        options.context_limit.is_none(),
+        "waveform import does not take a text context_limit; omit that option"
+    );
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let define = prepare(&bytes, task)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    ensure!(
+        source.tensors().count() <= 16_384,
+        "waveform checkpoint exceeds the 16384-tensor limit; select a smaller original model"
+    );
+    Ok((define(&source)?, source))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Wav2Vec2,
+    Hubert,
+}
+
+impl Family {
+    fn for_type(model_type: &str) -> Result<Self> {
+        match model_type {
+            "wav2vec2" => Ok(Self::Wav2Vec2),
+            "hubert" => Ok(Self::Hubert),
+            _ => anyhow::bail!(
+                "waveform model_type {model_type:?} is unsupported; supply Wav2Vec2 or HuBERT"
+            ),
+        }
+    }
+
+    fn architecture(self, ctc: bool) -> &'static str {
+        match (self, ctc) {
+            (Self::Wav2Vec2, false) => "Wav2Vec2Model",
+            (Self::Wav2Vec2, true) => "Wav2Vec2ForCTC",
+            (Self::Hubert, false) => "HubertModel",
+            (Self::Hubert, true) => "HubertForCTC",
+        }
+    }
+}
+
+enum Task {
+    Features(Family),
+    Ctc,
+}
+
+enum Output {
+    Features,
+    Ctc {
+        head: LinearWeights,
+        vocab_size: usize,
+        blank_token_id: usize,
+    },
+}
+
+struct Definition {
+    encoder: WaveformTransformerEncoder,
+    output: Output,
 }
 
 #[derive(Deserialize)]
@@ -104,6 +248,8 @@ struct Config {
     layer_norm_eps: Option<f32>,
     feat_extract_norm: Option<String>,
     feat_extract_activation: Option<String>,
+    feat_proj_layer_norm: Option<bool>,
+    conv_pos_batch_norm: Option<bool>,
     conv_dim: Option<Vec<usize>>,
     conv_stride: Option<Vec<usize>>,
     conv_kernel: Option<Vec<usize>>,
@@ -121,6 +267,10 @@ struct Config {
     add_cross_attention: Option<bool>,
     mask_time_prob: Option<f32>,
     mask_feature_prob: Option<f32>,
+    #[serde(default = "default_vocab")]
+    vocab_size: Option<usize>,
+    #[serde(default = "default_blank")]
+    pad_token_id: Option<usize>,
     // Training-only, inactive heads, and metadata do not affect base eval.
     #[serde(rename = "activation_dropout")]
     _activation_dropout: Option<IgnoredAny>,
@@ -128,6 +278,12 @@ struct Config {
     _attention_dropout: Option<IgnoredAny>,
     #[serde(rename = "hidden_dropout")]
     _hidden_dropout: Option<IgnoredAny>,
+    #[serde(rename = "hidden_dropout_prob")]
+    _hidden_dropout_prob: Option<IgnoredAny>,
+    #[serde(rename = "feat_extract_dropout")]
+    _feat_extract_dropout: Option<IgnoredAny>,
+    #[serde(rename = "gradient_checkpointing")]
+    _gradient_checkpointing: Option<IgnoredAny>,
     #[serde(rename = "feat_proj_dropout")]
     _feat_proj_dropout: Option<IgnoredAny>,
     #[serde(rename = "feat_quantizer_dropout")]
@@ -186,10 +342,6 @@ struct Config {
     _num_adapter_layers: Option<IgnoredAny>,
     #[serde(rename = "output_hidden_size")]
     _output_hidden_size: Option<IgnoredAny>,
-    #[serde(rename = "vocab_size")]
-    _vocab_size: Option<IgnoredAny>,
-    #[serde(rename = "pad_token_id")]
-    _pad_token_id: Option<IgnoredAny>,
     #[serde(rename = "bos_token_id")]
     _bos_token_id: Option<IgnoredAny>,
     #[serde(rename = "eos_token_id")]
@@ -208,32 +360,44 @@ struct Config {
     _transformers_version: Option<IgnoredAny>,
 }
 
-fn activation(field: &str, value: Option<&str>) -> Result<Activation> {
+fn default_vocab() -> Option<usize> {
+    Some(32)
+}
+
+fn default_blank() -> Option<usize> {
+    Some(0)
+}
+
+fn activation(class: &str, field: &str, value: Option<&str>) -> Result<Activation> {
     Ok(match value.unwrap_or("gelu") {
         "gelu" => Activation::GeluErf,
         "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
         "relu" => Activation::Relu,
         value => anyhow::bail!(
-            "Wav2Vec2 {field}={value:?} is unsupported; supply original GELU or ReLU configuration"
+            "{class} {field}={value:?} is unsupported; supply original GELU or ReLU configuration"
         ),
     })
 }
 
-pub(crate) fn prepare(
+fn prepare(
     bytes: &[u8],
-) -> Result<impl FnOnce(&AdmittedSafeTensors) -> Result<WaveformTransformerEncoder>> {
+    task: Task,
+) -> Result<impl FnOnce(&AdmittedSafeTensors) -> Result<Definition>> {
     let c: Config = serde_json::from_slice(bytes)
-        .context("read Wav2Vec2 config.json; supply the original data-only base-model config")?;
+        .context("read waveform config.json; supply the original data-only model config")?;
+    let family = Family::for_type(&c.model_type)?;
+    let ctc = matches!(task, Task::Ctc);
+    let class = family.architecture(ctc);
     ensure!(
-        c.model_type == "wav2vec2"
-            && matches!(c.architectures.as_slice(), [name] if name == "Wav2Vec2Model"),
-        "Wav2Vec2 waveform import requires model_type=wav2vec2 and architectures=[Wav2Vec2Model]; got {:?} {:?}. Use original base weights, not a CTC or other task checkpoint",
+        !matches!(task, Task::Features(expected) if family != expected)
+            && c.architectures.as_slice() == [class],
+        "waveform route requires architectures=[{class}] in its matching family; got {:?} {:?}. Use the matching feature or CTC importer",
         c.model_type,
         c.architectures
     );
     for (field, enabled) in [
-        ("do_stable_layer_norm", c.do_stable_layer_norm),
         ("add_adapter", c.add_adapter),
+        ("conv_pos_batch_norm", c.conv_pos_batch_norm),
         ("is_decoder", c.is_decoder),
         ("is_encoder_decoder", c.is_encoder_decoder),
         ("add_cross_attention", c.add_cross_attention),
@@ -242,29 +406,30 @@ pub(crate) fn prepare(
     ] {
         ensure!(
             enabled != Some(true),
-            "Wav2Vec2 {field}=true is unsupported; use a standard post-norm base encoder that returns only its final hidden state and normalized features"
+            "{class} {field}=true is unsupported; use the original adapter-free evaluation profile with weight-normalized positional convolution and no auxiliary outputs"
         );
     }
     ensure!(
         c.adapter_attn_dim.is_none(),
-        "Wav2Vec2 adapter_attn_dim={:?} is unsupported; use adapter-free base weights",
+        "{class} adapter_attn_dim={:?} is unsupported; use adapter-free base weights",
         c.adapter_attn_dim
     );
     let dtype = declared_dtype(c.dtype.as_deref(), c.torch_dtype.as_deref())?;
     ensure!(
         dtype == Some(DataType::Float32),
-        "Wav2Vec2 checkpoint dtype {dtype:?} is unsupported; supply original Float32 weights with an explicit dtype declaration, without retyping them"
+        "{class} checkpoint dtype {dtype:?} is unsupported; supply original Float32 weights with an explicit dtype declaration, without retyping them"
     );
     let stem_activation = activation(
+        class,
         "feat_extract_activation",
         c.feat_extract_activation.as_deref(),
     )?;
-    let ffn_activation = activation("hidden_act", c.hidden_act.as_deref())?;
+    let ffn_activation = activation(class, "hidden_act", c.hidden_act.as_deref())?;
     let all_layer_norm = match c.feat_extract_norm.as_deref().unwrap_or("group") {
         "group" => false,
         "layer" => true,
         norm => anyhow::bail!(
-            "Wav2Vec2 feat_extract_norm={norm:?} is unsupported; supply original group or layer normalization"
+            "{class} feat_extract_norm={norm:?} is unsupported; supply original group or layer normalization"
         ),
     };
     let hidden = c.hidden_size.unwrap_or(768);
@@ -279,6 +444,26 @@ pub(crate) fn prepare(
     let pos_kernel = c.num_conv_pos_embeddings.unwrap_or(128);
     let pos_groups = c.num_conv_pos_embedding_groups.unwrap_or(16);
     let positive_i64 = |n: usize| n > 0 && i64::try_from(n).is_ok();
+    let ctc_labels = if ctc {
+        let vocab = c.vocab_size.filter(|&n| positive_i64(n)).with_context(|| {
+            format!(
+                "{class} needs a positive Int64 vocab_size; restore the original CTC label count"
+            )
+        })?;
+        let blank = c.pad_token_id.filter(|&n| n < vocab).with_context(|| {
+            format!(
+                "{class} pad_token_id={:?} must identify the CTC blank in 0..{vocab}",
+                c.pad_token_id
+            )
+        })?;
+        Some((vocab, blank))
+    } else {
+        None
+    };
+    ensure!(
+        family == Family::Hubert || c.feat_proj_layer_norm != Some(false),
+        "Wav2Vec2 requires the original feature projection LayerNorm; feat_proj_layer_norm=false is unsupported"
+    );
     ensure!(
         (1..=32).contains(&conv_dim.len())
             && conv_dim.len() == conv_stride.len()
@@ -291,7 +476,7 @@ pub(crate) fn prepare(
                 .chain(&conv_kernel)
                 .copied()
                 .all(positive_i64),
-        "Wav2Vec2 conv_dim={conv_dim:?}, conv_stride={conv_stride:?}, conv_kernel={conv_kernel:?}, num_feat_extract_layers={:?} must describe 1 to 32 matching convolutions with positive Int64 geometry",
+        "{class} conv_dim={conv_dim:?}, conv_stride={conv_stride:?}, conv_kernel={conv_kernel:?}, num_feat_extract_layers={:?} must describe 1 to 32 matching convolutions with positive Int64 geometry",
         c.num_feat_extract_layers
     );
     ensure!(
@@ -303,18 +488,25 @@ pub(crate) fn prepare(
             && positive_i64(pos_kernel)
             && pos_groups > 0
             && hidden.is_multiple_of(pos_groups),
-        "Wav2Vec2 invalid encoder dimensions: hidden_size={hidden}, num_attention_heads={heads}, intermediate_size={intermediate}, num_hidden_layers={layer_count}, num_conv_pos_embeddings={pos_kernel}, num_conv_pos_embedding_groups={pos_groups}; supply positive Int64 geometry with dividing head/group counts and 1 to 128 Transformer layers"
+        "{class} invalid encoder dimensions: hidden_size={hidden}, num_attention_heads={heads}, intermediate_size={intermediate}, num_hidden_layers={layer_count}, num_conv_pos_embeddings={pos_kernel}, num_conv_pos_embedding_groups={pos_groups}; supply positive Int64 geometry with dividing head/group counts and 1 to 128 Transformer layers"
     );
     ensure!(
         epsilon.is_finite() && epsilon > 0.,
-        "Wav2Vec2 layer_norm_eps={epsilon} must be finite and positive; restore the original epsilon"
+        "{class} layer_norm_eps={epsilon} must be finite and positive; restore the original epsilon"
     );
     let mask_time = c.mask_time_prob.unwrap_or(0.05);
     let mask_feature = c.mask_feature_prob.unwrap_or(0.);
     ensure!(
         (0. ..=1.).contains(&mask_time) && (0. ..=1.).contains(&mask_feature),
-        "Wav2Vec2 mask_time_prob={mask_time}, mask_feature_prob={mask_feature} must be valid probabilities"
+        "{class} mask_time_prob={mask_time}, mask_feature_prob={mask_feature} must be valid probabilities"
     );
+    let prefix = match (family, ctc) {
+        (_, false) => "",
+        (Family::Wav2Vec2, true) => "wav2vec2.",
+        (Family::Hubert, true) => "hubert.",
+    };
+    let feature_layer_norm = c.feat_proj_layer_norm.unwrap_or(true);
+    let pre_norm = c.do_stable_layer_norm.unwrap_or(false);
     Ok(move |set: &AdmittedSafeTensors| {
         let mut roles = Roles {
             source: set.tensors().collect(),
@@ -329,7 +521,7 @@ pub(crate) fn prepare(
             .zip(conv_stride)
             .enumerate()
         {
-            let root = format!("feature_extractor.conv_layers.{i}");
+            let root = format!("{prefix}feature_extractor.conv_layers.{i}");
             let weight = roles.take(&format!("{root}.conv.weight"), &[output, channels, kernel])?;
             let bias = conv_bias
                 .then(|| roles.take(&format!("{root}.conv.bias"), &[output]))
@@ -352,15 +544,23 @@ pub(crate) fn prepare(
             });
             channels = output;
         }
-        let feature_norm = norm(
-            &mut roles,
-            "feature_projection.layer_norm",
+        let feature_norm = feature_layer_norm
+            .then(|| {
+                norm(
+                    &mut roles,
+                    &format!("{prefix}feature_projection.layer_norm"),
+                    channels,
+                    epsilon,
+                )
+            })
+            .transpose()?;
+        let feature_projection = roles.linear(
+            &format!("{prefix}feature_projection.projection"),
+            hidden,
             channels,
-            epsilon,
+            true,
         )?;
-        let feature_projection =
-            roles.linear("feature_projection.projection", hidden, channels, true)?;
-        let pos = "encoder.pos_conv_embed.conv";
+        let pos = format!("{prefix}encoder.pos_conv_embed.conv");
         let modern = [
             format!("{pos}.parametrizations.weight.original0"),
             format!("{pos}.parametrizations.weight.original1"),
@@ -377,7 +577,7 @@ pub(crate) fn prepare(
             (true, false) => modern,
             (false, true) => legacy,
             _ => anyhow::bail!(
-                "Wav2Vec2 {pos} requires one original weight-normalized pair (parametrizations.weight.original0/original1 or weight_g/weight_v), not a mixed or folded convolution"
+                "{class} {pos} requires one original weight-normalized pair (parametrizations.weight.original0/original1 or weight_g/weight_v), not a mixed or folded convolution"
             ),
         };
         let position = PositionConv {
@@ -386,10 +586,20 @@ pub(crate) fn prepare(
             bias: roles.take(&format!("{pos}.bias"), &[hidden])?,
             groups: pos_groups,
         };
-        let input_norm = norm(&mut roles, "encoder.layer_norm", hidden, epsilon)?;
+        let stack_norm = norm(
+            &mut roles,
+            &format!("{prefix}encoder.layer_norm"),
+            hidden,
+            epsilon,
+        )?;
+        let normalization = if pre_norm {
+            EncoderNormalization::PreResidual { output: stack_norm }
+        } else {
+            EncoderNormalization::PostResidual { input: stack_norm }
+        };
         let mut layers = Vec::with_capacity(layer_count);
         for i in 0..layer_count {
-            let path = |role| format!("encoder.layers.{i}.{role}");
+            let path = |role| format!("{prefix}encoder.layers.{i}.{role}");
             layers.push(TransformerLayer {
                 query: roles.linear(&path("attention.q_proj"), hidden, hidden, true)?,
                 key: roles.linear(&path("attention.k_proj"), hidden, hidden, true)?,
@@ -414,25 +624,38 @@ pub(crate) fn prepare(
         // The base source creates this parameter when either probability is
         // positive. Eval without explicitly supplied mask_time_indices never reads it.
         if mask_time > 0. || mask_feature > 0. {
-            roles.take("masked_spec_embed", &[hidden])?;
-            roles.bindings.remove("masked_spec_embed");
+            let key = format!("{prefix}masked_spec_embed");
+            roles.take(&key, &[hidden])?;
+            roles.bindings.remove(&key);
         }
+        let output = if let Some((vocab_size, blank_token_id)) = ctc_labels {
+            Output::Ctc {
+                head: roles.linear("lm_head", vocab_size, hidden, true)?,
+                vocab_size,
+                blank_token_id,
+            }
+        } else {
+            Output::Features
+        };
         ensure!(
             roles.source.is_empty(),
-            "unexpected Wav2Vec2 checkpoint tensor {:?}; supply only original Wav2Vec2Model parameters",
+            "unexpected {class} checkpoint tensor {:?}; supply only original parameters for that architecture",
             roles.source.keys().next()
         );
-        Ok(WaveformTransformerEncoder {
-            stem,
-            stem_activation,
-            feature_norm,
-            feature_projection,
-            position,
-            input_norm,
-            heads,
-            layers,
-            ffn_activation,
-            tensors: roles.bindings,
+        Ok(Definition {
+            encoder: WaveformTransformerEncoder {
+                stem,
+                stem_activation,
+                feature_norm,
+                feature_projection,
+                position,
+                normalization,
+                heads,
+                layers,
+                ffn_activation,
+                tensors: roles.bindings,
+            },
+            output,
         })
     })
 }

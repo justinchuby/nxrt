@@ -474,11 +474,19 @@ substituting a text or image-classifier graph:
 | LayoutLM v1 | `import_layoutlm_checkpoint` | Text IDs, bounding boxes, mask, token types, and positions |
 | Whisper encoder | `import_whisper_encoder_checkpoint` | Checkpoint-sized log-mel features |
 | Wav2Vec2 | `import_wav2vec2_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
+| HuBERT | `import_hubert_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
 | Qwen2-VL visual tower | `import_qwen2_vl_tower_checkpoint` | Packed patches and the matching temporal/spatial grid |
 
-These are feature graphs, not audio transcription, CTC, or multimodal
+These entry points expose features, not audio transcription or multimodal
 generation interfaces. Use the component's documented geometry and input
 validation before dispatch.
+
+`import_waveform_ctc_checkpoint` accepts adapter-free Float32 Wav2Vec2 and
+HuBERT CTC checkpoints, including stable-pre-norm variants. It returns raw
+frame logits, the original blank token ID, and the convolution geometry.
+Use the valid waveform length to determine the output frame count before
+CTC collapse or beam search. HuBERT's positional BatchNorm variant is not
+supported; the imported profiles use weight-normalized positional convolution.
 
 ## Encoder-decoder generation
 
