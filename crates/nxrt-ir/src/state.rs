@@ -342,6 +342,12 @@ fn decode(g: &Graph) -> Result<(KvPlan, Vec<Action>), String> {
     Ok((KvPlan::new(g, ops)?, actions))
 }
 
+/// Validate the experimental region without rewriting the source. Providers
+/// can decline a valid profile and leave the original graph available.
+pub fn inspect_kv(graph: &Graph) -> Result<KvPlan, String> {
+    decode(graph).map(|(plan, _)| plan)
+}
+
 /// Consume an experimental graph and recover a standard tensor graph with
 /// exactly the same public ABI. Retain the returned plan for invocation guards.
 pub fn expand_kv(mut g: Graph) -> Result<(Graph, KvPlan), String> {

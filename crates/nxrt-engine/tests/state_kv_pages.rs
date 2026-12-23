@@ -1,16 +1,16 @@
 //! The existing causal paged GQA is equivalent to a full read only for the
 //! single new row, no window, equal key/value widths and default scale.
-use nxrt_engine::native_decode::{PagedGqaConfig, paged_gqa_decode_step};
+use nxrt_engine::native_decode::PagedKvStep;
 use nxrt_ir::DataType;
 use nxrt_kv::{KvCacheOps, KvDType, LayerKv, PageTensorConfig, PagedKvCache};
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits},
     state::{KvSpec, StateEncoding},
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor, state::StateSession};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{num::NonZeroUsize, sync::Arc};
 
-fn standard_decomposition() -> anyhow::Result<StateSession> {
+fn fixture(encoding: StateEncoding) -> anyhow::Result<nxrt_ir::Graph> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 8,
         max_inline_bytes: 0,
@@ -37,34 +37,39 @@ fn standard_decomposition() -> anyhow::Result<StateSession> {
         )
     };
     let q = input("q", 2)?;
+    let other = input("q2", 2)?;
     let k = input("k", 1)?;
     let v = input("v", 1)?;
     let next = g.ops().kv_append(&past, &k, &v)?;
     let y = g.ops().kv_attention(&q, &next, None)?;
+    let z = g.ops().kv_attention(&other, &next, None)?;
     g.output("context", &y)?;
+    g.output("second", &z)?;
     g.kv_output(&past, &next)?;
-    let (graph, _) = g
-        .finish_component_with_encoding(StateEncoding::ExperimentalV1)?
-        .into_parts();
-    Ok(InferenceSession::builder()
-        .device(DevicePreference::Cpu)
-        .build_state_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))?)
+    Ok(g.finish_component_with_encoding(encoding)?.into_parts().0)
 }
 
 #[test]
 fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::Result<()> {
-    let mut oracle = standard_decomposition()?;
-    let cfg = PagedGqaConfig {
-        num_heads: 2,
-        num_kv_heads: 1,
-        head_dim: 2,
-        scale: std::f32::consts::FRAC_1_SQRT_2,
-        softcap: None,
-        local_window: 0,
+    let g = fixture(StateEncoding::ExperimentalV1)?;
+    let direct = PagedKvStep::probe(&g, None)?.unwrap();
+    let mut oracle = InferenceSession::builder()
+        .device(DevicePreference::Cpu)
+        .build_state_graph(g, Arc::new(nxrt_loader::WeightStore::new()))?;
+    let g = fixture(StateEncoding::Portable)?;
+    assert!(PagedKvStep::probe(&g, None)?.is_none());
+    let feedback = nxrt_ir::state::KvFeedback {
+        past: g.inputs()[..2].try_into().unwrap(),
+        present: g.outputs()[2..].try_into().unwrap(),
+        capacity: NonZeroUsize::new(16).unwrap(),
     };
+    let recognized = PagedKvStep::probe(&g, Some(feedback))?.unwrap();
+    drop(g);
+    let q2 = [0.125, 0., -0.75, 1.];
+    let second = Tensor::from_f32(&[1, 2, 1, 2], &q2)?;
     let q = [0.75, -1.25, 0.25, 0.5];
     let query = Tensor::from_f32(&[1, 2, 1, 2], &q)?;
-    for p in [3, 4, 5] {
+    for p in [0, 3, 4, 5, 15] {
         let mut cache = PagedKvCache::new_with_tensor_config(
             PageTensorConfig {
                 num_layers: 1,
@@ -90,10 +95,8 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
         let key = Tensor::from_f32(&[1, 1, p, 2], &saved.layers[0].key)?;
         let value = Tensor::from_f32(&[1, 1, p, 2], &saved.layers[0].value)?;
         let pages = cache.page_table.get_sequence(root).unwrap().to_vec();
-        let a = cache.fork(root, p)?;
-        let b = cache.fork(root, p)?;
-        for (branch, x) in [(a, 1.5), (b, -0.5)] {
-            assert_eq!(cache.page_table.get_sequence(branch).unwrap(), pages);
+        let mut committed = Vec::new();
+        for (plan, x) in [(&direct, 1.5), (&recognized, -0.5)] {
             let k = [x, -x];
             let v = [x + 2., x - 3.];
             let dk = Tensor::from_f32(&[1, 1, 1, 2], &k)?;
@@ -102,24 +105,41 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
                 ("past_key_values.0.key", &key),
                 ("past_key_values.0.value", &value),
                 ("q", &query),
+                ("q2", &second),
                 ("k", &dk),
                 ("v", &dv),
             ])?;
-            let mut out = [0.; 4];
-            paged_gqa_decode_step(&mut cache, branch, &cfg, &q, &k, &v, 1, p, &mut out)?;
-            for (actual, want) in out.iter().zip(expected[0].to_vec_f32()) {
-                assert!((actual - want).abs() < 2e-5, "P={p}: {actual} vs {want}");
+            let feeds = [("q2", q2.as_slice()), ("k", &k), ("v", &v), ("q", &q)];
+            let before = cache.page_table.sequences.len();
+            let cancelled = plan.stage(&mut cache, root, &feeds)?;
+            assert_eq!(cancelled.contexts().len(), 2);
+            drop(cancelled);
+            assert_eq!(cache.page_table.sequences.len(), before);
+            let staged = plan.stage(&mut cache, root, &feeds)?;
+            for (out, want) in staged.contexts().iter().zip(&expected) {
+                for (actual, want) in out.iter().zip(want.to_vec_f32()) {
+                    assert!((actual - want).abs() < 2e-5, "P={p}: {actual} vs {want}");
+                }
             }
+            let branch = staged.commit();
+            committed.push(branch);
+            assert_eq!(cache.len(branch)?, p + 1);
             let result = cache.materialize_sequence(branch)?;
-            assert_eq!(result.layers[0].key, expected[1].to_vec_f32());
-            assert_eq!(result.layers[0].value, expected[2].to_vec_f32());
+            assert_eq!(result.layers[0].key, expected[2].to_vec_f32());
+            assert_eq!(result.layers[0].value, expected[3].to_vec_f32());
+            if p == 15 {
+                assert!(plan.stage(&mut cache, branch, &feeds).is_err());
+                assert_eq!(cache.len(branch)?, 16);
+            }
             let ids = cache.page_table.get_sequence(branch).unwrap();
             assert_eq!(&ids[..p / 4], &pages[..p / 4]);
             if p % 4 != 0 {
                 assert_ne!(ids[p / 4], pages[p / 4]);
             }
         }
-        // Fail after staging A. Both the retained parent and B survive.
+        let [a, b] = committed[..] else {
+            unreachable!()
+        };
         cache.remove(a)?;
         assert_eq!(cache.len(b)?, p + 1);
         assert_eq!(cache.page_table.get_sequence(root).unwrap(), pages);
@@ -130,6 +150,69 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
         let remaining = cache.materialize_sequence(b)?;
         assert_eq!(&remaining.layers[0].key[2 * p..], &[-0.5, 0.5]);
         cache.remove(b)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn rejection_and_page_exhaustion_do_not_publish_or_leak_candidates() -> anyhow::Result<()> {
+    let g = fixture(StateEncoding::ExperimentalV1)?;
+    let plan = PagedKvStep::probe(&g, None)?.unwrap();
+    use nxrt_kv::{KvQuantConfig, LayerTensorConfig, PageTable};
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    let layers = vec![LayerTensorConfig::new(1, 2)];
+    let quant = KvQuantConfig::homogeneous(KvDType::F32, 1);
+    let bytes = PageTable::planned_pool_bytes(4, 1, &layers, Some(&quant));
+    let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
+    let mut cache = PagedKvCache::new_leased(
+        4,
+        KvDType::F32,
+        layers,
+        1,
+        &governor,
+        Tier::Host,
+        HolderId::new(1),
+    )?;
+    let parent = cache.create_sequence();
+    cache.append_token_kv(
+        parent,
+        &[LayerKv {
+            key: &[3., 4.],
+            value: &[5., 6.],
+        }],
+    )?;
+    let row = &[1., 2.][..];
+    let q = &[1., 0., 0., 1.][..];
+    let pages = cache.page_table.get_sequence(parent).unwrap().to_vec();
+    let live = cache.page_table.live_page_counts();
+    for inputs in [
+        [("q", q), ("q2", q), ("k", row), ("k", row)],
+        [("q", q), ("q2", row), ("k", row), ("v", row)],
+        [("q", q), ("q2", q), ("k", row), ("v", row)],
+    ] {
+        let error = plan
+            .stage(&mut cache, parent, &inputs)
+            .err()
+            .expect("invalid or unfunded append succeeded");
+        if inputs[1].1.len() == 4 && inputs[3].0 == "v" {
+            assert!(
+                matches!(
+                    error.downcast_ref::<nxrt_kv::KvError>(),
+                    Some(nxrt_kv::KvError::MigrationPressure(_))
+                ),
+                "{error:#}"
+            );
+        }
+        assert_eq!(governor.used(Tier::Host), bytes);
+        assert_eq!(cache.page_table.live_page_counts(), live);
+        assert_eq!(cache.page_table.sequences.len(), 1);
+        assert_eq!(cache.page_table.get_sequence(parent).unwrap(), pages);
+        assert_eq!(cache.page_table.pages[&pages[0]].ref_count, 1);
+        assert_eq!(
+            cache.materialize_sequence(parent)?.layers[0].value,
+            [5., 6.]
+        );
     }
     Ok(())
 }

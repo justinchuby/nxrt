@@ -132,9 +132,41 @@ latency, memory and transfer counters. Repeated unmasked invocations may reuse
 the most recent successful shape, dtype and port-order check. No tensor bytes
 are retained. Mask values are always checked again.
 
-The Engine tests `mobius_assembly_package` and `state_kv_pages` separately
-exercise shared external mappings after source removal and compare the existing
-paged GQA path against a guarded tensor session for one append before, on and
-after a page boundary. The latter deliberately selects equivalent geometry.
-Automatic paged dispatch, rollback across multiple resources and device-resident
-KV handoff are outside this initial tensor execution path.
+## Opt-in CPU page execution
+
+The Engine's `native_decode::PagedKvStep::probe` borrows the source graph.
+Pass `None` for an experimental graph or a declared `KvFeedback` for the
+standard graph. A declined region leaves the tensor path available. The
+probe grants no access to a cache. It accepts only a closed single-layer
+append followed by one or more full reads of its successor. All context
+outputs precede the two state outputs. No extra computation may be skipped.
+
+```text
+committed parent ── fork ── append one row ── read Q1, Q2, ...
+      │                          │
+      │                      staged child
+      │                       /        \
+      │                drop or fail    commit
+      │                    │              │
+      └─ still readable    release fork   return new sequence ID
+```
+
+At dispatch the caller supplies a compatible sequence, FP32 page store and
+named contiguous rows. Batch, step and query length must be one, K/V widths
+equal, scaling default and visibility unrestricted. Under these conditions
+the causal GQA kernel at the final position sees exactly the full state.
+The binding check runs before fork. A partial final page uses copy-on-write.
+Additional readers consume that same successor without appending twice.
+Only the explicit export via `materialize_sequence` gathers a full history.
+
+The synchronous Rust borrow keeps the cache exclusive until commit or drop.
+The caller owns both sequence lifetimes after commit and explicitly retires
+the old version. The runtime cannot establish model affinity from an integer
+sequence ID. Never transfer one to another cache. This opt-in adapter does
+not perform graph-wide automatic placement, multi-resource publication or
+asynchronous GPU handoff.
+
+The Engine tests `mobius_assembly_package` and `state_kv_pages` exercise shared
+external mappings, two readers, cancelled candidates, exhausted allocation
+budgets, retained old versions and branches at lengths 0, 3, 4, 5 and 15
+with four rows per page.
