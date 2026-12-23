@@ -170,10 +170,11 @@ impl Kernel for RepeatKernel {
         if expected.contains(&0) {
             return Ok(());
         }
-        if input.dtype == DataType::Float32
-            && output
-                .checked_byte_size()
-                .is_some_and(|bytes| bytes <= MAX_HOST_LAYOUT_BYTES)
+        // Both supported dtypes are byte copies. Keep small shape and index
+        // broadcasts on their existing host-accessible storage.
+        if output
+            .checked_byte_size()
+            .is_some_and(|bytes| bytes <= MAX_HOST_LAYOUT_BYTES)
         {
             // SAFETY: The kernel caller supplies live backing for both
             // views, with readable input and writable output for this run.
