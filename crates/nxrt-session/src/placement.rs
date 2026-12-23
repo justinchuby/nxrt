@@ -1010,9 +1010,9 @@ impl PlacementPlanner {
         if owners.is_empty() {
             return Ok(None);
         }
+        let can_compare_covers = if whole_only { unpinned } else { can_compete };
         if fixed_owner.is_none()
-            && (whole_only
-                || !can_compete
+            && (!can_compare_covers
                 || (unpinned && (!context.compare_unpinned_covers || owners.len() < 2)))
         {
             return Ok(None);
@@ -1034,7 +1034,7 @@ impl PlacementPlanner {
         }
         nxrt_loader::validate_native_source(&source)?;
         let analyses = analyses.unwrap_or_else(|| analyze_graph(&source, self.control.phase).nodes);
-        let shapes = if fixed_owner.is_some() {
+        let shapes = if fixed_owner.is_some() || whole_only {
             // Host cover validation proves all exposed ports static before
             // compilation. Each provider owns its private symbolic geometry.
             ShapeAdmission::StaticHostPorts
@@ -1087,7 +1087,16 @@ impl PlacementPlanner {
             }
             Err(error) => return Err(error),
         };
-        if !ownership_pinned && owners.len() > 1 {
+        if whole_only && fixed_owner.is_none() {
+            // A private-body program has no independent assignments. Keep
+            // the candidate set intact by requiring one exact whole offer
+            // from each eligible owner before pricing any alternative.
+            let offered: BTreeSet<_> = offers.offers().iter().map(|offer| offer.ep()).collect();
+            if !owners.is_subset(&offered) {
+                tracing::trace!("keeping legacy placement for incomplete whole Host offers");
+                return Ok(None);
+            }
+        } else if !ownership_pinned && owners.len() > 1 {
             // Prove the region search can represent the existing independent
             // assignments without asking providers about standalone kernels.
             let independent = offers.independent_node_offers();
@@ -1110,9 +1119,12 @@ impl PlacementPlanner {
                 }
             }
         }
-        match offers
-            .search_with_constraints(self, &constraints, fixed_owner.is_none(), |_| Ok(true))
-        {
+        match offers.search_with_constraints(
+            self,
+            &constraints,
+            fixed_owner.is_none() && !whole_only,
+            |_| Ok(true),
+        ) {
             Ok(selected) => {
                 if unpinned
                     && fixed_owner.is_none()
