@@ -55,6 +55,39 @@ impl ArgReduction {
         })
     }
 
+    fn reduce_dense<T: Copy + PartialOrd>(
+        &self,
+        src: &[T],
+        dst: &mut [std::mem::MaybeUninit<i64>],
+    ) {
+        let [axis, minimum, last, _] = self.parameters;
+        let axis = axis as usize;
+        let length = self.input[axis] as usize;
+        let inner = self.input[axis + 1..].iter().product::<i32>() as usize;
+        for (block, indices) in src
+            .chunks_exact(length * inner)
+            .zip(dst.chunks_exact_mut(inner))
+        {
+            for (j, index) in indices.iter_mut().enumerate() {
+                let mut best = block[j];
+                let mut winner = 0;
+                for i in 1..length {
+                    let value = block[i * inner + j];
+                    let better = if minimum != 0 {
+                        value < best
+                    } else {
+                        value > best
+                    };
+                    if better || (last != 0 && value == best) {
+                        best = value;
+                        winner = i;
+                    }
+                }
+                index.write(winner as i64);
+            }
+        }
+    }
+
     fn compile(&self, backend: Arc<Backend>, dtype: DataType) -> Result<DeviceGraph> {
         let count = self.input.iter().product::<i32>();
         let words = self.output_words()?;
@@ -272,6 +305,30 @@ impl Kernel for ArgKernel {
             destination.cast(),
             output.byte_size(),
         )?;
+        // Bound the complete scan, not just the (often scalar) output.
+        // Word-aligned INT64 buffers can still use the two-word shader.
+        if input.byte_size() <= MAX_HOST_LAYOUT_BYTES
+            && (input.dtype == DataType::Float32 || source.cast::<i64>().is_aligned())
+        {
+            // SAFETY: Dense, disjoint host spans and their alignment were
+            // checked above. The destination need not be initialized.
+            unsafe {
+                let dst =
+                    std::slice::from_raw_parts_mut(destination.cast(), output.byte_size() / 8);
+                if input.dtype == DataType::Float32 {
+                    self.spec.reduce_dense(
+                        std::slice::from_raw_parts(source.cast::<f32>(), input.byte_size() / 4),
+                        dst,
+                    );
+                } else {
+                    self.spec.reduce_dense(
+                        std::slice::from_raw_parts(source.cast::<i64>(), input.byte_size() / 8),
+                        dst,
+                    );
+                }
+            }
+            return Ok(());
+        }
         let mut cache = self.graph.lock().map_err(|_| {
             EpError::KernelFailed("ML Drift index reduction cache lock poisoned".into())
         })?;
@@ -386,6 +443,31 @@ pub(super) fn select_axis_index(
         .replace("args.minimum", &i32::from(minimum).to_string())
         .replace("args.last", &i32::from(last).to_string());
     builder.named_word_shader([(c"src", input)], output, None, &source)
+}
+
+#[test]
+fn dense_arg_reduction_preserves_ties_and_first_nan() {
+    use std::mem::MaybeUninit;
+    let mut spec = ArgReduction {
+        input: [1, 2, 3, 2],
+        parameters: [2, 0, 0, 0],
+        output_shape: vec![2, 2],
+    };
+    let mut dst = [MaybeUninit::new(-1); 4];
+    let nan = f32::NAN;
+    let data = [nan, 0., 2., -0., 3., -1., 1., 4., nan, 5., 2., 5.];
+    // SAFETY: Every slot starts initialized and the reduction only writes i64.
+    let read = |v: MaybeUninit<i64>| unsafe { v.assume_init() };
+    spec.reduce_dense(&data, &mut dst);
+    assert_eq!(dst.map(read), [0, 0, 2, 1]);
+    spec.parameters[2] = 1;
+    spec.reduce_dense(&data, &mut dst);
+    assert_eq!(dst.map(read), [0, 1, 2, 2]);
+    spec.parameters[1] = 1;
+    let lo = i64::MIN;
+    let hi = i64::MAX;
+    spec.reduce_dense(&[hi, lo, hi - 1, lo, hi, 0, 0, 2, -1, 1, lo, 1], &mut dst);
+    assert_eq!(dst.map(read), [1, 1, 2, 2]);
 }
 
 #[test]
