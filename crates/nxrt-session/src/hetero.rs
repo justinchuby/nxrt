@@ -3512,7 +3512,7 @@ fn extract_compiled_host_region(
 }
 
 mod shared;
-use shared::{SharedBacking, SharedBoundaries};
+use shared::{BoundaryLeases, SharedBacking, SharedBoundaryPlan};
 
 struct ResidentValue {
     dtype: DataType,
@@ -4240,6 +4240,7 @@ struct RegionProgram {
     placement_report: String,
     device_scratch_bytes: usize,
     build: NativeRegionBuild,
+    shared: SharedBoundaryPlan,
 }
 
 impl RegionProgram {
@@ -4281,7 +4282,7 @@ pub(crate) struct RegionRouting {
     private_feed: Option<(NativeRegionId, ValueId)>,
     boundary_ports: std::sync::OnceLock<BoundaryPorts>,
     host_output_allocator: Option<crate::HostTensorAllocator>,
-    shared: SharedBoundaries,
+    leases: BoundaryLeases,
     // Stays set after failed retirement, even if a prefix was restored.
     pub(crate) private_outputs: Option<crate::HostTensorAllocator>,
     last_transfer_count: usize,
@@ -4753,6 +4754,7 @@ impl SessionPlan {
             plan_device_submissions(&plan, &mut steps, &native);
         }
         let program = Arc::new(RegionProgram {
+            shared: SharedBoundaryPlan::plan(&graph, &plan, &provider_by_ep)?,
             build,
             outputs,
             first_device: steps
@@ -4789,7 +4791,7 @@ impl RegionRouting {
             memory_owner,
             workspace_locations: Default::default(),
             workspaces: nxrt_executor::selected::RegionWorkspaces::plan(native),
-            shared: SharedBoundaries::plan(&program.graph, &program.plan, &program.providers)?,
+            leases: BoundaryLeases::default(),
             private_outputs: None,
             transfers: TransferRecovery::default(),
             inputs: TensorInputPlan::new(&program.graph),
@@ -4852,10 +4854,14 @@ impl RegionRouting {
             self.memory_owner.clone(),
             self.host_output_allocator.clone(),
         )?;
-        let plan = SessionPlan::routed(native, routes);
+        let mut plan = SessionPlan::routed(native, routes);
         // Revalidate the new compiler products before using a schedule
         // that can overlap independent Host regions with pending Device work.
         plan.require_stateless_regions()?;
+        if self.leases.warmed() {
+            let (routes, _) = plan.routed_mut().expect("just constructed a routed plan");
+            routes.warmup_boundaries(None)?;
+        }
         Ok(plan)
     }
 
@@ -4934,9 +4940,18 @@ impl RegionRouting {
         })
     }
 
-    pub(crate) fn warmup_boundaries(&mut self) -> Result<()> {
-        self.transfers.settle()?;
-        self.shared.warmup()
+    pub(crate) fn warmup_boundaries(&mut self, verify: Option<&mut Self>) -> Result<()> {
+        if verify
+            .as_ref()
+            .is_some_and(|v| !Arc::ptr_eq(&self.program, &v.program))
+        {
+            return Err(SessionError::Internal(
+                "verification boundaries require the original region program".into(),
+            ));
+        }
+        self.program
+            .shared
+            .warmup(&mut self.leases, verify.map(|v| &mut v.leases))
     }
 
     pub(crate) fn placement_report(&self) -> &str {
@@ -5281,8 +5296,13 @@ impl RegionRouting {
                 fresh.buffer_mut().require_backing_release();
                 fresh
             } else {
-                self.shared
-                    .resident(value, metadata.dtype(), shape, Arc::clone(owner))?
+                self.program.shared.resident(
+                    &mut self.leases,
+                    value,
+                    metadata.dtype(),
+                    shape,
+                    Arc::clone(owner),
+                )?
             };
             output_residents.push((value, resident));
         }

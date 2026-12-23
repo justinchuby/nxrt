@@ -9074,7 +9074,7 @@ fn default_executor_opt_in_uses_mixed_plan_instead_of_whole_cpu_fallback() {
     assert!(report.contains("1 node(s) on cpu_ep"), "{report}");
     assert!(report.contains("2 cross-provider transfer(s)"), "{report}");
 
-    executor.warmup().unwrap();
+    executor.warmup(None).unwrap();
     let warmed = executor.cache_stats();
     assert_eq!(
         warmed.entries, 3,
@@ -13195,6 +13195,8 @@ fn check_terminal_host_writers(profile: &str) {
     assert_eq!(other.to_vec_f32(), [16.]);
     drop(lane);
     let before = stats();
+    let error = session.warmup(&[]).unwrap_err();
+    assert!(error.to_string().contains("Quarantined"), "{error}");
     let error = session.enable_verify_sibling().unwrap_err();
     assert!(error.to_string().contains("Quarantined"), "{error}");
     assert!(!session.verify_sibling_ready());
