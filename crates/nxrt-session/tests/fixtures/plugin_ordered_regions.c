@@ -134,13 +134,14 @@ static OrtStatus *governed(const void *memory, const char *name,
 }
 
 static size_t probes;
+static bool no_free_device_memory;
 size_t fixture_memory_probes(void) { return probes; }
 
 static int32_t probe(uint32_t ordinal, NxrtDeviceMemoryInfo *out,
                      char *error, size_t capacity) {
     ++probes;
     if (ordinal != 7) return -1;
-    *out = (NxrtDeviceMemoryInfo){64 << 20, 128 << 20};
+    *out = (NxrtDeviceMemoryInfo){no_free_device_memory ? 0 : 64 << 20, 128 << 20};
     return 0;
 }
 
@@ -151,6 +152,7 @@ static OrtStatus *configured(const void *memory, const char *name,
     size_t factories = 0;
     CHECK(CreateEpFactories(name, base, NULL, out, 1, &factories));
     mode = 20;
+    no_free_device_memory = name && !strcmp(name, "no-free-memory");
     fail_deferred_compile = name && !strcmp(name, "fail-compile");
     duplicate_deferred_claim = name && !strcmp(name, "duplicate-claim");
     return NULL;

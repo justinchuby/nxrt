@@ -527,10 +527,14 @@ fn certified_device_settings<'a>(
     let can_govern_cuts = match memory {
         DevicePlacement::Whole => false,
         DevicePlacement::Governed(_) => true,
-        // Only automatic placement may negotiate a governed replacement for
-        // an initially provider-owned factory.
+        // An ordered candidate can retry on the same Device, but it cannot
+        // replace a caller-owned execution scope or ask for Host completion.
         #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
-        DevicePlacement::Probe { .. } => matches!(mode.selection, Selection::Automatic),
+        DevicePlacement::Probe { .. } => match mode.selection {
+            Selection::Automatic => true,
+            Selection::Ordered(_) => selected.execution_resources.is_none(),
+            Selection::Assigned(_) => false,
+        },
     };
     let single_device = |slot| {
         if can_govern_cuts && !preserve_whole_program {
@@ -645,19 +649,12 @@ pub(super) fn build_whole_candidate(
                 "provider '{}' lost its validated Device graph during placement. Check the registered geometry and tensor ports",
                 plugin.name(),
             ))),
-            Err(SessionError::Optimize(
-                decline @ nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. },
-            )) if matches!(mode.selection, Selection::Ordered(_)) => {
-                Err(SessionError::OrderedProviderDeclined {
-                    reason: decline.to_string(),
-                })
-            }
             Err(error) => Err(error),
         }
     };
     let cover = match memory {
-        DevicePlacement::Whole => plan(ep.clone(), usize::MAX, policy)?,
-        DevicePlacement::Governed(scratch_bytes) => plan(ep.clone(), scratch_bytes, policy)?,
+        DevicePlacement::Whole => plan(ep.clone(), usize::MAX, policy),
+        DevicePlacement::Governed(scratch_bytes) => plan(ep.clone(), scratch_bytes, policy),
         #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
         DevicePlacement::Probe { ordinal } => {
             // The standard factory owns its allocations and may support kernels
@@ -680,20 +677,40 @@ pub(super) fn build_whole_candidate(
                 {
                     decline
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(ordered_device_decline(mode.selection, error)),
             };
-            let (governed, scratch_bytes) =
-                plugin
-                    .probe_governed_mixed_device(ordinal)
-                    .map_err(|error| {
-                        SessionError::ExecutionProviderUnavailable(format!(
-                            "{decline}; could not fund Device regions on ordinal {ordinal}: {error}"
-                        ))
-                    })?;
-            plan(Arc::new(governed), scratch_bytes, policy)?
+            let Some((governed, scratch_bytes)) = plugin
+                .probe_governed_mixed_device(ordinal)
+                .map_err(|error| {
+                    SessionError::ExecutionProviderUnavailable(format!(
+                        "{decline}; could not fund Device regions on ordinal {ordinal}: {error}"
+                    ))
+                })?
+            else {
+                let reason = format!(
+                    "{decline}; no free memory on Device ordinal {ordinal} for a governed cover; free accelerator memory, select another device, or use CPU",
+                );
+                return Err(if matches!(mode.selection, Selection::Ordered(_)) {
+                    SessionError::OrderedProviderDeclined { reason }
+                } else {
+                    SessionError::ExecutionProviderUnavailable(reason)
+                });
+            };
+            plan(Arc::new(governed), scratch_bytes, policy)
         }
     };
-    Ok(cover)
+    cover.map_err(|error| ordered_device_decline(mode.selection, error))
+}
+
+fn ordered_device_decline(selection: Selection, error: SessionError) -> SessionError {
+    match error {
+        SessionError::Optimize(
+            decline @ nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. },
+        ) if matches!(selection, Selection::Ordered(_)) => SessionError::OrderedProviderDeclined {
+            reason: decline.to_string(),
+        },
+        error => error,
+    }
 }
 
 fn automatic_host_fallback(

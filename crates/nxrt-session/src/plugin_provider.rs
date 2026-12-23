@@ -1142,7 +1142,7 @@ impl PluginExecutionProvider {
     pub(crate) fn probe_governed_mixed_device(
         &self,
         ordinal: u32,
-    ) -> nxrt_ep_api::Result<(Self, usize)> {
+    ) -> nxrt_ep_api::Result<Option<(Self, usize)>> {
         use nxrt_ep_api::abi::{GovernedDeviceMemory, StrictDevicePluginSpec};
         use nxrt_memory_api::DeviceKey;
         use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
@@ -1155,10 +1155,7 @@ impl PluginExecutionProvider {
             ))
         })?;
         if info.free_bytes == 0 {
-            return Err(EpError::KernelFailed(format!(
-                "provider '{}' has no free memory on Device ordinal {ordinal} for a mixed cover; free accelerator memory, select another device, or use CPU",
-                self.name(),
-            )));
+            return Ok(None);
         }
         let ledger = LeaseLedger::new_for_device(DeviceKey::device(ordinal), info.free_bytes, 0, 0);
         let memory = GovernedDeviceMemory::new(ordinal, Arc::new(LedgerGovernor::new(ledger)))?;
@@ -1183,7 +1180,7 @@ impl PluginExecutionProvider {
         }?;
         let spec = NativePluginSpec::from(governed);
         let image = library.clone().with_native_spec(&spec)?;
-        Ok((
+        Ok(Some((
             Self {
                 cpu: self.cpu.clone(),
                 identity: Arc::new(PluginIdentity {
@@ -1196,7 +1193,7 @@ impl PluginExecutionProvider {
                 device_placement: None,
             },
             usize::try_from(info.free_bytes).unwrap_or(usize::MAX),
-        ))
+        )))
     }
 
     pub(crate) fn host_context(&self) -> &Arc<dyn ExecutionProvider> {
