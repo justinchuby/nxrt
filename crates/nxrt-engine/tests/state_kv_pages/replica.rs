@@ -3,7 +3,7 @@ use nxrt_engine::native_decode::{
     PagedHistory, PagedKvSession, PagedKvStore, PagedReplica, ReplicaLayout, ReplicaView,
     ReplicaWrites,
 };
-use nxrt_ir::{Graph, Node, NodeId, static_shape};
+use nxrt_ir::{Attribute, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape};
 use nxrt_session::{
     HostTensorAllocator, PluginExecutionProvider,
     plugin_interop::{NativePluginSpec, PluginPlacement, is_plugin_fused_node},
@@ -21,8 +21,14 @@ fn setup() -> anyhow::Result<(PagedKvStore, PagedKvSession)> {
         },
         12,
     );
+    bind(
+        cache,
+        fixture_with_geometry(StateEncoding::ExperimentalV1, 64, 2)?,
+    )
+}
+
+fn bind(cache: PagedKvCache, graph: Graph) -> anyhow::Result<(PagedKvStore, PagedKvSession)> {
     let store = PagedKvStore::new(cache)?;
-    let graph = fixture_with_geometry(StateEncoding::ExperimentalV1, 64, 2)?;
     let proof = KvRowRegion::probe(&graph, None)
         .map_err(anyhow::Error::msg)?
         .unwrap();
@@ -67,10 +73,33 @@ fn indices(value: &Tensor) -> Vec<i32> {
         .collect()
 }
 
+fn reshape(g: &mut Graph, x: ValueId, shape: &[usize]) -> ValueId {
+    let dims = g.create_value(DataType::Int64, static_shape([shape.len()]));
+    let bytes = shape
+        .iter()
+        .flat_map(|&d| (d as i64).to_le_bytes())
+        .collect();
+    g.set_initializer(
+        dims,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![shape.len()],
+            bytes,
+        ))),
+    );
+    let y = g.create_value(DataType::Float32, static_shape(shape.iter().copied()));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Reshape",
+        vec![Some(x), Some(dims)],
+        vec![y],
+    ));
+    y
+}
+
 // Standard ops only. Read the last query from its physical slot and use
 // block-table order for the two logical histories consumed by Attention.
 fn gather() -> Graph {
-    use nxrt_ir::{Attribute, TensorData, ValueId, WeightRef};
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let [keys, values] = ["keys", "values"]
@@ -80,29 +109,6 @@ fn gather() -> Graph {
     let mask = g.create_named_value("mask", DataType::Float32, static_shape([2, 1, 1, 32]));
     for id in [keys, values, blocks, slots, mask] {
         g.add_input(id);
-    }
-    fn reshape(g: &mut Graph, x: ValueId, shape: &[usize]) -> ValueId {
-        let dims = g.create_value(DataType::Int64, static_shape([shape.len()]));
-        let bytes = shape
-            .iter()
-            .flat_map(|&d| (d as i64).to_le_bytes())
-            .collect();
-        g.set_initializer(
-            dims,
-            WeightRef::Inline(Arc::new(TensorData::from_raw(
-                DataType::Int64,
-                vec![shape.len()],
-                bytes,
-            ))),
-        );
-        let y = g.create_value(DataType::Float32, static_shape(shape.iter().copied()));
-        g.insert_node(Node::new(
-            NodeId(0),
-            "Reshape",
-            vec![Some(x), Some(dims)],
-            vec![y],
-        ));
-        y
     }
     let [k, v] = [keys, values].map(|id| {
         let gathered = g.create_value(DataType::Float32, static_shape([2, 2, 16, 1, 2]));
@@ -247,9 +253,7 @@ fn token_major_gather_and_reordered_index_reuse() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires a trusted Host-accessible plugin with FP32 and INT32 shared storage"]
-fn shared_page_gather() -> anyhow::Result<()> {
+fn metal() -> anyhow::Result<Arc<PluginExecutionProvider>> {
     let path = std::env::var_os("NXRT_TEST_PLUGIN_PATH").expect("set NXRT_TEST_PLUGIN_PATH");
     let spec = NativePluginSpec::host(
         path.into(),
@@ -263,6 +267,13 @@ fn shared_page_gather() -> anyhow::Result<()> {
         spec,
         Arc::new(CpuExecutionProvider::new()?),
     )?);
+    Ok(ep)
+}
+
+#[test]
+#[ignore = "requires a trusted Host-accessible plugin with FP32 and INT32 shared storage"]
+fn shared_page_gather() -> anyhow::Result<()> {
+    let ep = metal()?;
     let shared = ep
         .shared_tensor_allocator()?
         .expect("requires shared storage");
@@ -515,5 +526,181 @@ fn completed_replica_outlives_the_source_without_holding_its_grant() -> anyhow::
             .downcast_ref::<StateConflict>(),
         Some(&StateConflict::Foreign)
     );
+    Ok(())
+}
+
+// Read two ragged histories as a standard ONNX graph. An independent
+// CPU state program appends each row and computes the reference contexts.
+fn grouped_graph(query_heads: usize) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let q = g.create_named_value("q", DataType::Float32, static_shape([2, query_heads, 1, 2]));
+    let mask = g.create_named_value("mask", DataType::Float32, static_shape([2, 1, 1, 32]));
+    let blocks = g.create_named_value("blocks", DataType::Int32, static_shape([2, 2]));
+    for id in [q, mask, blocks] {
+        g.add_input(id);
+    }
+    let [k, v] = [("keys", 2), ("values", 3)].map(|(name, width)| {
+        let pool = g.create_named_value(name, DataType::Float32, static_shape([3, 16, 2, width]));
+        g.add_input(pool);
+        let rows = g.create_value(DataType::Float32, static_shape([2, 2, 16, 2, width]));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Gather",
+            vec![Some(pool), Some(blocks)],
+            vec![rows],
+        ));
+        let flat = reshape(&mut g, rows, &[2, 32, 2, width]);
+        let x = g.create_value(DataType::Float32, static_shape([2, 2, 32, width]));
+        let mut t = Node::new(NodeId(0), "Transpose", vec![Some(flat)], vec![x]);
+        t.attributes
+            .insert("perm".into(), Attribute::Ints(vec![0, 2, 1, 3]));
+        g.insert_node(t);
+        x
+    });
+    let y = g.create_named_value(
+        "context",
+        DataType::Float32,
+        static_shape([2, query_heads, 1, 3]),
+    );
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(v), Some(mask)],
+        vec![y],
+    ));
+    g.add_output(y);
+    g
+}
+
+fn grouped(query_heads: usize, plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
+    use nxrt_engine::native_decode::PagedStepResult;
+    use nxrt_kv::LayerTensorConfig;
+    let cache = PagedKvCache::new_with_layer_tensor_configs(
+        16,
+        KvDType::F32,
+        vec![LayerTensorConfig::with_widths(2, 2, 3)],
+        12,
+    );
+    let (store, cpu) = bind(
+        cache,
+        fixture_with_heads(
+            StateEncoding::ExperimentalV1,
+            64,
+            3,
+            [None, None],
+            2,
+            query_heads,
+        )?,
+    )?;
+    let builder = InferenceSession::builder();
+    let builder = match &plugin {
+        Some(ep) => builder.execution_provider(ep.clone()),
+        None => builder.device(nxrt_session::DevicePreference::Cpu),
+    };
+    let mut reader = builder
+        .model_graph(
+            grouped_graph(query_heads),
+            Arc::new(nxrt_loader::WeightStore::new()),
+        )
+        .build()?;
+    let host = reader.host_tensor_allocator()?;
+    let mut replica = if let Some(ep) = plugin {
+        assert!(
+            reader.graph().num_nodes() > 0
+                && reader.graph().nodes().values().all(is_plugin_fused_node)
+        );
+        let shared = ep.shared_tensor_allocator()?.expect("shared storage");
+        store.shared_replica(
+            LAYOUT,
+            &host,
+            &shared,
+            &nxrt_engine::ProcessorAllocationScope::standalone(1964),
+        )?
+    } else {
+        store.host_replica(LAYOUT, &host)?
+    };
+    assert_eq!(replica.payload_bytes(), 1964);
+    let query = |base: f32| {
+        (0..query_heads)
+            .flat_map(|h| [base + h as f32 / 4., 1. - h as f32 / 2.])
+            .collect::<Vec<_>>()
+    };
+    let [qa, qb] = [query(0.75), query(-1.25)];
+    let append =
+        |head: &StateHandle<PagedHistory>, x: f32, q: &[f32]| -> anyhow::Result<PagedStepResult> {
+            let k = [x, 1. - x, -0.5 * x, x + 0.5];
+            let v = [x, 1. + x, 0.25 * x, -2. * x, x - 1., 2. + x];
+            let rows = [("q", q), ("q2", q), ("k", &k), ("v", &v)];
+            Ok(cpu
+                .stage(
+                    head.reserve(&head.version()?)?,
+                    KvRowInputs::unmasked(&rows),
+                )?
+                .publish()?)
+        };
+    let a = store.start()?;
+    for i in 0..16 {
+        append(&a, i as f32 / 8., &qa)?;
+    }
+    let b = a.pin()?.fork();
+    let first = append(&a, 3., &qa)?;
+    append(&b, -1., &qb)?;
+    append(&b, -2., &qb)?;
+    let second = append(&b, -3., &qb)?;
+    let mut check =
+        |pair: [(&PagedStepResult, &[f32]); 2], pages: usize, rows: usize| -> anyhow::Result<()> {
+            let view = replica
+                .bind(&pair.map(|(step, _)| step.state.get().replica_input(NonZeroUsize::MIN)))?;
+            assert_eq!(view.writes.pages, pages);
+            // Two heads with K width two and V width three per row.
+            assert_eq!(view.writes.kv_bytes, rows * 2 * (2 + 3) * size_of::<f32>());
+            let mut mask = [f32::NEG_INFINITY; 64];
+            for (row, (step, _)) in mask.chunks_exact_mut(32).zip(pair) {
+                row[..step.state.get().rows()].fill(0.);
+            }
+            let q = Tensor::from_f32(&[2, query_heads, 1, 2], &pair.map(|(_, q)| q).concat())?;
+            let mask = Tensor::from_f32(&[2, 1, 1, 32], &mask)?;
+            let got = reader.run(&[
+                ("q", &q),
+                ("blocks", view.block_table),
+                ("mask", &mask),
+                ("keys", &view.layers[0][0]),
+                ("values", &view.layers[0][1]),
+            ])?[0]
+                .to_vec_f32();
+            let expected = pair.map(|(step, _)| step.contexts[0].as_slice()).concat();
+            assert_eq!(got.len(), 2 * query_heads * 3);
+            assert_eq!(expected.len(), got.len());
+            for (i, (&x, &y)) in got.iter().zip(&expected).enumerate() {
+                assert!(
+                    (x - y).abs() < 3e-5,
+                    "element {i} with {query_heads} heads: {x} vs {y}"
+                );
+            }
+            Ok(())
+        };
+    check([(&first, &qa), (&second, &qb)], 3, 16 + 1 + 3)?;
+    check([(&second, &qb), (&first, &qa)], 0, 0)?;
+    let next = append(&a, 4., &qa)?;
+    check([(&next, &qa), (&second, &qb)], 1, 2)?;
+    check([(&first, &qa), (&second, &qb)], 1, 1)
+}
+
+#[test]
+fn grouped_page_reads_match_committed_cpu_contexts() -> anyhow::Result<()> {
+    for heads in [2, 4] {
+        grouped(heads, None)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin and shared FP32 and INT32 storage"]
+fn shared_grouped_page_reads() -> anyhow::Result<()> {
+    let ep = metal()?;
+    for heads in [2, 4] {
+        grouped(heads, Some(ep.clone()))?;
+    }
     Ok(())
 }

@@ -488,6 +488,13 @@ Use the valid waveform length to determine the output frame count before
 CTC collapse or beam search. HuBERT's positional BatchNorm variant is not
 supported; the imported profiles use weight-normalized positional convolution.
 
+`import_waveform_classification_checkpoint` returns sequence logits for
+Wav2Vec2 and HuBERT, or frame logits for Wav2Vec2 audio frame classification.
+It preserves the original softmax-weighted block inputs and outputs when
+`use_weighted_layer_sum` is enabled. Sequence pooling averages projected
+frames and excludes right padding when a waveform attention mask is supplied.
+Frame logits retain the full frame width, including padded queries.
+
 ## Encoder-decoder generation
 
 `import_whisper_checkpoint` imports a Float32 `WhisperForConditionalGeneration`

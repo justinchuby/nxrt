@@ -312,10 +312,16 @@ the copy path. Caller inputs and initializers retain their original owners.
   be graph outputs. Later Host consumers use their planned Device-to-Host
   copies, which also serve public output publication. Pairs with Device
   consumers of their outputs stay eager. The lane refills inputs in place, owns
-  captured Device storage, and releases captures on drop. Declined pairs use
-  ordinary execution.
-  The first eligible run includes a warmup and a recording attempt. A failed
-  capture or replay is reported for that run and is not retried in that lane.
+  private Device storage, and releases captures on drop. Ineligible pairs
+  keep their ordinary placement. The first eligible run warms the sequence
+  and attempts recording. A clean recording decline publishes the completed
+  warmup once. Later calls refill the same buffers and submit the certified
+  sequence with one fence. Only successful captures count toward
+  `captured_device_pair_count`. A failed submission, recording or replay
+  fails that run and disables the pair in that lane.
+  The `session.fixed_device_pair_prepare` span includes the first run and
+  records `captured`. Subsequent calls use `session.device_pair_replay` or
+  `session.fixed_device_pair_run` according to the retained execution mode.
 - Placement estimates charge an inbound realization to its first consuming
   partition. Unknown link rates or symbolic transfer sizes remain unknown,
   rather than appearing as free copies or one-element estimates.

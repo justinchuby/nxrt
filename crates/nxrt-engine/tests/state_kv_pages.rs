@@ -33,6 +33,17 @@ fn fixture_with_masks(
     value_width: usize,
     masks: [Option<&str>; 2],
 ) -> anyhow::Result<nxrt_ir::Graph> {
+    fixture_with_heads(encoding, capacity, value_width, masks, 1, 2)
+}
+
+fn fixture_with_heads(
+    encoding: StateEncoding,
+    capacity: usize,
+    value_width: usize,
+    masks: [Option<&str>; 2],
+    kv_heads: usize,
+    query_heads: usize,
+) -> anyhow::Result<nxrt_ir::Graph> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 8,
         max_inline_bytes: 0,
@@ -44,7 +55,7 @@ fn fixture_with_masks(
         0,
         KvSpec {
             batch: 1.into(),
-            heads: NonZeroUsize::MIN,
+            heads: kv_heads.try_into()?,
             key_width: two,
             value_width: value_width.try_into()?,
             capacity: NonZeroUsize::new(capacity).unwrap(),
@@ -58,10 +69,10 @@ fn fixture_with_masks(
             vec![1.into(), h.into(), 1.into(), width.into()],
         )
     };
-    let q = input("q", 2, 2)?;
-    let other = input("q2", 2, 2)?;
-    let k = input("k", 1, 2)?;
-    let v = input("v", 1, value_width)?;
+    let q = input("q", query_heads, 2)?;
+    let other = input("q2", query_heads, 2)?;
+    let k = input("k", kv_heads, 2)?;
+    let v = input("v", kv_heads, value_width)?;
     let next = g.ops().kv_append(&past, &k, &v)?;
     let first = masks[0]
         .map(|name| g.kv_visibility_input(name, &q, &next))

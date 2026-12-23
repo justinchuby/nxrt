@@ -267,9 +267,11 @@ call on that native stream. The CUDA pilot accepts the warmed direct unary
 path and returns a retained executable without installing a shared graph slot.
 The host owns the executable and all captured bindings together, fences each
 replay before publishing Host snapshots, and can refill inputs in place.
-Recording does not execute or publish outputs. A decline leaves ordinary runs
-available; an unproven failure quarantines the owners. This is not default
-mixed-session capture.
+Recording does not execute or publish outputs. A clean decline keeps the
+completed warmup readable and the bindings reusable. The session lane
+publishes that result directly. Later calls still use ordered Compute on the
+same stream. `is_captured()` reports whether the sequence owns a replay
+executable. An unproven failure quarantines the owners.
 
 `retire_capture` releases only that fixed sequence's fenced executable while
 retaining its bindings. The sequence then runs ordinarily and can be warmed
