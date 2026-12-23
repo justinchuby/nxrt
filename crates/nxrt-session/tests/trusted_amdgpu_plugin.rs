@@ -12,6 +12,8 @@ use prost::Message;
 mod half_tree;
 #[path = "support/legacy_ml_classifier.rs"]
 mod legacy_ml_classifier;
+#[path = "support/mixed_device_cover.rs"]
+mod mixed_device_cover;
 #[path = "support/trusted_amdgpu_rotary.rs"]
 mod rotary;
 
@@ -95,6 +97,41 @@ fn discovered_rocm_plugin_executes_matmul_with_resident_reuse()
         [249_f32, 290., 565., 658.].map(f32::to_ne_bytes).concat()
     );
     Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_schedules_mixed_device_cover() -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+
+    use nxrt_ep_api::abi::GovernedDeviceMemory;
+    use nxrt_ep_cpu::CpuExecutionProvider;
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_session::PluginExecutionProvider;
+    use nxrt_session::plugin_interop::{
+        PluginDeviceGeometry, StrictDevicePluginSpec, amdgpu::discover_amdgpu_plugin_library,
+    };
+
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    // SAFETY: the runner supplies the matching first-party ROCm plugin.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new_configured(
+            discover_amdgpu_plugin_library()?,
+            None,
+            "amdgpu_ep",
+            DeviceType::Rocm,
+            Default::default(),
+            GovernedDeviceMemory::new(0, Arc::new(LedgerGovernor::new(ledger.clone())))?,
+            PluginDeviceGeometry::Static,
+        )
+    }?;
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let provider = Arc::new(PluginExecutionProvider::new(spec, cpu)?);
+    // SAFETY: the first-party AMD factory retains independent ComputeInfos on one HIP context.
+    unsafe { mixed_device_cover::check(provider, ledger) }
 }
 
 #[test]
