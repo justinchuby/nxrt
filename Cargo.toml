@@ -44,7 +44,6 @@ members = [
     "crates/nxrt-cuda-sampling",
     "crates/nxrt-memory-api",
     "crates/nxrt-memory-governor",
-    "crates/nxrt-cpuinfo",
     "crates/nxrt-hostmon",
     "crates/nxrt-loader",
     "crates/onnx-model-package",
@@ -136,7 +135,6 @@ default-members = [
     "crates/nxrt-memory-governor",
     "crates/nxrt-memory-abi",
     "crates/nxrt-memory-host",
-    "crates/nxrt-cpuinfo",
     "crates/nxrt-hostmon",
     "crates/nxrt-loader",
     "crates/onnx-model-package",
@@ -258,7 +256,6 @@ nxrt-cuda-sampling = { path = "crates/nxrt-cuda-sampling", version = "=0.1.0-dev
 nxrt-cuda-memory = { path = "crates/nxrt-cuda-memory", version = "=0.1.0-dev.9" }
 nxrt-memory-api = { path = "crates/nxrt-memory-api", version = "=0.1.0-dev.9" }
 nxrt-memory-governor = { path = "crates/nxrt-memory-governor", version = "=0.1.0-dev.9" }
-nxrt-cpuinfo = { path = "crates/nxrt-cpuinfo", version = "=0.1.0-dev.9" }
 nxrt-hostmon = { path = "crates/nxrt-hostmon", version = "=0.1.0-dev.9" }
 nxrt-loader = { path = "crates/nxrt-loader", version = "=0.1.0-dev.9" }
 onnx-model-package = { path = "crates/onnx-model-package", version = "=0.1.0-dev.9" }

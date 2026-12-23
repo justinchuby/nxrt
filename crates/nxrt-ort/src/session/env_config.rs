@@ -114,9 +114,7 @@ pub(super) fn default_cpu_ort_intra_op_threads_for_available_on(
     // That avoids all-core ORT CPU decode on Windows ARM64 Snapdragon parts,
     // where int4 decode is memory-bandwidth-bound rather than core-count-bound.
     //
-    // TODO: refine with a cache-cluster cap once nxrt-cpuinfo exposes
-    // all cache records; its current wrapper only records the first L2/L3 entry,
-    // so cluster detection is unreliable.
+    // TODO: refine with a cache-cluster cap once CPU cache topology is detected.
     Some(((available / 2).clamp(1, 16)) as i32)
 }
 

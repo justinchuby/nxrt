@@ -2064,7 +2064,7 @@ mod gemm_bt_avx2 {
     /// Runtime detection: AVX2 (256-bit float ops) and FMA (the accumulation).
     #[inline]
     pub fn available() -> bool {
-        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        crate::isa::avx2_fma()
     }
 
     /// Horizontal sum of the eight lanes.

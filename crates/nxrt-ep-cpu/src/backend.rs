@@ -143,7 +143,7 @@ pub fn has_simd_x86() -> bool {
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline]
 pub(crate) fn detected_simd_x86() -> bool {
-    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    crate::isa::avx2_fma()
 }
 
 /// The test-only override that forces [`has_simd_x86`] to report `false` so the

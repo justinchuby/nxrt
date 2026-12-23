@@ -106,19 +106,16 @@ const PARALLEL_MIN_WORK: usize = 1 << 16;
 pub(crate) fn simd_available(format: HalfFormat) -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        let base = std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma");
         match format {
-            HalfFormat::F16 => base && std::arch::is_x86_feature_detected!("f16c"),
-            HalfFormat::Bf16 => base,
+            HalfFormat::F16 => crate::isa::avx2_fma_f16c(),
+            HalfFormat::Bf16 => crate::isa::avx2_fma(),
         }
     }
     #[cfg(target_arch = "aarch64")]
     {
-        let base = std::arch::is_aarch64_feature_detected!("neon");
         match format {
-            HalfFormat::F16 => base && std::arch::is_aarch64_feature_detected!("fp16"),
-            HalfFormat::Bf16 => base,
+            HalfFormat::F16 => crate::isa::neon_fp16(),
+            HalfFormat::Bf16 => std::arch::is_aarch64_feature_detected!("neon"),
         }
     }
 }

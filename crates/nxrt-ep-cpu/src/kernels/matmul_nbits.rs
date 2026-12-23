@@ -1721,7 +1721,7 @@ impl MatMulNBitsKernel {
                 {
                     if m >= amx::AMX_PREFILL_MIN_M
                         && amx::amx_block_size_supported(self.block_size)
-                        && amx::amx_int8_available()
+                        && crate::isa::amx_int8()
                     {
                         amx::int8_matmul_amx(
                             activations,
@@ -4203,14 +4203,10 @@ fn host_dot_kernel_mask() -> u8 {
         {
             if std::arch::is_x86_feature_detected!("avx2") {
                 mask |= DotKernel::Avx2.bit();
-                if std::arch::is_x86_feature_detected!("avxvnni") {
+                if crate::isa::avx_vnni() {
                     mask |= DotKernel::AvxVnni.bit();
                 }
-                if std::arch::is_x86_feature_detected!("avx512f")
-                    && std::arch::is_x86_feature_detected!("avx512bw")
-                    && std::arch::is_x86_feature_detected!("avx512vnni")
-                    && std::arch::is_x86_feature_detected!("avx512vl")
-                {
+                if crate::isa::avx512_vnni() {
                     mask |= DotKernel::Avx512Vnni.bit();
                 }
             }
@@ -4358,17 +4354,10 @@ impl DotKernel {
 fn selected_dot_kernel() -> DotKernel {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vnni")
-            && std::arch::is_x86_feature_detected!("avx512vl")
-        {
+        if crate::isa::avx512_vnni() {
             return DotKernel::Avx512Vnni;
         }
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("avxvnni")
-        {
+        if crate::isa::avx_vnni() {
             return DotKernel::AvxVnni;
         }
         // AVX2 without any VNNI: still far faster than scalar for the int8
@@ -7795,7 +7784,7 @@ fn int8_row(
 /// applied in the same block order as the scalar reference, the result is
 /// **bit-identical** to `int8_matmul`'s `DotKernel::Scalar` path.
 ///
-/// Everything is gated on runtime AMX detection ([`amx_int8_available`]) and a
+/// Everything is gated on runtime AMX detection ([`crate::isa::amx_int8`]) and a
 /// worthwhile `M` ([`AMX_PREFILL_MIN_M`]); non-AMX hosts, decode, and other
 /// accuracy levels never reach here and are byte-for-byte unaffected.
 #[cfg(target_arch = "x86_64")]
@@ -7821,11 +7810,6 @@ mod amx {
             .tile(0, 16, 64)
             .tile(1, 16, ksub)
             .tile(2, ksub / 4, 64)
-    }
-
-    /// Runtime AMX-INT8 capability; see [`crate::amx::int8_available`].
-    pub(super) fn amx_int8_available() -> bool {
-        crate::amx::int8_available()
     }
 
     /// Whether a `block_size` maps cleanly onto AMX K sub-tiles: K per
@@ -8681,11 +8665,7 @@ fn have_avx2() -> bool {
 #[cfg(target_arch = "x86_64")]
 fn have_avx512bw() -> bool {
     static AVX512BW: OnceLock<bool> = OnceLock::new();
-    *AVX512BW.get_or_init(|| {
-        std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-    })
+    *AVX512BW.get_or_init(crate::isa::avx512bw)
 }
 
 const MIN_PARALLEL_DOT_PRODUCTS_PER_TASK: usize = 32 * 1024;
@@ -10092,9 +10072,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn dense_nbits_refusal_keeps_fused_gebp_reachable() {
         let _probe = lock_dispatch_probe();
-        if !std::arch::is_x86_feature_detected!("avx2")
-            || !std::arch::is_x86_feature_detected!("fma")
-        {
+        if !crate::isa::avx2_fma() {
             return;
         }
         let (k, n, block, m) = (96usize, 20usize, 32usize, 3usize);
@@ -14913,10 +14891,7 @@ mod tests {
         let scalar = dot_u8_i8(&activation, &weight, DotKernel::Scalar);
         let selected = selected_dot_kernel();
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avxvnni")
-            || (std::arch::is_x86_feature_detected!("avx512vnni")
-                && std::arch::is_x86_feature_detected!("avx512vl"))
-        {
+        if crate::isa::avx_vnni() || crate::isa::avx512_vnni() {
             assert_ne!(
                 selected,
                 DotKernel::Scalar,
@@ -14988,7 +14963,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn int8_matmul_amx_matches_scalar_prefill() {
-        if !amx::amx_int8_available() {
+        if !crate::isa::amx_int8() {
             eprintln!("skipping: AMX-INT8 not available on this host");
             return;
         }
@@ -16611,12 +16586,7 @@ mod tests {
     #[ignore]
     fn int4_unpack_before_after_bench() {
         use std::time::Instant;
-        assert!(
-            std::arch::is_x86_feature_detected!("avx512vnni")
-                && std::arch::is_x86_feature_detected!("avx512vl")
-                && std::arch::is_x86_feature_detected!("avx512bw"),
-            "bench requires avx512vnni/vl/bw",
-        );
+        assert!(crate::isa::avx512_vnni(), "bench requires avx512vnni/vl/bw",);
         let k = 2048usize;
         let n = 2048usize;
         let blocks = k / 32;
@@ -16702,12 +16672,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn int4_dot_row_avx512vnni_matches_scalar() {
-        if !(std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vnni")
-            && std::arch::is_x86_feature_detected!("avx512vl"))
-        {
+        if !crate::isa::avx512_vnni() {
             return;
         }
         // Cover every 4-pair unroll boundary and remainder (pairs % 4 ∈
@@ -16757,12 +16722,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn int4_dot_row_avx512vnni_multiaccumulator_preserves_argmax_vs_scalar() {
-        if !(std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vnni")
-            && std::arch::is_x86_feature_detected!("avx512vl"))
-        {
+        if !crate::isa::avx512_vnni() {
             return;
         }
         for blocks in [6usize, 7, 10, 11, 12, 13, 16, 17, 18] {
@@ -16832,9 +16792,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn int4_dot_row_avxvnni_matches_scalar() {
-        if !(std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("avxvnni"))
-        {
+        if !crate::isa::avx_vnni() {
             return;
         }
         for blocks in [1usize, 2, 3, 4, 5, 8, 9] {
@@ -16888,11 +16846,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn dot_u8_i8_avx512vnni_matches_scalar() {
-        if !(std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512vnni")
-            && std::arch::is_x86_feature_detected!("avx512vl"))
-        {
+        if !crate::isa::avx512_vnni() {
             return;
         }
         for len in [0usize, 1, 7, 31, 32, 33, 63, 64, 65, 96, 129, 200] {
