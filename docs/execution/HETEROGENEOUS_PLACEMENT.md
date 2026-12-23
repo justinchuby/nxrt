@@ -190,7 +190,7 @@ An explicit mixed plan rejects the following **before execution**:
 - `If`, `Loop`, `Scan`, subgraph bodies, and sequence operators/values;
 - view-producing boundary kernels or strided partition boundaries;
 - EPContext repartitioning;
-- persistent external bindings, KV/state aliases, or other cross-EP state;
+- persistent external bindings and aliases that span regions;
 - mixed-provider CUDA graph capture, replay, or reset;
 - attribute-parameterized model-local functions that still need overload-safe
   identity and call-site attribute binding.
@@ -223,6 +223,24 @@ Lexical control-flow bodies share the parent's submission. A temporary binding
 may disappear before a caller reads it, so validation must succeed before the
 next region can consume that output. Only persistent bindings can defer
 validation to a later read on providers that support it.
+
+### Caller-owned Host state
+
+On an all-Host schedule, `run_with_external_tensor_bindings` can lend an
+exclusive, contiguous tensor to the region producing a terminal graph output.
+An `alias_host` pair requires that same region to be the only reader of the
+past input. A forwarded input, initializer or value still consumed by another
+region cannot be used this way. The session checks the complete binding set
+before dispatch and translates graph port names to the writer's local names.
+Bound positions return `None`, including repeated outputs. Unbound positions
+keep graph order and transfer statistics keep caller binding order.
+
+Only the port map survives the invocation. The caller owns the address and
+must establish alias legality on the actual compiled path. A failed execution
+can leave writes in the supplied storage. For atomic replacement, bind a
+separate next-state tensor with `output_host` and commit it only after success.
+An optimization that copies a smaller interval cannot authorize rollback.
+That requires an explicit write-range guarantee across success and failure.
 
 Once the regions are ordered, preparation resolves each input to the
 caller's current input, a resident value, or a planned transfer. Only the

@@ -649,10 +649,10 @@ fn mlx_linear_tensor_scatter_publishes_only_the_aliased_interval() {
         serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
     let output_copies: Vec<_> = events
         .iter()
-        .filter(|e| e["name"] == "mlx.output_copy" && e["args"]["output"] == "present")
-        .map(|e| (e["args"]["delta"].as_bool(), e["args"]["bytes"].as_u64()))
+        .filter(|e| e["name"] == "mlx.copyout_bytes")
+        .map(|e| e["args"]["delta"].as_u64())
         .collect();
-    assert_eq!(output_copies, [(Some(true), Some(64))]);
+    assert_eq!(output_copies, [Some(64)]);
 }
 
 /// Explicit feature-built fixture API. Ordinary production plugins omit these
@@ -1280,4 +1280,168 @@ fn mlx_mixed_failed_join_blocks_cpu_overwrite() {
     }
     // The second Cast wrote 2. A premature third producer would have written 3.
     assert_eq!(probe.value(), Some(2.));
+}
+
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH and actual Metal"]
+fn mlx_mixed_tensor_scatter_reuses_bound_state() {
+    use nxrt_ir::{Attribute, static_shape};
+    let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").unwrap();
+    for rows in [1, 2] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let shape = [1, 2, 8, 4];
+        let patch = [1, 2, rows, 4];
+        let data = graph.create_named_value("data", DataType::Float32, static_shape(shape));
+        let raw = graph.create_named_value("raw", DataType::Float8E4M3FN, static_shape(patch));
+        let updates = graph.create_named_value("updates", DataType::Float32, static_shape(patch));
+        let start = graph.create_named_value("start", DataType::Int64, static_shape([1]));
+        let present = graph.create_named_value("present", DataType::Float32, static_shape(shape));
+        graph.set_inputs(vec![data, raw, start]);
+        graph.set_outputs(vec![present, raw]);
+        // The prefix is CPU-only. MLX consumes both its result and a
+        // caller-owned state tensor through the same region invocation.
+        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(raw)], vec![updates]);
+        cast.attributes.insert(
+            "to".into(),
+            Attribute::Int(i64::from(DataType::Float32.to_onnx())),
+        );
+        graph.insert_node(cast);
+        let mut scatter = Node::new(
+            NodeId(1),
+            "TensorScatter",
+            vec![Some(data), Some(updates), Some(start)],
+            vec![present],
+        );
+        scatter.attributes.insert("axis".into(), Attribute::Int(2));
+        graph.insert_node(scatter);
+
+        let mut reference = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), Arc::new(WeightStore::new()))
+            .execution_provider(Arc::new(CpuExecutionProvider::new().unwrap()))
+            .build()
+            .unwrap();
+        let plugin = Arc::new(
+            crate::PluginExecutionProvider::new(
+                crate::plugin_interop::NativePluginSpec::host(
+                    std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap().into(),
+                    None,
+                    "mlx",
+                    "mlx",
+                    Default::default(),
+                    crate::plugin_interop::PluginPlacement::AllowCpuFallback,
+                )
+                .unwrap(),
+                Arc::new(
+                    CpuExecutionProvider::initialized_with_resources(CpuMemoryResources::default())
+                        .unwrap(),
+                ),
+            )
+            .unwrap(),
+        );
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph, Arc::new(WeightStore::new()))
+            .execution_provider(plugin)
+            .build()
+            .unwrap();
+        let report = session
+            .heterogeneous_placement_report()
+            .expect("expected CPU and MLX");
+        assert!(
+            report.contains("1 node(s) on mlx") && report.contains("1 node(s) on cpu_ep"),
+            "{report}"
+        );
+        let original: Vec<_> = (0..64).map(|i| 100. + i as f32).collect();
+        let mut expected = original.clone();
+        let mut state = Tensor::from_f32(&shape, &original).unwrap();
+        let address = state.as_bytes().as_ptr();
+        let mut run = |state: &mut Tensor, offset: i64, byte: u8| -> crate::Result<()> {
+            let raw = Tensor::from_raw(
+                DataType::Float8E4M3FN,
+                patch.to_vec(),
+                &vec![byte; rows * 8],
+            )
+            .unwrap();
+            let start = Tensor::from_i64(&[1], &[offset]).unwrap();
+            let cpu = reference.run(&[("data", state), ("raw", &raw), ("start", &start)]);
+            let mut binding = crate::ExternalTensorBinding::alias_host("data", "present", state);
+            // SAFETY: this synchronous TensorScatter evaluates the input before
+            // publication. The entire exclusive allocation may be replaced.
+            let (outputs, stats) = unsafe {
+                session.run_with_external_tensor_bindings(
+                    &[("raw", &raw), ("start", &start)],
+                    std::slice::from_mut(&mut binding),
+                )
+            }?;
+            let cpu = cpu.expect("a successful mixed scatter must have a matching CPU result");
+            assert_eq!(state.as_bytes(), cpu[0].as_bytes());
+            assert!(outputs[0].is_none());
+            assert_eq!(outputs[1].as_ref().unwrap().as_bytes(), raw.as_bytes());
+            assert_eq!(stats.len(), 1);
+            Ok(())
+        };
+        for (offset, byte, value) in [(0, 0x38, 1.), (rows, 0x40, 2.), (rows, 0x44, 3.)] {
+            if value == 2. {
+                let failure = run(&mut state, (9 - rows) as i64, byte).unwrap_err();
+                assert!(failure.to_string().contains("TensorScatter"), "{failure}");
+                assert_eq!(state.to_vec_f32(), expected);
+            }
+            run(&mut state, offset as i64, byte).unwrap();
+            for head in 0..2 {
+                let begin = head * 32 + offset * 4;
+                expected[begin..begin + rows * 4].fill(value);
+            }
+            assert_eq!(state.to_vec_f32(), expected);
+            assert_eq!(state.as_bytes().as_ptr(), address);
+        }
+        // Reset the same allocation for a fresh request, updating the last
+        // legal interval. A distinct destination must receive the full tensor.
+        state
+            .unique_host_bytes_mut()
+            .unwrap()
+            .copy_from_slice(Tensor::from_f32(&shape, &original).unwrap().as_bytes());
+        run(&mut state, (8 - rows) as i64, 0x38).unwrap();
+        expected.clone_from(&original);
+        for head in 0..2 {
+            let end = (head + 1) * 32;
+            expected[end - rows * 4..end].fill(1.);
+        }
+        assert_eq!(state.to_vec_f32(), expected);
+        assert_eq!(state.as_bytes().as_ptr(), address);
+        let raw = Tensor::from_raw(
+            DataType::Float8E4M3FN,
+            patch.to_vec(),
+            &vec![0x40; rows * 8],
+        )
+        .unwrap();
+        let start = Tensor::from_i64(&[1], &[0]).unwrap();
+        let mut distinct = Tensor::from_f32(&shape, &[-1.; 64]).unwrap();
+        let binding = crate::ExternalTensorBinding::output_host("present", &mut distinct);
+        // SAFETY: distinct exclusive destination on a synchronous Host plan.
+        unsafe {
+            session.run_with_external_tensor_bindings(
+                &[("data", &state), ("raw", &raw), ("start", &start)],
+                &mut [binding],
+            )
+        }
+        .unwrap();
+        assert_eq!(state.to_vec_f32(), expected);
+        for head in 0..2 {
+            expected[head * 32..head * 32 + rows * 4].fill(2.);
+        }
+        assert_eq!(distinct.to_vec_f32(), expected);
+    }
+    let events: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
+    let bytes: Vec<_> = events
+        .iter()
+        .filter(|e| e["name"] == "mlx.copyout_bytes")
+        .map(|e| (e["args"]["delta"].as_u64(), e["args"]["full"].as_u64()))
+        .collect();
+    let mut expected = Vec::new();
+    for count in [32, 64] {
+        expected.extend([(Some(count), None); 4]);
+        expected.push((None, Some(256)));
+    }
+    assert_eq!(bytes, expected);
 }

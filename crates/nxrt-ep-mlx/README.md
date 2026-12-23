@@ -74,6 +74,10 @@ An `mlx.eval` span measures host wall time including GPU completion.
   node in a plugin partition still uses host image decoding.
 * Both providers use the same semantic-state ABI and reject queries they cannot
   validate. NXRT's arena and original-input backing protocols govern MLX storage.
+  For an eager linear TensorScatter with one batch and axis 2, MLX copies
+  just the updated rows when the terminal output shares the past input's
+  address. A distinct destination receives the full result. This reduces
+  Host copy-out and still evaluates the functional scatter on the device.
   This import does not advertise the optional `nxrt_query_host_alias_v1` sparse
   Host KV update contract. Device KV aliasing inside MLX is a separate mechanism.
 * The tests cover provider behavior on Apple Silicon. They do not establish

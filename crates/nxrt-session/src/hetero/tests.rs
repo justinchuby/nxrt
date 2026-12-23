@@ -7075,3 +7075,124 @@ fn extracted_partitions_keep_port_order_and_model_metadata() {
         nxrt_ir::packed_arithmetic::ArithmeticPreference::Q8
     );
 }
+
+#[test]
+fn mixed_host_output_uses_terminal_owner_and_preserves_unbound_order() {
+    use crate::{ExternalTensorBinding, InferenceSession};
+    let mut graph = build_chain(&["Relu", "Neg"]);
+    let x = graph.inputs()[0];
+    let y = graph.outputs()[0];
+    let relu = graph.node(graph.value(y).producer().unwrap()).inputs()[0].unwrap();
+    graph.set_outputs(vec![y, x, relu, x, y, relu]);
+    let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
+    let limits = OnnxLoadLimits::default();
+    let regions = HeterogeneousExecutor::build(
+        plan(&graph, &providers, &limits).unwrap(),
+        &graph,
+        &weights(),
+        &providers,
+        None,
+        &limits,
+    )
+    .unwrap();
+    let mut session = InferenceSession::from_selected_host_cover(
+        crate::session_plan::SessionPlan::mixed(regions, &providers[1].provider).unwrap(),
+    );
+    let mut out = Tensor::from_f32(&[4], &[99.; 4]).unwrap();
+    let address = out.as_bytes().as_ptr();
+    let mut second = Tensor::from_f32(&[4], &[77.; 4]).unwrap();
+    let mut wrong = Tensor::from_f32(&[2], &[3.; 2]).unwrap();
+    let input = Tensor::from_f32(&[4], &[-2., 1., 0., 4.]).unwrap();
+    let mut run = |feeds: &[(&str, &Tensor)], bindings: &mut [ExternalTensorBinding<'_>]| {
+        // SAFETY: independent exclusive Host tensors and synchronous CPU kernels.
+        unsafe { session.run_with_external_tensor_bindings(feeds, bindings) }
+    };
+    for (mut rejected, reason) in [
+        (
+            ExternalTensorBinding::output_host("t0", &mut second),
+            "consuming region",
+        ),
+        (
+            ExternalTensorBinding::output_host("t1", &mut wrong),
+            "expects",
+        ),
+    ] {
+        let error = run(&[("x", &input)], std::slice::from_mut(&mut rejected)).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    assert_eq!(second.to_vec_f32(), [77.; 4]);
+    let error = run(
+        &[("x", &input)],
+        &mut [
+            ExternalTensorBinding::output_host("t1", &mut out),
+            ExternalTensorBinding::output_host("t1", &mut second),
+        ],
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("duplicate"), "{error}");
+    let error = run(
+        &[],
+        &mut [ExternalTensorBinding::output_host("t1", &mut out)],
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("missing required graph input"),
+        "{error}"
+    );
+    assert_eq!(out.to_vec_f32(), [99.; 4]);
+    for values in [[-2., 1., 0., 4.], [5., -7., 3., -1.]] {
+        let input = Tensor::from_f32(&[4], &values).unwrap();
+        let (outputs, stats) = run(
+            &[("x", &input)],
+            &mut [ExternalTensorBinding::output_host("t1", &mut out)],
+        )
+        .unwrap();
+        assert_eq!(stats, [crate::DeviceBindingTransferStats::default()]);
+        assert_eq!(outputs.len(), 6);
+        assert!(outputs[0].is_none() && outputs[4].is_none());
+        assert_eq!(out.as_bytes().as_ptr(), address);
+        assert_eq!(out.to_vec_f32(), values.map(|v| -v.max(0.)));
+        for i in [1, 3] {
+            assert_eq!(outputs[i].as_ref().unwrap().to_vec_f32(), values);
+        }
+        for i in [2, 5] {
+            assert_eq!(
+                outputs[i].as_ref().unwrap().to_vec_f32(),
+                values.map(|v| v.max(0.))
+            );
+        }
+    }
+}
+
+#[test]
+fn mixed_host_alias_rejects_cross_region_mutation_before_dispatch() {
+    let graph = build_chain(&["Relu", "Neg"]);
+    let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
+    let limits = OnnxLoadLimits::default();
+    let mut regions = HeterogeneousExecutor::build(
+        plan(&graph, &providers, &limits).unwrap(),
+        &graph,
+        &weights(),
+        &providers,
+        None,
+        &limits,
+    )
+    .unwrap();
+    let initial = regions
+        .native_regions()
+        .map(|region| region.cache_stats().misses)
+        .collect::<Vec<_>>();
+    let mut state = Tensor::from_f32(&[4], &[3.; 4]).unwrap();
+    let binding = crate::ExternalTensorBinding::alias_host("x", "t1", &mut state);
+    // SAFETY: exclusive synchronous Host state. The requested writer is
+    // distinct from the reader and must be rejected during admission.
+    let error = unsafe { regions.run_external_host(&[], &mut [binding]) }.unwrap_err();
+    assert!(error.to_string().contains("read exclusively"), "{error}");
+    assert_eq!(state.to_vec_f32(), [3.; 4]);
+    assert!(
+        regions
+            .native_regions()
+            .map(|region| region.cache_stats().misses)
+            .eq(initial)
+    );
+}
