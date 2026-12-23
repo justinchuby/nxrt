@@ -3367,9 +3367,9 @@ impl HeterogeneousExecutor {
                 Ok(true) => return Ok(2),
                 Ok(false) => {}
                 Err(error) => {
-                    // Refill or replay can invalidate the sequence. Do not
-                    // keep an unusable capture in the lane's cache.
-                    pairs.remove(&index);
+                    // Report the error for this run, but do not repeatedly
+                    // warm or capture a pair that failed in this lane.
+                    pairs.insert(index, PairCapture::Declined);
                     return Err(error);
                 }
             }
