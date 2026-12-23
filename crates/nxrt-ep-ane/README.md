@@ -73,7 +73,15 @@ variable pointing to trusted native code.
   has no packed quantization, dynamic KV cache, token generation loop or
   per-engine scheduling. The session test builds IR directly.
 
-## In-process FP32 graphs with FP16 compute
+## FP32 graphs with FP16 compute
+
+Set `ep.ane.allow_fp16_compute=1` in `PluginSessionOptions` to allow FP16
+computation on supported static graphs with FP32 ports. Omitting the option
+or setting it to `0` keeps the default FP16-only plugin contract. Each new
+session reads its own value. The plugin requires fixed boundary shapes and
+can embed only the immutable constants available through the graph callbacks.
+For large convolution filters or projections, use the in-process API with
+the original weight storage.
 
 Call `AneExecutionProvider::compile_fp32_with_fp16_compute` explicitly on a
 loaded graph with inline weights. This opt-in path compiles one ANE

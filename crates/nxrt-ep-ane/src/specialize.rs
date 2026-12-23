@@ -719,6 +719,11 @@ fn build(g: &Graph) -> Result<lower::Plan> {
     };
     let mut inputs = HashMap::new();
     for (slot, &id) in g.inputs().iter().enumerate() {
+        // A plugin may preserve original boundary slots after replacing every
+        // use of a proven constant with its private initializer.
+        if g.is_initializer(id) && g.uses(id).is_empty() && !g.value(id).is_graph_output() {
+            continue;
+        }
         if g.value(id).dtype() != DataType::Float32 && !promoted.contains(&id) {
             return Err(
                 "expected FP32 runtime inputs or singleton INT64 inputs cast to FP32".into(),

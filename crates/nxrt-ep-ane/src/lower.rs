@@ -1119,7 +1119,7 @@ mod tests {
                     .insert("approximate".into(), Attribute::String(b"tanh".to_vec()));
             }
             g.insert_node(n);
-            let kernel = crate::AneExecutionProvider
+            let kernel = crate::AneExecutionProvider::default()
                 .compile_fp32_with_fp16_compute(&g)
                 .unwrap();
             let inputs = [&gate, &up].map(|v| {
@@ -1169,7 +1169,7 @@ mod tests {
         g.set_inputs(vec![x]);
         g.set_outputs(vec![y]);
         g.insert_node(Node::new(NodeId(0), "Log1p", vec![Some(x)], vec![y]));
-        let kernel = crate::AneExecutionProvider
+        let kernel = crate::AneExecutionProvider::default()
             .compile_fp32_with_fp16_compute(&g)
             .unwrap();
         let data = (-3..5)
@@ -1259,7 +1259,7 @@ mod tests {
                 g.set_inputs(vec![x]);
                 g.set_outputs(vec![y]);
                 g.insert_node(shuffle_node(kind, mode, x, y));
-                let kernel = crate::AneExecutionProvider
+                let kernel = crate::AneExecutionProvider::default()
                     .compile_fp32_with_fp16_compute(&g)
                     .unwrap();
                 let mut out = vec![0f32; data.len()];
