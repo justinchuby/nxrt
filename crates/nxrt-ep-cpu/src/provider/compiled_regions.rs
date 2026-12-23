@@ -104,13 +104,6 @@ impl CpuExecutionProvider {
         context: &PassContext,
     ) -> nxrt_ep_api::HostRootBuildResult {
         let leaf = self.fork_for_native_execution()?;
-        if graph
-            .outputs()
-            .iter()
-            .any(|&id| graph.value(id).producer().is_none())
-        {
-            return Ok(None);
-        }
         let storage = TensorBodyOutputStorage::KernelOwned;
         let scope = GraphKernelScope::Unscoped;
         let offers = compiler.claim_host_regions(
@@ -139,6 +132,8 @@ impl CpuExecutionProvider {
                     .into(),
             ).into());
         }
+        // The claim covers node dependencies, while the root program also
+        // serves session ports forwarded directly from inputs or initializers.
         compiler.compile_root_host_program(
             TensorBodyRequest {
                 initializer_resolver: context.initializer_resolver(),
