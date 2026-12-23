@@ -473,6 +473,16 @@ impl PluginDeviceStream {
     /// Explicit synchronous readback of a completed allocation from this
     /// runtime. It is not part of dispatch or completion.
     pub fn readback(&self, tensor: &PluginDeviceTensor) -> Result<Vec<u8>> {
+        self.with_readback(tensor, <[u8]>::to_vec)
+    }
+
+    /// Borrow the completed Host staging range directly for the duration of
+    /// `consume`. A failed or pending transfer never exposes its destination.
+    pub fn with_readback<T>(
+        &self,
+        tensor: &PluginDeviceTensor,
+        consume: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T> {
         let runtime = &self.stream.runtime;
         let boundary = runtime.device.as_ref().expect("Device stream");
         let reservation =
@@ -517,9 +527,12 @@ impl PluginDeviceStream {
         let HostOrtValueStorage::Staging(bytes) = host.storage else {
             unreachable!("explicit Host staging");
         };
+        drop(reservation);
         // SAFETY: the Native Device copy without a stream completes before
         // returning; HostStaging owns this initialized range.
-        Ok(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec())
+        Ok(consume(unsafe {
+            std::slice::from_raw_parts(bytes.ptr(), bytes.len())
+        }))
     }
 }
 

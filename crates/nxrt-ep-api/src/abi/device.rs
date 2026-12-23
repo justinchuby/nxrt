@@ -3177,7 +3177,10 @@ mod tests {
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
             assert_eq!(FLUSHES.load(Relaxed), flushes);
             assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies);
-            let error = stream.readback(&first).unwrap_err().to_string();
+            let error = stream
+                .with_readback(&first, |_| panic!("pending bytes escaped"))
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("PendingDispatch"), "{error}");
             let frees = DEVICE_FREES.load(Relaxed);
             let error = blocked_call.enqueue().err().unwrap().to_string();
@@ -3421,6 +3424,14 @@ mod tests {
                 .unwrap();
             let result = result.pop().unwrap();
             assert_eq!(token_of(&result), output_token);
+            let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            let word = stream
+                .with_readback(&result, |bytes| {
+                    u32::from_ne_bytes(bytes.try_into().unwrap())
+                })
+                .unwrap();
+            assert_eq!(word, 12);
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 1);
             assert_eq!(stream.readback(&result).unwrap(), 12_u32.to_ne_bytes());
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
             let prepare = |stream: &PluginDeviceStream, input, scratch_bytes| {

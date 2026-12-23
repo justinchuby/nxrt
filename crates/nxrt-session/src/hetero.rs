@@ -2968,14 +2968,14 @@ impl HeterogeneousExecutor {
                 }
                 let metadata = self.graph.value(value);
                 let shape = as_static_shape(metadata.shape()).expect("validated static shape");
-                let bytes = lane
-                    .stream
-                    .as_ref()
-                    .expect("Device producer has a registered stream")
-                    .readback(device)?;
                 let mut destination =
                     ResidentValue::allocate(to_ep, metadata.dtype(), shape, owner.clone())?;
-                owner.copy_from_host(&bytes, destination.buffer_mut())?;
+                lane.stream
+                    .as_ref()
+                    .expect("Device producer has a registered stream")
+                    .with_readback(device, |bytes| {
+                        owner.copy_from_host(bytes, destination.buffer_mut())
+                    })??;
                 residents.insert((value, to_ep), RegionValue::Buffer(destination));
                 return Ok(());
             }
@@ -3514,12 +3514,12 @@ impl HeterogeneousExecutor {
                 } else {
                     let metadata = self.graph.value(value);
                     let shape = as_static_shape(metadata.shape()).expect("validated static shape");
-                    let bytes = lane
-                        .stream
+                    lane.stream
                         .as_ref()
                         .expect("Device producer has a registered stream")
-                        .readback(device)?;
-                    Tensor::from_raw(metadata.dtype(), shape, &bytes)?
+                        .with_readback(device, |bytes| {
+                            Tensor::from_raw(metadata.dtype(), shape, bytes)
+                        })??
                 };
                 published_device_outputs.insert(value, tensor.clone());
                 outputs.push(tensor);
