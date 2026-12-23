@@ -228,26 +228,109 @@ pub fn caller_sized_kv_tail_shapes<'a>(
     Ok(full_shapes)
 }
 
-struct ScopedBindings<'exec, 'input, Source> {
-    executor: &'exec mut Executor,
-    bindings: ExternalBindings<'input>,
+/// Owns the executor's one port table until the last use of its borrowed
+/// addresses. Install it before populating even the first port.
+pub(super) struct BindingScope<'exec, 'input, Source = ()> {
+    pub(super) executor: &'exec mut Executor,
+    pub(super) bindings: ExternalBindings<'input>,
     _source: Source,
 }
-impl<'exec, 'input, Source> ScopedBindings<'exec, 'input, Source> {
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PortGeometry {
+    Current,
+    Capacity,
+}
+
+impl<'exec, 'input> BindingScope<'exec, 'input> {
+    // Refill device ports first. Keep unused slots until any Host loans and
+    // interior buffers have been claimed, then call finish_ports.
+    pub(super) fn device(
+        executor: &'exec mut Executor,
+        bindings: &'input mut [DeviceIoBinding],
+        regional: &'input mut [RegionBinding<'_>],
+        geometry: PortGeometry,
+        lifetime: RunBindingLifetime,
+    ) -> Result<Self> {
+        let mut scope = Self::from_scratch(executor, (), lifetime);
+        scope
+            .executor
+            .bind_device_ports(&mut scope.bindings, bindings, regional, geometry)?;
+        Ok(scope)
+    }
+
+    /// Reservation, capture and segmented replay bind only persistent ports.
+    pub(super) fn persistent(
+        executor: &'exec mut Executor,
+        bindings: &'input mut [DeviceIoBinding],
+        geometry: PortGeometry,
+    ) -> Result<Self> {
+        let mut scope = Self::device(
+            executor,
+            bindings,
+            &mut [],
+            geometry,
+            RunBindingLifetime::Persistent,
+        )?;
+        scope.bindings.finish_ports();
+        Ok(scope)
+    }
+
+    /// Both direct and projected eager calls attach the same validation
+    /// recipients before taking the table. Interior owners stay scoped.
+    fn eager(
+        executor: &'exec mut Executor,
+        bindings: &'input mut [DeviceIoBinding],
+        regional: &'input mut [RegionBinding<'_>],
+        lifetime: RunBindingLifetime,
+    ) -> Result<(Self, DeviceValidationSubmission)> {
+        let submission =
+            executor.begin_device_validation_submission_for_bindings(bindings, regional)?;
+        let scope = Self::device(
+            executor,
+            bindings,
+            regional,
+            PortGeometry::Current,
+            lifetime,
+        )?;
+        Ok((scope, submission))
+    }
+}
+
+impl<'exec, 'input, Source> BindingScope<'exec, 'input, Source> {
     fn new(executor: &'exec mut Executor, source: Source) -> Self {
-        let mut scope = Self::from_scratch(executor, source);
+        let mut scope = Self::from_scratch(executor, source, RunBindingLifetime::Scoped);
         scope.bindings.outputs.clear();
         scope
     }
 
-    fn from_scratch(executor: &'exec mut Executor, source: Source) -> Self {
-        let mut bindings = std::mem::take(&mut executor.scratch_external_bindings);
-        bindings.lifetime = RunBindingLifetime::Scoped;
+    fn from_scratch(
+        executor: &'exec mut Executor,
+        source: Source,
+        lifetime: RunBindingLifetime,
+    ) -> Self {
+        let storage = std::mem::take(&mut executor.port_storage);
         Self {
             executor,
-            bindings,
+            bindings: ExternalBindings {
+                lifetime,
+                inputs: storage.inputs,
+                outputs: storage.outputs,
+                ..Default::default()
+            },
             _source: source,
         }
+    }
+
+    fn execute_bound_region<I: RunInput>(
+        &mut self,
+        inputs: &[(&str, I)],
+        submission: DeviceValidationSubmission,
+    ) -> Result<crate::DeviceBindingOutputs> {
+        RegionOutputs::bound(self.executor.graph.outputs().len(), |outputs| {
+            self.executor
+                .execute_eager_region(inputs, &self.bindings, Some(submission), outputs)
+        })
     }
 
     fn bind_host_inputs(
@@ -454,11 +537,24 @@ impl<'exec, 'input, Source> ScopedBindings<'exec, 'input, Source> {
         Ok(())
     }
 }
-impl<Source> Drop for ScopedBindings<'_, '_, Source> {
+impl<Source> Drop for BindingScope<'_, '_, Source> {
     fn drop(&mut self) {
         // Keep only geometry/capacity for the next call. The backing borrow is
         // still held by _source throughout cleanup, including unwind.
-        self.executor.scratch_external_bindings = std::mem::take(&mut self.bindings).into_scratch();
+        for value in self
+            .bindings
+            .inputs
+            .values_mut()
+            .chain(self.bindings.outputs.values_mut())
+        {
+            value.backing_source = None;
+            value.ptr = 0;
+            value.len = 0;
+        }
+        self.executor.port_storage = PortStorage {
+            inputs: std::mem::take(&mut self.bindings.inputs),
+            outputs: std::mem::take(&mut self.bindings.outputs),
+        };
     }
 }
 
@@ -580,7 +676,7 @@ impl Executor {
                 ),
             });
         }
-        let mut scope = ScopedBindings::new(self, (inputs, outputs));
+        let mut scope = BindingScope::new(self, (inputs, outputs));
         let copied = scope.bind_host_inputs(inputs)?;
         if let Some(outputs) = outputs {
             scope.bind_host_outputs(inputs, outputs)?;
@@ -628,6 +724,17 @@ impl Executor {
         self.run_scoped_bound_outputs(Some(inputs), &[], bindings, &mut [], tails, &mut [])
     }
 
+    pub(super) fn run_device_bindings<I: RunInput>(
+        &mut self,
+        inputs: &[(&str, I)],
+        bindings: &mut [DeviceIoBinding],
+        lifetime: RunBindingLifetime,
+    ) -> Result<crate::DeviceBindingOutputs> {
+        let (mut scope, submission) = BindingScope::eager(self, bindings, &mut [], lifetime)?;
+        scope.bindings.finish_ports();
+        scope.execute_bound_region(inputs, submission)
+    }
+
     pub(super) fn run_scoped_bound_outputs(
         &mut self,
         host: Option<&[(&str, crate::HostTensorRef<'_>)]>,
@@ -643,26 +750,18 @@ impl Executor {
             return Err(scoped_device_binding_error());
         }
         let inputs = host.unwrap_or_default();
-        let submission =
-            self.begin_device_validation_submission_for_bindings(bindings, regional)?;
-        let mut scope = ScopedBindings::from_scratch(self, inputs);
+        let (mut scope, submission) =
+            BindingScope::eager(self, bindings, regional, RunBindingLifetime::Scoped)?;
         scope.bindings.compact_tail_full_shapes = compact_tail_full_shapes;
-        scope
-            .executor
-            .bind_device_ports(&mut scope.bindings, bindings, regional, false)?;
         scope
             .executor
             .bind_region_buffers(&mut scope.bindings, buffers)?;
         let copied = scope.bind_host_inputs(inputs)?;
         if copied.is_empty() {
-            return scope
-                .executor
-                .execute_bound_region(feeds, &scope.bindings, submission);
+            return scope.execute_bound_region(feeds, submission);
         }
         if feeds.is_empty() {
-            return scope
-                .executor
-                .execute_bound_region(&copied, &scope.bindings, submission);
+            return scope.execute_bound_region(&copied, submission);
         }
         // An earlier region can also supply managed strings. Keep those
         // as tensors and stage only the Host views that could not be lent.
@@ -672,9 +771,7 @@ impl Executor {
                 .iter()
                 .map(|(name, view)| (*name, RegionFeed::Host(view))),
         );
-        scope
-            .executor
-            .execute_bound_region(&staged, &scope.bindings, submission)
+        scope.execute_bound_region(&staged, submission)
     }
 
     pub(super) fn run_with_capture_scope(
@@ -685,7 +782,7 @@ impl Executor {
         if captures.source.lifetime != RunBindingLifetime::Scoped {
             return self.run_scoped(inputs, captures.owned, &ExternalBindings::default());
         }
-        let mut scope = ScopedBindings::new(self, (inputs, captures));
+        let mut scope = BindingScope::new(self, (inputs, captures));
         scope.bindings.parent_sources = Some(captures.source);
         let mut bound: SmallVec<[ValueId; 16]> = SmallVec::new();
         let mut copied: SmallVec<[(&str, &Tensor); 8]> = SmallVec::new();

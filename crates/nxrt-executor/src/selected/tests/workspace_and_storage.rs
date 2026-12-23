@@ -4563,7 +4563,7 @@ fn temporary_external_inputs_forget_addresses_after_planning_execution_errors_an
         }
         assert!(
             executor
-                .scratch_external_bindings
+                .port_storage
                 .inputs
                 .values()
                 .all(|value| value.ptr == 0)

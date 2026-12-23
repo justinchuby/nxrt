@@ -104,16 +104,30 @@ fn persistent_region_preserves_owners_after_direct_ports_and_releases_scratch() 
     } = fixture();
     let (direct, projected) = bindings.split_at_mut(1);
     let mut ports = [RegionBinding::new(&mut projected[0], Some("other".into()), None).unwrap()];
-    let mut external = executor
-        .prepare_region_bindings(direct, &mut ports)
-        .unwrap();
-    external.lifetime = RunBindingLifetime::Scoped;
+    let mut scope = BindingScope::device(
+        &mut executor,
+        direct,
+        &mut ports,
+        PortGeometry::Current,
+        RunBindingLifetime::Scoped,
+    )
+    .unwrap();
+    scope.bindings.finish_ports();
     for (id, identity) in values.into_iter().zip(identities) {
-        assert_eq!(external.input_backing(id).unwrap().identity(), identity);
+        assert_eq!(
+            scope.bindings.input_backing(id).unwrap().identity(),
+            identity
+        );
     }
-    let scratch = external.into_scratch();
-    assert!(scratch.device_bindings.is_empty());
-    assert!(scratch.regional.is_empty());
+    drop(scope);
+    let scratch = &executor.port_storage;
+    assert_eq!(scratch.inputs.len(), 2);
+    assert!(
+        scratch
+            .inputs
+            .values()
+            .all(|port| port.ptr == 0 && port.backing_source.is_none())
+    );
 }
 
 #[test]
@@ -128,7 +142,9 @@ fn rebinding_swapped_slots_resolves_current_owners_and_scratch_does_not_pin_them
         values,
     } = fixture();
     for _ in 0..4 {
-        let external = executor.prepare_external_bindings(&mut bindings).unwrap();
+        let scope =
+            BindingScope::persistent(&mut executor, &mut bindings, PortGeometry::Current).unwrap();
+        let external = &scope.bindings;
         assert_eq!(
             external.input_backing(values[0]).unwrap().identity(),
             identities[0]
@@ -137,17 +153,15 @@ fn rebinding_swapped_slots_resolves_current_owners_and_scratch_does_not_pin_them
             external.input_backing(values[1]).unwrap().identity(),
             identities[1]
         );
-        let scratch = external.into_scratch();
-        assert!(scratch.device_bindings.is_empty());
-        assert!(scratch.host_inputs.is_empty());
-        assert!(scratch.parent_sources.is_none());
+        drop(scope);
+        let scratch = &executor.port_storage;
+        assert_eq!(scratch.inputs.len(), 2);
         assert!(
             scratch
                 .inputs
                 .values()
                 .all(|value| value.backing_source.is_none())
         );
-        executor.scratch_external_bindings = scratch;
         bindings.swap(0, 1);
     }
     drop(bindings);
@@ -180,7 +194,9 @@ fn materialized_strided_input_does_not_inherit_the_original_backing() {
         values,
         ..
     } = fixture();
-    let external = executor.prepare_external_bindings(&mut bindings).unwrap();
+    let scope =
+        BindingScope::persistent(&mut executor, &mut bindings, PortGeometry::Current).unwrap();
+    let external = &scope.bindings;
     let metadata = external.inputs.get(&values[0]).unwrap();
     let info = InInfo {
         backing_source_value: Some(values[0]),
@@ -208,7 +224,7 @@ fn materialized_strided_input_does_not_inherit_the_original_backing() {
     assert!(any_materialized);
     assert!(materialized[0].is_some());
     let views =
-        kernel_input_views(&MetadataKernel, &infos, &materialized, &node, &external).unwrap();
+        kernel_input_views(&MetadataKernel, &infos, &materialized, &node, external).unwrap();
     assert!(views[0].retained_backing().is_none());
     // SAFETY: the materialized buffer owns exactly this live 64-byte range.
     let first_row = unsafe { std::slice::from_raw_parts(views[0].data_ptr::<u8>(), 8) };
@@ -333,8 +349,9 @@ fn failed_binding_preparation_does_not_keep_a_source_owner_in_scratch() {
         ..
     } = fixture();
     // This shape would need 256 bytes, beyond the original 64-byte allocation.
-    bindings[0].dtype = DataType::Float32;
-    let error = match executor.prepare_external_bindings(&mut bindings) {
+    bindings[1].dtype = DataType::Float32;
+    let error = match BindingScope::persistent(&mut executor, &mut bindings, PortGeometry::Current)
+    {
         Ok(_) => panic!("oversized reinterpretation must be rejected"),
         Err(error) => error,
     };
@@ -349,13 +366,15 @@ fn failed_binding_preparation_does_not_keep_a_source_owner_in_scratch() {
             .iter()
             .all(|allocation| !identities.contains(&allocation.identity))
     );
+    // The first binding reached the table before the second failed.
+    let scratch = &executor.port_storage;
+    assert_eq!(scratch.inputs.len(), 1);
     assert!(
-        executor
-            .scratch_external_bindings
-            .device_bindings
-            .is_empty()
+        scratch
+            .inputs
+            .values()
+            .all(|port| port.ptr == 0 && port.backing_source.is_none())
     );
-    assert!(executor.scratch_external_bindings.host_inputs.is_empty());
 }
 
 #[test]

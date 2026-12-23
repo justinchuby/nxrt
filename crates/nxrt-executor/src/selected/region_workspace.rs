@@ -34,18 +34,16 @@ impl Executor {
         bindings: &mut [DeviceIoBinding],
     ) -> Result<WorkspacePreparationReport> {
         self.resolve_awaiting_validation()?;
-        let external = self.refill_external_bindings(bindings, &mut [], true)?;
-        let result = self
-            .workspace_reservation(inputs, &external)
-            .and_then(|request| {
-                self.reserve_prepared_workspaces(
-                    request.bounds.persistent(),
-                    request.bounds.step(),
-                )?;
-                self.finish_workspace_reservation(&external, request.update)
-            });
-        self.scratch_external_bindings = external.into_scratch();
-        result
+        let scope = BindingScope::persistent(self, bindings, PortGeometry::Capacity)?;
+        let request = scope
+            .executor
+            .workspace_reservation(inputs, &scope.bindings)?;
+        scope
+            .executor
+            .reserve_prepared_workspaces(request.bounds.persistent(), request.bounds.step())?;
+        scope
+            .executor
+            .finish_workspace_reservation(&scope.bindings, request.update)
     }
 
     fn workspace_reservation(

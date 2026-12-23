@@ -1120,7 +1120,7 @@ fn scoped_capture_bank_needs_no_cold_or_warm_staging_and_forgets_addresses() {
             assert!(executor.cap().capture_warm_signature.is_none());
             assert!(
                 executor
-                    .scratch_external_bindings
+                    .port_storage
                     .inputs
                     .values()
                     .all(|input| input.ptr == 0)
@@ -1778,7 +1778,7 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
     assert!(!executor.buffers.contains_key(&y));
     assert!(
         executor
-            .scratch_external_bindings
+            .port_storage
             .outputs
             .values()
             .all(|binding| binding.ptr == 0)

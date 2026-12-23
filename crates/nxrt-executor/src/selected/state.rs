@@ -388,7 +388,7 @@ pub struct Executor {
     /// Mixed logical and capacity inputs can share sequence symbols.
     pub(super) scratch_logical_symbols: FastSet<SymbolId>,
     /// Port metadata reused across reservation, execution and graph replay.
-    pub(super) scratch_external_bindings: ExternalBindings<'static>,
+    pub(super) port_storage: PortStorage,
     pub(super) scratch_resolved_shapes: FastMap<ValueId, Vec<usize>>,
     /// Non-immutable-initializer, non-container value traversal order prepared
     /// once with the executor for per-run buffer sizing.
@@ -2029,29 +2029,15 @@ pub(super) struct ExternalCaptureSig {
     pub(super) len: usize,
 }
 
-impl<'input> ExternalBindings<'input> {
-    /// Consume the invocation loan. Reuse map/geometry allocations, but never
-    /// retain a source handle or an index into an ended invocation.
-    pub(super) fn into_scratch(mut self) -> ExternalBindings<'static> {
-        for value in self.inputs.values_mut().chain(self.outputs.values_mut()) {
-            value.backing_source = None;
-            value.ptr = 0;
-        }
-        ExternalBindings {
-            lifetime: self.lifetime,
-            disjoint_host_outputs: false,
-            inputs: self.inputs,
-            outputs: self.outputs,
-            compact_tail_full_shapes: Default::default(),
-            device_bindings: &[],
-            regional: &[],
-            region_buffers: &[],
-            host_inputs: &[],
-            map_inputs: &[],
-            parent_sources: None,
-        }
-    }
+/// Retain only port geometry. Neither the executor nor a parked Host arena
+/// can hold an invocation's source lists, capture parent or KV writer proofs.
+#[derive(Default)]
+pub(super) struct PortStorage {
+    pub(super) inputs: FastMap<ValueId, ExternalValue>,
+    pub(super) outputs: FastMap<ValueId, ExternalValue>,
+}
 
+impl<'input> ExternalBindings<'input> {
     /// Drop slots not claimed by device ports, interior buffers or scoped Host inputs.
     /// Lexical captures use their own inventory and can have no source.
     pub(super) fn finish_ports(&mut self) {

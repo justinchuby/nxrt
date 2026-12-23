@@ -3000,9 +3000,19 @@ fn prepared_device_ports_reuse_storage_across_projection_and_reservation() {
     let project = |executor: &mut Executor, bindings: &mut [DeviceIoBinding]| {
         let (local, mapped) = bindings.split_at_mut(1);
         let mut ports = [RegionBinding::new(&mut mapped[0], None, Some(output.clone())).unwrap()];
-        let external = executor.prepare_region_bindings(local, &mut ports).unwrap();
-        assert_eq!((external.inputs.len(), external.outputs.len()), (1, 1));
-        executor.scratch_external_bindings = external.into_scratch();
+        let mut scope = BindingScope::device(
+            executor,
+            local,
+            &mut ports,
+            PortGeometry::Current,
+            RunBindingLifetime::Scoped,
+        )
+        .unwrap();
+        scope.bindings.finish_ports();
+        assert_eq!(
+            (scope.bindings.inputs.len(), scope.bindings.outputs.len()),
+            (1, 1)
+        );
     };
     reserve(&mut executor, &mut bindings);
     project(&mut executor, &mut bindings);
@@ -3017,7 +3027,7 @@ fn prepared_device_ports_reuse_storage_across_projection_and_reservation() {
         }
     });
     assert_eq!((reservation, projection), (0, 0));
-    let scratch = &executor.scratch_external_bindings;
+    let scratch = &executor.port_storage;
     assert!(
         scratch
             .inputs
@@ -3025,6 +3035,73 @@ fn prepared_device_ports_reuse_storage_across_projection_and_reservation() {
             .chain(scratch.outputs.values())
             .all(|value| value.ptr == 0 && value.backing_source.is_none())
     );
+}
+
+#[test]
+fn binding_scope_recycles_warmed_ports_on_failed_preflight_and_unwind() {
+    let mut executor = build_main_exec(inplace_chain_graph(false, false));
+    let output = |exec: &Executor| {
+        exec.allocate_device_output_binding("output".into(), DataType::Float32, vec![4], vec![4])
+            .unwrap()
+    };
+    let mut bindings = [
+        executor
+            .allocate_device_binding("input".into(), None, DataType::Float32, vec![4], vec![4])
+            .unwrap(),
+        output(&executor),
+        output(&executor),
+    ];
+    let reserve = |exec: &mut Executor, ports: &mut [DeviceIoBinding]| {
+        exec.prepare_with_device_bindings(&[], &mut ports[..2])
+            .unwrap()
+            .require_complete()
+            .unwrap();
+    };
+    reserve(&mut executor, &mut bindings);
+    let retry = |exec: &mut Executor, ports: &mut [DeviceIoBinding]| {
+        let storage = &exec.port_storage;
+        assert_eq!((storage.inputs.len(), storage.outputs.len()), (1, 1));
+        for slot in storage.inputs.values().chain(storage.outputs.values()) {
+            assert!(slot.ptr == 0 && slot.len == 0 && slot.backing_source.is_none());
+        }
+        let ((), allocations) = count_host_allocations(|| reserve(exec, ports));
+        assert_eq!(allocations, 0);
+    };
+    let check = |error: RuntimeError, exec: &mut Executor, ports: &mut [DeviceIoBinding]| {
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate device output binding 'output'"),
+            "{error}"
+        );
+        retry(exec, ports);
+    };
+    let error = executor
+        .prepare_with_device_bindings(&[], &mut bindings)
+        .err()
+        .unwrap();
+    check(error, &mut executor, &mut bindings);
+    let error = executor
+        .try_capture_with_device_bindings(&[], &mut bindings)
+        .err()
+        .unwrap();
+    check(error, &mut executor, &mut bindings);
+    let error = executor
+        .run_with_device_bindings(&[], &mut bindings)
+        .err()
+        .unwrap();
+    check(error, &mut executor, &mut bindings);
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard =
+            BindingScope::persistent(&mut executor, &mut bindings[..2], PortGeometry::Current)
+                .unwrap();
+        panic!("abort after binding");
+    }));
+    assert_eq!(
+        unwind.unwrap_err().downcast_ref::<&str>(),
+        Some(&"abort after binding")
+    );
+    retry(&mut executor, &mut bindings);
 }
 
 #[test]
@@ -3055,24 +3132,38 @@ fn bound_ports_reject_duplicate_projections_and_forget_omitted_slots() {
             "duplicate device output binding 'output'",
         ),
     ] {
-        let error = executor
-            .prepare_region_bindings(&mut direct, &mut [port])
-            .err()
-            .unwrap();
+        let error = BindingScope::device(
+            &mut executor,
+            &mut direct,
+            &mut [port],
+            PortGeometry::Current,
+            RunBindingLifetime::Scoped,
+        )
+        .err()
+        .unwrap();
         assert!(error.to_string().contains(expected), "{error}");
-        let external = executor.prepare_external_bindings(&mut direct).unwrap();
-        assert_eq!((external.inputs.len(), external.outputs.len()), (1, 1));
-        executor.scratch_external_bindings = external.into_scratch();
+        let scope =
+            BindingScope::persistent(&mut executor, &mut direct, PortGeometry::Current).unwrap();
+        assert_eq!(
+            (scope.bindings.inputs.len(), scope.bindings.outputs.len()),
+            (1, 1)
+        );
     }
-    let external = executor
-        .prepare_external_bindings(std::slice::from_mut(&mut input))
-        .unwrap();
-    assert!(external.outputs.is_empty());
-    executor.scratch_external_bindings = external.into_scratch();
-    let external = executor
-        .prepare_external_bindings(std::slice::from_mut(&mut output))
-        .unwrap();
-    assert!(external.inputs.is_empty());
+    let scope = BindingScope::persistent(
+        &mut executor,
+        std::slice::from_mut(&mut input),
+        PortGeometry::Current,
+    )
+    .unwrap();
+    assert!(scope.bindings.outputs.is_empty());
+    drop(scope);
+    let scope = BindingScope::persistent(
+        &mut executor,
+        std::slice::from_mut(&mut output),
+        PortGeometry::Current,
+    )
+    .unwrap();
+    assert!(scope.bindings.inputs.is_empty());
 }
 
 #[test]
@@ -3107,7 +3198,7 @@ fn bound_ports_reject_double_host_ownership_and_allow_a_fresh_loan() {
             .run_scoped_host_inputs(&[("input", staged)])
             .unwrap();
         assert_eq!(output[0].as_bytes(), &[0; 16]);
-        assert!(executor.scratch_external_bindings.inputs.is_empty());
+        assert!(executor.port_storage.inputs.is_empty());
         executor
             .run_scoped_host_inputs_with_device_bindings(&[("input", loan)], &mut destination)
             .unwrap();
