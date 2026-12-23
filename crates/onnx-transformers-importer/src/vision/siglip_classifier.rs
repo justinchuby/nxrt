@@ -21,8 +21,9 @@ use nxrt_mobius::{
 use serde::{Deserialize, de::IgnoredAny};
 use std::collections::BTreeMap;
 
-pub(crate) const REGISTRATION: FamilyRegistration =
-    FamilyRegistration::new("siglip").with_vision(prepare);
+pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("siglip")
+    .with_vision(prepare)
+    .with_explicit_component("import_siglip_text_checkpoint");
 
 const MODEL: &str = "SiglipForImageClassification";
 const PATCH: &str = "vision_model.embeddings.patch_embedding";
