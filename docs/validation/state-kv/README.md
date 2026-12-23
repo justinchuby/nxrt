@@ -92,3 +92,27 @@ with the shared host lock. Confirm one test runs per invocation.
 /usr/bin/time -l "$TEST" --exact paired_import_probe::gguf --ignored --nocapture
 /usr/bin/time -l "$TEST" --exact paired_import_probe::safetensors --ignored --nocapture
 ```
+
+## What an ONNX consumer can reuse
+
+Run the [example and vector generator](../../architecture/STATE_OPERATORS.md#reproduce-the-checks).
+Each directory contains a model and five datasets ordered by graph input
+and output. Use the same inputs for each model. Expected outputs come from
+a separate FP64 softmax reference rounded to FP32. The explicit model
+requires the supplied Python operators or an implementing runtime. Both
+standard models run with the stock ONNX reference evaluator. Shape checks
+on standard models cannot enforce a caller's maximum history length.
+
+|Question|Existing representation|What this experiment adds|
+|---|---|---|
+|Which tensor comes back on the next call?|[State bindings proposal](https://github.com/onnx/onnx/issues/8973)|The caller supplies the pair and a bound. A declaration alone cannot authorize mutation of an old version.|
+|How do I overwrite a fixed bank?|[ONNX KV guidance](https://onnx.ai/onnx/technical/kv_cache.html)|Keep indexed replacement and unwritten slots intact. The append recognizer declines this case.|
+|How do two readers use one new history?|Standard Concat and Attention with shared SSA inputs|A typed version makes the shared transition explicit. A page implementation can keep the successor resident. Standard tensors still describe all observable results.|
+|How do I recover a prefix of a recurrence?|[Recurrent trajectory request](https://github.com/onnx/onnx/issues/8757)|The hybrid fixture replays from a checkpoint. A trajectory could save replay work. A feedback declaration provides no intermediate state.|
+
+Under the [ONNX operator criteria](https://onnx.ai/onnx/repo-docs/AddNewOp.html),
+this evidence supports interoperable feedback and further testing of recovery
+cuts. It does not demonstrate a need to standardize four new serialized
+operators. In particular the Metal run uses ordinary tensor expansion. An
+upstream proposal would still need independent backend review and a concrete
+case where bindings and existing operators cannot express the required result.

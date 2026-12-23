@@ -123,13 +123,18 @@ The caller chooses how to couple a separate sampler stream to model state.
 ```sh
 NXRT_ORT_LIB=/nonexistent/nxrt-no-ort cargo test --locked -p nxrt-mobius --lib state::tests
 cargo run --locked -p nxrt-mobius --example state_kv -- target/state-kv
-uv run --no-project --with onnx==1.24.0 python scripts/verify_state_kv.py target/state-kv
+uv run --no-project --with onnx==1.24.0 python scripts/verify_state_kv.py target/state-kv --vectors target/state-kv/backend
 ```
 
 The Rust suite checks branches, invalid inputs and retries on Native CPU.
 ONNX checks all three files structurally. NXRT owns custom schema validation.
-The independent Python check runs strict shape inference and the ONNX
-reference evaluator on both standard files, comparing five steps to NumPy.
+The Python check uses strict shape inference on both standard files. ONNX
+ReferenceEvaluator runs all three models, using local Python operators for
+the experimental one. It checks five steps against a separate FP64 NumPy
+reference, then verifies explicit capacity rejection. The optional vectors
+directory contains three ONNX backend-test cases with five datasets each.
+The Python operators illustrate execution on this fixture. The full version,
+type and binding checks live in NXRT.
 K and V must match exactly. Context uses absolute and relative tolerance 2e-5.
 The [CPU and Metal probe](../validation/state-kv/README.md) records placement,
 latency, memory and transfer counters. Repeated unmasked invocations may reuse
