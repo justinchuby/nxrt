@@ -238,6 +238,17 @@ Device runtime can reuse a resident value without a copy. An execution lane
 keeps the Device stream across runs and budgets scratch for each dispatch
 because a static boundary does not by itself certify stable workspace requests.
 This path is not a change to automatic placement or capture policy.
+
+The opt-in `SelectedDeviceCover::build_automatic` entry point discovers Device
+offers first and asks the Host compiler to cover remaining source nodes.
+The Native governed plugin can report partial proposals on a query-only
+registration that refuses Compile; the ordinary ORT publication gate is
+unchanged. Proposals are checked as isolated regions on a strict execution
+registration. A bounded search tests uncovered source singletons for private
+opset rewrites and coalesces adjacent offers only if the resulting whole
+region is independently admitted.
+If there is no complete mixed cover, this entry point returns no plan so
+the caller can keep its existing whole-provider path.
 Referenced provider-owned initializers stay in the Compile projection, not in
 the invocation input list. Unused initializers are not projected or uploaded.
 The plugin still routes its internal kernel slots.

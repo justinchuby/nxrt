@@ -15,6 +15,7 @@ use nxrt_session::{PluginExecutionProvider, Tensor, hetero::SelectedDeviceCover}
 pub unsafe fn check(
     provider: Arc<PluginExecutionProvider>,
     ledger: Arc<LeaseLedger>,
+    automatic: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let device_type = provider.spec().device_type();
     let mut source = Graph::new();
@@ -33,7 +34,11 @@ pub unsafe fn check(
     );
     source.set_inputs(vec![x]);
     // Keep the Host-produced value public as well as an input to Device.
-    source.set_outputs(vec![y, root]);
+    source.set_outputs(if automatic {
+        vec![y, root, x]
+    } else {
+        vec![y, root]
+    });
     let mut unsqueeze = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
     unsqueeze
         .attributes
@@ -42,7 +47,12 @@ pub unsafe fn check(
         source.insert_node(unsqueeze),
         source.insert_node(Node::new(NodeId(0), "Abs", vec![Some(expanded)], vec![a])),
     ];
-    let retained = source.insert_node(Node::new(NodeId(0), "Sqrt", vec![Some(a)], vec![root]));
+    let retained = source.insert_node(Node::new(
+        NodeId(0),
+        if automatic { "Neg" } else { "Sqrt" },
+        vec![Some(a)],
+        vec![root],
+    ));
     let second = [
         source.insert_node(Node::new(
             NodeId(0),
@@ -68,29 +78,79 @@ pub unsafe fn check(
                 limits,
             ))),
     );
-    let host_offers = SourceRegionClaim::query_with_retained_regions(
-        host.as_ref(),
-        &source,
-        &resolver,
-        None,
-        &[&first, &second],
-    )?;
-    assert_eq!(host_offers.len(), 1);
-    assert_eq!(host_offers[0].node_ids, [retained]);
-
-    // SAFETY: the hardware runner supplied the first-party plugin certified by the caller.
-    let mut cover = unsafe {
-        SelectedDeviceCover::build(
+    let mut cover = if automatic {
+        let library = provider.library()?;
+        let proposals = nxrt_ep_api::abi::StrictDeviceProbe::source_candidates(
             &source,
-            &weights,
-            host,
-            host_offers,
-            provider,
-            64 << 10,
-            &limits,
-        )
-    }?;
+            Some(&resolver),
+            library,
+            provider.spec().registration(),
+            None,
+            None,
+        )?;
+        assert!(
+            proposals
+                .iter()
+                .any(|claim| second.iter().all(|id| claim.node_ids.contains(id))),
+            "proposal discovery should expose the weighted Device group"
+        );
+        let cache = nxrt_ir::GraphViewCache::build(&source)?;
+        let view = nxrt_ir::GraphView::new(&source, &cache);
+        assert!(
+            nxrt_ep_api::abi::OrtGraphView::new(&view)
+                .query_plugin_capabilities(
+                    library,
+                    provider.spec().registration(),
+                    Some(&resolver),
+                    None,
+                    None,
+                )?
+                .is_empty(),
+            "ordinary strict GetCapability still declines the partially covered source"
+        );
+        // SAFETY: the hardware runner supplied the first-party plugin certified by the caller.
+        unsafe {
+            SelectedDeviceCover::build_automatic(
+                &source,
+                &weights,
+                host,
+                provider,
+                64 << 10,
+                &limits,
+            )
+        }?
+        .expect("the unsupported Host node requires a mixed Device cover")
+    } else {
+        let host_offers = SourceRegionClaim::query_with_retained_regions(
+            host.as_ref(),
+            &source,
+            &resolver,
+            None,
+            &[&first, &second],
+        )?;
+        assert_eq!(host_offers.len(), 1);
+        assert_eq!(host_offers[0].node_ids, [retained]);
+        // SAFETY: the hardware runner supplied the first-party plugin certified by the caller.
+        unsafe {
+            SelectedDeviceCover::build(
+                &source,
+                &weights,
+                host,
+                host_offers,
+                provider,
+                64 << 10,
+                &limits,
+            )
+        }?
+    };
     assert_eq!(cover.plan().partitions.len(), 3);
+    assert_eq!(cover.plan().node_placement[&retained], nxrt_ep_api::EpId(0));
+    assert!(
+        first
+            .into_iter()
+            .chain(second)
+            .all(|id| cover.plan().node_placement[&id] == nxrt_ep_api::EpId(1))
+    );
     assert_eq!(cover.plan().transfers.len(), 2);
     assert!(
         ledger.used(Tier::Device) > 0,
@@ -104,17 +164,29 @@ pub unsafe fn check(
         && edge.to.device_type == device_type));
     {
         let mut lane = cover.execution_lane()?;
-        for (input, expected, host_root) in [
-            ([-1., 4.], [0., 4.], [1., 2.]),
-            ([9., -1.], [18., 0.], [3., 1.]),
-        ] {
+        let cases = if automatic {
+            [
+                ([-1., 4.], [6., 16.], [-1., -4.]),
+                ([9., -1.], [54., 4.], [-9., -1.]),
+            ]
+        } else {
+            [
+                ([-1., 4.], [0., 4.], [1., 2.]),
+                ([9., -1.], [18., 0.], [3., 1.]),
+            ]
+        };
+        for (input, expected, host_root) in cases {
             let input = Tensor::from_f32(&[2], &input)?;
             let outputs = lane.run(&[("x", &input)])?;
-            assert_eq!(outputs.len(), 2);
+            assert_eq!(outputs.len(), if automatic { 3 } else { 2 });
             assert_eq!(outputs[0].shape, [1, 2]);
             assert_eq!(outputs[1].shape, [1, 2]);
             assert_eq!(outputs[0].to_vec_f32(), expected);
             assert_eq!(outputs[1].to_vec_f32(), host_root);
+            if automatic {
+                assert_eq!(outputs[2].shape, [2]);
+                assert_eq!(outputs[2].to_vec_f32(), input.to_vec_f32());
+            }
         }
     }
     drop(cover);

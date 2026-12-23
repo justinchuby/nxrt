@@ -677,7 +677,7 @@ impl OutboundGraphReader {
 
     /// Validate only the declarations of the initializers this claim reads.
     /// Compile rechecks the projected graph before borrowing any payload.
-    pub(crate) fn staged_claim_initializer_ownership(
+    pub(crate) fn claim_initializer_ownership(
         &self,
         claim: &nxrt_ep_api::abi::SubgraphClaim,
     ) -> Option<bool> {
@@ -2132,7 +2132,7 @@ mod tests {
             meta_def: None,
         };
         assert_eq!(
-            reader.staged_claim_initializer_ownership(&staged_claim),
+            reader.claim_initializer_ownership(&staged_claim),
             Some(true),
         );
         let original = reader.to_ir_graph();
@@ -2172,10 +2172,7 @@ mod tests {
 
         reader.graph.add_input(bias);
         assert!(reader.ownable_partition_initializers().is_none());
-        assert_eq!(
-            reader.staged_claim_initializer_ownership(&staged_claim),
-            None
-        );
+        assert_eq!(reader.claim_initializer_ownership(&staged_claim), None);
         let boundary = reader.graph.create_named_value(
             "native_boundary",
             DataType::Float32,
@@ -2194,7 +2191,7 @@ mod tests {
             ..staged_claim
         };
         assert_eq!(
-            reader.staged_claim_initializer_ownership(&unweighted_claim),
+            reader.claim_initializer_ownership(&unweighted_claim),
             Some(false)
         );
     }
