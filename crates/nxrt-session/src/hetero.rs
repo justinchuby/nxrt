@@ -1090,7 +1090,7 @@ impl crate::InferenceSession {
                 partitions,
                 DeviceSelection::Batch {
                     offers,
-                    synchronous_preflight: None,
+                    automatic: None,
                 },
                 scratch_bytes_per_region,
                 &DeviceBuild::explicit(limits),
@@ -1253,11 +1253,11 @@ enum DeviceSelection<'a> {
     Complete(SourceRegionClaim, nxrt_ep_api::abi::PluginCompiledKernel),
     Batch {
         offers: Vec<crate::plugin_interop::StrictDeviceRegionOffer<'a>>,
-        synchronous_preflight: Option<SynchronousDevicePreflight>,
+        automatic: Option<AutomaticDeviceCoverDecline>,
     },
 }
 
-struct SynchronousDevicePreflight {
+struct AutomaticDeviceCoverDecline {
     whole_decline: EpError,
     allow_no_cover: bool,
 }
@@ -1309,7 +1309,6 @@ impl SessionPlan {
             DeviceOffers::Cuts {
                 offers,
                 whole_decline,
-                stream_aware,
             } => {
                 let Some(partitions) = Self::complete_device_cuts(
                     graph,
@@ -1337,14 +1336,16 @@ impl SessionPlan {
                         },
                     ));
                 };
-                let synchronous_preflight = (!stream_aware).then_some(SynchronousDevicePreflight {
-                    whole_decline,
-                    allow_no_cover: matches!(policy, DeviceCoverPolicy::SuppliedHostCompiler),
-                });
                 (
                     DeviceSelection::Batch {
                         offers,
-                        synchronous_preflight,
+                        automatic: Some(AutomaticDeviceCoverDecline {
+                            whole_decline,
+                            allow_no_cover: matches!(
+                                policy,
+                                DeviceCoverPolicy::SuppliedHostCompiler
+                            ),
+                        }),
                     },
                     partitions,
                 )
@@ -1504,26 +1505,32 @@ impl SessionPlan {
         let kernels = match selection {
             DeviceSelection::Complete(_, kernel) => vec![kernel],
             // SAFETY: the caller certifies repeated Compile on this exact provider.
-            DeviceSelection::Batch {
-                offers,
-                synchronous_preflight,
-            } => {
-                if let Some(preflight) = synchronous_preflight
+            DeviceSelection::Batch { offers, automatic } => {
+                let provider = providers[1].provider.name();
+                let stream_aware =
+                    crate::plugin_interop::StrictDeviceRegionOffer::batch_stream_support(&offers)?;
+                if !stream_aware
                     && let Some(value) =
                         synchronous_device_cut_resident_input(&plan, graph, &bindings)?
                 {
                     let name = graph.value(value).name.as_deref().unwrap_or("<unnamed>");
                     let reason = format!(
-                        "{}; this cover needs resident Device input #{} ('{name}'). Select a stream-aware registration",
-                        preflight.whole_decline, value.0,
+                        "Device input #{} ('{name}') requires a resident Device value. Select a stream-aware registration",
+                        value.0,
                     );
-                    if preflight.allow_no_cover {
+                    let Some(automatic) = automatic else {
+                        return Err(SessionError::HeterogeneousExecutionUnsupported {
+                            placement_summary: reason,
+                        });
+                    };
+                    let reason = format!("{}; {reason}", automatic.whole_decline);
+                    if automatic.allow_no_cover {
                         tracing::trace!(%reason, "declining automatic Device cover");
                         return Ok(None);
                     }
                     return Err(SessionError::Optimize(
                         nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
-                            provider: providers[1].provider.name().to_owned(),
+                            provider: provider.to_owned(),
                             reason,
                         },
                     ));

@@ -67,7 +67,7 @@ A strict Device candidate that wins an ordered probe keeps its original
 provider slot and registered hardware ordinal. A governed candidate with
 independently compilable regions can win with a complete Device-only cover
 when a single program is declined. This also applies with mixed placement
-disabled. All automatic Device covers that need resident inputs require a
+disabled. All Device covers that need resident inputs require a
 stream-aware factory, including mixed covers and those that reuse an upload.
 Placement checks this before compiling any selected region. An incomplete
 cover cannot enlist Host regions during the ordered
