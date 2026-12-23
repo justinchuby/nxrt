@@ -142,6 +142,8 @@ offers against their original source and initializer store. Placement reports
 price declared lowered work under required-only preparation (`optimization=none`);
 without matching work and calibration, estimates remain unknown rather than
 per-node guesses.
+Pins or exclusions can also fix the assignment to one provider. Its complete
+Host cover does not require mixed placement or a calibrated estimate.
 With mixed placement enabled, a pinned Host assignment can also use
 this path when every eligible provider can compile closed offers and
 there is no finite placement budget, governed Host allocation, or soft

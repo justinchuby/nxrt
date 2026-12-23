@@ -1961,44 +1961,113 @@ fn partially_pinned_host_placement_keeps_unpinned_work_open_to_compatible_offers
 }
 
 #[test]
-fn partially_pinned_host_placement_can_keep_one_eligible_providers_whole_offer() {
+fn fixed_host_placement_applies_pins_and_exclusions_to_whole_offers() {
     let graph = build_chain(&["Neg", "Relu"]);
     let nodes = graph.topological_order().unwrap();
-    let weights = weights();
-    let compiler = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
-    let result = crate::InferenceSession::builder()
-        .model_graph(graph, weights)
-        .execution_providers(
-            crate::ExecutionProviderOrder::new(compiler).then(cpu_slot(1).provider),
-        )
-        .placement_control(
-            PlacementControl::new()
-                .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(0))
-                .exclude_ep(EpId(1)),
-        )
-        .build();
-    if !crate::session_build::hetero_placement_env_enabled(true) {
-        assert!(
-            result.is_err(),
-            "the compile-only provider has no legacy leaves"
+    let exclude_in_phase = PlacementControl::new().phase_override(
+        crate::PhaseKind::General,
+        crate::PhasePlacementOverride {
+            excluded_eps: [EpId(1)].into(),
+            ..Default::default()
+        },
+    );
+    let partially_pinned = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(0))
+        .exclude_ep(EpId(1));
+    let fully_pinned = PlacementControl::new().pin_region(
+        crate::RegionSelector::Nodes(nodes.iter().copied().collect()),
+        EpId(0),
+    );
+    for (control, has_pin) in [
+        (exclude_in_phase, false),
+        (partially_pinned, true),
+        (fully_pinned, true),
+    ] {
+        let weights = weights();
+        let compiler = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+        let mut unused = AcceleratorEp::new(vec!["Neg", "Relu"]);
+        unused.must_not_probe = vec!["Neg", "Relu"];
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights)
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(compiler).then(Arc::new(unused)),
+            )
+            .placement_control(control)
+            .build()
+            .unwrap();
+        let plan = session.placement_plan().unwrap();
+        let [region] = plan.heterogeneous.partitions.as_slice() else {
+            panic!("one eligible Host provider can keep its whole offer");
+        };
+        assert_eq!(region.ep, EpId(0));
+        assert_eq!(region.nodes, nodes);
+        assert!(matches!(
+            region.execution,
+            PartitionExecution::CompiledHost(_)
+        ));
+        assert_eq!(
+            matches!(
+                plan.partitions[0].rationale,
+                crate::PlacementRationale::PinnedByCaller { .. }
+            ),
+            has_pin
         );
-        return;
+        assert!(!matches!(
+            plan.partitions[0].rationale,
+            crate::PlacementRationale::ExclusiveRequirement
+        ));
+        let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [1., 0., 3., 0.]
+        );
     }
-    let mut session = result.unwrap();
-    let plan = session.placement_plan().unwrap();
-    let [region] = plan.heterogeneous.partitions.as_slice() else {
-        panic!("one eligible Host provider can keep its whole offer");
+}
+
+#[test]
+fn fixed_host_placement_can_select_a_cheaper_cover_on_the_same_provider() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let work = |bytes| {
+        Some(Arc::from([KernelStructure::from_bytes(bytes)
+            .with_flops(0)
+            .with_launch_count(0)]))
     };
-    assert_eq!(region.ep, EpId(0));
-    assert_eq!(region.nodes, nodes);
-    assert!(matches!(
-        region.execution,
-        PartitionExecution::CompiledHost(_)
-    ));
-    assert!(matches!(
-        plan.partitions[0].rationale,
-        crate::PlacementRationale::PinnedByCaller { .. }
-    ));
+    let mut offers = vec![SourceRegionClaim {
+        node_ids: graph.topological_order().unwrap(),
+        input_values: graph.inputs().to_vec(),
+        output_values: graph.outputs().to_vec(),
+        lowered_work: work(1000),
+    }];
+    offers.extend(graph.nodes().iter().map(|(id, node)| SourceRegionClaim {
+        node_ids: vec![id],
+        input_values: node.input_values().collect(),
+        output_values: node.output_values().collect(),
+        lowered_work: work(50),
+    }));
+    let mut profile = DeviceProfile::new("calibrated Host memory");
+    profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+    let mut provider = AcceleratorEp::new(vec![]);
+    provider.device = DeviceId::cpu();
+    provider.host_model_paths = Some(ModelPathLog::default());
+    provider.host_offers = Some(offers);
+    provider.return_host_artifact = true;
+    provider.hardware_profile = Some(
+        EpHardwareProfile::from_device_profile(profile).with_dispatch_overhead(Duration::ZERO),
+    );
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, weights())
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(Arc::new(provider)).then(cpu_slot(1).provider),
+        )
+        .option("optimization", "none")
+        .placement_control(PlacementControl::new().exclude_ep(EpId(1)))
+        .build()
+        .unwrap();
+    let plan = session.placement_plan().unwrap();
+    assert!(plan.heterogeneous.is_compiled_host_cover());
+    assert_eq!(plan.heterogeneous.partitions.len(), 2);
+    assert!(plan.heterogeneous.transfers.is_empty());
+    assert_eq!(plan.total_estimated_time, Some(Duration::from_micros(100)));
     let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     assert_eq!(
         session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),

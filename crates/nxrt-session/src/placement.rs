@@ -938,7 +938,7 @@ impl PlacementPlanner {
         Ok(HostCoverConstraints { hard, pinned_nodes })
     }
 
-    fn try_plan_competing_host_covers(
+    fn try_plan_controlled_host_cover(
         &self,
         graph: &Graph,
         limits: &OnnxLoadLimits,
@@ -947,19 +947,8 @@ impl PlacementPlanner {
         providers: &[ProviderPlacement],
         context: DeclaredHostPlanning<'_>,
     ) -> Result<Option<PricedHostCover>> {
-        if !crate::session_build::hetero_placement_env_enabled(true) {
-            return Ok(None);
-        }
         if let Err(error) = self.validate_host_cover_control() {
             tracing::trace!(%error, "keeping legacy placement for unsupported Host cover controls");
-            return Ok(None);
-        }
-        // The builder excludes a custom fallback from this path. Without a
-        // configured CPU slot, execution uses the ordinary ungoverned CPU.
-        if crate::session_build::explicit_mixed_cpu_owner(providers).is_some_and(|owner| {
-            effective_budgets[&owner.ep].is_some()
-                || has_governed_host_resources(owner.provider.as_ref())
-        }) {
             return Ok(None);
         }
         let mut source = graph.clone();
@@ -974,9 +963,6 @@ impl PlacementPlanner {
             HashMap::new()
         };
         let unpinned = pinned.is_empty();
-        if unpinned && !context.compare_unpinned_covers {
-            return Ok(None);
-        }
         let fully_pinned = pinned.len() == source.num_nodes();
         let owners: BTreeSet<_> = if fully_pinned {
             pinned.values().map(|(ep, _)| *ep).collect()
@@ -989,8 +975,25 @@ impl PlacementPlanner {
                 .filter(|ep| !hard.excluded.contains(ep))
                 .collect()
         };
-        if (fully_pinned || unpinned) && owners.len() < 2 {
-            return Ok(None);
+        let fixed_owner = owners
+            .first()
+            .copied()
+            .filter(|_| owners.len() == 1 && (!unpinned || self.candidates.len() > 1));
+        if fixed_owner.is_none() {
+            if owners.len() < 2
+                || (unpinned && !context.compare_unpinned_covers)
+                || !crate::session_build::hetero_placement_env_enabled(true)
+            {
+                return Ok(None);
+            }
+            // Only a mixed assignment can use the separate Host allocation
+            // owner. With no CPU slot, that owner is the ordinary CPU.
+            if crate::session_build::explicit_mixed_cpu_owner(providers).is_some_and(|owner| {
+                effective_budgets[&owner.ep].is_some()
+                    || has_governed_host_resources(owner.provider.as_ref())
+            }) {
+                return Ok(None);
+            }
         }
         let candidates: HashMap<_, _> = self
             .candidates
@@ -1000,7 +1003,7 @@ impl PlacementPlanner {
         for &ep in &owners {
             let candidate = candidates[&ep];
             if effective_budgets[&ep].is_some()
-                || candidate.provider.requires_exclusive_graph_claim()
+                || (fixed_owner.is_none() && candidate.provider.requires_exclusive_graph_claim())
                 || !implicit_host_compiler(candidate.provider.as_ref())
                 || has_governed_host_resources(candidate.provider.as_ref())
             {
@@ -1009,6 +1012,15 @@ impl PlacementPlanner {
         }
         nxrt_loader::validate_native_source(&source)?;
         let analyses = analyses.unwrap_or_else(|| analyze_graph(&source, self.control.phase).nodes);
+        if let Some(ep) = fixed_owner {
+            let candidate = candidates[&ep];
+            if analyses
+                .values()
+                .any(|analysis| hardware_rejection(analysis, &candidate.hardware_profile).is_some())
+            {
+                return Ok(None);
+            }
+        }
         if pinned.iter().any(|(node, (ep, _))| {
             hardware_rejection(&analyses[node], &candidates[ep].hardware_profile).is_some()
         }) {
@@ -1062,9 +1074,12 @@ impl PlacementPlanner {
             }
         }
         offers.populate_required_work()?;
-        match offers.search_with_constraints(self, &constraints, true, |_| Ok(true)) {
+        match offers
+            .search_with_constraints(self, &constraints, fixed_owner.is_none(), |_| Ok(true))
+        {
             Ok(selected) => {
                 if unpinned
+                    && fixed_owner.is_none()
                     && selected
                         .estimated_cost()
                         .is_none_or(|cost| cost.is_lower_bound)
@@ -1220,6 +1235,7 @@ impl PlacementPlanner {
         let (declared_cover, priced_analysis) = if let Some(context) = declared_host
             && (hard.exclusive.is_some()
                 || !hard.pins.is_empty()
+                || !hard.excluded.is_empty()
                 || context.compare_unpinned_covers)
             && self.control.shared_weight_group.is_none()
             && nxrt_loader::ep_context_nodes(graph).next().is_none()
@@ -1262,7 +1278,7 @@ impl PlacementPlanner {
                 } else {
                     (None, None)
                 }
-            } else if let Some(cover) = self.try_plan_competing_host_covers(
+            } else if let Some(cover) = self.try_plan_controlled_host_cover(
                 graph,
                 limits,
                 &hard,
