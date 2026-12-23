@@ -22,6 +22,35 @@ pub struct ReplayStatePair {
     pub present: usize,
 }
 
+/// Physical storage for a retained, private fixed-capacity replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixedReplayStorage {
+    /// Record alternating, disjoint predecessors and successors.
+    Separate,
+    /// Require the exact compiled writer to certify bounded append access.
+    Append,
+}
+
+/// Optional Native symbol `nxrt_query_device_append_v1`. Only 1 authorizes
+/// the entire ordered set of (past, present) pairs on this exact ComputeInfo.
+/// Positions and axis use compiled input order and the logical tensor axes.
+/// The host seals contiguous INT64 positions starting at the committed length,
+/// supplies identical private allocations for each pair, and retains them
+/// exclusively through the fence. Other operands and pairs are disjoint.
+/// The past descriptor is identity only. Use the output for all cache access.
+/// Every execution path, including failures, may write only the corresponding
+/// rows in each slab. Success must replace all those rows. Readers may see
+/// only the committed prefix and newly initialized rows, never the stale tail.
+/// No access may outlive completion. The query cannot execute or retain args.
+#[cfg(feature = "ort-bridge")]
+pub type QueryDeviceAppendV1 = unsafe extern "C" fn(
+    *const nxrt_api::OrtNodeComputeInfo,
+    *const ReplayStatePair,
+    usize,
+    usize,
+    u32,
+) -> u8;
+
 /// Exact two-writer route returned only by the optional recurrent Replace v1 query.
 #[doc(hidden)]
 #[repr(C)]

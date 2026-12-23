@@ -22,7 +22,7 @@ const POSITION_KEY: &str = "vision_model.embeddings.position_embedding.weight";
 const POST_NORM: &str = "vision_model.post_layernorm";
 const PROBE_KEY: &str = "vision_model.head.probe";
 
-fn config(head: bool) -> Value {
+pub(super) fn config(head: bool) -> Value {
     let mut vision = json!({
         "model_type":"siglip_vision_model", "image_size":IMAGE, "patch_size":PATCH,
         "hidden_size":HIDDEN, "intermediate_size":INTERMEDIATE,
@@ -38,7 +38,7 @@ fn config(head: bool) -> Value {
     })
 }
 
-fn fixture(head: bool) -> Weights {
+pub(super) fn fixture(head: bool) -> Weights {
     let mut w = weights();
     w.retain(|name, _| name.starts_with("encoder.layer."));
     let mut add = |name: &str, shape: &[usize], seed: usize| {
@@ -84,7 +84,7 @@ fn fixture(head: bool) -> Weights {
     w
 }
 
-fn source_name(name: &str) -> String {
+pub(super) fn source_name(name: &str) -> String {
     if !name.starts_with("encoder.layer.") {
         return name.to_owned();
     }
@@ -99,7 +99,7 @@ fn source_name(name: &str) -> String {
         .replace(".output.dense.", ".mlp.fc2.")
 }
 
-fn reference_tokens(w: &Weights, pixels: &[f32]) -> Vec<Vec<f32>> {
+pub(super) fn reference_tokens(w: &Weights, pixels: &[f32]) -> Vec<Vec<f32>> {
     let mut tokens = Vec::new();
     for y in 0..GRID {
         for x in 0..GRID {
@@ -146,7 +146,7 @@ fn reference(w: &Weights, pixels: &[f32]) -> Vec<f32> {
     linear(w, "classifier", &pooled)
 }
 
-fn reference_probe(w: &Weights, tokens: &[Vec<f32>]) -> Vec<f32> {
+pub(super) fn reference_probe(w: &Weights, tokens: &[Vec<f32>]) -> Vec<f32> {
     let matrix = &w["vision_model.head.attention.in_proj_weight"].values;
     let bias = &w["vision_model.head.attention.in_proj_bias"].values;
     let projection = |x: &[f32], block: usize| {

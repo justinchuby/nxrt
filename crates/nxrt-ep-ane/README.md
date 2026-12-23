@@ -60,9 +60,11 @@ variable pointing to trusted native code.
   single-output LayerNormalization (opset 17+, last axis, vector scale and
   optional vector bias). The compiler makes the final hardware feasibility
   check. Compilation errors propagate to the caller.
-- `ai.onnx.ml::TreeEnsemble-5` lowers one FP16 tree with one target and `SUM`
-  into static feature slices, comparisons, and selections. Larger forests
-  and other aggregate functions need a traversal-based EP.
+- `ai.onnx.ml::TreeEnsemble-5` lowers bounded FP16 forests into feature
+  slices, comparisons and selections. SUM folds constant roots in order
+  when at most one tree varies. Other sums use device arithmetic and may
+  differ at FP16 rounding ties. SOFTMAX_ZERO requires a terminal result
+  because the surface reader restores undefined probabilities to NaN.
 - Host tensors cross the plugin boundary. The kernel stages inputs and outputs
   through reusable IOSurfaces and waits for completion on every call. Inline
   immutable weights become constants. Session-certified immutable boundary
@@ -71,7 +73,15 @@ variable pointing to trusted native code.
   has no packed quantization, dynamic KV cache, token generation loop or
   per-engine scheduling. The session test builds IR directly.
 
-## In-process FP32 graphs with FP16 compute
+## FP32 graphs with FP16 compute
+
+Set `ep.ane.allow_fp16_compute=1` in `PluginSessionOptions` to allow FP16
+computation on supported static graphs with FP32 ports. Omitting the option
+or setting it to `0` keeps the default FP16-only plugin contract. Each new
+session reads its own value. The plugin requires fixed boundary shapes and
+can embed only the immutable constants available through the graph callbacks.
+For large convolution filters or projections, use the in-process API with
+the original weight storage.
 
 Call `AneExecutionProvider::compile_fp32_with_fp16_compute` explicitly on a
 loaded graph with inline weights. This opt-in path compiles one ANE

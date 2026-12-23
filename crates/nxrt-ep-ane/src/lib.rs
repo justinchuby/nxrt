@@ -11,11 +11,14 @@ mod replicas;
 pub use replicas::{AneProgramCache, AneReplicas, Invocation};
 mod specialize;
 
-nxrt_ep_plugin::export_ep_factories!(|| Box::new(AneExecutionProvider));
+nxrt_ep_plugin::export_ep_factories!(|| Box::<AneExecutionProvider>::default());
 
 /// The host owns the boundary tensors. Each compiled partition exclusively
 /// owns its ANE program, request bindings and staging surfaces.
-pub struct AneExecutionProvider;
+#[derive(Default)]
+pub struct AneExecutionProvider {
+    allow_fp16_compute: bool,
+}
 
 fn error(message: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("ANE: {message}"))
@@ -52,7 +55,16 @@ impl ExecutionProvider for AneExecutionProvider {
     fn device_id(&self) -> DeviceId {
         DeviceId::cpu()
     }
-    fn initialize(&mut self, _: &EpConfig) -> Result<()> {
+    fn plugin_session_option_keys(&self) -> &'static [&'static str] {
+        &["allow_fp16_compute"]
+    }
+    fn initialize(&mut self, config: &EpConfig) -> Result<()> {
+        self.allow_fp16_compute = match config.options.get("allow_fp16_compute").map(String::as_str)
+        {
+            None | Some("0") => false,
+            Some("1") => true,
+            _ => return Err(error("set ep.ane.allow_fp16_compute to 0 or 1")),
+        };
         probe()
     }
     fn shutdown(&mut self) -> Result<()> {
@@ -75,13 +87,13 @@ impl ExecutionProvider for AneExecutionProvider {
         )))
     }
     fn admits_whole_partition(&self, g: &Graph) -> bool {
-        current_opset(g).is_ok_and(|g| lower::plan(&g, false).is_ok()) && probe().is_ok()
+        current_opset(g).is_ok_and(|g| self.partition_plan(&g, false).is_ok()) && probe().is_ok()
     }
     fn compile_claimed_partition(&self, g: &Graph) -> Result<Option<Box<dyn Kernel>>> {
         probe()?;
         let g = &*current_opset(g)?;
-        let plan = lower::plan(g, true)?;
-        Ok(Some(Box::new(compile(g, &plan, DataType::Float16)?)))
+        let (plan, dtype) = self.partition_plan(g, true)?;
+        Ok(Some(Box::new(compile(g, &plan, dtype)?)))
     }
     fn allocate(&self, _: usize, _: usize) -> Result<DeviceBuffer> {
         Err(error(HOST_ONLY))
@@ -101,6 +113,30 @@ impl ExecutionProvider for AneExecutionProvider {
 }
 
 impl AneExecutionProvider {
+    fn partition_plan(&self, g: &Graph, materialize: bool) -> Result<(lower::Plan, DataType)> {
+        if self.allow_fp16_compute
+            && !g.outputs().is_empty()
+            && g.outputs()
+                .iter()
+                .all(|&v| g.value(v).dtype() == DataType::Float32)
+        {
+            // The plugin needs concrete output geometry before dispatch. Only
+            // direct callers can agree to specialize a symbolic batch to one.
+            if g.inputs()
+                .iter()
+                .chain(g.outputs())
+                .any(|&v| nxrt_ir::as_static_shape(g.value(v).shape()).is_none())
+            {
+                return Err(error(
+                    "bind static FP32 plugin input and output dimensions before placement",
+                ));
+            }
+            Ok((specialize::plan(g)?, DataType::Float32))
+        } else {
+            Ok((lower::plan(g, materialize)?, DataType::Float16))
+        }
+    }
+
     /// Explicit FP16 compute with FP32 ports and optional singleton INT64
     /// feeds whose values are explicitly cast to FP32. Specializes a symbolic
     /// leading batch to one and validates that contract on every invocation.
@@ -196,6 +232,15 @@ fn bind_partition(
         dtype,
         program,
         feeds,
+        restore_nan: g
+            .outputs()
+            .iter()
+            .map(|&id| {
+                g.value(id)
+                    .producer()
+                    .is_some_and(|node| lower::needs_nan_restore(g.node(node)))
+            })
+            .collect(),
         output_shapes: if dtype == DataType::Float32 {
             g.outputs()
                 .iter()
@@ -244,6 +289,7 @@ struct Partition {
     feeds: Vec<Feed>,
     outputs: Vec<ane::TensorData>,
     output_shapes: Vec<Vec<usize>>,
+    restore_nan: Vec<bool>,
     arity: usize,
 }
 impl Kernel for Partition {
@@ -386,15 +432,25 @@ impl Partition {
         })
     }
     fn read(&self, outputs: &mut [TensorMut]) -> Result<()> {
-        for (out, buffer) in outputs.iter_mut().zip(&self.outputs) {
+        for ((out, buffer), restore) in outputs.iter_mut().zip(&self.outputs).zip(&self.restore_nan)
+        {
             if self.dtype == DataType::Float32 && buffer.spec().is_contiguous() {
                 let data = buffer.as_f32_slice().map_err(error)?;
                 host::write_dense_bytes(out, bytemuck::cast_slice(&data[..]))?;
                 continue;
             }
-            let bytes = buffer
+            let mut bytes = buffer
                 .read_bytes()
                 .map_err(|e| error(format!("reading output IOSurface: {e}")))?;
+            if *restore {
+                // Undo the reserved negative probability before publishing
+                // the already dense FP16 readback. No additional tensor copy.
+                for lane in bytes.as_chunks_mut::<2>().0 {
+                    if *lane == half::f16::NEG_ONE.to_ne_bytes() {
+                        *lane = half::f16::NAN.to_ne_bytes();
+                    }
+                }
+            }
             host::write_dense_bytes(out, &bytes)?;
         }
         Ok(())

@@ -27,10 +27,7 @@ use nxrt_mobius::{
 use serde::{Deserialize, de::IgnoredAny};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
-pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("siglip")
-    .with_vision(prepare)
-    .with_explicit_component("import_siglip_text_checkpoint");
-pub(crate) const TOWER: FamilyRegistration = FamilyRegistration::new("siglip_vision_model")
+pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("siglip_vision_model")
     .with_explicit_component("import_siglip_vision_checkpoint");
 
 const CLASSIFIER: &str = "SiglipForImageClassification";
@@ -60,58 +57,10 @@ pub fn import_siglip_vision_checkpoint(
         "SigLIP vision does not take a text context_limit; supply the checkpoint image size"
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    let identity = checkpoint_identity(&bytes)?;
-    let (config, dtype, paired) = match identity.model_type.as_str() {
-        "siglip" => {
-            let c: Config = serde_json::from_slice(&bytes)
-                .context("read SigLIP config.json; supply the original paired checkpoint")?;
-            ensure!(
-                matches!(c.architectures.as_deref(), Some([arch]) if arch == "SiglipModel")
-                    && c.output_hidden_states != Some(true)
-                    && c.output_attentions != Some(true),
-                "paired SigLIP vision extraction requires SiglipModel without auxiliary outputs; got {:?}",
-                c.architectures
-            );
-            let dtype = declared_dtype(c.dtype.as_deref(), c.torch_dtype.as_deref())?;
-            (c.vision_config.unwrap_or_default(), dtype, true)
-        }
-        "siglip_vision_model" => (
-            serde_json::from_slice(&bytes).context(
-                "read SigLIP vision config.json; supply the original standalone checkpoint",
-            )?,
-            None,
-            false,
-        ),
-        model => anyhow::bail!(
-            "SigLIP vision does not support model_type={model:?}; supply SiglipVisionModel or paired SiglipModel"
-        ),
-    };
-    let vision = VisionProfile::new(config, dtype, "SiglipVisionModel")?;
+    let (vision, paired) = VisionProfile::read(&bytes)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let key = format!("{PATCH}.weight");
-    let prefixed = format!("vision_model.{key}");
-    let prefix = match (
-        source.tensor_bytes(&key).is_some(),
-        source.tensor_bytes(&prefixed).is_some(),
-    ) {
-        (true, false) if !paired => "",
-        (false, true) => "vision_model.",
-        _ => anyhow::bail!(
-            "SigLIP vision requires one original patch embedding namespace; paired checkpoints require vision_model. keys"
-        ),
-    };
-    let (mut definition, mut roles) = vision.bind_backbone(&source, prefix)?;
-    let pooler = vision.bind_pooler(&mut roles, prefix)?;
-    if let Some(extra) = roles.source.keys().find(|key| {
-        !paired
-            || !(key.starts_with("text_model.") || matches!(**key, "logit_scale" | "logit_bias"))
-    }) {
-        anyhow::bail!(
-            "unexpected SigLIP vision tensor {extra:?}; restore the original vision tower layout"
-        );
-    }
-    definition.tensors = roles.bindings;
-    let graph = ProbeVisionTower::new(definition, pooler, 512, MAX_TENSORS)?
+    let graph = vision
+        .bind(&source, paired)?
         .build(options.graph_limits)
         .context("build the standard ONNX SigLIP vision tower")?;
     let (artifact, weights) = bind_component(
@@ -123,7 +72,7 @@ pub fn import_siglip_vision_checkpoint(
     Ok(ImportedSiglipVision {
         graph: artifact.into_parts().0,
         weights,
-        image_size: vision.config.image_size,
+        image_size: vision.image_size(),
         hidden_size: vision.config.hidden_size,
     })
 }
@@ -267,13 +216,83 @@ pub(crate) fn prepare(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> 
     }))
 }
 
-struct VisionProfile {
+pub(crate) struct VisionProfile {
     config: VisionConfig,
     positions: usize,
     activation: Activation,
 }
 
 impl VisionProfile {
+    pub(crate) fn read(bytes: &[u8]) -> Result<(Self, bool)> {
+        let identity = checkpoint_identity(bytes)?;
+        let (config, dtype, paired) = match identity.model_type.as_str() {
+            "siglip" => {
+                let c: Config = serde_json::from_slice(bytes)
+                    .context("read SigLIP config.json; supply the original paired checkpoint")?;
+                ensure!(
+                    matches!(c.architectures.as_deref(), Some([arch]) if arch == "SiglipModel")
+                        && c.output_hidden_states != Some(true)
+                        && c.output_attentions != Some(true),
+                    "paired SigLIP vision extraction requires SiglipModel without auxiliary outputs; got {:?}",
+                    c.architectures
+                );
+                let dtype = declared_dtype(c.dtype.as_deref(), c.torch_dtype.as_deref())?;
+                (c.vision_config.unwrap_or_default(), dtype, true)
+            }
+            "siglip_vision_model" => (
+                serde_json::from_slice(bytes).context(
+                    "read SigLIP vision config.json; supply the original standalone checkpoint",
+                )?,
+                None,
+                false,
+            ),
+            model => anyhow::bail!(
+                "SigLIP vision does not support model_type={model:?}; supply SiglipVisionModel or paired SiglipModel"
+            ),
+        };
+        Ok((Self::new(config, dtype, "SiglipVisionModel")?, paired))
+    }
+
+    pub(crate) fn image_size(&self) -> usize {
+        self.config.image_size
+    }
+
+    pub(crate) fn has_pooler(&self) -> bool {
+        self.config.vision_use_head
+    }
+
+    pub(crate) fn bind(
+        &self,
+        source: &AdmittedSafeTensors,
+        paired: bool,
+    ) -> Result<ProbeVisionTower> {
+        let key = format!("{PATCH}.weight");
+        let prefixed = format!("vision_model.{key}");
+        let prefix = match (
+            source.tensor_bytes(&key).is_some(),
+            source.tensor_bytes(&prefixed).is_some(),
+        ) {
+            (true, false) if !paired => "",
+            (false, true) => "vision_model.",
+            _ => anyhow::bail!(
+                "SigLIP vision requires one original patch embedding namespace; paired checkpoints require vision_model. keys"
+            ),
+        };
+        let (mut definition, mut roles) = self.bind_backbone(source, prefix)?;
+        let pooler = self.bind_pooler(&mut roles, prefix)?;
+        if let Some(extra) = roles.source.keys().find(|key| {
+            !paired
+                || !(key.starts_with("text_model.")
+                    || matches!(**key, "logit_scale" | "logit_bias"))
+        }) {
+            anyhow::bail!(
+                "unexpected SigLIP vision tensor {extra:?}; restore the original vision tower layout"
+            );
+        }
+        definition.tensors = roles.bindings;
+        Ok(ProbeVisionTower::new(definition, pooler, 512, MAX_TENSORS)?)
+    }
+
     fn new(v: VisionConfig, outer_dtype: Option<DataType>, model: &str) -> Result<Self> {
         ensure!(
             v.model_type

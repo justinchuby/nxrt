@@ -144,6 +144,20 @@ typedef struct NxrtDeviceReplayStatePair {
   size_t present;
 } NxrtDeviceReplayStatePair;
 
+/* Optional Native plugin export, independent of the ORT tables.
+ * Only 1 certifies every ordered compiled pair and the given positions input
+ * and axis together. The exclusive allocation of each past/present pair is
+ * disjoint from all other pairs and inputs. The past handle is identity only.
+ * The host seals a consecutive INT64 position span at the committed end.
+ * On success and failure writes are confined to those rows of each slab.
+ * Success replaces the whole span before reading it. Never read the inactive
+ * suffix or access any loan after completion. The query borrows its arguments
+ * only for this call and cannot execute or change the plan. */
+struct OrtNodeComputeInfo;
+uint8_t nxrt_query_device_append_v1(const struct OrtNodeComputeInfo* info,
+                                    const NxrtDeviceReplayStatePair* pairs,
+                                    size_t count, size_t positions, uint32_t axis);
+
 /* v3 (explicit version 3 lookup) acquires an already-owned scratch slot in
  * compiled order. Dtype and bytes describe the logical view, not capacity.
  * The address must not escape the certified replay recording. */

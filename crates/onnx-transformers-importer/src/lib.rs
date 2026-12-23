@@ -17,6 +17,7 @@ mod opt;
 mod qwen3_5;
 mod registry;
 mod resolver;
+mod siglip;
 mod t5;
 mod vision;
 mod waveform;
@@ -68,6 +69,7 @@ pub use encoder::{
     import_token_classification_checkpoint,
 };
 pub use resolver::{ArchitectureResolvers, CheckpointTensors};
+pub use siglip::{ImportedSiglip, import_siglip_checkpoint};
 pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint};
 pub use vision::clip_vision::{ImportedClipVision, import_clip_vision_checkpoint};
 pub use vision::qwen2_vl_tower::{ImportedQwen2VlTower, import_qwen2_vl_tower_checkpoint};
@@ -198,6 +200,35 @@ fn build_dense(
     dense::CausalLMTask { options: task }
         .build(&module, limits)
         .map_err(Into::into)
+}
+
+fn score_parameter(
+    source: &AdmittedSafeTensors,
+    model: &str,
+    name: &str,
+    shape: &[usize],
+) -> Result<Parameter> {
+    let (_, tensor) = source.tensors().find(|(key, _)| *key == name).with_context(|| {
+        format!("{model} checkpoint is missing {name}; restore the original learned scoring parameter")
+    })?;
+    let layout = if shape.is_empty() {
+        "scalar".to_owned()
+    } else {
+        format!("tensor with shape {shape:?}")
+    };
+    ensure!(
+        tensor.shape == shape && tensor.dtype == DataType::Float32,
+        "{model} {name} must be an original Float32 {layout}, got {:?} {:?}; restore the original paired checkpoint",
+        tensor.dtype,
+        tensor.shape,
+    );
+    Ok(Parameter::new(TensorBinding {
+        name: name.into(),
+        storage_dtype: tensor.dtype,
+        storage_shape: tensor.shape.clone(),
+        logical_shape: tensor.shape.clone(),
+        packed_format: None,
+    }))
 }
 
 /// Use the same owner and final graph checks for every task. Source-specific
