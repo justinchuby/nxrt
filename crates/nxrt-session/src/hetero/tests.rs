@@ -8186,29 +8186,30 @@ fn mixed_host_alias_rejects_cross_region_mutation_before_dispatch() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-#[test]
-fn ordered_device_fence_follows_independent_cpu_and_precedes_dependent_cpu() {
+fn deferred_region_session(
+    path: std::path::PathBuf,
+    profile: &str,
+) -> (
+    crate::InferenceSession,
+    Arc<nxrt_memory_governor::LeaseLedger>,
+) {
     use crate::{
         InferenceSession, PluginExecutionProvider,
         plugin_interop::{PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec},
     };
     use nxrt_ep_api::abi::GovernedDeviceMemory;
-    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_api::DeviceKey;
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
 
-    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
-        "ordered-regions",
-        "plugin_ordered_regions.c",
-    );
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(7), 64 << 20, 0, 0);
     let memory =
         GovernedDeviceMemory::new(7, Arc::new(LedgerGovernor::new(ledger.clone()))).unwrap();
-    // SAFETY: this local fixture defers the writer's last increment to Flush
-    // and certifies exactly one prebound call with no scratch.
+    // SAFETY: the local fixture defers the final increment to Flush and
+    // certifies ordered dispatch only for its scratch-free profile.
     let spec = unsafe {
         StrictDevicePluginSpec::new(
             path,
-            Some("ordered".into()),
+            Some(profile.into()),
             "fixture",
             DeviceType::Custom(42),
             Default::default(),
@@ -8263,7 +8264,7 @@ fn ordered_device_fence_follows_independent_cpu_and_precedes_dependent_cpu() {
         },
     ];
     // SAFETY: the image owns one immutable ComputeInfo for this exact writer.
-    let mut session = unsafe {
+    let session = unsafe {
         InferenceSession::from_selected_device_regions(
             &graph,
             &weights,
@@ -8284,6 +8285,73 @@ fn ordered_device_fence_follows_independent_cpu_and_precedes_dependent_cpu() {
             .collect::<Vec<_>>(),
         [writer, independent, dependent]
     );
+    (session, ledger)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn mixed_lane_reuses_fenced_scratch_and_rechecks_each_request() {
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "dynamic-regions",
+        "plugin_ordered_regions.c",
+    );
+    // SAFETY: this test owns the image and its stats callback writes four counts.
+    let fixture = unsafe { libloading::Library::new(&path) }.unwrap();
+    let stats =
+        unsafe { fixture.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_append_stats\0") }
+            .unwrap();
+    let allocations = || {
+        let mut counts = [0; 4];
+        unsafe { stats(counts.as_mut_ptr()) };
+        counts[0]
+    };
+    let (mut session, ledger) = deferred_region_session(path, "dynamic");
+    let a = Tensor::from_f32(&[1], &[4.]).unwrap();
+    let idx = Tensor::from_i64(&[1], &[0]).unwrap();
+    let mut lane = session.execution_lane();
+    let mut run = |n: f32| {
+        let x = Tensor::from_f32(&[1], &[n]).unwrap();
+        lane.run(&[("a", &a), ("x", &x), ("idx", &idx)])
+            .map(|out| out.iter().map(|v| v.to_vec_f32()[0]).collect::<Vec<_>>())
+    };
+    // Each run allocates its current input and output. The third allocation
+    // is necessary only on the first request or a changed scratch extent.
+    for (x, bytes, expected) in [
+        (2., 8, 3),
+        (5., 8, 2),
+        (10., 16, 3),
+        (11., 16, 2),
+        (0., 0, 2),
+        (3., 8, 3),
+    ] {
+        let before = allocations();
+        assert_eq!(run(x).unwrap(), [x + 5., x + 1., 4.]);
+        assert_eq!(allocations() - before, expected, "input {x}");
+        assert_eq!(ledger.used(Tier::Device), bytes);
+    }
+    assert!(
+        run(-1.)
+            .unwrap_err()
+            .to_string()
+            .contains("failed after enqueue")
+    );
+    assert_eq!(ledger.used(Tier::Device), 0);
+    assert_eq!(run(7.).unwrap(), [12., 8., 4.]);
+    assert_eq!(ledger.used(Tier::Device), 8);
+    drop(lane);
+    assert_eq!(ledger.used(Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordered_device_fence_follows_independent_cpu_and_precedes_dependent_cpu() {
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "ordered-regions",
+        "plugin_ordered_regions.c",
+    );
+    let (mut session, ledger) = deferred_region_session(path, "ordered");
     let mut lane = session.execution_lane();
     let mut run = |x: f32, idx: i64| {
         let x = Tensor::from_f32(&[1], &[x]).unwrap();

@@ -189,7 +189,7 @@ impl ScratchLoans {
         Ok(storage.token)
     }
 
-    fn require_complete(&self) -> Result<()> {
+    pub(super) fn require_complete(&self) -> Result<()> {
         if self.rejected || self.next != self.slots.len() {
             return Err(kernel_error(format!(
                 "retained recording acquired only {} of {} compiled scratch slots; withhold the successor and recompile the exact Device route",
@@ -2017,14 +2017,6 @@ impl PreparedDeviceReplay {
             upload?;
             compute_and_flush(&mut context, runtime, shared.index, |context| unsafe {
                 (shared.compute)(shared.info, state.raw, context)
-            })?;
-            let scratch = context.device_scratch().expect("replay scratch").borrow();
-            let ScratchBacking::Replay(replay) = &scratch.backing else {
-                unreachable!("retained scratch");
-            };
-            replay.require_complete().map_err(|error| ComputeFailure {
-                error,
-                completed: true,
             })?;
             let written = context
                 .acquired_device_outputs()

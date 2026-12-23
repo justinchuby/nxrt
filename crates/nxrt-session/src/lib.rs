@@ -101,8 +101,8 @@ pub mod plugin_interop {
         CompletedDeviceDispatch, NativePluginSpec, PendingDeviceDispatch, PluginContract,
         PluginDeviceAllocation, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
         PluginDeviceInput, PluginDeviceOutput, PluginDeviceStream, PluginDeviceTensor,
-        PluginHardwareDevice, PluginOutputDisposition, PluginPlacement, PreparedDeviceDispatch,
-        PreparedDeviceInvocation, PreparedDeviceWarmup, StrictDevicePluginSpec,
+        PluginHardwareDevice, PluginOutputDisposition, PluginPlacement, PreparedBudgetedDispatch,
+        PreparedDeviceDispatch, PreparedDeviceInvocation, StrictDevicePluginSpec,
         is_plugin_fused_node, plugin_host_kv_tail_rows, plugin_host_retained_kv_tail_rows,
         plugin_shape_graph, plugin_supports_host_alias,
     };

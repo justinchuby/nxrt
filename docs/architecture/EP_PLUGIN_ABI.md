@@ -219,11 +219,15 @@ also accepts an explicit stream, completed resident inputs, and exclusive
 output and scratch allocations from the same registered Device runtime.
 Scratch loans are whole allocations supplied in callback request order,
 preserving their device allocator's alignment without suballocating them.
-A caller can run an explicit, byte-budgeted warmup outside capture to learn
-the actual scratch requests and keep the resulting loans. After fencing each
-subsequent dispatch, it can reuse those same loans without guessing scratch
-sizes from source operators. The observed workspace is not guaranteed for
-different geometry or value-dependent requests.
+Outside capture, `prepare_budgeted_dispatch` accepts either an empty list or
+exclusive scratch loans from a completed invocation. Every request consumes
+its current byte budget, including a reused allocation. Matching requests
+reuse the same whole allocation. On a size change, the unissued suffix is
+released before allocating replacement backing. A shorter request list
+retires the unused suffix at completion. No request retries Compute.
+Prebound dispatch retains its allocation-free contract and rejects a missing
+or undersized loan.
+
 Each Native Compute context holds one workspace owner. Host invocations
 serialize scratch callbacks and retire pooled loans after Compute. Device
 invocations keep the selected allocator, caller loans or replay slots on the
@@ -309,9 +313,12 @@ regions and the governed Device plugin offers the remaining closed regions.
 The host validates the complete cover before Compile, orders its partitions,
 and issues only the planned inter-provider transfers. Regions on the one
 Device runtime can reuse a resident value without a copy. An execution lane
-keeps the Device stream across runs and budgets scratch for each dispatch
-because a static boundary does not by itself certify stable workspace requests.
-This path is not a change to automatic placement or capture policy.
+retains the Device stream and the last fenced scratch list for each dynamic
+region. Every run still checks actual requests against the per-region limit
+and the shared allocator governs physical backing. Ordinary calls without
+a retained lane release these loans at completion. Failed submissions never
+return loans to the lane. An unproven fence quarantines the submitted owners.
+The ordered and captured paths still require their own certificates.
 
 The opt-in `InferenceSession::try_from_device_regions` entry point discovers Device
 offers first and asks the Host compiler to cover remaining source nodes.

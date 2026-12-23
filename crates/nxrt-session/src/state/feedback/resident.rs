@@ -267,10 +267,11 @@ impl ResidentFeedbackSession {
         scratch_byte_limit: usize,
     ) -> Result<ReadyResidentStep> {
         ticket.ensure_active()?;
-        let mut bound = self.plan.prepare_bound_warmup(
+        let mut bound = self.plan.prepare_budgeted_dispatch(
             &self.layout.stream,
             &self.inputs(grown.unwrap_or_else(|| ticket.base().get()), feeds)?,
             outputs,
+            &mut Vec::new(),
             scratch_byte_limit,
             None,
         )?;

@@ -675,7 +675,9 @@ pub fn plan_with_selected_host_regions(
 }
 
 /// A thread-local borrow of a session. Device regions reuse one stream across
-/// calls. Dropping the lane retires its captures and releases the session.
+/// calls. Fenced dynamic regions also keep their last scratch loans, subject
+/// to the per-region budget. Dropping the lane retires these loans and its
+/// captures before releasing the stream and session.
 pub struct SessionExecutionLane<'a> {
     plan: &'a mut crate::session_plan::SessionPlan,
     device: DeviceLane,
@@ -795,7 +797,10 @@ impl crate::InferenceSession {
     pub fn execution_lane(&mut self) -> SessionExecutionLane<'_> {
         SessionExecutionLane {
             plan: &mut self.exec,
-            device: DeviceLane::default(),
+            device: DeviceLane {
+                region_scratch: Some(HashMap::new()),
+                ..DeviceLane::default()
+            },
         }
     }
 
@@ -813,8 +818,8 @@ impl crate::InferenceSession {
     /// regions. Otherwise it must admit each proposed Device region exactly,
     /// without regrouping, before any region compiles. The Host and Device
     /// regions must cover the source once and remain schedulable.
-    /// `scratch_bytes_per_region` is the allowance for each region's fenced
-    /// workspace warmup.
+    /// `scratch_bytes_per_region` bounds each dynamic region's scratch requests
+    /// on every invocation, including loans reused by an execution lane.
     ///
     /// # Safety
     /// The configured Device plugin must preserve earlier ComputeInfos across
@@ -3024,6 +3029,8 @@ impl DevicePorts {
 pub(crate) struct DeviceLane {
     // Release graph handles and their resident bindings before the stream.
     fixed_sequences: Option<HashMap<usize, FixedSequence>>,
+    // Only an explicitly retained lane can see the same region again.
+    region_scratch: Option<HashMap<usize, Vec<nxrt_ep_api::abi::PluginDeviceAllocation>>>,
     stream: Option<nxrt_ep_api::abi::PluginDeviceStream>,
 }
 
@@ -4120,18 +4127,25 @@ impl HeterogeneousExecutor {
             .map(|input| input.device_tensor(run.residents))
             .collect::<Result<Vec<_>>>()?;
         let mut outputs = call.ports.allocate(stream)?;
-        // A static boundary does not promise stable scratch requests.
-        // Budget each execution until the plugin can certify a reusable layout.
+        // Ordered calls above require a separate scratch-free certificate.
+        // Dynamic regions can reuse backing only as each request arrives.
+        let mut cold = Vec::new();
+        let loans = match lane.region_scratch.as_mut() {
+            Some(cache) => cache.entry(index).or_default(),
+            None => &mut cold,
+        };
         let completed = call
             .invocation
-            .prepare_bound_warmup(
+            .prepare_budgeted_dispatch(
                 stream,
                 &inputs,
                 &mut outputs,
+                loans,
                 self.device_scratch_bytes,
                 None,
             )?
             .run()?;
+        *loans = completed.scratch;
         Self::publish_device_outputs(part, completed.outputs, run.residents)?;
         Ok(1)
     }
