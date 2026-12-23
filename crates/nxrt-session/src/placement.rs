@@ -988,8 +988,11 @@ impl PlacementPlanner {
             HashMap::new()
         };
         let unpinned = pinned.is_empty();
-        let fully_pinned = pinned.len() == source.num_nodes();
-        let owners: BTreeSet<_> = if fully_pinned {
+        let whole_only = !source.subgraphs().is_empty();
+        // A private-body graph cannot split, so any effective pin constrains
+        // the owner of the whole graph, not just its pinned nodes.
+        let ownership_pinned = pinned.len() == source.num_nodes() || (whole_only && !unpinned);
+        let owners: BTreeSet<_> = if ownership_pinned {
             pinned.values().map(|(ep, _)| *ep).collect()
         } else {
             // Any non-excluded provider can own unpinned work. Do not silently
@@ -1003,12 +1006,12 @@ impl PlacementPlanner {
         let fixed_owner = owners
             .first()
             .copied()
-            .filter(|_| owners.len() == 1 && (fully_pinned || self.candidates.len() > 1));
+            .filter(|_| owners.len() == 1 && (ownership_pinned || self.candidates.len() > 1));
         if owners.is_empty() {
             return Ok(None);
         }
         if fixed_owner.is_none()
-            && (!source.subgraphs().is_empty()
+            && (whole_only
                 || !can_compete
                 || (unpinned && (!context.compare_unpinned_covers || owners.len() < 2)))
         {
@@ -1084,7 +1087,7 @@ impl PlacementPlanner {
             }
             Err(error) => return Err(error),
         };
-        if !fully_pinned && owners.len() > 1 {
+        if !ownership_pinned && owners.len() > 1 {
             // Prove the region search can represent the existing independent
             // assignments without asking providers about standalone kernels.
             let independent = offers.independent_node_offers();
