@@ -127,7 +127,11 @@ independently compilable regions can win with a complete Device-only cover
 when a single program is declined. This also applies with mixed placement
 disabled. An automatic standard-factory registration configured for a
 governed retry can also use a complete Device-only cover after its whole
-program declines. All Device covers that need resident inputs require a
+program declines. The `built_in_rocm_discovers_and_executes_a_mixed_device_cover`
+fixture checks automatic governed retry across a Device/Host/Device chain
+and preservation of its original source opset.
+
+All Device covers that need resident inputs require a
 stream-aware factory, including mixed covers and those that reuse an upload.
 Placement checks this before compiling any selected region. An incomplete
 cover cannot enlist Host regions during the ordered
