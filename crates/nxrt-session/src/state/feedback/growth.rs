@@ -9,6 +9,12 @@ use std::sync::Arc;
 /// slots have the same meaning and that the destination seed is correct.
 pub struct HostPrefixCopy<'a> {
     source: &'a Tensor,
+    fill: PrefixFill<'a>,
+}
+
+// Source geometry comes from the validated logical slot. The actual bytes
+// may be Host backing or a short-lived Device readback.
+pub(super) struct PrefixFill<'a> {
     seed: &'a Tensor,
     outer: usize,
     live_stride: usize,
@@ -26,9 +32,53 @@ impl<'a> HostPrefixCopy<'a> {
         axis: usize,
         live: usize,
     ) -> Result<Self> {
-        let old = &source.shape;
+        let bytes = source.try_as_host_bytes().map_err(|e| {
+            rejected(format!(
+                "Host growth source for {slot:?} needs completed contiguous storage, {e}"
+            ))
+        })?;
+        let fill = PrefixFill::plan(
+            slot,
+            source.dtype,
+            &source.shape,
+            bytes.len(),
+            seed,
+            axis,
+            live,
+        )?;
+        Ok(Self { source, fill })
+    }
+
+    pub fn copied_bytes(&self) -> usize {
+        self.fill.copied_bytes()
+    }
+
+    pub fn destination_bytes(&self) -> usize {
+        self.fill.destination_bytes()
+    }
+
+    /// Allocate through the destination's Host authority. Never copy old padding.
+    pub fn materialize(self, allocator: &HostTensorAllocator) -> Result<Tensor> {
+        let source = self.source.try_as_host_bytes()?;
+        let seed = self.fill.seed;
+        Ok(allocator.fill(seed.dtype, seed.shape.clone(), |target| {
+            self.fill.write(source, seed.try_as_host_bytes()?, target)?;
+            Ok(())
+        })?)
+    }
+}
+
+impl<'a> PrefixFill<'a> {
+    pub(super) fn plan(
+        slot: &str,
+        dtype: nxrt_ir::DataType,
+        old: &[usize],
+        source_bytes: usize,
+        seed: &'a Tensor,
+        axis: usize,
+        live: usize,
+    ) -> Result<Self> {
         let new = &seed.shape;
-        let dtype = source.dtype;
         if dtype != seed.dtype
             || dtype.byte_size() == 0
             || dtype.is_sub_byte()
@@ -44,13 +94,13 @@ impl<'a> HostPrefixCopy<'a> {
                 .any(|(i, (a, b))| i != axis && a != b)
         {
             return Err(rejected(format!(
-                "cannot grow Host state {slot:?} from {dtype:?} {old:?} to {:?} {new:?} at axis {axis} with {live} live rows. Increase only that axis, keep the same byte-addressable type and supply a valid prefix",
+                "cannot grow state {slot:?} from {dtype:?} {old:?} to {:?} {new:?} at axis {axis} with {live} live rows. Increase only that axis, keep the same byte-addressable type and supply a valid prefix",
                 seed.dtype
             )));
         }
         let overflow = || {
             rejected(format!(
-                "Host growth geometry for {slot:?} exceeds addressable bytes, reduce the requested profile"
+                "growth geometry for {slot:?} exceeds addressable bytes, reduce the requested profile"
             ))
         };
         let extent = |dims: &[usize]| {
@@ -65,27 +115,22 @@ impl<'a> HostPrefixCopy<'a> {
         let stride = |capacity: usize| capacity.checked_mul(row_bytes).ok_or_else(overflow);
         let source_stride = stride(old[axis])?;
         let target_stride = stride(new[axis])?;
-        for (side, tensor, bytes) in [
-            ("source", source, source_stride),
-            ("initializer", seed, target_stride),
+        let seed_bytes = seed.try_as_host_bytes()?.len();
+        for (side, actual, bytes) in [
+            ("source", source_bytes, source_stride),
+            ("initializer", seed_bytes, target_stride),
         ] {
             let expected = outer
                 .checked_mul(bytes)
                 .filter(|n| *n <= isize::MAX as usize)
                 .ok_or_else(overflow)?;
-            let actual = tensor.try_as_host_bytes().map_err(|e| {
-                rejected(format!(
-                    "Host growth {side} for {slot:?} needs completed contiguous storage, {e}"
-                ))
-            })?;
-            if actual.len() != expected {
+            if actual != expected {
                 return Err(rejected(format!(
-                    "Host growth {side} for {slot:?} needs {expected} bytes, supply backing matching the declared shape"
+                    "growth {side} for {slot:?} needs {expected} bytes, supply backing matching the declared shape"
                 )));
             }
         }
         Ok(Self {
-            source,
             seed,
             outer,
             live_stride: stride(live)?,
@@ -94,35 +139,43 @@ impl<'a> HostPrefixCopy<'a> {
         })
     }
 
-    pub fn copied_bytes(&self) -> usize {
+    pub(super) fn seed(&self) -> &'a Tensor {
+        self.seed
+    }
+    pub(super) fn copied_bytes(&self) -> usize {
         self.outer * self.live_stride
     }
-
-    pub fn destination_bytes(&self) -> usize {
+    pub(super) fn destination_bytes(&self) -> usize {
         self.outer * self.target_stride
     }
 
-    /// Allocate through the destination's Host authority. Never copy old padding.
-    pub fn materialize(self, allocator: &HostTensorAllocator) -> Result<Tensor> {
-        let source = self.source.try_as_host_bytes()?;
-        let seed = self.seed.try_as_host_bytes()?;
-        Ok(
-            allocator.fill(self.seed.dtype, self.seed.shape.clone(), |target| {
-                if self.live_stride == 0 {
-                    target.copy_from_slice(seed);
-                    return Ok(());
-                }
-                for ((src, dst), initial) in source
-                    .chunks_exact(self.source_stride)
-                    .zip(target.chunks_exact_mut(self.target_stride))
-                    .zip(seed.chunks_exact(self.target_stride))
-                {
-                    dst[..self.live_stride].copy_from_slice(&src[..self.live_stride]);
-                    dst[self.live_stride..].copy_from_slice(&initial[self.live_stride..]);
-                }
-                Ok(())
-            })?,
-        )
+    pub(super) fn write(
+        &self,
+        source: &[u8],
+        seed: &[u8],
+        target: &mut [u8],
+    ) -> std::io::Result<()> {
+        if (self.live_stride != 0 && source.len() != self.outer * self.source_stride)
+            || seed.len() != self.destination_bytes()
+            || target.len() != self.destination_bytes()
+        {
+            return Err(std::io::Error::other(
+                "prefix backing changed after preflight, rebuild the growth plan",
+            ));
+        }
+        if self.live_stride == 0 {
+            target.copy_from_slice(seed);
+            return Ok(());
+        }
+        for ((src, dst), initial) in source
+            .chunks_exact(self.source_stride)
+            .zip(target.chunks_exact_mut(self.target_stride))
+            .zip(seed.chunks_exact(self.target_stride))
+        {
+            dst[..self.live_stride].copy_from_slice(&src[..self.live_stride]);
+            dst[self.live_stride..].copy_from_slice(&initial[self.live_stride..]);
+        }
+        Ok(())
     }
 }
 
@@ -216,7 +269,7 @@ impl FeedbackSession {
                         &mut cost.initialized_bytes,
                         copy.destination_bytes() - copy.copied_bytes(),
                     )?;
-                    copy.seed
+                    copy.fill.seed
                 }
                 None => {
                     let value = &base.values[*i];

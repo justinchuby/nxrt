@@ -339,6 +339,76 @@ counts and injects failures on the second upload and second readback. The option
 the preceding section. Local fixture results do not establish hardware
 latency or overlap.
 
+### Change Device capacity with the next step
+
+A larger fixed input has different observable contents. Keep those inputs
+private until the larger graph produces its first result. Use
+[`ResidentFeedbackSession::plan_growth`](../../crates/nxrt-session/src/state/feedback/resident/growth.rs)
+with the same `PrefixGrowth` declarations as Host feedback. The plan owns
+the original write ticket. Both graphs need one authorized spec with a
+bounded extent for each changing axis. Each graph keeps its own static
+input and output contract.
+
+```text
+source head n ── reserve ────────────────┐
+     │                                   │
+     ├─ unchanged slot → share or bridge │
+     └─ changed slot   → grow privately  │
+                             ↓           │
+                     destination inputs  │
+                             ↓           │
+                first Compute and Flush  │
+                             ↓           │
+                 destination output map  │
+                             └── publish once → n+1
+```
+
+```rust
+let plan = larger.plan_growth(head.reserve(&expected)?, &prefixes)?;
+let cost = plan.cost();
+let inputs = plan.stage(ResidentGrowthLimits {
+    host_staging: host_staging_limit,
+    device_inputs: device_input_limit,
+})?;
+let pending = inputs.enqueue(&ordinary, &mut output_loans, &mut scratch)?;
+let ready = pending.finish()?;
+let next = ready.publish()?;
+```
+
+Use `inputs.warmup(...)` to discover scratch on the first step. Always
+supply destination output loans in the new graph's order. A fixed capture
+on the old addresses stays with that profile. Prepare any new cycle using
+the committed destination state.
+
+- Stage one slot at a time. A changed slot uses a full synchronous readback
+  and one destination upload. Skip the readback for an empty live prefix.
+  Copy each live span and the destination seed's suffix directly into the
+  upload allocation. A compatible unchanged slot follows the same rules
+  as an equal-shape handoff.
+- Check both budgets before transfers. The Host limit covers the largest
+  simultaneous pair of staging payloads. An unchanged bridged slot uses
+  one staging buffer. The Device limit covers the sum of new input payloads.
+  Existing seeds, outputs, scratch and provider-private memory are separate.
+- Cancellation after submission still requires draining the destination
+  stream. The original writer can be replaced without publishing its late
+  result. A busy or quarantined destination at publication aborts migration.
+  If a readback loses completion the old version stays selected, but its
+  runtime can no longer be trusted. Restore an independent checkpoint.
+
+[The C fixture](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
+moves a two-row FP32 buffer from width two to four plus a scalar carry
+across independent runtimes. It counts 20 bytes read back and 36 uploaded.
+The plan requires 48 bytes of Host staging. With an empty prefix only the
+4-byte carry is read back. The test reverses output order and defers the
+scalar update until Flush. It also injects failures during readback,
+upload, the first fence and an unrelated later fence.
+
+Run `cargo test --locked -p nxrt-session --lib resident::tests::growth`.
+On a CUDA runner with `NXRT_CUDA_PLUGIN_PATH` set, add the hardware check
+`cargo test --locked -p nxrt-session --lib cuda_growth_across_static_profiles -- --ignored`.
+The fixture verifies transfer accounting and ordering. Hardware latency,
+physical peak memory and peer copies remain unverified.
+
 ### Reuse fixed device addresses across committed steps
 
 A graph executable binds physical addresses. A solver advances only when

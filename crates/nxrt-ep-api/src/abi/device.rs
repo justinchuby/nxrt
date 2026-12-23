@@ -1944,16 +1944,35 @@ pub(super) enum ResidentUploadStorage<'a> {
     Caller(&'a mut Option<PluginDeviceAllocation>),
 }
 
-fn stage_resident_upload(
-    runtime: &Arc<PluginRuntime>,
-    spec: &TensorSpec,
-    bytes: &[u8],
-    action: &str,
-) -> Result<(HostOrtValue, Transfer)> {
-    let SubmissionInput::Staged(Some(source)) = stage_input(spec, bytes)? else {
-        unreachable!("nonempty input is staged")
-    };
-    Ok((source, Transfer::for_upload(runtime, action)?))
+fn upload_spec(contract: &Partition, slot: usize) -> Result<&TensorSpec> {
+    let spec = contract.inputs.get(slot).ok_or_else(|| {
+        kernel_error(format!(
+            "cannot upload input {slot}: this invocation has {} input ports; select a compiled input slot",
+            contract.inputs.len()
+        ))
+    })?;
+    if spec.len == 0 {
+        return Err(kernel_error(format!(
+            "cannot upload empty input {slot}, choose a nonempty profile"
+        )));
+    }
+    Ok(spec)
+}
+
+pub(super) fn upload_filled_input(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    slot: usize,
+    fill: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Result<PluginDeviceTensor> {
+    let spec = upload_spec(contract, slot)?;
+    let staging = HostStaging::new(spec)?;
+    // SAFETY: this zeroed allocation owns precisely spec.len bytes. No
+    // transfer or other view exists until the callback's borrow expires.
+    fill(unsafe { std::slice::from_raw_parts_mut(staging.ptr(), staging.len()) })?;
+    upload_prepared(shared, spec, slot, ResidentUploadStorage::Allocate, || {
+        spec.value(HostOrtValueStorage::Staging(staging))
+    })
 }
 
 pub(super) fn upload_resident_input(
@@ -1963,13 +1982,8 @@ pub(super) fn upload_resident_input(
     bytes: &[u8],
     storage: ResidentUploadStorage<'_>,
 ) -> Result<PluginDeviceTensor> {
-    let spec = contract.inputs.get(slot).ok_or_else(|| {
-        kernel_error(format!(
-            "cannot upload input {slot}: this invocation has {} input ports; select a compiled input slot",
-            contract.inputs.len()
-        ))
-    })?;
-    if bytes.is_empty() || bytes.len() != spec.len {
+    let spec = upload_spec(contract, slot)?;
+    if bytes.len() != spec.len {
         return Err(kernel_error(format!(
             "cannot upload input {slot} ({:?} {:?}): expected {} nonempty native-endian bytes, got {}; supply the complete input",
             spec.dtype,
@@ -1978,6 +1992,23 @@ pub(super) fn upload_resident_input(
             bytes.len()
         )));
     }
+    upload_prepared(shared, spec, slot, storage, || {
+        let SubmissionInput::Staged(Some(source)) = stage_input(spec, bytes)? else {
+            unreachable!("nonempty input is staged")
+        };
+        Ok(source)
+    })
+}
+
+// Only internal staging runs under the runtime lock. User fill callbacks
+// have already returned before this point.
+fn upload_prepared(
+    shared: &Arc<PluginKernelShared>,
+    spec: &TensorSpec,
+    slot: usize,
+    storage: ResidentUploadStorage<'_>,
+    stage: impl FnOnce() -> Result<HostOrtValue>,
+) -> Result<PluginDeviceTensor> {
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("prepared Device runtime");
     let mut transaction = boundary.transaction.lock().map_err(|_| {
@@ -2012,7 +2043,8 @@ pub(super) fn upload_resident_input(
             .validate_binding(runtime, spec)?;
     }
     let action = "resident Host upload";
-    let (source, transfer) = stage_resident_upload(runtime, spec, bytes, action)?;
+    let source = stage()?;
+    let transfer = Transfer::for_upload(runtime, action)?;
     let tensor =
         HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
     let backing = match storage {
@@ -3418,7 +3450,31 @@ mod tests {
         let uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
         assert!(invocation.upload_input(1, &seed, None).is_err());
         assert!(invocation.upload_input(0, &seed[..3], None).is_err());
-        let prepared = invocation.upload_input(0, &seed, None).unwrap();
+        assert!(
+            invocation
+                .upload_input_with(1, None, |_| unreachable!())
+                .is_err()
+        );
+        assert!(
+            invocation
+                .upload_input_with(0, None, |bytes| {
+                    assert_eq!(bytes, &[0; 4]);
+                    bytes[0] = 42;
+                    Err(kernel_error("injected Host fill failure"))
+                })
+                .is_err()
+        );
+        assert_eq!(
+            SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
+            copies
+        );
+        let prepared = invocation
+            .upload_input_with(0, None, |bytes| {
+                assert_eq!(bytes, &[0; 4]);
+                bytes.copy_from_slice(&seed);
+                Ok(())
+            })
+            .unwrap();
         for _ in 0..2 {
             let result = run_single(PluginDeviceInput::Resident(&prepared)).unwrap();
             let HostOrtValueStorage::Resident(buffer) = &result.0.storage else {
