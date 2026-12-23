@@ -229,7 +229,7 @@ hardware, backend, and measurement conditions.
 
 The default [Bazel development build](bazel/README.md) shares a bounded disk
 cache across worktrees. Run `bazelisk build //:nxrt` for the CLI or
-`bazelisk test //...` for workspace builds and every Cargo test target.
+`bazelisk test //...` for workspace builds and the generated Cargo tests.
 Cargo remains the workflow for releases, other feature combinations, doctests,
 clippy and Miri.
 

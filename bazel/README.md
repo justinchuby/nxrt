@@ -69,7 +69,9 @@ Miri, and wheel and release packaging, including vendored notice staging.
 
 ## Tests
 
-Every Cargo test target has a Bazel test.
+Every Cargo test target has a Bazel test. A few that stage real models or run
+long are tagged `manual`, and two unit tests that assert Cargo's own layout are
+skipped (`_SKIPPED` in [rust.bzl](rust.bzl)).
 
 | Cargo | Bazel |
 | --- | --- |
@@ -184,8 +186,10 @@ paths with spaces when passing `LDFLAGS` to C build scripts. Remove it once the 
 
 The [Bazel workflow](../.github/workflows/bazel.yml) checks the inventory and
 runs `bazelisk test --lockfile_mode=error //...` on Ubuntu and Windows. It runs
-on pull requests that touch Bazel files, Cargo manifests, Rust sources, tests or
-fixtures, daily at 07:17 UTC on main, and on demand.
+daily at 07:17 UTC on main and on demand. On a pull request that touches Bazel
+files, Cargo manifests, Rust sources, tests or fixtures, it runs only when the
+pull request is ready for review and carries the `ci:full` label. Adding the
+label alone starts nothing; push again or reopen the pull request.
 
 ```sh
 gh workflow run bazel.yml --ref <branch>
