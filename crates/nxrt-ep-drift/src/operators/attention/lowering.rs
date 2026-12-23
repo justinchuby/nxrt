@@ -539,7 +539,7 @@ pub(crate) fn scores<B: AttentionBuilder>(
     key: B::Port,
     o: ScoreOptions<B::Port>,
 ) -> Result<B::Port> {
-    scores_with_flat_key(builder, query, key, o, None, None)
+    scores_with_cache(builder, query, key, o, CacheLayout::Dense, None)
 }
 
 fn flat_cache_read(
@@ -578,16 +578,107 @@ fn flat_cache_read(
     }
 }
 
-pub(crate) fn scores_with_flat_key<B: AttentionBuilder>(
+// Logical K/V rows may come from one native tensor, flat storage, or a
+// flat prefix with a separately projected tail. Scores and values must
+// use the same row addressing and see the full logical sequence length.
+pub(super) enum CacheLayout<P> {
+    Dense,
+    Flat([i32; 4], super::FlatCache),
+    Append { prefix: P, tokens: i32 },
+}
+
+impl<P> From<Option<([i32; 4], super::FlatCache)>> for CacheLayout<P> {
+    fn from(layout: Option<([i32; 4], super::FlatCache)>) -> Self {
+        layout.map_or(Self::Dense, |(shape, kind)| Self::Flat(shape, kind))
+    }
+}
+
+impl<P> CacheLayout<P> {
+    fn append(prefix: P, shape: [i32; 4], heads: i32, tokens: i32, width: i32) -> Option<Self> {
+        let words = heads.checked_mul(tokens)?.checked_mul(width)?;
+        (width % 4 == 0 && shape == [1, 1, 1, words]).then_some(Self::Append { prefix, tokens })
+    }
+
+    fn bind(
+        self,
+        mut shape: [i32; 4],
+        inputs: &mut Vec<(&'static std::ffi::CStr, P)>,
+        [tensor, position, head, slice]: [&str; 4],
+    ) -> ([i32; 4], Option<String>) {
+        let (source, length, storage) = match self {
+            Self::Dense => return (shape, None),
+            Self::Flat(full, kind) => {
+                shape = full;
+                (tensor, full[2], kind)
+            }
+            Self::Append { prefix, tokens } => {
+                inputs.push((c"prefix", prefix));
+                shape[2] += tokens;
+                ("prefix", tokens, super::FlatCache::Float32)
+            }
+        };
+        let cached = flat_cache_read(
+            source,
+            &format!("{head} * {length} + {position}"),
+            slice,
+            shape[3],
+            storage,
+        );
+        let read = if length == shape[2] {
+            cached
+        } else {
+            format!(
+                "({position} < {length} ? {cached} : args.{tensor}.Read({position} - {length}, {head}, {slice}, 0))"
+            )
+        };
+        (shape, Some(read))
+    }
+}
+
+pub(super) fn flat_prefix(
+    port: &crate::drift::builder::Value,
+    heads: i32,
+    tokens: i32,
+    width: i32,
+) -> Result<Option<CacheLayout<crate::drift::builder::Value>>> {
+    let prefix = port.storage_view()?;
+    let shape = prefix.shape();
+    Ok(CacheLayout::append(prefix, shape, heads, tokens, width))
+}
+
+#[test]
+fn flat_prefix_requires_exact_vector_storage_and_extends_only_time() {
+    for width in [4, 12] {
+        let mut inputs = vec![(c"values", 1)];
+        let layout = CacheLayout::append(2, [1, 1, 1, 6 * 7 * width], 6, 7, width).unwrap();
+        let (shape, read) = layout.bind(
+            [1, 6, 3, width],
+            &mut inputs,
+            ["values", "token", "value_head", "slice"],
+        );
+        assert_eq!(shape, [1, 6, 10, width]);
+        assert_eq!(inputs, [(c"values", 1), (c"prefix", 2)]);
+        assert!(read.is_some());
+    }
+    assert!(CacheLayout::append((), [1, 6, 7, 4], 6, 7, 4).is_none());
+    assert!(CacheLayout::append((), [1, 1, 1, 168], 6, 8, 4).is_none());
+    assert!(CacheLayout::append((), [1, 1, 1, 126], 6, 7, 3).is_none());
+    assert!(CacheLayout::append((), [1, 1, 1, 4], 2, i32::MAX, 4).is_none());
+}
+
+pub(super) fn scores_with_cache<B: AttentionBuilder>(
     builder: &mut B,
     query: B::Port,
     key: B::Port,
     o: ScoreOptions<B::Port>,
-    flat_key: Option<([i32; 4], super::FlatCache)>,
+    layout: CacheLayout<B::Port>,
     mask_limit: Option<B::Port>,
 ) -> Result<B::Port> {
     let [b, h, q, _] = B::shape(&query);
-    let [_, kh, k, key_width] = flat_key.map_or_else(|| B::shape(&key), |(shape, _)| shape);
+    let physical = B::shape(&key);
+    let mut inputs = vec![(c"query", query), (c"key", key)];
+    let ([_, kh, k, key_width], read_key) =
+        layout.bind(physical, &mut inputs, ["key", "kpos", "key_head", "d"]);
     // A score slice covers four keys. Reuse the query read across valid
     // lanes while retaining the order of the depth reduction for each key.
     let reuse_query = q == 1
@@ -601,7 +692,6 @@ pub(crate) fn scores_with_flat_key<B: AttentionBuilder>(
         && o.padding.is_none()
         && o.window <= 0
         && o.softcap == 0.0;
-    let mut inputs = vec![(c"query", query), (c"key", key)];
     let mut code = String::from(SCORE_START);
     if let Some(limit) = mask_limit {
         inputs.push((c"limit", limit));
@@ -623,18 +713,9 @@ pub(crate) fn scores_with_flat_key<B: AttentionBuilder>(
         } else {
             "head % args.query_heads"
         };
-        let read_key = flat_key.map_or_else(
-            || "args.key.Read(kpos, key_head, d, 0)".to_owned(),
-            |(_, storage)| {
-                flat_cache_read(
-                    "key",
-                    &format!("key_head * {k} + kpos"),
-                    "d",
-                    key_width,
-                    storage,
-                )
-            },
-        );
+        let read_key = read_key
+            .as_deref()
+            .unwrap_or("args.key.Read(kpos, key_head, d, 0)");
         code.push_str(&format!(
             r#"
   int4 visible = args.mask.Read(0, {mb} * args.mask_heads + {mh}, slice, 0);
@@ -776,17 +857,8 @@ pub(crate) fn scores_with_flat_key<B: AttentionBuilder>(
     )
     .replace("args.score_scale", &literal(o.scale))
     .replace("args.softcap", &literal(o.softcap));
-    if let Some((_, storage)) = flat_key {
-        code = code.replace(
-            "args.key.Read(kpos, key_head, d, 0)",
-            &flat_cache_read(
-                "key",
-                &format!("key_head * {k} + kpos"),
-                "d",
-                key_width,
-                storage,
-            ),
-        );
+    if let Some(read) = read_key {
+        code = code.replace("args.key.Read(kpos, key_head, d, 0)", &read);
     }
     builder.emit_attention(&inputs, [b, h, q, k], None, &code)
 }
@@ -2732,21 +2804,27 @@ pub(crate) fn values<B: AttentionBuilder>(
         bfloat,
         pullback_root,
         false,
-        None,
+        CacheLayout::Dense,
     )
 }
 
-pub(crate) fn values_with_bound<B: AttentionBuilder>(
+pub(super) fn values_with_bound<B: AttentionBuilder>(
     builder: &mut B,
     probabilities: B::Port,
     value: B::Port,
     bfloat: bool,
     pullback_root: Option<f32>,
     bound: bool,
-    flat_value: Option<([i32; 4], super::FlatCache)>,
+    layout: CacheLayout<B::Port>,
 ) -> Result<B::Port> {
     let [b, heads, q, _] = B::shape(&probabilities);
-    let [_, kh, keys, width] = flat_value.map_or_else(|| B::shape(&value), |(shape, _)| shape);
+    let physical = B::shape(&value);
+    let mut inputs = vec![(c"probabilities", probabilities), (c"values", value)];
+    let ([_, kh, keys, width], read_value) = layout.bind(
+        physical,
+        &mut inputs,
+        ["values", "token", "value_head", "slice"],
+    );
     let mut parts = vec![VALUES_START];
     if pullback_root.is_some() {
         parts.push(VALUES_PULLBACK);
@@ -2768,27 +2846,13 @@ pub(crate) fn values_with_bound<B: AttentionBuilder>(
     } else {
         code
     };
-    let code = if let Some((_, storage)) = flat_value {
+    let code = if let Some(read) = read_value {
         code.replace("args.values.Width()", &keys.to_string())
-            .replace(
-                "args.values.Read(token, value_head, slice, 0)",
-                &flat_cache_read(
-                    "values",
-                    &format!("value_head * {keys} + token"),
-                    "slice",
-                    width,
-                    storage,
-                ),
-            )
+            .replace("args.values.Read(token, value_head, slice, 0)", &read)
     } else {
         code
     };
-    builder.emit_attention(
-        &[(c"probabilities", probabilities), (c"values", value)],
-        [b, heads, q, width],
-        None,
-        &code,
-    )
+    builder.emit_attention(&inputs, [b, heads, q, width], None, &code)
 }
 
 pub(crate) fn cache(
