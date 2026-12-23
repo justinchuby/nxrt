@@ -113,7 +113,7 @@ struct Snapshot {
 #[derive(Clone)]
 pub struct StateValue(Arc<Snapshot>);
 
-fn check_pair(h: KvHistory, pair: &[Tensor; 2]) -> Result<()> {
+pub(super) fn check_pair(h: KvHistory, pair: &[Tensor; 2]) -> Result<()> {
     for ((name, t), width) in ["key", "value"]
         .into_iter()
         .zip(pair)

@@ -265,8 +265,7 @@ fn one_graph_alternates_chunks_and_rows_and_keeps_each_version() -> anyhow::Resu
     Ok(())
 }
 
-#[test]
-fn pressure_never_substitutes_tensor_execution_for_a_failed_claim() -> anyhow::Result<()> {
+fn one_page() -> anyhow::Result<PagedKvStore> {
     use nxrt_kv::{KvQuantConfig, LayerTensorConfig, PageTable};
     use nxrt_memory_api::Tier;
     use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
@@ -283,7 +282,12 @@ fn pressure_never_substitutes_tensor_execution_for_a_failed_claim() -> anyhow::R
         Tier::Host,
         HolderId::new(1),
     )?;
-    let store = PagedKvStore::new(cache)?;
+    PagedKvStore::new(cache)
+}
+
+#[test]
+fn pressure_never_substitutes_tensor_execution_for_a_failed_claim() -> anyhow::Result<()> {
+    let store = one_page()?;
     let owner = KvOwner::with_store(8.try_into()?, Arc::new(store.clone()));
     let mut s = session(native::reload()?.0, cpu()?, &owner)?;
     let empty = s.empty("kv_tensor_0")?;
@@ -354,3 +358,6 @@ fn unknown_batch_requires_initial_facts_and_real_operand_shapes() -> anyhow::Res
     );
     Ok(())
 }
+
+#[path = "invoke/slots.rs"]
+mod slots;

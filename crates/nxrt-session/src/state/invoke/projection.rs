@@ -104,6 +104,7 @@ impl Projection {
         tensors: &[(&str, &Tensor)],
         states: &HashMap<ValueId, &StateValue>,
         expected: &HashMap<ValueId, KvHistory>,
+        selected: Option<&HashSet<ValueId>>,
     ) -> Result<InvocationOutputs> {
         let mut exported = HashMap::new();
         for (&id, state) in states {
@@ -129,6 +130,17 @@ impl Projection {
             if let Some(root) = port.root {
                 let source = states[&root];
                 let pair = [next()?, next()?];
+                if selected.is_some_and(|ids| !ids.contains(&port.id)) {
+                    // Validate even a discarded branch, without charging the
+                    // state store for a version nobody can observe.
+                    let history = if port.id == root {
+                        source.history()
+                    } else {
+                        expected[&port.id]
+                    };
+                    value::check_pair(history, &pair)?;
+                    continue;
+                }
                 let version = if port.id == root {
                     // An unchanged input is already an immutable snapshot.
                     // Do not charge the store for a second copy of its pages.
