@@ -2959,19 +2959,58 @@ fn linked_cpu_host_work_prices_only_supported_private_bodies() {
     let work = relu.offers()[0].claim().lowered_work.as_deref().unwrap();
     assert_eq!(work[0].bytes_moved, 32);
     assert_eq!(work[0].flops, Some(4));
-    let multi = HostRegionOffers::query(
-        &build_chain(&["Relu", "Relu"]),
+    graph.value_mut(b).set_shape(static_shape([4]));
+    let activated = graph.create_named_value("activated", DataType::Float32, static_shape([4]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(sum)],
+        vec![activated],
+    ));
+    graph.set_outputs(vec![activated]);
+    let block = HostRegionOffers::query(&graph, weights.clone(), None, candidates.clone(), &limits)
+        .unwrap();
+    assert_eq!(block.offers().len(), 2);
+    for offer in block.offers() {
+        assert_eq!(offer.claim().node_ids.len(), 2);
+        let [add, relu] = offer.claim().lowered_work.as_deref().unwrap() else {
+            panic!("the complete block must describe both kernels");
+        };
+        assert_eq!((add.bytes_moved, relu.bytes_moved), (48, 32));
+        assert_eq!((add.flops, relu.flops), (Some(4), Some(4)));
+        assert_eq!((add.launch_count, relu.launch_count), (0, 0));
+    }
+    let fast = block
+        .search(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            |_| Ok(true),
+        )
+        .unwrap();
+    assert_eq!(fast.plan().partitions.len(), 1);
+    assert_eq!(fast.plan().partitions[0].ep, EpId(1));
+    let mut session = fast.into_session().unwrap();
+    let right = Tensor::from_f32(&[4], &[2., -2., -2., 1.]).unwrap();
+    assert_eq!(
+        session.run(&[("a", &left), ("b", &right)]).unwrap()[0].to_vec_f32(),
+        [3., 0., 1., 5.]
+    );
+    assert_eq!(session.graph().opset_import(""), Some(13));
+
+    let unmodeled = HostRegionOffers::query(
+        &build_chain(&["Relu", "Neg"]),
         weights,
         None,
         candidates,
         &limits,
     )
     .unwrap();
+    assert_eq!(unmodeled.offers().len(), 2);
     assert!(
-        multi
+        unmodeled
             .offers()
             .iter()
-            .all(|offer| offer.claim().lowered_work.is_none())
+            .all(|offer| offer.claim().node_ids.len() == 2 && offer.claim().lowered_work.is_none())
     );
 }
 

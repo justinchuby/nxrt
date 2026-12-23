@@ -57,10 +57,11 @@ estimate for choosing a cover. Legacy leaf ranking is unchanged; finalized
 placement summaries price the physical copies that were actually selected.
 
 For required-only explicit Host covers, the linked CPU provider reports
-modeled tensor traffic and work when private preparation leaves one registered
-dense FP32 `Add` or `Relu` kernel. It certifies no Device launches for those
-Host kernels. Broadcast, unknown geometry, and other private programs remain
-unpriced unless a provider supplies their work.
+modeled tensor traffic and work for privately prepared bodies consisting only
+of dense FP32 `Add` and `Relu`, which the required CPU passes do not fuse.
+The report lists each kernel in execution order with no Device launches.
+Broadcasting, unknown geometry, or an unmodeled kernel leaves the entire
+offer unpriced.
 
 `HostRegionOffers::query` binds discovery to a source snapshot, its model
 path and initializer store, and the configured provider instances.
