@@ -307,6 +307,10 @@ fn port_with_role<'a>(
 /// component is a decoder, and the caller decides whether an empty ABI is
 /// usable.
 pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAbi> {
+    // The tensor decoder cannot carry an implicit opaque dependency.
+    if workflow.uses_slots(component) {
+        return None;
+    }
     let declaration = workflow.components.get(component)?;
     let roles = &declaration.ports.roles;
     let inputs = &declaration.ports.inputs;

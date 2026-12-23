@@ -163,6 +163,11 @@ impl InvocationSession {
 }
 
 impl BoundInvocation {
+    /// A reader needs only a pin and cannot publish a new version.
+    pub fn is_read_only(&self) -> bool {
+        self.selected.is_empty()
+    }
+
     /// Discover the signature and construct initial values after binding.
     pub fn session(&self) -> &InvocationSession {
         &self.session

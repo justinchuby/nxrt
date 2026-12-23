@@ -275,6 +275,10 @@ pub fn classify_workflow(workflow: &WorkflowSpec) -> WorkflowClassification<'_> 
 /// consumes a sequence and does neither (a text encoder, a CTC head) is not
 /// decoding it.
 fn is_decoder_by_roles(workflow: &WorkflowSpec, name: &str, component: &WorkflowComponent) -> bool {
+    if workflow.uses_slots(name) {
+        // Bare tensor execution would omit the managed inputs.
+        return false;
+    }
     let roles = &component.ports.roles;
     let consumes_sequence = roles
         .values()

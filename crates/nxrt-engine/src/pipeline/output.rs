@@ -1476,6 +1476,7 @@ mod tests {
 
     fn revision_workflow(publication_mode: nxrt_metadata::WorkflowPublicationMode) -> WorkflowSpec {
         WorkflowSpec {
+            slot_groups: Default::default(),
             manifest: Default::default(),
             publication_mode,
             storage_policy: Default::default(),
@@ -2731,6 +2732,7 @@ mod tests {
     #[test]
     fn committed_closed_baseline_rejects_post_close_revision_before_publication() -> Result<()> {
         let workflow = WorkflowSpec {
+            slot_groups: Default::default(),
             manifest: Default::default(),
             publication_mode: Default::default(),
             storage_policy: Default::default(),
@@ -2778,6 +2780,7 @@ mod tests {
     #[test]
     fn streams_interleave_without_sharing_cursors() -> Result<()> {
         let workflow = WorkflowSpec {
+            slot_groups: Default::default(),
             manifest: Default::default(),
             publication_mode: Default::default(),
             storage_policy: Default::default(),
@@ -2854,6 +2857,7 @@ mod tests {
     #[test]
     fn committed_named_streams_restore_exact_heads_payloads_and_closure() -> Result<()> {
         let workflow = WorkflowSpec {
+            slot_groups: Default::default(),
             manifest: Default::default(),
             publication_mode: Default::default(),
             storage_policy: Default::default(),
@@ -3043,6 +3047,7 @@ mod tests {
             media: None,
         };
         let workflow = WorkflowSpec {
+            slot_groups: Default::default(),
             manifest: Default::default(),
             publication_mode: Default::default(),
             storage_policy: Default::default(),
@@ -3141,6 +3146,7 @@ mod tests {
             media: None,
         };
         let workflow = WorkflowSpec {
+            slot_groups: Default::default(),
             manifest: Default::default(),
             publication_mode: Default::default(),
             storage_policy: Default::default(),

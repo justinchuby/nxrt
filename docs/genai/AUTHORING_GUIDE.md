@@ -74,6 +74,52 @@ pipeline:
 
 ---
 
+### Opaque slots shared by graph components
+
+For direct component execution, a slot names one logical value across calls.
+This fragment belongs under `pipeline.workflow`. The caller supplies the three
+graph sessions. Only their ordinary tensor arguments appear in invocation feeds.
+
+```yaml
+components:
+  populate: {implementation: {kind: graph}}
+  advance: {implementation: {kind: graph}}
+  inspect: {implementation: {kind: graph}}
+slot_groups:
+  context:
+    recovery: {branch_access: allowed}
+    binding:
+      slots:
+        history:
+          value_type: {domain: pkg.nxrt.state, name: KVCache}
+          initializer: empty
+          bindings:
+            populate: {input: a, successor: a_out}
+            advance: {input: kv_tensor_0, successor: next}
+            inspect: {input: bank}
+```
+
+- Declare each slot once. The native graph proves the qualified type and which
+  successor descends from the input. An omitted successor requires read-only
+  access. Keep these ports out of tensor contracts and SSA feeds.
+- Bind sessions with `nxrt_engine::managed::ManagedComponents::bind`. All uses
+  of a slot must share one explicit owner and compatible logical dimensions.
+  An `empty` slot needs dimensions proven across the graphs and a component
+  that can start empty. For `required`, supply the initial immutable value
+  to `start`. Neither mode serializes a handle or prescribes physical storage.
+- The caller owns the bundle returned by `start` and selects the order of
+  `run` calls. Reads observe one committed version. A writer publishes all
+  selected successors atomically. `fork` shares the complete committed cut
+  only if every group allows branching. Dropping a bundle releases its pins.
+- Workflow lowering orders each access on `state:<slot>`. A read advances the
+  ordering token while the published state version stays unchanged.
+  The tensor workflow runner rejects these slots. Direct execution currently
+  supports native KV graphs and excludes mixed tensor state, external effects,
+  component caching, required retention, checkpoint and extension services.
+
+See the [executable multi-session example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots.rs)
+for two groups, a required prefix and a reader with a nonempty precondition.
+
 ## 2. Autoregressive Decoder LLM (Compact `port_templates` + Hybrid / Quantized State)
 
 ### State groups and graph bindings

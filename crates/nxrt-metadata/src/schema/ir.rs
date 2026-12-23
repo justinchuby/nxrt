@@ -439,6 +439,10 @@ pub struct WorkflowSpec {
     pub components: WorkflowRegistry,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub state: BTreeMap<String, WorkflowStateCell>,
+    /// Caller-owned opaque slots live until the managed bundle is released.
+    /// Each slot occurs in exactly one group, independently of serving.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slot_groups: BTreeMap<String, StateGroupContract<OpaqueStateBinding>>,
     /// Retry and speculation semantics of every declared external effect domain.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub effects: BTreeMap<String, EffectContract>,
@@ -1760,6 +1764,47 @@ pub struct StateGroupContract<B> {
     pub checkpoint: Option<StateCheckpointContract>,
     /// The selected graph interface. No implicit tensor expansion.
     pub binding: B,
+}
+
+/// Logical names are unique across the entire workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpaqueStateBinding {
+    pub slots: BTreeMap<String, OpaqueStateSlot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpaqueStateSlot {
+    pub value_type: QualifiedOpaqueType,
+    pub initializer: SlotInitializer,
+    /// Component ID to actual graph ports. No physical representation.
+    pub bindings: BTreeMap<String, OpaquePortBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QualifiedOpaqueType {
+    pub domain: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotInitializer {
+    /// Only when the graphs and provider can construct an empty value.
+    Empty,
+    /// The caller must supply a compatible immutable value at start.
+    Required,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpaquePortBinding {
+    pub input: String,
+    /// Omit only for a graph that leaves the input unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor: Option<String>,
 }
 
 /// A workflow group whose components exchange explicit state tensors.

@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Validate unique opaque slot membership and graph bindings, and order implicit accesses alongside tensor carries. Leave graph proof to the session.
 - Keep state group management independent of graph bindings. Tensor axes, port templates and observable alias constraints belong to the tensor binding.
 - Declare branch authorization and directed recovery dependencies. Validate their closure and external effects. Live stores determine recoverable positions.
 - Keep the compiled workflow and its state plan consistent. Execution provider grouping and capture handles stay out of the metadata IR.
