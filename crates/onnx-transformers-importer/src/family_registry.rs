@@ -110,6 +110,7 @@ impl FamilyRegistration {
 
 pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("albert").with_encoder(albert::prepare, true),
+    crate::ast::REGISTRATION,
     absolute_seq2seq::BART,
     relative_bias::BEIT,
     FamilyRegistration::new("bert").with_encoder(bert::prepare, true),
