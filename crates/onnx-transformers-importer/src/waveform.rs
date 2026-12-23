@@ -13,15 +13,17 @@ use nxrt_mobius::{
     component::LinearWeights,
     models::waveform_transformer_encoder::{
         AffineNorm, EncoderNormalization, FrameOutput, GatedRelativePosition, Ports, PositionConv,
-        PositionConvLayer, PositionEmbedding, RelativeGate, StemConv, StemNorm, TransformerLayer,
-        WaveformTransformerEncoder,
+        PositionConvLayer, PositionEmbedding, RelativeGate, StemConv, StemNorm, TdnnLayer,
+        TransformerLayer, WaveformTransformerEncoder, XVectorHead,
     },
     nn::Activation,
 };
 use serde::{Deserialize, de::IgnoredAny};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
-pub use nxrt_mobius::models::waveform_transformer_encoder::WaveformGeometry;
+pub use nxrt_mobius::models::waveform_transformer_encoder::{
+    WaveformGeometry, XVectorSampleRequirements,
+};
 
 pub(crate) const WAV2VEC2: crate::family_registry::FamilyRegistration =
     crate::family_registry::FamilyRegistration::new(WAV2VEC2_PROFILE.key)
@@ -81,6 +83,14 @@ pub struct ImportedWaveformClassifier {
     pub num_labels: usize,
     /// True for `[batch, frames, labels]`, false for `[batch, labels]`.
     pub per_frame: bool,
+}
+
+pub struct ImportedWaveformXVector {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub geometry: WaveformGeometry,
+    pub samples: XVectorSampleRequirements,
+    pub embedding_size: usize,
 }
 
 /// Import the original local SafeTensors for an eval-mode `Wav2Vec2Model`.
@@ -271,6 +281,54 @@ fn import_features(
     })
 }
 
+/// Import original Float32 XVector logits and speaker embeddings. Both outputs
+/// have `embedding_size` channels; the class-count-specific objective applies
+/// only during training and is not part of this graph.
+///
+/// The waveform must meet `samples.total_samples`. In right-padded mode each
+/// visible prefix must also meet `samples.valid_samples`, so the sample standard
+/// deviation is computed over at least two rows.
+pub fn import_waveform_xvector_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    mask: WaveformMask,
+) -> Result<ImportedWaveformXVector> {
+    let (definition, source) = open_waveform(directory, &admission, options, Task::XVector)?;
+    let Output::XVector {
+        head,
+        layer_weights,
+        embedding_size,
+    } = definition.output
+    else {
+        anyhow::bail!("waveform XVector import must select the original TDNN and statistics head");
+    };
+    let (graph, geometry) = definition.encoder.build(
+        options.graph_limits,
+        ports(
+            mask,
+            FrameOutput::XVector {
+                head: &head,
+                layer_weights: layer_weights.as_deref(),
+            },
+        ),
+    )?;
+    let samples = head.sample_requirements(geometry)?;
+    let (artifact, weights) = bind_component(
+        "waveform_xvector",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedWaveformXVector {
+        graph: artifact.into_parts().0,
+        weights,
+        geometry,
+        samples,
+        embedding_size,
+    })
+}
+
 fn ports(mask: WaveformMask, output: FrameOutput<'_>) -> Ports<'_> {
     Ports {
         waveform: "input_values",
@@ -313,6 +371,7 @@ struct Family {
     ctc: &'static str,
     sequence: &'static str,
     frame: Option<&'static str>,
+    xvector: Option<&'static str>,
     position: PositionProfile,
     extracted: bool,
     optional_feature_norm: bool,
@@ -335,6 +394,7 @@ impl Family {
             ctc,
             sequence,
             frame,
+            xvector: None,
             position: PositionProfile::WeightNormalized,
             extracted: true,
             optional_feature_norm: false,
@@ -351,14 +411,17 @@ impl Family {
     }
 }
 
-static WAV2VEC2_PROFILE: Family = Family::standard(
-    "wav2vec2",
-    "wav2vec2.",
-    "Wav2Vec2Model",
-    "Wav2Vec2ForCTC",
-    "Wav2Vec2ForSequenceClassification",
-    Some("Wav2Vec2ForAudioFrameClassification"),
-);
+static WAV2VEC2_PROFILE: Family = Family {
+    xvector: Some("Wav2Vec2ForXVector"),
+    ..Family::standard(
+        "wav2vec2",
+        "wav2vec2.",
+        "Wav2Vec2Model",
+        "Wav2Vec2ForCTC",
+        "Wav2Vec2ForSequenceClassification",
+        Some("Wav2Vec2ForAudioFrameClassification"),
+    )
+};
 static HUBERT_PROFILE: Family = Family {
     extracted: false,
     optional_feature_norm: true,
@@ -372,6 +435,7 @@ static HUBERT_PROFILE: Family = Family {
     )
 };
 static DATA2VEC_AUDIO_PROFILE: Family = Family {
+    xvector: Some("Data2VecAudioForXVector"),
     position: PositionProfile::LayerNormalizedStack,
     ..Family::standard(
         "data2vec-audio",
@@ -383,6 +447,7 @@ static DATA2VEC_AUDIO_PROFILE: Family = Family {
     )
 };
 static WAVLM_PROFILE: Family = Family {
+    xvector: Some("WavLMForXVector"),
     position: PositionProfile::GatedRelative,
     ..Family::standard(
         "wavlm",
@@ -402,6 +467,7 @@ static UNISPEECH_PROFILE: Family = Family::standard(
     None,
 );
 static UNISPEECH_SAT_PROFILE: Family = Family {
+    xvector: Some("UniSpeechSatForXVector"),
     always_spec_embedding: true,
     ..Family::standard(
         "unispeech-sat",
@@ -418,6 +484,7 @@ enum Task {
     Features(&'static Family),
     Ctc,
     Classification,
+    XVector,
 }
 
 enum Output {
@@ -432,6 +499,11 @@ enum Output {
         projector: Option<LinearWeights>,
         layer_weights: Option<String>,
         num_labels: usize,
+    },
+    XVector {
+        head: XVectorHead,
+        layer_weights: Option<String>,
+        embedding_size: usize,
     },
 }
 
@@ -563,14 +635,10 @@ struct Config {
     use_weighted_layer_sum: Option<bool>,
     classifier_proj_size: Option<usize>,
     num_labels: Option<usize>,
-    #[serde(rename = "tdnn_dim")]
-    _tdnn_dim: Option<IgnoredAny>,
-    #[serde(rename = "tdnn_kernel")]
-    _tdnn_kernel: Option<IgnoredAny>,
-    #[serde(rename = "tdnn_dilation")]
-    _tdnn_dilation: Option<IgnoredAny>,
-    #[serde(rename = "xvector_output_dim")]
-    _xvector_output_dim: Option<IgnoredAny>,
+    tdnn_dim: Option<Vec<usize>>,
+    tdnn_kernel: Option<Vec<usize>>,
+    tdnn_dilation: Option<Vec<usize>>,
+    xvector_output_dim: Option<usize>,
     #[serde(rename = "adapter_kernel_size")]
     _adapter_kernel_size: Option<IgnoredAny>,
     #[serde(rename = "adapter_stride")]
@@ -641,13 +709,18 @@ fn prepare(
                 family.frame
             );
         }
+    } else if matches!(task, Task::XVector) {
+        let class = family.xvector.with_context(|| {
+            format!("model_type {:?} has no supported waveform XVector head; supply Wav2Vec2, Data2Vec Audio, WavLM or UniSpeech-SAT", c.model_type)
+        })?;
+        (class, None)
     } else {
         (if ctc { family.ctc } else { family.features }, None)
     };
     ensure!(
         !matches!(task, Task::Features(expected) if family.key != expected.key)
             && c.architectures.as_slice() == [class],
-        "waveform route requires architectures=[{class}] in its matching family; got {:?} {:?}. Use the matching feature or CTC importer",
+        "waveform route requires architectures=[{class}] in its matching family; got {:?} {:?}. Use the importer for the checkpoint's declared task",
         c.model_type,
         c.architectures
     );
@@ -699,6 +772,9 @@ fn prepare(
     let intermediate = c.intermediate_size.unwrap_or(3072);
     let layer_count = c.num_hidden_layers.unwrap_or(12);
     let epsilon = c.layer_norm_eps.unwrap_or(1e-5);
+    let xvector = matches!(task, Task::XVector)
+        .then(|| XVectorLayout::from_config(&c, class))
+        .transpose()?;
     let conv_dim = c.conv_dim.unwrap_or_else(|| vec![512; 7]);
     let conv_stride = c.conv_stride.unwrap_or_else(|| vec![5, 2, 2, 2, 2, 2, 2]);
     let conv_kernel = c.conv_kernel.unwrap_or_else(|| vec![10, 3, 3, 3, 3, 2, 2]);
@@ -1002,6 +1078,8 @@ fn prepare(
                     .transpose()?,
                 num_labels,
             }
+        } else if let Some(layout) = xvector {
+            layout.bind(&mut roles, hidden, layer_count)?
         } else {
             Output::Features
         };
@@ -1027,6 +1105,95 @@ fn prepare(
             output,
         })
     })
+}
+
+struct XVectorLayout {
+    layers: Vec<(usize, usize, usize)>,
+    embedding_size: usize,
+    num_labels: usize,
+    weighted: bool,
+}
+
+impl XVectorLayout {
+    fn from_config(c: &Config, class: &str) -> Result<Self> {
+        let widths = c.tdnn_dim.as_deref().unwrap_or(&[512, 512, 512, 512, 1500]);
+        let kernels = c.tdnn_kernel.as_deref().unwrap_or(&[5, 3, 3, 1, 1]);
+        let dilations = c.tdnn_dilation.as_deref().unwrap_or(&[1, 2, 3, 1, 1]);
+        let embedding_size = c.xvector_output_dim.unwrap_or(512);
+        ensure!(
+            (1..=128).contains(&widths.len())
+                && widths.len() == kernels.len()
+                && widths.len() == dilations.len()
+                && widths
+                    .iter()
+                    .chain(kernels)
+                    .chain(dilations)
+                    .copied()
+                    .chain([embedding_size])
+                    .all(|n| n > 0 && i64::try_from(n).is_ok()),
+            "{class} requires matching positive TDNN widths, kernels and dilations and embedding width; got {widths:?}, {kernels:?}, {dilations:?}, {embedding_size}"
+        );
+        Ok(Self {
+            layers: widths
+                .iter()
+                .copied()
+                .zip(kernels.iter().copied())
+                .zip(dilations.iter().copied())
+                .map(|((w, k), d)| (w, k, d))
+                .collect(),
+            embedding_size,
+            num_labels: label_rows(
+                class,
+                c.num_labels,
+                c.id2label.as_ref(),
+                c.label2id.as_ref(),
+            )?,
+            weighted: c.use_weighted_layer_sum.unwrap_or(false),
+        })
+    }
+
+    fn bind(self, roles: &mut Roles<'_>, hidden: usize, layers: usize) -> Result<Output> {
+        let mut channels = self.layers[0].0;
+        let projector = roles.linear("projector", channels, hidden, true)?;
+        let mut tdnn = Vec::with_capacity(self.layers.len());
+        for (i, (out, kernel, dilation)) in self.layers.into_iter().enumerate() {
+            let width = channels.checked_mul(kernel).filter(|&n| i64::try_from(n).is_ok()).with_context(|| {
+                format!("XVector TDNN layer {i} has too many input channels ({channels} * {kernel}); restore the original TDNN geometry")
+            })?;
+            tdnn.push(TdnnLayer {
+                weight: roles.take(&format!("tdnn.{i}.kernel.weight"), &[out, width])?,
+                bias: roles.take(&format!("tdnn.{i}.kernel.bias"), &[out])?,
+                kernel_size: kernel,
+                dilation,
+            });
+            channels = out;
+        }
+        let statistics = channels
+            .checked_mul(2)
+            .filter(|&n| i64::try_from(n).is_ok())
+            .context(
+                "XVector statistics exceed Int64 channel width; restore the original TDNN geometry",
+            )?;
+        let width = self.embedding_size;
+        let embedding = roles.linear("feature_extractor", width, statistics, true)?;
+        let classifier = roles.linear("classifier", width, width, true)?;
+        let objective = roles.take("objective.weight", &[width, self.num_labels])?;
+        roles.bindings.remove(&objective);
+        let layer_weights = self
+            .weighted
+            .then(|| roles.take("layer_weights", &[layers + 1]))
+            .transpose()?;
+        Ok(Output::XVector {
+            head: XVectorHead {
+                projector,
+                tdnn,
+                embedding,
+                classifier,
+            },
+            layer_weights,
+            embedding_size: width,
+        })
+    }
 }
 
 fn norm(roles: &mut Roles<'_>, path: &str, width: usize, epsilon: f32) -> Result<AffineNorm> {

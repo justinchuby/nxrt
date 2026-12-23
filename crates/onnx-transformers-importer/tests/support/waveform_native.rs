@@ -5,7 +5,7 @@ use onnx_transformers_importer::{
     ImportOptions, WaveformMask, import_data2vec_audio_checkpoint, import_hubert_checkpoint,
     import_unispeech_checkpoint, import_unispeech_sat_checkpoint, import_wav2vec2_checkpoint,
     import_waveform_classification_checkpoint, import_waveform_ctc_checkpoint,
-    import_wavlm_checkpoint,
+    import_waveform_xvector_checkpoint, import_wavlm_checkpoint,
 };
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
@@ -1124,6 +1124,264 @@ fn unispeech_sat_retains_the_original_specaugment_role_at_zero_mask_probability(
         panic!("zero-mask UniSpeech-SAT configs still declare the original SpecAugment tensor");
     };
     assert!(format!("{err:#}").contains("masked_spec_embed"), "{err:#}");
+}
+
+fn xvector_fixture(cfg: &mut Value, family: &str, weighted: bool) -> Weights {
+    let mut w = match family {
+        "data2vec-audio" => stacked_fixture(cfg, 4, true),
+        "wavlm" => relative_fixture(cfg, 1),
+        _ => fixture(true, 4, true, false),
+    };
+    cfg["tdnn_dim"] = json!([3, 4]);
+    cfg["tdnn_kernel"] = json!([2, 3]);
+    cfg["tdnn_dilation"] = json!([2, 1]);
+    cfg["xvector_output_dim"] = json!(5);
+    cfg["num_labels"] = json!(2);
+    cfg["use_weighted_layer_sum"] = json!(weighted);
+    unispeech_training_metadata(cfg, family);
+    let mut state = 0x8a6d_3871u32;
+    let mut add = |name: String, shape: Vec<usize>| {
+        let values = (0..shape.iter().product())
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as f32 * (0.9 / 255.) - 0.39
+            })
+            .collect();
+        w.insert(name, SourceTensor { shape, values });
+    };
+    for (stem, output, input) in [
+        ("projector", 3, HIDDEN),
+        ("tdnn.0.kernel", 3, 6),
+        ("tdnn.1.kernel", 4, 9),
+        ("feature_extractor", 5, 8),
+        ("classifier", 5, 5),
+    ] {
+        add(format!("{stem}.weight"), vec![output, input]);
+        add(format!("{stem}.bias"), vec![output]);
+    }
+    add("objective.weight".into(), vec![5, 2]);
+    if weighted {
+        add("layer_weights".into(), vec![2]);
+    }
+    w
+}
+
+fn xvector_source_name(family: &str, name: &str) -> String {
+    if matches!(
+        name,
+        "layer_weights"
+            | "objective.weight"
+            | "feature_extractor.weight"
+            | "feature_extractor.bias"
+    ) || ["projector.", "tdnn.", "classifier."]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+    {
+        name.into()
+    } else {
+        format!("{}.{name}", family.replace('-', "_"))
+    }
+}
+
+fn xvector_oracle(
+    w: &Weights,
+    hidden: &[Vec<f32>],
+    visible: Option<usize>,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut frames: Vec<_> = hidden.iter().map(|x| linear(w, "projector", x)).collect();
+    for (i, kernel, dilation) in [(0, 2, 2), (1, 3, 1)] {
+        let span = dilation * (kernel - 1);
+        frames = (0..frames.len() - span)
+            .map(|pos| {
+                let taps: Vec<_> = (0..kernel)
+                    .flat_map(|tap| frames[pos + tap * dilation].iter().copied())
+                    .collect();
+                linear(w, &format!("tdnn.{i}.kernel"), &taps)
+                    .into_iter()
+                    .map(|x| x.max(0.))
+                    .collect()
+            })
+            .collect();
+    }
+    let count = visible.map_or(frames.len(), |n| (n - 3).min(frames.len()));
+    let mut stats = [0.; 8];
+    for channel in 0..4 {
+        let read = || frames[..count].iter().map(|row| row[channel]);
+        let mean = read().sum::<f32>() / count as f32;
+        stats[channel] = mean;
+        stats[4 + channel] =
+            (read().map(|x| (x - mean).powi(2)).sum::<f32>() / (count - 1) as f32).sqrt();
+    }
+    let embedding = linear(w, "feature_extractor", &stats);
+    (linear(w, "classifier", &embedding), embedding)
+}
+
+#[test]
+fn waveform_xvector_uses_dilated_taps_and_source_sample_statistics() {
+    let samples = 37;
+    let valid_samples = [25, 37];
+    let wave: Vec<_> = (0..2 * samples)
+        .map(|i| (i as f32 * 0.41).sin() + 0.2 * (i as f32 * 0.13).cos())
+        .collect();
+    let keep: Vec<i64> = valid_samples
+        .iter()
+        .flat_map(|&n| (0..samples).map(move |i| i64::from(i < n)))
+        .collect();
+    let input = Tensor::from_f32(&[2, samples], &wave).unwrap();
+    let mask = Tensor::from_i64(&[2, samples], &keep).unwrap();
+    for (family, class, pre, weighted) in [
+        ("unispeech-sat", "UniSpeechSatForXVector", true, true),
+        ("wav2vec2", "Wav2Vec2ForXVector", false, false),
+        ("data2vec-audio", "Data2VecAudioForXVector", false, true),
+        ("wavlm", "WavLMForXVector", true, false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = config(true, 4, true);
+        cfg["model_type"] = json!(family);
+        cfg["architectures"] = json!([class]);
+        cfg["do_stable_layer_norm"] = json!(pre);
+        let w = xvector_fixture(&mut cfg, family, weighted);
+        write_mapped_checkpoint(
+            root.path(),
+            &w,
+            &cfg,
+            |name| Some(xvector_source_name(family, name)),
+            &[],
+        );
+        for mode in [WaveformMask::Unmasked, WaveformMask::RightPadded] {
+            let imported = import_waveform_xvector_checkpoint(
+                root.path(),
+                Arc::new(Admission),
+                ImportOptions::default(),
+                mode,
+            )
+            .unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(imported.embedding_size, 5);
+            assert_eq!(
+                (
+                    imported.samples.total_samples,
+                    imported.samples.valid_samples
+                ),
+                (25, 21)
+            );
+            assert_eq!(imported.graph.opset_import(""), Some(29));
+            assert!(
+                imported
+                    .graph
+                    .nodes()
+                    .values()
+                    .all(|node| node.is_default_domain())
+            );
+            assert!(
+                imported
+                    .weights
+                    .named_initializer("objective.weight")
+                    .is_none()
+            );
+            let file = fs::read(root.path().join("model.safetensors")).unwrap();
+            let body = 8 + u64::from_le_bytes(file[..8].try_into().unwrap()) as usize;
+            let header: Value = serde_json::from_slice(&file[8..body]).unwrap();
+            for name in [
+                "tdnn.0.kernel.weight",
+                "feature_extractor.weight",
+                "classifier.weight",
+            ] {
+                let weight = imported.weights.named_initializer(name).unwrap();
+                let (_, offset, len) = imported
+                    .weights
+                    .external_mmap_provenance(weight.weight())
+                    .unwrap();
+                let range = &header[name]["data_offsets"];
+                let from = body + range[0].as_u64().unwrap() as usize;
+                let to = body + range[1].as_u64().unwrap() as usize;
+                assert_eq!((offset, len), (from, to - from));
+                assert_eq!(
+                    imported.weights.bytes(weight.weight()).unwrap(),
+                    &file[from..to]
+                );
+            }
+            let mut expected = [Vec::new(), Vec::new()];
+            for (row, valid) in wave.chunks_exact(samples).zip(valid_samples) {
+                let visible = (mode == WaveformMask::RightPadded)
+                    .then(|| imported.geometry.frames(valid).unwrap());
+                let features = stem(&w, row, true);
+                let encoded = encoder(
+                    &w,
+                    &features,
+                    visible.unwrap_or(features.len()),
+                    4,
+                    false,
+                    pre,
+                );
+                let (logits, embedding) = xvector_oracle(&w, &encoded, visible);
+                expected[0].extend(logits);
+                expected[1].extend(embedding);
+            }
+            let mut feeds = vec![("input_values", &input)];
+            if mode == WaveformMask::RightPadded {
+                feeds.push(("attention_mask", &mask));
+            }
+            for opt in ["none", "all"] {
+                let mut session = InferenceSession::builder()
+                    .model_graph(imported.graph.clone(), imported.weights.clone())
+                    .device(DevicePreference::Cpu)
+                    .option("optimization", opt)
+                    .build()
+                    .unwrap();
+                assert_eq!(
+                    session
+                        .outputs()
+                        .iter()
+                        .map(|p| p.name.as_str())
+                        .collect::<Vec<_>>(),
+                    ["logits", "embeddings"]
+                );
+                let actual = session.run(&feeds).unwrap();
+                for (tensor, expected) in actual.iter().zip(&expected) {
+                    assert_eq!(tensor.shape, [2, 5]);
+                    let values = tensor.to_vec_f32();
+                    assert_eq!(values.len(), expected.len());
+                    for (i, (&a, &b)) in values.iter().zip(expected).enumerate() {
+                        assert!(
+                            (a - b).abs() < 5e-4,
+                            "{class} {mode:?} {opt} {i}: Native={a} scalar={b}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn waveform_xvector_rejects_mismatched_tdnn_geometry_and_training_role() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(true, 4, true);
+    cfg["architectures"] = json!(["Wav2Vec2ForXVector"]);
+    let mut w = xvector_fixture(&mut cfg, "wav2vec2", false);
+    w.remove("objective.weight").unwrap();
+    for (dilation, expected) in [
+        (json!([2]), "TDNN widths"),
+        (json!([2, 1]), "objective.weight"),
+    ] {
+        cfg["tdnn_dilation"] = dilation;
+        write_mapped_checkpoint(
+            root.path(),
+            &w,
+            &cfg,
+            |name| Some(xvector_source_name("wav2vec2", name)),
+            &[],
+        );
+        let Err(err) = import_waveform_xvector_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+            WaveformMask::Unmasked,
+        ) else {
+            panic!("must reject incomplete XVector geometry or source weights");
+        };
+        assert!(format!("{err:#}").contains(expected), "{err:#}");
+    }
 }
 
 #[test]
