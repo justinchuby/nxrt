@@ -256,6 +256,15 @@ before dispatch and translates graph port names to the writer's local names.
 Bound positions return `None`, including repeated outputs. Unbound positions
 keep graph order and transfer statistics keep caller binding order.
 
+For a fixed KV append, call `InferenceSession::host_alias_writer` with the
+original input, output and position names. A mixed plan uses the binding
+route to find the writer. A region compiled from a source offer retains the
+original names in its plugin artifact even when its executor uses local names.
+Pass the original names to `plugin_supports_host_alias` and require a positive
+answer for the exact axis and row count. A static two-row approval grants
+nothing for a one-row step. Keep independent buffers if the position input
+comes through another region or the compiled writer cannot be identified.
+
 Only the port map survives the invocation. The caller owns the address and
 must establish alias legality on the actual compiled path. A failed execution
 can leave writes in the supplied storage. For atomic replacement, bind a
