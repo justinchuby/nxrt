@@ -96,9 +96,11 @@ struct AcceleratorEp {
     claim_only: Vec<&'static str>,
     device_sized: Vec<&'static str>,
     unavailable_kernel: bool,
+    missing_leaf_handler: bool,
     device: DeviceId,
     reported_device_type: Option<DeviceType>,
     legacy_default_domain: Option<&'static str>,
+    legacy_optimizer_decline: Option<&'static str>,
 }
 
 impl AcceleratorEp {
@@ -142,11 +144,13 @@ impl AcceleratorEp {
             claim_only: Vec::new(),
             device_sized: Vec::new(),
             unavailable_kernel: false,
+            missing_leaf_handler: false,
             // Mlx is host-accessible, so the CPU execution path stays valid while
             // the device id differs from CPU:0 for transfer planning.
             device: DeviceId::new(DeviceType::Mlx, 0),
             reported_device_type: None,
             legacy_default_domain: None,
+            legacy_optimizer_decline: None,
         }
     }
 
@@ -307,6 +311,12 @@ impl ExecutionProvider for AcceleratorEp {
         _: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
         _: nxrt_ep_api::GraphPreparationScope,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
+        if let Some(reason) = self.legacy_optimizer_decline {
+            return Err(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
+                provider: self.name().into(),
+                reason: reason.into(),
+            });
+        }
         if let Some(domain) = self.legacy_default_domain {
             for mut node in graph.nodes_mut().filter(|node| node.domain() == domain) {
                 node.set_domain("");
@@ -368,6 +378,13 @@ impl ExecutionProvider for AcceleratorEp {
         assert!(self.audit.is_none(), "unscoped region kernel construction");
         if self.unavailable_kernel {
             return Err(nxrt_ep_api::EpError::NotInitialized);
+        }
+        if self.missing_leaf_handler {
+            return Err(nxrt_ep_api::EpError::NoEpForOp {
+                domain: op.domain().into(),
+                op_type: op.op_type.clone(),
+                opset,
+            });
         }
         if self.device_sized.contains(&op.op_type.as_str()) {
             return Ok(Box::new(DeviceSizedKernel));
@@ -9687,6 +9704,85 @@ fn ordered_host_cover_leaves_an_unclaimed_graph_to_the_terminal_fallback() {
     assert_eq!(
         session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
         [1., 0., 3., 0.]
+    );
+}
+
+#[test]
+fn ordered_terminal_fallback_prepares_an_operator_without_a_raw_source_offer() {
+    let mut graph = build_chain(&["Relu"]);
+    graph.set_opset_import("fixture.relu", 1);
+    let id = graph.nodes().keys().next().unwrap();
+    graph.node_mut(id).set_domain("fixture.relu");
+    let forks = Arc::new(AtomicUsize::new(0));
+    let mut fallback = AcceleratorEp::new(vec!["Relu"]);
+    fallback.device = DeviceId::cpu();
+    fallback.legacy_default_domain = Some("fixture.relu");
+    fallback.host_compiler_forks = Some(forks.clone());
+    fallback.host_compiler_fork_failure =
+        Some("the terminal fallback must not fork a region compiler");
+    let fallback: Arc<dyn ExecutionProvider> = Arc::new(fallback);
+    let build = |hetero_enabled, cuda_primary, fallback| {
+        let mut primary = AcceleratorEp::new(vec![]);
+        if cuda_primary {
+            primary.device = DeviceId::cpu();
+            primary.reported_device_type = Some(DeviceType::Cuda);
+            primary.legacy_optimizer_decline = Some("CUDA cannot prepare the whole source");
+        }
+        let ordered = crate::ExecutionProviderOrder::new(Arc::new(primary))
+            .then(Arc::new(AcceleratorEp::new(vec![])));
+        crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights(),
+            ordered,
+            false,
+            hetero_enabled,
+            fallback,
+            None,
+            &OnnxLoadLimits::default(),
+        )
+    };
+    for (hetero_enabled, cuda_primary) in [(false, false), (true, false), (true, true)] {
+        let mut session = build(hetero_enabled, cuda_primary, Some(fallback.clone())).unwrap();
+        assert!(session.single().is_some());
+        assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+        assert_eq!(forks.load(Ordering::Relaxed), 0);
+        let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [0., 2., 0., 4.]
+        );
+    }
+    let error = build(true, false, None)
+        .err()
+        .expect("no terminal fallback was configured");
+    assert!(
+        matches!(error, SessionError::UnsupportedOp { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn ordered_terminal_fallback_does_not_mask_a_selected_region_with_a_missing_handler() {
+    let mut first = AcceleratorEp::new(vec!["Neg"]);
+    first.missing_leaf_handler = true;
+    let other = AcceleratorEp::new(vec!["Relu"]);
+    let ordered = crate::ExecutionProviderOrder::new(Arc::new(first)).then(Arc::new(other));
+    let error = crate::session_build::build_ordered_with_mode(
+        build_chain(&["Neg", "Relu"]),
+        weights(),
+        ordered,
+        false,
+        true,
+        Some(cpu_slot(2).provider),
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .err()
+    .expect("an accepted mixed assignment must not retry with the terminal CPU");
+    assert!(
+        matches!(&error, SessionError::UnsupportedOp { op_type, reason, .. }
+        if op_type == "Neg" && reason.contains("no handler")),
+        "{error}"
     );
 }
 
