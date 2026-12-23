@@ -211,22 +211,22 @@ fn metal_typed_filter_matches_native_tensors_and_rejects_foreign_shapes() -> any
     Ok(())
 }
 
-fn chain(
-    width: usize,
-    ep: &dyn ExecutionProvider,
-    group: &SharedWeightGroup,
-) -> anyhow::Result<ConvChain> {
+mod probe;
+
+fn chain_graph(width: usize, taps: &[f32]) -> (Graph, Vec<[nxrt_ir::ValueId; 2]>) {
+    assert!(taps.len().is_multiple_of(3));
+    let channels = taps.len() / 3;
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let [x, m, y] = ["x", "mid", "y"]
-        .map(|name| g.create_named_value(name, Float32, static_shape([1, 3, width])));
-    let w = g.create_named_value("w", Float32, static_shape([3, 1, 3]));
-    let bytes = data(9).into_iter().flat_map(f32::to_le_bytes).collect();
+        .map(|name| g.create_named_value(name, Float32, static_shape([1, channels, width])));
+    let w = g.create_named_value("w", Float32, static_shape([channels, 1, 3]));
+    let bytes = taps.iter().copied().flat_map(f32::to_le_bytes).collect();
     g.set_initializer(
         w,
         WeightRef::Inline(Arc::new(TensorData::from_raw(
             Float32,
-            vec![3, 1, 3],
+            vec![channels, 1, 3],
             bytes,
         ))),
     );
@@ -236,7 +236,7 @@ fn chain(
             g.create_named_value(
                 format!("{s}{dilation}"),
                 Float32,
-                static_shape([1, 3, 2 * dilation]),
+                static_shape([1, channels, 2 * dilation]),
             )
         });
         let mut node = Node::new(
@@ -252,6 +252,15 @@ fn chain(
     }
     g.set_inputs(vec![x, feedback[0][0], feedback[1][0]]);
     g.set_outputs(vec![y, feedback[0][1], feedback[1][1]]);
+    (g, feedback)
+}
+
+fn chain(
+    width: usize,
+    ep: &dyn ExecutionProvider,
+    group: &SharedWeightGroup,
+) -> anyhow::Result<ConvChain> {
+    let (g, feedback) = chain_graph(width, &data(9));
     let plan = ConvChainPlan::probe(&g, &feedback).unwrap();
     let chain = ConvChain::select(plan, &[ep], &WeightStore::new(), group, 36)?
         .program
