@@ -1,5 +1,5 @@
 //! SigLIP2 NaFlex vision at Transformers 7c10499824af65dad91c0f7e0122ab6282d5994c.
-use super::siglip_vision::bind_probe_pooler;
+use super::{label_rows, siglip_vision::bind_probe_pooler};
 use crate::{
     CONFIG, ComponentArtifact, ImportOptions, Roles, absolute_seq2seq::norm, bind_component,
     config::declared_dtype, encoder::contrastive_stack::bind_pre_norm_layers,
@@ -11,6 +11,7 @@ use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
+    component::LinearWeights,
     models::{
         absolute_seq2seq::{AbsoluteSequence, StackNormalization},
         clip::packed_patches::PackedPatchTower,
@@ -18,10 +19,11 @@ use nxrt_mobius::{
     nn::Activation,
 };
 use serde::{Deserialize, de::IgnoredAny};
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 const PATCH: &str = "embeddings.patch_embedding";
 const FLOAT: DataType = DataType::Float32;
+const CLASSIFIER: &str = "Siglip2ForImageClassification";
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("siglip2_vision_model")
     .with_explicit_component("import_siglip2_vision_checkpoint");
 
@@ -31,6 +33,15 @@ pub struct ImportedSiglip2Vision {
     pub patch_size: usize,
     pub position_grid_side: usize,
     pub hidden_size: usize,
+}
+
+pub struct ImportedSiglip2ImageClassifier {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub patch_size: usize,
+    pub position_grid_side: usize,
+    /// Zero means the source classifier is an identity and returns pooled patch features.
+    pub num_labels: usize,
 }
 
 /// Import standalone or paired NaFlex vision features from original Float32 weights.
@@ -72,9 +83,55 @@ pub fn import_siglip2_vision_checkpoint(
     })
 }
 
+/// Import NaFlex classification with the same packed inputs as the vision
+/// tower. The graph returns raw `logits` from the mean of visible rows,
+/// without running the learned probe head. Pass a mask with at least one
+/// visible patch per image.
+pub fn import_siglip2_image_classification_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedSiglip2ImageClassifier> {
+    ensure!(
+        options.context_limit.is_none(),
+        "SigLIP2 classification does not take a text context_limit; supply the processor's padded patch sequence"
+    );
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let identity = checkpoint_identity(&bytes)?;
+    ensure!(
+        identity.model_type == "siglip2",
+        "NaFlex classification requires model_type=\"siglip2\" and {CLASSIFIER}; got {:?}",
+        identity.model_type
+    );
+    let c = CompositeConfig::read(&bytes, CLASSIFIER)?;
+    let dtype = declared_dtype(c.dtype.as_deref(), c.torch_dtype.as_deref())?;
+    let labels = c.classifier_labels()?;
+    let profile = Profile::new(c.vision_config, dtype, true)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let (tower, classifier) = profile.bind_readout(&source, Readout::Classifier(labels))?;
+    let graph = tower
+        .build_classifier(classifier.as_ref(), options.graph_limits)
+        .context(
+            "build the standard ONNX SigLIP2 NaFlex classifier; check the patch and label geometry",
+        )?;
+    let (artifact, weights) = bind_component(
+        "siglip2_classification",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedSiglip2ImageClassifier {
+        graph: artifact.into_parts().0,
+        weights,
+        patch_size: profile.patch_size(),
+        position_grid_side: profile.position_grid_side(),
+        num_labels: labels,
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PairedConfig {
+struct CompositeConfig {
     #[serde(rename = "model_type")]
     _model_type: String,
     architectures: Vec<String>,
@@ -83,14 +140,56 @@ struct PairedConfig {
     output_hidden_states: Option<bool>,
     output_attentions: Option<bool>,
     vision_config: VisionConfig,
+    num_labels: Option<usize>,
+    id2label: Option<BTreeMap<usize, String>>,
+    label2id: Option<BTreeMap<String, usize>>,
     #[serde(rename = "text_config")]
-    _text_config: IgnoredAny,
+    _text_config: Option<IgnoredAny>,
     #[serde(rename = "transformers_version")]
     _transformers_version: Option<IgnoredAny>,
     #[serde(rename = "initializer_factor")]
     _initializer_factor: Option<IgnoredAny>,
     #[serde(rename = "_name_or_path")]
     _name_or_path: Option<IgnoredAny>,
+    #[serde(rename = "problem_type")]
+    _problem_type: Option<IgnoredAny>,
+}
+
+impl CompositeConfig {
+    fn read(bytes: &[u8], architecture: &str) -> Result<Self> {
+        let c: Self = serde_json::from_slice(bytes).with_context(|| {
+            format!("read {architecture} config.json; supply the original NaFlex config")
+        })?;
+        ensure!(
+            c.architectures.as_slice() == [architecture]
+                && c.output_hidden_states != Some(true)
+                && c.output_attentions != Some(true),
+            "NaFlex requires {architecture} without auxiliary outputs; got {:?}; use the matching classifier or tower importer",
+            c.architectures
+        );
+        Ok(c)
+    }
+
+    fn classifier_labels(&self) -> Result<usize> {
+        let labels = self
+            .num_labels
+            .or_else(|| self.id2label.as_ref().map(BTreeMap::len));
+        if labels == Some(0) {
+            ensure!(
+                self.id2label.as_ref().is_none_or(BTreeMap::is_empty)
+                    && self.label2id.as_ref().is_none_or(BTreeMap::is_empty),
+                "{CLASSIFIER} with an identity classifier must have empty label maps; restore the original label metadata"
+            );
+            Ok(0)
+        } else {
+            label_rows(
+                CLASSIFIER,
+                labels,
+                self.id2label.as_ref(),
+                self.label2id.as_ref(),
+            )
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -152,21 +251,18 @@ pub(crate) struct Profile {
     paired: bool,
 }
 
+#[derive(Clone, Copy)]
+enum Readout {
+    Tower,
+    Classifier(usize),
+}
+
 impl Profile {
     pub(crate) fn read(bytes: &[u8]) -> Result<Self> {
         let identity = checkpoint_identity(bytes)?;
         let (config, root_dtype, paired) = match identity.model_type.as_str() {
             "siglip2" => {
-                let c: PairedConfig = serde_json::from_slice(bytes).context(
-                    "read paired SigLIP2 config.json; supply the original NaFlex config",
-                )?;
-                ensure!(
-                    c.architectures.as_slice() == ["Siglip2Model"]
-                        && c.output_hidden_states != Some(true)
-                        && c.output_attentions != Some(true),
-                    "NaFlex vision extraction requires Siglip2Model without auxiliary outputs; got {:?}",
-                    c.architectures
-                );
+                let c = CompositeConfig::read(bytes, "Siglip2Model")?;
                 let dtype = declared_dtype(c.dtype.as_deref(), c.torch_dtype.as_deref())?;
                 (c.vision_config, dtype, true)
             }
@@ -181,6 +277,10 @@ impl Profile {
                 "NaFlex vision does not support model_type={model:?}; supply Siglip2VisionModel or paired Siglip2Model"
             ),
         };
+        Self::new(config, root_dtype, paired)
+    }
+
+    fn new(config: VisionConfig, root_dtype: Option<DataType>, paired: bool) -> Result<Self> {
         ensure!(
             config
                 .model_type
@@ -261,6 +361,15 @@ impl Profile {
     }
 
     pub(crate) fn bind(&self, source: &AdmittedSafeTensors) -> Result<PackedPatchTower> {
+        self.bind_readout(source, Readout::Tower)
+            .map(|(tower, _)| tower)
+    }
+
+    fn bind_readout(
+        &self,
+        source: &AdmittedSafeTensors,
+        readout: Readout,
+    ) -> Result<(PackedPatchTower, Option<LinearWeights>)> {
         ensure!(
             source.tensors().count() <= 16_384,
             "NaFlex checkpoint exceeds the 16384-tensor limit; select a smaller original model"
@@ -274,7 +383,7 @@ impl Profile {
             (true, false) if !self.paired => "",
             (false, true) => "vision_model.",
             _ => anyhow::bail!(
-                "NaFlex requires one original patch embedding namespace; paired checkpoints require vision_model. keys"
+                "NaFlex requires one original patch embedding namespace; composite checkpoints require vision_model. keys"
             ),
         };
         let v = &self.config;
@@ -309,29 +418,42 @@ impl Profile {
                 )
             })
             .transpose()?;
+        let (pooler, classifier) = match readout {
+            Readout::Tower => (pooler, None),
+            Readout::Classifier(labels) => (
+                None,
+                (labels > 0)
+                    .then(|| roles.linear("classifier", labels, hidden, true))
+                    .transpose()?,
+            ),
+        };
         if let Some(extra) = roles.source.keys().find(|key| {
-            !self.paired
+            !matches!(readout, Readout::Tower)
+                || !self.paired
                 || !(key.starts_with("text_model.")
                     || matches!(**key, "logit_scale" | "logit_bias"))
         }) {
             anyhow::bail!(
-                "unexpected NaFlex vision tensor {extra:?}; restore the original SigLIP2 vision tower layout"
+                "unexpected NaFlex vision tensor {extra:?}; restore the original checkpoint matching the selected task"
             );
         }
-        Ok(PackedPatchTower {
-            encoder: AbsoluteSequence {
-                hidden,
-                embedding_scale: 1.,
-                norm_epsilon: v.layer_norm_eps,
-                activation: self.activation,
-                tensors: roles.bindings,
+        Ok((
+            PackedPatchTower {
+                encoder: AbsoluteSequence {
+                    hidden,
+                    embedding_scale: 1.,
+                    norm_epsilon: v.layer_norm_eps,
+                    activation: self.activation,
+                    tensors: roles.bindings,
+                },
+                layers,
+                norm,
+                heads: v.num_attention_heads,
+                patches,
+                positions,
+                pooler,
             },
-            layers,
-            norm,
-            heads: v.num_attention_heads,
-            patches,
-            positions,
-            pooler,
-        })
+            classifier,
+        ))
     }
 }

@@ -4,7 +4,8 @@ use super::{
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
-    ImportOptions, SiglipVisionInput, import_siglip_checkpoint, import_siglip2_vision_checkpoint,
+    ImportOptions, SiglipVisionInput, import_siglip_checkpoint,
+    import_siglip2_image_classification_checkpoint, import_siglip2_vision_checkpoint,
 };
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
@@ -451,4 +452,145 @@ fn naflex_joint_requires_the_learned_probe_pooler() {
         format!("{err:#}").contains("import_siglip2_vision_checkpoint"),
         "{err:#}"
     );
+}
+
+fn classifier_config(head: bool, labels: usize) -> Value {
+    let mut config = config(true, head);
+    config["architectures"] = json!(["Siglip2ForImageClassification"]);
+    config["num_labels"] = json!(labels);
+    config.as_object_mut().unwrap().remove("text_config");
+    config
+}
+
+#[test]
+fn naflex_classifier_averages_visible_rows_and_leaves_probe_weights_unused() {
+    let shapes = [[1, 4], [2, 2]];
+    let masks = [[1, 0, 1, 1, 0, 0], [1, 1, 0, 0, 0, 0]];
+    let pixels: Vec<_> = (0..2 * TOKENS * PATCH_WIDTH)
+        .map(|i| ((i * 11) % 31) as f32 * 0.08 - 0.9)
+        .collect();
+    let input = Tensor::from_f32(&[2, TOKENS, PATCH_WIDTH], &pixels).unwrap();
+    let keep = Tensor::from_i64(&[2, TOKENS], masks.as_flattened()).unwrap();
+    let grids = Tensor::from_i64(&[2, 2], &[1, 4, 2, 2]).unwrap();
+    for (head, labels) in [(true, 3), (false, 0)] {
+        let root = tempfile::tempdir().unwrap();
+        let mut weights = fixture(head);
+        if labels == 0 {
+            weights.retain(|name, _| !name.starts_with("classifier."));
+        }
+        write_mapped_checkpoint(
+            root.path(),
+            &weights,
+            &classifier_config(head, labels),
+            |name| Some(siglip_classifier::source_name(name)),
+            &[],
+        );
+        let model = import_siglip2_image_classification_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(
+            (model.patch_size, model.position_grid_side, model.num_labels),
+            (2, 3, labels)
+        );
+        assert_eq!(model.graph.opset_import(""), Some(29));
+        assert!(model.graph.nodes().values().all(|n| n.is_default_domain()));
+        for name in weights
+            .keys()
+            .filter(|name| name.starts_with("vision_model.head."))
+        {
+            assert!(model.weights.named_initializer(name).is_none(), "{name}");
+        }
+        if labels > 0 {
+            for name in ["classifier.weight", "classifier.bias"] {
+                let initializer = model.weights.named_initializer(name).unwrap();
+                assert!(
+                    model
+                        .weights
+                        .external_mmap_provenance(initializer.weight())
+                        .is_some()
+                );
+            }
+        }
+        let expected: Vec<_> = pixels
+            .chunks_exact(TOKENS * PATCH_WIDTH)
+            .zip(shapes)
+            .zip(masks)
+            .flat_map(|((pixels, shape), mask)| {
+                let rows = reference(&weights, pixels, shape, &mask);
+                let count = mask.iter().sum::<i64>() as f32;
+                let pooled: Vec<_> = (0..HIDDEN)
+                    .map(|i| {
+                        rows.iter()
+                            .zip(mask)
+                            .filter(|(_, keep)| *keep == 1)
+                            .map(|(row, _)| row[i])
+                            .sum::<f32>()
+                            / count
+                    })
+                    .collect();
+                if labels == 0 {
+                    pooled
+                } else {
+                    linear(&weights, "classifier", &pooled)
+                }
+            })
+            .collect();
+        for opt in ["none", "all"] {
+            let mut session = InferenceSession::builder()
+                .model_graph(model.graph.clone(), model.weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", opt)
+                .build()
+                .unwrap();
+            let outputs = session
+                .run(&[
+                    ("pixel_values", &input),
+                    ("pixel_attention_mask", &keep),
+                    ("spatial_shapes", &grids),
+                ])
+                .unwrap();
+            let [logits] = outputs.as_slice() else {
+                panic!("expected only logits")
+            };
+            assert_eq!(session.outputs()[0].name, "logits");
+            assert_eq!(logits.shape, [2, if labels == 0 { HIDDEN } else { labels }]);
+            let values = logits.to_vec_f32();
+            assert_eq!(values.len(), expected.len());
+            for (i, (&a, &b)) in values.iter().zip(&expected).enumerate() {
+                assert!(
+                    (a - b).abs() < 5e-4,
+                    "{labels} {opt} {i}: Native={a} scalar={b}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn naflex_classifier_rejects_unexpected_classifier_and_missing_declared_probe() {
+    let root = tempfile::tempdir().unwrap();
+    let weights = fixture(false);
+    for (head, labels, expected) in [
+        (false, 0, "classifier."),
+        (true, 3, "vision_model.head.probe"),
+    ] {
+        write_mapped_checkpoint(
+            root.path(),
+            &weights,
+            &classifier_config(head, labels),
+            |name| Some(siglip_classifier::source_name(name)),
+            &[],
+        );
+        let Err(err) = import_siglip2_image_classification_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        ) else {
+            panic!("inconsistent original classifier layout must fail");
+        };
+        assert!(format!("{err:#}").contains(expected), "{err:#}");
+    }
 }
