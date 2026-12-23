@@ -520,8 +520,11 @@ draft rows on a certified Host writer. `run_host_inputs_with_retained_kv_tails`
 checks all pairs before dispatch. Each history must have a live aligned
 original owner and one compiled reader. The separate terminal output must
 match the draft width, heads, channels and storage dtype. The plugin sees
-the original port names. Its executor receives the local output ID and full
-history geometry for this invocation only. The graph retains its full shape,
+the original port names. Each proof is attached to its caller binding before
+grouping by region. A projected port borrows the proof and checks the actual
+executor, local output ID, dtype and draft shape. Both direct and routed
+dispatch resolve it through the current output binding, without rebuilding
+a per-region table. The proof expires with the call. The graph retains its full shape,
 so ordinary execution refuses a short routed destination. A downstream CPU
 region may consume logits while the caller decides which rows to publish.
 Discard all candidates after failure and retry from the committed history.

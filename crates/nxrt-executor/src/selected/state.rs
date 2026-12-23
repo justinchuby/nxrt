@@ -2010,7 +2010,8 @@ pub(super) struct ExternalBindings<'input> {
     pub(super) disjoint_host_outputs: bool,
     pub(super) inputs: FastMap<ValueId, ExternalValue>,
     pub(super) outputs: FastMap<ValueId, ExternalValue>,
-    pub(super) compact_tail_full_shapes: HashMap<ValueId, KvTail>,
+    pub(super) direct_tails: Option<&'input KvTails>,
+    pub(super) projected_tails: bool,
 }
 
 /// One persistent (device-bound) I/O binding's identity for capture: its value,
@@ -2045,6 +2046,24 @@ impl<'input> ExternalBindings<'input> {
             .retain(|_, value| value.backing_source.is_some());
         self.inputs
             .retain(|_, value| value.backing_source.is_some());
+    }
+
+    pub(super) fn has_compact_tails(&self) -> bool {
+        self.direct_tails.is_some() || self.projected_tails
+    }
+
+    /// The claimed output determines which proof to use. Source and local
+    /// graph IDs need not agree, nor must two regions use disjoint IDs.
+    pub(super) fn compact_tail(&self, value: &ExternalValue) -> Option<&KvTail> {
+        let RunBackingSource::DeviceBinding(index) = value.backing_source? else {
+            return None;
+        };
+        if index < self.device_bindings.len() {
+            return self.direct_tails?.get(index);
+        }
+        self.regional
+            .get(index - self.device_bindings.len())?
+            .compact_history
     }
 
     pub(super) fn supplies(&self, id: ValueId) -> bool {

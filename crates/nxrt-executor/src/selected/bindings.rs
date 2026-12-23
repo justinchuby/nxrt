@@ -6,7 +6,7 @@ pub struct RegionBinding<'a> {
     pub(super) binding: &'a mut DeviceIoBinding,
     input: Option<Arc<str>>,
     output: Option<Arc<str>>,
-    compact_history: Option<&'a KvTail>,
+    pub(super) compact_history: Option<&'a KvTail>,
 }
 
 impl<'a> RegionBinding<'a> {
@@ -35,14 +35,7 @@ impl<'a> RegionBinding<'a> {
     /// must never be used to index the region's private graph.
     pub fn project_tail(&mut self, executor: &Executor, tail: &'a KvTail) -> Result<()> {
         let name = self.output.as_deref().unwrap_or_default();
-        if executor.instance_id() != tail.owner
-            || executor.output_index.get(name) != Some(&tail.output)
-            || !tail.matches_destination(self.binding)
-        {
-            return Err(RuntimeError::Internal(format!(
-                "compact KV binding '{name}' does not belong to this compiled writer. Rebuild the region bindings"
-            )));
-        }
+        tail.validate(executor, name, self.binding)?;
         self.compact_history = Some(tail);
         Ok(())
     }
@@ -1919,19 +1912,12 @@ impl Executor {
         regional: &mut [RegionBinding<'_>],
         buffers: &mut [RegionBuffer<'_>],
     ) -> Result<crate::DeviceBindingOutputs> {
-        let mut tails = HashMap::new();
-        for tail in regional.iter().filter_map(|port| port.compact_history) {
-            if tail.owner != self.instance_id() {
-                return Err(RuntimeError::Internal("compact KV loan belongs to a different region. Bind it on its original executor".into()));
-            }
-            tails.insert(tail.output, *tail);
-        }
         self.run_scoped_bound_outputs(
             (!loans.is_empty()).then_some(loans),
             inputs,
             bindings,
             regional,
-            tails,
+            None,
             buffers,
         )
     }

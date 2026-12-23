@@ -1,6 +1,6 @@
 use crate::RegionInputs;
 use crate::executor::RegionOutputs;
-use crate::executor::{Executor, caller_sized_kv_tail_shapes};
+use crate::executor::{Executor, bind_kv_tails};
 use crate::hetero::{DeviceLane, RegionRouting, RegionStateAccess};
 use crate::{
     CacheStats, ControlFlowStats, DeviceBindingOutputs, DeviceGraphCaptureResult, DeviceIoBinding,
@@ -450,7 +450,7 @@ impl SessionPlan {
                 require_retained,
             )?);
         };
-        let tails = caller_sized_kv_tail_shapes(
+        let tails = bind_kv_tails(
             routes.graph(),
             |past, present, slot| routes.host_alias_writer(&self.native, past, present, slot),
             inputs,

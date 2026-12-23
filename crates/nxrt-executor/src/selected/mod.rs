@@ -1056,7 +1056,7 @@ mod host_arena;
 mod scoped_bindings;
 pub use host_arena::HostArenaTicket;
 use scoped_bindings::{BindingScope, PortGeometry};
-pub use scoped_bindings::{HostWriter, KvTail, caller_sized_kv_tail_shapes};
+pub use scoped_bindings::{HostWriter, KvTail, KvTails, bind_kv_tails};
 
 #[cfg(test)]
 use crate::session_build;

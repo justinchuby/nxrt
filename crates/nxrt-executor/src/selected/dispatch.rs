@@ -1336,9 +1336,11 @@ impl Executor {
             }
         }
 
-        if !external.compact_tail_full_shapes.is_empty() {
+        if external.has_compact_tails() {
             for (&output, shape) in outputs.iter().zip(&mut output_shapes) {
-                if let Some(tail) = external.compact_tail_full_shapes.get(&output) {
+                if let Some(binding) = external.outputs.get(&output)
+                    && let Some(tail) = external.compact_tail(binding)
+                {
                     let full = tail.history();
                     if shape.as_slice() != full {
                         return Err(RuntimeError::Internal(format!(
@@ -1348,7 +1350,7 @@ impl Executor {
                     }
                     // Only the invocation's mutable output view is compact. The
                     // graph value keeps the ordinary shape used for metadata.
-                    shape.clone_from(&external.outputs[&output].shape);
+                    shape.clone_from(&binding.shape);
                 }
             }
         }
@@ -2369,11 +2371,17 @@ fn build_output_bindings_into<'o>(
     outs.clear();
     outs.reserve(outputs.len());
     let has_ext_outputs = !external.outputs.is_empty();
-    let has_compact_tail = !external.compact_tail_full_shapes.is_empty();
+    let has_compact_tail = external.has_compact_tails();
     for (index, &vid) in outputs.iter().enumerate() {
-        let (ptr, len, device) = if has_ext_outputs && let Some(value) = external.outputs.get(&vid)
+        let (ptr, len, device, compact) = if has_ext_outputs
+            && let Some(value) = external.outputs.get(&vid)
         {
-            (value.ptr as *mut std::ffi::c_void, value.len, value.device)
+            (
+                value.ptr as *mut std::ffi::c_void,
+                value.len,
+                value.device,
+                has_compact_tail && external.compact_tail(value).is_some(),
+            )
         } else {
             let buffer = buffers.get_mut(&vid).ok_or_else(|| {
                 RuntimeError::Internal(format!("missing buffer for output value#{}; allocate its resolved output backing before binding kernel views", vid.0))
@@ -2382,7 +2390,7 @@ fn build_output_bindings_into<'o>(
                 .get(&vid)
                 .copied()
                 .unwrap_or_else(|| buffer.len());
-            (buffer.as_mut_ptr(), logical_len, buffer.device())
+            (buffer.as_mut_ptr(), logical_len, buffer.device(), false)
         };
         view_bounds(
             &output_shapes[index],
@@ -2401,7 +2409,7 @@ fn build_output_bindings_into<'o>(
             &out_strides[index],
             device,
         );
-        let output = if has_compact_tail && external.compact_tail_full_shapes.contains_key(&vid) {
+        let output = if compact {
             output.mark_compact_kv_tail()
         } else {
             output
