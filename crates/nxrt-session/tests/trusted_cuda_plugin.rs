@@ -1864,6 +1864,88 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+#[cfg(feature = "cuda")]
+fn built_in_cuda_batches_only_liveness_safe_device_pairs() -> Result<(), Box<dyn std::error::Error>>
+{
+    for shared_input in [true, false] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+        let second_input = if shared_input {
+            x
+        } else {
+            graph.create_named_value("other", DataType::Float32, static_shape([2]))
+        };
+        let wide = graph.create_named_value("wide", DataType::Float64, static_shape([2]));
+        let sigmoid = graph.create_named_value("sigmoid", DataType::Float32, static_shape([2]));
+        let relu = graph.create_named_value("relu", DataType::Float32, static_shape([2]));
+        let root = graph.create_named_value("root", DataType::Float64, static_shape([2]));
+        graph.add_input(x);
+        if !shared_input {
+            graph.add_input(second_input);
+        }
+        graph.add_input(wide);
+        graph.set_outputs(vec![sigmoid, relu, root]);
+        for (op, input, output) in [
+            ("Sigmoid", x, sigmoid),
+            ("Relu", second_input, relu),
+            ("Sqrt", wide, root),
+        ] {
+            graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]));
+        }
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .device(explicit_cuda_preference())
+            .build()?;
+        let report = session
+            .heterogeneous_placement_report()
+            .expect("mixed CUDA and CPU cover");
+        assert!(report.contains("3 partition(s)"), "{report}");
+        assert!(report.contains("ai.onnx::Sqrt"), "{report}");
+        let x = Tensor::from_f32(&[2], &[-1., 1.])?;
+        let other = Tensor::from_f32(&[2], &[2., -3.])?;
+        let wide = Tensor::from_raw(
+            DataType::Float64,
+            vec![2],
+            &[4_f64, 9.].map(f64::to_ne_bytes).concat(),
+        )?;
+        let mut inputs = vec![("x", &x), ("wide", &wide)];
+        if !shared_input {
+            inputs.push(("other", &other));
+        }
+        let (trace, events) = nxrt_tracer::TraceContext::in_memory();
+        trace.set_enabled(true);
+        for _ in 0..2 {
+            let _span = trace.span("test.mixed_cuda", "test");
+            let outputs = session.run(&inputs)?;
+            let expected = [-1_f32, 1.].map(|x| 1. / (1. + (-x).exp()));
+            for (actual, expected) in outputs[0].to_vec_f32().into_iter().zip(expected) {
+                assert!((actual - expected).abs() <= 2e-6, "{actual} != {expected}");
+            }
+            assert_eq!(
+                outputs[1].to_vec_f32(),
+                if shared_input { [0., 1.] } else { [2., 0.] }
+            );
+            assert_eq!(
+                outputs[2].as_bytes(),
+                [2_f64, 3.].map(f64::to_ne_bytes).concat()
+            );
+        }
+        assert_eq!(
+            events
+                .events()
+                .iter()
+                .filter(|event| event.name == "session.device_pair")
+                .count(),
+            if shared_input { 2 } else { 0 },
+            "{report}, shared_input={shared_input}",
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_selected_regions_share_one_device_runtime()
 -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::{
