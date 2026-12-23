@@ -304,6 +304,9 @@ for package in sorted(packages, key=lambda p: p["name"]):
     if located:
         spec["plugins"] = located
     programs = launches(entry["path"])
+    # PyO3 test binaries load the Python runtime library from PATH on Windows.
+    if any(dep["name"] == "pyo3" for dep in package["dependencies"]):
+        programs = sorted(set(programs) | {"python"})
     if programs:
         spec["programs"] = programs
     data = repository_data(entry["path"])

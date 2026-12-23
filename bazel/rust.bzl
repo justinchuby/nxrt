@@ -19,6 +19,13 @@ _MANUAL = {
     "onnx-gguf-importer": ["modern_gguf_architectures"],
 }
 
+# Tests that assert Cargo's own layout or the user's profile, which a Bazel
+# test does not have. Keyed by Bazel test target.
+_SKIPPED = {
+    "nxrt-ep-cuda-test": ["kernel_cache::tests::the_windows_cache_root_is_machine_local"],
+    "nxrt-ort-testkit-test": ["tests::derived_target_dir_is_an_actual_cargo_target_root"],
+}
+
 _IGNORED = ["target/**", "**/__pycache__/**", "**/node_modules/**"]
 
 # rstest resolves the workspace with `$CARGO locate-project`, which actions
@@ -203,6 +210,7 @@ def crate_tests(name, spec, library):
             name = target,
             test = ":_" + target,
             directory = path,
+            args = [a for t in _SKIPPED.get(target, []) for a in ["--skip", t]],
             size = "medium",
             timeout = "long",
             tags = tags,
