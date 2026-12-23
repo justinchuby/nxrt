@@ -39,6 +39,37 @@ pub fn recognize_kv(g: &Graph, feedback: KvFeedback) -> Option<KvPlan> {
         if n.op_type != "Attention" {
             continue;
         }
+        // Attention-25 can also append through its own past and present
+        // slots. Preserve the original fused node and every output ID.
+        if let [Some(query), Some(k), Some(v), mask, Some(pk), Some(pv)] = n.inputs()
+            && [*pk, *pv] == past
+        {
+            let [Some(output), Some(nk), Some(nv)] = n.outputs() else {
+                return None;
+            };
+            let next = [*nk, *nv];
+            if !n.overload.is_empty()
+                || n.has_runtime_artifact()
+                || !full_attention(n)
+                || !projected.insert(*nk)
+                || !projected.insert(*nv)
+            {
+                return None;
+            }
+            successors.insert(next);
+            ops.push(KvOp::Append {
+                past,
+                step: [*k, *v],
+                next,
+            });
+            ops.push(KvOp::Attention {
+                state: next,
+                query: *query,
+                mask: *mask,
+                output: *output,
+            });
+            continue;
+        }
         let [Some(query), Some(k), Some(v), tail @ ..] = n.inputs() else {
             continue;
         };

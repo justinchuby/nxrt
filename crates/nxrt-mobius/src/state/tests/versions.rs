@@ -446,3 +446,85 @@ fn repeated_signatures_do_not_cache_payloads_or_bypass_length_checks() -> Result
     assert_eq!(run(1, 42).unwrap(), first);
     Ok(())
 }
+
+#[test]
+fn attention_past_present_is_one_append_and_one_read_only_when_equivalent() -> Result<()> {
+    use nxrt_ir::state::{KvOp, recognize_kv};
+    let mut g = builder();
+    let p = g.symbol("prefix")?;
+    let mut port = |name, len| {
+        g.input(
+            name,
+            DataType::Float32,
+            vec![1.into(), 1.into(), len, 1.into()],
+        )
+    };
+    let pk = port("in_a", p)?;
+    let pv = port("in_b", p)?;
+    let query = port("q", 2.into())?;
+    let step_k = port("k", 2.into())?;
+    let step_v = port("v", 2.into())?;
+    let ports = g.ops().onnx_multi(
+        "Attention",
+        3,
+        &[
+            (&query).into(),
+            (&step_k).into(),
+            (&step_v).into(),
+            Input::Missing,
+            (&pk).into(),
+            (&pv).into(),
+        ],
+        &[],
+    )?;
+    for (name, port) in ["y", "out_a", "out_b"].into_iter().zip(&ports) {
+        g.output(name, port)?;
+    }
+    let mut graph = g.finish()?;
+    let binding = feedback(&graph);
+    let id = graph.value(binding.present[0]).producer().unwrap();
+    graph
+        .node_mut(id)
+        .attributes_mut()
+        .insert("is_causal".into(), nxrt_ir::Attribute::Int(1));
+    assert!(recognize_kv(&graph, binding).is_none());
+    graph.node_mut(id).attributes_mut().remove("is_causal");
+    let mut s = InferenceSession::builder()
+        .device(DevicePreference::Cpu)
+        .build_kv_graph(graph, Arc::new(WeightStore::new()), binding)
+        .unwrap();
+    assert!(
+        matches!(s.plan().operations(),[KvOp::Import{..},KvOp::Append{next,..},KvOp::Attention{state,..}] if next==state)
+    );
+    let input = |data: &[f32]| Tensor::from_f32(&[1, 1, data.len(), 1], data).unwrap();
+    let out = s
+        .run(&[
+            ("in_a", &input(&[1.])),
+            ("in_b", &input(&[5.])),
+            ("q", &input(&[0., 0.])),
+            ("k", &input(&[2., 3.])),
+            ("v", &input(&[7., 9.])),
+        ])
+        .unwrap();
+    assert_eq!(out[1].to_vec_f32(), [1., 2., 3.]);
+    assert_eq!(out[2].to_vec_f32(), [5., 7., 9.]);
+    for y in out[0].to_vec_f32() {
+        assert!((y - 7.).abs() < 1e-5);
+    }
+    Ok(())
+}
+
+#[test]
+fn ordinary_session_cannot_bypass_explicit_domain_admission() -> Result<()> {
+    let cpu = || InferenceSession::builder().device(DevicePreference::Cpu);
+    let graph = branch_graph(false, StateEncoding::ExperimentalV1)?;
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
+    let err = cpu()
+        .model_graph(graph, Arc::new(WeightStore::new()))
+        .build()
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("build_state_graph"), "{err}");
+    assert!(cpu().model_bytes(bytes).build().is_err());
+    Ok(())
+}

@@ -40,7 +40,7 @@ impl SessionBuilder {
     ) -> Result<StateSession> {
         let plan = state::recognize_kv(&graph, feedback).ok_or_else(|| {
             rejected(format!(
-                "cannot prove paired Concat + Attention for {feedback:?}, use ordinary tensor execution"
+                "cannot prove KV append and full Attention for {feedback:?}, use ordinary tensor execution"
             ))
         })?;
         StateSession::build(self, graph, weights, plan)

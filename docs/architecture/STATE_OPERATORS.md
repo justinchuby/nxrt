@@ -28,7 +28,7 @@ can stay internal when its tensors are only needed for decomposition.
 ```text
 Mobius typed builder                 External standard ONNX
    |            |                       | + caller's KvFeedback
-   |            +-- Portable            |   paired Concat + Attention proof
+   |            +-- Portable            |   paired Concat or Attention feedback
    |                (default)           |
 ExperimentalV1                          |
    | validated domain v1                |
@@ -52,7 +52,11 @@ ExperimentalV1                          |
   portable graph use ordinary `model_graph`, or request additional checks with
   `build_kv_graph` and the exact past and present pairs plus a positive bound.
   Use `nxrt_ir::state::recognize_kv` to probe without consuming the graph.
-  A miss leaves ordinary execution available. Names never establish identity.
+  This recognizes either paired Concats feeding full Attention or a single
+  noncausal Attention with both past inputs and both present outputs.
+  The latter keeps the fused source node while describing the same two logical
+  operations. Causal masking, score outputs and custom scales require separate
+  proofs. A miss leaves ordinary execution available. Names never establish identity.
 - `StateSession::run` checks actual bindings before provider execution. One
   session can service unrelated histories. Passing returned tensors to another
   session requires compatible model semantics and an explicit caller choice.
