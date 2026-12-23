@@ -11,11 +11,14 @@ mod replicas;
 pub use replicas::{AneProgramCache, AneReplicas, Invocation};
 mod specialize;
 
-nxrt_ep_plugin::export_ep_factories!(|| Box::new(AneExecutionProvider));
+nxrt_ep_plugin::export_ep_factories!(|| Box::<AneExecutionProvider>::default());
 
 /// The host owns the boundary tensors. Each compiled partition exclusively
 /// owns its ANE program, request bindings and staging surfaces.
-pub struct AneExecutionProvider;
+#[derive(Default)]
+pub struct AneExecutionProvider {
+    allow_fp16_compute: bool,
+}
 
 fn error(message: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("ANE: {message}"))
@@ -52,7 +55,16 @@ impl ExecutionProvider for AneExecutionProvider {
     fn device_id(&self) -> DeviceId {
         DeviceId::cpu()
     }
-    fn initialize(&mut self, _: &EpConfig) -> Result<()> {
+    fn plugin_session_option_keys(&self) -> &'static [&'static str] {
+        &["allow_fp16_compute"]
+    }
+    fn initialize(&mut self, config: &EpConfig) -> Result<()> {
+        self.allow_fp16_compute = match config.options.get("allow_fp16_compute").map(String::as_str)
+        {
+            None | Some("0") => false,
+            Some("1") => true,
+            _ => return Err(error("set ep.ane.allow_fp16_compute to 0 or 1")),
+        };
         probe()
     }
     fn shutdown(&mut self) -> Result<()> {
@@ -75,13 +87,13 @@ impl ExecutionProvider for AneExecutionProvider {
         )))
     }
     fn admits_whole_partition(&self, g: &Graph) -> bool {
-        current_opset(g).is_ok_and(|g| lower::plan(&g, false).is_ok()) && probe().is_ok()
+        current_opset(g).is_ok_and(|g| self.partition_plan(&g, false).is_ok()) && probe().is_ok()
     }
     fn compile_claimed_partition(&self, g: &Graph) -> Result<Option<Box<dyn Kernel>>> {
         probe()?;
         let g = &*current_opset(g)?;
-        let plan = lower::plan(g, true)?;
-        Ok(Some(Box::new(compile(g, &plan, DataType::Float16)?)))
+        let (plan, dtype) = self.partition_plan(g, true)?;
+        Ok(Some(Box::new(compile(g, &plan, dtype)?)))
     }
     fn allocate(&self, _: usize, _: usize) -> Result<DeviceBuffer> {
         Err(error(HOST_ONLY))
@@ -101,6 +113,30 @@ impl ExecutionProvider for AneExecutionProvider {
 }
 
 impl AneExecutionProvider {
+    fn partition_plan(&self, g: &Graph, materialize: bool) -> Result<(lower::Plan, DataType)> {
+        if self.allow_fp16_compute
+            && !g.outputs().is_empty()
+            && g.outputs()
+                .iter()
+                .all(|&v| g.value(v).dtype() == DataType::Float32)
+        {
+            // The plugin needs concrete output geometry before dispatch. Only
+            // direct callers can agree to specialize a symbolic batch to one.
+            if g.inputs()
+                .iter()
+                .chain(g.outputs())
+                .any(|&v| nxrt_ir::as_static_shape(g.value(v).shape()).is_none())
+            {
+                return Err(error(
+                    "bind static FP32 plugin input and output dimensions before placement",
+                ));
+            }
+            Ok((specialize::plan(g)?, DataType::Float32))
+        } else {
+            Ok((lower::plan(g, materialize)?, DataType::Float16))
+        }
+    }
+
     /// Explicit FP16 compute with FP32 ports and optional singleton INT64
     /// feeds whose values are explicitly cast to FP32. Specializes a symbolic
     /// leading batch to one and validates that contract on every invocation.

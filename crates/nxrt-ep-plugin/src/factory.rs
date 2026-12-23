@@ -1129,6 +1129,67 @@ fn native_session_marker(
     Ok(true)
 }
 
+// Only a freshly constructed instance can consume per-session options.
+// Never mutate a shared device context or enumerate unrelated session keys.
+// SAFETY: options must be null or live for the duration of this call and
+// must belong to the supplied host API.
+unsafe fn session_config(
+    api: Option<&ort::OrtApi>,
+    provider: &str,
+    keys: &[&str],
+    options: *const ort::OrtSessionOptions,
+) -> Result<nxrt_ep_api::EpConfig, *mut ort::OrtStatus> {
+    let mut config = nxrt_ep_api::EpConfig::default();
+    if options.is_null() || keys.is_empty() {
+        return Ok(config);
+    }
+    let Some(api) = api else { return Ok(config) };
+    let Some(has) = api.HasSessionConfigEntry else {
+        return Ok(config);
+    };
+    let prefix = format!("ep.{}.", provider.to_ascii_lowercase());
+    for &key in keys {
+        let name = std::ffi::CString::new(format!("{prefix}{key}"))
+            .map_err(|_| fail_status("CreateEp: invalid provider option name"))?;
+        let mut present = 0;
+        // SAFETY: CreateEp owns a live options handle throughout this call.
+        // The key is NUL-terminated and output slots are local.
+        let status = unsafe { has(options, name.as_ptr(), &mut present) };
+        if !status.is_null() {
+            return Err(status);
+        }
+        if present == 0 {
+            continue;
+        }
+        let get = api.GetSessionConfigEntry.ok_or_else(|| {
+            fail_status("CreateEp: GetSessionConfigEntry required for provider options")
+        })?;
+        let mut size = 0;
+        // SAFETY: a null destination requests the size including the terminator.
+        let status = unsafe { get(options, name.as_ptr(), std::ptr::null_mut(), &mut size) };
+        if !status.is_null() {
+            return Err(status);
+        }
+        let mut bytes = Vec::<u8>::new();
+        bytes
+            .try_reserve_exact(size)
+            .map_err(|_| fail_status("CreateEp: cannot allocate provider option"))?;
+        bytes.resize(size, 0);
+        // SAFETY: the destination has exactly the queried capacity.
+        let status = unsafe { get(options, name.as_ptr(), bytes.as_mut_ptr().cast(), &mut size) };
+        if !status.is_null() {
+            return Err(status);
+        }
+        let value = bytes
+            .get(..size)
+            .and_then(|b| std::ffi::CStr::from_bytes_with_nul(b).ok())
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| fail_status(&format!("CreateEp: expected UTF-8 for {prefix}{key}")))?;
+        config.options.insert(key.to_owned(), value.to_owned());
+    }
+    Ok(config)
+}
+
 unsafe extern "C" fn factory_create_ep(
     factory: *mut ort::OrtEpFactory,
     _hardware: *const *const ort::OrtHardwareDevice,
@@ -1188,7 +1249,19 @@ unsafe extern "C" fn factory_create_ep(
             ))
         } else {
             let mut ep = (exported.constructor)();
-            let config = nxrt_ep_api::provider::EpConfig::default();
+            // SAFETY: the host installed its API at factory creation and
+            // keeps session_options valid until CreateEp returns.
+            let config = match unsafe {
+                session_config(
+                    host_api().as_ref(),
+                    ep.name(),
+                    ep.plugin_session_option_keys(),
+                    session_options,
+                )
+            } {
+                Ok(config) => config,
+                Err(status) => return status,
+            };
             if let Err(e) = ep.initialize(&config) {
                 return fail_status(&format!("CreateEp: EP initialization failed: {e}"));
             }
@@ -1617,6 +1690,51 @@ mod tests {
     use nxrt_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout};
 
     use super::*;
+
+    #[test]
+    fn session_configuration_reads_only_declared_provider_options() {
+        // SAFETY: use the process-lived Native vtable to create and release
+        // one session handle. All configuration strings live through the call.
+        unsafe {
+            let base = &*nxrt_ep_api::abi::host_ort_api_base();
+            let api = &*(base.GetApi.unwrap())(ort::ORT_API_VERSION);
+            let mut options = ptr::null_mut();
+            assert!(api.CreateSessionOptions.unwrap()(&mut options).is_null());
+            for (name, value) in [
+                (c"ep.test.label", c"测试"),
+                (c"ep.test.empty", c""),
+                (c"ep.other.label", c"other"),
+                (c"ep.test.undeclared", c"unused"),
+            ] {
+                assert!(
+                    api.AddSessionConfigEntry.unwrap()(options, name.as_ptr(), value.as_ptr())
+                        .is_null()
+                );
+            }
+            let keys = ["label", "empty", "missing"];
+            let config = session_config(Some(api), "Test", &keys, options).unwrap();
+            assert_eq!(
+                config.options,
+                HashMap::from([
+                    ("label".to_owned(), "测试".to_owned()),
+                    ("empty".to_owned(), String::new())
+                ])
+            );
+            assert!(
+                session_config(Some(api), "Test", &[], options)
+                    .unwrap()
+                    .options
+                    .is_empty()
+            );
+            assert!(
+                session_config(Some(api), "Test", &keys, ptr::null())
+                    .unwrap()
+                    .options
+                    .is_empty()
+            );
+            api.ReleaseSessionOptions.unwrap()(options);
+        }
+    }
 
     #[test]
     fn linear_attention_factory_excludes_schema_29_before_ort_partitioning() {

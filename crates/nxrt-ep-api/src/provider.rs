@@ -2271,6 +2271,14 @@ pub trait ExecutionProvider: Send + Sync {
         self.prefetch_lazy_weight(key, weight, source)
     }
 
+    /// Bare option names accepted by a fresh plugin instance. The outbound
+    /// adapter reads only these keys from the provider's ep.<name>. namespace
+    /// during CreateEp and passes their values to initialize. Shared device
+    /// contexts are configured at factory creation instead.
+    fn plugin_session_option_keys(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Initialize device resources / load libraries.
     fn initialize(&mut self, config: &EpConfig) -> Result<()>;
     /// Release device resources.
