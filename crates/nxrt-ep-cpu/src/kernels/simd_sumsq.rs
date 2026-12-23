@@ -24,8 +24,7 @@ pub(crate) fn sum_of_squares(values: &[f32]) -> f32 {
             // SAFETY: guarded by runtime `avx512f` detection above.
             return unsafe { sum_of_squares_avx512(values) };
         }
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
+        if crate::isa::avx2_fma() {
             // SAFETY: guarded by runtime `avx2` + `fma` detection above.
             return unsafe { sum_of_squares_avx2(values) };
         }
@@ -66,8 +65,7 @@ pub(crate) fn assemble_and_sum_of_squares(
             // bounds.
             return unsafe { assemble_and_sum_of_squares_avx512(input, skip, bias, sum) };
         }
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
+        if crate::isa::avx2_fma() {
             // SAFETY: guarded by runtime `avx2` + `fma` detection above and
             // equal slice lengths asserted above.
             return unsafe { assemble_and_sum_of_squares_avx2(input, skip, bias, sum) };
@@ -786,9 +784,7 @@ mod tests {
             {
                 if std::arch::is_x86_feature_detected!("avx512f") {
                     "avx512f"
-                } else if std::arch::is_x86_feature_detected!("avx2")
-                    && std::arch::is_x86_feature_detected!("fma")
-                {
+                } else if crate::isa::avx2_fma() {
                     "avx2+fma"
                 } else {
                     "scalar"

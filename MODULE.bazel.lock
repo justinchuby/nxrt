@@ -457,7 +457,7 @@
   "facts": {
     "@@rules_rust+//crate_universe:extensions.bzl%crate": {
       "crates": {
-        "checksum": "65e7f28cdbaa886fbe460dc0b1b70c66b3beae3643d8a4b3a1fe4f4a1b2c3f32",
+        "checksum": "8b85f545c0384e3f86dd05c77ae3bc669ce5d54814757a6616cd18c7d96a0c93",
         "crates": {
           "adler2 2.0.1": "{\"common_attrs\":{\"edition\":\"2021\"},\"license\":\"0BSD OR MIT OR Apache-2.0\",\"repository\":{\"Http\":{\"sha256\":\"320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa\",\"url\":\"https://static.crates.io/crates/adler2/2.0.1/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"adler2\",\"crate_root\":\"src/lib.rs\"}}]}",
           "ahash 0.8.15": "{\"build_script_attrs\":{\"deps\":[{\"id\":\"version_check 0.9.5\",\"target\":\"version_check\"}]},\"common_attrs\":{\"crate_features\":[\"default\",\"getrandom\",\"runtime-rng\",\"serde\",\"std\"],\"deps\":{\"common\":[{\"id\":\"cfg-if 1.0.5\",\"target\":\"cfg_if\"},{\"id\":\"getrandom 0.4.3\",\"target\":\"getrandom\"},{\"id\":\"serde 1.0.230\",\"target\":\"serde\"},{\"id\":\"zerocopy 0.8.66\",\"target\":\"zerocopy\"}],\"selects\":{\"cfg(not(all(target_arch = \\\"arm\\\", target_os = \\\"none\\\")))\":[{\"id\":\"once_cell 1.21.4\",\"target\":\"once_cell\"}]}},\"edition\":\"2018\",\"extra_deps\":[\":build_script_build\"]},\"license\":\"MIT OR Apache-2.0\",\"repository\":{\"Http\":{\"sha256\":\"3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519\",\"url\":\"https://static.crates.io/crates/ahash/0.8.15/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"ahash\",\"crate_root\":\"src/lib.rs\"}},{\"BuildScript\":{\"crate_name\":\"build_script_build\",\"crate_root\":\"build.rs\"}}]}",
@@ -521,7 +521,6 @@
           "clap_builder 4.6.10": "{\"common_attrs\":{\"crate_features\":[\"color\",\"env\",\"error-context\",\"help\",\"std\",\"suggestions\",\"usage\"],\"deps\":[{\"id\":\"anstream 1.0.0\",\"target\":\"anstream\"},{\"id\":\"anstyle 1.0.14\",\"target\":\"anstyle\"},{\"id\":\"clap_lex 1.1.2\",\"target\":\"clap_lex\"},{\"id\":\"strsim 0.11.1\",\"target\":\"strsim\"}],\"edition\":\"2024\"},\"license\":\"MIT OR Apache-2.0\",\"repository\":{\"Http\":{\"sha256\":\"a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590\",\"url\":\"https://static.crates.io/crates/clap_builder/4.6.10/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"clap_builder\",\"crate_root\":\"src/lib.rs\"}}]}",
           "clap_derive 4.6.9": "{\"common_attrs\":{\"crate_features\":[\"default\"],\"deps\":[{\"id\":\"heck 0.5.0\",\"target\":\"heck\"},{\"id\":\"proc-macro2 1.0.107\",\"target\":\"proc_macro2\"},{\"id\":\"quote 1.0.47\",\"target\":\"quote\"},{\"id\":\"syn 3.0.10\",\"target\":\"syn\"}],\"edition\":\"2024\"},\"license\":\"MIT OR Apache-2.0\",\"repository\":{\"Http\":{\"sha256\":\"b4c174f11f949b9ca8c60580925e282b9cbd5454750e506f08648b2038080cd7\",\"url\":\"https://static.crates.io/crates/clap_derive/4.6.9/download\"}},\"targets\":[{\"ProcMacro\":{\"crate_name\":\"clap_derive\",\"crate_root\":\"src/lib.rs\"}}]}",
           "clap_lex 1.1.2": "{\"common_attrs\":{\"edition\":\"2024\"},\"license\":\"MIT OR Apache-2.0\",\"repository\":{\"Http\":{\"sha256\":\"e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79\",\"url\":\"https://static.crates.io/crates/clap_lex/1.1.2/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"clap_lex\",\"crate_root\":\"src/lib.rs\"}}]}",
-          "cmake 0.1.58": "{\"common_attrs\":{\"deps\":[{\"id\":\"cc 1.12.0\",\"target\":\"cc\"}],\"edition\":\"2021\"},\"license\":\"MIT OR Apache-2.0\",\"repository\":{\"Http\":{\"sha256\":\"c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678\",\"url\":\"https://static.crates.io/crates/cmake/0.1.58/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"cmake\",\"crate_root\":\"src/lib.rs\"}}]}",
           "colorchoice 1.0.5": "{\"common_attrs\":{\"edition\":\"2021\"},\"license\":\"MIT OR Apache-2.0\",\"repository\":{\"Http\":{\"sha256\":\"1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570\",\"url\":\"https://static.crates.io/crates/colorchoice/1.0.5/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"colorchoice\",\"crate_root\":\"src/lib.rs\"}}]}",
           "colored 3.1.1": "{\"common_attrs\":{\"deps\":{\"common\":[],\"selects\":{\"cfg(windows)\":[{\"id\":\"windows-sys 0.61.2\",\"target\":\"windows_sys\"}]}},\"edition\":\"2021\"},\"license\":\"MPL-2.0\",\"repository\":{\"Http\":{\"sha256\":\"faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34\",\"url\":\"https://static.crates.io/crates/colored/3.1.1/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"colored\",\"crate_root\":\"src/lib.rs\"}}]}",
           "compact_str 0.9.1": "{\"common_attrs\":{\"crate_features\":[\"default\",\"serde\",\"std\"],\"deps\":[{\"id\":\"castaway 0.2.4\",\"target\":\"castaway\"},{\"id\":\"cfg-if 1.0.5\",\"target\":\"cfg_if\"},{\"id\":\"itoa 1.0.19\",\"target\":\"itoa\"},{\"id\":\"ryu 1.0.23\",\"target\":\"ryu\"},{\"id\":\"serde 1.0.230\",\"target\":\"serde\"},{\"id\":\"static_assertions 1.1.0\",\"target\":\"static_assertions\"}],\"edition\":\"2021\",\"proc_macro_deps\":[{\"id\":\"rustversion 1.0.23\",\"target\":\"rustversion\"}]},\"license\":\"MIT\",\"repository\":{\"Http\":{\"sha256\":\"9dfdd1c2274d9aa354115b09dc9a901d6c5576818cdf70d14cae2bdb47df00ab\",\"url\":\"https://static.crates.io/crates/compact_str/0.9.1/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"compact_str\",\"crate_root\":\"src/lib.rs\"}}]}",
@@ -712,7 +711,6 @@
           "nxrt-comfyui-config 0.1.0-dev.9": "{\"common_attrs\":{\"deps\":[{\"id\":\"serde 1.0.230\",\"target\":\"serde\"},{\"id\":\"serde_json 1.0.157\",\"target\":\"serde_json\"},{\"id\":\"serde_yaml 0.9.34+deprecated\",\"target\":\"serde_yaml\"},{\"id\":\"thiserror 2.0.21\",\"target\":\"thiserror\"}],\"edition\":\"2024\"},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"Library\":{\"crate_name\":\"nxrt_comfyui_config\",\"crate_root\":\"src/lib.rs\"}},{\"Binary\":{\"crate_name\":\"comfyui_to_metadata\",\"crate_root\":\"src/bin/comfyui_to_metadata.rs\"}}]}",
           "nxrt-comm 0.1.0-dev.9": "{\"common_attrs\":{\"deps\":[{\"id\":\"half 2.7.1\",\"target\":\"half\"},{\"id\":\"thiserror 2.0.21\",\"target\":\"thiserror\"}],\"edition\":\"2024\",\"proc_macro_deps\":[{\"id\":\"async-trait 0.1.91\",\"target\":\"async_trait\"}]},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"Library\":{\"crate_name\":\"nxrt_comm\",\"crate_root\":\"src/lib.rs\"}}]}",
           "nxrt-cost-model 0.1.0-dev.9": "{\"common_attrs\":{\"deps\":[{\"id\":\"serde 1.0.230\",\"target\":\"serde\"},{\"id\":\"serde_json 1.0.157\",\"target\":\"serde_json\"},{\"id\":\"thiserror 2.0.21\",\"target\":\"thiserror\"}],\"edition\":\"2024\"},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"Library\":{\"crate_name\":\"nxrt_cost_model\",\"crate_root\":\"src/lib.rs\"}}]}",
-          "nxrt-cpuinfo 0.1.0-dev.9": "{\"build_script_attrs\":{\"deps\":[{\"id\":\"bindgen 0.72.1\",\"target\":\"bindgen\"},{\"id\":\"cc 1.12.0\",\"target\":\"cc\"},{\"id\":\"cmake 0.1.58\",\"target\":\"cmake\"}]},\"common_attrs\":{\"deps\":[{\"id\":\"thiserror 2.0.21\",\"target\":\"thiserror\"}],\"edition\":\"2024\",\"extra_deps\":[\":build_script_build\"]},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"Library\":{\"crate_name\":\"nxrt_cpuinfo\",\"crate_root\":\"src/lib.rs\"}},{\"BuildScript\":{\"crate_name\":\"build_script_build\",\"crate_root\":\"build.rs\"}}]}",
           "nxrt-cuda-memory 0.1.0-dev.9": "{\"common_attrs\":{\"crate_features\":[\"cuda\",\"cuda-13000\",\"default\"],\"deps\":[{\"id\":\"cudarc 0.19.10\",\"target\":\"cudarc\"},{\"id\":\"thiserror 2.0.21\",\"target\":\"thiserror\"}],\"edition\":\"2024\"},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"Library\":{\"crate_name\":\"nxrt_cuda_memory\",\"crate_root\":\"src/lib.rs\"}}]}",
           "nxrt-cuda-sampling 0.1.0-dev.9": "{\"common_attrs\":{\"crate_features\":[\"cuda-13000\",\"default\"],\"deps\":[{\"id\":\"cudarc 0.19.10\",\"target\":\"cudarc\"},{\"id\":\"thiserror 2.0.21\",\"target\":\"thiserror\"},{\"id\":\"tracing 0.1.44\",\"target\":\"tracing\"}],\"edition\":\"2024\"},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"Library\":{\"crate_name\":\"nxrt_cuda_sampling\",\"crate_root\":\"src/lib.rs\"}}]}",
           "nxrt-cuda-version-guard 0.1.0-dev.9": "{\"common_attrs\":{\"crate_features\":[\"cuda\",\"cuda-13000\",\"default\"],\"edition\":\"2024\"},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"Library\":{\"crate_name\":\"nxrt_cuda_version_guard\",\"crate_root\":\"src/lib.rs\"}}]}",
@@ -1110,7 +1108,6 @@
           "\"cap-std 4.0.3\"",
           "\"cc 1.12.0\"",
           "\"clap 4.6.10\"",
-          "\"cmake 0.1.58\"",
           "\"ctrlc 3.5.2\"",
           "\"cudarc 0.19.10\"",
           "\"derivre 0.3.13\"",
@@ -1206,10 +1203,10 @@
         "inputs": {
           "cargo_bazel_version": "\"0.18.0\"",
           "cargo_config": "\"sha256:74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b\"",
-          "cargo_lock": "\"sha256:4d525c3bde9ba745bd9d83cda316f559aa614fffc738405659cba69ce86156d5\"",
+          "cargo_lock": "\"sha256:c2f70350665af52355d9a756d51f83843ed612beab3a1ad25d93e1167b64dcfe\"",
           "direct_packages": "\"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\"",
-          "manifests": "\"sha256:30d73dbc87295eef3ce8091cda092b6f560ce9104e42debed6cfb31122f8d65f\"",
-          "resolution": "\"sha256:c33dec1a99da58c025eecf7a34e64bbb05f8f82ff5a5d4a2f67578ef51251fd8\"",
+          "manifests": "\"sha256:c450e407924bd457a24b1dc55b058b965bf74762f82b21ffe8d1c658ba57638d\"",
+          "resolution": "\"sha256:cd877cb2473d1028025a12a71e6834ef751b7f4e24023b4021c5541c84070256\"",
           "resolver_version": "\"2\"",
           "rustc_cfgs": "\"sha256:956e1dcbff0ede81a69d0ef23db2edbfb34a6cba8cdc0413ba232f34bc1a64f3\"",
           "rustc_release": "\"1.100.1\"",
@@ -1226,7 +1223,6 @@
           "nxrt-comfyui-config 0.1.0-dev.9": "\"crates/nxrt-comfyui-config\"",
           "nxrt-comm 0.1.0-dev.9": "\"crates/nxrt-comm\"",
           "nxrt-cost-model 0.1.0-dev.9": "\"crates/nxrt-cost-model\"",
-          "nxrt-cpuinfo 0.1.0-dev.9": "\"crates/nxrt-cpuinfo\"",
           "nxrt-cuda-memory 0.1.0-dev.9": "\"crates/nxrt-cuda-memory\"",
           "nxrt-cuda-sampling 0.1.0-dev.9": "\"crates/nxrt-cuda-sampling\"",
           "nxrt-cuda-version-guard 0.1.0-dev.9": "\"crates/nxrt-cuda-version-guard\"",

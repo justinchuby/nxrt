@@ -57,6 +57,7 @@ pub mod decode_spmd;
 pub mod dispatch_ledger;
 pub mod dtype;
 mod fan_out;
+pub(crate) mod isa;
 pub mod kernels;
 pub mod optimizer;
 pub mod packed_fp32_fusion;

@@ -894,11 +894,7 @@ impl Split21Q4kBatch {
         let Some(first) = activations.first() else {
             return false;
         };
-        if !first.len().is_multiple_of(256)
-            || !std::arch::is_aarch64_feature_detected!("neon")
-            || !std::arch::is_aarch64_feature_detected!("fp16")
-            || !std::arch::is_aarch64_feature_detected!("dotprod")
-        {
+        if !first.len().is_multiple_of(256) || !crate::isa::neon_fp16_dotprod() {
             return false;
         }
         let subblocks = first.len() / 32;
@@ -1395,10 +1391,7 @@ impl FactoredQ4kBatch {
     /// on non-finite input so callers fall back to exact sequential `Bank::dot`.
     pub(crate) fn prepare(activations: &[&[f32]]) -> Option<Self> {
         let first = activations.first()?;
-        if !first.len().is_multiple_of(256)
-            || !std::arch::is_aarch64_feature_detected!("neon")
-            || !std::arch::is_aarch64_feature_detected!("fp16")
-        {
+        if !first.len().is_multiple_of(256) || !crate::isa::neon_fp16() {
             return None;
         }
         let subblocks = first.len() / 32;

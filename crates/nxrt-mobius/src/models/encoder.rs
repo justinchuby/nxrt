@@ -733,6 +733,7 @@ impl NonCausalEncoder {
 
         // Cache RoPE cos/sin phases by unique (base, scale, rotary_width, factor_key, yarn)
         let mut rotary_cache: BTreeMap<String, (Rotary, Value, Value)> = BTreeMap::new();
+        let mut relative_bias_cache: BTreeMap<(&str, usize, usize), Value> = BTreeMap::new();
 
         for (i, layer) in self.def.layers.iter().enumerate() {
             x = graph.ops().with_scope(format!("encoder/layers/{i}"), |lscope| {
@@ -917,16 +918,18 @@ impl NonCausalEncoder {
                             num_buckets,
                             max_distance,
                         } => {
-                            let table_param = self.param(table)?;
-                            attn_bias = Some(build_t5_relative_bias(
-                                ascope,
-                                &positions_1d,
-                                &positions_1d,
-                                &table_param,
-                                *num_buckets,
-                                *max_distance,
-                                true,
-                            )?);
+                            let key = (table.as_str(), *num_buckets, *max_distance);
+                            let bias = if let Some(bias) = relative_bias_cache.get(&key) {
+                                bias.clone()
+                            } else {
+                                let bias = build_t5_relative_bias(
+                                    ascope, &positions_1d, &positions_1d, &self.param(table)?,
+                                    *num_buckets, *max_distance, true,
+                                )?;
+                                relative_bias_cache.insert(key, bias.clone());
+                                bias
+                            };
+                            attn_bias = Some(bias);
                         }
                     }
 

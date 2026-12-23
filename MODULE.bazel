@@ -44,7 +44,3 @@ use_repo(crate, "crates")
 mlx_sdk = use_repo_rule("//bazel:local.bzl", "mlx_sdk")
 
 mlx_sdk(name = "mlx_sdk")
-
-cmake_tool = use_repo_rule("//bazel:local.bzl", "cmake_tool")
-
-cmake_tool(name = "cmake_tool")

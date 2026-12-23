@@ -1295,12 +1295,7 @@ fn select_half_widen(format: HalfFormat) -> HalfWiden {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         match format {
-            HalfFormat::F16
-                if std::arch::is_x86_feature_detected!("avx2")
-                    && std::arch::is_x86_feature_detected!("f16c") =>
-            {
-                HalfWiden::F16c
-            }
+            HalfFormat::F16 if crate::isa::avx2_f16c() => HalfWiden::F16c,
             HalfFormat::Bf16 if std::arch::is_x86_feature_detected!("avx2") => HalfWiden::Bf16Avx2,
             other => HalfWiden::Scalar(other),
         }

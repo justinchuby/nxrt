@@ -3498,8 +3498,8 @@ pub(super) unsafe fn project_q8_0_f32_neon(
     let blocks = k / Q8_0_QK;
     let row_stride = blocks * Q8_0_BLOCK_BYTES;
     let threads = crate::kernels::decoded_projection::active_projection_pool_width().max(1);
-    let has_fp16 = std::arch::is_aarch64_feature_detected!("fp16");
-    let has_dotprod = has_fp16 && std::arch::is_aarch64_feature_detected!("dotprod");
+    let has_fp16 = crate::isa::neon_fp16();
+    let has_dotprod = crate::isa::neon_fp16_dotprod();
     let chunk_cols = n.div_ceil(threads * 4).next_multiple_of(8).clamp(16, 256);
     let parallel = n.saturating_mul(k) >= 32 * 1024
         && threads > 1

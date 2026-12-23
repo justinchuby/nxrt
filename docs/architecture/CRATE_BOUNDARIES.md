@@ -119,10 +119,6 @@ type identities and packaged source evidence must remain inspectable.
 
 ## Components not wired into the normal product path
 
-- `nxrt-cpuinfo` is a standalone native-library wrapper with no inbound
-  workspace dependency. CPU kernels currently use their own lightweight ISA or
-  topology detection. Keeping the library does not mean it controls dispatch;
-  adding it to the CPU EP would add CMake/bindgen/submodule build requirements.
 - `nxrt-comm` provides a communicator abstraction, in-process oracle and
   ordering/ownership conformance. This is not evidence that distributed model
   execution is integrated.
@@ -196,7 +192,6 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-capi`](../../crates/nxrt-capi/Cargo.toml) | C ABI for the ORT 2.0 runtime: a libonnxruntime.so drop-in surface (skeleton) |
 | [`nxrt-comm`](../../crates/nxrt-comm/Cargo.toml) | Runtime communicator, in-process collective oracle, ordering sequencer, and buffer leases |
 | [`nxrt-cost-model`](../../crates/nxrt-cost-model/Cargo.toml) | Placement cost model for the ORT 2.0 runtime (docs/architecture/ORT2.md §6): machine-specific device/transfer rate profiles that combine with EP-reported kernel structure to estimate cost. Calibrated from hardware probes, serializable for offline planning. |
-| [`nxrt-cpuinfo`](../../crates/nxrt-cpuinfo/Cargo.toml) | CPU hardware detection via pytorch/cpuinfo FFI bindings |
 | [`nxrt-cuda-memory`](../../crates/nxrt-cuda-memory/Cargo.toml) | CUDA device memory for the ORT 2.0 runtime: allocators, virtual memory, and governor accounting, separate from operator implementations |
 | [`nxrt-dlpack`](../../crates/nxrt-dlpack/Cargo.toml) | DLPack v1.0 C-ABI structs and a memory-owning DLManagedTensor exporter |
 | [`nxrt-eager`](../../crates/nxrt-eager/Cargo.toml) | Eager (single-op) execution engine for the ORT 2.0 runtime: dispatch individual ONNX ops to EP kernels without building a graph (docs/execution/EAGER.md) |

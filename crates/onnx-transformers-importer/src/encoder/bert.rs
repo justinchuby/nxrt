@@ -170,6 +170,8 @@ fn definition(
         positions: config.max_position_embeddings,
         context: config.max_position_embeddings,
         token_types: Some(config.type_vocab_size),
+        relative_bias: None,
+        normalization: Default::default(),
         epsilon: config.layer_norm_eps,
         activation,
     };

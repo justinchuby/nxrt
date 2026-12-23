@@ -277,13 +277,13 @@ fn eval_group_m1(
     let dots = {
         #[cfg(target_arch = "x86_64")]
         {
-            if simd::has_avx512_vnni_f16c() {
+            if crate::isa::avx512_vnni_f16c() {
                 // SAFETY: runtime detected avx512f/bw/vl/vnni + avx2 + f16c.
                 unsafe { simd::rows8_dot_vnni(format, group, activation) }
-            } else if simd::has_avx_vnni_f16c() {
+            } else if crate::isa::avx_vnni_f16c() {
                 // SAFETY: runtime detected avx2 + avxvnni + f16c.
                 unsafe { simd::rows8_dot_avx_vnni(format, group, activation) }
-            } else if simd::has_avx2_f16c() {
+            } else if crate::isa::avx2_f16c() {
                 // SAFETY: runtime detected avx2 + f16c.
                 unsafe { simd::rows8_dot_avx2(format, group, activation) }
             } else {
@@ -359,7 +359,7 @@ pub(super) fn try_swiglu_strip_m1_rows8(
         return Ok(false);
     };
     if std::mem::discriminant(&fmt_g) != std::mem::discriminant(&fmt_u)
-        || !simd::has_avx512_vnni_f16c()
+        || !crate::isa::avx512_vnni_f16c()
     {
         return Ok(false);
     }
@@ -479,9 +479,9 @@ pub(super) fn strip_rows8(
     let activation =
         |row: usize| &activations[row * activation_stride..(row + 1) * activation_stride];
     #[cfg(target_arch = "x86_64")]
-    let use_gemm = simd::has_avx512_vnni_f16c();
+    let use_gemm = crate::isa::avx512_vnni_f16c();
     #[cfg(target_arch = "x86_64")]
-    let use_avx_vnni = !use_gemm && simd::has_avx_vnni_f16c();
+    let use_avx_vnni = !use_gemm && crate::isa::avx_vnni_f16c();
 
     #[cfg(target_arch = "x86_64")]
     if rows == 1 && use_gemm {

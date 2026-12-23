@@ -14,17 +14,7 @@ pub(super) const ROWS8: usize = 8;
 
 #[inline]
 pub(super) fn has_rows8_features8() -> bool {
-    has_avx512_vnni_f16c()
-}
-
-#[inline]
-fn has_avx512_vnni_f16c() -> bool {
-    super::rows8_common::has_avx512_vnni_f16c()
-}
-
-#[inline]
-fn has_avx2_f16c() -> bool {
-    super::rows8_common::has_avx2_f16c()
+    crate::isa::avx512_vnni_f16c()
 }
 
 #[inline(always)]
@@ -507,11 +497,11 @@ pub(super) fn features8_dot(
     weights: [&[u8]; FEATURES8],
     activations: &[u8],
 ) -> Result<[f32; FEATURES8]> {
-    if has_avx512_vnni_f16c() {
+    if crate::isa::avx512_vnni_f16c() {
         // SAFETY: runtime detected avx512f/bw/vl/vnni + f16c.
         return unsafe { features8_dot_vnni(format, first_feature, weights, activations) };
     }
-    if has_avx2_f16c() {
+    if crate::isa::avx2_f16c() {
         // SAFETY: runtime detected avx2 + f16c.
         return unsafe { features8_dot_avx2_f16c(format, first_feature, weights, activations) };
     }
@@ -639,10 +629,10 @@ pub(super) fn features4_dot(
     weights: [&[u8]; FEATURES4],
     activations: &[u8],
 ) -> Result<[f32; FEATURES4]> {
-    if has_avx512_vnni_f16c() {
+    if crate::isa::avx512_vnni_f16c() {
         return unsafe { features4_dot_vnni(format, first_feature, weights, activations) };
     }
-    if has_avx2_f16c() {
+    if crate::isa::avx2_f16c() {
         return unsafe { features4_dot_avx2_f16c(format, first_feature, weights, activations) };
     }
     unsafe { features4_dot_avx2(format, first_feature, weights, activations) }
@@ -738,7 +728,7 @@ pub(super) fn rows8_features8_dot(
     weights: [&[u8]; FEATURES8],
     activations: [&[u8]; ROWS8],
 ) -> Result<[[f32; FEATURES8]; ROWS8]> {
-    debug_assert!(has_avx512_vnni_f16c());
+    debug_assert!(crate::isa::avx512_vnni_f16c());
     // SAFETY: caller verified `has_rows8_features8()`.
     unsafe { rows8_features8_dot_vnni(format, first_feature, weights, activations) }
 }
@@ -979,10 +969,10 @@ pub(super) fn rows4_features4_dot(
     weights: [&[u8]; FEATURES4],
     activations: [&[u8]; super::TILE_ROWS],
 ) -> Result<[[f32; FEATURES4]; super::TILE_ROWS]> {
-    if has_avx512_vnni_f16c() {
+    if crate::isa::avx512_vnni_f16c() {
         return unsafe { rows4_features4_dot_vnni(format, first_feature, weights, activations) };
     }
-    if has_avx2_f16c() {
+    if crate::isa::avx2_f16c() {
         return unsafe {
             rows4_features4_dot_avx2_f16c(format, first_feature, weights, activations)
         };

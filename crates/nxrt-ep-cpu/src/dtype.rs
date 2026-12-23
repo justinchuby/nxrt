@@ -636,7 +636,7 @@ pub(crate) mod f16c {
 
     #[inline]
     pub fn available() -> bool {
-        std::arch::is_x86_feature_detected!("f16c") && std::arch::is_x86_feature_detected!("avx2")
+        crate::isa::avx2_f16c()
     }
 
     /// Widen `src.len()` contiguous `f16` bit patterns into `dst` as `f32`,

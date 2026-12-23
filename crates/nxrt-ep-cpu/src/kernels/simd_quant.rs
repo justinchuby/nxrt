@@ -164,13 +164,7 @@ pub(crate) fn quantize_block_i16(src: &[f32], out: &mut [i16]) -> f32 {
 /// AVX512VL (the narrowing byte/word conversions and 128/256-bit stores).
 #[cfg(target_arch = "x86_64")]
 fn have_avx512_quant() -> bool {
-    use std::sync::OnceLock;
-    static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vl")
-    })
+    crate::isa::avx512_bw_vl()
 }
 
 /// Runtime detection of AVX2 for non-AVX-512 x86_64 CPUs, cached.

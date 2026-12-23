@@ -4,8 +4,6 @@ build --experimental_disk_cache_gc_max_size=100G
 build --experimental_disk_cache_gc_max_age=7d
 build --experimental_disk_cache_gc_idle_delay=1m
 test --test_output=errors
-# Consume the cpuinfo submodule as sources for its CMake build.
-common --deleted_packages=crates/nxrt-cpuinfo/vendor/cpuinfo,crates/nxrt-cpuinfo/vendor/cpuinfo/deps/clog
 
 # Native tests and build scripts resolve their data through the runfiles tree.
 common --enable_platform_specific_config
