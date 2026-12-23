@@ -258,9 +258,7 @@ impl SessionPlan {
     pub(crate) fn run_outputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<SessionOutput>> {
         match self {
             Self::Selected(exec) => Ok(exec.run_outputs(inputs)?),
-            Self::Mixed { execution, .. } => execution
-                .run(inputs)
-                .map(|outputs| outputs.into_iter().map(SessionOutput::Tensor).collect()),
+            Self::Mixed { execution, .. } => execution.run_outputs(inputs),
         }
     }
 
