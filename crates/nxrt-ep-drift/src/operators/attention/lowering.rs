@@ -3165,13 +3165,19 @@ pub(super) fn compile_with_pages(
         )
     };
     let mask = if let Some([batches, heads, q, k]) = mask_shape {
-        let tensor = builder.float_input([1, batches * heads, q, k])?;
+        let shape = [1, batches * heads, q, k];
+        let boolean = pages.is_some_and(|p| p.boolean_mask);
+        let tensor = if boolean {
+            builder.word_input(shape)?
+        } else {
+            builder.float_input(shape)?
+        };
         Some(Bias {
             tensor,
             batches,
             heads,
             scalar: scalar != 0,
-            boolean: false,
+            boolean,
         })
     } else {
         None

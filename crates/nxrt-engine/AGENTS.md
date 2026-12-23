@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Stage private appends for a proven KV row region and submit frozen replica views through a caller-placed tensor session. Return publication rights only after synchronous reader completion.
 - Project immutable histories into read-only token-major replicas. Keep physical indices local to the replica and borrow the completed tensors only for synchronous consumers.
 - Adapt one private paged KV fork per lineage to synchronous row dispatches. Validate ragged chunks before dispatch and isolate partial acceptance by version. Retire unpublished children on every failure and keep page identities out of provider kernels. Bind versioned page histories to their original cache and retain its governor grant through the last snapshot.
 - Keep nxrt-ort exclusively in dev-dependencies. Load Native placement through nxrt-runtime-config. In differential fixtures keep the ORT environment alive through the final shared session drop.
