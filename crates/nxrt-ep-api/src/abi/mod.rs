@@ -973,6 +973,11 @@ impl StrictDeviceProbe {
         })
     }
 
+    /// Whether this registration advertises streams for resident Device edges.
+    pub fn supports_device_stream(&self) -> bool {
+        self.runtime.supports_device_stream()
+    }
+
     /// Ask for candidate regions without the normal whole-graph publication
     /// gate. This query-only registration is never passed to Compile.
     pub fn source_candidates(

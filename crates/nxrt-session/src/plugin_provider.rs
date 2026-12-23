@@ -92,6 +92,7 @@ pub(crate) enum DeviceOffers<'a> {
     Cuts {
         whole_decline: EpError,
         offers: Vec<StrictDeviceRegionOffer<'a>>,
+        stream_aware: bool,
     },
 }
 
@@ -576,6 +577,7 @@ impl PluginExecutionProvider {
             return Ok(DeviceOffers::Cuts {
                 whole_decline,
                 offers: Vec::new(),
+                stream_aware: false,
             });
         }
 
@@ -654,6 +656,7 @@ impl PluginExecutionProvider {
             return Ok(DeviceOffers::Cuts {
                 whole_decline,
                 offers: Vec::new(),
+                stream_aware: false,
             });
         }
         let coalesced = partition.coalesce_claims(&claims).ok_or_else(|| {
@@ -682,6 +685,7 @@ impl PluginExecutionProvider {
         Ok(DeviceOffers::Cuts {
             whole_decline,
             offers: result,
+            stream_aware: probe.supports_device_stream(),
         })
     }
 
@@ -950,8 +954,9 @@ impl PluginExecutionProvider {
     }
 
     /// Permit automatic Host/Device region placement for this governed
-    /// strict-static registration. Disabling heterogeneous placement keeps
-    /// only whole-program offers. This pins the exact plugin image to check its
+    /// strict-static registration. Disabling heterogeneous placement still
+    /// admits a complete cover made only of this provider's Device regions.
+    /// This pins the exact plugin image to check its
     /// independent ComputeInfo guarantee. A whole Device graph remains
     /// preferred; an incomplete mixed cover does not authorize all-CPU fallback.
     pub fn with_mixed_device_placement(

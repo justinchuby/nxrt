@@ -208,6 +208,12 @@ impl PluginRuntime {
         }
     }
 
+    pub(super) fn supports_device_stream(&self) -> bool {
+        self.device
+            .as_ref()
+            .is_some_and(|boundary| boundary.stream_aware)
+    }
+
     fn default_memory_device(&self) -> Result<Option<memory_info::MemoryDevice>> {
         if unsafe { (*self.ep).ort_version_supported } < 27 {
             return Ok(None);
@@ -1183,11 +1189,7 @@ impl PluginCompiledKernel {
     /// Whether the factory advertises explicit streams for Device submissions.
     /// Opening a stream can still fail and must never silently change the plan.
     pub fn supports_device_stream(&self) -> bool {
-        self.shared
-            .runtime
-            .device
-            .as_ref()
-            .is_some_and(|boundary| boundary.stream_aware)
+        self.shared.runtime.supports_device_stream()
     }
 
     /// Fix the output disposition of a reusable, stateless Device invocation.
