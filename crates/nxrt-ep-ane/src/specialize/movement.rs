@@ -116,10 +116,11 @@ pub(super) fn slice(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tens
 }
 
 impl Compiler<'_> {
-    pub(super) fn split(&mut self, n: &Node) -> Result<()> {
+    pub(super) fn split(&mut self, n: &Node, packed: bool) -> Result<()> {
         let id = input(n, 0)?;
         let x = self.value(id)?;
-        if x.shape() != dims(self.g, id)? {
+        let logical = dims(self.g, id)?;
+        if !packed && x.shape() != logical {
             return Err("expected an untiled Split input".into());
         }
         let spec = nxrt_ir::split::Split::parse(
@@ -134,10 +135,18 @@ impl Compiler<'_> {
         } else {
             None
         };
-        let (a, sizes) = spec.plan(x.shape(), sizes.as_deref())?;
+        let (a, sizes) = spec.plan(&logical, sizes.as_deref())?;
+        if packed && a >= 2 {
+            return Err("cannot split tiled time axis".into());
+        }
         let parts = self.b.split(&x, &sizes, a)?;
         for (&id, t) in n.outputs().iter().flatten().zip(parts) {
-            if dims(self.g, id)? != t.shape() {
+            let shape = dims(self.g, id)?;
+            if !(if packed {
+                tiled_time(&shape, t.shape())
+            } else {
+                shape == t.shape()
+            }) {
                 return Err(format!("Split shape mismatch at {id:?}").into());
             }
             self.values.insert(id, t);

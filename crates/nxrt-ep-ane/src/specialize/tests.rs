@@ -1630,3 +1630,116 @@ fn half_temporal_filters_stay_constant_and_reject_unsafe_strides() {
         }
     }
 }
+
+#[test]
+fn cropped_bands_match_direct_frame_scatter() {
+    for (frames, kernel, hop) in [
+        (1, 11, 4),
+        (7, 13, 5),
+        (5, 3, 6),
+        (11, 32, 8),
+        (12, 4096, 480),
+    ] {
+        let mut full = vec![0; (frames - 1) * hop + kernel];
+        for i in 0..frames {
+            for j in 0..kernel {
+                full[i * hop + j] += 1 + i * kernel + j;
+            }
+        }
+        for start in [0, 1, hop - 1, hop, kernel / 2] {
+            let rows = (full.len() - start) / hop;
+            if rows == 0 {
+                continue;
+            }
+            let mut actual = vec![0; rows * hop];
+            for band in vision::bands(frames, kernel, hop, start, rows).unwrap() {
+                let [src, col] = band.origin;
+                let [count, width] = band.size;
+                let [top, bottom, left, right] = band.padding;
+                assert_eq!((top + bottom + count, left + right + width), (rows, hop));
+                for i in 0..count {
+                    for j in 0..width {
+                        actual[(i + top) * hop + j + left] += 1 + (src + i) * kernel + col + j;
+                    }
+                }
+            }
+            assert_eq!(actual, full[start..start + rows * hop]);
+        }
+    }
+}
+
+fn cropped_wave() -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let f = DataType::Float32;
+    let x = g.create_value(f, static_shape([1, 2, 16]));
+    g.add_input(x);
+    let coeff: Vec<_> = (0..26).map(|i| ((i % 7) as f32 - 3.) / 8.).collect();
+    let w = weight(&mut g, f, &[2, 1, 13], &coeff);
+    let y = op(
+        &mut g,
+        "ConvTranspose",
+        &[x, w],
+        &[1, 1, 73],
+        &[("strides", Attribute::Ints(vec![4]))],
+    );
+    let [start, end, axis] = [6i64, 70, 2].map(|v| weight(&mut g, DataType::Int64, &[1], &[v]));
+    let crop = op(&mut g, "Slice", &[y, start, end, axis], &[1, 1, 64], &[]);
+    let bias = weight(&mut g, f, &[], &[0.125f32]);
+    let out = op(&mut g, "Add", &[crop, bias], &[1, 1, 64], &[]);
+    g.add_output(out);
+    g
+}
+
+#[test]
+fn time_tiles_require_a_safe_consumer_and_static_crop() {
+    let mut g = cropped_wave();
+    let p = plan(&g).unwrap();
+    assert_eq!(p.outputs[0].shape(), [1, 1, 16, 4]);
+    let crop = g.node(NodeId(2)).inputs()[0].unwrap();
+    let axis = weight(&mut g, DataType::Int64, &[1], &[2i64]);
+    let invalid = op(&mut g, "ReduceSum", &[crop, axis], &[1, 1, 1], &[]);
+    g.set_outputs(vec![invalid]);
+    assert!(plan(&g).is_err());
+    let mut g = cropped_wave();
+    let start = g.node(NodeId(1)).inputs()[1].unwrap();
+    g.add_input(start);
+    assert!(plan(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_overlap_add_preserves_logical_output() {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::DeviceId;
+    let g = cropped_wave();
+    let k = crate::AneExecutionProvider
+        .compile_fp32_with_fp16_compute(&g)
+        .unwrap();
+    let data: Vec<_> = (0..32).map(|i| ((i % 9) as f32 - 4.) / 8.).collect();
+    let mut actual = [0f32; 64];
+    let input = TensorView::new(
+        DevicePtr(data.as_ptr().cast()),
+        DataType::Float32,
+        &[1, 2, 16],
+        &[32, 16, 1],
+        DeviceId::cpu(),
+    );
+    let output = TensorMut::new(
+        DevicePtrMut(actual.as_mut_ptr().cast()),
+        DataType::Float32,
+        &[1, 1, 64],
+        &[64, 64, 1],
+        DeviceId::cpu(),
+    );
+    k.execute(&[input], &mut [output]).unwrap();
+    let mut expected = [0.125f32; 73];
+    for c in 0..2 {
+        for i in 0..16 {
+            for j in 0..13 {
+                expected[i * 4 + j] += data[c * 16 + i] * (((c * 13 + j) % 7) as f32 - 3.) / 8.;
+            }
+        }
+    }
+    assert_eq!(actual, expected[6..70]);
+}
