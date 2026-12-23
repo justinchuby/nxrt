@@ -3,7 +3,7 @@ use crate::{
     encoder::{
         EncoderTask, PreparedEncoder, albert, bert, bert_generation, clip_text, convbert, deberta,
         distilbert, electra, fnet, layoutlm, longformer, modernbert, mpnet, roberta, roformer,
-        squeezebert, xlm,
+        siglip_text, squeezebert, xlm,
     },
     falcon, gpt, gpt_neo, gpt_neox, mpt, openai_gpt, opt, qwen3_5,
     resolver::{PreparedComponentDecoder, PreparedDecoder},
@@ -172,6 +172,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("roformer").with_encoder(roformer::prepare, true),
     segformer::REGISTRATION,
     siglip_classifier::REGISTRATION,
+    siglip_text::REGISTRATION,
     squeezebert::REGISTRATION,
     swin::REGISTRATION,
     FamilyRegistration::new("t5").with_encoder_decoder(t5::prepare),

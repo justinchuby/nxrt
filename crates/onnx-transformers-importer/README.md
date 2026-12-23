@@ -491,6 +491,7 @@ substituting a text or image-classifier graph:
 | Wav2Vec2 | `import_wav2vec2_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
 | HuBERT | `import_hubert_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
 | CLIP text | `import_clip_text_checkpoint` | Text IDs and causal key visibility mask |
+| SigLIP text | `import_siglip_text_checkpoint` | Text IDs and bidirectional key visibility mask |
 | Data2Vec Audio | `import_data2vec_audio_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
 | WavLM | `import_wavlm_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
 | Qwen2-VL visual tower | `import_qwen2_vl_tower_checkpoint` | Packed patches and the matching temporal/spatial grid |
@@ -504,6 +505,14 @@ the text tower from a paired `CLIPModel`. Supply a binary mask (ones when
 unpadded). Pooling selects the highest token ID for legacy `eos_token_id=2`
 and the first EOS otherwise. Projected checkpoints return raw `text_embeds`,
 not normalized retrieval embeddings or joint image-text scores.
+
+SigLIP text supports explicitly declared Float32 `SiglipTextModel` and text
+extraction from paired `SiglipModel` checkpoints. Supply Int64 `input_ids`
+and binary `attention_mask` (`[batch, sequence]`, ones when unpadded).
+The graph returns `last_hidden_state` after final LayerNorm and
+`pooler_output` after the learned biased projection. Pooling reads the final
+physical position, even when it is padding; it does not search for EOS or
+L2-normalize the embedding.
 
 `import_waveform_ctc_checkpoint` accepts adapter-free Float32 Wav2Vec2, HuBERT,
 Data2Vec Audio, and WavLM CTC checkpoints. It returns raw

@@ -4,6 +4,7 @@ pub(crate) mod bert;
 pub(crate) mod bert_generation;
 mod classification;
 pub(crate) mod clip_text;
+mod contrastive_text;
 pub(crate) mod convbert;
 pub(crate) mod deberta;
 pub(crate) mod distilbert;
@@ -16,6 +17,7 @@ pub(crate) mod modernbert;
 pub(crate) mod mpnet;
 pub(crate) mod roberta;
 pub(crate) mod roformer;
+pub(crate) mod siglip_text;
 pub(crate) mod squeezebert;
 pub(crate) mod xlm;
 

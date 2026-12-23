@@ -73,6 +73,16 @@ pub(super) fn fixture(projected: bool) -> Weights {
 }
 
 pub(super) fn reference(w: &Weights, ids: &[i64], keep: &[i64]) -> Vec<Vec<f32>> {
+    reference_with_attention(w, ids, keep, true, |x| x / (1. + (-1.702 * x).exp()))
+}
+
+pub(super) fn reference_with_attention(
+    w: &Weights,
+    ids: &[i64],
+    keep: &[i64],
+    causal: bool,
+    activation: impl Fn(f32) -> f32,
+) -> Vec<Vec<f32>> {
     let mut rows: Vec<Vec<f32>> = ids
         .iter()
         .enumerate()
@@ -101,7 +111,7 @@ pub(super) fn reference(w: &Weights, ids: &[i64], keep: &[i64]) -> Vec<Vec<f32>>
                 .iter()
                 .enumerate()
                 .map(|(j, key)| {
-                    if j > t || keep[j] == 0 {
+                    if (causal && j > t) || keep[j] == 0 {
                         f32::MIN
                     } else {
                         (d..d + width).map(|i| q[t][i] * key[i]).sum::<f32>()
@@ -121,7 +131,7 @@ pub(super) fn reference(w: &Weights, ids: &[i64], keep: &[i64]) -> Vec<Vec<f32>>
         let normed = norm(w, "encoder.layers.0.layer_norm2", row, EPS);
         let inner: Vec<_> = linear(w, "encoder.layers.0.mlp.fc1", &normed)
             .into_iter()
-            .map(|x| x / (1. + (-1.702 * x).exp()))
+            .map(&activation)
             .collect();
         let output = linear(w, "encoder.layers.0.mlp.fc2", &inner);
         row.iter_mut().zip(output).for_each(|(a, b)| *a += b);

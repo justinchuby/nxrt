@@ -172,6 +172,29 @@ impl AbsoluteSequence {
         graph.finish()
     }
 
+    /// Encode bidirectionally and project the final physical sequence row,
+    /// including when that row is masked as an attention key.
+    pub fn build_last_token_text(
+        &self,
+        encoder: &EncoderStack,
+        projection: &LinearWeights,
+        limits: Limits,
+    ) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        graph.set_name("absolute_last_token_text");
+        let (_, hidden) = self.encode_tokens(&mut graph, encoder, false)?;
+        let mut op = graph.ops();
+        let last = op.onnx(
+            "Gather",
+            &[(&hidden).into(), Input::I64(-1)],
+            &[("axis", Attribute::Int(1))],
+        )?;
+        let pooled = self.linear(projection)?.forward(&mut op, last)?;
+        graph.output("last_hidden_state", &hidden)?;
+        graph.output("pooler_output", &pooled)?;
+        graph.finish()
+    }
+
     /// Build a causal token-feature graph with a pooled row and optional
     /// projection. This is a stateless readout: no decoding feedback ports.
     pub fn build_pooled_text(

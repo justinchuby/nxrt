@@ -73,6 +73,8 @@ mod segformer;
 mod sequence_classification;
 #[path = "support/siglip_classifier_native.rs"]
 mod siglip_classifier;
+#[path = "support/siglip_text_native.rs"]
+mod siglip_text;
 #[path = "support/squeezebert_native.rs"]
 mod squeezebert;
 #[path = "support/swin_native.rs"]

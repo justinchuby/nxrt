@@ -96,8 +96,8 @@ pub fn import_clip_checkpoint(
         image_size: vision.image_size(),
         max_sequence_length: options
             .context_limit
-            .map_or(text.positions, |limit| limit.get().min(text.positions)),
-        vocab_size: text.vocab,
+            .map_or(text.positions(), |limit| limit.get().min(text.positions())),
+        vocab_size: text.vocab(),
         projected_width,
     })
 }
