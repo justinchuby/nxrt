@@ -13,6 +13,8 @@ mod convnext;
 mod dinov2;
 #[path = "support/masked_lm_native.rs"]
 mod masked_lm;
+#[path = "support/mobilenet_native.rs"]
+mod mobilenet;
 #[path = "support/modernbert_native.rs"]
 mod modernbert;
 #[path = "support/mpnet_native.rs"]

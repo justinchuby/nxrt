@@ -4,6 +4,7 @@ pub mod audio_mmproj;
 pub mod causal_audio;
 mod causal_stack;
 pub mod clip;
+pub mod conv_norm;
 pub mod convnext;
 pub mod decision;
 pub mod dense;
@@ -15,6 +16,7 @@ pub mod embedding;
 pub mod encoder;
 mod fixed_attention;
 pub mod hybrid;
+pub mod mobilenet;
 pub mod resnet;
 
 pub mod decoder;

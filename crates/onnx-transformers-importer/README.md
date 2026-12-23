@@ -245,6 +245,12 @@ It preserves the original convolutions and inference BatchNorm statistics
 for basic and bottleneck stages, then globally averages the final feature
 map before returning raw classifier logits.
 
+`MobileNetV2ForImageClassification` uses the checkpoint's inverted residual
+blocks with ReLU6 and inference BatchNorm. Its TensorFlow padding mode uses
+standard ONNX `SAME_UPPER` for symbolic image sizes. `MobileNetV2Model` and
+classifier backbones can also return the unpooled NCHW feature map. The
+initial profile supports `output_stride=32` with no dilated stage overrides.
+
 `ConvNextForImageClassification` and `ConvNextV2ForImageClassification`
 also admit symbolic image height and width. They retain the original
 depthwise and pointwise weights, with LayerScale for V1 or Global Response

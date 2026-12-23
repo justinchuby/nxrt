@@ -1,20 +1,12 @@
 //! Source-neutral residual image classification over original convolution and BatchNorm tensors.
+use super::conv_norm::{ConvBatchNorm, pooled_classifier};
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
+    builder::{GraphBuilder, Limits},
     component::{LinearWeights, TensorBinding},
-    nn::{Linear, read_parameter},
 };
 use nxrt_ir::{Attribute, DataType, Graph};
 use std::collections::BTreeMap;
-
-pub struct ConvBatchNorm {
-    pub weight: String,
-    /// Scale, offset, running mean, running variance in ONNX argument order.
-    pub norm: [String; 4],
-    pub stride: usize,
-    pub relu: bool,
-}
 
 pub struct ResidualBlock {
     pub main: Vec<ConvBatchNorm>,
@@ -35,84 +27,6 @@ fn invalid(message: impl std::fmt::Display) -> MobiusError {
 }
 
 impl ResNet {
-    fn parameter(&self, name: &str) -> Result<Parameter> {
-        self.tensors
-            .get(name)
-            .cloned()
-            .map(Parameter::new)
-            .ok_or_else(|| invalid(format!("missing original parameter {name:?}")))
-    }
-
-    fn conv(
-        &self,
-        op: &mut OpBuilder<'_>,
-        input: &Value,
-        channels: usize,
-        stage: &ConvBatchNorm,
-    ) -> Result<(Value, usize)> {
-        let w = self.parameter(&stage.weight)?;
-        let [output, input_width, kh, kw] = w.binding().logical_shape.as_slice() else {
-            return Err(invalid(format!(
-                "{:?} must have original [out,in,k_h,k_w] geometry",
-                stage.weight
-            )));
-        };
-        if *output == 0 || *input_width != channels || kh.is_multiple_of(2) || kh != kw {
-            return Err(invalid(format!(
-                "{:?} must map {channels} channels using an odd square kernel; restore the original convolution",
-                stage.weight
-            )));
-        }
-        let out = *output;
-        let stride = i64::try_from(stage.stride)
-            .ok()
-            .filter(|&n| n > 0)
-            .ok_or_else(|| {
-                invalid(format!(
-                    "{:?} requires a positive Int64 stride",
-                    stage.weight
-                ))
-            })?;
-        let pad = i64::try_from(kh / 2).map_err(|_| {
-            invalid(format!(
-                "{:?} convolution padding exceeds ONNX Int64",
-                stage.weight
-            ))
-        })?;
-        let weight = read_parameter(op, &w, DataType::Float32)?;
-        let conv = op.onnx(
-            "Conv",
-            &[input.into(), (&weight).into()],
-            &[
-                ("strides", Attribute::Ints(vec![stride; 2])),
-                ("pads", Attribute::Ints(vec![pad; 4])),
-            ],
-        )?;
-        let mut norm = Vec::with_capacity(4);
-        for name in &stage.norm {
-            let p = self.parameter(name)?;
-            if p.binding().logical_shape != [out] {
-                return Err(invalid(format!(
-                    "BatchNorm parameter {name:?} must have shape [{out}]; restore the original channel statistics"
-                )));
-            }
-            norm.push(read_parameter(op, &p, DataType::Float32)?);
-        }
-        let mut args = vec![Input::Value(&conv)];
-        args.extend(norm.iter().map(Input::Value));
-        let normalized = op.onnx(
-            "BatchNormalization",
-            &args,
-            &[("epsilon", Attribute::Float(self.epsilon))],
-        )?;
-        let output = if stage.relu {
-            op.unary("Relu", &normalized)?
-        } else {
-            normalized
-        };
-        Ok((output, out))
-    }
-
     pub fn build(&self, limits: Limits) -> Result<(Graph, usize)> {
         if self.channels == 0
             || self.blocks.is_empty()
@@ -132,7 +46,7 @@ impl ResNet {
             vec![1usize.into(), self.channels.into(), height, width],
         )?;
         let (output, width) = graph.ops().with_scope("resnet", |op| {
-            let (stem, mut channels) = self.conv(op, &pixels, self.channels, &self.stem)?;
+            let (stem, mut channels) = self.stem.forward(op, &self.tensors, &pixels, self.channels, self.epsilon)?;
             let mut hidden = op.onnx(
                 "MaxPool",
                 &[(&stem).into()],
@@ -153,11 +67,11 @@ impl ResNet {
                     for conv in &block.main {
                         strides = strides.checked_mul(conv.stride)
                             .ok_or_else(|| invalid(format!("residual block {index} stride product overflows")))?;
-                        (main, out) = self.conv(op, &main, out, conv)?;
+                        (main, out) = conv.forward(op, &self.tensors, &main, out, self.epsilon)?;
                     }
                     let (shortcut, shortcut_channels, shortcut_stride) = match &block.shortcut {
                         Some(projection) => {
-                            let (value, width) = self.conv(op, &hidden, channels, projection)?;
+                            let (value, width) = projection.forward(op, &self.tensors, &hidden, channels, self.epsilon)?;
                             (value, width, projection.stride)
                         }
                         None => (hidden.clone(), channels, 1),
@@ -172,17 +86,7 @@ impl ResNet {
             let Some(classifier) = &self.classifier else {
                 return Ok((hidden, channels));
             };
-            let pooled = op.unary("GlobalAveragePool", &hidden)?;
-            let flat = op.reshape_to(&pooled, &[0, -1])?;
-            let classifier = Linear::new(
-                self.parameter(&classifier.weight)?,
-                classifier.bias.as_ref().map(|name| self.parameter(name)).transpose()?,
-                DataType::Float32,
-            )?;
-            if classifier.input_width() != channels || classifier.output_width() == 0 {
-                return Err(invalid(format!("classifier must consume {channels} pooled channels and produce a positive label count")));
-            }
-            Ok((classifier.forward(op, flat)?, classifier.output_width()))
+            pooled_classifier(op, &self.tensors, &hidden, channels, classifier)
         })?;
         graph.output(
             if self.classifier.is_some() {

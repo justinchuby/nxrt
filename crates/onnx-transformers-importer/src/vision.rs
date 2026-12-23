@@ -1,5 +1,6 @@
 pub(crate) mod convnext;
 pub(crate) mod dinov2;
+pub(crate) mod mobilenet;
 pub(crate) mod resnet;
 pub(crate) mod vit;
 
@@ -12,7 +13,9 @@ use nxrt_loader::{AdmittedSafeTensors, WeightStore, bind_graph_keyed_weights};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::{
     clip::{self, ClipDefinition, ClipModel, NormKind, NormWeights, VisionTask},
+    conv_norm::{ConvActivation, ConvBatchNorm, ConvPadding},
     convnext::ConvNext,
+    mobilenet::MobileNet,
     resnet::ResNet,
 };
 use serde::Deserialize;
@@ -22,6 +25,7 @@ pub(crate) enum VisionDefinition {
     Transformer(Box<ClipDefinition>),
     Residual(Box<ResNet>),
     ConvNext(Box<ConvNext>),
+    MobileNet(Box<MobileNet>),
 }
 
 pub(crate) type PreparedVision = Box<dyn FnOnce(&AdmittedSafeTensors) -> Result<VisionDefinition>>;
@@ -107,6 +111,37 @@ pub(super) fn layer_norm(
         scale: roles.take(&format!("{stem}.weight"), &[width])?,
         bias: Some(roles.take(&format!("{stem}.bias"), &[width])?),
         kind: NormKind::LayerNorm,
+    })
+}
+
+pub(super) fn normalized_conv(
+    roles: &mut crate::Roles<'_>,
+    stem: &str,
+    dims: [usize; 4],
+    stride: usize,
+    groups: usize,
+    padding: ConvPadding,
+    activation: ConvActivation,
+) -> Result<ConvBatchNorm> {
+    let weight = roles.take(&format!("{stem}.convolution.weight"), &dims)?;
+    let counter = format!("{stem}.normalization.num_batches_tracked");
+    if let Some(tensor) = roles.source.remove(counter.as_str()) {
+        ensure!(
+            tensor.dtype == nxrt_ir::DataType::Int64 && tensor.shape.is_empty(),
+            "training counter {counter:?} must have original scalar Int64 storage; restore the checkpoint buffer"
+        );
+    }
+    let mut norm = Vec::with_capacity(4);
+    for role in ["weight", "bias", "running_mean", "running_var"] {
+        norm.push(roles.take(&format!("{stem}.normalization.{role}"), &[dims[0]])?);
+    }
+    Ok(ConvBatchNorm {
+        weight,
+        norm: norm.try_into().expect("four declared BatchNorm roles"),
+        stride,
+        groups,
+        padding,
+        activation,
     })
 }
 
@@ -232,6 +267,17 @@ fn import_vision(
             )
         }
         VisionDefinition::ConvNext(definition) => {
+            let (graph, width) = definition.build(options.graph_limits)?;
+            (
+                VisionGeometry {
+                    pixel_dimensions: None,
+                    tokens: None,
+                    projected_width: width,
+                },
+                graph,
+            )
+        }
+        VisionDefinition::MobileNet(definition) => {
             let (graph, width) = definition.build(options.graph_limits)?;
             (
                 VisionGeometry {

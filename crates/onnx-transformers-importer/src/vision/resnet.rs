@@ -1,9 +1,12 @@
-use super::{PreparedVision, VisionDefinition, VisionKind, label_rows};
+use super::{PreparedVision, VisionDefinition, VisionKind, label_rows, normalized_conv};
 use crate::{Roles, config::declared_dtype};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
 use nxrt_loader::AdmittedSafeTensors;
-use nxrt_mobius::models::resnet::{ConvBatchNorm, ResNet, ResidualBlock};
+use nxrt_mobius::models::{
+    conv_norm::{ConvActivation, ConvBatchNorm, ConvPadding},
+    resnet::{ResNet, ResidualBlock},
+};
 use serde::{Deserialize, de::IgnoredAny};
 use std::collections::BTreeMap;
 
@@ -120,28 +123,19 @@ fn conv(
     stride: usize,
     relu: bool,
 ) -> Result<ConvBatchNorm> {
-    let weight = roles.take(
-        &format!("{stem}.convolution.weight"),
-        &[output, input, kernel, kernel],
-    )?;
-    let batches = format!("{stem}.normalization.num_batches_tracked");
-    if let Some(tensor) = roles.source.remove(batches.as_str()) {
-        ensure!(
-            tensor.dtype == DataType::Int64 && tensor.shape.is_empty(),
-            "ResNet training counter {batches:?} must be the original Int64 scalar; restore the checkpoint buffer"
-        );
-    }
-    let mut norm = Vec::with_capacity(4);
-    for role in ["weight", "bias", "running_mean", "running_var"] {
-        norm.push(roles.take(&format!("{stem}.normalization.{role}"), &[output])?);
-    }
-    let norm = norm.try_into().expect("four declared BatchNorm roles");
-    Ok(ConvBatchNorm {
-        weight,
-        norm,
+    normalized_conv(
+        roles,
+        stem,
+        [output, input, kernel, kernel],
         stride,
-        relu,
-    })
+        1,
+        ConvPadding::Symmetric,
+        if relu {
+            ConvActivation::Relu
+        } else {
+            ConvActivation::None
+        },
+    )
 }
 
 fn definition(
