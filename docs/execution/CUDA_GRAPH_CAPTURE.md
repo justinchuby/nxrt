@@ -79,6 +79,30 @@ with a width ceiling of 2. The V1 role query does not certify that caller
 ceiling; even an over-reserved caller is refused at Q>2 before GPU graph work
 or publication. This does not enable a production prefill-to-decode route.
 
+### Fixed replay storage
+
+`prepare_fixed_pair_replay` takes a `FixedReplayStorage` choice. The profiles
+above use `Separate` for the two-bank control. With `Append`, Native also
+requires `nxrt_query_device_append_v1` for the exact ordered pairs, position
+input and axis 2. Missing approval fails preparation before allocating buffers.
+The provider accepts only complete pair identity or disjoint physical ranges.
+It checks every position before writing either cache.
+
+One private bank holds K, V and Y across widths. Each step writes only the new
+rows of K and V. The prefix becomes visible after successful completion and Y
+readback. A fenced failure leaves the prefix unchanged. Retrying may use a
+shorter width because no reader observes the inactive suffix. Ambiguous
+completion quarantines the bank. `truncate_fixed_prefix` can discard a
+suffix or reset to zero without moving buffers. It cannot restore discarded
+rows or recover a quarantined stream.
+
+Use `configured_cuda_fixed_pair_appends_across_widths` in the command below
+to compare against `configured_cuda_fixed_pair_replays_flash_width_transition`.
+The append fixture first tests partial acceptance and reset, then runs the
+same width sequence. Check stable K/V addresses and one graph per width.
+This choice is limited to the explicit retained route. It does not enable
+decoder-wide in-place updates.
+
 To reproduce on Linux with CUDA 13 and an idle NVIDIA GPU, build the trusted
 cdylib and the fixture separately. The `gpu-tests` feature enables the fixture's
 physical K/V and live-length audit. Select the idle device before running, put

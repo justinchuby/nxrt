@@ -2671,6 +2671,7 @@ mod tests {
             static FIXED_UPLOAD: RefCell<Option<(usize, usize, Vec<u8>)>> =
                 const { RefCell::new(None) };
             static FIXED_POISON: Cell<bool> = const { Cell::new(false) };
+            static APPEND_AUDIT: RefCell<Option<[[u16; 6]; 2]>> = const { RefCell::new(None) };
         }
         unsafe extern "C" fn compute_replay(
             info: *mut ort::OrtNodeComputeInfo,
@@ -2917,11 +2918,25 @@ mod tests {
                         Ok(dst) => dst.cast::<u16>(),
                         Err(status) => return status,
                     };
-                    if data.contains(&dst.cast::<c_void>().cast_const()) {
-                        return status_error("fixed successor aliases a recorder input");
+                    let append = APPEND_AUDIT.with_borrow(Option::is_some);
+                    if append {
+                        if data[side] != dst.cast::<c_void>().cast_const() {
+                            return status_error("append writer lost the original cache");
+                        }
+                    } else {
+                        if data.contains(&dst.cast::<c_void>().cast_const()) {
+                            return status_error("fixed successor aliases a recorder input");
+                        }
+                        ptr::copy_nonoverlapping(data[side].cast::<u16>(), dst, start);
                     }
-                    ptr::copy_nonoverlapping(data[side].cast::<u16>(), dst, start);
                     ptr::copy_nonoverlapping(data[side + 2].cast::<u16>(), dst.add(start), query);
+                    if append {
+                        // The test allocator filled all six cells with sentinels.
+                        APPEND_AUDIT.with_borrow_mut(|audit| {
+                            audit.as_mut().unwrap()[side]
+                                .copy_from_slice(std::slice::from_raw_parts(dst, 6))
+                        });
+                    }
                     sum += std::slice::from_raw_parts(dst, end)
                         .iter()
                         .copied()
@@ -4588,12 +4603,13 @@ mod tests {
         .unwrap();
         assert!(
             invocation
-                .prepare_fixed_pair_replay(&ceilings, &pairs)
+                .prepare_fixed_pair_replay(&ceilings, &pairs, FixedReplayStorage::Separate)
                 .err()
                 .unwrap()
                 .to_string()
                 .contains("does not authorize fixed-pair replay")
         );
+        use crate::device_recording::FixedReplayStorage;
         let route = replay::FixedPairRoute {
             key_update: 2,
             value_update: 3,
@@ -4652,8 +4668,15 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let allocated = DEVICE_ALLOCS.load(std::sync::atomic::Ordering::Relaxed);
-        let mut full =
-            replay::prepare_fixed_authorized(&compiled, &[2], &ceilings, &pairs, route).unwrap();
+        let mut full = replay::prepare_fixed_authorized(
+            &compiled,
+            &[2],
+            &ceilings,
+            &pairs,
+            route,
+            FixedReplayStorage::Separate,
+        )
+        .unwrap();
         assert_eq!(
             output(step(&mut full, &[0, 1], &[1, 2], &[10, 20], 0.).unwrap()),
             [34, 33]
@@ -4697,10 +4720,108 @@ mod tests {
         );
         drop(full);
 
+        // A failed write to the private suffix must never advance the cursor.
+        // Recover with a shorter append, then truncate and reset without
+        // migrating the banks or revealing stale rows from the previous use.
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let allocated = DEVICE_ALLOCS.load(Relaxed);
+            let freed = DEVICE_FREES.load(Relaxed);
+            const P: u16 = 0x7e00;
+            FIXED_POISON.set(true);
+            APPEND_AUDIT.replace(Some([[P; 6]; 2]));
+            let mut append = replay::prepare_fixed_authorized(
+                &compiled,
+                &[2],
+                &ceilings,
+                &pairs,
+                route,
+                FixedReplayStorage::Append,
+            )
+            .unwrap();
+            FIXED_POISON.set(false);
+            assert_eq!(DEVICE_ALLOCS.load(Relaxed) - allocated, 7);
+            assert!(append.truncate_fixed_prefix(1).is_err());
+            assert_eq!(
+                output(step(&mut append, &[0, 1], &[1, 2], &[10, 20], 0.).unwrap()),
+                [34, 33]
+            );
+            let snapshot = || APPEND_AUDIT.with_borrow(|cells| cells.unwrap());
+            let before = [[1, 2, P, P, P, P], [10, 20, P, P, P, P]];
+            assert_eq!(snapshot(), before);
+            let uploads = UPLOADS.load(Relaxed);
+            for invalid in [[1, 2], [2, 2], [2, 4]] {
+                assert!(step(&mut append, &invalid, &[7, 8], &[70, 80], 0.).is_err());
+            }
+            assert_eq!(UPLOADS.load(Relaxed), uploads);
+            assert_eq!(snapshot(), before);
+            for marker in [-1., -3.] {
+                assert!(step(&mut append, &[2, 3], &[7, 8], &[70, 80], marker).is_err());
+                assert!(append.truncate_fixed_prefix(3).is_err());
+                assert_eq!(snapshot(), [[1, 2, 7, 8, P, P], [10, 20, P, P, P, P]]);
+            }
+            assert_eq!(
+                output(step(&mut append, &[2], &[3], &[30], 0.).unwrap()),
+                [67]
+            );
+            assert_eq!(snapshot(), [[1, 2, 3, 8, P, P], [10, 20, 30, P, P, P]]);
+            append.truncate_fixed_prefix(1).unwrap();
+            assert!(append.truncate_fixed_prefix(2).is_err());
+            assert_eq!(
+                output(step(&mut append, &[1, 2], &[4, 5], &[40, 50], 0.).unwrap()),
+                [111, 110]
+            );
+            append.truncate_fixed_prefix(0).unwrap();
+            assert_eq!(
+                output(step(&mut append, &[0], &[6], &[60], 0.).unwrap()),
+                [67]
+            );
+            assert_eq!(snapshot(), [[6, 4, 5, 8, P, P], [60, 40, 50, P, P, P]]);
+            assert_eq!(DEVICE_ALLOCS.load(Relaxed) - allocated, 7);
+            drop(append);
+            assert_eq!(DEVICE_FREES.load(Relaxed) - freed, 7);
+
+            // A failed fence must pin even a partially written bank. Reset
+            // cannot turn an unconfirmed stream into a fresh session.
+            let mut isolated = shared(Arc::new(runtime(&mut factory, &mut ep, boundary())), 1);
+            let inner = Arc::get_mut(&mut isolated).unwrap();
+            inner.compute = compute_fixed_pair;
+            inner.device_contract = compiled.device_contract.clone();
+            let mut attempt = replay::prepare_fixed_authorized(
+                &isolated,
+                &[2],
+                &ceilings,
+                &pairs,
+                route,
+                FixedReplayStorage::Append,
+            )
+            .unwrap();
+            step(&mut attempt, &[0], &[1], &[10], 0.).unwrap();
+            let released = DEVICE_FREES.load(Relaxed);
+            FAIL_FLUSH.store(true, Relaxed);
+            let error = step(&mut attempt, &[1], &[2], &[20], -1.).unwrap_err();
+            FAIL_FLUSH.store(false, Relaxed);
+            assert!(error.to_string().contains("quarantined"), "{error}");
+            let uploads = UPLOADS.load(Relaxed);
+            assert!(attempt.truncate_fixed_prefix(0).is_err());
+            assert!(step(&mut attempt, &[1], &[2], &[20], 0.).is_err());
+            assert_eq!(UPLOADS.load(Relaxed), uploads);
+            drop(attempt);
+            assert_eq!(DEVICE_FREES.load(Relaxed), released);
+            APPEND_AUDIT.replace(None);
+        }
+
         let allocated = DEVICE_ALLOCS.load(std::sync::atomic::Ordering::Relaxed);
         FIXED_POISON.set(true);
-        let mut replay =
-            replay::prepare_fixed_authorized(&compiled, &[2], &ceilings, &pairs, route).unwrap();
+        let mut replay = replay::prepare_fixed_authorized(
+            &compiled,
+            &[2],
+            &ceilings,
+            &pairs,
+            route,
+            FixedReplayStorage::Separate,
+        )
+        .unwrap();
         FIXED_POISON.set(false);
         assert_eq!(
             DEVICE_ALLOCS.load(std::sync::atomic::Ordering::Relaxed) - allocated,

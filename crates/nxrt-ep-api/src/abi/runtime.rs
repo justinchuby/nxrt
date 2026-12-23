@@ -722,24 +722,23 @@ impl PreparedDeviceInvocation {
         )
     }
 
-    /// Prepare a private two-bank plan for the exact compiled fixed-capacity
-    /// pair and its prefix-bounded reader. The plugin must authorize this
-    /// route explicitly; it never falls back to compact replay. The first
-    /// logical prefix is empty even though both physical K/V banks are full
-    /// capacity. Device bytes beyond the checked prefix are unspecified. Only
-    /// the certified attention result may have Host disposition.
+    /// Prepare a private fixed-capacity pair with a prefix-bounded reader.
+    /// Append requires an additional write-range declaration. Neither mode
+    /// falls back to compact replay. Only the certified attention result may
+    /// leave the plan. The prefix begins empty and the inactive tail is opaque.
     #[doc(hidden)]
     pub fn prepare_fixed_pair_replay(
         &self,
         maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
         state_pairs: &[(usize, usize); 2],
+        storage: crate::device_recording::FixedReplayStorage,
     ) -> Result<super::PreparedDeviceReplay> {
         super::device::prepare_replay(
             &self.kernel.shared,
             &self.host_slots,
             maximum_extents,
             state_pairs,
-            super::device::ReplayMode::FixedStep,
+            super::device::ReplayMode::FixedStep(storage),
         )
     }
 

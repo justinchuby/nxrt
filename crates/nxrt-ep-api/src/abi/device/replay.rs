@@ -1,7 +1,8 @@
 use super::{super::device_submission::ActiveIndexSeal, *};
 use crate::device_recording::{
-    PairedRecurrentRouteV1, REPLAY_INDEX_LIMIT, RecurrentFfnRouteV1, RecurrentReplaceRouteV1,
-    ReplayIndexSeal, ReplayIndexSpec, ReplayScratchSpec, ReplayStatePair, ReplaySubmission,
+    FixedReplayStorage, PairedRecurrentRouteV1, QueryDeviceAppendV1, REPLAY_INDEX_LIMIT,
+    RecurrentFfnRouteV1, RecurrentReplaceRouteV1, ReplayIndexSeal, ReplayIndexSpec,
+    ReplayScratchSpec, ReplayStatePair, ReplaySubmission,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -551,14 +552,15 @@ enum ReplayCursor<'a> {
 #[derive(Clone, Copy)]
 pub(in crate::abi) enum ReplayMode {
     Step,
-    FixedStep,
+    FixedStep(FixedReplayStorage),
     Turn { backing_limit: usize },
 }
 
 impl ReplayMode {
     fn banks(self) -> usize {
         match self {
-            Self::Step | Self::FixedStep => 2,
+            Self::FixedStep(FixedReplayStorage::Append) => 1,
+            Self::Step | Self::FixedStep(FixedReplayStorage::Separate) => 2,
             Self::Turn { .. } => 3,
         }
     }
@@ -1184,7 +1186,7 @@ pub(crate) fn prepare_replay(
     mode: ReplayMode,
 ) -> Result<PreparedDeviceReplay> {
     require_replay_partition(shared)?;
-    if !matches!(mode, ReplayMode::FixedStep) {
+    let ReplayMode::FixedStep(storage) = mode else {
         let route = authorize_compact_route(shared, pairs)?;
         return prepare_authorized(
             shared,
@@ -1195,7 +1197,7 @@ pub(crate) fn prepare_replay(
             &route.indices,
             mode,
         );
-    }
+    };
 
     let unsupported = || {
         kernel_error(
@@ -1224,7 +1226,38 @@ pub(crate) fn prepare_replay(
     if unsafe { query(shared.info, requested.as_ptr(), requested.len(), &mut input) } != 1 {
         return Err(unsupported());
     }
-    prepare_fixed_authorized(shared, host_slots, maximum_extents, pairs, input)
+    if storage == FixedReplayStorage::Append {
+        // A fixed geometry and a prefix-bounded reader alone give no write
+        // authority. Require a second declaration for all carries together.
+        let denied = || {
+            kernel_error(
+                "compiled Device writer did not certify the requested axis-2 append for every carry. Use separate replay storage or a plugin with nxrt_query_device_append_v1",
+            )
+        };
+        // SAFETY: the same pinned provider owns this live compiled plan.
+        let append = unsafe {
+            shared
+                .runtime
+                .lib
+                .library()
+                .get::<QueryDeviceAppendV1>(b"nxrt_query_device_append_v1\0")
+        }
+        .map_err(|_| denied())?;
+        // SAFETY: the exact initialized pair array lives through the query.
+        if unsafe {
+            append(
+                shared.info,
+                requested.as_ptr(),
+                requested.len(),
+                input.positions,
+                2,
+            )
+        } != 1
+        {
+            return Err(denied());
+        }
+    }
+    prepare_fixed_authorized(shared, host_slots, maximum_extents, pairs, input, storage)
 }
 
 struct CompactReplayRoute {
@@ -1322,7 +1355,7 @@ pub(super) fn prepare_authorized(
         specs,
         indices,
     )?;
-    if matches!(mode, ReplayMode::FixedStep) {
+    if matches!(mode, ReplayMode::FixedStep(_)) {
         return Err(kernel_error(
             "fixed-pair replay requires its own authorized layout; use the matching compiled plugin",
         ));
@@ -1391,6 +1424,7 @@ pub(super) fn prepare_fixed_authorized(
     maximum_extents: &HashMap<SymbolId, usize>,
     pairs: &[(usize, usize)],
     inputs: FixedPairRoute,
+    storage: FixedReplayStorage,
 ) -> Result<PreparedDeviceReplay> {
     let layout = ReplayLayout::new_fixed(
         replay_capacity(shared, maximum_extents)?,
@@ -1404,7 +1438,7 @@ pub(super) fn prepare_fixed_authorized(
         layout,
         Vec::new(),
         [None; REPLAY_INDEX_LIMIT],
-        ReplayMode::FixedStep,
+        ReplayMode::FixedStep(storage),
     )
 }
 
@@ -1676,6 +1710,28 @@ fn bind(
 }
 
 impl PreparedDeviceReplay {
+    /// Discard a suffix after a completed fixed replay. Zero resets the
+    /// logical state while retaining all allocations and recorded graphs.
+    /// Stale rows cannot become visible again without a successful overwrite.
+    pub fn truncate_fixed_prefix(&mut self, rows: usize) -> Result<()> {
+        if self.layout.fixed.is_none() {
+            return Err(kernel_error(
+                "only fixed prefix-bounded replay can discard rows. Use the original turn rollback for other state",
+            ));
+        }
+        let owner = self.owner.as_mut().ok_or_else(quarantined_replay)?;
+        let live = owner.last.as_ref().map_or(0, |p| p.live_prefix);
+        if rows > live {
+            return Err(kernel_error(format!(
+                "cannot grow the committed Device prefix from {live} to {rows} by truncation. Append the missing rows first"
+            )));
+        }
+        if let Some(last) = owner.last.as_mut() {
+            last.live_prefix = rows;
+        }
+        Ok(())
+    }
+
     /// Run with concrete logical extents, supplying payloads for non-state
     /// inputs only. Outputs are Host bytes in compiled order; `None` marks
     /// private carried outputs. Prior state survives input rejection.
@@ -1773,11 +1829,21 @@ impl PreparedDeviceReplay {
         let boundary = runtime.device.as_ref().expect("replay Device boundary");
         let mut transaction = available(boundary)?;
         let predecessor = last.map(|last| last.bank);
-        let slot = (0..owner.banks.len())
-            .find(|&slot| Some(slot) != predecessor && Some(slot) != pinned)
-            .ok_or_else(|| kernel_error("retained Device replay has no bank disjoint from its predecessor and committed turn; recreate the plan"))?;
-        // Even empty past inputs need a valid, disjoint Device token.
-        let source = predecessor.unwrap_or_else(|| (slot + 1) % owner.banks.len());
+        let in_place = matches!(self.mode, ReplayMode::FixedStep(FixedReplayStorage::Append));
+        let (slot, source) = if in_place {
+            // The single private bank has no outstanding readers. The
+            // authority above covers only the span verified by seal below.
+            (0, 0)
+        } else {
+            let slot = (0..owner.banks.len())
+                .find(|&slot| Some(slot) != predecessor && Some(slot) != pinned)
+                .ok_or_else(|| kernel_error("retained Device replay has no bank disjoint from its predecessor and committed turn; recreate the plan"))?;
+            // Even empty past inputs need a valid, disjoint Device token.
+            (
+                slot,
+                predecessor.unwrap_or_else(|| (slot + 1) % owner.banks.len()),
+            )
+        };
         let mut live = HashSet::new();
         let mut uploads = Vec::new();
         let mut bound = Vec::with_capacity(partition.inputs.len());
@@ -1821,7 +1887,18 @@ impl PreparedDeviceReplay {
                     true,
                 )
             };
-            bound.push(Some(bind(buffer, spec, writable, &mut live)?));
+            // The paired output below owns the only storage loan. The
+            // input descriptor exposes identity, never a second write loan.
+            let value = if in_place && self.layout.carry[index].is_some() {
+                spec.value(HostOrtValueStorage::Replay {
+                    buffer: buffer.clone(),
+                    len: spec.len,
+                    writable: false,
+                })?
+            } else {
+                bind(buffer, spec, writable, &mut live)?
+            };
+            bound.push(Some(value));
         }
         let outputs = owner.banks[slot]
             .outputs
@@ -1963,8 +2040,8 @@ impl PreparedDeviceReplay {
         })();
         if let Err(failure) = outcome {
             if failure.completed {
-                // Both the predecessor and the pinned turn baseline were
-                // read-only. Retiring this slot cannot change either.
+                // Disjoint successors can be discarded. An in-place writer
+                // touched only provisional rows, overwritten before reuse.
                 bank.state = None;
                 owner.stream = context.stream.take().map(ComputeStream::into_owned);
                 return Err(failure.error);

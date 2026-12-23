@@ -4,6 +4,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use nxrt_ep_api::DeviceGraphExecutable;
 use nxrt_ep_api::abi::PluginPartitionArtifact;
+use nxrt_ep_api::device_recording::FixedReplayStorage;
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{DataType, DeviceType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
 use nxrt_session::{
@@ -456,7 +457,13 @@ fn fixed_pair_transition_source_keeps_one_cursor_across_widths()
 fn configured_cuda_fixed_pair_replays_closed_mixed_attention()
 -> Result<(), Box<dyn std::error::Error>> {
     use fixed_pair_source::{CACHE, ROW};
-    check_configured_fixed_pair_replay("1", CACHE[2], &[ROW[2]; 5], false)
+    check_configured_fixed_pair_replay(
+        FixedReplayStorage::Separate,
+        "1",
+        CACHE[2],
+        &[ROW[2]; 5],
+        false,
+    )
 }
 
 #[test]
@@ -465,6 +472,7 @@ fn configured_cuda_fixed_pair_replays_masked_flash_prefill()
 -> Result<(), Box<dyn std::error::Error>> {
     use fixed_pair_source::{PREFILL_CACHE, PREFILL_ROWS};
     check_configured_fixed_pair_replay(
+        FixedReplayStorage::Separate,
         "1",
         PREFILL_CACHE[2],
         &[PREFILL_ROWS; PREFILL_CACHE[2] / PREFILL_ROWS],
@@ -478,6 +486,7 @@ fn configured_cuda_fixed_pair_replays_singleton_masked_flash()
 -> Result<(), Box<dyn std::error::Error>> {
     use fixed_pair_source::{ROW, SINGLETON_FLASH_CAPACITY};
     check_configured_fixed_pair_replay(
+        FixedReplayStorage::Separate,
         "singleton-flash",
         SINGLETON_FLASH_CAPACITY,
         &[ROW[2]; SINGLETON_FLASH_CAPACITY],
@@ -501,6 +510,7 @@ fn configured_cuda_fixed_pair_row_nonfinite_oracle() -> Result<(), Box<dyn std::
 fn check_fixed_pair_exceptional_values(profile: &str) -> Result<(), Box<dyn std::error::Error>> {
     use fixed_pair_source::{ROW, SINGLETON_FLASH_CAPACITY};
     check_configured_fixed_pair_replay(
+        FixedReplayStorage::Separate,
         profile,
         SINGLETON_FLASH_CAPACITY,
         &[ROW[2]; SINGLETON_FLASH_CAPACITY],
@@ -513,6 +523,19 @@ fn check_fixed_pair_exceptional_values(profile: &str) -> Result<(), Box<dyn std:
 fn configured_cuda_fixed_pair_replays_flash_width_transition()
 -> Result<(), Box<dyn std::error::Error>> {
     check_configured_fixed_pair_replay(
+        FixedReplayStorage::Separate,
+        "transition-flash",
+        fixed_pair_source::TRANSITION_CAPACITY,
+        &[2, 2, 2, 2, 1, 1, 1, 1, 2, 1, 1],
+        false,
+    )
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_fixed_pair_appends_across_widths() -> Result<(), Box<dyn std::error::Error>> {
+    check_configured_fixed_pair_replay(
+        FixedReplayStorage::Append,
         "transition-flash",
         fixed_pair_source::TRANSITION_CAPACITY,
         &[2, 2, 2, 2, 1, 1, 1, 1, 2, 1, 1],
@@ -659,6 +682,7 @@ fn fixed_pair_singleton_nonfinite_scalar_oracle_uses_authored_carries()
 }
 
 fn check_configured_fixed_pair_replay(
+    storage: FixedReplayStorage,
     profile: &str,
     capacity: usize,
     widths: &[usize],
@@ -777,7 +801,7 @@ fn check_configured_fixed_pair_replay(
             .into_iter()
             .collect::<HashMap<_, _>>()
     };
-    let mut replay = invocation.prepare_fixed_pair_replay(&extents(2), &pairs)?;
+    let mut replay = invocation.prepare_fixed_pair_replay(&extents(2), &pairs, storage)?;
     let mut reference = InferenceSession::from_graph(source)?;
     let f16 = fixed_pair_f16;
     let cache = [1, 2, capacity, 2];
@@ -792,8 +816,18 @@ fn check_configured_fixed_pair_replay(
     };
     #[cfg(feature = "gpu-tests")]
     let mut prior_binding = None;
+    // Provisional writes use different values from the final run. Keep
+    // one row, replace its successor, then reset on the same recorded plan.
+    let provisional = storage == FixedReplayStorage::Append;
+    let prefix = if provisional { &[2, 2, 1][..] } else { &[] };
+    let widths = [prefix, widths].concat();
     let mut past = 0;
     for (step, &query_rows) in widths.iter().enumerate() {
+        if provisional && (step == 2 || step == 3) {
+            past = usize::from(step == 2);
+            replay.truncate_fixed_prefix(past)?;
+            assert!(replay.truncate_fixed_prefix(past + 1).is_err());
+        }
         let row = [1, 2, query_rows, 2];
         let live = past + query_rows;
         let positions = (past..live)
@@ -809,7 +843,14 @@ fn check_configured_fixed_pair_replay(
                 .collect::<Vec<_>>()
         };
         let transition_exceptional = transition && query_rows == 1 && live == capacity;
-        let (k, v, query) = if transition_exceptional {
+        let (k, v, query) = if step < prefix.len() {
+            let count = row.iter().product::<usize>();
+            (
+                f16(&vec![1.; count]),
+                f16(&vec![10. + step as f32; count]),
+                vec![0.; count],
+            )
+        } else if transition_exceptional {
             // The final append has a visible NaN V at a score far below the
             // prior keys. It must still be NaN after singleton Flash transition.
             (
@@ -963,15 +1004,18 @@ fn check_configured_fixed_pair_replay(
                 // test lends the complete output array on the issuing thread.
                 assert_eq!(unsafe { binding_audit(&mut ids) }, 1);
                 assert_eq!(ids[4], query_rows as u64);
+                if storage == FixedReplayStorage::Append {
+                    assert_eq!(&ids[5..7], &ids[7..9], "each cache keeps its address");
+                }
                 if let Some(prior) = prior_binding {
                     let [plan, stream, slot, generation, _, pk, pv, nk, nv] = prior;
                     assert_eq!(&ids[..2], &[plan, stream]);
-                    assert_ne!(ids[2], slot);
+                    assert_eq!(ids[2] == slot, storage == FixedReplayStorage::Append);
                     assert_eq!(ids[3], generation + 1);
                     assert_eq!(
                         &ids[5..],
                         &[nk, nv, pk, pv],
-                        "the exact predecessor and successor swap even across widths"
+                        "the next predecessor must be the completed successor across widths"
                     );
                 }
                 prior_binding = Some(ids);
@@ -1001,7 +1045,8 @@ fn check_configured_fixed_pair_replay(
         // V1 certifies operand roles, not a caller's requested capacity. Even
         // with a larger ceiling, metadata admission must reject Q=3 before
         // recording or replaying a graph or exposing output.
-        let mut over_reserved = invocation.prepare_fixed_pair_replay(&extents(3), &pairs)?;
+        let mut over_reserved =
+            invocation.prepare_fixed_pair_replay(&extents(3), &pairs, storage)?;
         let positions = encode_positions(&[0, 1, 2]);
         let updates = [0; 24];
         let q = [0; 48];
@@ -1075,7 +1120,7 @@ fn check_configured_fixed_pair_replay(
         }
         let invocation = artifact.kernel().prepare_device_invocation(&dispositions)?;
         let error = invocation
-            .prepare_fixed_pair_replay(&HashMap::new(), &pairs)
+            .prepare_fixed_pair_replay(&HashMap::new(), &pairs, storage)
             .err()
             .expect("ordinary compilation must not authorize the private fixed pair");
         assert!(
