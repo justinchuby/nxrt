@@ -558,7 +558,15 @@ pub fn plan_with_host_region_discovery(
     weights: &WeightStore,
     limits: &OnnxLoadLimits,
 ) -> Result<HeterogeneousPlan> {
-    let regions = discover_host_region_cover(graph, providers, weights, limits, None, false, None)?;
+    let regions = discover_host_region_cover(
+        graph,
+        providers,
+        weights,
+        limits,
+        None,
+        HostOfferMode::All,
+        None,
+    )?;
     plan_host_cover(graph.clone(), regions, |ep| host_provider(providers, ep))
 }
 
@@ -569,8 +577,15 @@ pub(crate) fn plan_automatic_host_split(
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
 ) -> Result<Option<HeterogeneousPlan>> {
-    let regions =
-        discover_host_region_cover(graph, providers, weights, limits, model_path, true, None)?;
+    let regions = discover_host_region_cover(
+        graph,
+        providers,
+        weights,
+        limits,
+        model_path,
+        HostOfferMode::Automatic,
+        None,
+    )?;
     let primary = providers[0].ep;
     if regions.len() < 2
         || !regions.iter().any(|region| {
@@ -616,7 +631,7 @@ pub(crate) fn plan_ordered_host_cover(
         weights,
         limits,
         model_path,
-        false,
+        HostOfferMode::PreferWhole,
         compile_fallback.map(|_| &prepare as &_),
     )?;
     if let Some(slot) = prepared.into_inner() {
@@ -639,7 +654,7 @@ fn discover_host_region_cover<'a>(
     weights: &WeightStore,
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
-    automatic: bool,
+    mode: HostOfferMode,
     prepare_fallback: Option<&dyn Fn() -> Result<&'a ProviderPlacement>>,
 ) -> Result<Vec<Partition>> {
     validate_source_for_host_regions(graph, providers, limits)?;
@@ -648,7 +663,7 @@ fn discover_host_region_cover<'a>(
     let discovery = HostOfferDiscovery {
         initializers: &resolver,
         model_path,
-        automatic,
+        mode,
     };
     Ok(select_priority_regions(
         graph,
@@ -709,7 +724,7 @@ pub fn plan_with_selected_host_regions(
             Some(HostOfferDiscovery {
                 initializers: &resolver,
                 model_path,
-                automatic: false,
+                mode: HostOfferMode::All,
             }),
             None,
         )?
@@ -2358,10 +2373,17 @@ impl PriorityRegionSelection<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HostOfferMode {
+    All,
+    Automatic,
+    PreferWhole,
+}
+
 struct HostOfferDiscovery<'a> {
     initializers: &'a dyn nxrt_ir::graph_rewrite::InitializerResolver,
     model_path: Option<&'a Path>,
-    automatic: bool,
+    mode: HostOfferMode,
 }
 
 fn select_priority_regions<'a>(
@@ -2409,8 +2431,35 @@ fn select_priority_regions<'a>(
                 discovery.model_path,
                 &retained,
             )?;
-            if discovery.automatic {
-                offers.retain(|offer| compiler.prefers_automatic_host_offer(graph, offer));
+            match discovery.mode {
+                HostOfferMode::All => {}
+                HostOfferMode::Automatic => {
+                    offers.retain(|offer| compiler.prefers_automatic_host_offer(graph, offer));
+                }
+                HostOfferMode::PreferWhole if covered.is_empty() => {
+                    for offer in offers
+                        .iter()
+                        .filter(|offer| offer.node_ids.len() == graph.num_nodes())
+                    {
+                        if !offer_view.closed_source_ports(offer) {
+                            continue;
+                        }
+                        let region = compiled_host_partition(slot, offer.clone(), None);
+                        match validate_host_cover_shapes(graph, std::iter::once(&region)) {
+                            Ok(()) => return Ok(PriorityRegionSelection::Cover(vec![region])),
+                            Err(SessionError::HeterogeneousExecutionUnsupported {
+                                placement_summary,
+                            }) => {
+                                tracing::trace!(%placement_summary, "declining whole Host offer");
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    // Any whole offer still here failed the boundary or
+                    // shape checks and cannot displace otherwise valid cuts.
+                    offers.retain(|offer| offer.node_ids.len() != graph.num_nodes());
+                }
+                HostOfferMode::PreferWhole => {}
             }
             let selected = select_host_offers(
                 &offer_view,

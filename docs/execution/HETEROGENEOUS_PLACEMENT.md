@@ -52,7 +52,9 @@ whole source graph privately before its legacy compatibility path is tried.
 A root decline keeps that candidate's existing coverage check; an accepted
 root that fails compilation is terminal. If no whole-provider probe wins,
 ordered placement can also accept a single closed Host offer covering the
-entire graph without a legacy whole-graph or standalone kernel. With mixed
+entire graph without a legacy whole-graph or standalone kernel. When no
+higher-priority region has been selected, a valid whole offer takes
+precedence over that provider's overlapping partial offers. With mixed
 placement enabled, the cover can also span configured EPs and the CPU
 fallback. Managed-string splits for a CUDA primary still use the existing
 CUDA/host placement path. Control-flow
