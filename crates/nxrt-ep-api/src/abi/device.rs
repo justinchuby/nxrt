@@ -346,7 +346,16 @@ impl RegisteredDevice {
     }
 }
 
+/// Permission granted by the loaded factory's registration. Geometry and
+/// stream availability never grant a caller access to opaque storage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DeviceAccess {
+    StagingOnly,
+    Resident,
+}
+
 pub(super) struct DeviceBoundary {
+    pub(super) access: DeviceAccess,
     pub(super) stream_aware: bool,
     pub(super) info: *const ort::OrtMemoryInfo,
     transaction: Mutex<DeviceTransaction>,
@@ -354,8 +363,13 @@ pub(super) struct DeviceBoundary {
 }
 
 impl DeviceBoundary {
-    pub(super) fn new(info: *const ort::OrtMemoryInfo, stream_aware: bool) -> Self {
+    pub(super) fn new(
+        info: *const ort::OrtMemoryInfo,
+        stream_aware: bool,
+        access: DeviceAccess,
+    ) -> Self {
         Self {
+            access,
             info,
             stream_aware,
             transaction: Mutex::new(DeviceTransaction::Idle),
@@ -822,7 +836,6 @@ impl TensorSpec {
 pub(super) struct Partition {
     inputs: Vec<TensorSpec>,
     outputs: Vec<TensorSpec>,
-    staged_only: bool,
 }
 
 impl Partition {
@@ -832,12 +845,12 @@ impl Partition {
 }
 
 #[derive(Clone)]
-pub(super) enum DeviceContract {
+pub(super) enum DeviceGeometry {
     Static(Partition),
     Explicit(PartitionTemplate),
 }
 
-impl DeviceContract {
+impl DeviceGeometry {
     pub(super) fn for_geometry(
         graph: &Graph,
         geometry: super::PluginDeviceGeometry,
@@ -865,13 +878,10 @@ impl DeviceContract {
         }
     }
 
-    pub(super) fn resident_output_count(&self) -> Result<usize> {
+    pub(super) fn output_count(&self) -> usize {
         match self {
-            Self::Static(partition) => {
-                partition.require_resident()?;
-                Ok(partition.output_count())
-            }
-            Self::Explicit(template) => Ok(template.outputs.len()),
+            Self::Static(partition) => partition.output_count(),
+            Self::Explicit(template) => template.outputs.len(),
         }
     }
 
@@ -902,19 +912,6 @@ pub(super) struct PartitionTemplate {
 }
 
 impl Partition {
-    pub(super) fn staged_only(mut self) -> Self {
-        self.staged_only = true;
-        self
-    }
-
-    pub(super) fn require_resident(&self) -> Result<()> {
-        if self.staged_only {
-            return Err(kernel_error(
-                "staged Device partitions do not expose resident tensors or external bindings; use the strict Device profile",
-            ));
-        }
-        Ok(())
-    }
     pub(super) fn input_count(&self) -> usize {
         self.inputs.len()
     }
@@ -1072,7 +1069,6 @@ impl PartitionTemplate {
         certified_empty_output: Option<usize>,
     ) -> Result<Partition> {
         Ok(Partition {
-            staged_only: false,
             inputs: self
                 .inputs
                 .iter()
@@ -3371,7 +3367,6 @@ mod tests {
                 index: 0,
                 calls: Default::default(),
                 device_label: "fake".into(),
-                dynamic_output_dtypes: None,
                 host_provider: Arc::new(super::super::LegacyOrtEp {
                     _inner: runtime_without_device(&image),
                     name: "unused".into(),
@@ -3381,8 +3376,7 @@ mod tests {
                 scratch_peak: Default::default(),
                 input_bindings: super::super::host::CompiledInputBindings::default(),
                 context_scratch: Mutex::new(Vec::new()),
-                device_contract: Some(DeviceContract::Static(Partition {
-                    staged_only: false,
+                ports: super::super::CompiledPorts::Device(DeviceGeometry::Static(Partition {
                     inputs: vec![TensorSpec {
                         dtype: DataType::Uint32,
                         shape: vec![1],
@@ -3407,7 +3401,7 @@ mod tests {
                 device: None,
             }
         }
-        let boundary = || Some(DeviceBoundary::new(memory, true));
+        let boundary = || Some(DeviceBoundary::new(memory, true, DeviceAccess::Resident));
         let owner = Arc::new(runtime(&mut factory, &mut ep, boundary()));
         let kernel = super::super::PluginCompiledKernel {
             shared: shared(owner.clone(), 0),
@@ -3466,8 +3460,8 @@ mod tests {
             &kernel.shared,
             kernel
                 .shared
-                .device_contract
-                .as_ref()
+                .ports
+                .device()
                 .unwrap()
                 .static_partition()
                 .unwrap(),
@@ -4071,8 +4065,8 @@ mod tests {
             assert_eq!(reclaimed.0.token, token);
 
             let mut different = shared(owner.clone(), 0);
-            let Some(DeviceContract::Static(partition)) =
-                &mut Arc::get_mut(&mut different).unwrap().device_contract
+            let super::super::CompiledPorts::Device(DeviceGeometry::Static(partition)) =
+                &mut Arc::get_mut(&mut different).unwrap().ports
             else {
                 panic!("expected a static mock partition");
             };
@@ -4693,7 +4687,7 @@ mod tests {
             dims,
         };
         let scalar = shape("token".into(), DataType::Int32, vec![1.into()]);
-        let replay_contract = DeviceContract::Explicit(PartitionTemplate {
+        let replay_contract = DeviceGeometry::Explicit(PartitionTemplate {
             inputs: vec![
                 scalar.clone(),
                 shape("past".into(), DataType::Uint8, vec![Dim::Symbolic(past)]),
@@ -4712,7 +4706,7 @@ mod tests {
             let mut compiled = shared(runtime, 1);
             let inner = Arc::get_mut(&mut compiled).unwrap();
             inner.compute = compute_replay;
-            inner.device_contract = Some(replay_contract.clone());
+            inner.ports = super::super::CompiledPorts::Device(replay_contract.clone());
             compiled
         };
         let compiled = make_replay(Arc::new(runtime(&mut factory, &mut ep, boundary())));
@@ -5132,12 +5126,7 @@ mod tests {
                     );
                     let nested_error = submit(
                         &nested,
-                        nested
-                            .device_contract
-                            .as_ref()
-                            .unwrap()
-                            .static_partition()
-                            .unwrap(),
+                        nested.ports.device().unwrap().static_partition().unwrap(),
                         vec![],
                         SubmissionCompletion::Resident,
                         |_| Ok(()),
@@ -5159,12 +5148,7 @@ mod tests {
                 FAIL_FLUSH.store(fail_fence, std::sync::atomic::Ordering::Relaxed);
                 let result = submit(
                     &shared,
-                    shared
-                        .device_contract
-                        .as_ref()
-                        .unwrap()
-                        .static_partition()
-                        .unwrap(),
+                    shared.ports.device().unwrap().static_partition().unwrap(),
                     vec![producer],
                     SubmissionCompletion::Resident,
                     |_| Ok(()),
@@ -5225,25 +5209,26 @@ mod tests {
         let mut compiled = shared(fixed_runtime.clone(), 1);
         let inner = Arc::get_mut(&mut compiled).unwrap();
         inner.compute = compute_fixed_pair;
-        inner.device_contract = Some(DeviceContract::Explicit(PartitionTemplate {
-            inputs: vec![
-                cache("past_k".into()),
-                cache("past_v".into()),
-                rows("update_k".into(), DataType::Float16),
-                rows("update_v".into(), DataType::Float16),
-                rows("query".into(), DataType::Float32),
-                shape(
-                    "positions".into(),
-                    DataType::Int64,
-                    vec![static_dim(1), live_dim],
-                ),
-            ],
-            outputs: vec![
-                cache("present_k".into()),
-                cache("present_v".into()),
-                rows("y".into(), DataType::Float32),
-            ],
-        }));
+        inner.ports =
+            super::super::CompiledPorts::Device(DeviceGeometry::Explicit(PartitionTemplate {
+                inputs: vec![
+                    cache("past_k".into()),
+                    cache("past_v".into()),
+                    rows("update_k".into(), DataType::Float16),
+                    rows("update_v".into(), DataType::Float16),
+                    rows("query".into(), DataType::Float32),
+                    shape(
+                        "positions".into(),
+                        DataType::Int64,
+                        vec![static_dim(1), live_dim],
+                    ),
+                ],
+                outputs: vec![
+                    cache("present_k".into()),
+                    cache("present_v".into()),
+                    rows("y".into(), DataType::Float32),
+                ],
+            }));
         let pairs = [(0, 0), (1, 1)];
         let ceilings = HashMap::from([(query, 2)]);
         let outputs = [
@@ -5488,7 +5473,7 @@ mod tests {
             let mut isolated = shared(Arc::new(runtime(&mut factory, &mut ep, boundary())), 1);
             let inner = Arc::get_mut(&mut isolated).unwrap();
             inner.compute = compute_fixed_pair;
-            inner.device_contract = compiled.device_contract.clone();
+            inner.ports = compiled.ports.clone();
             let mut attempt = replay::prepare_fixed_authorized(
                 &isolated,
                 &[2],
@@ -6043,7 +6028,7 @@ mod tests {
                 release_factory: None,
                 compute_infos: vec![],
                 registered_device: None,
-                device: Some(DeviceBoundary::new(info, false)),
+                device: Some(DeviceBoundary::new(info, false, DeviceAccess::Resident)),
             })
         };
         let owner = runtime();

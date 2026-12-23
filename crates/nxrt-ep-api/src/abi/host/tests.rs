@@ -959,14 +959,13 @@ fn cold_initializer_owners_survive_model_projection_and_all_runtime_release_call
                     index,
                     calls: std::sync::atomic::AtomicU64::new(0),
                     device_label: Arc::from("fixture"),
-                    dynamic_output_dtypes: None,
+                    ports: crate::abi::CompiledPorts::Host,
                     host_provider: provider.clone(),
                     resource_domain: None,
                     bound_resources: None,
                     scratch_peak: Arc::new(AtomicUsize::new(0)),
                     input_bindings: CompiledInputBindings::default(),
                     context_scratch: Mutex::new(Vec::new()),
-                    device_contract: None,
                 })
             })
             .collect();
@@ -2454,8 +2453,8 @@ fn mlx_native_device_add_readback_and_quarantine() {
                 &kernel.shared,
                 kernel
                     .shared
-                    .device_contract
-                    .as_ref()
+                    .ports
+                    .device()
                     .unwrap()
                     .static_partition()
                     .unwrap(),

@@ -92,8 +92,16 @@ impl PluginContract {
         }
     }
 
+    pub(super) fn device_access(&self) -> Option<super::device::DeviceAccess> {
+        use super::device::DeviceAccess;
+        Some(match &self.device.as_ref()?.1 {
+            DeviceIo::Staged => DeviceAccess::StagingOnly,
+            DeviceIo::Resident(_) => DeviceAccess::Resident,
+        })
+    }
+
     pub fn stages_device_io(&self) -> bool {
-        matches!(self.device, Some((_, DeviceIo::Staged)))
+        self.device_access() == Some(super::device::DeviceAccess::StagingOnly)
     }
 
     pub fn uses_symbolic_geometry(&self) -> bool {

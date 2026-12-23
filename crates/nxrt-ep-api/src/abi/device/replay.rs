@@ -742,15 +742,13 @@ pub struct PreparedDeviceReplay {
     mode: ReplayMode,
 }
 
-fn require_replay_partition(shared: &PluginKernelShared) -> Result<()> {
-    if shared.runtime.device.is_none()
-        || !matches!(shared.device_contract, Some(DeviceContract::Explicit(_)))
-    {
-        return Err(kernel_error(
+fn replay_template(shared: &PluginKernelShared) -> Result<&PartitionTemplate> {
+    match shared.resident_geometry()? {
+        DeviceGeometry::Explicit(template) => Ok(template),
+        DeviceGeometry::Static(_) => Err(kernel_error(
             "retained replay requires an exact symbolic strict Device partition",
-        ));
+        )),
     }
-    Ok(())
 }
 
 type QueryRecurrentReplaceV1 =
@@ -763,7 +761,7 @@ pub(in crate::abi) fn prepare_recurrent_replace(
     authored: &[AuthoredRecurrentReplace<'_>; 2],
     backing_limit: usize,
 ) -> Result<PreparedDeviceReplay> {
-    require_replay_partition(shared)?;
+    replay_template(shared)?;
     let unsupported = || {
         kernel_error(
             "this compiled Device image does not authorize the exact replacement-only recurrent route; use an explicitly certified two-writer plan",
@@ -812,12 +810,7 @@ pub(super) fn prepare_recurrent_replace_authorized(
     route: RecurrentReplaceRouteV1,
     backing_limit: usize,
 ) -> Result<PreparedDeviceReplay> {
-    require_replay_partition(shared)?;
-    let Some(DeviceContract::Explicit(template)) = shared.device_contract.as_ref() else {
-        return Err(kernel_error(
-            "retained replay requires an exact symbolic strict Device partition",
-        ));
-    };
+    let template = replay_template(shared)?;
     let CompactReplayLayout {
         layout,
         scratch,
@@ -843,7 +836,7 @@ pub(in crate::abi) fn prepare_paired_recurrent(
     authored: &[AuthoredRecurrentReplace<'_>; 2],
     backing_limit: usize,
 ) -> Result<PreparedDeviceReplay> {
-    require_replay_partition(shared)?;
+    let template = replay_template(shared)?;
     let unsupported = || {
         kernel_error(
             "compiled Device image does not authorize the exact paired recurrent workspace; select the composed recorder",
@@ -863,9 +856,6 @@ pub(in crate::abi) fn prepare_paired_recurrent(
     if unsafe { query(shared.info, &mut route) } != 1 {
         return Err(unsupported());
     }
-    let Some(DeviceContract::Explicit(template)) = shared.device_contract.as_ref() else {
-        return Err(unsupported());
-    };
     let invalid = || {
         kernel_error(
             "invalid paired recurrent boundary: bind public FP32 [1, rows, hidden] activation and result, and exact invariant history/matrix pairs",
@@ -950,7 +940,7 @@ pub(in crate::abi) fn prepare_recurrent_ffn(
     authored: &[AuthoredRecurrentReplace<'_>; 2],
     backing_limit: usize,
 ) -> Result<PreparedDeviceReplay> {
-    require_replay_partition(shared)?;
+    let template = replay_template(shared)?;
     let refused = || {
         kernel_error(
             "compiled Device image does not authorize the exact closed recurrent/FFN replay",
@@ -971,9 +961,6 @@ pub(in crate::abi) fn prepare_recurrent_ffn(
     if unsafe { query(shared.info, &mut route) } != 1 {
         return Err(refused());
     }
-    let Some(DeviceContract::Explicit(template)) = shared.device_contract.as_ref() else {
-        return Err(refused());
-    };
     let [x, _, _] = template.inputs.as_slice() else {
         return Err(refused());
     };
@@ -1177,7 +1164,7 @@ pub(crate) fn prepare_replay(
     mode: ReplayMode,
 ) -> Result<PreparedDeviceReplay> {
     let ReplayMode::FixedStep(storage) = mode else {
-        require_replay_partition(shared)?;
+        replay_template(shared)?;
         let route = authorize_compact_route(shared, pairs)?;
         return prepare_authorized(
             shared,
@@ -1396,16 +1383,7 @@ fn replay_capacity(
     shared: &PluginKernelShared,
     maximum_extents: &HashMap<SymbolId, usize>,
 ) -> Result<Partition> {
-    let Some((_, DeviceContract::Explicit(template))) = shared
-        .runtime
-        .device
-        .as_ref()
-        .zip(shared.device_contract.as_ref())
-    else {
-        return Err(kernel_error(
-            "retained replay requires an exact symbolic strict Device partition",
-        ));
-    };
+    let template = replay_template(shared)?;
     template.resolve(maximum_extents, true)
 }
 
@@ -1417,12 +1395,14 @@ pub(super) fn prepare_fixed_authorized(
     inputs: FixedPairRoute,
     storage: FixedReplayStorage,
 ) -> Result<PreparedDeviceReplay> {
-    let capacity = match (&shared.device_contract, &shared.runtime.device) {
-        (Some(DeviceContract::Static(partition)), Some(_)) if maximum_extents.is_empty() => {
-            partition.require_resident()?;
-            partition.clone()
+    let capacity = match shared.resident_geometry()? {
+        DeviceGeometry::Static(partition) if maximum_extents.is_empty() => partition.clone(),
+        DeviceGeometry::Static(_) => {
+            return Err(kernel_error(
+                "static Device replay does not accept extents; omit the symbol bindings",
+            ));
         }
-        _ => replay_capacity(shared, maximum_extents)?,
+        DeviceGeometry::Explicit(template) => template.resolve(maximum_extents, true)?,
     };
     let layout = ReplayLayout::new_fixed(capacity, pairs, host_slots, inputs)?;
     prepare_layout(
@@ -1526,7 +1506,7 @@ impl PreparedDeviceReplay {
         pairs: &[(usize, usize)],
         backing_limit: usize,
     ) -> Result<bool> {
-        require_replay_partition(shared)?;
+        replay_template(shared)?;
         let route = authorize_compact_route(shared, pairs)?;
         let compact = resolve_compact_layout(
             replay_capacity(shared, maximum_extents)?,
@@ -1800,18 +1780,15 @@ impl PreparedDeviceReplay {
     ) -> Result<(Vec<Option<T::Output>>, ReplayPosition)> {
         let shared = &self.shared;
         let runtime = &shared.runtime;
-        let contract = shared
-            .device_contract
-            .as_ref()
-            .expect("replay Device contract");
+        let contract = shared.ports.device().expect("replay Device contract");
         let partition = if let Some(replace) = &self.layout.replace {
-            let DeviceContract::Explicit(template) = contract else {
+            let DeviceGeometry::Explicit(template) = contract else {
                 unreachable!("replacement admission requires an explicit Device contract");
             };
             template.resolve_boundary(extents, true, replace.empty_output)?
         } else {
             let static_binding =
-                matches!(contract, DeviceContract::Static(_)) && extents.is_empty();
+                matches!(contract, DeviceGeometry::Static(_)) && extents.is_empty();
             contract
                 .invocation_partition((!static_binding).then_some(extents))?
                 .into_owned()
@@ -2441,7 +2418,6 @@ mod tests {
                 positions,
             ],
             outputs: vec![cache.clone(), cache, value],
-            staged_only: false,
         }
     }
 
@@ -2617,7 +2593,6 @@ mod tests {
                 tensor(DataType::Float32, &[1, 1, 16]),
                 tensor(DataType::Float16, &[1, 2, 16, 8]),
             ],
-            staged_only: false,
         };
         let spec = ReplayScratchSpec {
             slot: 0,
@@ -2676,7 +2651,6 @@ mod tests {
                     tensor(DataType::Float32, &[1, 4, 64]),
                     tensor(DataType::Float16, &[1, 1, 5, 64]),
                 ],
-                staged_only: false,
             },
             &[(2, 1)],
             &[0],
@@ -2700,7 +2674,6 @@ mod tests {
                 tensor(DataType::Float32, &[1, s, 64]),
                 layout.capacity.outputs[1].clone(),
             ],
-            staged_only: false,
         };
         assert_eq!(table.resolve(&live(1)).unwrap().resolved.rows, 7);
         let old = query.resolve(&live(4)).unwrap();
