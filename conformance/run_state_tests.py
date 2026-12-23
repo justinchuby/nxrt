@@ -22,6 +22,7 @@ CASES = {
     "kv_expanded": 5,
     "kv_explicit": 5,
     "philox_block": 3,
+    "philox_loop": 5,
     "state_verify": 2,
     "state_select": 29,
     "state_step": 26,
@@ -35,13 +36,16 @@ def generate(output: Path) -> Path:
     output.mkdir(parents=True, exist_ok=True)
     for example in ("state_kv", "state_rng", "state_recovery"):
         destination = output / "rng.onnx" if example == "state_rng" else output
+        models = [destination]
+        if example == "state_rng":
+            models.append(output / "rng_loop.onnx")
         subprocess.run(
-            ["cargo", "run", "--locked", "-p", "nxrt-mobius", "--example", example, "--", destination],
+            ["cargo", "run", "--locked", "-p", "nxrt-mobius", "--example", example, "--", *models],
             cwd=ROOT,
             check=True,
         )
         subprocess.run(
-            [sys.executable, ROOT / "scripts" / f"verify_{example}.py", destination, "--vectors", vectors],
+            [sys.executable, ROOT / "scripts" / f"verify_{example}.py", *models, "--vectors", vectors],
             check=True,
         )
     return vectors

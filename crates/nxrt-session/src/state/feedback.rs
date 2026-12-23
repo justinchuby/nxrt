@@ -241,9 +241,10 @@ impl TensorStateSpec {
         }
         // A hidden advancing generator would escape cancellation. Require
         // complete node-state inventory and explicit tensor feedback.
-        session.visit_initial_node_execution_states(|path, _| {
+        session.visit_initial_node_execution_states(|path, codec| {
             Err(format!(
-                "implicit node state at {path:?} cannot be rolled back, supply explicit state ports"
+                "implicit node state at {path} ({}) cannot be rolled back by tensor feedback. Supply explicit state ports through every enclosing subgraph or use ordinary execution without transactional replay",
+                codec.portable_schema()
             )
             .into())
         })?;
