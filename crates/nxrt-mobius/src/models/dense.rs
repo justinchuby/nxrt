@@ -238,6 +238,8 @@ pub struct LayerAttentionExtensions {
 pub enum EmbeddingNormalization {
     /// Normalize with the model normalization kind and these original weights.
     Weights(NormalizationWeights),
+    /// Normalize the sum of token and learned position embeddings.
+    WeightsAfterPosition(NormalizationWeights),
     /// Weightless RMS normalization with the model epsilon.
     UnitRms,
 }
@@ -1417,8 +1419,28 @@ pub fn resolve_with_model_extensions(
         def.hidden,
         &mut used,
     )?;
-    if let Some(EmbeddingNormalization::Weights(slot)) = &model_extensions.embedding_norm {
-        validate_normalization_slot(&def.tensors, def.normalization, slot, def.hidden, &mut used)?;
+    if let Some(norm) = &model_extensions.embedding_norm {
+        let slot = match norm {
+            EmbeddingNormalization::Weights(slot) => Some(slot),
+            EmbeddingNormalization::WeightsAfterPosition(slot) => {
+                require(
+                    "embedding normalization",
+                    matches!(def.position, PositionEncoding::LearnedAbsolute { .. }),
+                    "normalization after position addition requires a learned absolute position table",
+                )?;
+                Some(slot)
+            }
+            EmbeddingNormalization::UnitRms => None,
+        };
+        if let Some(slot) = slot {
+            validate_normalization_slot(
+                &def.tensors,
+                def.normalization,
+                slot,
+                def.hidden,
+                &mut used,
+            )?;
+        }
     }
     let post_norm_epsilon = model_extensions.post_norm_epsilon.unwrap_or(def.epsilon);
     require(
@@ -3535,7 +3557,7 @@ impl DenseBlock {
 pub struct DenseDecoder {
     logits_gain: f32,
     pub input_embedding: Parameter,
-    embedding_norm: Option<NormalizationModule>,
+    embedding_norm: Option<(EmbeddingNormSite, NormalizationModule)>,
     embedding_projections: Option<(Linear, Linear)>,
     learned_position: Option<nn::LearnedAbsolutePosition>,
     blocks: Vec<DenseBlock>,
@@ -3552,6 +3574,12 @@ pub struct DenseDecoder {
     max_sequence_length: usize,
     source_bindings: Vec<TensorBinding>,
 }
+#[derive(Clone, Copy)]
+enum EmbeddingNormSite {
+    BeforePosition,
+    AfterPosition,
+}
+
 impl DenseDecoder {
     pub fn source_context(&self) -> usize {
         self.max_sequence_length
@@ -3948,10 +3976,16 @@ impl DenseDecoder {
             input_embedding: parameter(&c, &c.weights.embedding)?,
             embedding_norm: match &c.embedding_norm {
                 None => None,
-                Some(EmbeddingNormalization::Weights(norm)) => Some(normalization(&c, norm)?),
-                Some(EmbeddingNormalization::UnitRms) => {
-                    Some(NormalizationModule::WeightlessRms(c.epsilon))
+                Some(EmbeddingNormalization::Weights(norm)) => {
+                    Some((EmbeddingNormSite::BeforePosition, normalization(&c, norm)?))
                 }
+                Some(EmbeddingNormalization::WeightsAfterPosition(norm)) => {
+                    Some((EmbeddingNormSite::AfterPosition, normalization(&c, norm)?))
+                }
+                Some(EmbeddingNormalization::UnitRms) => Some((
+                    EmbeddingNormSite::BeforePosition,
+                    NormalizationModule::WeightlessRms(c.epsilon),
+                )),
             },
             embedding_projections: c
                 .embedding_projections
@@ -4302,7 +4336,7 @@ impl DenseForward<'_> {
         if let Some((project_input, _)) = &decoder.embedding_projections {
             hidden = op.with_scope("project_in", |op| project_input.forward(op, hidden))?;
         }
-        if let Some(emb_norm) = &decoder.embedding_norm {
+        if let Some((EmbeddingNormSite::BeforePosition, emb_norm)) = &decoder.embedding_norm {
             hidden = op.with_scope("embedding_norm", |op| emb_norm.forward(op, hidden))?;
         }
         if let Some(position) = &decoder.learned_position {
@@ -4313,6 +4347,9 @@ impl DenseForward<'_> {
             };
             let positional = position.forward(op, ids)?;
             hidden = op.add(&hidden, &positional)?;
+        }
+        if let Some((EmbeddingNormSite::AfterPosition, emb_norm)) = &decoder.embedding_norm {
+            hidden = op.with_scope("embedding_norm", |op| emb_norm.forward(op, hidden))?;
         }
         let fixed = fixed_capacity
             .map(|n| super::fixed_attention::Positions::new(op, &input.positions, n))
@@ -5316,6 +5353,28 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn normalization_after_position_requires_a_learned_position_table() {
+        let mut def = definition();
+        let scale = tensor(&mut def.tensors, "embedding scale", &[16]);
+        let extensions = DenseModelExtensions {
+            embedding_norm: Some(EmbeddingNormalization::WeightsAfterPosition(
+                NormalizationWeights::Affine { scale, bias: None },
+            )),
+            ..Default::default()
+        };
+        let Err(error) =
+            resolve_with_model_extensions(def, 4, 64, BTreeMap::new(), BTreeMap::new(), extensions)
+        else {
+            panic!("post-position normalization requires an absolute position table");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("requires a learned absolute position table")
+        );
+    }
+
     #[test]
     fn learned_position_policy_preserves_source_table_and_rejects_rotary_prefix() -> Result<()> {
         let mut def = definition();

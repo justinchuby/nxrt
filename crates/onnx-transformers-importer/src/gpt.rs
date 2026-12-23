@@ -1,9 +1,9 @@
 use crate::{
-    config::declared_dtype,
-    gpt_decoder::{
-        GPT_LEARNED_POSITION, GPT_TOKEN_EMBEDDING, GptDecoder, NormPlacement, Position,
-        Projections, omit_legacy_attention_buffers,
+    affine_decoder::{
+        AffineDecoder, GPT_LEARNED_POSITION, GPT_ROLES, GPT_TOKEN_EMBEDDING, HeadBias,
+        NormPlacement, Position, Projections, omit_legacy_attention_buffers,
     },
+    config::declared_dtype,
     resolver::PreparedDecoder,
 };
 use anyhow::{Context, Result, ensure};
@@ -245,7 +245,7 @@ fn prepare(bytes: &[u8], family: Family) -> Result<PreparedDecoder> {
             )
         }
     };
-    let decoder = GptDecoder {
+    let decoder = AffineDecoder {
         family: name,
         hidden: config.n_embd,
         heads: config.n_head,
@@ -257,7 +257,8 @@ fn prepare(bytes: &[u8], family: Family) -> Result<PreparedDecoder> {
         epsilon: config.layer_norm_epsilon,
         activation,
         tied: config.tie_word_embeddings.unwrap_or(family != Family::GptJ),
-        head_bias: family == Family::GptJ,
+        head_bias: (family == Family::GptJ).then_some(HeadBias::Required("lm_head.bias")),
+        roles: GPT_ROLES,
         token_embedding: GPT_TOKEN_EMBEDDING,
         position,
         norm_placement: NormPlacement::PreResidual,

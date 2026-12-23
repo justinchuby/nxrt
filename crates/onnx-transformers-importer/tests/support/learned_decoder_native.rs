@@ -155,9 +155,16 @@ pub(super) fn reference_with_activation(
         positions,
         tied,
         scale,
-        (windows, kv_heads, false),
+        (windows, kv_heads, NormLayout::PreResidual),
         activate,
     )
+}
+
+#[derive(Clone, Copy)]
+enum NormLayout {
+    PreResidual,
+    PostResidual,
+    EmbeddingAndPostResidualNorms,
 }
 
 fn reference_with_layout(
@@ -166,20 +173,26 @@ fn reference_with_layout(
     positions: &[i64],
     tied: bool,
     scale: f32,
-    (windows, kv_heads, post_norm): ([Option<usize>; LAYERS], usize, bool),
+    (windows, kv_heads, norms): ([Option<usize>; LAYERS], usize, NormLayout),
     activate: impl Fn(f32) -> f32,
 ) -> BTreeMap<String, Vec<f32>> {
     let kv_width = kv_heads * WIDTH;
+    let post_norm = !matches!(norms, NormLayout::PreResidual);
     let mut x: Vec<Vec<f32>> = ids
         .iter()
         .zip(positions)
         .map(|(&id, &pos)| {
-            (0..HIDDEN)
+            let embedding: Vec<_> = (0..HIDDEN)
                 .map(|d| {
                     w["wte.weight"][id as usize * HIDDEN + d]
                         + w["wpe.weight"][pos as usize * HIDDEN + d]
                 })
-                .collect()
+                .collect();
+            if matches!(norms, NormLayout::EmbeddingAndPostResidualNorms) {
+                norm(w, "embedding_norm", &embedding)
+            } else {
+                embedding
+            }
         })
         .collect();
     let mut out = BTreeMap::new();
@@ -270,7 +283,11 @@ fn reference_with_layout(
             .flat_map(|x| {
                 w[head]
                     .chunks_exact(HIDDEN)
-                    .map(move |row| row.iter().zip(x).map(|(v, x)| v * x).sum())
+                    .enumerate()
+                    .map(move |(n, row)| {
+                        row.iter().zip(x).map(|(v, x)| v * x).sum::<f32>()
+                            + w.get("lm_head.bias").map_or(0., |bias| bias[n])
+                    })
             })
             .collect(),
     );
@@ -279,6 +296,232 @@ fn reference_with_layout(
         final_rows.into_iter().flatten().collect(),
     );
     out
+}
+
+#[test]
+fn bert_generation_normalizes_summed_embeddings_and_preserves_cached_causal_outputs() {
+    const WORDS: &str = "bert.embeddings.word_embeddings.weight";
+    const HEAD_WEIGHT: &str = "lm_head.decoder.weight";
+    const HEAD_BIAS: &str = "lm_head.decoder.bias";
+    const ALIAS: &str = "lm_head.bias";
+    const POSITION_IDS: &str = "bert.embeddings.position_ids";
+    for (tied, bias_key) in [(true, ALIAS), (true, HEAD_BIAS), (false, HEAD_BIAS)] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut oracle, _) = fixture("transformer.", tied, HEADS);
+        oracle.insert(
+            "embedding_norm.weight".into(),
+            (0..HIDDEN).map(|d| 0.8 + d as f32 * 0.14).collect(),
+        );
+        oracle.insert(
+            "embedding_norm.bias".into(),
+            (0..HIDDEN).map(|d| 0.12 - d as f32 * 0.061).collect(),
+        );
+        oracle.insert(
+            ALIAS.into(),
+            (0..VOCAB).map(|n| 0.19 - n as f32 * 0.064).collect(),
+        );
+        let mut tensors = Vec::new();
+        let mut add = |name: String, shape: &[usize], values: &[f32]| {
+            tensors.push(SourceTensor {
+                name,
+                shape: shape.to_vec(),
+                bytes: values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                dtype: "F32",
+            });
+        };
+        for (src, dst, shape) in [
+            ("wte.weight", WORDS, vec![VOCAB, HIDDEN]),
+            (
+                "wpe.weight",
+                "bert.embeddings.position_embeddings.weight",
+                vec![CONTEXT, HIDDEN],
+            ),
+            (
+                "embedding_norm.weight",
+                "bert.embeddings.LayerNorm.weight",
+                vec![HIDDEN],
+            ),
+            (
+                "embedding_norm.bias",
+                "bert.embeddings.LayerNorm.bias",
+                vec![HIDDEN],
+            ),
+            (ALIAS, bias_key, vec![VOCAB]),
+        ] {
+            add(dst.into(), &shape, &oracle[src]);
+        }
+        if !tied {
+            add(
+                HEAD_WEIGHT.into(),
+                &[VOCAB, HIDDEN],
+                &oracle["lm_head.weight"],
+            );
+            add(ALIAS.into(), &[VOCAB], &[0.38; VOCAB]);
+        }
+        for i in 0..LAYERS {
+            let dst = format!("bert.encoder.layer.{i}");
+            let src = format!("h.{i}");
+            for (field, name) in ["query", "key", "value"].into_iter().enumerate() {
+                let offset = field * HIDDEN;
+                let weights = &oracle[&format!("{src}.attn.c_attn.weight")];
+                let rows: Vec<_> = (offset..offset + HIDDEN)
+                    .flat_map(|out| (0..HIDDEN).map(move |d| weights[d * 3 * HIDDEN + out]))
+                    .collect();
+                add(
+                    format!("{dst}.attention.self.{name}.weight"),
+                    &[HIDDEN, HIDDEN],
+                    &rows,
+                );
+                let biases = &oracle[&format!("{src}.attn.c_attn.bias")][offset..offset + HIDDEN];
+                add(
+                    format!("{dst}.attention.self.{name}.bias"),
+                    &[HIDDEN],
+                    biases,
+                );
+            }
+            for (original, role, input, output) in [
+                ("attn.c_proj", "attention.output.dense", HIDDEN, HIDDEN),
+                ("mlp.c_fc", "intermediate.dense", HIDDEN, INNER),
+                ("mlp.c_proj", "output.dense", INNER, HIDDEN),
+            ] {
+                let weights = &oracle[&format!("{src}.{original}.weight")];
+                let rows: Vec<_> = (0..output)
+                    .flat_map(|out| (0..input).map(move |d| weights[d * output + out]))
+                    .collect();
+                add(format!("{dst}.{role}.weight"), &[output, input], &rows);
+                add(
+                    format!("{dst}.{role}.bias"),
+                    &[output],
+                    &oracle[&format!("{src}.{original}.bias")],
+                );
+            }
+            for (original, role) in [
+                ("ln_1", "attention.output.LayerNorm"),
+                ("ln_2", "output.LayerNorm"),
+            ] {
+                for suffix in ["weight", "bias"] {
+                    add(
+                        format!("{dst}.{role}.{suffix}"),
+                        &[HIDDEN],
+                        &oracle[&format!("{src}.{original}.{suffix}")],
+                    );
+                }
+            }
+        }
+        tensors.push(SourceTensor {
+            name: POSITION_IDS.into(),
+            shape: vec![1, CONTEXT],
+            bytes: (0..CONTEXT as i64).flat_map(i64::to_le_bytes).collect(),
+            dtype: "I64",
+        });
+        let cfg = json!({
+            "model_type":"bert-generation", "architectures":["BertGenerationDecoder"],
+            "is_decoder":true, "tie_word_embeddings":tied, "dtype":"float32",
+            "hidden_size":HIDDEN, "intermediate_size":INNER, "num_attention_heads":HEADS,
+            "num_hidden_layers":LAYERS, "vocab_size":VOCAB, "max_position_embeddings":CONTEXT,
+            "layer_norm_eps":EPS, "hidden_act":"relu"
+        });
+        let windows = write_checkpoint(root.path(), &cfg, &tensors, !tied);
+        let imported = import_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        let graph = &imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(graph.nodes().values().all(|n| n.is_default_domain()));
+        let feedback = nxrt_mobius::component::ComponentArtifact::from_parts(
+            graph.clone(),
+            imported.model.decoder.state_groups.clone(),
+        )
+        .kv_feedback()
+        .unwrap();
+        assert_eq!(feedback.len(), LAYERS);
+        for (i, pair) in feedback.iter().enumerate() {
+            assert_eq!(pair.capacity.get(), CONTEXT);
+            for (lane, role) in ["key", "value"].into_iter().enumerate() {
+                assert_eq!(
+                    graph.value(pair.past[lane]).name.as_deref(),
+                    Some(format!("past_key_values.{i}.{role}").as_str())
+                );
+                assert_eq!(
+                    graph.value(pair.present[lane]).name.as_deref(),
+                    Some(format!("present.{i}.{role}").as_str())
+                );
+            }
+        }
+        for tensor in &tensors {
+            let bound = imported.weights.named_initializer(&tensor.name);
+            if tensor.name == POSITION_IDS || (!tied && tensor.name == ALIAS) {
+                assert!(
+                    bound.is_none(),
+                    "unused tensor {:?} must not be mapped",
+                    tensor.name
+                );
+            } else {
+                let bound = bound.unwrap_or_else(|| panic!("missing {}", tensor.name));
+                assert_eq!(bound.weight().dims(), tensor.shape);
+                assert_eq!(
+                    imported.weights.bytes(bound.weight()).unwrap(),
+                    tensor.bytes
+                );
+                let (_, offset, len) = imported
+                    .weights
+                    .external_mmap_provenance(bound.weight())
+                    .unwrap();
+                assert_eq!((offset, len), (windows[&tensor.name].1, tensor.bytes.len()));
+            }
+        }
+        let expected = reference_with_layout(
+            &oracle,
+            &IDS,
+            &POSITIONS,
+            tied,
+            1. / (WIDTH as f32).sqrt(),
+            (
+                [None; LAYERS],
+                HEADS,
+                NormLayout::EmbeddingAndPostResidualNorms,
+            ),
+            |x| x.max(0.),
+        );
+        assert_trace(imported, &expected, HEADS);
+
+        if tied && bias_key == ALIAS {
+            tensors.push(SourceTensor {
+                name: HEAD_BIAS.into(),
+                shape: vec![VOCAB],
+                bytes: vec![0; VOCAB * 4],
+                dtype: "F32",
+            });
+            write_checkpoint(root.path(), &cfg, &tensors, false);
+            reject(root.path(), "tied decoder bias keys");
+        }
+    }
+}
+
+#[test]
+fn bert_generation_causal_import_rejects_noncausal_and_cross_attention_profiles() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = json!({
+        "model_type":"bert-generation", "architectures":["BertGenerationDecoder"],
+        "is_decoder":false, "hidden_size":HIDDEN, "intermediate_size":INNER,
+        "num_attention_heads":HEADS, "num_hidden_layers":LAYERS,
+        "vocab_size":VOCAB, "max_position_embeddings":CONTEXT, "dtype":"float32"
+    });
+    write_config(root.path(), &cfg);
+    reject(
+        root.path(),
+        "requires is_decoder=true and no cross-attention",
+    );
+    cfg["is_decoder"] = json!(true);
+    cfg["add_cross_attention"] = json!(true);
+    write_config(root.path(), &cfg);
+    reject(
+        root.path(),
+        "paired encoder-decoder checkpoints need a separate graph",
+    );
 }
 
 #[test]
@@ -350,7 +593,7 @@ fn openai_gpt_keeps_original_conv1d_and_post_residual_norms_during_cached_decode
             &POSITIONS,
             tied,
             1. / (WIDTH as f32).sqrt(),
-            ([None; LAYERS], HEADS, true),
+            ([None; LAYERS], HEADS, NormLayout::PostResidual),
             |y| {
                 0.5 * y
                     * (1.

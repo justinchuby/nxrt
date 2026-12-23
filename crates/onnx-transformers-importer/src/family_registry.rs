@@ -1,0 +1,135 @@
+use crate::{
+    bloom,
+    encoder::{
+        EncoderTask, PreparedEncoder, albert, bert, bert_generation, deberta, distilbert, electra,
+        fnet, modernbert, mpnet, roberta, roformer,
+    },
+    falcon, gpt, gpt_neo, gpt_neox, mpt, openai_gpt, opt,
+    resolver::PreparedDecoder,
+    t5::{self, PreparedEncoderDecoder},
+    vision::{PreparedVision, VisionKind, convnext, dinov2, mobilenet, poolformer, resnet, vit},
+};
+use anyhow::Result;
+use std::num::NonZeroUsize;
+
+pub(crate) type EncoderPrepare = fn(&[u8], EncoderTask) -> Result<PreparedEncoder>;
+pub(crate) type CausalPrepare = fn(&[u8], Option<NonZeroUsize>) -> Result<PreparedDecoder>;
+pub(crate) type EncoderDecoderPrepare =
+    fn(&[u8], Option<NonZeroUsize>) -> Result<PreparedEncoderDecoder>;
+pub(crate) type VisionPrepare = fn(&[u8], VisionKind) -> Result<PreparedVision>;
+
+pub(crate) struct EncoderProfile {
+    pub prepare: EncoderPrepare,
+    pub attention_mask: bool,
+}
+
+pub(crate) struct FamilyRegistration {
+    pub model_type: &'static str,
+    pub encoder: Option<EncoderProfile>,
+    pub causal: Option<CausalPrepare>,
+    pub encoder_decoder: Option<EncoderDecoderPrepare>,
+    pub vision: Option<VisionPrepare>,
+}
+
+impl FamilyRegistration {
+    pub const fn new(model_type: &'static str) -> Self {
+        Self {
+            model_type,
+            encoder: None,
+            causal: None,
+            encoder_decoder: None,
+            vision: None,
+        }
+    }
+
+    pub const fn with_encoder(mut self, prepare: EncoderPrepare, attention_mask: bool) -> Self {
+        self.encoder = Some(EncoderProfile {
+            prepare,
+            attention_mask,
+        });
+        self
+    }
+
+    pub const fn with_causal(mut self, prepare: CausalPrepare) -> Self {
+        self.causal = Some(prepare);
+        self
+    }
+
+    pub const fn with_encoder_decoder(mut self, prepare: EncoderDecoderPrepare) -> Self {
+        self.encoder_decoder = Some(prepare);
+        self
+    }
+
+    pub const fn with_vision(mut self, prepare: VisionPrepare) -> Self {
+        self.vision = Some(prepare);
+        self
+    }
+}
+
+pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
+    FamilyRegistration::new("albert").with_encoder(albert::prepare, true),
+    FamilyRegistration::new("bert").with_encoder(bert::prepare, true),
+    bert_generation::REGISTRATION,
+    FamilyRegistration::new("bloom").with_causal(bloom::prepare),
+    FamilyRegistration::new("camembert").with_encoder(roberta::prepare_camembert, true),
+    FamilyRegistration::new("convnext").with_vision(convnext::prepare),
+    FamilyRegistration::new("convnextv2").with_vision(convnext::prepare_v2),
+    FamilyRegistration::new("data2vec-text").with_encoder(roberta::prepare_data2vec_text, true),
+    FamilyRegistration::new("deberta").with_encoder(deberta::prepare_original, true),
+    FamilyRegistration::new("deberta-v2").with_encoder(deberta::prepare_v2, true),
+    FamilyRegistration::new("deit").with_vision(vit::prepare_deit),
+    FamilyRegistration::new("dinov2").with_vision(dinov2::prepare),
+    FamilyRegistration::new("dinov2_with_registers").with_vision(dinov2::prepare_with_registers),
+    FamilyRegistration::new("distilbert").with_encoder(distilbert::prepare, true),
+    FamilyRegistration::new("electra").with_encoder(electra::prepare, true),
+    FamilyRegistration::new("falcon").with_causal(|bytes, _| falcon::prepare(bytes)),
+    FamilyRegistration::new("fnet").with_encoder(fnet::prepare, false),
+    FamilyRegistration::new("gpt2").with_causal(|bytes, _| gpt::prepare_gpt2(bytes)),
+    FamilyRegistration::new("gpt_bigcode").with_causal(|bytes, _| gpt::prepare_bigcode(bytes)),
+    FamilyRegistration::new("gpt_neo").with_causal(|bytes, _| gpt_neo::prepare(bytes)),
+    FamilyRegistration::new("gpt_neox").with_causal(|bytes, _| gpt_neox::prepare(bytes)),
+    FamilyRegistration::new("gptj").with_causal(|bytes, _| gpt::prepare_gptj(bytes)),
+    FamilyRegistration::new("ijepa").with_vision(vit::prepare_ijepa),
+    FamilyRegistration::new("megatron-bert").with_encoder(bert::prepare_megatron, true),
+    FamilyRegistration::new("mobilenet_v2").with_vision(mobilenet::prepare),
+    FamilyRegistration::new("modernbert").with_encoder(modernbert::prepare, true),
+    FamilyRegistration::new("mpnet").with_encoder(mpnet::prepare, true),
+    FamilyRegistration::new("mpt").with_causal(|bytes, _| mpt::prepare(bytes)),
+    FamilyRegistration::new("mt5").with_encoder_decoder(t5::prepare_mt5),
+    FamilyRegistration::new("openai-gpt").with_causal(|bytes, _| openai_gpt::prepare(bytes)),
+    FamilyRegistration::new("opt").with_causal(|bytes, _| opt::prepare(bytes)),
+    FamilyRegistration::new("poolformer").with_vision(poolformer::prepare),
+    FamilyRegistration::new("rembert").with_encoder(bert::prepare_rembert, true),
+    FamilyRegistration::new("resnet").with_vision(resnet::prepare),
+    FamilyRegistration::new("roberta").with_encoder(roberta::prepare, true),
+    FamilyRegistration::new("roberta-prelayernorm")
+        .with_encoder(roberta::prepare_prelayernorm, true),
+    FamilyRegistration::new("roformer").with_encoder(roformer::prepare, true),
+    FamilyRegistration::new("t5").with_encoder_decoder(t5::prepare),
+    FamilyRegistration::new("vit").with_vision(vit::prepare),
+    FamilyRegistration::new("vit_msn").with_vision(vit::prepare_msn),
+    FamilyRegistration::new("xlm-roberta").with_encoder(roberta::prepare_xlm, true),
+    FamilyRegistration::new("xlm-roberta-xl").with_encoder(roberta::prepare_xlm_xl, true),
+];
+
+fn lookup(model_type: &str) -> Option<&'static FamilyRegistration> {
+    REGISTRATIONS
+        .iter()
+        .find(|family| family.model_type == model_type)
+}
+
+pub(crate) fn encoder(model_type: &str) -> Option<&'static EncoderProfile> {
+    lookup(model_type)?.encoder.as_ref()
+}
+
+pub(crate) fn causal_prepare(model_type: &str) -> Option<CausalPrepare> {
+    lookup(model_type)?.causal
+}
+
+pub(crate) fn encoder_decoder(model_type: &str) -> Option<EncoderDecoderPrepare> {
+    lookup(model_type)?.encoder_decoder
+}
+
+pub(crate) fn vision_prepare(model_type: &str) -> Option<VisionPrepare> {
+    lookup(model_type)?.vision
+}
