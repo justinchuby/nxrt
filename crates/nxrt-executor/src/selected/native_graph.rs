@@ -622,6 +622,10 @@ impl GraphKernelCompiler for NativeGraphCompiler {
                 ..Default::default()
             },
         )?;
+        // A pass cannot move a managed value across an already accepted boundary.
+        Self::root_private_managed_values(&executor.graph).map_err(|reason| {
+            EpError::KernelFailed(format!("compiled root Host program: {reason}"))
+        })?;
         if request.inputs != executor.graph.inputs()
             || request.outputs != executor.graph.outputs()
             || request
@@ -736,23 +740,26 @@ impl NativeGraphCompiler {
         if graph.nodes().is_empty() || graph.outputs().is_empty() {
             return Err("a whole Host program needs source nodes and a public output".into());
         }
-        for &id in graph.inputs().iter().chain(graph.outputs()) {
-            if graph.value(id).tensor_shape().is_none() {
-                return Err(format!(
-                    "root Host port {:?} ({id:?}) has no known tensor rank; declare its rank before compiling a whole Host program",
-                    graph.value(id).name,
-                ));
-            }
+        let flat_root = graph.subgraphs().is_empty();
+        if !flat_root
+            && let Some(&id) = graph
+                .inputs()
+                .iter()
+                .chain(graph.outputs())
+                .find(|&&id| graph.value(id).tensor_shape().is_none())
+        {
+            return Err(format!(
+                "root Host port {:?} ({id:?}) has no known tensor rank; declare its rank before compiling a whole Host program with nested bodies",
+                graph.value(id).name,
+            ));
         }
         Self::validate_tensor_program(graph, TensorProgramPolicy::Root)?;
-        let flat_string_root = graph.subgraphs().is_empty();
+        let managed = Self::root_private_managed_values(graph)?;
         let mut scopes = vec![graph];
         while let Some(scope) = scopes.pop() {
-            if let Some((id, value)) = scope
-                .values()
-                .iter()
-                .find(|(_, value)| !Self::host_tensor_storage(value, flat_string_root))
-            {
+            if let Some((id, value)) = scope.values().iter().find(|(id, value)| {
+                !managed.contains(id) && !Self::host_tensor_storage(value, flat_root)
+            }) {
                 return Err(format!(
                     "root Host value {:?} ({id:?}) has no supported tensor storage ({:?}); give the program typed, byte-addressable values or use ordinary execution",
                     value.name,
@@ -782,11 +789,13 @@ impl NativeGraphCompiler {
                 )));
             }
         };
-        if let Some(lowered) = &lowered
-            && let Err(reason) = Self::validate_tensor_program(lowered, TensorProgramPolicy::Root)
-        {
-            tracing::trace!(provider = leaf.name(), %reason, "declining root Host offer");
-            return Ok(false);
+        if let Some(lowered) = &lowered {
+            let validated = Self::validate_tensor_program(lowered, TensorProgramPolicy::Root)
+                .and_then(|()| Self::root_private_managed_values(lowered));
+            if let Err(reason) = validated {
+                tracing::trace!(provider = leaf.name(), %reason, "declining root Host offer");
+                return Ok(false);
+            }
         }
         let candidate = lowered.as_ref().unwrap_or(graph);
         if let Some(reason) = self.unsupported_reason(candidate, leaf, candidate.opset_imports()) {
@@ -1079,7 +1088,8 @@ impl NativeGraphCompiler {
             TensorProgramPolicy::ControlFlow | TensorProgramPolicy::Root
         );
         let flat_string_root = policy == TensorProgramPolicy::Root && graph.subgraphs().is_empty();
-        let private_containers = policy == TensorProgramPolicy::PrivateContainers;
+        let private_containers =
+            policy == TensorProgramPolicy::PrivateContainers || flat_string_root;
         if nested_contract && crate::contains_model_function_calls(graph) {
             return Err(
                 "nested Host regions require visible tensor operators; expand model-local calls before selecting the region".into(),
@@ -1230,6 +1240,31 @@ impl NativeGraphCompiler {
         {
             return Ok(());
         }
+        let managed = Self::classify_host_managed_values(graph)?;
+        Self::validate_host_tensor_ports(graph, ports, &managed)
+    }
+
+    fn root_private_managed_values(graph: &Graph) -> std::result::Result<HashSet<ValueId>, String> {
+        if !graph.subgraphs().is_empty()
+            || !graph
+                .nodes()
+                .values()
+                .any(|node| is_container_op(&node.op_type, node.domain()))
+        {
+            return Ok(HashSet::new());
+        }
+        let managed = Self::classify_host_managed_values(graph)?;
+        Self::validate_host_tensor_ports(
+            graph,
+            graph.inputs().iter().chain(graph.outputs()).copied(),
+            &managed,
+        )?;
+        Ok(managed)
+    }
+
+    fn classify_host_managed_values(
+        graph: &Graph,
+    ) -> std::result::Result<HashSet<ValueId>, String> {
         let order = graph
             .topological_order()
             .map_err(|error| error.to_string())?;
@@ -1238,8 +1273,17 @@ impl NativeGraphCompiler {
             .sequences;
         let optionals = optional_ops::classify_optional_values(graph, &order, &mut sequences)
             .map_err(|error| error.to_string())?;
+        sequences.extend(optionals.into_keys());
+        Ok(sequences)
+    }
+
+    fn validate_host_tensor_ports(
+        graph: &Graph,
+        ports: impl Iterator<Item = ValueId>,
+        managed: &HashSet<ValueId>,
+    ) -> std::result::Result<(), String> {
         for id in ports {
-            if sequences.contains(&id) || optionals.contains_key(&id) {
+            if managed.contains(&id) {
                 return Err(format!(
                     "managed value {id:?} ({:?}) crosses the Host tensor boundary; keep its producer and consumers inside one region",
                     graph.value(id).name,

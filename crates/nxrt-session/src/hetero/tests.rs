@@ -1083,6 +1083,35 @@ fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
 }
 
 #[test]
+fn automatic_cpu_root_rebinds_unknown_rank_without_changing_initializer_defaults() {
+    let mut graph = Graph::new();
+    graph.ir_version = Some(8);
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, vec![]);
+    let y = graph.create_named_value("y", DataType::Float32, vec![]);
+    graph.value_mut(x).clear_shape();
+    graph.value_mut(y).clear_shape();
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    graph.set_initializer(x, inline_f32(&[2], &[2., -3.]));
+    graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![y]));
+
+    let mut session = crate::InferenceSession::from_graph(graph).unwrap();
+    assert!(session.exec.adopted_native_host_program());
+    let original = session.run(&[]).unwrap();
+    assert_eq!(original[0].shape, [2]);
+    let override_input = Tensor::from_f32(&[1, 2], &[-4., 5.]).unwrap();
+    let changed = session.run(&[("x", &override_input)]).unwrap();
+    assert_eq!(changed[0].shape, [1, 2]);
+    assert_eq!(changed[0].to_vec_f32(), [4., -5.]);
+    let restored = session.run(&[]).unwrap();
+    assert_eq!(restored[0].shape, [2]);
+    assert_eq!(restored[0].to_vec_f32(), [-2., 3.]);
+    assert_eq!(original[0].to_vec_f32(), [-2., 3.]);
+    assert_eq!(changed[0].to_vec_f32(), [4., -5.]);
+}
+
+#[test]
 fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
     struct Models(std::path::PathBuf);
     impl Drop for Models {
@@ -2002,7 +2031,7 @@ fn selected_linked_cpu_splits_private_optional_work_from_control_flow() {
 }
 
 #[test]
-fn selected_linked_cpu_keeps_tensor_sequences_and_optionals_private() {
+fn linked_cpu_keeps_tensor_sequences_and_optionals_private() {
     let weights = weights();
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
@@ -2046,18 +2075,22 @@ fn selected_linked_cpu_keeps_tensor_sequences_and_optionals_private() {
         let index = Tensor::from_i64(&[], &[index]).unwrap();
         session.run(&[("a", &a), ("b", &b), ("index", &index)])
     };
-    let retained = run(&mut selected, 0, [1., 2.], [3., 4., 5.]).unwrap();
-    assert_eq!(retained[0].to_vec_f32(), [1., 2.]);
-    assert!(
-        run(&mut selected, 2, [-1., -2.], [-3., -4., -5.])
-            .unwrap_err()
-            .to_string()
-            .contains("SequenceAt")
-    );
-    let next = run(&mut selected, 1, [6., 7.], [8., 9., 10.]).unwrap();
-    assert_eq!(next[0].shape, [3]);
-    assert_eq!(next[0].to_vec_f32(), [8., 9., 10.]);
-    assert_eq!(retained[0].to_vec_f32(), [1., 2.]);
+    let mut automatic = crate::InferenceSession::from_graph(graph.clone()).unwrap();
+    assert!(automatic.exec.adopted_native_host_program());
+    for session in [&mut automatic, &mut selected] {
+        let retained = run(session, 0, [1., 2.], [3., 4., 5.]).unwrap();
+        assert_eq!(retained[0].to_vec_f32(), [1., 2.]);
+        assert!(
+            run(session, 2, [-1., -2.], [-3., -4., -5.])
+                .unwrap_err()
+                .to_string()
+                .contains("SequenceAt")
+        );
+        let next = run(session, 1, [6., 7.], [8., 9., 10.]).unwrap();
+        assert_eq!(next[0].shape, [3]);
+        assert_eq!(next[0].to_vec_f32(), [8., 9., 10.]);
+        assert_eq!(retained[0].to_vec_f32(), [1., 2.]);
+    }
 
     let mut shared_dimension = graph.clone();
     shared_dimension.value_mut(a).set_shape(vec![extent.into()]);
@@ -2073,10 +2106,49 @@ fn selected_linked_cpu_keeps_tensor_sequences_and_optionals_private() {
     assert_eq!(valid[0].shape, [2]);
 
     graph.add_output(unwrapped);
+    let cpu = crate::session_build::auto_detect_cpu_ep().unwrap();
+    let declines_root = |graph: &Graph| {
+        crate::session_build::try_compile_cpu_program(
+            graph,
+            &weights,
+            &crate::ExecutionProviderOrder::new(cpu.clone()),
+            crate::PreparationOptions::default(),
+            &OnnxLoadLimits::default(),
+            None,
+        )
+        .unwrap()
+        .is_none()
+    };
+    assert!(
+        declines_root(&graph),
+        "a managed output cannot escape through a whole Host offer"
+    );
     let Err(error) = build(graph) else {
         panic!("managed output cannot escape through a tensor-only compiled region");
     };
     assert!(error.to_string().contains("is not covered"), "{error}");
+
+    let mut strings = Graph::new();
+    strings.set_opset_import("", 29);
+    let sequence = strings.create_named_value("strings", DataType::Undefined, vec![]);
+    let len = strings.create_named_value("len", DataType::Int64, static_shape([]));
+    strings.add_output(len);
+    let mut empty = Node::new(NodeId(0), "SequenceEmpty", vec![], vec![sequence]);
+    empty.attributes.insert(
+        "dtype".into(),
+        nxrt_ir::Attribute::Int(i64::from(DataType::String.to_onnx())),
+    );
+    strings.insert_node(empty);
+    strings.insert_node(Node::new(
+        NodeId(0),
+        "SequenceLength",
+        vec![Some(sequence)],
+        vec![len],
+    ));
+    assert!(
+        declines_root(&strings),
+        "whole Host offers do not admit string-element sequences"
+    );
 }
 
 #[test]
@@ -4617,7 +4689,32 @@ fn fan_out_boundary_transfer_is_deduplicated() {
 }
 
 #[test]
-fn paired_dispatch_needs_resident_inputs_and_no_early_device_release() {
+fn device_ports_forward_only_same_owner_outputs_in_the_submitted_prefix() {
+    let mut graph = Graph::new();
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+    let a = graph.create_named_value("a", DataType::Float32, static_shape([2]));
+    let b = graph.create_named_value("b", DataType::Float32, static_shape([3]));
+    let c = graph.create_named_value("c", DataType::Float32, static_shape([2]));
+    let ep = EpId(1);
+    let mut produced = HashMap::new();
+    let first = DevicePorts::plan(&graph, 5, ep, &[x], &[a, b], &mut produced).unwrap();
+    let next = DevicePorts::plan(&graph, 6, ep, &[b], &[c], &mut produced).unwrap();
+    let last = DevicePorts::plan(&graph, 7, ep, &[a, c], &[], &mut produced).unwrap();
+    let other = DevicePorts::plan(&graph, 8, EpId(2), &[a], &[], &mut produced).unwrap();
+    assert_eq!(&*first.output_bytes, &[8, 12]);
+    assert_eq!(first.forwarded(0, 5), None);
+    assert_eq!(next.forwarded(0, 5), Some((0, 1)));
+    assert_eq!(last.forwarded(0, 5), Some((0, 0)));
+    assert_eq!(last.forwarded(1, 5), Some((1, 0)));
+    // A shorter submission must bind earlier results as residents.
+    assert_eq!(last.forwarded(0, 6), None);
+    assert_eq!(last.forwarded(1, 6), Some((0, 0)));
+    assert_eq!(last.forwarded(1, 7), None);
+    assert_eq!(other.forwarded(0, 5), None);
+}
+
+#[test]
+fn ordered_dispatch_needs_resident_inputs_and_no_early_device_release() {
     let device = EpId(1);
     let mut input = RegionInput {
         name: "x".into(),

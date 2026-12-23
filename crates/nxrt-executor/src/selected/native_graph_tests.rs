@@ -202,7 +202,7 @@ fn whole_host_compilation_preserves_private_leaf_and_default_boundaries() {
 }
 
 #[test]
-fn whole_host_offer_declines_unproven_source_tensor_metadata() {
+fn whole_host_offer_allows_unknown_rank_but_requires_private_tensor_dtype() {
     use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
 
     let weights = Arc::new(WeightStore::new());
@@ -222,10 +222,16 @@ fn whole_host_offer_declines_unproven_source_tensor_metadata() {
     unknown_rank.value_mut(x).clear_shape();
     let mut unknown_private_dtype = graph.clone();
     unknown_private_dtype.value_mut(hidden).clear_dtype();
+    let (nested, _) = if_graph();
+    let mut unknown_nested_rank = nested.clone();
+    let port = unknown_nested_rank.outputs()[0];
+    unknown_nested_rank.value_mut(port).clear_shape();
     let leaf = cpu.fork_for_native_execution().unwrap();
     for (source, accepted) in [
-        (unknown_rank, false),
+        (unknown_rank, true),
         (unknown_private_dtype, false),
+        (unknown_nested_rank, false),
+        (nested, true),
         (graph, true),
     ] {
         let compiled = cpu

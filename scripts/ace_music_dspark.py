@@ -41,6 +41,14 @@ def target_taps(config, layout, depth):
 
 def export_graphs(out, config, taps, music_ids, max_pos, tensor, *, sample=None, draft_width=None):
     """The tensor callback returns source views, including contiguous vocabulary slices."""
+    # The drafter declares its own RMSNorm convention, independent of the target.
+    model_type = config.get("model_type")
+    if model_type not in ("qwen3", "qwen3_5"):
+        raise ValueError(
+            f"Unknown DSpark model_type={model_type!r}. Supply the drafter config "
+            "with qwen3 (direct RMSNorm scales) or qwen3_5 (offset scales)."
+        )
+    offset_norm = model_type == "qwen3_5"
     width = config["hidden_size"]
     heads, kv, dim = (config[k] for k in ("num_attention_heads", "num_key_value_heads", "head_dim"))
     layers = config["num_hidden_layers"]
@@ -57,10 +65,12 @@ def export_graphs(out, config, taps, music_ids, max_pos, tensor, *, sample=None,
             or not math.isfinite(eps) or eps <= 0 or not math.isfinite(theta) or theta <= 0
             or not 0 <= music_ids.start < music_ids.stop <= vocab or music_ids.step not in (None, 1)):
         raise ValueError("Check DSpark head counts, even rotary width, epsilon, mask ID and music vocabulary")
-    if (config["hidden_act"] != "silu" or config["attention_bias"] or config.get("use_sliding_window")
+    if (config.get("enable_qwen35_gated_q_proj")
+            or (offset_norm and rope.get("partial_rotary_factor", 1.0) != 1.0)
+            or config["hidden_act"] != "silu" or config["attention_bias"] or config.get("use_sliding_window")
             or config["markov_head_type"] != "vanilla" or rope["rope_type"] != "default"
             or config["layer_types"] != ["full_attention"] * layers):
-        raise ValueError("DSpark needs ungated full attention, default RoPE, SwiGLU and a vanilla Markov head")
+        raise ValueError("DSpark needs ungated full attention, full-width default RoPE, SwiGLU and a vanilla Markov head")
 
     if draft_width is not None:
         if type(draft_width) is not int or not 1 <= draft_width <= block:
@@ -133,10 +143,12 @@ def export_graphs(out, config, taps, music_ids, max_pos, tensor, *, sample=None,
             else:
                 positions = gb.input("positions", dtype=ir.DataType.INT64, shape=["batch", length])
             cos, sin = (op.Constant(value=table) for table in tables)
-            one = op.Constant(value=unit)
+            one = op.Constant(value=unit) if offset_norm else None
 
             def norm(x, key, size=width):
-                scale = op.Add(weight(key + ".weight", (size,)), one)
+                scale = weight(key + ".weight", (size,))
+                if one is not None:
+                    scale = op.Add(scale, one)
                 return op.RMSNormalization(x, scale, epsilon=eps)
 
             if append:

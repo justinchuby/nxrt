@@ -228,11 +228,15 @@ the copy path. Caller inputs and initializers retain their original owners.
 - Compiled Device ports use opaque plugin tensors. A Host consumer needs a
   completed readback. Publication can reuse this Host copy.
 - Managed strings stay in Host tensors and never use raw byte transfers.
-- Adjacent Device regions may run as a pair with one bridge fence if both
-  compiled calls certify the exact stream. The second call must not need
-  early staging, and no Device input of the first may need to be reclaimed
-  before the second. Other regions keep their individual fences. This does
-  not enable graph capture in ordinary sessions.
+- Adjacent Device regions on one EP share a fence while each compiled
+  call certifies the exact stream. A new upload, a scheduled Device release
+  or a declined certificate ends the sequence. Each submission binds prior
+  results as residents and uses precomputed producer ports for results within
+  the sequence, including non-adjacent producers. Admission checks all links
+  before enqueue. Certified single calls follow the same path. Other calls
+  retain per-call scratch budgets and fences. The `session.device_sequence`
+  trace records the number of certified calls in `calls`. Ordinary sessions
+  do not capture graphs.
 - An explicit `SelectedDeviceRun` lane can opt into fixed-pair capture.
   This slice keeps ingress private to the pair and requires its outputs to
   be graph outputs. Later Host consumers use their planned Device-to-Host
