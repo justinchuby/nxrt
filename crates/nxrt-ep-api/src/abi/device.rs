@@ -776,6 +776,18 @@ pub(super) enum DeviceContract {
 }
 
 impl DeviceContract {
+    pub(super) fn for_geometry(
+        graph: &Graph,
+        geometry: super::PluginDeviceGeometry,
+    ) -> Result<Self> {
+        match geometry {
+            super::PluginDeviceGeometry::Static => Partition::new(graph).map(Self::Static),
+            super::PluginDeviceGeometry::Symbolic => {
+                PartitionTemplate::new(graph).map(Self::Explicit)
+            }
+        }
+    }
+
     pub(super) fn static_partition(&self) -> Result<&Partition> {
         match self {
             Self::Static(partition) => Ok(partition),

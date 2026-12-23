@@ -196,6 +196,12 @@ For a complete strict Device claim, the Native host verifies that the node
 membership and full source boundary match exactly, with no duplicates. The
 Compile projection and invocation then use the model's declared port order,
 not the order in which the claimed nodes encounter their inputs and outputs.
+Source-region discovery uses the same geometry, ownership, and boundary proof
+without calling Compile. Given already retained source regions, the provider
+can offer complete strict Device claims for the remaining closed components
+in the original graph's IDs. These offers still need a runner that can borrow
+the caller's Device buffers and stream before they can execute in a mixed
+session.
 Referenced provider-owned initializers stay in the Compile projection, not in
 the invocation input list. Unused initializers are not projected or uploaded.
 The plugin still routes its internal kernel slots.

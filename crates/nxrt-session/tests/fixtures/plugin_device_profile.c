@@ -354,6 +354,8 @@ uint8_t nxrt_query_retained_device_v3(const OrtNodeComputeInfo *actual,
 
 static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fused,
                           size_t count, OrtNodeComputeInfo **infos, OrtNode **contexts) {
+    if (mode == 12)
+        return api->CreateStatus(ORT_FAIL, "claim-only fixture must not run Compile during discovery");
     size_t nodes;
     if (count != 1)
         return api->CreateStatus(ORT_FAIL, "fixture expected one compiled region");
@@ -592,7 +594,8 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
            name && !strcmp(name, "explicit-extents") ? 7 :
            name && !strcmp(name, "decoder-growing") ? 8 :
            name && !strcmp(name, "decoder-retained-close") ? 11 :
-           name && !strcmp(name, "decoder-hidden") ? 10 : 0;
+           name && !strcmp(name, "decoder-hidden") ? 10 :
+           name && !strcmp(name, "claim-only") ? 12 : 0;
     copies = 0;
     *count = capacity ? 1 : 0;
     if (capacity)
