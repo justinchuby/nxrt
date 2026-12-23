@@ -1,6 +1,7 @@
 pub(crate) mod clip_vision;
 pub(crate) mod convnext;
 pub(crate) mod dinov2;
+pub(crate) mod dinov3_convnext;
 pub(crate) mod dinov3_vit;
 pub(crate) mod efficientnet;
 pub(crate) mod levit;

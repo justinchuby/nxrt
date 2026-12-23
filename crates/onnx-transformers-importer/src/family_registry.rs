@@ -134,6 +134,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("deit").with_vision(vit::prepare_deit),
     FamilyRegistration::new("dinov2").with_vision(dinov2::prepare),
     FamilyRegistration::new("dinov2_with_registers").with_vision(dinov2::prepare_with_registers),
+    crate::vision::dinov3_convnext::REGISTRATION,
     dinov3_vit::REGISTRATION,
     FamilyRegistration::new("distilbert").with_encoder(distilbert::prepare, true),
     efficientnet::REGISTRATION,
