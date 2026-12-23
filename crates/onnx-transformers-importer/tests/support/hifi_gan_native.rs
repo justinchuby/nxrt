@@ -1,3 +1,4 @@
+use super::audio_reference::{Rows, filter, transpose};
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_checkpoint, import_hifi_gan_checkpoint};
@@ -75,8 +76,6 @@ fn write(root: &Path, weights: &Weights, cfg: &Value) {
     write_mapped_checkpoint(root, weights, cfg, |name| Some(name.into()), &[]);
 }
 
-type Rows = Vec<Vec<f32>>;
-
 fn leaky(mut signal: Rows, slope: f32) -> Rows {
     signal
         .iter_mut()
@@ -84,56 +83,6 @@ fn leaky(mut signal: Rows, slope: f32) -> Rows {
         .filter(|x| **x < 0.)
         .for_each(|x| *x *= slope);
     signal
-}
-
-fn filter(w: &Weights, name: &str, x: &[Vec<f32>], dilation: usize) -> Rows {
-    let kernel = &w[&format!("{name}.weight")];
-    let bias = &w[&format!("{name}.bias")].values;
-    let [out, input, taps]: [usize; 3] = kernel.shape.as_slice().try_into().unwrap();
-    let padding = (taps - 1) * dilation / 2;
-    (0..x.len())
-        .map(|t| {
-            (0..out)
-                .map(|o| {
-                    let mut value = bias[o];
-                    for c in 0..input {
-                        for k in 0..taps {
-                            if let Some(frame) = (t + k * dilation)
-                                .checked_sub(padding)
-                                .and_then(|n| x.get(n))
-                            {
-                                value += frame[c] * kernel.values[(o * input + c) * taps + k];
-                            }
-                        }
-                    }
-                    value
-                })
-                .collect()
-        })
-        .collect()
-}
-
-fn upsample(w: &Weights, name: &str, x: &[Vec<f32>], stride: usize) -> Rows {
-    let wgt = &w[&format!("{name}.weight")];
-    let bias = &w[&format!("{name}.bias")].values;
-    let [input, output, taps]: [usize; 3] = wgt.shape.as_slice().try_into().unwrap();
-    let padding = (taps - stride) / 2;
-    let mut y = vec![bias.clone(); (x.len() - 1) * stride + taps - 2 * padding];
-    for (t, row) in x.iter().enumerate() {
-        for (i, &v) in row.iter().enumerate().take(input) {
-            for k in 0..taps {
-                if let Some(frame) = (t * stride + k)
-                    .checked_sub(padding)
-                    .and_then(|n| y.get_mut(n))
-                {
-                    for (o, sample) in frame.iter_mut().enumerate() {
-                        *sample += v * wgt.values[(i * output + o) * taps + k];
-                    }
-                }
-            }
-        }
-    }
-    y
 }
 
 fn reference(
@@ -159,8 +108,14 @@ fn reference(
         })
         .collect();
     let mut x = filter(w, "conv_pre", &x, 1);
-    for (i, &(stride, _, out)) in stages.iter().enumerate() {
-        let original = upsample(w, &format!("upsampler.{i}"), &leaky(x, SLOPE), stride);
+    for (i, &(stride, kernel, out)) in stages.iter().enumerate() {
+        let original = transpose(
+            w,
+            &format!("upsampler.{i}"),
+            &leaky(x, SLOPE),
+            stride,
+            (kernel - stride) / 2,
+        );
         let mut sum = vec![vec![0.; out]; original.len()];
         for (j, &(_, dilations)) in branches.iter().enumerate() {
             let block = i * branches.len() + j;

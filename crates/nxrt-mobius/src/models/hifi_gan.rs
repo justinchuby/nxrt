@@ -2,26 +2,21 @@
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, OpBuilder, Parameter, Value},
-    functional::{ConvGeometry, conv},
+    models::audio_convolution::{AudioConvolution, is_original_float},
     nn::read_parameter,
 };
 use nxrt_ir::{Attribute, DataType, Graph};
 
 const FLOAT: DataType = DataType::Float32;
 
-pub struct VocoderConvolution {
-    pub weight: Parameter,
-    pub bias: Parameter,
-}
-
 pub struct VocoderResidualPair {
-    pub dilated: VocoderConvolution,
-    pub plain: VocoderConvolution,
+    pub dilated: AudioConvolution,
+    pub plain: AudioConvolution,
     pub dilation: usize,
 }
 
 pub struct VocoderUpsample {
-    pub convolution: VocoderConvolution,
+    pub convolution: AudioConvolution,
     pub stride: usize,
     /// Apply every branch to the same upsampled input, then average the results.
     pub branches: Vec<Vec<VocoderResidualPair>>,
@@ -29,9 +24,9 @@ pub struct VocoderUpsample {
 
 pub struct HifiGanVocoder {
     pub normalization: Option<VocoderNormalization>,
-    pub input: VocoderConvolution,
+    pub input: AudioConvolution,
     pub upsample: Vec<VocoderUpsample>,
-    pub output: VocoderConvolution,
+    pub output: AudioConvolution,
     pub residual_slope: f32,
 }
 
@@ -77,77 +72,6 @@ fn invalid(reason: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!(
         "mel vocoder: {reason}; supply the original dense convolutional generator weights"
     ))
-}
-
-fn is_original_float(parameter: &Parameter, shape: &[usize]) -> bool {
-    let b = parameter.binding();
-    b.storage_dtype == FLOAT
-        && b.storage_shape == shape
-        && b.logical_shape == shape
-        && b.packed_format.is_none()
-}
-
-impl VocoderConvolution {
-    fn dimensions(&self, transposed: bool) -> Result<(usize, usize, usize)> {
-        let b = self.weight.binding();
-        let shape = b.logical_shape.as_slice();
-        let &[first, second, kernel] = shape else {
-            return Err(invalid(format!(
-                "convolution {:?} must be rank three, got {shape:?}",
-                b.name
-            )));
-        };
-        let (input, output) = if transposed {
-            (first, second)
-        } else {
-            (second, first)
-        };
-        if !is_original_float(&self.weight, shape)
-            || !is_original_float(&self.bias, &[output])
-            || shape.iter().any(|&n| n == 0 || i64::try_from(n).is_err())
-        {
-            return Err(invalid(format!(
-                "convolution {:?} and its bias need matching positive Float32 geometry, got {shape:?} and {:?}",
-                b.name,
-                self.bias.binding().logical_shape
-            )));
-        }
-        Ok((input, output, kernel))
-    }
-
-    fn same_length(
-        &self,
-        op: &mut OpBuilder<'_>,
-        value: &Value,
-        channels: [usize; 2],
-        dilation: usize,
-    ) -> Result<Value> {
-        let (input, output, kernel) = self.dimensions(false)?;
-        let padding = (kernel - 1).checked_mul(dilation)
-            .filter(|&n| n.is_multiple_of(2) && i64::try_from(n).is_ok())
-            .ok_or_else(|| invalid("convolution needs an odd effective kernel for symmetric length-preserving padding"))? / 2;
-        if [input, output] != channels || dilation == 0 || i64::try_from(dilation).is_err() {
-            return Err(invalid(format!(
-                "convolution {:?} has channels {input}->{output} and dilation {dilation}, expected {channels:?} with positive Int64 dilation",
-                self.weight.binding().name,
-            )));
-        }
-        let weight = read_parameter(op, &self.weight, FLOAT)?;
-        let bias = read_parameter(op, &self.bias, FLOAT)?;
-        conv(
-            op,
-            value,
-            &weight,
-            Some(&bias),
-            ConvGeometry {
-                strides: &[1],
-                dilations: &[dilation as i64],
-                pads_begin: &[padding as i64],
-                pads_end: &[padding as i64],
-                groups: 1,
-            },
-        )
-    }
 }
 
 impl HifiGanVocoder {
@@ -231,16 +155,9 @@ impl VocoderUpsample {
         let difference = kernel - self.stride;
         geometry.append(self.stride, difference % 2)?;
         let x = leaky_relu(op, x, slope)?;
-        let weight = read_parameter(op, &self.convolution.weight, FLOAT)?;
-        let bias = read_parameter(op, &self.convolution.bias, FLOAT)?;
-        let upsampled = op.onnx(
-            "ConvTranspose",
-            &[(&x).into(), (&weight).into(), (&bias).into()],
-            &[
-                ("strides", Attribute::Ints(vec![self.stride as i64])),
-                ("pads", Attribute::Ints(vec![(difference / 2) as i64; 2])),
-            ],
-        )?;
+        let upsampled = self
+            .convolution
+            .transpose(op, &x, self.stride, difference / 2)?;
         let (first, rest) = self
             .branches
             .split_first()

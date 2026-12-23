@@ -598,6 +598,16 @@ not part of the graph.
 
 ## Audio codecs
 
+`import_dac_decoder_checkpoint` imports the DAC waveform decoder from dense
+Float32 SafeTensors. `DacDecoderInput::Codes` selects a nonempty prefix of
+codebooks and accepts Int64 `audio_codes` `[batch, codebooks, frames]`.
+`DacDecoderInput::QuantizedRepresentation` instead takes Float32
+`quantized_representation` `[batch, hidden_size, frames]`. Both return
+Float32 `audio_values` `[batch, samples]`. Each transpose convolution
+preserves the source's odd-stride geometry: a stage with stride `s`
+produces `input_frames * s - (s % 2)` samples. Encoding, training losses,
+and final waveform trimming are outside this route.
+
 `import_encodec_encoder_checkpoint` exports one chunk of EnCodec encoding.
 Supply Float32 `input_values` as `[batch, channels, samples]`, with caller
 padding already zeroed. Select a supported bandwidth in kb/s or omit it

@@ -2,6 +2,7 @@
 pub mod absolute_seq2seq;
 pub mod attention_subsample_vision;
 pub mod audio_codec;
+pub mod audio_convolution;
 pub mod audio_mmproj;
 pub mod bounding_box_encoder;
 pub mod causal_audio;
@@ -9,6 +10,7 @@ mod causal_stack;
 pub mod clip;
 pub mod conv_norm;
 pub mod convnext;
+pub mod dac;
 pub mod decision;
 pub mod dense;
 pub mod depthformer;

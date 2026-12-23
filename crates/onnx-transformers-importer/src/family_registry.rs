@@ -1,5 +1,5 @@
 use crate::{
-    absolute_seq2seq, bloom, clip, encodec,
+    absolute_seq2seq, bloom, clip, dac, encodec,
     encoder::{
         EncoderTask, PreparedEncoder, albert, bert, bert_generation, clip_text, convbert, deberta,
         distilbert, electra, fnet, layoutlm, longformer, modernbert, mpnet, roberta, roformer,
@@ -124,6 +124,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     convbert::REGISTRATION,
     FamilyRegistration::new("convnext").with_vision(convnext::prepare),
     FamilyRegistration::new("convnextv2").with_vision(convnext::prepare_v2),
+    dac::REGISTRATION,
     FamilyRegistration::new("data2vec-text").with_encoder(roberta::prepare_data2vec_text, true),
     waveform::DATA2VEC_AUDIO,
     FamilyRegistration::new("deberta").with_encoder(deberta::prepare_original, true),
