@@ -5777,11 +5777,12 @@ fn ordered_host_completion_backtracks_without_replacing_priority_regions() {
             },
         ];
         let plan = plan_ordered_host_cover(
-            HostCoverSource::Borrowed(&graph),
+            &Arc::new(graph.clone()),
             &mut providers,
             &weights,
             &limits,
             None,
+            Default::default(),
             None,
         );
         if !symbolic || compatible_alternative {
@@ -6118,12 +6119,17 @@ fn compiled_host_split_passes_the_source_path_and_optimization_limit() {
     let weights = Arc::new(WeightStore::new());
     let limits = OnnxLoadLimits::default();
     let model_path = std::path::absolute("selected-host-source.onnx").unwrap();
+    let preparation = crate::PreparationOptions {
+        level: crate::OptimizationLevel::Basic,
+        ..Default::default()
+    };
     let plan = plan_automatic_host_split(
-        &graph,
+        &Arc::new(graph.clone()),
         &mut providers,
         &weights,
         &limits,
         Some(&model_path),
+        preparation,
         None,
     )
     .unwrap()
@@ -6137,10 +6143,7 @@ fn compiled_host_split_passes_the_source_path_and_optimization_limit() {
         &providers[0].provider,
         None,
         false,
-        crate::PreparationOptions {
-            level: crate::OptimizationLevel::Basic,
-            ..Default::default()
-        },
+        crate::PreparationOptions::DISABLED,
         &limits,
         None,
         None,
@@ -6370,11 +6373,12 @@ fn shared_host_boundary_requires_the_same_fallback_instance_at_build() {
     let weights = Arc::new(WeightStore::new());
     let limits = OnnxLoadLimits::default();
     let shared = plan_automatic_host_split(
-        &graph,
+        &Arc::new(graph.clone()),
         &mut [host.clone(), cpu.clone()],
         &weights,
         &limits,
         None,
+        Default::default(),
         None,
     )
     .unwrap()
@@ -6400,10 +6404,18 @@ fn shared_host_boundary_requires_the_same_fallback_instance_at_build() {
     assert_eq!(replacement.provider.device_id(), cpu.provider.device_id());
     assert!(!Arc::ptr_eq(&replacement.provider, &cpu.provider));
     let mut providers = [host, replacement];
-    let copied = plan_automatic_host_split(&graph, &mut providers, &weights, &limits, None, None)
-        .unwrap()
-        .into_split()
-        .unwrap();
+    let copied = plan_automatic_host_split(
+        &Arc::new(graph.clone()),
+        &mut providers,
+        &weights,
+        &limits,
+        None,
+        Default::default(),
+        None,
+    )
+    .unwrap()
+    .into_split()
+    .unwrap();
     assert!(shared::private_edges(&graph, &copied).is_empty());
     assert_eq!(copied.transfers.len(), 1);
     let Err(error) = execute(&shared, &graph, &weights, &providers, &[], &limits) else {
@@ -8777,11 +8789,12 @@ fn ordered_host_cover_prefers_a_valid_whole_offer_over_its_fragments() {
         };
         providers.push(provider(1, offers));
         let plan = plan_ordered_host_cover(
-            HostCoverSource::Borrowed(&graph),
+            &Arc::new(graph.clone()),
             &mut providers,
             &weights,
             &limits,
             None,
+            Default::default(),
             None,
         )
         .unwrap()
@@ -8974,6 +8987,7 @@ fn session_keeps_a_complete_multi_region_host_cover_on_one_provider() {
         let mut provider = AcceleratorEp::new(vec![]);
         provider.inner = CpuExecutionProvider::initialized_with_resources(memory.clone()).unwrap();
         provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_source_addresses = Some(Mutex::default());
         provider.host_offers = Some(offers.clone());
         provider.return_host_artifact = true;
         provider.automatic_host_fallback = Some(fallback.clone());
@@ -9016,10 +9030,18 @@ fn session_keeps_a_complete_multi_region_host_cover_on_one_provider() {
             assert!(provider.compiled_host_claims.lock().unwrap().is_empty());
         }
         for hetero_enabled in [false, true] {
+            let source_addresses = provider.host_source_addresses.as_ref().unwrap();
+            source_addresses.lock().unwrap().clear();
             let mut plan = build(hetero_enabled).unwrap_or_else(|error| {
                 panic!("ordered={ordered}, hetero={hetero_enabled}: {error}")
             });
             let routes = plan.routing().expect("retain the selected Host regions");
+            let source = routes.program.plan.legalized_graph.as_deref().unwrap();
+            assert_eq!(
+                *source_addresses.lock().unwrap(),
+                [std::ptr::from_ref(source).addr(); 3],
+                "the selected offer and both Compiles must use the exact discovery graph",
+            );
             assert_eq!(routes.program.plan.partitions.len(), 2);
             assert!(routes.program.plan.transfers.is_empty());
             assert!(routes.program.plan.partitions.iter().all(|region| {
@@ -9032,6 +9054,25 @@ fn session_keeps_a_complete_multi_region_host_cover_on_one_provider() {
                 offers
             );
             assert!(Arc::ptr_eq(plan.allocation_provider(), &owner));
+            let slot = ProviderPlacement {
+                ep: EpId(u32::from(ordered)),
+                provider: provider.clone(),
+            };
+            let error = execute(
+                &routes.program.plan,
+                &graph,
+                &Arc::new(WeightStore::new()),
+                &[slot],
+                &[("x", &input)],
+                &limits,
+            )
+            .expect_err("ordinary placement must retain the initializer store used for discovery");
+            assert!(
+                error
+                    .to_string()
+                    .contains("initializer store from discovery"),
+                "{error}"
+            );
             let output = plan.run(&[("x", &input)]).unwrap();
             assert_eq!(output[0].to_vec_f32(), [1., 0., 3., 0.]);
             assert_eq!(output[1].to_vec_f32(), input.to_vec_f32());

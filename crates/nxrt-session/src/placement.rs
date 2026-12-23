@@ -40,9 +40,7 @@ use nxrt_memory_governor::MemoryGovernor;
 
 use crate::error::{Result, SessionError};
 use crate::executor::executor_owns_node;
-use crate::hetero::{
-    HeterogeneousPlan, HostCoverSource, HostRegionOffers, ProviderPlacement, plan_assigned,
-};
+use crate::hetero::{HeterogeneousPlan, HostRegionOffers, ProviderPlacement, plan_assigned};
 
 /// One execution provider candidate participating in placement planning.
 #[derive(Clone)]
@@ -1244,20 +1242,15 @@ impl PlacementPlanner {
                     hard.validate_source(&source)?;
                     let mut candidates = [slot.clone()];
                     let cover = match crate::hetero::plan_ordered_host_cover(
-                        HostCoverSource::Retained(Arc::new(source)),
+                        &Arc::new(source),
                         &mut candidates,
                         context.weights,
                         limits,
                         context.model_path,
+                        context.preparation,
                         None,
                     ) {
-                        Ok(Some(mut plan)) if plan.is_compiled_host_cover() => {
-                            plan.retain_host_discovery_context(
-                                context.weights,
-                                context.preparation,
-                            )?;
-                            Some(plan)
-                        }
+                        Ok(Some(plan)) if plan.is_compiled_host_cover() => Some(plan),
                         Ok(_)
                         | Err(
                             SessionError::UnsupportedOp { .. }

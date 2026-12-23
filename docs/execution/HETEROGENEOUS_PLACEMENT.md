@@ -69,6 +69,9 @@ providers, the runtime keeps the ordinary whole-provider policy.
 For automatic CUDA fallback, a raw-source coverage decline in that case does
 not veto required CPU graph preparation. A viable mixed placement still
 cannot silently run whole CPU.
+Automatic and ordered Host covers retain the same source graph and
+initializer store from discovery through compilation. A declined cover
+returns the untouched source to ordinary placement.
 Host covers can use compiled fallback regions alongside legacy extracted
 regions. Legacy regions still require static geometry. Host cover planning,
 ordered legacy placement, and cost-based split assignments reject an
