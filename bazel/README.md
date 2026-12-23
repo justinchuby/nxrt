@@ -3,7 +3,8 @@
 Install [Bazelisk](https://github.com/bazelbuild/bazelisk), the pinned Rust
 toolchain and a host C/C++ toolchain. Run from the repository
 root. Bazelisk reads `.bazelversion` and rules_rust reads `rust-toolchain.toml`.
-The first build needs network access for toolchains and dependencies.
+The first build needs network access for toolchains and dependencies. Only the
+manual MLX targets run bindgen and need libclang.
 
 ```sh
 bazelisk build //:nxrt //:nxrt-server-bin //:nxrt-router
@@ -44,11 +45,27 @@ Metal build scripts. Check the linked plugin with
 should be 14.0 even when the build uses a newer SDK.
 
 Bazel tracks the SDK prefix, headers and dylibs. Keep the SDK installed at
-that prefix for runtime loading. The IR, server assets and MLX use
-the same code generators as Cargo. Use Cargo for all feature combinations,
-the full test matrix, doctests, wheel and release packaging, including
-vendored notice staging. Bazel builds Python extension libraries against the
-workspace stable ABI. The CLI and engine tests use checked-in tiny models.
+that prefix for runtime loading. The MLX build scripts run bindgen, which needs
+libclang. The IR, server assets and MLX use the same code generators as Cargo.
+Bazel builds Python extension libraries against the workspace stable ABI. The
+CLI and engine tests use checked-in tiny models.
+
+Bazel covers the default features of every package and the targets that
+`--//bazel:features` enables. Use Cargo for other feature combinations, such
+as `--no-default-features`, for clippy and rustfmt, doctests, examples, benches,
+Miri, and wheel and release packaging, including vendored notice staging.
+
+## Cargo to Bazel
+
+| Cargo | Bazel |
+| --- | --- |
+| `cargo build -p nxrt-cli --bin nxrt` | `bazelisk build //:nxrt` |
+| `cargo build --release -p nxrt-cli --bin nxrt` | `bazelisk build -c opt //:nxrt` |
+| `cargo run -p nxrt-cli --bin nxrt -- --help` | `bazelisk run //:nxrt -- --help` |
+| `cargo test -p nxrt-model-io` | `bazelisk test //:nxrt-model-io-tests` |
+| `cargo test -p nxrt-model-io --test tokenizer` | `bazelisk test //:nxrt-model-io-test-tokenizer` |
+| `cargo test -p nxrt-model-io --test tokenizer -- --exact <name>` | `bazelisk test //:nxrt-model-io-test-tokenizer --test_arg=--exact --test_arg=<name>` |
+| `cargo test -p nxrt-cli --features pt2` | `bazelisk test --//bazel:features=nxrt-cli/pt2 //:nxrt-cli-tests` |
 
 ## Tests
 
@@ -65,6 +82,23 @@ Every Cargo test target has a Bazel test.
 bazelisk test //:nxrt-ep-cpu-tests
 bazelisk test //:nxrt-session-test-epcontext --test_arg=--exact --test_arg=<test name>
 ```
+
+Pass libtest filters with `--test_arg`. The pinned rules_rust ignores
+`--test_filter`, so a filtered run still executes the whole binary.
+`bazelisk run` on a test target passes the arguments after `--` to the test
+binary, as in `bazelisk run //:nxrt-model-io-test-tokenizer -- --list`.
+
+| To | Use |
+| --- | --- |
+| See test output | `--test_output=streamed` for one test, `--test_output=all` for several |
+| Read a past run | `bazel-testlogs/<target>/test.log` |
+| Find the test binary | `bazel-bin/_<target>`, wrapped by the `<target>` launcher |
+| Set environment | `--test_env=RUST_BACKTRACE=1` |
+| Rerun cached passes | `--nocache_test_results` |
+| Repeat a test | `--runs_per_test=10`, logged under `run_<n>_of_10` |
+| Get line numbers in backtraces | `-c dbg`, which adds full debug info |
+| List opt-in tests | `bazelisk query 'attr(tags, manual, kind(cargo_test, //...))'` |
+| List feature-gated targets | `bazelisk query 'attr(target_compatible_with, incompatible, kind("cargo_test\|rust_binary", //...))'` |
 
 As under Cargo, each test runs from its package directory, here inside the
 runfiles tree, `CARGO_MANIFEST_DIR` is the absolute package directory in the
@@ -120,13 +154,20 @@ bazelisk test //:onnx-gguf-importer-test-modern_gguf_architectures --test_arg=--
 ## Windows
 
 Use a short checkout path such as `C:\src\nxrt`. Enable Developer Mode for
-runfiles symlinks. Install Visual Studio 2022 Build Tools with Desktop
+runfiles and Git symlinks. Install Visual Studio 2022 Build Tools with Desktop
 development with C++ and the Windows SDK, Rustup with the x64 MSVC host,
 Bazelisk, Git for Windows, and Python 3.10+.
 Use PowerShell. For [Windows path limits](https://bazel.build/configure/windows),
 choose a short user-private output root and use it for every invocation.
 
+Clone with LF line endings and real symlinks. With `core.autocrlf=true`, tests
+that parse checked-in text by line, such as `//:nxrt-metadata-test-canonical_speculation`
+and the nxrt-ep-cuda source checks, fail. With `core.symlinks=false`, the
+symlinked fixtures in `tests/fixtures/tiny-llm-cursor-fallback` check out as
+text files and `//:onnx-std-test-fixture_ir_opset_guard` fails.
+
 ```powershell
+git clone -c core.autocrlf=false -c core.symlinks=true --recurse-submodules https://github.com/justinchuby/nxrt.git C:\src\nxrt
 $root = "--output_user_root=C:/bz/$env:USERNAME"
 bazelisk $root build //:nxrt
 .\bazel-bin\nxrt.exe version
@@ -138,6 +179,17 @@ still require their supported hosts. The Rust test launcher copies the CLI
 and model fixtures into each test directory without invoking a shell.
 The [rules_rust patch](rules_rust_msvc_ldflags.patch) preserves MSVC library
 paths with spaces when passing `LDFLAGS` to C build scripts. Remove it once the pinned rules_rust release handles that quoting.
+
+## CI
+
+The [Bazel workflow](../.github/workflows/bazel.yml) checks the inventory and
+runs `bazelisk test --lockfile_mode=error //...` on Ubuntu and Windows. It runs
+on pull requests that touch Bazel files, Cargo manifests, Rust sources, tests or
+fixtures, daily at 07:17 UTC on main, and on demand.
+
+```sh
+gh workflow run bazel.yml --ref <branch>
+```
 
 ## Disk use across worktrees
 
