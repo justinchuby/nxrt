@@ -114,17 +114,27 @@ impl SiblingStoragePolicy {
             (None, None) => Ok(Self::SystemHost),
         }
     }
-    pub(crate) fn reserve(&self) -> Result<SiblingHeaderCredit> {
+    pub(crate) fn reserve(
+        &self,
+        routed: Option<&[crate::executor::Executor]>,
+    ) -> Result<SiblingHeaderCredit> {
+        // The first Native header is inline unless SmallVec spills. On
+        // spill all Native headers move into the separately reserved array.
+        // The immutable program already belongs to the primary context.
+        let mut bytes = std::mem::size_of::<SessionPlan>();
+        if let Some(regions) = routed {
+            bytes += std::mem::size_of::<crate::hetero::RegionRouting>();
+            if regions.len() > 1 {
+                bytes += std::mem::size_of_val(regions);
+            }
+        }
         Ok(SiblingHeaderCredit {
             _grant: match self {
                 Self::SystemHost => None,
                 Self::HostFunding(funding) => Some(
                     funding
                         .0
-                        .reserve(
-                            ResourceClass::SessionWorkspace,
-                            std::mem::size_of::<SessionPlan>() as u64,
-                        )
+                        .reserve(ResourceClass::SessionWorkspace, bytes as u64)
                         .map_err(|source| nxrt_ep_api::EpError::Backend {
                             operation: "admit Host sibling executor header backing",
                             source: Box::new(source),

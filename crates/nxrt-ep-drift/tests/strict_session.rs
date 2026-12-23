@@ -23112,12 +23112,18 @@ fn strict_rotary_position_lowering() -> anyhow::Result<()> {
 #[ignore = "requires built Drift plugin and native Metal backend libraries"]
 fn mixed_shared_boundary_runs() -> anyhow::Result<()> {
     for (width, funded) in [(4096, false), (128, true), (4096, true)] {
-        check_shared_boundary(width, funded)?;
+        check_shared_boundary(width, funded, false)?;
     }
     Ok(())
 }
 
-fn check_shared_boundary(width: usize, funded: bool) -> anyhow::Result<()> {
+#[test]
+#[ignore = "requires built Drift plugin and native Metal backend libraries"]
+fn mixed_verify_reuses_primary_boundaries_after_interleaved_calls() -> anyhow::Result<()> {
+    check_shared_boundary(4096, true, true)
+}
+
+fn check_shared_boundary(width: usize, funded: bool, verify: bool) -> anyhow::Result<()> {
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
@@ -23220,6 +23226,18 @@ fn check_shared_boundary(width: usize, funded: bool) -> anyhow::Result<()> {
             .collect::<Vec<_>>();
         assert_eq!(y[0].as_bytes(), expected);
         assert_eq!(reservations()?, prepared);
+        if verify && start == 32 {
+            assert!(session.enable_verify_sibling()?);
+            let other = Tensor::from_raw(DataType::Uint8, shape.to_vec(), &vec![7; width])?;
+            let outputs =
+                session.run_verify_sibling_with_device_bindings(&[("x", &other)], &mut [])?;
+            assert_eq!(
+                outputs[0].as_ref().unwrap().as_bytes(),
+                (-49i32).to_le_bytes().repeat(width)
+            );
+            assert!(!session.reset_verify_sibling_device_graph()?);
+            assert_eq!(reservations()?, prepared);
+        }
     }
     drop(session);
     memory.trim_idle(u64::MAX)?;
