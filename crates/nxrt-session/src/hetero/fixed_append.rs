@@ -253,17 +253,14 @@ impl FixedAppendLane<'_> {
         )?)
     }
 
-    /// Supply only ordinary graph inputs. Private outputs are None in graph
+    /// Supply only ordinary graph inputs. Scoped feeds to Device writers
+    /// are copied into their owned upload slots. Private outputs are None in graph
     /// order. The new prefix becomes visible only after every region and
     /// output conversion succeeds. Retry errors at the last committed position.
     pub fn run(&mut self, inputs: RegionInputs<'_>) -> Result<crate::DeviceBindingOutputs> {
-        if matches!(inputs, RegionInputs::ScopedHost(_)) {
-            return Err(crate::executor::scoped_host_graph_error().into());
-        }
         let extents = self
             .execution
-            .inputs
-            .bind_extents(inputs, |id| self.private.contains(&id))?;
+            .bind_inputs(inputs, |id| self.private.contains(&id))?;
         // Preserve the inline single-writer path. Larger groups pass their
         // existing allocation to the batch commit after output conversion.
         let mut turns: smallvec::SmallVec<[_; 1]> = self
@@ -565,7 +562,15 @@ mod tests {
                 if !shared {
                     args.push(("pos2", &pos2));
                 }
-                let out = lane.run(RegionInputs::Tensors(&args))?;
+                let out = if shared {
+                    let views = args
+                        .iter()
+                        .map(|&(name, tensor)| (name, tensor.borrow_host().unwrap()))
+                        .collect::<Vec<_>>();
+                    lane.run(RegionInputs::ScopedHost(&views))?
+                } else {
+                    lane.run(RegionInputs::Tensors(&args))?
+                };
                 assert_eq!(out.len(), 6);
                 assert!(out[1..5].iter().all(Option::is_none));
                 let y = out[5].as_ref().unwrap().to_vec_f32();

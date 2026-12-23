@@ -3171,7 +3171,8 @@ impl InferenceSession {
     /// staging. Inputs also published as graph outputs retain the existing
     /// owned-staging fallback. Every loan ends on return, error or unwind;
     /// scoped addresses cannot enter capture/replay or pinned workspace lanes.
-    /// Requires synchronous Host access in every region and tensor graph outputs.
+    /// Requires tensor outputs and synchronous Host access wherever an input
+    /// is lent directly. Compiled Device regions upload into private storage.
     pub fn run_scoped_host_inputs(
         &mut self,
         inputs: &[(&str, HostTensorRef<'_>)],
@@ -3320,7 +3321,8 @@ impl InferenceSession {
     /// caller-owned device I/O allocations (including in-place KV). Captures of
     /// loaned inputs share their borrow; misaligned/movable-output inputs use
     /// owned staging. Temporary addresses never enter graph capture signatures
-    /// or survive return/error/unwind. Requires a synchronous Host schedule.
+    /// or survive return/error/unwind. Compiled Device readers use their
+    /// ordinary owned uploads. Bound ports still require a compatible writer.
     pub fn run_host_inputs_with_device_bindings(
         &mut self,
         inputs: &[(&str, HostTensorRef<'_>)],

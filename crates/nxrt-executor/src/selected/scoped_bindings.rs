@@ -2,10 +2,6 @@
 //! never enter persistent pointer signatures or survive the synchronous call.
 use super::*;
 
-pub fn scoped_host_graph_error() -> RuntimeError {
-    RuntimeError::UnsupportedModel { reason: "scoped host graph execution requires synchronous Host access in every region; use run_host_inputs for plans with Device submissions or private storage".into() }
-}
-
 fn scoped_device_binding_error() -> RuntimeError {
     RuntimeError::UnsupportedModel { reason:"scoped Host inputs with device bindings require one host-accessible provider; use an explicit Host executor or the owned device-input API".into() }
 }
@@ -584,7 +580,12 @@ impl Executor {
         publication: RegionOutputs<'_>,
     ) -> Result<()> {
         if !self.ep.device_id().is_host_accessible() {
-            return Err(scoped_host_graph_error());
+            return Err(RuntimeError::UnsupportedModel {
+                reason: format!(
+                    "scoped Host inputs require synchronous Host access on provider '{}'. Use run_host_inputs to stage private inputs",
+                    self.ep.name()
+                ),
+            });
         }
         let mut scope = ScopedBindings::new(self, (inputs, outputs));
         let copied = scope.bind_host_inputs(inputs, HashSet::new())?;
