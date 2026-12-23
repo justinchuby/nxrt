@@ -1241,11 +1241,7 @@ impl ExecutionProvider for DriftProvider {
         &self,
         source: &nxrt_ir::Graph,
     ) -> nxrt_ir::graph_rewrite::Result<Option<nxrt_ir::Graph>> {
-        let current = nxrt_ep_ops::optimize::current_opset(source, self.name())?;
-        Ok(match current.into_graph_with_static_shape_literals() {
-            std::borrow::Cow::Borrowed(_) => None,
-            std::borrow::Cow::Owned(graph) => Some(graph),
-        })
+        nxrt_ep_ops::optimize::lower_closed_region(source, self.name())
     }
 
     fn admits_whole_partition(&self, graph: &nxrt_ir::Graph) -> bool {

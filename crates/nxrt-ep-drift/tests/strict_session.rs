@@ -8951,7 +8951,6 @@ fn check_matrix_cpu_fallback(
             .execution_provider(fallback.clone())
             .build()?;
         let graph = session.graph();
-        assert_eq!(graph.nodes().len(), 2);
         let [matrix_output, gpu_output] = graph.outputs() else {
             anyhow::bail!("mixed {op} session must retain both graph outputs");
         };
@@ -8967,7 +8966,18 @@ fn check_matrix_cpu_fallback(
                 .producer()
                 .context("find the Drift producer of FP32 output gpu_y")?,
         );
-        assert_eq!(gpu.op_type, "NativePluginFused");
+        if let Some(report) = session.heterogeneous_placement_report() {
+            // A mixed plan exposes source IDs. Only the private Drift
+            // partition sees the fused projection of Add followed by Mul.
+            assert_eq!(graph.nodes().len(), 3);
+            assert_eq!(gpu.op_type, "Mul");
+            assert!(report.contains("2 node(s) on ml_drift"), "{report}");
+            assert!(report.contains("1 node(s) on cpu_ep"), "{report}");
+            assert!(report.contains(lowered_op), "{report}");
+        } else {
+            assert_eq!(graph.nodes().len(), 2);
+            assert_eq!(gpu.op_type, "NativePluginFused");
+        }
         assert_eq!(
             (
                 matrix.domain(),
@@ -8977,7 +8987,7 @@ fn check_matrix_cpu_fallback(
             (domain, lowered_op, Some(1)),
             "the canonical {dtype:?} matrix operator must remain outside the Drift partition"
         );
-        // The plugin dispatches unfused operators to its CPU provider in this session.
+        // The fallback matrix calculation must stay on CPU.
         assert!(
             matrix
                 .device
@@ -11938,7 +11948,7 @@ fn check_top_k_payloads(path: &std::path::Path, device: &str) -> anyhow::Result<
             InferenceSession::builder()
                 .model_bytes(encode_model(&Model::new(&graph))?)
                 .execution_provider(provider.clone())
-                // Keep TopK's authored dtype and attribute admission boundaries.
+                // Exercise the serialized source schema before private EP conversion.
                 .option("opset_conversion", "none")
                 .build()?,
         )
@@ -12097,9 +12107,12 @@ fn check_top_k_payloads(path: &std::path::Path, device: &str) -> anyhow::Result<
             DataType::Int64 => (left as i64).cmp(&(right as i64)),
             _ => left.cmp(&right),
         };
-        for (axis, largest) in [(-1, true), (0, false)] {
-            let mut session = build(dtype, 11, axis, largest, false)
-                .with_context(|| format!("strict integer TopK {dtype:?}, axis {axis}"))?;
+        // TopK-10 has no largest attribute. A private upgrade must
+        // preserve descending order and all bits of each integer key.
+        for (opset, axis, largest) in [(10, -1, true), (11, -1, true), (11, 0, false)] {
+            let mut session = build(dtype, opset, axis, largest, false).with_context(|| {
+                format!("strict integer TopK {dtype:?}, opset {opset}, axis {axis}")
+            })?;
             let (outer, extent, inner) = if axis < 0 { (3, 7, 1) } else { (1, 3, 7) };
             for count in [1, extent, 2] {
                 let k = Tensor::from_raw(DataType::Int64, vec![1], &(count as i64).to_le_bytes())?;
@@ -12136,7 +12149,6 @@ fn check_top_k_payloads(path: &std::path::Path, device: &str) -> anyhow::Result<
             }
         }
     }
-    assert!(build(DataType::Int32, 10, -1, true, false).is_err());
     println!(
         "PASS: serialized integer TopK compares exact signed and unsigned payloads through INT64/UINT64"
     );

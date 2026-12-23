@@ -242,6 +242,32 @@ fn slice_topk_and_pad_convert_legacy_attributes() {
 }
 
 #[test]
+fn topk_does_not_activate_future_order_attributes() {
+    for name in ["largest", "sorted"] {
+        let mut source = graph(9);
+        let x = input(&mut source, "x", DataType::Float32, &[2, 3]);
+        let y = output(&mut source, "y", DataType::Float32, &[2, 1]);
+        let indices = output(&mut source, "indices", DataType::Int64, &[2, 1]);
+        let id = node(&mut source, "top", "TopK", &[Some(x)], &[y, indices]);
+        attr(&mut source, id, "k", Attribute::Int(1));
+        attr(&mut source, id, name, Attribute::Int(0));
+        for converter in [VersionConverter::new(), VersionConverter::for_runtime()] {
+            let mut invalid = source.clone();
+            let report = converter.convert_graph(&mut invalid, 29).unwrap();
+            assert!(!report.is_success());
+            assert!(
+                report.diagnostics().contains(name),
+                "{}",
+                report.diagnostics()
+            );
+            assert_eq!(invalid.opset_import(""), Some(9));
+            assert_eq!(invalid.node(id).inputs(), &[Some(x)]);
+            assert_eq!(invalid.node(id).attr("k").unwrap().as_int(), Some(1));
+        }
+    }
+}
+
+#[test]
 fn reshape4_materializes_initializer_and_legacy_ir_input() {
     let mut graph = graph(4);
     graph.ir_version = Some(3);

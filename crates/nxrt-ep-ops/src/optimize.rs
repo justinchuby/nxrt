@@ -132,6 +132,66 @@ pub fn current_opset<'a>(source: &'a Graph, provider: &str) -> Result<CurrentOps
     Ok(CurrentOpset { source, converted })
 }
 
+/// Lower an EP-private region whose external ports have already been bound.
+/// Keep internal shape inference. A new static fact or anonymous extent can
+/// still satisfy an unconstrained output, but never rewrite a shared symbol
+/// or a constraint. The caller must check the final exact port contract.
+pub fn lower_closed_region(source: &Graph, provider: &str) -> Result<Option<Graph>> {
+    let std::borrow::Cow::Owned(mut graph) =
+        current_opset(source, provider)?.into_graph_with_static_shape_literals()
+    else {
+        return Ok(None);
+    };
+    if source
+        .outputs()
+        .iter()
+        .all(|&id| source.value(id).shape() == graph.value(id).shape())
+    {
+        return Ok(Some(graph));
+    }
+    use nxrt_ir::{Dim, SymbolConstraints};
+    let mut seen = HashSet::new();
+    let mut shared = HashSet::new();
+    for value in source.values().values() {
+        for &dim in value.shape() {
+            if let Dim::Symbolic(id) = dim
+                && !seen.insert(id)
+            {
+                shared.insert(id);
+            }
+        }
+    }
+    for &id in source.outputs() {
+        for (axis, &dim) in source.value(id).shape().iter().enumerate() {
+            if let Dim::Symbolic(original) = dim
+                && !shared.contains(&original)
+                && matches!(
+                    source.symbol_constraints.get(&original),
+                    Some(SymbolConstraints {
+                        name: Some(_),
+                        min: None,
+                        max: None,
+                        divisible_by: None,
+                        ..
+                    })
+                )
+                && match graph.value(id).shape().get(axis) {
+                    Some(Dim::Static(_)) => true,
+                    Some(Dim::Symbolic(inferred)) => {
+                        !seen.contains(inferred)
+                            && graph.symbol_constraints.get(inferred)
+                                == Some(&SymbolConstraints::new(*inferred, None))
+                    }
+                    None => false,
+                }
+            {
+                graph.value_mut(id).set_dim(axis, dim);
+            }
+        }
+    }
+    Ok(Some(graph))
+}
+
 impl<'a> CurrentOpset<'a> {
     pub fn graph(&self) -> &Graph {
         self.converted
@@ -342,6 +402,29 @@ fn upgrade_with(
 mod tests {
     use super::*;
     use nxrt_ir::{DataType, Node, static_shape};
+
+    #[test]
+    fn closed_region_preserves_dynamic_ports_but_rejects_static_conflicts() {
+        use nxrt_ir::Dim;
+        let mut source = Graph::new();
+        source.set_opset_import("", 17);
+        let x = source.create_named_value("x", DataType::Float32, static_shape([2, 4, 3, 1]));
+        let n = source.create_named_value("length", DataType::Int32, vec![]);
+        let mut shape = ["batch", "length_out", "width"]
+            .map(|name| Dim::Symbolic(source.intern_symbol(name)))
+            .to_vec();
+        shape.push(Dim::Static(2));
+        let y = source.create_named_value("y", DataType::Float32, shape.clone());
+        source.add_input(x);
+        source.add_input(n);
+        source.add_output(y);
+        let id = source.insert_node(Node::new(NodeId(0), "DFT", vec![Some(x), Some(n)], vec![y]));
+        let lowered = lower_closed_region(&source, "test").unwrap().unwrap();
+        assert_eq!(lowered.value(y).shape(), shape);
+        assert_eq!(lowered.node(id).inputs().len(), 3);
+        source.value_mut(y).set_dim(0, Dim::Static(7));
+        assert!(lower_closed_region(&source, "test").is_err());
+    }
 
     #[test]
     fn static_shape_literals_only_fold_conversion_helpers() {

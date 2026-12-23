@@ -31,6 +31,7 @@ pub(super) enum Action {
     Resize13,
     Slice10,
     TopK10,
+    TopK11,
     Scatter11,
     Split18,
     Batch14,
@@ -125,6 +126,14 @@ impl OpAdapter for Builtin {
                 Action::Resize13 => resize13(node, graph)?,
                 Action::Slice10 => slice10(node, graph)?,
                 Action::TopK10 => topk10(node, graph)?,
+                Action::TopK11 => {
+                    if node.attr("largest").is_some() || node.attr("sorted").is_some() {
+                        return incompatible(
+                            "TopK before opset 11 cannot specify largest or sorted; remove the attributes or export at opset 11 or later",
+                        );
+                    }
+                    false
+                }
                 Action::Scatter11 => {
                     if node.inputs().len() < 3 || node.inputs()[..3].iter().any(Option::is_none) {
                         return incompatible("Scatter 10 to 11 requires three present inputs");
@@ -245,6 +254,7 @@ pub(super) fn register(converter: &mut super::VersionConverter) {
     converter.register(Builtin::new("Upsample", 9, 10, Upsample10));
     converter.register(Builtin::new("Slice", 9, 10, Slice10));
     converter.register(Builtin::new("TopK", 9, 10, TopK10));
+    converter.register(Builtin::new("TopK", 10, 11, TopK11));
     converter.register(Builtin::new("Clip", 10, 11, Clip11));
     converter.register(Builtin::new("Dropout", 11, 12, Dropout12));
     converter.register(Builtin::new("Pad", 10, 11, Pad11));
