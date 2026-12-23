@@ -16,6 +16,7 @@ use nxrt_ir::graph_rewrite::PassContext;
 pub struct NativeGraphCompiler {
     load_limits: nxrt_loader::OnnxLoadLimits,
     weights: Arc<WeightStore>,
+    prepared_root_resources: Option<Arc<ExecutionResources>>,
 }
 
 struct NativeRootHostProgram(Executor);
@@ -86,7 +87,14 @@ impl NativeGraphCompiler {
         Self {
             weights,
             load_limits,
+            prepared_root_resources: None,
         }
+    }
+
+    /// Pin the caller's already bound resource envelope for root compilation.
+    pub fn with_prepared_root_resources(mut self, resources: Arc<ExecutionResources>) -> Self {
+        self.prepared_root_resources = Some(resources);
+        self
     }
 
     fn boundary(graph: &Graph, node: &Node) -> Vec<ValueId> {
@@ -587,9 +595,24 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         leaf_provider: Arc<dyn ExecutionProvider>,
         pass_context: &PassContext,
     ) -> nxrt_ep_api::HostRootBuildResult {
+        let same_resources = match (
+            self.prepared_root_resources.as_ref(),
+            request.execution_resources,
+        ) {
+            (None, None) => true,
+            (Some(expected), Some(actual)) => Arc::ptr_eq(expected, actual),
+            _ => false,
+        };
+        if !same_resources {
+            return Err(EpError::KernelFailed(
+                "provider changed the resource envelope of its Host root; compile using exactly the session-provided resources".into(),
+            ).into());
+        }
+        if let Some(resources) = &self.prepared_root_resources {
+            resources.validate_provider(leaf_provider.as_ref())?;
+        }
         let members: HashSet<_> = request.nodes.iter().copied().collect();
         if request.scope != GraphKernelScope::Unscoped
-            || request.execution_resources.is_some()
             || request.inputs != request.graph.inputs()
             || request.outputs != request.graph.outputs()
             || request.nodes.len() != members.len()
@@ -614,7 +637,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             request.graph.clone(),
             self.weights.clone(),
             leaf_provider,
-            None,
+            self.prepared_root_resources.clone(),
             None,
             &self.load_limits,
             FixedHostGraphPolicy {

@@ -109,6 +109,7 @@ pub(super) fn try_compile_host_root(
     preparation: crate::PreparationOptions,
     limits: &nxrt_loader::OnnxLoadLimits,
     model_path: Option<&std::path::Path>,
+    execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
 ) -> Result<Option<Executor>> {
     let device = provider.device_id();
     if !device.is_host_accessible()
@@ -119,13 +120,20 @@ pub(super) fn try_compile_host_root(
     {
         return Ok(None);
     }
+    let resources =
+        crate::executor::bind_execution_resources(provider, weights, execution_resources)?;
     let compiler = nxrt_executor::NativeGraphCompiler::new(weights.clone(), *limits);
+    let compiler = if let Some(resources) = &resources {
+        compiler.with_prepared_root_resources(resources.clone())
+    } else {
+        compiler
+    };
     let mut context = preparation.pass_context(weights, false);
     if let Some(path) = model_path {
         context = context.with_model_path(path);
     }
     let program = provider
-        .try_compile_host_root(graph, &compiler, &context)
+        .try_compile_host_root(graph, &compiler, &context, resources.as_ref())
         .map_err(
             |error| match error.downcast::<nxrt_executor::RuntimeError>() {
                 Ok(error) => SessionError::from(*error),
@@ -155,6 +163,17 @@ pub(super) fn try_compile_host_root(
             "provider '{}' on {device:?} returned a compiled Host root on {:?}; compile with the selected provider's execution context",
             provider.name(),
             executor.device_id(),
+        )));
+    }
+    let same_resources = match (resources.as_ref(), executor.execution_resources()) {
+        (None, None) => true,
+        (Some(expected), Some(actual)) => Arc::ptr_eq(expected, actual),
+        _ => false,
+    };
+    if !same_resources {
+        return Err(SessionError::Internal(format!(
+            "provider '{}' changed the resource envelope of its Host root; compile using exactly the session-provided resources",
+            provider.name(),
         )));
     }
     Ok(Some(executor))
@@ -468,6 +487,7 @@ fn build_ordered_with_policy(
             preparation,
             limits,
             selected.model_path.as_deref(),
+            selected.execution_resources.as_ref(),
         )
     };
     if additional.is_empty() || require_cuda {

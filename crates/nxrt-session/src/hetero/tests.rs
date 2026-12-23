@@ -73,6 +73,7 @@ struct AcceleratorEp {
     host_root_probes: Option<Arc<AtomicUsize>>,
     host_root_rewrite_limits: Mutex<Vec<(bool, bool)>>,
     host_root_failure: Option<&'static str>,
+    host_root_drop_resources: bool,
     reject_initializer_defaults: bool,
     host_compiler_forks: Option<Arc<AtomicUsize>>,
     host_lowered_work: Option<Arc<[KernelStructure]>>,
@@ -108,6 +109,7 @@ impl AcceleratorEp {
             host_root_probes: None,
             host_root_rewrite_limits: Mutex::default(),
             host_root_failure: None,
+            host_root_drop_resources: false,
             reject_initializer_defaults: false,
             host_compiler_forks: None,
             host_lowered_work: None,
@@ -172,6 +174,7 @@ impl ExecutionProvider for AcceleratorEp {
         graph: &Graph,
         compiler: &dyn nxrt_ep_api::GraphKernelCompiler,
         context: &nxrt_ir::graph_rewrite::PassContext,
+        execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
     ) -> nxrt_ep_api::HostRootBuildResult {
         let Some(probes) = &self.host_root_probes else {
             return Ok(None);
@@ -191,7 +194,12 @@ impl ExecutionProvider for AcceleratorEp {
         if let Some(reason) = self.host_root_failure {
             return Err(nxrt_ep_api::EpError::KernelFailed(reason.into()).into());
         }
-        self.inner.try_compile_host_root(graph, compiler, context)
+        self.inner.try_compile_host_root(
+            graph,
+            compiler,
+            context,
+            execution_resources.filter(|_| !self.host_root_drop_resources),
+        )
     }
 
     fn host_region_compiler(&self) -> Option<&dyn nxrt_ep_api::HostRegionCompiler> {
@@ -1237,6 +1245,75 @@ fn selected_host_root_uses_provider_offer_without_concrete_type_dispatch() {
     };
     assert!(error.to_string().contains("test root compilation failed"));
     assert_eq!(probes.load(Ordering::Relaxed), 5);
+}
+
+#[test]
+fn private_host_root_retains_the_exact_prepared_resource_envelope() {
+    use nxrt_ep_api::resources::{ExecutionResources, ResourceDomain};
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    let manager = ProcessMemoryManager::new().unwrap();
+    let ledger = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        1 << 20,
+        0,
+    )));
+    let memory = CpuMemoryResources::default()
+        .with_buffer_memory(CpuBufferMemory::governed(&manager, ledger).unwrap())
+        .unwrap();
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(memory.clone()).unwrap());
+    let resources =
+        Arc::new(ExecutionResources::new(cpu.resource_domain().unwrap().clone(), vec![]).unwrap());
+    let graph = build_chain(&["Relu"]);
+    let build = |provider: Arc<dyn ExecutionProvider>, resources| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights())
+            .execution_provider(provider)
+            .execution_resources(resources)
+            .build()
+    };
+    let mut session = build(cpu.clone(), resources.clone()).unwrap();
+    assert!(session.exec.adopted_native_host_program());
+    let actual = session
+        .exec
+        .single()
+        .unwrap()
+        .execution_resources()
+        .unwrap();
+    assert!(Arc::ptr_eq(actual, &resources));
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let outputs = session.run(&[("x", &input)]).unwrap();
+    assert_eq!(outputs[0].to_vec_f32(), [0., 2., 0., 4.]);
+    assert!(outputs[0].managed_allocation_identity().is_some());
+
+    let foreign = Arc::new(ExecutionResources::new(ResourceDomain::new(&manager), vec![]).unwrap());
+    let error = build(cpu, foreign)
+        .err()
+        .expect("a foreign domain must be rejected");
+    assert!(
+        error.to_string().contains("different model domains"),
+        "{error}"
+    );
+
+    let mut wrapped = AcceleratorEp::new(vec!["Relu"]);
+    wrapped.inner = CpuExecutionProvider::initialized_with_resources(memory).unwrap();
+    wrapped.device = DeviceId::cpu();
+    wrapped.host_compiler_forks = Some(Arc::new(AtomicUsize::new(0)));
+    wrapped.host_root_probes = Some(Arc::new(AtomicUsize::new(0)));
+    wrapped.host_root_drop_resources = true;
+    let error = build(Arc::new(wrapped), resources)
+        .err()
+        .expect("a root cannot discard a prepared envelope");
+    assert!(
+        matches!(
+            error,
+            SessionError::Ep(EpError::KernelFailed(ref reason))
+                if reason.contains("changed the resource envelope")
+        ),
+        "{error}"
+    );
 }
 
 #[test]
@@ -2576,6 +2653,7 @@ fn linked_cpu_keeps_tensor_sequences_and_optionals_private() {
             cpu.as_ref(),
             crate::PreparationOptions::default(),
             &OnnxLoadLimits::default(),
+            None,
             None,
         )
         .unwrap()

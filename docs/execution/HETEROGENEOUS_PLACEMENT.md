@@ -51,6 +51,8 @@ runtime. In eligible default sessions, each Host candidate can compile the
 whole source graph privately before its legacy compatibility path is tried.
 The whole-program path also honors `optimization=none` and `basic`; the
 level limits optional rewrites, not closed-region compilation.
+Eligible roots can borrow prepared execution resources. The adopted executor
+must retain the same envelope, including its validated initializer mappings.
 A root decline keeps that candidate's existing coverage check; an accepted
 root that fails compilation is terminal. If no whole-provider probe wins,
 ordered placement can also accept a single closed Host offer covering the
