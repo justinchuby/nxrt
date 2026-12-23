@@ -8,6 +8,7 @@ use crate::{
         AbsoluteSequence, Seq2SeqLayer, StackNormalization, additive_mask, dimension,
         key_visibility, unsqueeze,
     },
+    models::encoder::mean_pool,
     nn::read_parameter,
 };
 use nxrt_ir::{Attribute, DataType, Graph};
@@ -38,7 +39,41 @@ impl PackedPatchTower {
         self.pooler.as_ref().map(ProbePool::width)
     }
 
+    /// Classify the masked mean of the final patch rows. A missing affine
+    /// represents the source model's identity classifier.
+    pub fn build_classifier(
+        &self,
+        classifier: Option<&LinearWeights>,
+        limits: Limits,
+    ) -> Result<Graph> {
+        let classifier = classifier
+            .map(|weights| self.encoder.linear(weights))
+            .transpose()?;
+        let mut graph = GraphBuilder::new(limits);
+        graph.set_name("packed_patch_classification");
+        let (hidden, mask, _) = self.encode_patches(&mut graph)?;
+        let mut op = graph.ops();
+        let pooled = mean_pool(&mut op, hidden, Some(&mask))?;
+        let logits = if let Some(classifier) = classifier {
+            classifier.forward(&mut op, pooled)?
+        } else {
+            pooled
+        };
+        graph.output("logits", &logits)?;
+        graph.finish()
+    }
+
     pub(super) fn encode_images(&self, graph: &mut GraphBuilder) -> Result<(Value, Option<Value>)> {
+        let (hidden, _, visibility) = self.encode_patches(graph)?;
+        let pooled = self
+            .pooler
+            .as_ref()
+            .map(|p| p.encode(&mut graph.ops(), &hidden, Some(&visibility)))
+            .transpose()?;
+        Ok((hidden, pooled))
+    }
+
+    fn encode_patches(&self, graph: &mut GraphBuilder) -> Result<(Value, Value, Value)> {
         let patch = self.encoder.linear(&self.patches)?;
         let positions = self.encoder.parameter(&self.positions)?;
         let [rows, hidden] = positions.binding().logical_shape.as_slice() else {
@@ -87,12 +122,7 @@ impl PackedPatchTower {
             self.heads,
             &bias,
         )?;
-        let pooled = self
-            .pooler
-            .as_ref()
-            .map(|p| p.encode(&mut op, &hidden, Some(&visibility)))
-            .transpose()?;
-        Ok((hidden, pooled))
+        Ok((hidden, mask, visibility))
     }
 }
 
