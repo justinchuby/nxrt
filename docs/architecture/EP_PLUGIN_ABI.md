@@ -203,10 +203,17 @@ in the original graph's IDs. `strict_device_region_offers` binds each offer to
 that provider, its verified graph projection, and the original initializer
 resolver. Compiling a selected offer validates that same complete region
 again and never substitutes another offer or provider. The resulting kernel
-supports the existing resident invocation path; ordinary mixed sessions still
-need a runner that can borrow
-the caller's Device buffers and stream before they can execute in a mixed
-session.
+supports the existing resident invocation path. Its prebound dispatch path
+also accepts an explicit stream, completed resident inputs, and exclusive
+output and scratch allocations from the same registered Device runtime.
+Scratch loans are whole allocations supplied in callback request order,
+preserving their device allocator's alignment without suballocating them.
+Enqueue does not allocate Device backing, stage tensors, or flush the stream
+in the Native bridge; the caller explicitly finishes the submission before
+using any output. An undersized workspace fails rather than falling back to
+allocation. An abandoned submission or unproven fence quarantines the
+runtime and retains all in-flight owners. This is not capture admission or
+ordinary mixed-session scheduling.
 Referenced provider-owned initializers stay in the Compile projection, not in
 the invocation input list. Unused initializers are not projected or uploaded.
 The plugin still routes its internal kernel slots.

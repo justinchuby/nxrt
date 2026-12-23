@@ -762,7 +762,7 @@ pub(super) struct HostKernelContext<'a> {
     caller_sized_tail_slots: Option<Vec<bool>>,
     scratch: Option<Mutex<HostScratch<'a>>>,
     pub(super) device_scratch: Option<std::cell::RefCell<super::device::DeviceScratch>>,
-    pub(super) stream: Option<super::device::InvocationStream>,
+    pub(super) stream: Option<super::device::ComputeStream>,
     pub(super) device_submission_active: bool,
     pub(super) device_replay: Option<crate::device_recording::ReplaySubmission>,
     pub(super) device_index_seals: [Option<super::device_submission::ActiveIndexSeal>;

@@ -1971,7 +1971,17 @@ unsafe fn alloc_scratch(
     crate::dispatch_probe::ort_call();
     let status = unsafe { get_scratch(ctx, mem_info, bytes.max(1), &mut out) };
     if !status.is_null() {
-        return Err("KernelContext_GetScratchBuffer failed".into());
+        let action = "KernelContext_GetScratchBuffer";
+        let release = api
+            .ReleaseStatus
+            .ok_or_else(|| format!("{action} failed and the host does not expose ReleaseStatus"))?;
+        let reason = unsafe { crate::status::take_status_message(api, status, release) };
+        return Err(format!(
+            "{action} failed for {bytes} bytes: {}",
+            reason
+                .as_deref()
+                .unwrap_or("host did not provide an error message")
+        ));
     }
     if out.is_null() {
         return Err("KernelContext_GetScratchBuffer returned null".into());

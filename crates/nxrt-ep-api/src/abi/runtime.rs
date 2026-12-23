@@ -143,10 +143,7 @@ impl PluginRuntime {
             let info = registration.resolve(explicit).ok_or_else(|| runtime.load_error(
                 &format!("default memory {explicit:?} does not match a registered device allocator (including alignment); use a plugin that registers its device default with EpDevice_AddAllocatorInfo"),
             ))?;
-            runtime.device = Some(super::device::DeviceBoundary {
-                info,
-                transaction: Mutex::new(super::device::DeviceTransaction::Idle),
-            });
+            runtime.device = Some(super::device::DeviceBoundary::new(info));
         } else {
             runtime.require_host_memory_boundary()?;
         }
@@ -525,6 +522,37 @@ pub struct PreparedDeviceInvocation {
 }
 
 impl PreparedDeviceInvocation {
+    /// Open an explicit submission stream for this exact strict Device runtime.
+    pub fn open_device_stream(&self) -> Result<super::PluginDeviceStream> {
+        super::device::PluginDeviceStream::new(&self.kernel.shared)
+    }
+
+    /// Bind one invocation with completed resident inputs and the caller's
+    /// exclusive outputs and ordered whole-allocation scratch loans. Prepare
+    /// outside graph capture. Validation or busy rejection leaves the loans
+    /// with the caller. The dispatch requires an explicit completion fence.
+    pub fn prepare_bound_dispatch(
+        &self,
+        stream: &super::PluginDeviceStream,
+        inputs: &[&super::PluginDeviceTensor],
+        outputs: &mut Vec<super::PluginDeviceAllocation>,
+        scratch: &mut Vec<super::PluginDeviceAllocation>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PreparedDeviceDispatch> {
+        if !self.host_slots.is_empty() {
+            return Err(super::device::kernel_error(
+                "bound dispatch requires resident output dispositions; request explicit readback after finishing the dispatch",
+            ));
+        }
+        let shared = &self.kernel.shared;
+        let contract = shared
+            .device_contract
+            .as_ref()
+            .expect("prepared Device invocation");
+        let partition = contract.invocation_partition(extents)?;
+        super::device::prepare_dispatch(shared, &partition, stream, inputs, outputs, scratch)
+    }
+
     /// Prepare an explicitly certified one-entry paired recurrent recorder.
     #[doc(hidden)]
     pub fn prepare_paired_recurrent_for_turns(
