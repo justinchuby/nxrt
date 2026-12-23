@@ -9,7 +9,7 @@ use crate::{
     bloom, falcon, gpt, gpt_neo, gpt_neox, mpt, opt,
     resolver::PreparedDecoder,
     t5::{self, PreparedEncoderDecoder},
-    vision::{PreparedVision, VisionKind, dinov2, resnet, vit},
+    vision::{PreparedVision, VisionKind, convnext, dinov2, resnet, vit},
 };
 use anyhow::Result;
 use nxrt_mobius::models::dense::RotaryLayout;
@@ -455,6 +455,8 @@ pub(crate) fn causal_prepare(model_type: &str) -> Option<CausalPrepare> {
 
 type VisionPrepare = fn(&[u8], VisionKind) -> Result<PreparedVision>;
 const VISION_PREPARERS: &[(&str, VisionPrepare)] = &[
+    ("convnext", convnext::prepare),
+    ("convnextv2", convnext::prepare_v2),
     ("vit", vit::prepare),
     ("vit_msn", vit::prepare_msn),
     ("resnet", resnet::prepare),

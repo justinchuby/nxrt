@@ -4,6 +4,7 @@ pub mod audio_mmproj;
 pub mod causal_audio;
 mod causal_stack;
 pub mod clip;
+pub mod convnext;
 pub mod decision;
 pub mod dense;
 pub mod depthformer;

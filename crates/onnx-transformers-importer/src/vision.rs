@@ -1,3 +1,4 @@
+pub(crate) mod convnext;
 pub(crate) mod dinov2;
 pub(crate) mod resnet;
 pub(crate) mod vit;
@@ -11,6 +12,7 @@ use nxrt_loader::{AdmittedSafeTensors, WeightStore, bind_graph_keyed_weights};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::{
     clip::{self, ClipDefinition, ClipModel, NormKind, NormWeights, VisionTask},
+    convnext::ConvNextClassifier,
     resnet::ResNetClassifier,
 };
 use serde::Deserialize;
@@ -19,6 +21,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 pub(crate) enum VisionDefinition {
     Transformer(Box<ClipDefinition>),
     Residual(Box<ResNetClassifier>),
+    ConvNext(Box<ConvNextClassifier>),
 }
 
 pub(crate) type PreparedVision = Box<dyn FnOnce(&AdmittedSafeTensors) -> Result<VisionDefinition>>;
@@ -204,6 +207,17 @@ fn import_vision(
             )
         }
         VisionDefinition::Residual(definition) => {
+            let (graph, labels) = definition.build(options.graph_limits)?;
+            (
+                VisionGeometry {
+                    pixel_dimensions: None,
+                    patch_rows: 0,
+                    projected_width: labels,
+                },
+                graph,
+            )
+        }
+        VisionDefinition::ConvNext(definition) => {
             let (graph, labels) = definition.build(options.graph_limits)?;
             (
                 VisionGeometry {

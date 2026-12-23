@@ -245,6 +245,12 @@ It preserves the original convolutions and inference BatchNorm statistics
 for basic and bottleneck stages, then globally averages the final feature
 map before returning raw classifier logits.
 
+`ConvNextForImageClassification` and `ConvNextV2ForImageClassification`
+also admit symbolic image height and width. They retain the original
+depthwise and pointwise weights, with LayerScale for V1 or Global Response
+Normalization for V2. Inputs must be large enough for every downsampling
+stage.
+
 ## Feature extraction
 
 `import_encoder_checkpoint` exports the encoder trunk from local `AlbertModel`,
