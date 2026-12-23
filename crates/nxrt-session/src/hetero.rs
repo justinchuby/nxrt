@@ -971,6 +971,7 @@ impl SessionExecutionLane<'_> {
     }
 
     /// Loan aligned inputs to synchronous Host regions for this invocation.
+    /// Compiled Device regions upload into private ports, including on replay.
     pub fn run_scoped_host_inputs(
         &mut self,
         inputs: &[(&str, crate::HostTensorRef<'_>)],
@@ -4166,6 +4167,9 @@ pub(crate) struct RegionRouting {
     workspaces: nxrt_executor::selected::RegionWorkspaces,
     transfers: TransferRecovery,
     inputs: TensorInputPlan,
+    // Only Native consumers of an external feed can see its borrowed address.
+    // Opaque Device calls always stage feeds in runtime-owned upload storage.
+    private_feed: Option<(NativeRegionId, ValueId)>,
     boundary_ports: std::sync::OnceLock<BoundaryPorts>,
     outputs: Box<[OutputSlot]>,
     host_output_allocator: Option<crate::HostTensorAllocator>,
@@ -4506,7 +4510,7 @@ impl SessionPlan {
         }
 
         let mut copies = HashSet::new();
-        let mut native = smallvec::SmallVec::with_capacity(
+        let mut native = smallvec::SmallVec::<[Executor; 1]>::with_capacity(
             plan.partitions.len().saturating_sub(device_kernels.len()),
         );
         let mut partition_executors = Vec::with_capacity(plan.partitions.len());
@@ -4615,6 +4619,18 @@ impl SessionPlan {
             private_outputs: None,
             transfers: TransferRecovery::default(),
             inputs: TensorInputPlan::new(&graph),
+            private_feed: partition_executors.iter().find_map(|part| {
+                let PartitionRunner::Native(index) = part.runner else {
+                    return None;
+                };
+                if native[index.0].device_id().is_host_accessible() {
+                    return None;
+                }
+                part.input_feeds
+                    .iter()
+                    .find(|feed| matches!(feed.source, InputSource::External))
+                    .map(|feed| (index, feed.value))
+            }),
             boundary_ports: Default::default(),
             outputs,
             host_output_allocator: None,
@@ -4649,13 +4665,13 @@ impl RegionRouting {
         native: &[Executor],
         funding: &nxrt_ep_api::resources::ResourceFunding,
     ) -> Result<crate::HostTensorAllocator> {
-        self.require_host_schedule(native)?;
         // A pending transfer could keep a private owner past restoration.
         // Every boundary here must be consumed synchronously in place.
         let Some(first) = native.first() else {
             return Err(SessionError::UnsupportedModel { reason: "private Host replay needs an owning Native region. Use ordinary execution for a forwarding-only graph".into() });
         };
-        if !self.plan.transfers.is_empty()
+        if self.first_device.is_some()
+            || !self.plan.transfers.is_empty()
             || self
                 .graph
                 .inputs()
@@ -5830,6 +5846,33 @@ impl RegionRouting {
         }
     }
 
+    /// Scope applies to each direct reader. Uploads (including refills
+    /// and fixed append) take logical bytes and retain only their own staging,
+    /// even when completion fails and the runtime quarantines its resources.
+    fn bind_inputs(
+        &mut self,
+        inputs: RegionInputs<'_>,
+        external: impl Fn(ValueId) -> bool,
+    ) -> Result<HashMap<nxrt_ir::SymbolId, usize>> {
+        if matches!(inputs, RegionInputs::ScopedHost(_))
+            && let Some((region, value)) = self.private_feed
+        {
+            let name = self
+                .graph
+                .value(value)
+                .name
+                .as_deref()
+                .unwrap_or("<unnamed>");
+            return Err(SessionError::UnsupportedModel {
+                reason: format!(
+                    "scoped input '{name}' requires synchronous Host access in Native executor {}. Use run_host_inputs to stage private inputs",
+                    region.0
+                ),
+            });
+        }
+        Ok(self.inputs.bind_extents(inputs, external)?)
+    }
+
     pub(crate) fn execute_inputs(
         &mut self,
         native: &mut [Executor],
@@ -5837,10 +5880,7 @@ impl RegionRouting {
         lane: Option<&mut DeviceLane>,
         outputs: RegionOutputs<'_>,
     ) -> Result<()> {
-        if matches!(inputs, RegionInputs::ScopedHost(_)) {
-            self.require_host_schedule(native)?;
-        }
-        let extents = self.inputs.bind_extents(inputs, |_| false)?;
+        let extents = self.bind_inputs(inputs, |_| false)?;
         self.dispatch(
             native,
             inputs,

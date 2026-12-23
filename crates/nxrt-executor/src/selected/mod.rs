@@ -1056,9 +1056,7 @@ mod routed_program_tests;
 mod host_arena;
 mod scoped_bindings;
 pub use host_arena::HostArenaTicket;
-pub use scoped_bindings::{
-    HostWriter, KvTail, caller_sized_kv_tail_shapes, scoped_host_graph_error,
-};
+pub use scoped_bindings::{HostWriter, KvTail, caller_sized_kv_tail_shapes};
 
 #[cfg(test)]
 use crate::session_build;
