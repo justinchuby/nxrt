@@ -1,4 +1,4 @@
-//! SigLIP text features at Transformers 7c10499824af65dad91c0f7e0122ab6282d5994c.
+//! SigLIP and SigLIP2 text features at Transformers 7c10499824af65dad91c0f7e0122ab6282d5994c.
 
 use super::{
     clip_text::metadata_field,
@@ -21,7 +21,31 @@ use nxrt_mobius::{
 use serde::{Deserialize, de::IgnoredAny};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
-pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("siglip_text_model")
+struct Family {
+    paired_key: &'static str,
+    paired_class: &'static str,
+    text_key: &'static str,
+    text_class: &'static str,
+}
+
+const SIGLIP: Family = Family {
+    paired_key: "siglip",
+    paired_class: "SiglipModel",
+    text_key: "siglip_text_model",
+    text_class: "SiglipTextModel",
+};
+const SIGLIP2: Family = Family {
+    paired_key: "siglip2",
+    paired_class: "Siglip2Model",
+    text_key: "siglip2_text_model",
+    text_class: "Siglip2TextModel",
+};
+
+pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new(SIGLIP.text_key)
+    .with_explicit_component("import_siglip_text_checkpoint");
+pub(crate) const SIGLIP2_PAIRED: FamilyRegistration = FamilyRegistration::new(SIGLIP2.paired_key)
+    .with_explicit_component("import_siglip_text_checkpoint");
+pub(crate) const SIGLIP2_TEXT: FamilyRegistration = FamilyRegistration::new(SIGLIP2.text_key)
     .with_explicit_component("import_siglip_text_checkpoint");
 
 pub struct ImportedSiglipText {
@@ -32,7 +56,7 @@ pub struct ImportedSiglipText {
     pub projected_width: usize,
 }
 
-/// Import the text tower from a standalone SiglipTextModel or paired SiglipModel.
+/// Import the text tower from a standalone or paired SigLIP or SigLIP2 checkpoint.
 /// Supply Int64 `input_ids` and binary `attention_mask` as `[batch, sequence]`.
 /// The graph returns normalized-by-LayerNorm `last_hidden_state` and a biased
 /// projection of the final sequence row as `pooler_output`, even for padding.
@@ -120,40 +144,50 @@ fn validate_metadata(fields: &BTreeMap<String, IgnoredAny>) -> Result<()> {
 impl Profile {
     pub(crate) fn read(bytes: &[u8]) -> Result<(Self, bool)> {
         let identity = checkpoint_identity(bytes)?;
-        let (cfg, outer_dtype, paired) = match identity.model_type.as_str() {
-            "siglip" => {
-                let c: PairedConfig = serde_json::from_slice(bytes).context(
-                    "read paired SigLIP config.json; supply the original SiglipModel config",
-                )?;
-                ensure!(
-                    c.architectures.as_slice() == ["SiglipModel"],
-                    "paired SigLIP text extraction requires SiglipModel, got {:?}; use an original paired checkpoint",
-                    c.architectures
-                );
-                validate_metadata(&c.metadata)?;
-                let dtype = declared_dtype(c.dtype.as_deref(), c.torch_dtype.as_deref())?;
-                (c.text_config, dtype, true)
-            }
-            "siglip_text_model" => {
-                let c: TextConfig = serde_json::from_slice(bytes).context(
-                    "read SigLIP text config.json; supply the original SiglipTextModel config",
-                )?;
-                (c, None, false)
-            }
-            other => anyhow::bail!(
-                "SigLIP text import does not support model_type={other:?}; supply SiglipTextModel or paired SiglipModel"
-            ),
+        let family = [SIGLIP, SIGLIP2].into_iter().find(|f| {
+            identity.model_type == f.paired_key || identity.model_type == f.text_key
+        }).with_context(|| {
+            format!("SigLIP text import does not support model_type={:?}; supply a standalone or paired SigLIP or SigLIP2 checkpoint", identity.model_type)
+        })?;
+        let paired = identity.model_type == family.paired_key;
+        let (cfg, outer_dtype) = if paired {
+            let c: PairedConfig = serde_json::from_slice(bytes).with_context(|| {
+                format!(
+                    "read paired {} config.json; supply the original paired checkpoint",
+                    family.paired_class
+                )
+            })?;
+            ensure!(
+                c.architectures.as_slice() == [family.paired_class],
+                "paired {} text extraction requires {}, got {:?}; use an original paired checkpoint",
+                family.paired_key,
+                family.paired_class,
+                c.architectures
+            );
+            validate_metadata(&c.metadata)?;
+            let dtype = declared_dtype(c.dtype.as_deref(), c.torch_dtype.as_deref())?;
+            (c.text_config, dtype)
+        } else {
+            let c: TextConfig = serde_json::from_slice(bytes).with_context(|| {
+                format!(
+                    "read {} config.json; supply the original standalone text checkpoint",
+                    family.text_class
+                )
+            })?;
+            (c, None)
         };
         validate_metadata(&cfg.metadata)?;
         ensure!(
             cfg.model_type
                 .as_deref()
-                .is_none_or(|t| t == "siglip_text_model")
+                .is_none_or(|t| t == family.text_key)
                 && cfg
                     .architectures
                     .as_deref()
-                    .is_none_or(|a| a == ["SiglipTextModel"]),
-            "SigLIP text requires SiglipTextModel, got text model_type={:?}, architectures={:?}; restore the original text config",
+                    .is_none_or(|a| a == [family.text_class]),
+            "text extraction for {} requires {}, got text model_type={:?}, architectures={:?}; restore the original text config",
+            identity.model_type,
+            family.text_class,
             cfg.model_type,
             cfg.architectures
         );
