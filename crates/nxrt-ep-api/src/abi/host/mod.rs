@@ -1,4 +1,5 @@
 use super::memory_info::host_cpu_memory_info;
+use std::cell::RefCell;
 use std::ffi::{CString, c_void};
 use std::ptr;
 use std::sync::{
@@ -98,6 +99,7 @@ impl std::ops::Deref for HostDims {
 }
 
 #[repr(C)]
+#[derive(Clone)]
 pub(super) struct HostTensorTypeAndShapeInfo {
     pub(super) dtype: ort::ONNXTensorElementDataType,
     pub(super) dims: Option<HostDims>,
@@ -751,11 +753,31 @@ impl<'a> InputViews<'a> {
     }
 }
 
+/// A Compute invocation has one scratch owner. Host callbacks may be
+/// concurrent. Device loans stay on the submission thread until its fence.
+#[derive(Default)]
+enum InvocationWorkspace<'a> {
+    #[default]
+    Unconfigured,
+    Host(Mutex<HostScratch<'a>>),
+    Device(RefCell<super::device::DeviceScratch>),
+}
+
+// A synchronous Host callback borrows its caller. A prepared Device
+// context may move into a recorded sequence or outlive the session.
+enum ComputeCaller<'a> {
+    Unbound,
+    Host(
+        &'a Arc<super::code::NativeCodeImage>,
+        Option<&'a crate::resources::ExecutionResources>,
+    ),
+    Device(Arc<super::runtime::PluginKernelShared>),
+}
+
 #[repr(C)]
 pub(super) struct HostKernelContext<'a> {
-    pub(super) native_code: Option<&'a Arc<super::code::NativeCodeImage>>,
+    caller: ComputeCaller<'a>,
     pub(super) output_provider: Option<crate::resources::HostOutputProvider<'a>>,
-    pub(super) resources: Option<&'a crate::resources::ExecutionResources>,
     // Both paths borrow original descriptors and cold bindings. Resolve one
     // thin view on demand without storing or copying a woven descriptor array.
     // Provenance remains a hint, never an owner or funding proof.
@@ -765,8 +787,7 @@ pub(super) struct HostKernelContext<'a> {
     requested_outputs: Option<Vec<bool>>,
     acquired_bound_outputs: Option<Vec<bool>>,
     caller_sized_tail_slots: Option<Vec<bool>>,
-    scratch: Option<Mutex<HostScratch<'a>>>,
-    pub(super) device_scratch: Option<std::cell::RefCell<super::device::DeviceScratch>>,
+    workspace: InvocationWorkspace<'a>,
     pub(super) stream: Option<super::device::ComputeStream>,
     pub(super) device_submission_active: bool,
     pub(super) device_replay: Option<crate::device_recording::ReplaySubmission>,
@@ -831,9 +852,40 @@ fn borrowed_output(output: &mut TensorMut<'_>) -> Result<HostOrtValue> {
 }
 
 impl<'a> HostKernelContext<'a> {
+    pub(super) fn bind_host_caller(
+        &mut self,
+        image: &'a Arc<super::code::NativeCodeImage>,
+        resources: Option<&'a crate::resources::ExecutionResources>,
+    ) {
+        self.caller = ComputeCaller::Host(image, resources);
+    }
+
+    pub(super) fn bind_device_caller(&mut self, kernel: &Arc<super::runtime::PluginKernelShared>) {
+        if kernel.bound_resources.is_some() {
+            self.caller = ComputeCaller::Device(kernel.clone());
+        }
+    }
+
+    pub(super) fn resources(&self) -> Option<&crate::resources::ExecutionResources> {
+        match &self.caller {
+            ComputeCaller::Unbound => None,
+            ComputeCaller::Host(_, resources) => *resources,
+            ComputeCaller::Device(kernel) => kernel.bound_resources.as_deref(),
+        }
+    }
+
+    pub(super) fn native_code(&self) -> Option<&Arc<super::code::NativeCodeImage>> {
+        match &self.caller {
+            ComputeCaller::Unbound => None,
+            ComputeCaller::Host(image, _) => Some(image),
+            ComputeCaller::Device(kernel) => Some(&kernel.runtime.lib),
+        }
+    }
+
     pub(super) fn device(
         inputs: Vec<Option<HostOrtValue>>,
         outputs: Vec<HostOrtValue>,
+        scratch: Option<super::device::DeviceScratch>,
     ) -> HostKernelContext<'static> {
         HostKernelContext {
             input_views: InputViews::Borrowed(&[]),
@@ -842,16 +894,30 @@ impl<'a> HostKernelContext<'a> {
             outputs,
             requested_outputs: None,
             caller_sized_tail_slots: None,
-            scratch: None,
+            workspace: scratch.map_or(InvocationWorkspace::Unconfigured, |owner| {
+                InvocationWorkspace::Device(RefCell::new(owner))
+            }),
             output_provider: None,
-            device_scratch: None,
             device_submission_active: false,
             device_replay: None,
             device_index_seals: [None; crate::device_recording::REPLAY_INDEX_LIMIT],
-            resources: None,
-            native_code: None,
+            caller: ComputeCaller::Unbound,
             stream: None,
         }
+    }
+
+    pub(super) fn device_scratch(&self) -> Option<&RefCell<super::device::DeviceScratch>> {
+        match &self.workspace {
+            InvocationWorkspace::Device(owner) => Some(owner),
+            _ => None,
+        }
+    }
+
+    pub(super) fn take_device_scratch(&mut self) -> super::device::DeviceScratch {
+        let InvocationWorkspace::Device(owner) = std::mem::take(&mut self.workspace) else {
+            unreachable!("completed bound call owns Device scratch")
+        };
+        owner.into_inner()
     }
 
     pub(super) fn device_inputs_mut(&mut self) -> &mut [Option<HostOrtValue>] {
@@ -1084,15 +1150,13 @@ impl<'a> HostKernelContext<'a> {
             requested_outputs: None,
             acquired_bound_outputs,
             caller_sized_tail_slots,
-            scratch: None,
+            workspace: InvocationWorkspace::Unconfigured,
             output_provider: None,
-            device_scratch: None,
             device_submission_active: false,
             device_replay: None,
             device_index_seals: [None; crate::device_recording::REPLAY_INDEX_LIMIT],
             stream: None,
-            resources: None,
-            native_code: None,
+            caller: ComputeCaller::Unbound,
         })
     }
 
@@ -1243,12 +1307,20 @@ impl<'a> HostKernelContext<'a> {
         provider: &'a dyn crate::ExecutionProvider,
         peak: &'a AtomicUsize,
         borrowed: Option<crate::WorkspaceView>,
-    ) {
-        self.scratch = Some(Mutex::new(HostScratch::new(provider, peak, borrowed)));
+    ) -> Result<()> {
+        if !matches!(self.workspace, InvocationWorkspace::Unconfigured) {
+            return Err(EpError::KernelFailed("Compute already owns workspace; finish the current invocation before binding Host scratch".into()));
+        }
+        self.workspace =
+            InvocationWorkspace::Host(Mutex::new(HostScratch::new(provider, peak, borrowed)));
+        Ok(())
     }
 
     pub(super) fn finish_scratch(&mut self, successful_compute: bool) -> Result<()> {
-        let Some(scratch) = self.scratch.take() else {
+        if matches!(self.workspace, InvocationWorkspace::Device(_)) {
+            return Err(EpError::KernelFailed("Host completion cannot release Device scratch; finish the Device submission at its fence".into()));
+        }
+        let InvocationWorkspace::Host(scratch) = std::mem::take(&mut self.workspace) else {
             return Ok(());
         };
         let poisoned = scratch.is_poisoned();

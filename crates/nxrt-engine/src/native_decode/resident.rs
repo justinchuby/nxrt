@@ -274,10 +274,9 @@ impl NativeDecodeSession {
         let mut dispositions = vec![PluginOutputDisposition::Resident; outputs.len()];
         let hidden = hidden_slot.zip(hidden_width).map(|(slot, width)| {
             if let Some(indices) = io.logits_indices_input.as_deref() {
-                let artifact = self.session.graph().nodes().values().next()
-                    .and_then(|node| node.runtime_artifact::<nxrt_ep_api::abi::PluginPartitionArtifact>())
-                    .context("trusted Device hidden output needs its original compiled partition; rebuild the decoder")?;
-                ensure_hidden_independent_of_indices(artifact.shape_graph(), &outputs[slot].name, indices)?;
+                let source = provider.resident_program_source(&self.session)
+                    .context("trusted Device hidden output needs its original compiled program. Rebuild the decoder")?;
+                ensure_hidden_independent_of_indices(source, &outputs[slot].name, indices)?;
             }
             dispositions[slot] = PluginOutputDisposition::Host;
             let embedding = provider.prepare_resident_invocation(&self.session, &dispositions)

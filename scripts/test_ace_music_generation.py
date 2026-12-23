@@ -52,16 +52,22 @@ class CodePolicyTest(FloatWorkflowTest):
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for score, marker in [(False, [17]), (True, [3, 5, 7])]:
-                policy = _text_sampler(32, marker, [30, 31], score=score)
-                _policy_graph(root, "text", 32, policy)
+            for score, marker in [(False, [33]), (True, [3, 5, 7])]:
+                policy = _text_sampler(34, marker, im_end=31, end_of_text=30, score=score)
+                _policy_graph(root, "text", 34, policy)
                 model = ReferenceEvaluator(str(root / "text.onnx"))
-                for sequence in ([7, 3, 4, 7, *marker], [3, 31], [30], [4, 4, 4]):
+                sequences = [[7, 3, 4, 7, *marker], [4, 4, 4]]
+                if not score:
+                    sequences.extend([[3, 31], [30]])
+                for sequence in sequences:
                     size = len(sequence) + int(sequence[-1] != 4)
                     history = np.zeros(size, np.int64)
                     for i, target in enumerate(sequence):
-                        scores = np.full((1, 1, 32), -100, np.float32)
+                        scores = np.full((1, 1, 34), -100, np.float32)
                         scores[0, 0, target] = 100
+                        if score:
+                            # Control tokens outrank every valid ABC token.
+                            scores[0, 0, 30:] = 200
                         token, history, active, done, accepted = model.run(None, {
                             "logits": scores, "codes": history, "index": np.array([i], np.int64),
                             "draws": np.full(size, 0.5, np.float32),
@@ -72,7 +78,11 @@ class CodePolicyTest(FloatWorkflowTest):
                         self.assertEqual(active.tolist(), [i + 1 < len(sequence)])
                         self.assertEqual(accepted.tolist(), [1])
             with self.assertRaisesRegex(ValueError, "LM tokenizer"):
-                _text_sampler(32, [32], [31], score=False)
+                _text_sampler(32, [32], im_end=31, end_of_text=30, score=False)
+            with self.assertRaisesRegex(ValueError, "closing marker"):
+                _text_sampler(34, [30], im_end=31, end_of_text=30, score=True)
+            with self.assertRaisesRegex(ValueError, "LM tokenizer"):
+                _text_sampler(34, [3], im_end=31, end_of_text=None, score=True)
 
     def test_reference_cases_pin_text_order_and_seeds(self):
         import hashlib
@@ -89,18 +99,60 @@ class CodePolicyTest(FloatWorkflowTest):
             cases, sort_keys=True, separators=(",", ":"), ensure_ascii=False
         ).encode()).hexdigest()
         suite = dict(samples=rows, version=2, duration_policy="model", sha256=digest)
-        with patch.object(bench, "SUITE_SHA256", digest):
+        with patch.dict(bench.SUITE_DIGESTS, {2: digest}):
             self.assertEqual(bench.load_cases(suite, texts), cases)
             with self.assertRaisesRegex(ValueError, "Missing example"):
                 bench.load_cases(suite, texts[:1])
             with self.assertRaisesRegex(ValueError, "suite-v2"):
+                bench.load_cases(dict(suite, version=4), texts)
+            with self.assertRaisesRegex(ValueError, "suite v3"):
                 bench.load_cases(dict(suite, version=3), texts)
+            with patch.dict(bench.SUITE_DIGESTS, {3: digest}):
+                self.assertEqual(bench.load_cases(dict(suite, version=3), texts), cases)
             with self.assertRaisesRegex(ValueError, "order"):
                 bench.load_cases(dict(suite, samples=rows[::-1]), texts)
             with self.assertRaisesRegex(ValueError, "prompts"):
                 bench.load_cases(suite, [texts[0], dict(texts[1], lyrics="modified")])
             with self.assertRaisesRegex(ValueError, "seeds"):
                 bench.load_cases(dict(suite, samples=[rows[0], dict(rows[1], seed=10)]), texts)
+
+    def test_component_routes_reach_resident_runner_and_benchmark_report(self):
+        import hashlib
+        import json
+        from unittest.mock import patch
+        import benchmark_ace_music as bench
+        import run_ace_music_planned as runner
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            routes = root / "trusted routes.json"
+            routes.write_text('{"components":{"decoder":{"provider":"test","library":"test.so"}}}')
+            suite = root / "suite.json"
+            suite.write_text('{"version":3}')
+            argv = [str(root), str(suite), str(routes), str(root), "--component-plugins", str(routes)]
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                bench.parse_args(argv + ["--mapped-plugin", "test", "test.so"])
+            args = bench.parse_args(argv)
+            (root / "lm_tokenizer.json").touch()
+            inputs = {"package.solver_evaluations": {"default": 15},
+                      "package.sequence_capacity": {"default": 24576}}
+            pipeline = {"workflow": {"inputs": inputs, "components": {}},
+                        "additional_workflows": dict.fromkeys(
+                            ("plan", "abc", "sample_codes", "sample_until_stop", "render_audio"), {})}
+            (root / "planned.yaml").write_text(json.dumps({"pipeline": pipeline}))
+            with patch.object(bench, "load_cases", return_value=[]), \
+                 patch.object(runner, "Tokenizer"), patch.object(runner.subprocess, "Popen") as popen:
+                popen.return_value.__enter__.return_value.returncode = 0
+                bench.run(args)
+            self.assertEqual(popen.call_args.args[0], [
+                args.runner, "--variant", "planned", "--component-plugins", routes, root.resolve(), "-",
+            ])
+            report = json.loads((root / "results.json").read_text())
+            self.assertEqual(report["suite_version"], 3)
+            self.assertEqual(report["suite_sha256"], bench.SUITE_DIGESTS[3])
+            self.assertEqual(report["provider"], "component_plugins")
+            self.assertEqual(report["component_plugins"], str(routes.resolve()))
+            self.assertEqual(report["component_plugins_sha256"], hashlib.sha256(routes.read_bytes()).hexdigest())
 
     def test_benchmark_retains_completed_songs_on_failure(self):
         from contextlib import nullcontext
@@ -111,7 +163,7 @@ class CodePolicyTest(FloatWorkflowTest):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             data = root / "fixture.json"
-            data.write_text("{}")
+            data.write_text('{"version":2}')
             args = bench.parse_args([str(root), str(data), str(data), str(root), "--fixed-duration"])
             cases = [dict(id=str(n), caption="piano", lyrics="[Intro]", language=None, seed=n) for n in (1, 2)]
             inputs = {"package.solver_evaluations": {"default": 2},
@@ -155,7 +207,7 @@ class CodePolicyTest(FloatWorkflowTest):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             case = {"id": "01", "seed": 9}
-            report = {"suite_sha256": bench.SUITE_SHA256, "status": "complete",
+            report = {"suite_sha256": bench.SUITE_DIGESTS[2], "status": "complete",
                       "mode": "until_stop", "samples": [case]}
             (root / "results.json").write_text(json.dumps(report))
             folder = root / "01"
@@ -163,15 +215,17 @@ class CodePolicyTest(FloatWorkflowTest):
             (folder / "plan.txt").write_text("plan")
             (folder / "abc.txt").write_text("score")
             (folder / "codes.json").write_text('{"prompt_tokens":[2,3],"inputs":["unused"]}')
-            self.assertEqual(bench.frozen_scores(root, [case])["01"], {
+            self.assertEqual(bench.frozen_scores(root, [case], bench.SUITE_DIGESTS[2])["01"], {
                 "plan": "plan", "abc": "score", "prompt_tokens": [2, 3],
             })
             with self.assertRaisesRegex(ValueError, "seeds"):
-                bench.frozen_scores(root, [dict(case, seed=10)])
+                bench.frozen_scores(root, [dict(case, seed=10)], bench.SUITE_DIGESTS[2])
+            with self.assertRaisesRegex(ValueError, "same suite"):
+                bench.frozen_scores(root, [case], bench.SUITE_DIGESTS[3])
             case["music_prompt_sha256"] = bench.music_prompt_digest([2, 4])
             (root / "results.json").write_text(json.dumps(report))
             with self.assertRaisesRegex(ValueError, "Saved prompt"):
-                bench.frozen_scores(root, [case])
+                bench.frozen_scores(root, [case], bench.SUITE_DIGESTS[2])
 
     def test_verification_summary_weights_by_proposals_and_rounds(self):
         from benchmark_ace_music import summarize
@@ -207,6 +261,14 @@ class CodePolicyTest(FloatWorkflowTest):
         result = summarize(rows)
         self.assertEqual(result["realtime"], 1.25)
         self.assertEqual(result["rtf"], 0.8)
+        self.assertAlmostEqual(result["mean_rtf"], 11 / 12)
+        self.assertAlmostEqual(result["single_request_realtime"], 12 / 11)
+        self.assertAlmostEqual(result["stdev_rtf"], (1.5 - 1 / 3) / np.sqrt(2))
+        self.assertAlmostEqual(result["stdev_seconds"], np.sqrt(8))
+        self.assertEqual(result["mean_audio_seconds"], 5)
+        self.assertAlmostEqual(result["stdev_audio_seconds"], np.sqrt(2))
+        self.assertIsNone(summarize(rows[:1])["stdev_rtf"])
+        self.assertIsNone(summarize([])["single_request_realtime"])
         self.assertEqual(result["median_seconds"], 4)
         self.assertEqual(result["stages"]["music"]["tok_s"], 62.5)
         rows[0]["stages_ms"] = {"planned": {"run": 1500}}
@@ -446,6 +508,54 @@ class CodePolicyTest(FloatWorkflowTest):
                     expected[shift] = penalty ** min(count, window)
                     np.testing.assert_array_equal(factors, expected)
 
+    def test_bounded_proposals_preserve_live_draws_history_and_distributions(self):
+        import ace_music_audio_workflow as audio
+        from ace_music_generation import REPETITION_WINDOW, TOP_K, proposal_sampler
+        from onnx_verify import proposal_window
+
+        width = 4
+        size = REPETITION_WINDOW + width
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def compact(op, codes, index, draws):
+                return proposal_window(op, codes, index, draws, history=REPETITION_WINDOW, width=width)
+
+            common = {"codes": audio.IDS, "index": audio.COUNT, "draws": (audio.F, ["frames"])}
+            audio._save_helper(root, "compact", compact, common, {
+                "tokens": (audio.I, [size]), "cursor": audio.COUNT, "uniforms": (audio.F, [size]),
+            })
+            audio._save_helper(root, "step", proposal_sampler(17, CODE_COUNT), {
+                "logits": (audio.F, [1, 1, CODE_COUNT]), **common,
+            }, {
+                "token": (audio.I, [1, 1]), "updated": audio.IDS,
+                "ids": (audio.I, [TOP_K]), "probabilities": (audio.F, [TOP_K]),
+            })
+            window = ReferenceEvaluator(str(root / "compact.onnx"))
+            step = ReferenceEvaluator(str(root / "step.onnx"))
+            rng = np.random.default_rng(93)
+            logits = rng.normal(size=(1, 1, CODE_COUNT)).astype("f")
+            logits[..., :7] += 5
+            for frames, cursor in [(2, 1), (80, 0), (80, 49), (80, 50), (80, 51),
+                                   (15000, 12000), (15000, 14998)]:
+                codes = rng.integers(0, 7, frames, dtype=np.int64)
+                draws = rng.random(frames, dtype=np.float32)
+                index = np.array([cursor], np.int64)
+                local, offset, uniforms = window.run(None, dict(codes=codes, index=index, draws=draws))
+                self.assertEqual(local.shape, (size,))
+                self.assertEqual(uniforms.shape, (size,))
+                for i in range(min(width, frames - cursor)):
+                    def sample(values, pos, stream):
+                        return step.run(None, dict(logits=logits, codes=values, index=pos + i, draws=stream))
+
+                    token, codes, ids, probs = sample(codes, index, draws)
+                    proposed, local, support, mass = sample(local, offset, uniforms)
+                    np.testing.assert_array_equal(token, proposed)
+                    np.testing.assert_array_equal(ids, support)
+                    np.testing.assert_array_equal(probs, mass)
+            for history, width in [(-1, 2), (2, 0), (None, 4)]:
+                with self.assertRaisesRegex(ValueError, "history"):
+                    proposal_window(None, None, None, None, history=history, width=width)
+
     def test_draft_reports_the_penalized_truncated_distribution_it_samples(self):
         import ace_music_audio_workflow as audio
         from ace_music_generation import TOP_K, proposal_sampler
@@ -568,6 +678,67 @@ class CodePolicyTest(FloatWorkflowTest):
                     masked = fixed.run(None, feeds)
                     np.testing.assert_array_equal(masked[1], [0, 2, 3, 4, 0, 0])
                     self.assertFalse(masked[5].item())
+
+    def test_proposal_support_uses_the_same_negative_terminal_ids_as_verification(self):
+        import ace_music_audio_workflow as audio
+        from ace_music_generation import TOP_K, proposal_sampler
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stops = (3, 8)
+            width = CODE_COUNT + len(stops)
+            audio._save_helper(root, "draft", proposal_sampler(19, width, stops=stops), {
+                "logits": (audio.F, [1, 1, width]), "codes": audio.IDS,
+                "index": audio.COUNT, "draws": (audio.F, ["frames"]),
+            }, {
+                "token": (audio.I, [1, 1]), "updated": audio.IDS,
+                "ids": (audio.I, [TOP_K]), "probabilities": (audio.F, [TOP_K]),
+            })
+            model = ReferenceEvaluator(str(root / "draft.onnx"))
+            for col, token in enumerate((*stops, 19)):
+                scores = np.full((1, 1, width), -100, np.float32)
+                scores[0, 0, col] = 100
+                selected, history, support, masses = model.run(None, {
+                    "logits": scores, "codes": np.array([0, 1, 0], np.int64),
+                    "index": np.array([2], np.int64), "draws": np.full(3, 0.5, np.float32),
+                })
+                self.assertEqual(selected.item(), token)
+                self.assertEqual(history[-1], col - len(stops))
+                self.assertEqual(support[0], history[-1])
+                self.assertEqual(masses[0], 1)
+
+    def test_drafted_terminal_commits_only_earlier_music_or_takes_correction(self):
+        from ace_music_generation import write_verify_policy
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stops = (3, 8)
+            write_verify_policy(root, 19, request_draws=True, stops=stops, until_stop=True)
+            verify = ReferenceEvaluator(str(root / "stop_verify_policy.onnx"))
+            for where in range(3):
+                for col, stop in enumerate(stops):
+                    draft = np.array([21, 22, 23], np.int64)
+                    draft[where] = stop
+                    support = np.tile(np.arange(100, dtype=np.int64), (4, 1))
+                    support[where, where + 2] = col - len(stops)
+                    q = np.zeros_like(support, dtype=np.float32)
+                    q[range(3), [2, 3, 4]] = 1
+                    for accept in (True, False):
+                        logits = np.full((1, 4, CODE_COUNT + 2), -100, np.float32)
+                        logits[0, range(4), [4, 5, 6, 7]] = 10
+                        logits[0, where, col if accept else 9] = 100
+                        result = verify.run(None, {
+                            "logits": logits, "codes": np.zeros(6, np.int64), "index": np.array([1], np.int64),
+                            "proposals": draft, "proposal_ids": support, "proposal_probs": q,
+                            "counts": np.zeros(2, np.int64), "accept_draws": np.full(6, 0.5, np.float32),
+                            "redraws": np.full(6, 0.5, np.float32),
+                        })
+                        expected = [0] + [2, 3][:where] + [col - 2 if accept else 7] + [0] * (4 - where)
+                        np.testing.assert_array_equal(result[1], expected)
+                        self.assertEqual(result[0].item(), stop if accept else 26)
+                        self.assertEqual([x.item() for x in result[2:7]],
+                                         [where + 2, where + 1, 3 - where, accept, not accept])
+                        np.testing.assert_array_equal(result[-1], [1, 3])
 
     def test_verify_repetition_expires_one_code_per_accepted_proposal(self):
         import onnx
@@ -1475,6 +1646,7 @@ class DraftGraphTest(FloatWorkflowTest):
 
     def _check_parallel_block(self, model_type, offset):
         import ace_music_dspark as draft
+        import onnx
         import onnx_ir as ir
 
         cfg = dict(
@@ -1519,10 +1691,11 @@ class DraftGraphTest(FloatWorkflowTest):
                 q = op.Expand([1.0], [1])
                 return op.Unsqueeze(op.Add(local, [4]), [0]), op.ScatterElements(codes, index, local), local, q
 
-            draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, tensor, sample=greedy)
+            draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, tensor, sample=greedy, sample_history=0)
 
             def run(name, **inputs):
-                return ReferenceEvaluator(str(Path(directory) / f"draft_{name}.onnx")).run(None, inputs)
+                artifact = "stop_draft_propose" if name == "propose_stop" else f"draft_{name}"
+                return ReferenceEvaluator(str(Path(directory) / f"{artifact}.onnx")).run(None, inputs)
 
             features = rng.normal(size=(2, 2, 8)).astype("f")
             pos = np.array([[0, 1], [2, 3]], np.int64)
@@ -1585,7 +1758,7 @@ class DraftGraphTest(FloatWorkflowTest):
 
             for width in (1, 2):
                 draft.export_graphs(
-                    directory, cfg, taps, slice(4, 9), 16, tensor, sample=greedy,
+                    directory, cfg, taps, slice(4, 9), 16, tensor, sample=greedy, sample_history=0,
                     draft_width=width,
                 )
                 short, = run("block", anchor=ids[:, :1], positions=positions[:, :width],
@@ -1599,12 +1772,91 @@ class DraftGraphTest(FloatWorkflowTest):
                 np.testing.assert_array_equal(verify, [sequence[:width + 1]])
                 np.testing.assert_array_equal(support[:-1, 0], proposed - 4)
                 np.testing.assert_array_equal(probs[:, 0], [1] * width + [0])
+
+            def stop_weights(name, rows):
+                if name == "lm_head.weight":
+                    return ir.tensor(np.zeros_like(w["lm_head"])[rows])
+                if name == "markov_head.markov_w1.weight":
+                    return ir.tensor(np.ones_like(w["markov_head.markov_w1"]))
+                if name == "markov_head.markov_w2.weight":
+                    # Control 2 is not a stop. Terminal 3 beats music token 7.
+                    value = np.zeros_like(w["markov_head.markov_w2"])
+                    value[[2, 3, 7]] = [[30, 30], [20, 20], [10, 10]]
+                    return ir.tensor(value[rows])
+                return tensor(name, rows)
+
+            def greedy_stop(op, row, codes, index, draws):
+                choice = op.Reshape(op.ArgMax(row, axis=-1, keepdims=0), [1])
+                token = op.Gather([1, 3, 4, 5, 6, 7, 8], choice)
+                local = op.Sub(choice, [2])
+                return op.Unsqueeze(token, [0]), op.ScatterElements(codes, index, local), local, op.Expand([1.0], [1])
+
+            draft.export_graphs(
+                directory, cfg, taps, slice(4, 9), 16, stop_weights,
+                sample=greedy, sample_history=0, stop_rows=(1, 3), stop_sample=greedy_stop,
+            )
+            shared, = run("features", **history, anchor=ids[:1, :1])
+            for head in ("draft_propose", "stop_draft_propose"):
+                graph = onnx.load(Path(directory) / f"{head}.onnx", load_external_data=False).graph
+                self.assertEqual({v.name for v in graph.input}, {"features", "anchor", "codes", "index", "draws"})
+                self.assertFalse(any(w.name.startswith(("layers.", "embed_tokens.")) for w in graph.initializer))
+            for enabled, expected_id, local_id in [(False, 7, 3), (True, 3, -1)]:
+                proposed, verify, support, probs = run(
+                    "propose" if not enabled else "propose_stop", features=shared, anchor=ids[:1, :1],
+                    index=np.array([1], np.int64), codes=np.zeros(5, np.int64), draws=np.zeros(5, np.float32),
+                )
+                np.testing.assert_array_equal(proposed, [expected_id] * 3)
+                np.testing.assert_array_equal(verify[0, 1:], proposed)
+                np.testing.assert_array_equal(support[:-1, 0], [local_id] * 3)
+                np.testing.assert_array_equal(probs[:, 0], [1, 1, 1, 0])
+
+            # Compare compact proposals to the unrestricted scorer with
+            # a mask outside the codebook and anchors at both boundaries.
+            for stops in ((), (1, 3)):
+                baseline = []
+                for compact in (False, True):
+                    draft.export_graphs(
+                        directory, dict(cfg, mask_token_id=10), taps, slice(4, 9), 16, tensor,
+                        sample=greedy, sample_history=0, stop_rows=stops,
+                        stop_sample=greedy_stop if stops else None, music_only_proposals=compact,
+                    )
+                    start = (1 if stops else 4) if compact else 0
+                    stage = "features" if stops else "propose"
+                    graph = ir.load(Path(directory) / f"draft_{stage}.onnx").graph
+                    np.testing.assert_array_equal(
+                        graph.initializers["embed_tokens.weight"].const_value.numpy(), w["embed_tokens"][start:]
+                    )
+                    for head in (("draft_propose", "stop_draft_propose") if stops else ("draft_propose",)):
+                        graph = ir.load(Path(directory) / f"{head}.onnx").graph
+                        end = 9 if compact else 11
+                        np.testing.assert_array_equal(
+                            graph.initializers["markov_head.markov_w1.weight"].const_value.numpy(),
+                            w["markov_head.markov_w1"][start:end],
+                        )
+                    results = []
+                    for token in (4, 8):
+                        anchor = np.array([[token]], np.int64)
+                        inputs = history
+                        if stops:
+                            features, = run("features", **history, anchor=anchor)
+                            results.append(features)
+                            inputs = {"features": features}
+                        for head in (("propose", "propose_stop") if stops else ("propose",)):
+                            results.extend(run(
+                                head, **inputs, anchor=anchor, index=np.array([1], np.int64),
+                                codes=np.zeros(5, np.int64), draws=np.zeros(5, np.float32),
+                            ))
+                    if compact:
+                        for got, want in zip(results, baseline, strict=True):
+                            np.testing.assert_array_equal(got, want)
+                    baseline = results
+
             angles = np.arange(16, dtype=np.float32)[:, None]
             for dtype in (ir.DataType.FLOAT16, ir.DataType.BFLOAT16):
                 def low_precision(name, rows, dtype=dtype):
                     return ir.tensor(tensor(name, rows).numpy().astype(dtype.numpy()))
 
-                draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, low_precision, sample=greedy)
+                draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, low_precision, sample=greedy, sample_history=0)
                 for stage in ("append", "block", "extend", "propose"):
                     graph = ir.load(Path(directory) / f"draft_{stage}.onnx").graph
                     rotations = [n for n in graph if n.op_type == "RotaryEmbedding"]
@@ -1631,6 +1883,8 @@ class DraftGraphTest(FloatWorkflowTest):
             for invalid in (0, -1, 4, True):
                 with self.assertRaisesRegex(ValueError, "draft width"):
                     draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, tensor, draft_width=invalid)
+            with self.assertRaisesRegex(ValueError, "sample_history"):
+                draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, tensor, sample=greedy)
 
 
 class PrefixCommitTest(FloatWorkflowTest):
@@ -1655,6 +1909,9 @@ class PrefixCommitTest(FloatWorkflowTest):
         _bind_state_precision(groups, "model", graph)
         self.assertEqual([(p["contract"]["dtype"], p["layers"]["indices"]) for p in ports["model"]],
                          [("bfloat16", [0, 2]), ("float16", [1]), ("float32", [3])])
+        with self.assertRaisesRegex(ValueError, "match the empty seed"):
+            _bind_state_precision({"kv": {"kind": "full_attention", "port_templates": {"model": [template]}}},
+                                  "model", graph)
         graph.output[0].type.tensor_type.elem_type = types.FLOAT
         with self.assertRaisesRegex(ValueError, r"model.*past\.0.*next\.0"):
             _bind_state_precision(groups, "model", graph)

@@ -3,7 +3,6 @@
 use std::{path::PathBuf, sync::Arc};
 
 use nxrt_ep_api::DeviceGraphExecutable;
-use nxrt_ep_api::abi::PluginPartitionArtifact;
 use nxrt_ep_api::device_recording::FixedReplayStorage;
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{DataType, DeviceType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
@@ -265,6 +264,17 @@ fn ml_float16_tree_rounds_scores_on_cuda() -> Result<(), Box<dyn std::error::Err
 
 type SessionResult = Result<InferenceSession, Box<dyn std::error::Error>>;
 
+fn assert_whole_cuda(session: &InferenceSession) {
+    let plan = session
+        .heterogeneous_plan()
+        .expect("complete CUDA placement");
+    assert_eq!(plan.partitions.len(), 1);
+    let region = &plan.partitions[0];
+    assert_eq!(region.device, nxrt_ir::DeviceId::new(DeviceType::Cuda, 0));
+    assert_eq!(region.nodes.len(), session.graph().num_nodes());
+    assert!(plan.transfers.is_empty());
+}
+
 fn strict_cuda_ml_builder() -> Result<impl Fn(Graph) -> SessionResult, Box<dyn std::error::Error>> {
     let library = cuda_plugin_path()?;
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
@@ -289,12 +299,7 @@ fn strict_cuda_ml_builder() -> Result<impl Fn(Graph) -> SessionResult, Box<dyn s
             .execution_provider(plugin.clone())
             .option("opset_conversion", "strict")
             .build()?;
-        for node in session.graph().nodes().values() {
-            let artifact = node
-                .runtime_artifact::<PluginPartitionArtifact>()
-                .expect("all converted operators must run on CUDA");
-            assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-        }
+        assert_whole_cuda(&session);
         Ok(session)
     })
 }
@@ -759,15 +764,7 @@ fn check_configured_fixed_pair_replay(
     let ledger = new_ledger();
     let mut gpu = build(source.clone(), true, ledger.clone())?;
     assert!(gpu.execution_provider_fallback_report().is_none());
-    assert_eq!(gpu.graph().num_nodes(), 1);
-    let artifact = gpu
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("one exact configured CUDA partition");
+    assert_whole_cuda(&gpu);
     let in_slot = |name| {
         gpu.inputs()
             .iter()
@@ -786,7 +783,7 @@ fn check_configured_fixed_pair_replay(
     ];
     let mut dispositions = [PluginOutputDisposition::Resident; 3];
     dispositions[out_slot("y")] = PluginOutputDisposition::Host;
-    let invocation = artifact.kernel().prepare_device_invocation(&dispositions)?;
+    let invocation = gpu.prepare_resident_invocation(&dispositions)?;
     let query_symbol = if transition {
         let [_, nxrt_ir::Dim::Symbolic(symbol)] = source.value(source.inputs()[5]).shape() else {
             panic!("transition positions must share the declared width symbol");
@@ -1094,15 +1091,7 @@ fn check_configured_fixed_pair_replay(
                 continue;
             }
         };
-        assert_eq!(ordinary.graph().num_nodes(), 1);
-        let artifact = ordinary
-            .graph()
-            .nodes()
-            .values()
-            .next()
-            .unwrap()
-            .runtime_artifact::<PluginPartitionArtifact>()
-            .expect("strict CUDA partition");
+        assert_whole_cuda(&ordinary);
         let input = |name| {
             ordinary
                 .inputs()
@@ -1122,7 +1111,7 @@ fn check_configured_fixed_pair_replay(
         for (_, carry) in pairs {
             dispositions[carry] = PluginOutputDisposition::Resident;
         }
-        let invocation = artifact.kernel().prepare_device_invocation(&dispositions)?;
+        let invocation = ordinary.prepare_resident_invocation(&dispositions)?;
         let error = invocation
             .prepare_fixed_pair_replay(&HashMap::new(), &pairs, storage)
             .err()
@@ -1268,17 +1257,8 @@ fn configured_cuda_standard_attention_preserves_mask_semantics()
             format!("configured CUDA Attention failed to compile mask {dtype:?}: {error:#}")
         })?;
         assert!(device.execution_provider_fallback_report().is_none());
-        assert_eq!(device.graph().num_nodes(), 1);
-        let artifact = device
-            .graph()
-            .nodes()
-            .values()
-            .next()
-            .unwrap()
-            .runtime_artifact::<PluginPartitionArtifact>()
-            .expect("configured CUDA must compile Attention on the selected device");
-        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-        let partition = artifact.shape_graph();
+        assert_whole_cuda(&device);
+        let partition = device.graph();
         assert_eq!(
             partition.num_nodes(),
             1 + usize::from(dtype == Some(DataType::Bool))
@@ -1577,17 +1557,8 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
 
     let mut session = build(false, false, false, false)?;
     assert!(session.execution_provider_fallback_report().is_none());
-    assert_eq!(session.graph().num_nodes(), 1);
-    let artifact = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("strict configured partition");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-    let projected = artifact.shape_graph();
+    assert_whole_cuda(&session);
+    let projected = session.graph();
     assert_eq!(
         projected.inputs().len(),
         1,
@@ -1621,17 +1592,8 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
     );
     let mut decoder = build(true, false, false, false)?;
     assert!(decoder.execution_provider_fallback_report().is_none());
-    assert_eq!(decoder.graph().num_nodes(), 1);
-    let artifact = decoder
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("configured CUDA decoder partition");
-    let projected = artifact.shape_graph();
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert_whole_cuda(&decoder);
+    let projected = decoder.graph();
     assert_eq!(
         projected.inputs().len(),
         1,
@@ -1713,6 +1675,18 @@ fn explicit_cuda_missing_plugin_never_falls_back() -> Result<(), Box<dyn std::er
 }
 
 #[cfg(feature = "cuda")]
+fn heterogeneous_placement_disabled() -> bool {
+    std::env::var_os("NXRT_HETERO").is_some_and(|value| {
+        !value.to_str().is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on"
+            )
+        })
+    })
+}
+
+#[cfg(feature = "cuda")]
 fn explicit_cuda_preference() -> nxrt_session::DevicePreference {
     nxrt_session::DevicePreference::Explicit {
         device_type: DeviceType::Cuda,
@@ -1725,38 +1699,38 @@ fn explicit_cuda_preference() -> nxrt_session::DevicePreference {
 #[ignore = "requires device 0 and the configured CUDA cdylib discoverable by ordinary Session selection"]
 fn explicit_cuda_device_preferences_use_the_configured_plugin()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut session = InferenceSession::builder()
-        .model_graph(relu_graph(2), Default::default())
-        .device(explicit_cuda_preference())
-        .build()?;
-    assert!(session.execution_provider_fallback_report().is_none());
-    let node = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .expect("one CUDA partition");
-    let artifact = node
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("explicit CUDA must load a Device plugin partition");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-    let x = Tensor::from_f32(&[2], &[-2., 3.])?;
-    assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [0., 3.]);
-    let mut preferred = InferenceSession::builder()
-        .model_graph(relu_graph(2), Default::default())
-        .device(nxrt_session::DevicePreference::Gpu { index: Some(0) })
-        .build()?;
-    assert!(preferred.execution_provider_fallback_report().is_none());
-    let partition = preferred
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("generic GPU selection must load a Device plugin partition");
-    assert_eq!(partition.kernel().registered_device_ordinal(), Some(0));
-    assert_eq!(preferred.run(&[("x", &x)])?[0].to_vec_f32(), [0., 3.]);
+    for (preference, strict) in [
+        (explicit_cuda_preference(), true),
+        (
+            nxrt_session::DevicePreference::Gpu { index: Some(0) },
+            false,
+        ),
+    ] {
+        let mut session = InferenceSession::builder()
+            .model_graph(relu_graph(2), Default::default())
+            .device(preference)
+            .runtime_policy(nxrt_session::SessionRuntimePolicy::default().with_require_cuda(strict))
+            .build()?;
+        assert!(session.execution_provider_fallback_report().is_none());
+        {
+            let plan = session
+                .heterogeneous_plan()
+                .expect("one ordinary CUDA region");
+            assert_eq!(plan.partitions.len(), 1);
+            assert_eq!(plan.partitions[0].device.device_type, DeviceType::Cuda);
+            assert_eq!(plan.partitions[0].device.index, 0);
+            assert!(plan.transfers.is_empty());
+            let mut lane = session.execution_lane();
+            lane.enable_fixed_sequence_capture()?;
+            for (values, expected) in [([-2., 3.], [0., 3.]), ([4., -5.], [4., 0.])] {
+                let x = Tensor::from_f32(&[2], &values)?;
+                assert_eq!(lane.run(&[("x", &x)])?[0].to_vec_f32(), expected);
+                assert_eq!(lane.captured_device_sequence_count(), 1);
+            }
+        }
+        let x = Tensor::from_f32(&[2], &[-2., 3.])?;
+        assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [0., 3.]);
+    }
     Ok(())
 }
 
@@ -1830,14 +1804,7 @@ fn built_in_cuda_selects_a_complete_mixed_region_cover() -> Result<(), Box<dyn s
             .build(),
     );
     let session = builder().build();
-    if std::env::var_os("NXRT_HETERO").is_some_and(|value| {
-        !value.to_str().is_some_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "on"
-            )
-        })
-    }) {
+    if heterogeneous_placement_disabled() {
         assert_strict_decline(session);
         return Ok(());
     }
@@ -1910,17 +1877,7 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
     };
 
     let mut session = build(library.clone(), 4)?;
-    let nodes: Vec<_> = session
-        .graph()
-        .nodes()
-        .values()
-        .map(|n| n.op_type.as_str())
-        .collect();
-    assert_eq!(
-        nodes,
-        ["NativePluginFused"],
-        "Relu must execute in the CUDA plugin"
-    );
+    assert_whole_cuda(&session);
     let x = Tensor::from_f32(&[4], &[-3., 2., -1., 5.])?;
     let outputs = session.run(&[("x", &x)])?;
     assert_eq!(outputs.len(), 1);
@@ -2031,6 +1988,56 @@ fn built_in_cuda_batches_only_liveness_safe_device_sequences()
             if shared_input { vec![3; 2] } else { vec![1; 6] },
             "{report}, shared_input={shared_input}",
         );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn selected_whole_cuda_region_replays_on_the_shared_lane() -> Result<(), Box<dyn std::error::Error>>
+{
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::LeaseLedger;
+
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let provider = governed_legacy_provider(ledger, PluginDeviceGeometry::Static)?;
+    let host = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let relu = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
+    let mut cpu = InferenceSession::from_graph(graph.clone())?;
+    // SAFETY: the first-party CUDA image retains every compiled ComputeInfo.
+    let mut session = unsafe {
+        InferenceSession::try_from_device_regions(
+            &graph,
+            &Arc::new(nxrt_loader::WeightStore::new()),
+            host,
+            provider,
+            64 << 10,
+            &nxrt_loader::OnnxLoadLimits::default(),
+        )
+    }?
+    .expect("CUDA must admit the complete static Relu graph");
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(plan.partitions.len(), 1);
+    assert_eq!(plan.partitions[0].device.device_type, DeviceType::Cuda);
+    assert_eq!(plan.partitions[0].nodes, [relu]);
+    assert!(plan.transfers.is_empty());
+    let mut lane = session.execution_lane();
+    lane.enable_fixed_sequence_capture()?;
+    for values in [[-1., 3.], [4., -2.], [-1., 3.]] {
+        let x = Tensor::from_f32(&[2], &values)?;
+        let feeds = [("x", &x)];
+        let expected = cpu.run(&feeds)?;
+        let outputs = lane.run(&feeds)?;
+        assert_eq!(outputs[0].to_vec_f32(), expected[0].to_vec_f32());
+        assert_eq!(lane.captured_device_sequence_count(), 1);
     }
     Ok(())
 }
@@ -2848,7 +2855,14 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
     let run = |invocation: &PreparedDeviceInvocation, inputs: &[&PluginDeviceTensor]| {
         let mut output = vec![stream.allocate(8)?];
         let mut warmed = invocation
-            .prepare_bound_warmup(&stream, inputs, &mut output, 64 << 10, None)?
+            .prepare_budgeted_dispatch(
+                &stream,
+                inputs,
+                &mut output,
+                &mut Vec::new(),
+                64 << 10,
+                None,
+            )?
             .run()?;
         assert!(
             !warmed.scratch.is_empty(),
@@ -2856,23 +2870,37 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
         );
         let cold = stream.readback(&warmed.outputs[0])?;
         let sizes: Vec<_> = warmed.scratch.iter().map(|loan| loan.byte_len()).collect();
-        for _ in 0..2 {
+        for dynamic in [true, false] {
             let output = warmed
                 .outputs
                 .pop()
                 .expect("one completed output")
                 .try_into_allocation()
                 .unwrap_or_else(|_| panic!("the fenced output has no outstanding readers"));
-            warmed = invocation
-                .prepare_bound_dispatch(
-                    &stream,
-                    inputs,
-                    &mut vec![output],
-                    &mut warmed.scratch,
-                    None,
-                )?
-                .enqueue()?
-                .finish_with_scratch()?;
+            warmed = if dynamic {
+                invocation
+                    .prepare_budgeted_dispatch(
+                        &stream,
+                        inputs,
+                        &mut vec![output],
+                        &mut warmed.scratch,
+                        64 << 10,
+                        None,
+                    )?
+                    .run()?
+            } else {
+                invocation
+                    .prepare_bound_dispatch(
+                        &stream,
+                        inputs,
+                        &mut vec![output],
+                        &mut warmed.scratch,
+                        None,
+                    )?
+                    .enqueue()?
+                    .finish_with_scratch()?
+            };
+            assert_eq!(stream.readback(&warmed.outputs[0])?, cold);
             assert_eq!(
                 warmed
                     .scratch
@@ -3189,24 +3217,12 @@ fn check_legacy_cuda_region_against_cpu(
         session.graph().value(session.graph().outputs()[0]).shape(),
         output_shape
     );
-    assert!(session.graph().initializers().is_empty());
-    assert_eq!(session.graph().num_nodes(), 1);
+    assert_whole_cuda(&session);
     assert!(
         ledger.used(Tier::Device) > 0,
         "private shape operands are governed"
     );
-    let artifact = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("compiled CUDA region");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-    let invocation = artifact
-        .kernel()
-        .prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    let invocation = session.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
     let resident = invocation.upload_input(0, input.as_bytes(), None)?;
     let output = invocation.run(vec![PluginDeviceInput::Resident(&resident)], None)?;
     let [PluginDeviceOutput::Host(bytes)] = output.as_slice() else {
@@ -3579,13 +3595,7 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
     }
     ledger.set_limit(Tier::Device, 64 << 20);
     let mut funded = build(relu_graph(4))?;
-    let nodes: Vec<_> = funded
-        .graph()
-        .nodes()
-        .values()
-        .map(|n| n.op_type.as_str())
-        .collect();
-    assert_eq!(nodes, ["NativePluginFused"]);
+    assert_whole_cuda(&funded);
     assert_eq!(observed.largest_claim.load(Ordering::Relaxed), 0);
     let outputs = funded.run(&[("x", &input)])?;
     assert_eq!(outputs[0].to_vec_f32(), [0., 2., 0., 5.]);
@@ -3648,15 +3658,7 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
         ledger.used(Tier::Device) >= 4,
         "Compile must fund the initializer before Run"
     );
-    assert_eq!(
-        funded
-            .graph()
-            .nodes()
-            .values()
-            .map(|n| n.op_type.as_str())
-            .collect::<Vec<_>>(),
-        ["NativePluginFused"]
-    );
+    assert_whole_cuda(&funded);
     for _ in 0..2 {
         let outputs = funded.run(&[("x", &input)])?;
         assert_eq!(outputs[0].to_vec_f32(), [1., 6., 3., 9.]);

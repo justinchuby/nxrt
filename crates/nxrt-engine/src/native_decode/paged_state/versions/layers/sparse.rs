@@ -87,12 +87,38 @@ impl<C, I, R, F> SparsePagedLayers<'_, C, I, R, F> {
         Ok(RecoveryPlan { direct, matched })
     }
 
+    /// Reject every proposed row and derive a new carry from the pinned
+    /// base. No replay is needed. Drop the proposal instead to abort.
+    pub fn publish_base_with(
+        self,
+        finalize: impl FnOnce(&C) -> Result<C>,
+    ) -> Result<VersionPin<PagedBundle<C>>> {
+        self.pending.publish_base_with(finalize)
+    }
+
     /// Refuse insufficient replay budget before any replay or trimming.
     /// A failure discards the private fork, including any reconstructed rows.
     pub fn publish_prefix(
+        self,
+        accepted: NonZeroUsize,
+        max_replay: usize,
+    ) -> Result<RecoveredPrefix<C>>
+    where
+        F: FnMut(&mut PagedLayerStep<'_>, &C, &I) -> Result<(C, R)>,
+        R: PartialEq,
+    {
+        self.publish_prefix_with(accepted, max_replay, |_, _| Ok(()))
+    }
+
+    /// Finalize the recovered private carry only after every replayed output
+    /// matches. The callback receives the accepted proposal outputs once,
+    /// outside all locks. Keep all effects local until the returned pin proves
+    /// publication. Cancellation or a callback error discards the whole cut.
+    pub fn publish_prefix_with(
         mut self,
         accepted: NonZeroUsize,
         max_replay: usize,
+        finalize: impl FnOnce(&mut C, &[R]) -> Result<()>,
     ) -> Result<RecoveredPrefix<C>>
     where
         F: FnMut(&mut PagedLayerStep<'_>, &C, &I) -> Result<(C, R)>,
@@ -153,7 +179,7 @@ impl<C, I, R, F> SparsePagedLayers<'_, C, I, R, F> {
         }
         let carry =
             current.context("missing accepted carry, retry with exact per-step checkpoints")?;
-        let pin = ticket.publish_pinned(PagedBundle { history, carry })?;
+        let pin = super::publish_selected(ticket, history, carry, outputs, accepted, finalize)?;
         Ok(RecoveredPrefix {
             pin,
             plan,

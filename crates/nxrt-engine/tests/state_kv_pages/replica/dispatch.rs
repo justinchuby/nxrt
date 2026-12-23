@@ -1,3 +1,5 @@
+#[path = "dispatch/chunks.rs"]
+mod chunks;
 use super::*;
 use nxrt_session::state::WriteTicket;
 
@@ -20,11 +22,22 @@ fn region(encoding: StateEncoding) -> anyhow::Result<KvRowRegion> {
         .unwrap())
 }
 
-fn exercise_dispatch(
+fn setup_reader(
     encoding: StateEncoding,
     plugin: Option<Arc<PluginExecutionProvider>>,
     bound: bool,
-) -> anyhow::Result<()> {
+    queries: usize,
+) -> anyhow::Result<(
+    PagedKvStore,
+    PagedKvSession,
+    nxrt_engine::native_decode::ReplicaRowSession,
+)> {
+    let layout = ReplicaLayout {
+        queries,
+        batch: queries,
+        ..LAYOUT
+    };
+    let limit = 1920 + 120 * queries;
     let cache = PagedKvCache::new_with_layer_tensor_configs(
         16,
         KvDType::F32,
@@ -42,30 +55,38 @@ fn exercise_dispatch(
     );
     let host = HostTensorAllocator::standalone();
     let builder = InferenceSession::builder();
-    let mut reader = if bound {
-        let cpu = || InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu);
+    let reader = if bound {
+        let placement = || match &plugin {
+            Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
+            None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+        };
         let err = store
-            .compile_bound_rows(LAYOUT, region(encoding)?, cpu(), 2159, true)
+            .compile_bound_rows(layout, region(encoding)?, placement(), limit - 1, true)
             .err()
             .unwrap();
-        assert!(format!("{err:#}").contains("2160 binding bytes"), "{err:#}");
-        store.compile_bound_rows(LAYOUT, region(encoding)?, cpu(), 2160, true)?
+        assert!(
+            format!("{err:#}").contains(&format!("{limit} binding bytes")),
+            "{err:#}"
+        );
+        store.compile_bound_rows(layout, region(encoding)?, placement(), limit, true)?
     } else {
         let (replica, builder) = match &plugin {
             Some(ep) => {
                 let shared = ep.shared_tensor_allocator()?.unwrap();
                 (
                     store.shared_replica(
-                        LAYOUT,
+                        layout,
                         &host,
                         &shared,
-                        &nxrt_engine::ProcessorAllocationScope::standalone(1964),
+                        &nxrt_engine::ProcessorAllocationScope::standalone(
+                            (1924 + 20 * queries) as u64,
+                        ),
                     )?,
                     builder.execution_provider(ep.clone()),
                 )
             }
             None => (
-                store.host_replica(LAYOUT, &host)?,
+                store.host_replica(layout, &host)?,
                 builder.device(nxrt_session::DevicePreference::Cpu),
             ),
         };
@@ -77,6 +98,15 @@ fn exercise_dispatch(
                 && reader.graph().nodes().values().all(is_plugin_fused_node)
         );
     }
+    Ok((store, reference, reader))
+}
+
+fn exercise_dispatch(
+    encoding: StateEncoding,
+    plugin: Option<Arc<PluginExecutionProvider>>,
+    bound: bool,
+) -> anyhow::Result<()> {
+    let (store, reference, mut reader) = setup_reader(encoding, plugin, bound, 2)?;
     let q = [1., 0., 0., 1., -1., 1., 0.5, -0.5];
     let q2 = [-1., 0., 1., 1., 0.5, 0., 0., -1.];
     let a = store.start()?;
@@ -134,8 +164,8 @@ fn exercise_dispatch(
     let (mut steps, writes) = reader.stage(vec![(reserve(&a), a_feed), (cancel, b_feed)])?;
     assert_eq!(writes.pages, 3);
     assert_eq!(writes.kv_bytes, 18 * 40);
+    assert_eq!(writes.cleared_bytes, if bound { 1200 } else { 0 });
     if bound {
-        assert_eq!(writes.cleared_bytes, 1200);
         assert_eq!(writes.index_bytes, 16);
     }
     assert_eq!([a.version()?, b.version()?], before);
@@ -166,8 +196,8 @@ fn exercise_dispatch(
     let want = [check(&b, b_feed)?, check(&a, next)?];
     let (staged, changes) = reader.stage(vec![(reserve(&b), b_feed), (reserve(&a), next)])?;
     assert_eq!(changes.kv_bytes, 3 * 40);
+    assert_eq!(changes.cleared_bytes, 0);
     if bound {
-        assert_eq!(changes.cleared_bytes, 0);
         let stats = reader
             .binding_transfers()
             .collect::<std::collections::HashMap<_, _>>();
@@ -235,6 +265,16 @@ fn metal_runs_all_readers_before_publication() -> anyhow::Result<()> {
     let ep = metal()?;
     for encoding in [StateEncoding::ExperimentalV1, StateEncoding::Portable] {
         exercise_dispatch(encoding, Some(ep.clone()), false)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the exclusive Drift Metal plugin with Host I/O"]
+fn metal_reads_changed_pages_through_persistent_host_bindings() -> anyhow::Result<()> {
+    let ep = metal()?;
+    for encoding in [StateEncoding::ExperimentalV1, StateEncoding::Portable] {
+        exercise_dispatch(encoding, Some(ep.clone()), true)?;
     }
     Ok(())
 }
@@ -371,7 +411,7 @@ fn reject_foreign_or_invalid_rows_and_rollback_replica_pressure() -> anyhow::Res
         ])
         .err()
         .unwrap();
-    assert!(err.to_string().contains("bind paged row 1"));
+    assert!(err.to_string().contains("bind paged chunk 1 token 0"));
     let cancelled = reserve(&b);
     cancelled.cancellation().cancel();
     let err = reader

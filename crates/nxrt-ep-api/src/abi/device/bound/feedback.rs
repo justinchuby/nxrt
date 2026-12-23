@@ -107,8 +107,7 @@ impl PluginDeviceStream {
             .collect::<Result<_>>()?;
         let live = forward
             .context
-            .device_scratch
-            .as_ref()
+            .device_scratch()
             .expect("bound scratch")
             .borrow()
             .live

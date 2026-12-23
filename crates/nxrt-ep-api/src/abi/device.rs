@@ -513,8 +513,8 @@ mod bound;
 mod replay;
 pub use bound::{
     CompletedDeviceDispatch, DeviceDispatchInput, FixedDeviceFeedback, FixedDeviceSequence,
-    PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceStream, PreparedDeviceDispatch,
-    PreparedDeviceWarmup,
+    PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceStream, PreparedBudgetedDispatch,
+    PreparedDeviceDispatch,
 };
 pub(super) use bound::{DispatchWorkspace, prepare_dispatch};
 pub use replay::{
@@ -565,16 +565,30 @@ pub(super) struct DeviceScratch {
 }
 
 enum ScratchBacking {
-    Allocating {
-        allocator: Rc<DeviceAllocator>,
-        buffers: Vec<DeviceBuffer>,
-    },
+    Dynamic(bound::DynamicScratch),
     Replay(replay::ScratchLoans),
     Borrowed(bound::DispatchScratch),
-    Warmup(bound::DispatchWarmup),
 }
 
 impl DeviceScratch {
+    // Compute may have ignored a rejected callback. Check before forwarding a
+    // bound output or publishing an ordinary or replayed result.
+    fn require_complete(&self) -> Result<()> {
+        match &self.backing {
+            ScratchBacking::Replay(replay) => replay.require_complete(),
+            ScratchBacking::Borrowed(loans) if loans.refused => Err(kernel_error(
+                "Device Compute ignored a refused scratch request; withhold the outputs and correct the scratch bindings",
+            )),
+            ScratchBacking::Dynamic(dynamic) => match &dynamic.refusal {
+                Some(reason) => Err(kernel_error(format!(
+                    "Device Compute ignored a failed scratch request: {reason}"
+                ))),
+                None => Ok(()),
+            },
+            ScratchBacking::Borrowed(_) => Ok(()),
+        }
+    }
+
     pub(super) fn allocate(
         &mut self,
         info: *const ort::OrtMemoryInfo,
@@ -588,27 +602,18 @@ impl DeviceScratch {
             );
             match &mut self.backing {
                 ScratchBacking::Borrowed(loans) => loans.refused = true,
-                ScratchBacking::Warmup(warmup) => warmup.note_refusal(&error),
+                ScratchBacking::Dynamic(dynamic) => dynamic.note_refusal(&error),
                 _ => {}
             }
             return Err(error);
         }
-        let (allocator, buffers) = match &mut self.backing {
-            ScratchBacking::Allocating { allocator, buffers } => (allocator, buffers),
-            ScratchBacking::Replay(_) => {
-                return Err(kernel_error(
-                    "retained Device scratch must name its compiled slot and dtype; use the active Native replay scratch callback",
-                ));
-            }
-            ScratchBacking::Borrowed(loans) => return loans.allocate(bytes),
-            ScratchBacking::Warmup(warmup) => {
-                return warmup.allocate(self.info, bytes, &mut self.live);
-            }
-        };
-        let buffer = allocator.allocate_scratch(self.info, bytes, &mut self.live)?;
-        let token = buffer.token;
-        buffers.push(buffer);
-        Ok(token)
+        match &mut self.backing {
+            ScratchBacking::Replay(_) => Err(kernel_error(
+                "retained Device scratch must name its compiled slot and dtype; use the active Native replay scratch callback",
+            )),
+            ScratchBacking::Borrowed(loans) => loans.allocate(bytes),
+            ScratchBacking::Dynamic(scratch) => scratch.allocate(self.info, bytes, &mut self.live),
+        }
     }
 
     pub(super) fn allocate_replay(
@@ -845,6 +850,12 @@ pub(super) struct Partition {
     inputs: Vec<TensorSpec>,
     outputs: Vec<TensorSpec>,
     staged_only: bool,
+}
+
+impl Partition {
+    pub(super) fn output_bytes(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
+        self.outputs.iter().map(|spec| spec.len)
+    }
 }
 
 #[derive(Clone)]
@@ -1111,6 +1122,17 @@ struct Transfer {
 }
 
 impl Transfer {
+    fn for_upload(runtime: &Arc<PluginRuntime>, action: &str) -> Result<Self> {
+        let boundary = runtime.device.as_ref().expect("prepared Device runtime");
+        let transfer = Self::create(runtime)?;
+        transfer.check_pair(
+            action,
+            memory_info::host_cpu_memory_info().cast(),
+            boundary.info.cast(),
+        )?;
+        Ok(transfer)
+    }
+
     fn create(runtime: &Arc<PluginRuntime>) -> Result<Self> {
         let create = unsafe { (*runtime.factory).CreateDataTransfer }.ok_or_else(|| {
             kernel_error("factory has no CreateDataTransfer; use a plugin supporting synchronous device transfers")
@@ -1327,6 +1349,17 @@ struct State {
 }
 
 impl State {
+    fn context(
+        &self,
+        inputs: Vec<Option<HostOrtValue>>,
+        outputs: Vec<HostOrtValue>,
+        scratch: Option<DeviceScratch>,
+    ) -> HostKernelContext<'static> {
+        let mut context = HostKernelContext::device(inputs, outputs, scratch);
+        context.bind_device_caller(&self.shared);
+        context
+    }
+
     fn create(shared: &Arc<PluginKernelShared>) -> Result<Self> {
         let release = shared.release_state.ok_or_else(|| {
             kernel_error("compute info has no ReleaseState; provide same-thread state teardown")
@@ -1364,17 +1397,37 @@ impl HostStaging {
                     spec.dtype, spec.shape
                 ))
             })?;
+        Self::allocate(layout)
+    }
+
+    fn allocate(layout: std::alloc::Layout) -> Result<Self> {
         // TensorSpec proves a nonzero extent. Keep the original writable
         // allocation pointer, not one derived from a shared byte borrow.
         let data = std::ptr::NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }).ok_or_else(
             || {
                 kernel_error(format!(
                     "cannot allocate {} Host staging bytes; reduce the tensor size",
-                    spec.len
+                    layout.size()
                 ))
             },
         )?;
         Ok(Self { data, layout })
+    }
+
+    /// Grow monotonically across the different sizes and alignments of the
+    /// fixed input ports. Only the written prefix belongs to the current view.
+    fn write_refill(&mut self, bytes: &[u8], alignment: usize) -> Result<()> {
+        if self.layout.size() < bytes.len() || self.layout.align() < alignment {
+            let len = self.layout.size().max(bytes.len());
+            let align = self.layout.align().max(alignment);
+            let layout = std::alloc::Layout::from_size_align(len, align).map_err(|e| {
+                kernel_error(format!("cannot grow fixed Device staging to {len} bytes aligned to {align}: {e}; reduce the input size"))
+            })?;
+            *self = Self::allocate(layout)?;
+        }
+        // SAFETY: the private allocation has sufficient extent and alignment.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr(), bytes.len()) };
+        Ok(())
     }
 
     pub(super) fn ptr(&self) -> *mut u8 {
@@ -1460,6 +1513,15 @@ fn compute_and_flush(
     }
     if let Some(stream) = &context.stream {
         stream.flush(index)?;
+    }
+    if let Some(scratch) = context.device_scratch() {
+        scratch
+            .borrow()
+            .require_complete()
+            .map_err(|error| ComputeFailure {
+                error,
+                completed: true,
+            })?;
     }
     Ok(())
 }
@@ -1626,10 +1688,18 @@ fn submit(
         }
     }
     let stream = InvocationStream::create(runtime, boundary)?;
-    if stream.is_none() && (!legacy_readback || contract.output_count() > 1) {
-        return Err(kernel_error(
-            "resident or multiple-output execution requires a stream-aware plugin with Flush",
-        ));
+    if stream.is_none() {
+        // Single Host readback with staged inputs has the same synchronous
+        // lifetime as the TensorView entry point. No Device value may escape.
+        let host_only = matches!(&completion, SubmissionCompletion::Selective(slots) if slots.len() == 1)
+            && inputs
+                .iter()
+                .all(|input| matches!(input, SubmissionInput::Staged(_) | SubmissionInput::Empty));
+        if contract.output_count() > 1 || !(legacy_readback || host_only) {
+            return Err(kernel_error(
+                "resident or multiple-output execution requires a stream-aware plugin with Flush",
+            ));
+        }
     }
     let allocator = DeviceAllocator::create(runtime, boundary.info)?;
     let mut uploads = Vec::new();
@@ -1686,18 +1756,18 @@ fn submit(
                 .bind(runtime, spec)
         })
         .collect::<Result<_>>()?;
-    let mut context = HostKernelContext::device(device_inputs, outputs);
-    if stream.is_some() {
-        context.device_scratch = Some(std::cell::RefCell::new(DeviceScratch {
-            info: boundary.info,
-            live,
-            backing: ScratchBacking::Allocating {
-                allocator,
-                buffers: Vec::new(),
-            },
-        }));
-    }
+    let scratch = stream.as_ref().map(|_| DeviceScratch {
+        info: boundary.info,
+        live,
+        // Ordinary invocations are constrained by their governed allocator.
+        backing: ScratchBacking::Dynamic(bound::DynamicScratch::new(
+            allocator,
+            Vec::new(),
+            usize::MAX,
+        )),
+    });
     let state = State::create(shared)?;
+    let mut context = state.context(device_inputs, outputs, scratch);
     context.stream = stream.map(ComputeStream::Owned);
     if !producers.is_empty() {
         let stream = context.stream.as_ref().ok_or_else(|| {
@@ -1737,12 +1807,13 @@ fn submit(
                 let stream = context.stream.as_ref().expect("retained stream");
                 stream.validate_external_device_range(runtime, address, spec.len)?;
                 let ptr = ptr::without_provenance_mut(address);
-                let scratch = context
-                    .device_scratch
-                    .as_mut()
+                if !context
+                    .device_scratch()
                     .expect("stream scratch")
-                    .get_mut();
-                if !scratch.live.insert(ptr) {
+                    .borrow_mut()
+                    .live
+                    .insert(ptr)
+                {
                     return Err(kernel_error(
                         "external producer address aliases another invocation binding",
                     ));
@@ -1914,23 +1985,35 @@ pub(super) enum ResidentUploadStorage<'a> {
     Caller(&'a mut Option<PluginDeviceAllocation>),
 }
 
-fn stage_resident_upload(
-    runtime: &Arc<PluginRuntime>,
-    spec: &TensorSpec,
-    bytes: &[u8],
-    action: &str,
-) -> Result<(HostOrtValue, Transfer)> {
-    let SubmissionInput::Staged(Some(source)) = stage_input(spec, bytes)? else {
-        unreachable!("nonempty input is staged")
-    };
-    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
-    let transfer = Transfer::create(runtime)?;
-    transfer.check_pair(
-        action,
-        memory_info::host_cpu_memory_info().cast(),
-        boundary.info.cast(),
-    )?;
-    Ok((source, transfer))
+fn upload_spec(contract: &Partition, slot: usize) -> Result<&TensorSpec> {
+    let spec = contract.inputs.get(slot).ok_or_else(|| {
+        kernel_error(format!(
+            "cannot upload input {slot}: this invocation has {} input ports; select a compiled input slot",
+            contract.inputs.len()
+        ))
+    })?;
+    Ok(spec)
+}
+
+pub(super) fn upload_filled_input(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    slot: usize,
+    fill: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Result<PluginDeviceTensor> {
+    let spec = upload_spec(contract, slot)?;
+    if spec.len == 0 {
+        return Err(kernel_error(format!(
+            "cannot fill empty input {slot}, use upload_input with an empty slice"
+        )));
+    }
+    let staging = HostStaging::new(spec)?;
+    // SAFETY: this zeroed allocation owns precisely spec.len bytes. No
+    // transfer or other view exists until the callback's borrow expires.
+    fill(unsafe { std::slice::from_raw_parts_mut(staging.ptr(), staging.len()) })?;
+    upload_prepared(shared, spec, slot, ResidentUploadStorage::Allocate, || {
+        spec.value(HostOrtValueStorage::Staging(staging))
+    })
 }
 
 pub(super) fn upload_resident_input(
@@ -1940,21 +2023,33 @@ pub(super) fn upload_resident_input(
     bytes: &[u8],
     storage: ResidentUploadStorage<'_>,
 ) -> Result<PluginDeviceTensor> {
-    let spec = contract.inputs.get(slot).ok_or_else(|| {
-        kernel_error(format!(
-            "cannot upload input {slot}: this invocation has {} input ports; select a compiled input slot",
-            contract.inputs.len()
-        ))
-    })?;
-    if bytes.is_empty() || bytes.len() != spec.len {
+    let spec = upload_spec(contract, slot)?;
+    if bytes.len() != spec.len {
         return Err(kernel_error(format!(
-            "cannot upload input {slot} ({:?} {:?}): expected {} nonempty native-endian bytes, got {}; supply the complete input",
+            "cannot upload input {slot} ({:?} {:?}): expected {} native-endian bytes, got {}; supply the complete input",
             spec.dtype,
             spec.shape,
             spec.len,
             bytes.len()
         )));
     }
+    upload_prepared(shared, spec, slot, storage, || {
+        let SubmissionInput::Staged(Some(source)) = stage_input(spec, bytes)? else {
+            unreachable!("nonempty input is staged")
+        };
+        Ok(source)
+    })
+}
+
+// Only internal staging runs under the runtime lock. User fill callbacks
+// have already returned before this point.
+fn upload_prepared(
+    shared: &Arc<PluginKernelShared>,
+    spec: &TensorSpec,
+    slot: usize,
+    storage: ResidentUploadStorage<'_>,
+    stage: impl FnOnce() -> Result<HostOrtValue>,
+) -> Result<PluginDeviceTensor> {
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("prepared Device runtime");
     let mut transaction = boundary.transaction.lock().map_err(|_| {
@@ -1988,15 +2083,22 @@ pub(super) fn upload_resident_input(
             .0
             .validate_binding(runtime, spec)?;
     }
+    let take_backing = || match storage {
+        ResidentUploadStorage::Allocate => DeviceAllocator::create(runtime, boundary.info)?
+            .allocate(spec, boundary.info, &mut HashSet::new()),
+        ResidentUploadStorage::Caller(loan) => Ok(loan.take().expect("validated upload loan").0),
+    };
+    // Empty symbolic seeds require a unique registered token and no
+    // transfer. A reclaimed zero-length loan has the same exact contract.
+    if spec.len == 0 {
+        return Ok(resident_output(take_backing()?.bind(runtime, spec)?));
+    }
     let action = "resident Host upload";
-    let (source, transfer) = stage_resident_upload(runtime, spec, bytes, action)?;
+    let source = stage()?;
+    let transfer = Transfer::for_upload(runtime, action)?;
     let tensor =
         HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
-    let backing = match storage {
-        ResidentUploadStorage::Allocate => DeviceAllocator::create(runtime, boundary.info)?
-            .allocate(spec, boundary.info, &mut HashSet::new())?,
-        ResidentUploadStorage::Caller(loan) => loan.take().expect("validated upload loan").0,
-    };
+    let backing = take_backing()?;
     let mut device = HostOrtValue {
         tensor,
         storage: HostOrtValueStorage::Device(backing),
@@ -2239,6 +2341,10 @@ mod tests {
             static DUPLICATE_NEXT: Cell<bool> = const { Cell::new(false) };
             static LAST_STREAM: Cell<usize> = const { Cell::new(0) };
             static CERTIFIED_STREAM: Cell<usize> = const { Cell::new(0) };
+            static REFILL_SOURCE: Cell<usize> = const { Cell::new(0) };
+            static TRANSFERS_CREATED: Cell<usize> = const { Cell::new(0) };
+            static EXTRA_SCRATCH: Cell<Option<usize>> = const {Cell::new(None)};
+            static FIRST_SCRATCH: Cell<usize> = const {Cell::new(0)};
             static LAST_SYNC_DESTINATION: Cell<usize> = const { Cell::new(0) };
         }
         unsafe extern "C" fn certify_mock_compute(
@@ -2491,6 +2597,7 @@ mod tests {
                     source.byte_len(),
                 );
                 if streams.is_null() {
+                    REFILL_SOURCE.with(|source| source.set(src_data.addr()));
                     LAST_SYNC_DESTINATION.with(|destination| destination.set(dst_data.addr()));
                 }
                 if !streams.is_null()
@@ -2522,6 +2629,7 @@ mod tests {
             out: *mut *mut ort::OrtDataTransferImpl,
         ) -> ort::OrtStatusPtr {
             unsafe {
+                TRANSFERS_CREATED.with(|count| count.set(count.get() + 1));
                 *out = Box::into_raw(Box::new(ort::OrtDataTransferImpl {
                     ort_version_supported: ort::ORT_API_VERSION,
                     CanCopy: Some(can_copy),
@@ -2616,10 +2724,25 @@ mod tests {
                 }
                 *scratch.cast::<u32>() = SCRATCH_MARKER;
                 (*stream.cast::<Stream>()).work.scratch = scratch.cast();
+                FIRST_SCRATCH.with(|slot| slot.set(scratch.addr()));
+                if let Some(bytes) = EXTRA_SCRATCH.with(Cell::get) {
+                    let mut extra = ptr::null_mut();
+                    let status = api.KernelContext_GetScratchBuffer.unwrap()(
+                        ctx, descriptor, bytes, &mut extra,
+                    );
+                    if !status.is_null() {
+                        return status;
+                    }
+                    if extra.is_null() || extra == scratch || extra == dst {
+                        return status_error("extra scratch must have distinct storage");
+                    }
+                }
                 if info.addr() == 5 {
                     // This fixture intentionally ignores the failure after
                     // the first successful workspace allocation.
-                    for bytes in [5, 4] {
+                    // The budgeted path rejects 5 bytes after its first loan.
+                    // The ordinary path reaches the mock allocator's 16-byte limit.
+                    for bytes in [5, 4, 17] {
                         let status = api.KernelContext_GetScratchBuffer.unwrap()(
                             ctx,
                             descriptor,
@@ -3018,6 +3141,7 @@ mod tests {
                     name: "unused".into(),
                 }),
                 resource_domain: None,
+                bound_resources: None,
                 scratch_peak: Default::default(),
                 input_bindings: super::super::host::CompiledInputBindings::default(),
                 context_scratch: Mutex::new(Vec::new()),
@@ -3170,7 +3294,14 @@ mod tests {
             let mut output = vec![stream.allocate(4).unwrap()];
             let allocations = DEVICE_ALLOCS.load(Relaxed);
             let error = invocation
-                .prepare_bound_warmup(&stream, &[&first], &mut output, 3, None)
+                .prepare_budgeted_dispatch(
+                    &stream,
+                    &[&first],
+                    &mut output,
+                    &mut Vec::new(),
+                    3,
+                    None,
+                )
                 .unwrap()
                 .run()
                 .err()
@@ -3181,7 +3312,14 @@ mod tests {
             let mut output = vec![stream.allocate(4).unwrap()];
             let allocations = DEVICE_ALLOCS.load(Relaxed);
             let mut warm = invocation
-                .prepare_bound_warmup(&stream, &[&first], &mut output, 4, None)
+                .prepare_budgeted_dispatch(
+                    &stream,
+                    &[&first],
+                    &mut output,
+                    &mut Vec::new(),
+                    4,
+                    None,
+                )
                 .unwrap()
                 .run()
                 .unwrap();
@@ -3189,6 +3327,83 @@ mod tests {
             assert_eq!(warm.outputs.len(), 1);
             assert_eq!(warm.scratch.len(), 1);
             assert_eq!(warm.scratch[0].byte_len(), 4);
+            let address = FIRST_SCRATCH.with(Cell::get);
+            assert_ne!(address, 0);
+            let mut output = vec![
+                warm.outputs
+                    .pop()
+                    .unwrap()
+                    .try_into_allocation()
+                    .ok()
+                    .unwrap(),
+            ];
+            let error = invocation
+                .prepare_budgeted_dispatch(
+                    &stream,
+                    &[&first],
+                    &mut output,
+                    &mut warm.scratch,
+                    3,
+                    None,
+                )
+                .err()
+                .unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("exceeds the current byte budget")
+            );
+            assert_eq!((output.len(), warm.scratch.len()), (1, 1));
+
+            // Each iteration reuses the same exclusive output. Count only
+            // Device allocation misses for the actual scratch requests.
+            for (extra, misses, retired) in [
+                (None, 0, 0),
+                (Some(3), 1, 0),
+                (Some(3), 0, 0),
+                (Some(5), 1, 1),
+                (Some(0), 1, 1),
+                (None, 0, 1),
+            ] {
+                let allocs = DEVICE_ALLOCS.load(Relaxed);
+                let frees = DEVICE_FREES.load(Relaxed);
+                let computes = COMPUTES.load(Relaxed);
+                EXTRA_SCRATCH.with(|slot| slot.set(extra));
+                warm = invocation
+                    .prepare_budgeted_dispatch(
+                        &stream,
+                        &[&first],
+                        &mut output,
+                        &mut warm.scratch,
+                        9,
+                        None,
+                    )
+                    .unwrap()
+                    .run()
+                    .unwrap();
+                assert_eq!(FIRST_SCRATCH.with(Cell::get), address);
+                assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocs + misses);
+                assert_eq!(DEVICE_FREES.load(Relaxed), frees + retired);
+                assert_eq!(COMPUTES.load(Relaxed), computes + 1);
+                assert_eq!(warm.scratch.len(), 1 + usize::from(extra.is_some()));
+                if let Some(size) = extra {
+                    assert_eq!(warm.scratch[1].byte_len(), size.max(1));
+                }
+                let HostOrtValueStorage::Resident(buffer) = &warm.outputs[0].0.storage else {
+                    panic!("expected a resident output");
+                };
+                // SAFETY: the fixture uses a live, fenced u32 allocation.
+                assert_eq!(unsafe { *buffer.token.cast::<u32>() }, 44);
+                output.push(
+                    warm.outputs
+                        .pop()
+                        .unwrap()
+                        .try_into_allocation()
+                        .ok()
+                        .unwrap(),
+                );
+            }
+            drop(output);
             let mut first_call = invocation
                 .prepare_bound_dispatch(
                     &stream,
@@ -3391,7 +3606,31 @@ mod tests {
         let uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
         assert!(invocation.upload_input(1, &seed, None).is_err());
         assert!(invocation.upload_input(0, &seed[..3], None).is_err());
-        let prepared = invocation.upload_input(0, &seed, None).unwrap();
+        assert!(
+            invocation
+                .upload_input_with(1, None, |_| unreachable!())
+                .is_err()
+        );
+        assert!(
+            invocation
+                .upload_input_with(0, None, |bytes| {
+                    assert_eq!(bytes, &[0; 4]);
+                    bytes[0] = 42;
+                    Err(kernel_error("injected Host fill failure"))
+                })
+                .is_err()
+        );
+        assert_eq!(
+            SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
+            copies
+        );
+        let prepared = invocation
+            .upload_input_with(0, None, |bytes| {
+                assert_eq!(bytes, &[0; 4]);
+                bytes.copy_from_slice(&seed);
+                Ok(())
+            })
+            .unwrap();
         for _ in 0..2 {
             let result = run_single(PluginDeviceInput::Resident(&prepared)).unwrap();
             let HostOrtValueStorage::Resident(buffer) = &result.0.storage else {
@@ -3838,8 +4077,16 @@ mod tests {
             assert_eq!(fixed.readback(2, 0).unwrap(), snapshot);
             let allocations = DEVICE_ALLOCS.load(Relaxed);
             let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            let transfers = TRANSFERS_CREATED.with(Cell::get);
+            fixed.refill_input(0, 0, &13_u32.to_ne_bytes()).unwrap();
+            let source = REFILL_SOURCE.with(Cell::get);
+            assert_ne!(source, 0);
+            fixed.run().unwrap();
+            // A later refill must use the same workspace and the new bytes.
             fixed.refill_input(0, 0, &changed).unwrap();
-            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 1);
+            assert_eq!(REFILL_SOURCE.with(Cell::get), source);
+            assert_eq!(TRANSFERS_CREATED.with(Cell::get), transfers + 1);
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 2);
             assert_eq!(LAST_SYNC_DESTINATION.with(Cell::get), input_address);
             assert!(fixed.readback(2, 0).is_err());
             fixed.run().unwrap();
@@ -3890,12 +4137,15 @@ mod tests {
                 .prepare_fixed_sequence(&mut [next_call])
                 .unwrap();
             drop(next_seed);
+            failed_refill.refill_input(0, 0, &changed).unwrap();
+            let transfers = TRANSFERS_CREATED.with(Cell::get);
             let releases = STATE_RELEASES.load(Relaxed);
             let frees = DEVICE_FREES.load(Relaxed);
             FAIL_READBACK.store(true, Relaxed);
             let error = failed_refill.refill_input(0, 0, &changed).unwrap_err();
             FAIL_READBACK.store(false, Relaxed);
             assert!(error.to_string().contains("quarantined"));
+            assert_eq!(TRANSFERS_CREATED.with(Cell::get), transfers);
             assert!(failed_refill.readback(0, 0).is_err());
             assert!(
                 failed_refill
@@ -5022,12 +5272,25 @@ mod tests {
             let input = invocation
                 .upload_input(0, &42_u32.to_ne_bytes(), None)
                 .unwrap();
+            // A successful plugin status cannot mask a rejected allocation,
+            // even outside the explicitly budgeted path.
+            let error = invocation
+                .run(vec![PluginDeviceInput::Host(&42_u32.to_ne_bytes())], None)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("allocator rejected 17 bytes"), "{error}");
+            assert_eq!(
+                *owner.device.as_ref().unwrap().transaction.lock().unwrap(),
+                DeviceTransaction::Idle
+            );
             let stream = invocation.open_device_stream().unwrap();
             let mut warm = invocation
-                .prepare_bound_warmup(
+                .prepare_budgeted_dispatch(
                     &stream,
                     &[&input],
                     &mut vec![stream.allocate(4).unwrap(), stream.allocate(4).unwrap()],
+                    &mut vec![stream.allocate(4).unwrap()],
                     8,
                     None,
                 )
@@ -5047,8 +5310,8 @@ mod tests {
             assert_eq!(error.contains("quarantined"), fail_fence, "{error}");
             assert_eq!(
                 DEVICE_ALLOCS.load(Relaxed),
-                allocs + 1,
-                "retry after refusal must not allocate"
+                allocs,
+                "reuse the completed loan and never allocate after refusal"
             );
             assert_eq!(
                 DEVICE_FREES.load(Relaxed),
@@ -5226,7 +5489,7 @@ mod tests {
         };
         let runtime = make_runtime();
         let other_runtime = make_runtime();
-        let mut no_stream = HostKernelContext::device(vec![], vec![]);
+        let mut no_stream = HostKernelContext::device(vec![], vec![], None);
         let failure = compute_and_flush(&mut no_stream, &runtime, 0, |_| unsafe {
             host::host_create_status(ort::ORT_INVALID_ARGUMENT, c"invalid index".as_ptr())
         })
@@ -5261,7 +5524,7 @@ mod tests {
                     HostStaging::new(&spec).unwrap(),
                 ))
                 .unwrap();
-            let mut context = HostKernelContext::device(vec![], vec![output]);
+            let mut context = HostKernelContext::device(vec![], vec![output], None);
             context.stream = Some(ComputeStream::Owned(InvocationStream {
                 raw: raw.cast(),
                 release,
@@ -5623,6 +5886,27 @@ mod tests {
         assert!(discovery.adopt(released).is_none());
         assert!(discovery.adopt(live).is_some());
         assert!(discovery.adopt(live).is_none());
+    }
+
+    #[test]
+    fn refill_staging_reuses_the_largest_extent_and_alignment_across_ports() {
+        let mut stage = HostStaging::new(&TensorSpec {
+            dtype: DataType::Uint8,
+            shape: vec![3],
+            len: 3,
+        })
+        .unwrap();
+        stage.write_refill(&[1; 33], 1).unwrap();
+        stage.write_refill(&[2; 8], 8).unwrap();
+        let ptr = stage.ptr();
+        assert_eq!(ptr.align_offset(8), 0);
+        for (len, align) in [(33, 1), (8, 8), (16, 4), (3, 1)] {
+            let bytes = vec![len as u8; len];
+            stage.write_refill(&bytes, align).unwrap();
+            assert_eq!(stage.ptr(), ptr);
+            assert_eq!(stage.len(), 33);
+            assert_eq!(unsafe { std::slice::from_raw_parts(ptr, len) }, bytes);
+        }
     }
 
     #[test]

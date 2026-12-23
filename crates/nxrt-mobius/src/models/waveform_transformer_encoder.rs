@@ -1,17 +1,25 @@
 //! Valid-strided waveform stem, frame projection, and a bidirectional Transformer.
+mod disentangled;
 mod relative;
+mod squeeze;
+mod xvector;
 
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::{LinearWeights, TensorBinding},
     functional::{ConvGeometry, SdpaLayout, SdpaOptions, conv, sdpa},
+    models::encoder::{EncoderActivation, FirstLayerConvParameters, apply_first_layer_convolution},
     nn::{Activation, LayerNorm, Linear, Mlp, read_parameter},
 };
+use disentangled::DisentangledInputs;
+pub use disentangled::{DisentangledWaveformPosition, WaveformPositionProjection};
 use nxrt_ir::{Attribute, DataType, Graph};
 use relative::RelativeAttention;
 pub use relative::{GatedRelativePosition, RelativeGate};
+pub use squeeze::TemporalSqueeze;
 use std::collections::BTreeMap;
+pub use xvector::{TdnnLayer, XVectorHead, XVectorSampleRequirements};
 
 const DTYPE: DataType = DataType::Float32;
 
@@ -71,9 +79,11 @@ pub struct WaveformTransformerEncoder {
     pub stem: Vec<StemConv>,
     pub stem_activation: Activation,
     pub feature_norm: Option<AffineNorm>,
-    pub feature_projection: LinearWeights,
+    pub feature_projection: Option<LinearWeights>,
     pub position: PositionEmbedding,
-    pub relative_position: Option<GatedRelativePosition>,
+    pub squeeze: Option<TemporalSqueeze>,
+    pub relative_position: Option<WaveformRelativePosition>,
+    pub first_layer_conv: Option<WaveformFirstLayerConvolution>,
     pub normalization: EncoderNormalization,
     pub heads: usize,
     pub layers: Vec<TransformerLayer>,
@@ -81,9 +91,32 @@ pub struct WaveformTransformerEncoder {
     pub tensors: BTreeMap<String, TensorBinding>,
 }
 
+pub struct WaveformFirstLayerConvolution {
+    pub weight: String,
+    pub bias: String,
+    pub groups: usize,
+    pub activation: EncoderActivation,
+    pub norm: AffineNorm,
+}
+
 pub enum EncoderNormalization {
-    PostResidual { input: AffineNorm },
+    PostResidual { input: Option<AffineNorm> },
     PreResidual { output: AffineNorm },
+}
+
+pub enum WaveformRelativePosition {
+    Gated(GatedRelativePosition),
+    Disentangled(DisentangledWaveformPosition),
+}
+
+enum RelativeInputs<'a> {
+    Gated(&'a GatedRelativePosition, Value),
+    Disentangled(DisentangledInputs<'a>),
+}
+
+enum LayerRelative<'a> {
+    Gated(RelativeAttention<'a>),
+    Disentangled(&'a DisentangledInputs<'a>, usize),
 }
 
 pub struct Ports<'a> {
@@ -107,6 +140,10 @@ pub enum FrameOutput<'a> {
         /// The last tap is before the optional final stack normalization.
         layer_weights: Option<&'a str>,
     },
+    XVector {
+        head: &'a XVectorHead,
+        layer_weights: Option<&'a str>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +151,7 @@ pub struct WaveformGeometry {
     receptive_field: usize,
     stride: usize,
     single_batch_min: usize,
+    encoder_min: usize,
 }
 
 impl WaveformGeometry {
@@ -128,11 +166,12 @@ impl WaveformGeometry {
 
     /// Minimum total waveform width; the batch itself must be nonempty.
     pub fn minimum_samples(self, batch: usize) -> usize {
-        if batch == 1 {
+        let stem_min = if batch == 1 {
             self.single_batch_min.max(self.receptive_field)
         } else {
             self.receptive_field
-        }
+        };
+        stem_min.max(self.encoder_min)
     }
 
     /// Compute the number of frames for a total or valid sample length.
@@ -305,7 +344,7 @@ impl WaveformTransformerEncoder {
     fn position(&self, op: &mut OpBuilder<'_>, input: &Value, width: usize) -> Result<Value> {
         match &self.position {
             PositionEmbedding::WeightNormalized(position) => {
-                self.weight_normalized_position(op, input, width, position)
+                self.weight_normalized_position(op, input, width, position, 1)
             }
             PositionEmbedding::LayerNormalizedStack {
                 layers,
@@ -331,7 +370,7 @@ impl WaveformTransformerEncoder {
                         }
                         let weight = read_parameter(op, &weight, DTYPE)?;
                         let bias = read_parameter(op, &self.parameter(&layer.bias, Some(&[width]))?, DTYPE)?;
-                        let x = Self::same_position_conv(op, &x, &weight, &bias, kernel, *groups)?;
+                        let x = Self::same_position_conv(op, &x, &weight, &bias, kernel, *groups, 1)?;
                         let x = op.transpose(&x, &[0, 2, 1])?;
                         let x = norm.forward(op, x)?;
                         let x = op.transpose(&x, &[0, 2, 1])?;
@@ -349,6 +388,7 @@ impl WaveformTransformerEncoder {
         input: &Value,
         width: usize,
         position: &PositionConv,
+        stride: i64,
     ) -> Result<Value> {
         let direction = self.parameter(&position.direction, None)?;
         let (out, kernel) = Self::conv_shape(&direction, width, position.groups)?;
@@ -370,7 +410,7 @@ impl WaveformTransformerEncoder {
         let scale = op.div(&magnitude, &l2)?;
         let weight = op.mul(&direction, &scale)?;
         let x = op.transpose(input, &[0, 2, 1])?;
-        let x = Self::same_position_conv(op, &x, &weight, &bias, kernel, position.groups)?;
+        let x = Self::same_position_conv(op, &x, &weight, &bias, kernel, position.groups, stride)?;
         let x = self.stem_activation.forward(op, x)?;
         op.transpose(&x, &[0, 2, 1])
     }
@@ -382,15 +422,17 @@ impl WaveformTransformerEncoder {
         bias: &Value,
         kernel: usize,
         groups: usize,
+        stride: i64,
     ) -> Result<Value> {
-        // Even kernels trim the final convolution row, equivalent to one less right pad.
+        // At unit stride one less right pad trims the extra even-kernel row.
+        // A squeezed encoder additionally slices to its complete pooling windows.
         conv(
             op,
             x,
             weight,
             Some(bias),
             ConvGeometry {
-                strides: &[1],
+                strides: &[stride],
                 dilations: &[1],
                 pads_begin: &[(kernel / 2) as i64],
                 pads_end: &[((kernel - 1) / 2) as i64],
@@ -406,7 +448,7 @@ impl WaveformTransformerEncoder {
         residual: Value,
         mask: Option<&Value>,
         width: usize,
-        relative: Option<RelativeAttention<'_>>,
+        relative: Option<LayerRelative<'_>>,
     ) -> Result<Value> {
         let project = |op: &mut OpBuilder<'_>, weights: &LinearWeights, input: Value| {
             let linear = self.linear(weights)?;
@@ -429,17 +471,24 @@ impl WaveformTransformerEncoder {
         let key = project(op, &layer.key, attention_input.clone())?;
         let value = project(op, &layer.value, attention_input.clone())?;
         let heads = self.heads as i64;
-        let attended = if let Some(relative) = relative {
-            self.gated_attention(
+        let attended = match relative {
+            Some(LayerRelative::Gated(relative)) => self.gated_attention(
                 op,
                 &attention_input,
                 [&query, &key, &value],
                 mask,
                 relative,
                 width,
-            )?
-        } else {
-            sdpa(
+            )?,
+            Some(LayerRelative::Disentangled(relative, index)) => self.disentangled_attention(
+                op,
+                (layer, index),
+                relative,
+                [&query, &key, &value],
+                mask,
+                width,
+            )?,
+            None => sdpa(
                 op,
                 &query,
                 &key,
@@ -453,7 +502,7 @@ impl WaveformTransformerEncoder {
                     scale: None,
                     right_aligned_causal: None,
                 },
-            )?
+            )?,
         };
         let attended = project(op, &layer.output, attended)?;
         let x = op.add(&residual, &attended)?;
@@ -506,6 +555,7 @@ impl WaveformTransformerEncoder {
             receptive_field: 1,
             stride: 1,
             single_batch_min: 1,
+            encoder_min: 1,
         };
         let (hidden, features, width, visible) = graph.ops().with_scope("waveform_encoder", |op| {
             let mut x = op.onnx("Unsqueeze", &[(&wave).into(), Input::Ints(&[1])], &[])?;
@@ -521,9 +571,9 @@ impl WaveformTransformerEncoder {
             } else {
                 features
             };
-            let projection = self.linear(&self.feature_projection)?;
-            let width = projection.output_width();
-            if projection.input_width() != channels
+            let projection = self.feature_projection.as_ref().map(|w| self.linear(w)).transpose()?;
+            let width = projection.as_ref().map_or(channels, Linear::output_width);
+            if projection.as_ref().is_some_and(|p| p.input_width() != channels)
                 || width == 0
                 || !width.is_multiple_of(self.heads)
                 || i64::try_from(width).is_err()
@@ -533,7 +583,11 @@ impl WaveformTransformerEncoder {
                     self.heads
                 )));
             }
-            let x = projection.forward(op, features.clone())?;
+            let x = if let Some(projection) = projection {
+                projection.forward(op, features.clone())?
+            } else {
+                features.clone()
+            };
             let (x, visible) = if let Some(mask) = mask.as_ref() {
                 let mask = frame_mask(op, mask, &features, geometry)?;
                 let keep = op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[2])], &[])?;
@@ -542,15 +596,26 @@ impl WaveformTransformerEncoder {
             } else {
                 (x, None)
             };
-            let keys = visible.as_ref().map(|mask| {
+            let (mut x, encoder_visible, original_length) = if let Some(squeeze) = &self.squeeze {
+                squeeze.set_minimum(&mut geometry)?;
+                let (x, keep, length) = squeeze.encode_input(self, op, &x, visible.as_ref(), width)?;
+                (x, keep, Some(length))
+            } else {
+                let position = self.position(op, &x, width)?;
+                (op.add(&x, &position)?, visible.clone(), None)
+            };
+            let keys = encoder_visible.as_ref().map(|mask| {
                 op.onnx("Unsqueeze", &[mask.into(), Input::Ints(&[1, 2])], &[])
             }).transpose()?;
-            let position = self.position(op, &x, width)?;
-            let mut x = op.add(&x, &position)?;
-            if let EncoderNormalization::PostResidual { input } = &self.normalization {
+            if let EncoderNormalization::PostResidual { input: Some(input) } = &self.normalization {
                 x = self.norm(input, width)?.forward(op, x)?;
             }
-            let layer_weights = if let FrameOutput::Logits { layer_weights: Some(key), .. } = ports.output {
+            let layer_key = match &ports.output {
+                FrameOutput::Logits { layer_weights, .. }
+                | FrameOutput::XVector { layer_weights, .. } => *layer_weights,
+                FrameOutput::Features { .. } => None,
+            };
+            let layer_weights = if let Some(key) = layer_key {
                 let weights = self.parameter(key, Some(&[self.layers.len() + 1]))?;
                 let logits = read_parameter(op, &weights, DTYPE)?;
                 Some(op.onnx("Softmax", &[(&logits).into()], &[("axis", Attribute::Int(0))])?)
@@ -558,24 +623,67 @@ impl WaveformTransformerEncoder {
                 None
             };
             let mut mixed = layer_weights.as_ref().map(|weights| weighted(op, &x, weights, 0)).transpose()?;
-            let bias = self.relative_position.as_ref().map(|spec| {
-                self.relative_bias(op, &x, spec).map(|bias| (spec, bias))
-            }).transpose()?;
+            let first_input = self.first_layer_conv.as_ref().map(|_| x.clone());
+            let bias = match &self.relative_position {
+                Some(WaveformRelativePosition::Gated(spec)) => {
+                    Some(RelativeInputs::Gated(spec, self.relative_bias(op, &x, spec)?))
+                }
+                Some(WaveformRelativePosition::Disentangled(spec)) => {
+                    Some(RelativeInputs::Disentangled(self.disentangled_inputs(op, &x, width, spec)?))
+                }
+                None => None,
+            };
             for (i, layer) in self.layers.iter().enumerate() {
                 x = op.with_scope(format!("transformer/{i}"), |op| {
-                    let relative = bias.as_ref().map(|(spec, bias)| RelativeAttention { bias, gate: &spec.gates[i] });
+                    let relative = bias.as_ref().map(|relative| match relative {
+                        RelativeInputs::Gated(spec, bias) => LayerRelative::Gated(RelativeAttention { bias, gate: &spec.gates[i] }),
+                        RelativeInputs::Disentangled(input) => LayerRelative::Disentangled(input, i),
+                    });
                     self.layer(op, layer, x, keys.as_ref(), width, relative)
                 })?;
                 if let (Some(weights), Some(sum)) = (&layer_weights, &mut mixed) {
                     let term = weighted(op, &x, weights, i + 1)?;
                     *sum = op.add(sum, &term)?;
                 }
+                if i == 0 && (self.layers.len() > 1 || mixed.is_none())
+                    && let (Some(conv), Some(first_input)) = (&self.first_layer_conv, &first_input)
+                {
+                    // The captured block tap precedes the source's external convolution.
+                    x = op.with_scope("first_layer_convolution", |op| {
+                        let weight = self.parameter(&conv.weight, None)?;
+                        let bias = self.parameter(&conv.bias, Some(&[width]))?;
+                        apply_first_layer_convolution(
+                            op,
+                            FirstLayerConvParameters {
+                                weight: &weight, bias: &bias, hidden: width,
+                                groups: conv.groups, activation: conv.activation,
+                            },
+                            first_input,
+                            &x,
+                            encoder_visible.as_ref(),
+                            |op, residual| self.norm(&conv.norm, width)?.forward(op, residual),
+                        )
+                    })?;
+                }
             }
-            if let Some(mixed) = mixed {
+            let visible = if let Some(mixed) = mixed {
                 x = mixed;
-            } else if let EncoderNormalization::PreResidual { output } = &self.normalization {
-                x = self.norm(output, width)?.forward(op, x)?;
-            }
+                if original_length.is_some() {
+                    // Raw weighted taps remain at encoder rate. The source
+                    // classification mask still compares against raw stem lengths.
+                    visible.map(|mask| squeeze::prefix_for(op, &mask, &x)).transpose()?
+                } else {
+                    visible
+                }
+            } else {
+                if let EncoderNormalization::PreResidual { output } = &self.normalization {
+                    x = self.norm(output, width)?.forward(op, x)?;
+                }
+                if let (Some(squeeze), Some(length)) = (&self.squeeze, original_length) {
+                    x = squeeze.restore(self, op, x, &length, width)?;
+                }
+                visible
+            };
             Ok((x, features, width, visible))
         })?;
         match ports.output {
@@ -624,6 +732,13 @@ impl WaveformTransformerEncoder {
                     head.forward(op, x)
                 })?;
                 graph.output(name, &logits)?;
+            }
+            FrameOutput::XVector { head, .. } => {
+                let (logits, embeddings) = graph.ops().with_scope("xvector", |op| {
+                    head.forward(self, op, hidden, visible.as_ref())
+                })?;
+                graph.output("logits", &logits)?;
+                graph.output("embeddings", &embeddings)?;
             }
         }
         Ok((graph.finish()?, geometry))

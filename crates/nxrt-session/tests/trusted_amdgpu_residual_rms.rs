@@ -3,9 +3,8 @@
 use std::{collections::HashMap, sync::Arc};
 
 use nxrt_ep_api::abi::{
-    PLUGIN_FUSED_OP, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
-    PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition, PluginPartitionArtifact,
-    StrictDevicePluginSpec,
+    PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, PluginDeviceInput,
+    PluginDeviceOutput, PluginOutputDisposition, StrictDevicePluginSpec,
 };
 use nxrt_ir::{Attribute, DataType, DeviceType, Dim, Graph, Node, NodeId, TensorData, WeightRef};
 use nxrt_session::plugin_interop::amdgpu::discover_amdgpu_plugin_library;
@@ -80,18 +79,9 @@ fn strict_residual_rms_preserves_rounded_sum_and_reversed_output_ports()
     let mut cpu = build().device(DevicePreference::Cpu).build()?;
     let gpu = build().execution_provider(ep.clone()).build()?;
     assert!(gpu.execution_provider_fallback_report().is_none());
-    assert_eq!(gpu.graph().num_nodes(), 1);
-    let compiled = gpu.graph().nodes().values().next().unwrap();
-    assert_eq!(compiled.op_type, PLUGIN_FUSED_OP);
-    assert_eq!(compiled.input_values().count(), 2);
-    assert_eq!(
-        compiled
-            .runtime_artifact::<PluginPartitionArtifact>()
-            .unwrap()
-            .shape_graph()
-            .num_nodes(),
-        2,
-    );
+    let source = ep.resident_program_source(&gpu)?;
+    assert_eq!(source.inputs().len(), 2);
+    assert_eq!(source.num_nodes(), 2);
     let resident = ep.prepare_resident_invocation(&gpu, &[PluginOutputDisposition::Resident; 2])?;
     let readback = ep.prepare_resident_invocation(&gpu, &[PluginOutputDisposition::Host; 2])?;
     for (b, s) in [(1, 1), (2, 5)] {

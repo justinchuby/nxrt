@@ -5,9 +5,10 @@ use nxrt_session::KeyedWeightFile;
 use nxrt_session::PendingHostArray;
 
 mod producer;
+use nxrt_session::state::HostPrefixCopy;
 #[cfg(test)]
 use producer::CapacityPair;
-use producer::{Contract, Transfer, TransferPlan};
+use producer::{Contract, TransferPlan};
 
 struct Member {
     session: NativeDecodeSession,
@@ -207,80 +208,6 @@ impl FixedCut {
     }
 }
 
-struct PrefixCopy {
-    old_stride: usize,
-    new_stride: usize,
-    bytes: usize,
-    target_bytes: usize,
-}
-
-impl PrefixCopy {
-    fn check(slot: &Transfer, value: &Tensor, len: usize, axis: usize) -> anyhow::Result<Self> {
-        let old = &slot.old_shape;
-        let new = &slot.new_shape;
-        anyhow::ensure!(
-            old.len() == new.len()
-                && old
-                    .iter()
-                    .zip(new)
-                    .enumerate()
-                    .all(|(i, (a, b))| i == axis || a == b)
-                && old
-                    .get(axis)
-                    .zip(new.get(axis))
-                    .is_some_and(|(a, b)| len <= *a && a < b)
-                && !old.contains(&0)
-                && !value.dtype.is_sub_byte()
-                && value.dtype != DataType::String,
-            "fixed state '{}' has invalid growth geometry on axis {axis} at position {len}; rebuild the paired capacity plan",
-            slot.input
-        );
-        let extent = |shape: &[usize]| shape.iter().try_fold(1usize, |n, &dim| n.checked_mul(dim));
-        let stride = |shape: &[usize]| {
-            extent(&shape[axis..]).and_then(|n| value.dtype.checked_storage_bytes(n))
-        };
-        let outer = extent(&old[..axis]).context("fixed state outer extent overflows")?;
-        let old_stride = stride(old).context("fixed state source stride overflows")?;
-        let new_stride = stride(new).context("fixed state destination stride overflows")?;
-        let bytes = extent(&old[axis + 1..])
-            .and_then(|n| n.checked_mul(len))
-            .and_then(|n| value.dtype.checked_storage_bytes(n))
-            .context("fixed state prefix byte count overflows")?;
-        anyhow::ensure!(
-            outer.checked_mul(old_stride) == Some(value.as_bytes().len())
-                && outer.checked_mul(new_stride).is_some(),
-            "fixed state '{}' backing does not match the paired geometry; capture from the prepared source graph",
-            slot.input
-        );
-        Ok(Self {
-            old_stride,
-            new_stride,
-            bytes,
-            target_bytes: outer * new_stride,
-        })
-    }
-
-    fn copy(
-        &self,
-        source: &[u8],
-        seed: &[u8],
-        target: &mut [u8],
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if target.len() != self.target_bytes {
-            return Err(std::io::Error::other("fixed state initializer shape differs from the paired destination geometry; rebuild the paired graph and initializer").into());
-        }
-        for ((src, dst), initial) in source
-            .chunks_exact(self.old_stride)
-            .zip(target.chunks_exact_mut(self.new_stride))
-            .zip(seed.chunks_exact(self.new_stride))
-        {
-            dst[..self.bytes].copy_from_slice(&src[..self.bytes]);
-            dst[self.bytes..].copy_from_slice(&initial[self.bytes..]);
-        }
-        Ok(())
-    }
-}
-
 impl PairedImport {
     #[cfg(test)]
     fn prepare(
@@ -416,9 +343,7 @@ impl PairedImport {
                         caps == slot.old_shape.get(axis).copied().zip(slot.new_shape.get(axis).copied()),
                         "fixed state '{name}' prefix axis does not match the paired capacity; rebuild the plan"
                     );
-                    let copy = PrefixCopy::check(slot, value, len, axis)?;
-                    anyhow::ensure!(copy.target_bytes == seed.as_bytes().len(),
-                        "fixed state '{name}' initializer backing does not match the paired destination geometry; prepare the paired graph");
+                    let copy = HostPrefixCopy::plan(name, value, seed, axis, len)?;
                     Some(copy)
                 }
                 None => {
@@ -427,7 +352,7 @@ impl PairedImport {
                     None
                 }
             };
-            Ok((slot, value, seed, prefix))
+            Ok((slot, value, prefix))
         }).collect::<anyhow::Result<Vec<_>>>()?;
 
         let allocator = tensor::host_tensors_for_session(&target.session)?;
@@ -435,14 +360,12 @@ impl PairedImport {
             target.semantic_payload_scope.as_ref(),
             slots
                 .iter()
-                .map(|(slot, _, _, _)| Ok((slot.input.as_str(), slot.new_shape.len(), true))),
+                .map(|(slot, _, _)| Ok((slot.input.as_str(), slot.new_shape.len(), true))),
         )?;
-        for (index, (slot, source, seed, prefix)) in slots.into_iter().enumerate() {
+        for (index, (slot, source, prefix)) in slots.into_iter().enumerate() {
             check_host_fixed_restore_stage(index, &slot.input)?;
             let value = match prefix {
-                Some(prefix) => allocator.fill(seed.dtype, seed.shape.clone(), |bytes| {
-                    prefix.copy(source.as_bytes(), seed.as_bytes(), bytes)
-                })?,
+                Some(prefix) => prefix.materialize(&allocator)?,
                 None => allocator.copy_tensor(source)?,
             };
             pending.insert_owned(&slot.input, value, slot.new_shape.len())?;

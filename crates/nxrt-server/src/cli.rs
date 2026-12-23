@@ -714,6 +714,10 @@ pub(crate) async fn prepare_serve(
         }
     };
 
+    #[allow(
+        clippy::needless_update,
+        reason = "the serving test-support feature adds a hub field through Cargo feature unification"
+    )]
     let state = crate::startup_source::prepare_catalog(
         specs,
         server_config,

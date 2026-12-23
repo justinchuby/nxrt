@@ -1548,10 +1548,6 @@ fn session_optional_upgrade_runs_after_weights_and_preserves_scope_minimum() {
                 )
                 .unwrap();
                 loan.run(&[("input", &input)], &scope).unwrap()[0]
-                    .as_ref()
-                    .unwrap()
-                    .as_tensor()
-                    .unwrap()
                     .as_bytes()
                     .to_vec()
             };

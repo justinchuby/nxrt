@@ -54,6 +54,10 @@ or an explicitly configured CPU fallback for other primaries. Only a
 capability decline advances provider selection; other provider build errors
 and runtime errors are not retried on another provider. An exclusive Host
 candidate with incomplete coverage is a decline, not a compilation failure.
+A strict Device candidate that wins an ordered probe executes as one region
+with its original provider slot and registered hardware ordinal. A partial
+claim cannot start a split during the probe. A whole-graph assignment from
+the planner is binding, so even a capability decline ends that build.
 Compiled EPContext artifacts are restored on the primary and do not participate
 in ordered selection. The loader still uses the primary EP to decide which
 model-local calls to retain for fusion; secondary-only function retention is
@@ -153,8 +157,17 @@ other mixed sessions; set `NXRT_HETERO=0` when single-provider execution is need
 For file-backed models, discovery and compilation use the same source model
 path and initializer store. The linked CPU compiler applies the caller's
 optimization limit to its private Host program without changing the source
-offer or its ordered ports. Model-local calls, export, governed resources,
-and general cost-aware placement do not use this automatic Host path yet.
+offer or its ordered ports. Model-local calls, export and general cost-aware
+placement do not use this automatic Host path yet.
+
+Automatic and ordered Host covers can use prepared execution resources.
+Native binds the model's retained initializer mappings once and checks the
+domain of every participating provider before compiling the first selected
+Host region. All regions share that bound resource object. An unused implicit
+CPU fallback needs no quota. A compiled plugin region rejects missing or
+replacement resources, even in the same memory domain. To change arenas,
+build a new plan from the source graph.
+
 For an ordered list of explicitly configured Host compilers, the session
 tries the normal whole-provider candidates first. If they decline, eligible
 graphs with fixed ports can use a complete compiled Host cover in the caller's provider
@@ -252,8 +265,13 @@ An unaligned view is staged. A forwarded output must own its storage when the
 loan ends. Bind each graph input exactly once, either as a feed or through an
 external binding. Only the argument positions can be reused between calls.
 
-On an all-Host schedule, `run_with_external_tensor_bindings` can lend an
-exclusive, contiguous tensor to the region producing a terminal graph output.
+Both the session and its execution lane accept `run_with_external_tensor_bindings`.
+In a mixed plan an exclusive, contiguous Host tensor can be lent to the
+synchronous Host region producing a terminal graph output. Other regions may
+submit Device work. Use `Tensors` or `Host` for ordinary inputs in that case.
+A private Device output cannot take a Host binding, even when publication
+would read it back. A lane retains its own stream and workspace across runs.
+It never records the caller's Host addresses in a Device capture.
 An `alias_host` pair requires that same region to be the only reader of the
 past input. A forwarded input, initializer or value still consumed by another
 region cannot be used this way. The session checks the complete binding set
@@ -321,6 +339,17 @@ empty. The result list keeps the original indices without rebuilding an
 output permutation per invocation. Each unique Device output is read back
 at most once during publication, including fixed-sequence replay.
 
+The executor and the mixed scheduler publish directly into the requested
+tensor, typed value or externally bound result collection. A synchronous
+Host region with every output bound needs no result list. A lexical body
+uses its parent's submission and publishes tensors through the same writer.
+The plan records the first sequence or map output during preparation.
+Tensor calls and graph capture decline that output before kernel dispatch.
+Use `run_outputs` for containers. An empty map input list has the same
+placement requirements as ordinary inputs. Only a successful invocation
+returns its collected values. Caller-owned storage still follows the
+separate write and rollback contracts.
+
 Once all scoped bindings have ended, a completed, contiguous Host allocation
 can move directly to its output tensor. The allocation must be owned, agree
 with its provider's device and have the exact storage length. The tensor
@@ -352,8 +381,9 @@ the copy path. Caller inputs and initializers retain their original owners.
 - After a successful ordered submission or steady fixed-sequence replay,
   the calling thread runs the next consecutive CPU regions whose inputs
   are external or already local. The plan stops at the first import,
-  transfer or new Device submission. It never moves a later region ahead
-  of a blocked one. The `session.independent_cpu_regions` span records the
+  transfer, caller-bound writer or new Device submission. A failed Device
+  fence therefore cannot expose writes by a later bound region. The plan
+  never moves a later region ahead of a blocked one. The `session.independent_cpu_regions` span records the
   planned count in `regions`. A CPU error still drains the stream. A partial
   submission skips CPU work and fences all submitted calls. If completion
   is unknown, the runtime retains buffers and any captured executable.
@@ -361,17 +391,21 @@ the copy path. Caller inputs and initializers retain their original owners.
 - Call `InferenceSession::heterogeneous_plan` to inspect mixed placement.
   Explicit and automatic placement share `InferenceSession::execution_lane`.
   A lane borrows the session exclusively and retains the Device stream across
-  runs on the same thread. Host-only plans never open a stream. Scoped input
+  runs on the same thread. Retained lanes reclaim exact-size eager port
+  allocations after the last consumer or readback and recheck dynamic scratch
+  requests on every call. Host-only plans never open a stream. Scoped input
   loans still require synchronous Host access throughout the plan.
-- A mixed Device lane can opt into `enable_fixed_sequence_capture`.
-  Capture uses a prefix of at least two calls from a liveness-safe ordered
-  sequence. Its calls may read the first region's private graph inputs and
+- A Device lane can opt into `enable_fixed_sequence_capture`.
+  Capture uses a nonempty prefix of a liveness-safe ordered sequence.
+  A single compiled call can represent the entire graph. It must pass the
+  same stream, scratch and lifetime checks as a longer sequence.
+  Calls may read the first region's private graph inputs and
   forward outputs of earlier calls in the same capture. No Device reader of
   these bindings may be outside the sequence. Capture may cross the eager
   release of refillable private ingress or a private output produced and
   consumed entirely in the sequence. These allocations remain charged to
   the governed Device allocator. Other releases and uploads still end the
-  sequence, and ordinary eager submissions do not extend any Device lifetime.
+  sequence. One-shot eager submissions release idle loans at completion.
   If the extra retained backing does not fit, the lane reports the allocation
   failure and disables capture at that start. A later invocation can try the
   ordinary submission without those retained bindings.

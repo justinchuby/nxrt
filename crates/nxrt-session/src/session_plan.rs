@@ -1,4 +1,5 @@
 use crate::RegionInputs;
+use crate::executor::RegionOutputs;
 use crate::executor::{Executor, caller_sized_kv_tail_shapes, scoped_device_binding_error};
 use crate::hetero::{DeviceLane, HeterogeneousExecutor};
 use crate::{
@@ -57,11 +58,15 @@ impl SessionPlan {
 
     // Session-level grants belong to the original allocation domain. A region
     // may use a different provider or a fork with a different allocation pool.
-    pub(crate) fn memory_owner(&self) -> &dyn ExecutionProvider {
+    pub(crate) fn allocation_provider(&self) -> &Arc<dyn ExecutionProvider> {
         match self {
-            Self::Selected(exec) => exec.provider().as_ref(),
-            Self::Mixed { memory_owner, .. } => memory_owner.as_ref(),
+            Self::Selected(exec) => exec.provider(),
+            Self::Mixed { memory_owner, .. } => memory_owner,
         }
+    }
+
+    pub(crate) fn memory_owner(&self) -> &dyn ExecutionProvider {
+        self.allocation_provider().as_ref()
     }
 
     pub(crate) fn workspace_node_locations(&self) -> &[String] {
@@ -100,8 +105,14 @@ impl SessionPlan {
             .is_some_and(Executor::adopted_native_host_program)
     }
 
-    pub(crate) fn is_mixed(&self) -> bool {
-        matches!(self, Self::Mixed { .. })
+    /// Independent Device invocations require a complete stateless inventory
+    /// at preparation. There can be no other participants on this boundary.
+    pub(crate) fn is_stateless_device_program(&self) -> bool {
+        matches!(self, Self::Mixed { execution, .. } if execution.whole_device_kernel().is_some())
+    }
+
+    pub(crate) fn has_host_partitions(&self) -> bool {
+        matches!(self, Self::Mixed { execution, .. } if execution.native_regions().next().is_some())
     }
 
     pub(crate) fn into_selected(self, error: impl FnOnce() -> SessionError) -> Result<Executor> {
@@ -158,7 +169,7 @@ impl SessionPlan {
     pub(crate) fn pin_fixed_capacity_kv_capture_symbols(&mut self) -> usize {
         match self {
             Self::Selected(exec) => exec.pin_fixed_capacity_kv_capture_symbols(),
-            // Mixed plans are static and deliberately do not capture.
+            // Static region boundaries need no symbol pins for lane capture.
             Self::Mixed { .. } => 0,
         }
     }
@@ -237,19 +248,28 @@ impl SessionPlan {
         }
     }
 
+    fn execute_inputs(
+        &mut self,
+        inputs: RegionInputs<'_>,
+        lane: Option<&mut DeviceLane>,
+        outputs: RegionOutputs<'_>,
+    ) -> Result<()> {
+        match self {
+            Self::Selected(exec) => Ok(exec.execute_inputs(inputs, outputs)?),
+            Self::Mixed { execution, .. } => execution.execute_inputs(inputs, lane, outputs),
+        }
+    }
+
     pub(crate) fn run_inputs(
         &mut self,
         inputs: RegionInputs<'_>,
         lane: Option<&mut DeviceLane>,
     ) -> Result<Vec<Tensor>> {
-        match self {
-            Self::Selected(exec) => Ok(match inputs {
-                RegionInputs::Tensors(values) => exec.run(values)?,
-                RegionInputs::Host(values) => exec.run_host_inputs(values)?,
-                RegionInputs::ScopedHost(values) => exec.run_scoped_host_inputs(values)?,
-            }),
-            Self::Mixed { execution, .. } => execution.run_inputs(inputs, lane),
-        }
+        RegionOutputs::tensors(
+            self.graph().outputs().len(),
+            inputs.operation(),
+            |outputs| self.execute_inputs(inputs, lane, outputs),
+        )
     }
 
     pub(crate) fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
@@ -257,10 +277,9 @@ impl SessionPlan {
     }
 
     pub(crate) fn run_outputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<SessionOutput>> {
-        match self {
-            Self::Selected(exec) => Ok(exec.run_outputs(inputs)?),
-            Self::Mixed { execution, .. } => execution.run_outputs(inputs),
-        }
+        RegionOutputs::values(self.graph().outputs().len(), |outputs| {
+            self.execute_inputs(RegionInputs::Tensors(inputs), None, outputs)
+        })
     }
 
     pub(crate) fn run_outputs_with_maps(
@@ -268,6 +287,9 @@ impl SessionPlan {
         inputs: &[(&str, &Tensor)],
         maps: &[(&str, &nxrt_tensor::map_sequence::MapValue)],
     ) -> Result<Vec<SessionOutput>> {
+        if maps.is_empty() {
+            return self.run_outputs(inputs);
+        }
         let exec = self.require_selected_mut(|| SessionError::UnsupportedModel {
             reason:
                 "map inputs require a selected native executor; build a single-provider session"

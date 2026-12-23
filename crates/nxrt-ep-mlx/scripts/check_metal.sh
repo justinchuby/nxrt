@@ -60,7 +60,27 @@ ONNXRUNTIME_EP_MLX_NO_GENERAL_COMPILE=1 session_test mlx_input_backing_tests::ml
 ONNXRUNTIME_EP_MLX_NO_GENERAL_COMPILE=1 session_test mlx_input_backing_tests::mlx_linear_tensor_scatter_publishes_only_the_aliased_interval
 ONNXRUNTIME_EP_MLX_NO_GENERAL_COMPILE=1 session_test mlx_input_backing_tests::mlx_mixed_tensor_scatter_reuses_bound_state
 session_test mlx_input_backing_tests::mlx_mixed_session_imports_warmed_cpu_boundary
+session_test mlx_input_backing_tests::mlx_scoped_mixed_session_imports_warmed_cpu_boundary
 session_test mlx_input_backing_tests::mlx_compiled_session_registered_input_retains_original_funding_and_reads_mutations
 ONNXRUNTIME_EP_MLX_NO_GENERAL_COMPILE=1 session_test mlx_input_backing_tests::mlx_eager_session_registered_input_retains_original_funding_and_reads_mutations
+
+# The outer partition can remain eager while the packed region is compiled.
+ONNXRUNTIME_EP_MLX_TRACE="$traces/packed_moe.json" \
+  cargo test --locked -p nxrt-executor --lib selected::native_graph_tests::mlx_whole_packed_moe_recovers_capture_after_prefill \
+    -- --exact --ignored --test-threads=1 | tee "$traces/packed_moe.log"
+grep -Fq 'test result: ok. 1 passed' "$traces/packed_moe.log"
+python3 - "$traces/packed_moe.json" <<'TRACE'
+import json
+import sys
+
+with open(sys.argv[1]) as trace:
+    regions = [e for e in json.load(trace) if e["name"].startswith("mlx.region[") and e["args"].get("packed_nodes")]
+# Rows 3, 3, 5, 3, 5, 3. Both grouped products must stay together and reuse each shape.
+expected = ["MISS", "HIT", "RETRACE", "HIT", "HIT", "HIT"]
+if ([e["args"]["cache"] for e in regions] != expected
+        or len({(e["args"]["partition_id"], e["args"]["region_id"]) for e in regions}) != 1
+        or any(e["name"] != "mlx.region[general]" or e["args"]["packed_nodes"] != 2 for e in regions)):
+    sys.exit(f"Expected one compiled packed MoE region with two shape specializations, got {regions}")
+TRACE
 
 cargo test --locked -p nxrt-ep-mlx --lib -- --test-threads=1

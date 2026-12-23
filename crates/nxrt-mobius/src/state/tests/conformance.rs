@@ -6,6 +6,8 @@ use crate::{
 };
 use nxrt_ir::{TensorData, WeightRef};
 
+mod denoising;
+mod rng_loop;
 mod stream;
 
 fn assert_replacement(group: &nxrt_metadata::DecoderStateGroup) {
@@ -727,21 +729,8 @@ fn stochastic_denoising_advances_explicit_stream_and_replays_checkpoint() {
         for _ in 0..steps {
             let (bits, successor) = op.rng_draw_block(&next).unwrap();
             next = successor;
-            let words = op.cast(&bits, DataType::Int64).unwrap();
-            let signs = op
-                .onnx("Mod", &[(&words).into(), Input::I64(2)], &[])
-                .unwrap();
-            let signs = op.cast(&signs, DataType::Float32).unwrap();
-            let twice = op
-                .onnx("Mul", &[(&signs).into(), Input::F32(2.)], &[])
-                .unwrap();
-            let draw = op
-                .onnx("Sub", &[(&twice).into(), Input::F32(1.)], &[])
-                .unwrap();
-            let drift = op
-                .onnx("Mul", &[(&latent).into(), Input::F32(0.5)], &[])
-                .unwrap();
-            latent = op.add(&drift, &draw).unwrap();
+            let (denoised, draw) = denoising::denoise(&mut op, &latent, &bits).unwrap();
+            latent = denoised;
             noise = Some(draw);
         }
         g.output("denoised", &latent).unwrap();

@@ -111,6 +111,17 @@ impl KvPlan {
         Ok(plan)
     }
 
+    /// Imported histories use their physical extent as the number of live
+    /// rows. An unrelated feedback slot may use separate capacity and length.
+    pub fn imports_history(&self, input: &str) -> bool {
+        self.ops.iter().any(|op| match op {
+            KvOp::Import { pair, .. } => pair
+                .iter()
+                .any(|id| matches!(&self.ports[id].source, Source::Feed(name, _) if name == input)),
+            _ => false,
+        })
+    }
+
     /// Check a one-to-one input -> output mapping against source identities,
     /// before using graph results as feedback. A caller can choose any one
     /// exported descendant, but both halves must come from the same append.

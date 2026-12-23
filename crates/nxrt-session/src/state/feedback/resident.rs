@@ -1,8 +1,8 @@
 //! Fixed-shape, thread-local feedback on a strict Device plugin. A pending
 //! call owns the actual submitted loans. The coordinator owns the write ticket.
 use super::{
-    GraphStateBinding, InferenceSession, PortMap, Result, TensorState, TensorStateSpec, VersionPin,
-    WriteTicket, rejected,
+    GraphStateBinding, InferenceSession, PortMap, Result, StateDecision, TensorState,
+    TensorStateSpec, VersionPin, WriteTicket, rejected,
 };
 use crate::{
     HostTensorAllocator, IoMeta, PluginExecutionProvider,
@@ -16,6 +16,8 @@ use std::{rc::Rc, sync::Arc};
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests;
 
+mod growth;
+pub use growth::{ResidentGrowth, ResidentGrowthCost, ResidentGrowthLimits, StagedResidentGrowth};
 mod handoff;
 pub use handoff::{ResidentHandoff, ResidentReplica, ResidentTransfer};
 
@@ -253,16 +255,28 @@ impl ResidentFeedbackSession {
         outputs: &mut Vec<PluginDeviceAllocation>,
         scratch_byte_limit: usize,
     ) -> Result<ReadyResidentStep> {
+        self.warmup_from(ticket, None, feeds, outputs, scratch_byte_limit)
+    }
+
+    fn warmup_from(
+        &self,
+        ticket: WriteTicket<ResidentState>,
+        grown: Option<&ResidentState>,
+        feeds: &[&PluginDeviceTensor],
+        outputs: &mut Vec<PluginDeviceAllocation>,
+        scratch_byte_limit: usize,
+    ) -> Result<ReadyResidentStep> {
         ticket.ensure_active()?;
-        let mut bound = self.plan.prepare_bound_warmup(
+        let mut bound = self.plan.prepare_budgeted_dispatch(
             &self.layout.stream,
-            &self.inputs(ticket.base().get(), feeds)?,
+            &self.inputs(grown.unwrap_or_else(|| ticket.base().get()), feeds)?,
             outputs,
+            &mut Vec::new(),
             scratch_byte_limit,
             None,
         )?;
         ticket.ensure_active()?;
-        ReadyResidentStep::new(ticket, bound.run()?)
+        ReadyResidentStep::new(ticket, self.layout.clone(), bound.run()?)
     }
 
     /// Supply only non-feedback inputs, in graph order. Supply a separate
@@ -275,10 +289,21 @@ impl ResidentFeedbackSession {
         outputs: &mut Vec<PluginDeviceAllocation>,
         scratch: &mut Vec<PluginDeviceAllocation>,
     ) -> Result<PendingResidentStep> {
+        self.enqueue_from(ticket, None, feeds, outputs, scratch)
+    }
+
+    fn enqueue_from(
+        &self,
+        ticket: WriteTicket<ResidentState>,
+        grown: Option<&ResidentState>,
+        feeds: &[&PluginDeviceTensor],
+        outputs: &mut Vec<PluginDeviceAllocation>,
+        scratch: &mut Vec<PluginDeviceAllocation>,
+    ) -> Result<PendingResidentStep> {
         ticket.ensure_active()?;
         let mut bound = self.plan.prepare_bound_dispatch(
             &self.layout.stream,
-            &self.inputs(ticket.base().get(), feeds)?,
+            &self.inputs(grown.unwrap_or_else(|| ticket.base().get()), feeds)?,
             outputs,
             scratch,
             None,
@@ -286,6 +311,7 @@ impl ResidentFeedbackSession {
         ticket.ensure_active()?;
         let dispatch = bound.enqueue()?;
         Ok(PendingResidentStep {
+            layout: self.layout.clone(),
             submitted: Some((ticket, dispatch)),
         })
     }
@@ -327,7 +353,7 @@ impl ResidentFeedbackCycle {
             ));
         }
         let completed = self.cycle.run(&base.values)?;
-        ReadyResidentStep::new(ticket, completed)
+        ReadyResidentStep::new(ticket, self.layout.clone(), completed)
     }
 }
 
@@ -336,6 +362,9 @@ impl ResidentFeedbackCycle {
 /// Dropping an unfinished step cancels and synchronously drains its stream.
 #[must_use = "finish the dispatch to check completion and release loans"]
 pub struct PendingResidentStep {
+    // A growth step runs on the destination, while the ticket still pins
+    // the source profile until publication.
+    layout: Rc<Layout>,
     submitted: Option<(WriteTicket<ResidentState>, PendingDeviceDispatch)>,
 }
 
@@ -343,14 +372,17 @@ impl PendingResidentStep {
     pub fn finish(mut self) -> Result<ReadyResidentStep> {
         let (ticket, dispatch) = self.submitted.take().expect("pending dispatch");
         // Always settle Compute and Flush first, even after losing the ticket.
-        ReadyResidentStep::new(ticket, dispatch.finish_with_scratch()?)
+        ReadyResidentStep::new(ticket, self.layout.clone(), dispatch.finish_with_scratch()?)
     }
 }
 
 impl ReadyResidentStep {
-    fn new(ticket: WriteTicket<ResidentState>, completed: CompletedDeviceDispatch) -> Result<Self> {
+    fn new(
+        ticket: WriteTicket<ResidentState>,
+        layout: Rc<Layout>,
+        completed: CompletedDeviceDispatch,
+    ) -> Result<Self> {
         ticket.ensure_active()?;
-        let layout = ticket.base().get().layout.clone();
         if completed.outputs.len() != layout.outputs.len() {
             return Err(rejected(format!(
                 "resident feedback expected {} completed outputs, got {}. Discard this step and check the compiled partition",
@@ -393,7 +425,7 @@ impl Drop for PendingResidentStep {
     }
 }
 
-/// A fenced, private replacement. Inspect ordinary outputs before deciding.
+/// A fenced, private replacement. Only publication releases output handles.
 /// Dropping this value aborts without mutating the committed state.
 #[must_use = "publish or discard the completed step"]
 pub struct ReadyResidentStep {
@@ -412,12 +444,82 @@ pub struct PublishedResidentStep {
     pub scratch: Vec<PluginDeviceAllocation>,
 }
 
+/// Temporary view of ordinary outputs in graph order, excluding feedback
+/// slots. No Device handle can be retained or rebound by a decision.
+///
+/// ```compile_fail
+/// use nxrt_session::state::ResidentCandidate;
+/// fn escape<'a>(view: ResidentCandidate<'a>) -> &'a [u8] {
+///     view.with_readback(0, 4, |bytes| bytes).unwrap()
+/// }
+/// ```
+pub struct ResidentCandidate<'a>(&'a ReadyResidentStep);
+
+impl ResidentCandidate<'_> {
+    pub fn output_count(&self) -> usize {
+        self.0.outputs.len()
+    }
+
+    /// Explicitly inspect one output via a synchronous Host copy. The byte
+    /// limit applies to this read. Keep any derived data private until commit.
+    pub fn with_readback<R>(
+        &self,
+        output: usize,
+        byte_limit: usize,
+        inspect: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R> {
+        let step = self.0;
+        step.ticket.ensure_active()?;
+        let value = step.outputs.get(output).ok_or_else(|| {
+            rejected(format!(
+                "resident candidate has {} ordinary outputs, select a valid zero-based index instead of {output}",
+                self.output_count()
+            ))
+        })?;
+        if value.byte_len() > byte_limit {
+            return Err(rejected(format!(
+                "resident output {output} requires {} Host bytes, exceeding the {byte_limit}-byte readback limit. Increase the limit or decide without readback",
+                value.byte_len()
+            )));
+        }
+        let result = step.state.layout.stream.with_readback(value, |bytes| {
+            step.ticket.ensure_active().map(|()| inspect(bytes))
+        })??;
+        step.ticket.ensure_active()?;
+        Ok(result)
+    }
+}
+
 impl ReadyResidentStep {
-    pub fn outputs(&self) -> &[PluginDeviceTensor] {
-        &self.outputs
+    fn check_destination(&self) -> Result<()> {
+        self.ticket.ensure_active()?;
+        let stream = &self.state.layout.stream;
+        if Rc::ptr_eq(&self.ticket.base().get().layout, &self.state.layout) {
+            // Already fenced on the same plan. Independent work may be pending.
+            stream.ensure_not_quarantined()?;
+        } else {
+            stream.ensure_idle()?;
+        }
+        Ok(())
+    }
+
+    /// Decide once outside coordinator locks. Returning Abort, an error or
+    /// unwinding discards all candidate outputs. Do not perform external
+    /// effects here. Only a successful publication authorizes delivery.
+    pub fn publish_with_decision(
+        self,
+        decide: impl FnOnce(ResidentCandidate<'_>) -> Result<StateDecision>,
+    ) -> Result<Option<PublishedResidentStep>> {
+        self.check_destination()?;
+        match decide(ResidentCandidate(&self))? {
+            StateDecision::Abort => Ok(None),
+            StateDecision::Publish => self.publish().map(Some),
+        }
     }
 
     pub fn publish(self) -> Result<PublishedResidentStep> {
+        // A later submission can quarantine the runtime even during a decision.
+        self.check_destination()?;
         Ok(PublishedResidentStep {
             state: self.ticket.publish_pinned(self.state)?,
             outputs: self.outputs,

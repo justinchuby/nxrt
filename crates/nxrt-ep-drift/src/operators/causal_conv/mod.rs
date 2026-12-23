@@ -14,6 +14,7 @@ use super::{
 const OP: &str = "CausalConvWithState";
 
 mod shader;
+mod state;
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.op_type == OP
@@ -215,12 +216,26 @@ impl Spec {
                 "bind weight [C,1,K], bias [{channels}] and past_state [{batch},{channels},{history}]; got {w:?}, {bias:?}, {past:?}"
             )));
         }
+        Self::gpu_geometry(
+            batch,
+            channels,
+            length,
+            kernel,
+            history,
+            self.dilation.value() as usize,
+        )
+    }
+
+    fn gpu_geometry(
+        batch: usize,
+        channels: usize,
+        length: usize,
+        kernel: usize,
+        history: usize,
+        dilation: usize,
+    ) -> Result<[usize; 6]> {
         let limit = (i32::MAX - 3) as usize;
-        let dilation = if kernel == 1 {
-            1
-        } else {
-            self.dilation.value() as usize
-        };
+        let dilation = if kernel == 1 { 1 } else { dilation };
         if [batch, channels, length, kernel, history, dilation]
             .iter()
             .any(|&n| n > limit)
@@ -355,7 +370,11 @@ impl Spec {
             bias.is_some(),
             flat_past.is_some(),
             self.silu,
-            fused_history,
+            if fused_history {
+                shader::HistoryOutput::Full
+            } else {
+                shader::HistoryOutput::None
+            },
             channel_weights,
             parts,
             part_norms,
@@ -627,6 +646,36 @@ MAIN_FUNCTION($0) {{
     }
 }
 
+fn shader_descriptor(
+    dims: [usize; 6],
+    bias: bool,
+    past: bool,
+    storage: i32,
+    silu: bool,
+    standard: bool,
+) -> [i32; 10] {
+    let [batch, channels, length, kernel, history, dilation] = dims.map(|d| d as i32);
+    let activation = if !silu {
+        0
+    } else if standard && storage != 0 {
+        2
+    } else {
+        1
+    };
+    [
+        batch,
+        channels,
+        length,
+        kernel,
+        history,
+        dilation,
+        i32::from(bias),
+        i32::from(past && history != 0),
+        storage,
+        activation,
+    ]
+}
+
 struct CausalConv {
     backend: Arc<Backend>,
     spec: Spec,
@@ -737,27 +786,14 @@ impl Kernel for CausalConv {
             }
             return Ok(());
         }
-        let has_past = self.spec.past && history != 0;
-        let descriptor = [
-            dims[0] as i32,
-            dims[1] as i32,
-            dims[2] as i32,
-            dims[3] as i32,
-            dims[4] as i32,
-            dims[5] as i32,
-            i32::from(self.spec.bias),
-            i32::from(has_past),
+        let descriptor = shader_descriptor(
+            dims,
+            self.spec.bias,
+            self.spec.past,
             storage,
-            if self.spec.silu {
-                if self.spec.standard && storage != 0 {
-                    2
-                } else {
-                    1
-                }
-            } else {
-                0
-            },
-        ];
+            self.spec.silu,
+            self.spec.standard,
+        );
         let sources = objects
             .iter()
             .filter(|tensor| tensor.byte_size() != 0)

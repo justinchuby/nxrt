@@ -1,0 +1,387 @@
+//! A real plugin callback reads the prepared Host scope from Host and Device Compute.
+use super::*;
+use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition};
+use nxrt_ep_api::resources::{
+    ExecutionResources, NativeResourceLease, ResourceBinding, ResourceClass, ResourceDomain,
+    ResourceGrant, ResourceScope,
+};
+use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+use nxrt_memory_api::{DeviceKey, Tier};
+use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+use std::ptr::NonNull;
+
+struct Arena {
+    contents: Box<[u8; 64]>,
+    grant: ResourceGrant,
+}
+
+// SAFETY: binding 23 is the fixture's immutable 64-byte Host arena. The
+// address remains stable through every scope clone and retires before funding.
+unsafe impl NativeResourceLease for Arena {
+    fn binding(&self) -> ResourceBinding {
+        ResourceBinding([23; 16])
+    }
+    fn target_device(&self) -> DeviceId {
+        DeviceId::cpu()
+    }
+    fn funding(&self) -> &ResourceGrant {
+        &self.grant
+    }
+    fn native_handle(&self) -> NonNull<std::ffi::c_void> {
+        NonNull::from(self.contents.as_ref()).cast()
+    }
+}
+
+fn host(manager: &ProcessMemoryManager) -> (Arc<CpuExecutionProvider>, Arc<LedgerGovernor>) {
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        1 << 20,
+        0,
+    )));
+    let memory = CpuMemoryResources::default()
+        .with_buffer_memory(CpuBufferMemory::governed(manager, books.clone()).unwrap())
+        .unwrap();
+    (
+        Arc::new(CpuExecutionProvider::initialized_with_resources(memory).unwrap()),
+        books,
+    )
+}
+
+fn envelope(domain: &ResourceDomain) -> (Arc<ExecutionResources>, u64) {
+    let grant = domain
+        .funding(DeviceKey::HOST)
+        .unwrap()
+        .reserve(ResourceClass::SessionWorkspace, 64)
+        .unwrap();
+    let scope = ResourceScope::new(Box::new(Arena {
+        contents: Box::new([7; 64]),
+        grant,
+    }))
+    .unwrap();
+    let identity = scope.identity().get();
+    (
+        Arc::new(ExecutionResources::new(domain.clone(), vec![scope]).unwrap()),
+        identity,
+    )
+}
+
+#[test]
+fn device_resources_stay_with_the_program_through_replay_and_session_drop() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "scoped-device-program",
+        "plugin_ordered_regions.c",
+    );
+    // SAFETY: the fixture owns the counter and the loaded image outlives its use.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let seen =
+        unsafe { image.get::<unsafe extern "C" fn() -> u64>(b"fixture_scope_identity\0") }.unwrap();
+    let (fixture, _, stats) = deferred_region_provider(path, "scoped");
+    let manager = ProcessMemoryManager::new().unwrap();
+    let (cpu, books) = host(&manager);
+    let domain = cpu.resource_domain().unwrap().clone();
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu)
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let (resources, identity) = envelope(&domain);
+    let weak = Arc::downgrade(&resources);
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(deferred_device_graph().0, weights())
+        .execution_provider(device.clone())
+        .execution_resources(resources)
+        .build()
+        .unwrap();
+    assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 1);
+    let direct = session
+        .prepare_resident_invocation(&[PluginOutputDisposition::Host])
+        .unwrap();
+    let mut lane = session.execution_lane();
+    lane.enable_fixed_sequence_capture().unwrap();
+    for value in [4., 9.] {
+        let x = Tensor::from_f32(&[1], &[value]).unwrap();
+        assert_eq!(
+            lane.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [value + 1.]
+        );
+        assert_eq!(lane.captured_device_sequence_count(), 1);
+        assert_eq!(unsafe { seen() }, identity);
+    }
+    drop(lane);
+    drop(session);
+    assert!(weak.upgrade().is_some());
+    assert_eq!(stats()[3], 1);
+    // A later session on the same provider cannot replace the original
+    // invocation's resource identity, even within the same domain.
+    let (other, next_identity) = envelope(&domain);
+    assert_ne!(identity, next_identity);
+    let mut alias = direct.kernel().clone();
+    let error = alias.bind_device_resources(other.clone()).unwrap_err();
+    assert!(
+        error.to_string().contains("shared Device kernel"),
+        "{error}"
+    );
+    drop(alias);
+    let mut second = crate::InferenceSession::builder()
+        .model_graph(deferred_device_graph().0, weights())
+        .execution_provider(device)
+        .execution_resources(other)
+        .build()
+        .unwrap();
+    let input = Tensor::from_f32(&[1], &[3.]).unwrap();
+    assert_eq!(second.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [4.]);
+    assert_eq!(unsafe { seen() }, next_identity);
+    drop(second);
+    let outputs = direct
+        .run(vec![PluginDeviceInput::Host(&5_f32.to_ne_bytes())], None)
+        .unwrap();
+    assert!(
+        matches!(&outputs[..], [PluginDeviceOutput::Host(bytes)] if bytes == &6_f32.to_ne_bytes())
+    );
+    assert_eq!(unsafe { seen() }, identity);
+    assert_eq!(stats()[3], 2);
+    assert_eq!(books.used(Tier::Host), 64);
+    drop(direct);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(books.used(Tier::Host), 0);
+}
+
+#[test]
+fn device_resources_reject_foreign_scopes_and_unused_mappings_before_discovery() {
+    use nxrt_ep_api::sources::ResourceMappingAdmission;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "foreign-device-mapping",
+        "plugin_ordered_regions.c",
+    );
+    let file = path.with_file_name("weights.bin");
+    std::fs::write(&file, [1; 128]).unwrap();
+    // SAFETY: the pinned fixture writes exactly three size_t counters.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let counts =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let (fixture, _, _) = deferred_region_provider(path, "scoped");
+    let manager = ProcessMemoryManager::new().unwrap();
+    let (cpu, books) = host(&manager);
+    let domain = cpu.resource_domain().unwrap().clone();
+    let device =
+        Arc::new(crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu).unwrap());
+    let build = |store, resources| {
+        crate::InferenceSession::builder()
+            .model_graph(deferred_device_graph().0, store)
+            .execution_provider(device.clone())
+            .execution_resources(resources)
+            .build()
+    };
+    let foreign = ResourceDomain::new(&manager);
+    let authority = manager
+        .register_authority(
+            DeviceKey::HOST,
+            "unrelated model",
+            Arc::new(()),
+            books.clone(),
+        )
+        .unwrap();
+    let funding = foreign
+        .register_funding(authority, "foreign receipts")
+        .unwrap();
+    let err = build(weights(), envelope(&foreign).0)
+        .err()
+        .expect("foreign resource domain");
+    assert!(err.to_string().contains("different model domains"), "{err}");
+    let mapped = |funding| {
+        let admission = ResourceMappingAdmission::new(funding).unwrap();
+        let mut store = WeightStore::with_mapping_admission(Arc::new(admission));
+        store.map_external(&file).unwrap();
+        Arc::new(store)
+    };
+    let err = build(mapped(funding), envelope(&domain).0)
+        .err()
+        .expect("foreign mapping");
+    assert!(err.to_string().contains("another model domain"), "{err}");
+    let mut calls = [0; 3];
+    unsafe { counts(calls.as_mut_ptr()) };
+    assert_eq!(calls, [0, 0, 0]);
+    let session = build(
+        mapped(domain.funding(DeviceKey::HOST).unwrap()),
+        envelope(&domain).0,
+    )
+    .unwrap();
+    unsafe { counts(calls.as_mut_ptr()) };
+    assert_eq!(calls, [1, 1, 1]);
+    let direct = session
+        .prepare_resident_invocation(&[PluginOutputDisposition::Host])
+        .unwrap();
+    drop(session);
+    assert!(manager.process_used(Tier::Host) >= 64 + 128);
+    drop(direct);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+}
+
+#[test]
+fn device_resources_reach_both_sides_of_a_split() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "scoped-device-split",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, stats) = deferred_region_provider(path, "scoped");
+    let manager = ProcessMemoryManager::new().unwrap();
+    let (cpu, books) = host(&manager);
+    let (resources, _) = envelope(cpu.resource_domain().unwrap());
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu)
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let (mut graph, _) = deferred_device_graph();
+    let middle = graph.outputs()[0];
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([1]));
+    graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(middle)], vec![z]));
+    graph.set_outputs(vec![z]);
+    let built = crate::InferenceSession::builder()
+        .model_graph(graph, weights())
+        .execution_provider(device)
+        .execution_resources(resources.clone())
+        .build();
+    if crate::session_build::hetero_placement_env_enabled(true) {
+        let mut session = built.unwrap();
+        assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 2);
+        let host = session.exec.native_regions().next().unwrap();
+        assert!(Arc::ptr_eq(host.execution_resources().unwrap(), &resources));
+        let failed = Tensor::from_f32(&[1], &[-1.]).unwrap();
+        let error = session.run(&[("x", &failed)]).unwrap_err();
+        assert!(
+            error.to_string().contains("failed after enqueue"),
+            "{error}"
+        );
+        // The failed submission was fenced. Retry the same program and scopes.
+        for (value, expected) in [(-3., 0.), (6., 7.)] {
+            let x = Tensor::from_f32(&[1], &[value]).unwrap();
+            assert_eq!(
+                session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+                [expected]
+            );
+        }
+        assert_eq!(stats()[3], 1);
+    } else {
+        assert!(matches!(
+            built,
+            Err(SessionError::Optimize(
+                nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+            ))
+        ));
+        assert_eq!(stats()[3], 0);
+    }
+    drop(resources);
+    assert_eq!(books.used(Tier::Host), 0);
+}
+
+#[test]
+fn host_resources_survive_compiled_cpu_split_and_reject_rebinding() {
+    use crate::plugin_interop::{NativePluginSpec, PluginPlacement};
+    let (_dir, path) = crate::plugin_provider::domain_tests::device_fixture("scoped-host-offer");
+    // SAFETY: both callbacks read counters from this pinned fixture.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let seen =
+        unsafe { image.get::<unsafe extern "C" fn() -> u64>(b"fixture_scope_identity\0") }.unwrap();
+    let counts =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let manager = ProcessMemoryManager::new().unwrap();
+    let (cpu, books) = host(&manager);
+    let domain = cpu.resource_domain().unwrap().clone();
+    let plugin = Arc::new(
+        crate::PluginExecutionProvider::new(
+            NativePluginSpec::host(
+                path,
+                Some("host-scoped-add".into()),
+                "fixture",
+                "cpu",
+                Default::default(),
+                PluginPlacement::AllowCpuFallback,
+            )
+            .unwrap(),
+            cpu.clone(),
+        )
+        .unwrap(),
+    );
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, bias, sum, y] = ["x", "bias", "sum", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+    graph.set_inputs(vec![x, bias]);
+    graph.set_outputs(vec![y]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(bias)],
+        vec![sum],
+    ));
+    graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(sum)], vec![y]));
+    let store = weights();
+    let build = |graph, resources| {
+        crate::session_build::build_ordered_with_mode(
+            graph,
+            store.clone(),
+            crate::ExecutionProviderOrder::new(plugin.clone()),
+            false,
+            true,
+            Some(cpu.clone()),
+            resources,
+            &Default::default(),
+        )
+    };
+    let foreign = Arc::new(ExecutionResources::new(ResourceDomain::new(&manager), vec![]).unwrap());
+    let err = build(graph.clone(), Some(foreign))
+        .err()
+        .expect("foreign resources must fail");
+    assert!(err.to_string().contains("different model domains"), "{err}");
+    let mut calls = [0; 3];
+    unsafe { counts(calls.as_mut_ptr()) };
+    assert_eq!(calls, [0; 3]);
+    let (resources, identity) = envelope(&domain);
+    let mut plan = build(graph, Some(resources.clone())).unwrap();
+    let crate::session_plan::SessionPlan::Mixed { execution, .. } = &plan else {
+        panic!("prepared plugin and CPU regions must share the source plan");
+    };
+    assert_eq!(execution.compiled_host_partition_count(), 2);
+    assert!(execution.plan.transfers.is_empty());
+    let mut regions = plan.native_regions();
+    let compiled = regions.next().unwrap();
+    let program = compiled.graph().clone();
+    for region in std::iter::once(compiled).chain(regions) {
+        assert!(Arc::ptr_eq(
+            region.execution_resources().unwrap(),
+            &resources
+        ));
+    }
+    for replacement in [None, Some(envelope(&domain).0)] {
+        let err = build(program.clone(), replacement)
+            .err()
+            .expect("a retained artifact cannot change resources");
+        assert!(
+            err.to_string()
+                .contains("original prepared resource envelope"),
+            "{err}"
+        );
+    }
+    drop(program);
+    let bias = Tensor::from_f32(&[2], &[3., 2.]).unwrap();
+    for (input, expected) in [([-5., 4.], [0., 6.]), ([5., -4.], [8., 0.])] {
+        let x = Tensor::from_f32(&[2], &input).unwrap();
+        assert_eq!(
+            plan.run(&[("x", &x), ("bias", &bias)]).unwrap()[0].to_vec_f32(),
+            expected
+        );
+        assert_eq!(unsafe { seen() }, identity);
+    }
+    unsafe { counts(calls.as_mut_ptr()) };
+    assert_eq!(calls[2], 1);
+    drop(plan);
+    drop(resources);
+    drop(plugin);
+    drop(cpu);
+    drop(domain);
+    assert_eq!(books.used(Tier::Host), 0);
+}

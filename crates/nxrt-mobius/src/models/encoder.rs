@@ -11,7 +11,9 @@ pub mod grouped_conv_encoder;
 mod local_window_encoder;
 
 pub use convolution::FirstLayerConvolution;
+pub(crate) use convolution::{FirstLayerConvParameters, apply_first_layer_convolution};
 pub use disentangled::{DisentangledPosition, DisentangledScale, RelativeProjection};
+pub(crate) use disentangled::{position_heads, select_position_scores};
 pub use dynamic_conv_encoder::DynamicConvEncoderLayer;
 
 use crate::{

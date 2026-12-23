@@ -1,7 +1,6 @@
 use super::*;
 mod feedback;
 pub use feedback::FixedDeviceFeedback;
-use std::cell::RefCell;
 
 /// Caller-owned stream and allocator from one exact compiled Device runtime.
 /// This object and its allocations stay on the creating thread.
@@ -89,29 +88,14 @@ impl BoundCall {
             shared.index,
             |context| unsafe { (shared.compute)(shared.info, self.state.raw, context) },
         )
-        .and_then(|()| self.check_scratch())
+        .and_then(|()| {
+            self.context
+                .device_scratch()
+                .expect("bound scratch")
+                .borrow()
+                .require_complete()
+        })
         .and_then(|()| self.context.acquired_device_outputs().map(|_| ()))
-    }
-
-    fn check_scratch(&self) -> Result<()> {
-        let scratch = self
-            .context
-            .device_scratch
-            .as_ref()
-            .expect("bound scratch")
-            .borrow();
-        match &scratch.backing {
-            ScratchBacking::Borrowed(loans) if loans.refused => Err(kernel_error(
-                "Device Compute ignored a refused scratch request; withhold the outputs and correct the scratch bindings",
-            )),
-            ScratchBacking::Warmup(warmup) => match &warmup.refusal {
-                Some(reason) => Err(kernel_error(format!(
-                    "Device Compute ignored a failed scratch request: {reason}"
-                ))),
-                None => Ok(()),
-            },
-            _ => Ok(()),
-        }
     }
 
     fn record_completion(&self) {
@@ -127,15 +111,15 @@ impl BoundCall {
             state, mut context, ..
         } = self;
         drop(state);
-        let scratch = context
-            .device_scratch
-            .take()
-            .expect("bound scratch")
-            .into_inner();
+        let scratch = context.take_device_scratch();
         let scratch = match scratch.backing {
             ScratchBacking::Borrowed(loans) => loans.loans,
-            ScratchBacking::Warmup(warmup) => warmup.loans,
-            _ => unreachable!("prepared dispatch uses bound or warmup workspace"),
+            ScratchBacking::Dynamic(mut dynamic) => {
+                // A shorter request list retires the unclaimed suffix at the fence.
+                dynamic.loans.truncate(dynamic.next);
+                dynamic.loans
+            }
+            ScratchBacking::Replay(_) => unreachable!("bound dispatch cannot own replay slots"),
         };
         let outputs = context
             .take_device_outputs()
@@ -157,9 +141,9 @@ struct PendingCalls<C: AsRef<[BoundCall]>> {
     submitted: Option<(C, Result<()>)>,
 }
 
-/// An explicit, budgeted trial run on the caller's Device stream. It may
+/// A budgeted invocation on the caller's Device stream. It may
 /// allocate scratch and waits for completion; do not run it during capture.
-pub struct PreparedDeviceWarmup(PreparedDeviceDispatch);
+pub struct PreparedBudgetedDispatch(PreparedDeviceDispatch);
 
 /// Completed resident outputs and exclusive scratch allocations in callback
 /// request order. No allocation can be reused before the stream is fenced.
@@ -175,7 +159,15 @@ pub struct FixedDeviceSequence {
     executable: Option<FixedGraphExecutable>,
     stream: PluginDeviceStream,
     calls: Option<Vec<BoundCall>>,
+    refill_workspace: Option<RefillWorkspace>,
     completed: bool,
+}
+
+// All refills on a sequence are synchronous and exclusive. One allocation
+// covers every port, including ordinary feeds shared by both feedback banks.
+struct RefillWorkspace {
+    staging: HostStaging,
+    transfer: Transfer,
 }
 
 // The executable must outlive all submitted work, even on a failed fence.
@@ -242,18 +234,37 @@ enum SequenceAdmission {
 
 pub(in crate::abi) enum DispatchWorkspace<'a> {
     Loans(&'a mut Vec<PluginDeviceAllocation>),
-    Warmup { byte_limit: usize },
+    Budgeted {
+        loans: &'a mut Vec<PluginDeviceAllocation>,
+        byte_limit: usize,
+    },
 }
 
-pub(super) struct DispatchWarmup {
+pub(super) struct DynamicScratch {
+    next: usize,
     allocator: Rc<DeviceAllocator>,
     loans: Vec<PluginDeviceAllocation>,
     limit: usize,
     remaining: usize,
-    refusal: Option<String>,
+    pub(super) refusal: Option<String>,
 }
 
-impl DispatchWarmup {
+impl DynamicScratch {
+    pub(super) fn new(
+        allocator: Rc<DeviceAllocator>,
+        loans: Vec<PluginDeviceAllocation>,
+        limit: usize,
+    ) -> Self {
+        Self {
+            allocator,
+            loans,
+            next: 0,
+            limit,
+            remaining: limit,
+            refusal: None,
+        }
+    }
+
     pub(super) fn note_refusal(&mut self, error: &EpError) {
         if self.refusal.is_none() {
             self.refusal = Some(error.to_string());
@@ -268,19 +279,33 @@ impl DispatchWarmup {
     ) -> Result<*mut c_void> {
         if let Some(reason) = &self.refusal {
             return Err(kernel_error(format!(
-                "Device warmup scratch has already failed: {reason}"
+                "Device dynamic scratch has already failed: {reason}"
             )));
         }
         let result = (|| {
             let remaining = self.remaining.checked_sub(bytes.max(1)).ok_or_else(|| {
                 kernel_error(format!(
-                    "Device warmup scratch request for {bytes} bytes exceeds the remaining {} bytes of its {}-byte budget; increase the workspace allowance or select another region",
+                    "Device dynamic scratch request for {bytes} bytes exceeds the remaining {} bytes of its {}-byte budget; increase the workspace allowance or select another region",
                     self.remaining, self.limit,
                 ))
             })?;
-            let allocation = self.allocator.allocate_scratch(info, bytes, live)?;
-            let token = allocation.token;
-            self.loans.push(PluginDeviceAllocation(allocation));
+            // Only the unissued suffix belongs to a previous, fenced run.
+            // Match exact extents so an oversized loan cannot consume budget
+            // needed by a later request. A miss never retries Compute.
+            if self
+                .loans
+                .get(self.next)
+                .is_none_or(|loan| loan.byte_len() != bytes.max(1))
+            {
+                for stale in self.loans.drain(self.next..) {
+                    live.remove(&stale.0.token);
+                }
+                self.loans.push(PluginDeviceAllocation(
+                    self.allocator.allocate_scratch(info, bytes, live)?,
+                ));
+            }
+            let token = self.loans[self.next].0.token;
+            self.next += 1;
             self.remaining = remaining;
             Ok(token)
         })();
@@ -317,16 +342,22 @@ impl DispatchScratch {
 
 struct DispatchReservation<'a>(Option<&'a DeviceBoundary>);
 
-impl<'a> DispatchReservation<'a> {
-    fn acquire(boundary: &'a DeviceBoundary, phase: DeviceTransaction) -> Result<Self> {
-        let mut guard = boundary.transaction.try_lock().map_err(|error| match error {
+impl DeviceBoundary {
+    fn try_transaction(&self) -> Result<std::sync::MutexGuard<'_, DeviceTransaction>> {
+        self.transaction.try_lock().map_err(|error| match error {
             std::sync::TryLockError::WouldBlock => kernel_error(
                 "Device transaction is inside another callback; retry after that invocation returns",
             ),
             std::sync::TryLockError::Poisoned(_) => kernel_error(
                 "Device transaction lock is poisoned; recreate the runtime before submitting",
             ),
-        })?;
+        })
+    }
+}
+
+impl<'a> DispatchReservation<'a> {
+    fn acquire(boundary: &'a DeviceBoundary, phase: DeviceTransaction) -> Result<Self> {
+        let mut guard = boundary.try_transaction()?;
         if *guard != DeviceTransaction::Idle {
             return Err(kernel_error(format!(
                 "Device runtime is {:?}; finish any active submission or restart after quarantine before using the stream",
@@ -363,19 +394,19 @@ impl Drop for DispatchReservation<'_> {
 }
 
 impl PluginDeviceStream {
-    pub(in crate::abi) fn new(shared: &PluginKernelShared) -> Result<Self> {
+    pub(in crate::abi) fn try_open(shared: &PluginKernelShared) -> Result<Option<Self>> {
         let runtime = &shared.runtime;
         let boundary = runtime.device.as_ref().expect("prepared Device runtime");
         let _reservation =
             DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
-        let stream = InvocationStream::create(runtime, boundary)?.ok_or_else(|| {
-            kernel_error("prebound dispatch requires a stream-aware Device plugin with Flush")
-        })?;
+        let Some(stream) = InvocationStream::create(runtime, boundary)? else {
+            return Ok(None);
+        };
         let allocator = DeviceAllocator::create(runtime, boundary.info)?;
-        Ok(Self {
+        Ok(Some(Self {
             stream: Rc::new(stream),
             allocator,
-        })
+        }))
     }
 
     pub(in crate::abi) fn certifies_ordered_call(&self, shared: &PluginKernelShared) -> bool {
@@ -478,6 +509,7 @@ impl PluginDeviceStream {
                 allocator: self.allocator.clone(),
             },
             calls: Some(calls),
+            refill_workspace: None,
             completed: false,
         }
     }
@@ -530,7 +562,7 @@ impl PluginDeviceStream {
             }
             if admission == SequenceAdmission::Fixed
                 && !matches!(
-                    &call.context.device_scratch.as_ref().expect("bound scratch").borrow().backing,
+                    &call.context.device_scratch().expect("bound scratch").borrow().backing,
                     ScratchBacking::Borrowed(scratch) if scratch.loans.is_empty()
                 )
             {
@@ -543,8 +575,7 @@ impl PluginDeviceStream {
             }
             let scratch = call
                 .context
-                .device_scratch
-                .as_ref()
+                .device_scratch()
                 .expect("bound scratch")
                 .borrow();
             let mut forwarded_tokens = HashSet::new();
@@ -606,10 +637,9 @@ impl PluginDeviceStream {
             let context = &mut calls[call].context;
             context.device_inputs_mut()[slot] = Some(input);
             context
-                .device_scratch
-                .as_mut()
+                .device_scratch()
                 .expect("bound scratch")
-                .get_mut()
+                .borrow_mut()
                 .live
                 .insert(token);
         }
@@ -621,6 +651,20 @@ impl PluginDeviceStream {
     pub fn ensure_idle(&self) -> Result<()> {
         let boundary = self.stream.runtime.device.as_ref().expect("Device stream");
         DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch).map(drop)
+    }
+
+    /// Check an already fenced result before handing it to its owner.
+    /// An unrelated in-flight reader does not invalidate the result, but
+    /// losing a later fence quarantines every allocation in this runtime.
+    /// This grants no permission to submit, transfer or recycle storage.
+    pub fn ensure_not_quarantined(&self) -> Result<()> {
+        let boundary = self.stream.runtime.device.as_ref().expect("Device stream");
+        if *boundary.try_transaction()? == DeviceTransaction::Quarantined {
+            return Err(kernel_error(
+                "Device runtime is Quarantined after an unproven fence. Discard the candidate and restore a checkpoint on a healthy runtime",
+            ));
+        }
+        Ok(())
     }
 
     /// True only for streams backed by the same live plugin runtime.
@@ -962,13 +1006,14 @@ impl FixedDeviceSequence {
                 "fixed Device sequence call {call} input {input} is still owned outside the sequence; drop the original resident tensor and finish or drop other prepared readers before refilling",
             )));
         }
-        let spec = bound_tensor_spec(value, buffer.len)?;
-        if bytes.is_empty() || bytes.len() != spec.len {
+        let dtype = DataType::from_onnx(value.tensor.dtype as _).ok_or_else(|| {
+            kernel_error("fixed Device refill requires a compiled numeric input dtype")
+        })?;
+        if bytes.is_empty() || bytes.len() != buffer.len {
             return Err(kernel_error(format!(
-                "fixed Device sequence call {call} input {input} ({:?} {:?}) requires {} nonempty native-endian bytes, got {}; supply the complete input",
-                spec.dtype,
-                spec.shape,
-                spec.len,
+                "fixed Device sequence call {call} input {input} ({dtype:?} {:?}) requires {} nonempty native-endian bytes, got {}; supply the complete input",
+                value.tensor.dims.as_deref(),
+                buffer.len,
                 bytes.len(),
             )));
         }
@@ -977,20 +1022,42 @@ impl FixedDeviceSequence {
         let reservation =
             DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
         let action = "fixed Device input refill";
-        let (source, transfer) = stage_resident_upload(runtime, &spec, bytes, action)?;
+        let workspace = match &mut self.refill_workspace {
+            Some(workspace) => workspace,
+            None => self.refill_workspace.insert(RefillWorkspace {
+                staging: HostStaging::new(&bound_tensor_spec(value, buffer.len)?)?,
+                transfer: Transfer::for_upload(runtime, action)?,
+            }),
+        };
+        workspace.staging.write_refill(bytes, dtype.byte_size())?;
+        // The workspace owns the initialized prefix through this synchronous
+        // copy and is quarantined with both views on an ambiguous failure.
+        let source = HostOrtValue {
+            tensor: value.tensor.clone(),
+            storage: HostOrtValueStorage::Borrowed {
+                ptr: workspace.staging.ptr().cast(),
+                len: bytes.len(),
+            },
+        };
         // Every reader belongs to the idle sequence. Only this temporary
         // destination grants write access while the reservation blocks dispatch.
-        let mut destination = spec.value(HostOrtValueStorage::BoundDeviceOutput(buffer.clone()))?;
+        let mut destination = HostOrtValue {
+            tensor: value.tensor.clone(),
+            storage: HostOrtValueStorage::BoundDeviceOutput(buffer.clone()),
+        };
         let index = bound.state.shared.index;
         self.completed = false;
-        if let Err(error) = transfer.copy(index, action, &source, &mut destination) {
+        if let Err(error) = workspace
+            .transfer
+            .copy(index, action, &source, &mut destination)
+        {
             return Err(reservation.quarantine(
                 (
                     self.executable.take(),
                     self.calls.take(),
                     source,
                     destination,
-                    transfer,
+                    self.refill_workspace.take(),
                 ),
                 error,
             ));
@@ -1164,9 +1231,16 @@ pub(in crate::abi) fn prepare_dispatch<'a>(
             )));
         }
     }
-    if let DispatchWorkspace::Loans(scratch) = &workspace {
-        for allocation in scratch.iter() {
-            check_allocation(allocation)?;
+    let (loans, mut remaining) = match &workspace {
+        DispatchWorkspace::Loans(loans) => (loans.as_slice(), None),
+        DispatchWorkspace::Budgeted { loans, byte_limit } => (loans.as_slice(), Some(*byte_limit)),
+    };
+    for allocation in loans {
+        check_allocation(allocation)?;
+        if let Some(bytes) = &mut remaining {
+            *bytes = bytes.checked_sub(allocation.byte_len()).ok_or_else(|| kernel_error(
+                "retained Device scratch exceeds the current byte budget; release excess loans before preparing this dispatch"
+            ))?;
         }
     }
     let state = State::create(shared)?;
@@ -1198,9 +1272,7 @@ fn bind_call(
         .device
         .as_ref()
         .expect("Device stream");
-    let mut context = HostKernelContext::device(inputs, outputs);
-    context.stream = Some(ComputeStream::Shared(stream.stream.clone()));
-    context.device_scratch = Some(RefCell::new(DeviceScratch {
+    let scratch = DeviceScratch {
         info: boundary.info,
         live,
         backing: match workspace {
@@ -1209,15 +1281,13 @@ fn bind_call(
                 next: 0,
                 refused: false,
             }),
-            DispatchWorkspace::Warmup { byte_limit } => ScratchBacking::Warmup(DispatchWarmup {
-                allocator: stream.allocator.clone(),
-                loans: Vec::new(),
-                limit: byte_limit,
-                remaining: byte_limit,
-                refusal: None,
-            }),
+            DispatchWorkspace::Budgeted { loans, byte_limit } => ScratchBacking::Dynamic(
+                DynamicScratch::new(stream.allocator.clone(), std::mem::take(loans), byte_limit),
+            ),
         },
-    }));
+    };
+    let mut context = state.context(inputs, outputs, Some(scratch));
+    context.stream = Some(ComputeStream::Shared(stream.stream.clone()));
     BoundCall {
         state,
         context,
@@ -1252,7 +1322,7 @@ impl PreparedDeviceDispatch {
     }
 }
 
-impl PreparedDeviceWarmup {
+impl PreparedBudgetedDispatch {
     pub(in crate::abi) fn new(dispatch: PreparedDeviceDispatch) -> Self {
         Self(dispatch)
     }
@@ -1377,4 +1447,44 @@ impl<C: AsRef<[BoundCall]>> Drop for PendingCalls<C> {
             eprintln!("{error}");
         }
     }
+}
+
+#[test]
+fn host_completion_and_reentrant_allocation_cannot_retire_device_loans() {
+    use crate::abi::host;
+    let descriptor = memory_info::host_cpu_memory_info();
+    let owner = DeviceScratch {
+        info: descriptor,
+        live: HashSet::new(),
+        backing: ScratchBacking::Borrowed(DispatchScratch {
+            loans: vec![],
+            next: 0,
+            refused: false,
+        }),
+    };
+    let mut context = HostKernelContext::device(vec![], vec![], Some(owner));
+    let error = context.finish_scratch(true).unwrap_err();
+    assert!(error.to_string().contains("Device submission"));
+    {
+        let scratch = context.device_scratch().unwrap().borrow_mut();
+        let api = unsafe { &*host::ort_api() };
+        let mut out = ptr::dangling_mut::<c_void>();
+        let status = unsafe {
+            api.KernelContext_GetScratchBuffer.unwrap()(
+                ptr::from_ref(&context).cast(),
+                descriptor,
+                4,
+                &mut out,
+            )
+        };
+        assert!(!status.is_null());
+        host::release_status(status);
+        assert!(out.is_null());
+        assert!(
+            matches!(&scratch.backing,ScratchBacking::Borrowed(loans) if !loans.refused && loans.next == 0)
+        );
+    }
+    let owner = context.take_device_scratch();
+    assert!(matches!(owner.backing, ScratchBacking::Borrowed(_)));
+    assert!(context.device_scratch().is_none());
 }

@@ -48,32 +48,7 @@ impl WaveformTransformerEncoder {
             )));
         }
         let table = self.parameter(&relative.table, Some(&[relative.buckets, self.heads]))?;
-        let shape = op.shape(frames)?;
-        let batch = op.onnx("Gather", &[(&shape).into(), Input::I64(0)], &[])?;
-        let tokens = op.onnx("Gather", &[(&shape).into(), Input::I64(1)], &[])?;
-        // Bound each quadratic score temporary, dividing first to avoid overflow.
-        let tokens = op.with_scope("check_relative_score_element_limit", |op| {
-            const MAX_SCORES: usize = 64 * 1024 * 1024;
-            let batch = op.onnx("Max", &[(&batch).into(), Input::I64(1)], &[])?;
-            let nonempty = op.onnx("Max", &[(&tokens).into(), Input::I64(1)], &[])?;
-            let row = op.onnx(
-                "Div",
-                &[
-                    Input::I64((MAX_SCORES / self.heads) as i64),
-                    (&batch).into(),
-                ],
-                &[],
-            )?;
-            let row = op.div(&row, &nonempty)?;
-            let allowed = op.onnx("LessOrEqual", &[(&tokens).into(), (&row).into()], &[])?;
-            let index = op.onnx(
-                "Where",
-                &[(&allowed).into(), Input::I64(0), Input::I64(1)],
-                &[],
-            )?;
-            let tokens = op.onnx("Unsqueeze", &[(&tokens).into(), Input::Ints(&[0])], &[])?;
-            op.onnx("Gather", &[(&tokens).into(), (&index).into()], &[])
-        })?;
+        let tokens = Self::bounded_tokens(op, frames, self.heads)?;
         let index = op.onnx(
             "Range",
             &[Input::I64(0), (&tokens).into(), Input::I64(1)],
@@ -117,6 +92,36 @@ impl WaveformTransformerEncoder {
         let table = read_parameter(op, &table, DTYPE)?;
         let bias = op.onnx("Gather", &[(&table).into(), (&bucket).into()], &[])?;
         op.transpose(&bias, &[2, 0, 1])
+    }
+
+    pub(super) fn bounded_tokens(
+        op: &mut OpBuilder<'_>,
+        frames: &Value,
+        heads: usize,
+    ) -> Result<Value> {
+        let shape = op.shape(frames)?;
+        let batch = op.onnx("Gather", &[(&shape).into(), Input::I64(0)], &[])?;
+        let tokens = op.onnx("Gather", &[(&shape).into(), Input::I64(1)], &[])?;
+        // Bound each quadratic score temporary, dividing first to avoid overflow.
+        op.with_scope("check_relative_score_element_limit", |op| {
+            const MAX_SCORES: usize = 64 * 1024 * 1024;
+            let batch = op.onnx("Max", &[(&batch).into(), Input::I64(1)], &[])?;
+            let nonempty = op.onnx("Max", &[(&tokens).into(), Input::I64(1)], &[])?;
+            let row = op.onnx(
+                "Div",
+                &[Input::I64((MAX_SCORES / heads) as i64), (&batch).into()],
+                &[],
+            )?;
+            let row = op.div(&row, &nonempty)?;
+            let allowed = op.onnx("LessOrEqual", &[(&tokens).into(), (&row).into()], &[])?;
+            let index = op.onnx(
+                "Where",
+                &[(&allowed).into(), Input::I64(0), Input::I64(1)],
+                &[],
+            )?;
+            let tokens = op.onnx("Unsqueeze", &[(&tokens).into(), Input::Ints(&[0])], &[])?;
+            op.onnx("Gather", &[(&tokens).into(), (&index).into()], &[])
+        })
     }
 
     pub(super) fn gated_attention(

@@ -3,7 +3,9 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Stage private appends for a proven KV row region and submit frozen replica views through a caller-placed tensor session. Return publication rights only after synchronous reader completion.
+- Offer opt-in operation recovery to serving owners. Pair a bounded result reference with the exact state reservation, and keep transport acknowledgements, durable journals and retry policy with the caller.
+- Finalize caller-owned generation data at the exact accepted paged cut. Keep the sampling decision outside replay and publish it together with KV and recurrent state under the original ticket.
+- Stage one private fork per independent KV chunk. Submit ready queries through a caller-placed tensor session with per-position visibility over the frozen replica. Return prefix publication rights only after all synchronous readers complete.
 - Keep persistent replica bindings private to one selected reader. Bound the payload before allocation, invalidate partial uploads and complete the context download before returning publication rights.
 - Project immutable histories into read-only token-major replicas. Keep physical indices local to the replica and borrow the completed tensors only for synchronous consumers.
 - Adapt one private paged KV fork per lineage to synchronous row dispatches. Validate ragged chunks before dispatch and isolate partial acceptance by version. Retire unpublished children on every failure and keep page identities out of provider kernels. Bind versioned page histories to their original cache and retain its governor grant through the last snapshot.

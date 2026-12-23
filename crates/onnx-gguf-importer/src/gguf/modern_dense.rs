@@ -1229,7 +1229,7 @@ pub(super) fn resolve(
     if profile.requires_sliding_window && !raw_swa.is_some_and(|w| w > 0) {
         return Err(invalid(
             &key("attention.sliding_window"),
-            &format!(
+            format!(
                 "{arch} requires a positive sliding window for its local layers, found {raw_swa:?}; set it from the source checkpoint's sliding_window"
             ),
         ));

@@ -112,12 +112,34 @@ fn convolve_row<const DILATED: bool>(
     pad: usize,
     dilation: usize,
 ) {
+    convolve_history::<DILATED>(
+        out,
+        x,
+        weights,
+        |pos| state.map_or(0., |s| s[pos]),
+        bias,
+        pad,
+        dilation,
+    );
+}
+
+// A wrapped history only changes how the leading taps are addressed.
+// The vectorized interior and the tap order are shared with tensor execution.
+fn convolve_history<const DILATED: bool>(
+    out: &mut [std::mem::MaybeUninit<f32>],
+    x: &[f32],
+    weights: &[f32],
+    history: impl Fn(usize) -> f32,
+    bias: f32,
+    pad: usize,
+    dilation: usize,
+) {
     let scalar = |t: usize| {
         let mut acc = bias;
         for (k, &w) in weights.iter().enumerate() {
             let pos = t + if DILATED { k * dilation } else { k };
             let val = if pos < pad {
-                state.map_or(0.0, |s| s[pos])
+                history(pos)
             } else {
                 x[pos - pad]
             };
@@ -150,6 +172,63 @@ fn convolve_row<const DILATED: bool>(
     for (i, dst) in tail.iter_mut().enumerate() {
         dst.write(scalar(prefix + blocks.len() * LANES + i));
     }
+}
+
+pub(crate) fn run_chunk(call: &nxrt_ep_api::state_region::ConvDispatch<'_>) -> Result<Vec<f32>> {
+    let region = call.region();
+    let length = call.length();
+    if length == 0 {
+        return Ok(Vec::new());
+    }
+    let size = call.rows().len() * length;
+    let mut output = Vec::<f32>::new();
+    output.try_reserve_exact(size).map_err(|e| EpError::KernelFailed(format!(
+        "CausalConvWithState could not reserve {size} output samples: {e}. Reduce the chunk length"
+    )))?;
+    for (i, row) in call.rows().enumerate() {
+        let dst = &mut output.spare_capacity_mut()[i * length..(i + 1) * length];
+        let [first, last] = row.past;
+        let history = |pos: usize| {
+            if pos < first.len() {
+                first[pos]
+            } else {
+                last[pos - first.len()]
+            }
+        };
+        if region.dilation() == 1 {
+            convolve_history::<false>(
+                dst,
+                row.input,
+                row.weights,
+                history,
+                row.bias,
+                region.history(),
+                1,
+            );
+        } else {
+            convolve_history::<true>(
+                dst,
+                row.input,
+                row.weights,
+                history,
+                row.bias,
+                region.history(),
+                region.dilation(),
+            );
+        }
+    }
+    // SAFETY: every one of the B*C disjoint rows above was fully initialized
+    // by convolve_history. Binding checked B*C*length against the input slice.
+    unsafe { output.set_len(size) };
+    if region.silu() {
+        let mut scratch = [0.0; 256];
+        for part in output.chunks_mut(scratch.len()) {
+            let input = &mut scratch[..part.len()];
+            input.copy_from_slice(part);
+            silu_f32_slice(input, part);
+        }
+    }
+    Ok(output)
 }
 
 impl Kernel for CausalConvWithStateKernel {

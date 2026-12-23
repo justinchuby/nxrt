@@ -8,6 +8,15 @@ fn store(
     extra: usize,
     value_width: usize,
 ) -> anyhow::Result<PagedKvStore> {
+    PagedKvStore::new(cache(page_size, pages, extra, value_width)?)
+}
+
+fn cache(
+    page_size: usize,
+    pages: usize,
+    extra: usize,
+    value_width: usize,
+) -> anyhow::Result<PagedKvCache> {
     use nxrt_kv::{KvQuantConfig, LayerTensorConfig, PageTable};
     use nxrt_memory_api::Tier;
     use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
@@ -21,7 +30,7 @@ fn store(
     // Provide headroom for transient COW or growth only where requested.
     let scratch = PageTable::planned_pool_bytes(page_size, extra, &layers, Some(&quant));
     let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes + scratch, 0));
-    PagedKvStore::new(PagedKvCache::new_leased(
+    Ok(PagedKvCache::new_leased(
         page_size,
         KvDType::F32,
         layers,
@@ -92,6 +101,86 @@ fn feeds(v: &[f32]) -> [(&str, &[f32]); 4] {
         ("k", &[0.25, 0.5]),
         ("v", v),
     ]
+}
+
+#[test]
+fn fork_estimates_match_private_pages_through_full_staging_and_abort() -> anyhow::Result<()> {
+    let traffic = Arc::new(nxrt_kv::KvTelemetry::default());
+    let mut cache = cache(16, 8, 2, 3)?;
+    cache.page_table.attach_telemetry(traffic.clone());
+    let pool = PagedKvStore::new(cache)?;
+    traffic.set_applicable();
+    let session = bind(&pool, StateEncoding::ExperimentalV1, 3)?;
+    let source = pool.start()?;
+    let input = feeds(&[1., 2., 3.]);
+    let steps = [KvRowInputs::unmasked(&input); 19];
+    let pin = session
+        .bind_batch(&[chunk(&source, &source.version()?, &steps)])?
+        .stage()?
+        .pop()
+        .unwrap()
+        .staged?
+        .publish_prefix(steps.len().try_into()?)?;
+    let history = pin.get();
+    let original = history.export()?;
+    let bytes = 16 * (2 + 3) * 4;
+    for (cut, n, shared, tail, private) in [
+        (0, 1, 0, 0, 1),
+        (3, 14, 0, 3, 2),
+        (16, 1, 1, 0, 1),
+        (16, 17, 1, 0, 2),
+        (19, 13, 1, 3, 1),
+        (19, 14, 1, 3, 2),
+    ] {
+        let before = traffic.page_traffic();
+        let cost = history.fork_cost(cut, n.try_into()?)?;
+        assert_eq!(cost.shared_pages(), shared);
+        assert_eq!(cost.tail_rows(), tail);
+        assert_eq!(cost.cow_bytes(), if tail == 0 { 0 } else { bytes });
+        assert_eq!(cost.private_pages(), private);
+        assert_eq!(cost.private_bytes(), private as u64 * bytes);
+        assert_eq!(cost.require_no_full_copy().is_err(), cut == 3);
+        assert_eq!(pool.live_page_counts()?, (2, 0));
+        let child = history.fork_at(cut)?;
+        assert_eq!(pool.live_page_counts()?, (2, cut.div_ceil(16)));
+        assert_eq!(traffic.page_traffic(), before);
+        let pending = session
+            .bind_batch(&[chunk(&child, &child.version()?, &steps[..n])])?
+            .stage()?
+            .pop()
+            .unwrap()
+            .staged?;
+        let staged = traffic.page_traffic();
+        assert_eq!(staged.cow_bytes - before.cow_bytes, cost.cow_bytes());
+        assert_eq!(staged.cow_pages - before.cow_pages, u64::from(tail != 0));
+        assert_eq!(
+            staged.snapshot_bytes - before.snapshot_bytes,
+            cost.cow_bytes()
+        );
+        assert_eq!(staged.migration_bytes, 0);
+        assert_eq!(staged.store_bytes, 8 * bytes);
+        assert_eq!(pool.live_page_counts()?.0, 2 + cost.private_pages());
+        if cut == 19 && n == 14 {
+            // Accept one row only. The second private page is retired and
+            // only complete prefix pages remain shared with the source.
+            pending.publish_prefix(NonZeroUsize::MIN)?;
+            assert_eq!(pool.live_page_counts()?, (3, cost.shared_pages()));
+        } else {
+            drop(pending);
+            assert_eq!(child.pin()?.get().rows(), cut);
+            assert_eq!(pool.live_page_counts()?, (2, cut.div_ceil(16)));
+        }
+        assert_eq!(traffic.page_traffic(), staged);
+    }
+    assert_eq!(traffic.page_traffic().peak_store_bytes, 9 * bytes);
+    assert!(history.fork_cost(20, NonZeroUsize::MIN).is_err());
+    assert!(history.fork_cost(19, NonZeroUsize::MAX).is_err());
+    #[cfg(target_pointer_width = "64")]
+    assert!(history.fork_cost(0, NonZeroUsize::MAX).is_err());
+    assert_eq!(pool.live_page_counts()?, (2, 0));
+    assert_eq!(source.version()?, *pin.version());
+    assert_eq!(history.export()?.layers[0].value, original.layers[0].value);
+    Ok(())
 }
 
 #[test]

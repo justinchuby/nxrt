@@ -15,7 +15,8 @@ struct Port {
 
 struct Write {
     output: usize,
-    dst: Vec<f32>,
+    // Word-aligned scratch for one block of FP32 values or packed half pairs.
+    dst: Vec<u32>,
     packed_heads: Option<usize>,
     output_stride: Vec<i64>,
 }
@@ -213,7 +214,7 @@ impl Bucket {
             if node.op_type != "Attention" || !node.is_default_domain() {
                 continue;
             }
-            if half_attention::is_half(graph, node) {
+            if half_attention::is_half(graph, node) && node.inputs().len() == 3 {
                 if !half_attention::admits(graph, node)
                     || !node
                         .attributes
@@ -319,10 +320,15 @@ impl Bucket {
                 let Some(output) = g.outputs().iter().position(|&v| v == y) else {
                     return Ok(None);
                 };
+                let dtype = g.value(x).dtype();
+                let bytes = match dtype {
+                    DataType::Float32 => 4,
+                    DataType::Float16 | DataType::BFloat16 => 2,
+                    _ => return Ok(None),
+                };
                 if graph.outputs().contains(&x)
                     || !g.uses(y).is_empty()
-                    || g.value(x).dtype() != DataType::Float32
-                    || g.value(y).dtype() != DataType::Float32
+                    || g.value(y).dtype() != dtype
                     || !matches!(
                         parent.graph.value(x).shape().get(2),
                         Some(nxrt_ir::Dim::Symbolic(_))
@@ -335,6 +341,7 @@ impl Bucket {
                     return Ok(None);
                 };
                 if t != past
+                    || (bytes == 2 && !d.is_multiple_of(2))
                     || logical_shape(graph, y)? != [b, h, t + width, d]
                     || shape.contains(&0)
                 {
@@ -360,7 +367,7 @@ impl Bucket {
                 };
                 let ys = logical_shape(graph, delta)?;
                 if (ys != [b, h, width, d] && ys != [b, width, h * d])
-                    || graph.value(delta).dtype() != DataType::Float32
+                    || graph.value(delta).dtype() != dtype
                     || result_ids.contains(&delta)
                     || graph.value(delta).producer().is_none()
                 {
@@ -380,12 +387,12 @@ impl Bucket {
                 ports.push(Port {
                     input,
                     rows: b * h,
-                    row_bytes: d * 4,
+                    row_bytes: d * bytes,
                     input_stride: compute_contiguous_strides(&xs)
                         .map_err(|e| invalid(e.to_string()))?,
                     write: Some(Write {
                         output,
-                        dst: vec![0.; b * h * width * d],
+                        dst: vec![0; (b * h * width * d * bytes).div_ceil(4)],
                         packed_heads: (ys.len() == 3 && width > 1 && h > 1).then_some(h),
                         output_stride: compute_contiguous_strides(&ys)
                             .map_err(|e| invalid(e.to_string()))?,
@@ -456,12 +463,41 @@ impl Bucket {
             kernel,
         }))
     }
+    // Width changes affect the output delta, not padded history. Move the
+    // scratch with its comparison bound. run still checks every live prefix.
+    pub(super) fn take_history(&mut self, old: &mut Self) -> Result<()> {
+        let compatible = self.cap == old.cap
+            && self.ports.len() == old.ports.len()
+            && self.ports.iter().zip(&old.ports).all(|(a, b)| {
+                a.input == b.input
+                    && self.kernel.input_shapes[a.input] == old.kernel.input_shapes[b.input]
+            });
+        let prior = old
+            .kernel
+            .execution
+            .get_mut()
+            .map_err(|_| invalid("Drift KV execution lock poisoned"))?;
+        let next = self
+            .kernel
+            .execution
+            .get_mut()
+            .map_err(|_| invalid("Drift KV execution lock poisoned"))?;
+        if compatible && std::rc::Rc::ptr_eq(&prior.device.0, &next.device.0) {
+            next.history = std::mem::take(&mut prior.history);
+            self.populated = old.populated;
+        } else {
+            prior.history.clear();
+        }
+        old.populated = 0;
+        Ok(())
+    }
+
     pub(super) fn retained_bytes(&self) -> usize {
         self.ports
             .iter()
             .fold(self.kernel.repack_bytes, |sum, port| {
-                // Build checked this extent including the appended block.
-                sum.saturating_add(port.rows * (self.cap + self.width) * port.row_bytes)
+                // Inactive profiles retain only the output delta.
+                sum.saturating_add(port.write.as_ref().map_or(0, |w| w.dst.len() * 4))
             })
     }
 
@@ -549,11 +585,11 @@ impl Bucket {
                 if !y.is_contiguous()
                     || !y.device.is_host_accessible()
                     || y.shape != shapes[w.output]
-                    || y.dtype != DataType::Float32
+                    || y.dtype != *dtype
                     || y.is_absent()
                 {
                     return Err(invalid(
-                        "Drift KV requires a dense host FP32 present tensor matching the appended length",
+                        "Drift KV requires a dense host present tensor matching the history dtype and appended length",
                     ));
                 }
                 if mirror {
@@ -565,7 +601,7 @@ impl Bucket {
                 }
                 outs[w.output] = TensorMut::new(
                     DevicePtrMut(w.dst.as_mut_ptr().cast()),
-                    DataType::Float32,
+                    *dtype,
                     &self.kernel.output_shapes[w.output].1,
                     &w.output_stride,
                     host,
@@ -898,13 +934,14 @@ fn check_append(width: usize) -> anyhow::Result<()> {
         let alternate_handle = {
             let cache = symbolic.specializations.lock().unwrap();
             cache
-                .alternate
-                .as_ref()
-                .filter(|b| b.cap == expected_cap)
+                .alternates
+                .iter()
+                .find(|b| b.cap == expected_cap)
                 .map(|b| {
                     let exec = b.kernel.execution.lock().unwrap();
                     assert!(exec.inputs.iter().all(Option::is_none));
                     assert!(exec.mappings.is_empty());
+                    assert!(exec.history.is_empty());
                     exec.executable.handle.ptr()
                 })
         };
@@ -980,14 +1017,14 @@ fn check_append(width: usize) -> anyhow::Result<()> {
             }
         }
     }
-    assert_eq!(alternate_hits, 3);
+    assert_eq!(alternate_hits, 5);
     // Simulate a large pack without allocating it. The active bucket's
-    // retained history would push this over the shared inactive budget.
+    // retained delta would push this over the shared inactive budget.
     let mut cache = symbolic.specializations.lock().unwrap();
     cache.bucket.as_mut().unwrap().kernel.repack_bytes = MAX_INACTIVE_PROFILE_BYTES;
-    let next = cache.alternate.take().unwrap();
+    let next = cache.alternates.pop().unwrap();
     cache.activate_bucket(next)?;
-    assert!(cache.alternate.is_none());
+    assert!(cache.alternates.is_empty());
     Ok(())
 }
 
@@ -1058,7 +1095,18 @@ fn metal_read_only_half_history_preserves_heads_and_rewinds() -> anyhow::Result<
             .unwrap();
         let mut executable = None;
         // Switch to different values at the same length, then rewind.
-        for (past, shift) in [(3, 0.), (15, 0.), (1, 0.), (7, 0.), (7, 8.), (3, 0.)] {
+        for (past, shift) in [
+            (3, 0.),
+            (15, 0.),
+            (31, 0.),
+            (32, 0.),
+            (33, 0.),
+            (1022, 0.),
+            (1, 0.),
+            (7, 0.),
+            (7, 8.),
+            (3, 0.),
+        ] {
             let shapes = [
                 [2, 4, 3, 4],
                 [2, 2, past, 4],
@@ -1157,4 +1205,169 @@ fn early_publication_requires_disjoint_dense_views() {
         DeviceId::cpu(),
     );
     assert!(!disjoint_outputs(&[strided], &[out(16)]));
+}
+
+#[cfg(test)]
+fn half_append_graph(dtype: DataType, width: Option<usize>) -> Graph {
+    use nxrt_ir::{Attribute, Dim};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let past = Dim::Symbolic(g.intern_symbol("past"));
+    let total = Dim::Symbolic(g.intern_symbol("total"));
+    let width = width.map_or_else(|| Dim::Symbolic(g.intern_symbol("width")), Dim::Static);
+    let [q, x, k, v, y] =
+        [(); 5].map(|_| g.create_value(dtype, vec![Dim::Static(1), width, Dim::Static(8)]));
+    let [pk, pv, nk, nv] = [past, past, total, total].map(|t| {
+        g.create_value(
+            dtype,
+            vec![Dim::Static(1), Dim::Static(2), t, Dim::Static(4)],
+        )
+    });
+    g.set_inputs(vec![q, x, pk, pv]);
+    g.set_outputs(vec![y, nk, nv]);
+    g.insert_node(Node::new(NodeId(0), "Add", vec![Some(q), Some(q)], vec![k]));
+    g.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(q)], vec![v]));
+    let mut node = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(v), None, Some(pk), Some(pv)],
+        vec![y, nk, nv],
+    );
+    for name in ["q_num_heads", "kv_num_heads"] {
+        node.attributes.insert(name.into(), Attribute::Int(2));
+    }
+    node.attributes
+        .insert("is_causal".into(), Attribute::Int(1));
+    g.insert_node(node);
+    g
+}
+
+#[test]
+fn half_append_checks_cache_precision_and_rank() {
+    let mut g = half_append_graph(DataType::Float16, Some(3));
+    let id = g
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "Attention")
+        .unwrap()
+        .id();
+    assert!(half_attention::admits(&g, g.node(id)));
+    let pk = g.inputs()[2];
+    g.value_mut(pk).set_dtype(DataType::BFloat16);
+    assert!(!half_attention::admits(&g, g.node(id)));
+    g.value_mut(pk).set_dtype(DataType::Float16);
+    g.value_mut(pk).set_shape(static_shape([1, 2, 4]));
+    assert!(!half_attention::admits(&g, g.node(id)));
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_half_append_causal_cache() -> anyhow::Result<()> {
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select a Metal backend"))?;
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    for f in [DataType::Float16, DataType::BFloat16] {
+        let encode = |v| {
+            if f == DataType::Float16 {
+                half::f16::from_f32(v).to_bits()
+            } else {
+                half::bf16::from_f32(v).to_bits()
+            }
+        };
+        for fixed in [Some(1), Some(3), Some(33), None] {
+            let g = half_append_graph(f, fixed);
+            let kernel = prepare(backend.primitive_api.clone(), &g)?;
+            let mut history = None;
+            for (t, block) in [(0, 3), (2, 5), (7, 3), (1, 1), (4, 5), (1024, 3)] {
+                let width = fixed.unwrap_or(block);
+                let one = [1, width, 8];
+                let prev = [1, 2, t, 4];
+                let next = [1, 2, t + width, 4];
+                let stride = compute_contiguous_strides(&prev)?;
+                let dst_stride = compute_contiguous_strides(&next)?;
+                let row = compute_contiguous_strides(&one)?;
+                let data = [
+                    vec![encode(1.); 8 * width],
+                    (1..=8 * width).map(|i| encode((i % 61) as f32)).collect(),
+                    vec![encode(3.); t * 8],
+                    vec![encode(-1.); t * 8],
+                ];
+                let feeds: Vec<_> = data
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        TensorView::new(
+                            DevicePtr(x.as_ptr().cast()),
+                            f,
+                            if i < 2 { &one } else { &prev },
+                            if i < 2 { &row } else { &stride },
+                            DeviceId::cpu(),
+                        )
+                    })
+                    .collect();
+                let mut dst = [
+                    vec![0xffffu16; 8 * width],
+                    vec![0xffffu16; (t + width) * 8],
+                    vec![0xffffu16; (t + width) * 8],
+                ];
+                let mut outs: Vec<_> = dst
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        TensorMut::new(
+                            DevicePtrMut(x.as_mut_ptr().cast()),
+                            f,
+                            if i == 0 { &one } else { &next },
+                            if i == 0 { &row } else { &dst_stride },
+                            DeviceId::cpu(),
+                        )
+                    })
+                    .collect();
+                kernel.execute(&feeds, &mut outs)?;
+                for h in 0..2 {
+                    for d in 0..4 {
+                        // Scaled QK scores are 6 for past keys and 4 for new keys.
+                        let mass = t as f32 * 2f32.exp();
+                        let mut sum = -mass;
+                        for j in 0..t + width {
+                            let idx = (h * (t + width) + j) * 4 + d;
+                            if j < t {
+                                assert_eq!(dst[1][idx], encode(3.));
+                                assert_eq!(dst[2][idx], encode(-1.));
+                            } else {
+                                let i = (j - t) * 8 + h * 4 + d;
+                                let value = ((i + 1) % 61) as f32 + 1.;
+                                sum += value;
+                                assert_eq!(dst[1][idx], encode(2.));
+                                assert_eq!(dst[2][idx], encode(value));
+                                assert_eq!(
+                                    dst[0][i],
+                                    encode(sum / (mass + (j - t + 1) as f32)),
+                                    "{f:?} t={t} width={width} i={i}"
+                                );
+                            }
+                        }
+                    }
+                }
+                if t > 0 && width <= 32 {
+                    let symbolic = kernel
+                        .as_ref()
+                        .as_any()
+                        .downcast_ref::<SymbolicGraph>()
+                        .unwrap();
+                    let cache = symbolic.specializations.lock().unwrap();
+                    let bucket = cache.bucket.as_ref().unwrap();
+                    if t < 1024 {
+                        let mut exec = bucket.kernel.execution.lock().unwrap();
+                        let address = exec.history.get_mut(&2).unwrap().host_bytes()?.as_ptr();
+                        assert_eq!(*history.get_or_insert(address), address);
+                        if fixed.is_none() && t == 4 {
+                            assert_eq!(cache.alternates.len(), 2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }

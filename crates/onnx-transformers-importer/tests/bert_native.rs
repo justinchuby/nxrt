@@ -9,6 +9,8 @@ use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 mod absolute_seq2seq;
 #[path = "support/albert_native.rs"]
 mod albert;
+#[path = "support/audio_reference.rs"]
+mod audio_reference;
 #[path = "support/beit_native.rs"]
 mod beit;
 #[path = "support/bert_generation_native.rs"]
@@ -23,6 +25,8 @@ mod clip_text;
 mod convbert;
 #[path = "support/convnext_native.rs"]
 mod convnext;
+#[path = "support/dac_native.rs"]
+mod dac;
 #[path = "support/deberta_v2_native.rs"]
 mod deberta_v2;
 #[path = "support/dinov2_native.rs"]
@@ -33,8 +37,12 @@ mod dinov3_vit;
 mod efficientnet;
 #[path = "support/electra_native.rs"]
 mod electra;
+#[path = "support/encodec_native.rs"]
+mod encodec;
 #[path = "support/fnet_native.rs"]
 mod fnet;
+#[path = "support/hifi_gan_native.rs"]
+mod hifi_gan;
 #[path = "support/layoutlm_native.rs"]
 mod layoutlm;
 #[path = "support/levit_native.rs"]

@@ -84,7 +84,7 @@ pub use device::{
     CompletedDeviceDispatch, DeviceDispatchInput, FixedDeviceFeedback, FixedDeviceSequence,
     PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceInput, PluginDeviceOutput,
     PluginDeviceStream, PluginDeviceTensor, PluginHardwareDevice, PluginOutputDisposition,
-    PreparedDeviceDispatch, PreparedDeviceWarmup,
+    PreparedBudgetedDispatch, PreparedDeviceDispatch,
 };
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 
@@ -136,7 +136,7 @@ pub use partition_artifact::{
 pub use partition_artifact::{
     plugin_staged_caller_sized_kv_tail_rows_for_test, plugin_uses_kernel_sized_outputs_for_test,
 };
-pub use runtime::{PluginCompiledKernel, PreparedDeviceInvocation};
+pub use runtime::{PluginCompiledKernel, PreparedDeviceInvocation, ResolvedDeviceInvocation};
 use runtime::{PluginKernelShared, PluginRuntime};
 
 /// Optional plugin ABI extension for model-local function candidacy before inlining.
@@ -1836,6 +1836,7 @@ impl PluginExecutionPlan {
                 runtime: Arc::clone(&inner),
                 host_provider: host_provider.clone(),
                 resource_domain: resource_domain.clone(),
+                bound_resources: None,
                 scratch_peak: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 input_bindings: std::mem::take(&mut input_bindings[index]),
                 context_scratch: Mutex::new(Vec::new()),

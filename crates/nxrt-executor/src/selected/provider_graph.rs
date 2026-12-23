@@ -85,12 +85,8 @@ pub(super) fn prepare(
         model_path,
         shared_weights,
     } = environment;
-    validate_native_execution_resources(ep.as_ref(), execution_resources.as_deref())?;
-    // Bind the loader-owned mappings once for both direct and nested builds.
-    let execution_resources = execution_resources
-        .as_ref()
-        .map(|resources| resources.bind_initializer_sources(weights.retained_external_mappings()))
-        .transpose()?;
+    let execution_resources =
+        bind_execution_resources(ep.as_ref(), &weights, execution_resources.as_ref())?;
 
     let execution_provider_fallback_report = place_graph(
         &mut graph,
@@ -106,7 +102,9 @@ pub(super) fn prepare(
         authorize_fallback,
     )?;
     // Placement may change the provider and its graph's initializer inputs.
-    validate_native_execution_resources(ep.as_ref(), execution_resources.as_deref())?;
+    if let Some(resources) = &execution_resources {
+        resources.validate_provider(ep.as_ref())?;
+    }
     ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
 
     Ok(PreparedProviderGraph {
@@ -124,20 +122,20 @@ pub(super) fn prepare(
     })
 }
 
-fn validate_native_execution_resources(
+/// Check the selected provider and bind every admitted mapping before
+/// capability discovery. Child executors reuse an already bound envelope.
+pub fn bind_execution_resources(
     provider: &dyn ExecutionProvider,
-    resources: Option<&ExecutionResources>,
-) -> Result<()> {
-    if let Some(resources) = resources {
-        let domain = provider.resource_domain().ok_or_else(|| RuntimeError::Ep(EpError::KernelFailed(format!("provider '{}' has no governed model domain for prepared native resources; configure its actual model memory resources before building this session", provider.name()))))?;
-        if !resources.uses_domain(domain) {
-            return Err(RuntimeError::Ep(EpError::KernelFailed(format!(
-                "provider '{}' and prepared native resources belong to different model domains; prepare scopes from this provider's actual model domain",
-                provider.name()
-            ))));
-        }
-    }
-    Ok(())
+    weights: &WeightStore,
+    resources: Option<&Arc<ExecutionResources>>,
+) -> Result<Option<Arc<ExecutionResources>>> {
+    let Some(resources) = resources else {
+        return Ok(None);
+    };
+    resources.validate_provider(provider)?;
+    Ok(Some(resources.bind_initializer_sources(
+        weights.retained_external_mappings(),
+    )?))
 }
 
 #[allow(
@@ -268,7 +266,9 @@ fn place_graph(
         artifact_transaction.rebind(Arc::clone(&cpu))?;
         *graph = graph_before_ep_passes;
         *ep = cpu;
-        validate_native_execution_resources(ep.as_ref(), execution_resources.map(Arc::as_ref))?;
+        if let Some(resources) = execution_resources {
+            resources.validate_provider(ep.as_ref())?;
+        }
         optimize_candidate(
             graph,
             ep.as_ref(),

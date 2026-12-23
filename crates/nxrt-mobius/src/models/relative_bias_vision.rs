@@ -1,4 +1,4 @@
-//! Fixed-grid vision transformer classification with learned 2D attention biases.
+//! Fixed-grid vision transformer with learned 2D attention biases.
 use super::spatial_conv::{SpatialProjection, shaped_parameter};
 use crate::{
     MobiusError, Result,
@@ -15,7 +15,7 @@ const MAX_TOKENS: usize = 1025;
 const MAX_SCORE_ELEMENTS: usize = 32 * 1024 * 1024;
 
 fn invalid(message: impl std::fmt::Display) -> MobiusError {
-    MobiusError::InvalidArgument(format!("relative-bias vision classifier: {message}"))
+    MobiusError::InvalidArgument(format!("relative-bias vision: {message}"))
 }
 
 pub struct FixedGrid {
@@ -159,6 +159,24 @@ pub enum Pooling {
     MeanPatches(AffineNormWeights),
 }
 
+pub enum RelativeBiasOutput {
+    Classifier {
+        pooling: Pooling,
+        classifier: LinearWeights,
+        labels: usize,
+    },
+    Features {
+        final_norm: Option<AffineNormWeights>,
+    },
+    MaskedTokens {
+        mask_token: String,
+        final_norm: Option<AffineNormWeights>,
+        head_norm: AffineNormWeights,
+        head: LinearWeights,
+        vocabulary: usize,
+    },
+}
+
 pub struct RelativeBiasVision {
     pub grid: FixedGrid,
     pub patch_weight: String,
@@ -170,9 +188,7 @@ pub struct RelativeBiasVision {
     pub intermediate: usize,
     pub activation: Activation,
     pub epsilon: f32,
-    pub pooling: Pooling,
-    pub classifier: LinearWeights,
-    pub labels: usize,
+    pub output: RelativeBiasOutput,
     pub tensors: BTreeMap<String, TensorBinding>,
 }
 
@@ -213,7 +229,12 @@ impl RelativeBiasVision {
         )
     }
 
-    fn embed(&self, op: &mut OpBuilder<'_>, pixels: &Value) -> Result<Value> {
+    fn embed(
+        &self,
+        op: &mut OpBuilder<'_>,
+        pixels: &Value,
+        mask: Option<(&Value, &str)>,
+    ) -> Result<Value> {
         let g = &self.grid;
         self.parameter(
             &self.patch_weight,
@@ -229,6 +250,17 @@ impl RelativeBiasVision {
         .forward(op, &self.tensors, pixels, g.channels)?;
         let patches = op.reshape_to(&patches, &[1, g.hidden as i64, (g.tokens - 1) as i64])?;
         let patches = op.transpose(&patches, &[0, 2, 1])?;
+        let patches = if let Some((mask, name)) = mask {
+            let mask = op.onnx("Unsqueeze", &[mask.into(), Input::Ints(&[-1])], &[])?;
+            let mask = op.cast(&mask, FLOAT)?;
+            let keep = op.onnx("Sub", &[Input::F32(1.), (&mask).into()], &[])?;
+            let visible = op.mul(&patches, &keep)?;
+            let token = self.read(op, name, &[1, 1, g.hidden])?;
+            let replacements = op.mul(&token, &mask)?;
+            op.add(&visible, &replacements)?
+        } else {
+            patches
+        };
         let class = self.read(op, &self.class_token, &[1, 1, g.hidden])?;
         let tokens = concat(op, &class, &patches, 1)?;
         if let Some(position) = &self.absolute_positions {
@@ -333,8 +365,21 @@ impl RelativeBiasVision {
         op.add(&mlp, &x)
     }
 
-    fn pool(&self, op: &mut OpBuilder<'_>, tokens: Value) -> Result<Value> {
-        let (pooled, norm) = match &self.pooling {
+    fn patch_rows(&self, op: &mut OpBuilder<'_>, tokens: &Value) -> Result<Value> {
+        op.onnx(
+            "Slice",
+            &[
+                tokens.into(),
+                Input::Ints(&[1]),
+                Input::Ints(&[self.grid.tokens as i64]),
+                Input::Ints(&[1]),
+            ],
+            &[],
+        )
+    }
+
+    fn pool(&self, op: &mut OpBuilder<'_>, tokens: Value, pooling: &Pooling) -> Result<Value> {
+        let (pooled, norm) = match pooling {
             Pooling::ClassToken(norm) => (
                 op.onnx(
                     "Gather",
@@ -344,16 +389,7 @@ impl RelativeBiasVision {
                 norm,
             ),
             Pooling::MeanPatches(norm) => {
-                let patches = op.onnx(
-                    "Slice",
-                    &[
-                        (&tokens).into(),
-                        Input::Ints(&[1]),
-                        Input::Ints(&[self.grid.tokens as i64]),
-                        Input::Ints(&[1]),
-                    ],
-                    &[],
-                )?;
+                let patches = self.patch_rows(op, &tokens)?;
                 let mean = op.onnx(
                     "ReduceMean",
                     &[(&patches).into(), Input::Ints(&[1])],
@@ -366,18 +402,16 @@ impl RelativeBiasVision {
         self.norm(norm)?.forward(op, pooled)
     }
 
-    /// Emit batch-one NCHW `pixel_values` to `[1, labels]` raw `logits`.
-    pub fn build(&self, limits: Limits) -> Result<(Graph, (usize, usize), usize)> {
+    /// Emit batch-one NCHW `pixel_values` to raw `logits` or final `hidden_states`.
+    pub fn build(&self, limits: Limits) -> Result<Graph> {
         if self.blocks.is_empty()
             || self.intermediate == 0
-            || self.labels == 0
             || i64::try_from(self.intermediate).is_err()
-            || i64::try_from(self.labels).is_err()
             || !self.epsilon.is_finite()
             || self.epsilon <= 0.
         {
             return Err(invalid(
-                "supply nonempty blocks, positive Int64 intermediate and label widths, and finite positive epsilon",
+                "supply nonempty blocks, a positive Int64 intermediate width, and finite positive epsilon",
             ));
         }
         if let Some((name, weight)) = self.tensors.iter().find(|(_, w)| {
@@ -402,8 +436,23 @@ impl RelativeBiasVision {
                 g.image.into(),
             ],
         )?;
+        let mask = match &self.output {
+            RelativeBiasOutput::MaskedTokens { mask_token, .. } => Some((
+                graph.input(
+                    "bool_masked_pos",
+                    DataType::Bool,
+                    vec![1usize.into(), (g.tokens - 1).into()],
+                )?,
+                mask_token.as_str(),
+            )),
+            _ => None,
+        };
         let output = graph.ops().with_scope("relative_bias_vision", |op| {
-            let mut x = self.embed(op, &pixels)?;
+            let mut x = self.embed(
+                op,
+                &pixels,
+                mask.as_ref().map(|(value, name)| (value, *name)),
+            )?;
             let indices = (self.shared_bias.is_some()
                 || self.blocks.iter().any(|block| block.local_bias.is_some()))
             .then(|| g.relative_indices(op))
@@ -418,11 +467,53 @@ impl RelativeBiasVision {
                     self.block(op, x, block, indices.as_ref(), shared.as_ref())
                 })?;
             }
-            let x = self.pool(op, x)?;
-            self.linear(&self.classifier, self.labels, g.hidden)?
-                .forward(op, x)
+            match &self.output {
+                RelativeBiasOutput::Classifier {
+                    pooling,
+                    classifier,
+                    labels,
+                } => {
+                    if *labels == 0 || i64::try_from(*labels).is_err() {
+                        return Err(invalid(format!(
+                            "classifier label width {labels} must be positive and fit Int64"
+                        )));
+                    }
+                    let x = self.pool(op, x, pooling)?;
+                    let logits = self.linear(classifier, *labels, g.hidden)?.forward(op, x)?;
+                    Ok(("logits", logits))
+                }
+                RelativeBiasOutput::Features { final_norm } => {
+                    let x = match final_norm {
+                        Some(norm) => self.norm(norm)?.forward(op, x)?,
+                        None => x,
+                    };
+                    Ok(("hidden_states", x))
+                }
+                RelativeBiasOutput::MaskedTokens {
+                    final_norm,
+                    head_norm,
+                    head,
+                    vocabulary,
+                    ..
+                } => {
+                    if *vocabulary == 0 || i64::try_from(*vocabulary).is_err() {
+                        return Err(invalid(format!(
+                            "visual vocabulary size {vocabulary} must be positive and fit Int64"
+                        )));
+                    }
+                    let x = self.patch_rows(op, &x)?;
+                    let x = if let Some(norm) = final_norm {
+                        self.norm(norm)?.forward(op, x)?
+                    } else {
+                        x
+                    };
+                    let x = self.norm(head_norm)?.forward(op, x)?;
+                    let logits = self.linear(head, *vocabulary, g.hidden)?.forward(op, x)?;
+                    Ok(("logits", logits))
+                }
+            }
         })?;
-        graph.output("logits", &output)?;
-        Ok((graph.finish()?, (g.image, g.image), self.labels))
+        graph.output(output.0, &output.1)?;
+        graph.finish()
     }
 }

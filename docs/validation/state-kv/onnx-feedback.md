@@ -105,16 +105,25 @@ admission rejects the experimental graph before invoking it with `--state`.
 |KV portable, direct Attention and expanded|15|[Independent softmax](../../../scripts/verify_state_kv.py), five successive calls per graph from empty past through length 64|
 |Experimental KV v1|5|Local Python operators in ReferenceEvaluator and guarded Native expansion, same explicit tensor expectations|
 |Philox|3|[Known blocks](../../../scripts/verify_state_rng.py), including counter wraparound|
+|Philox in Loop|5|Two successive calls, an early exit at two of seven iterations and two empty scans with a nonzero input counter|
 |Four-step verification|2|[NumPy recurrence](../../../scripts/verify_state_recovery.py) with FP64 accumulation and the cancellation example above|
 |Per-row selection|29|25 valid pairs, three invalid batches and the cancellation example|
 |One-step continuation|26|Every valid pair and the distinguishing query|
 
-All 80 datasets passed on Native CPU with ORT unavailable, using Python
+All 85 datasets passed on Native CPU with ORT unavailable, using Python
 3.12.16, ONNX 1.24.0 and NumPy 2.5.5 on macOS arm64. Stock ONNX
-ReferenceEvaluator runs the seven standard graphs. The custom graph needs
+ReferenceEvaluator runs the eight standard graphs. The custom graph needs
 the supplied Python definitions. The recovery check clears exported output
 types and intermediate annotations before strict shape inference. It then
 compares each inferred output type and shape to the declaration.
+
+The [loop model](../../../crates/nxrt-mobius/src/state/tests/conformance/denoising.rs)
+passed full checking and strict inference. The three nonempty reference
+runs match all raw words, latent values and stream words exactly. ONNX
+1.24.0 ReferenceEvaluator tries to stack an empty list for a zero-trip
+scan. For a zero bound and a false entry condition the Native expected
+values come directly from the unchanged inputs and an empty UINT32[0,4]
+tensor. The converted CPU check below independently verifies both cases.
 
 History, selected state, validity, KV tensors, raw RNG words, RNG successor
 and uniforms must match exactly. Native also compares both recovered carries
@@ -122,7 +131,42 @@ byte-for-byte against a sequence of single-step calls. Context, readouts,
 computed matrices and trajectory comparisons use absolute and relative
 tolerances of 2e−5. Normal samples use 2e−6. These are small FP32 correctness
 checks. They do not establish a GPU speedup, general reduced-precision
-equivalence or support in a third deployment runtime.
+equivalence or direct support for these models in other runtimes.
+
+## Independent CPU replay at opset 28
+
+With the vectors from the preceding commands, install ONNX Runtime 1.32.0
+in a separate Python environment with ONNX 1.24.0 and NumPy 2.5.5. Run
+
+```sh
+python conformance/run_state_ort.py target/state-conformance/backend
+```
+
+On macOS arm64 at `e9347cfd3`, the default ORT CPU session rejected all
+eight unchanged standard opset 29 graphs at load time. Its diagnostic
+reported support through opset 28. The [independent replay](../../../conformance/run_state_ort.py)
+uses the ONNX version converter on in-memory graphs and the original
+serialized tensors. The same output checks apply to both runners.
+
+|Route to ORT CPU|Datasets passed|What this checks|
+|---|---:|---|
+|ONNX converter alone|52|Three KV graphs, raw Philox, the five Loop cases including both empty scans, and selection at all tested cuts|
+|Expand the recovery fixture, then convert|28|Two verification cases and 26 one-step continuations including the distinguishing query|
+|Experimental v1|Excluded|The standard expansion is among the three KV graphs. ORT never executes the private operators here.|
+
+Direct conversion of the recovery graphs rejects dilation 2. The example
+also uses separate value-head counts and requests every recurrent state
+during verification. The test checks the fixture's wiring, types, shapes
+and attributes before expanding it. Concatenate history and raw samples,
+apply a grouped dilated Conv, and slice the last four raw samples. For each
+step and value head, compute `M = exp(decay) * M + key * filtered_value`
+and reduce `M * query` along the key dimension. Stack the intermediate
+matrices only when the graph requests a trajectory.
+
+All 80 converted datasets passed. This demonstrates a decomposition for
+these fixed examples. Native still receives the original 29 graphs and
+the explicitly admitted v1 graph with ORT disabled. No conversion happens
+in production or during the default conformance check.
 
 ## Recommendation for review
 

@@ -204,6 +204,58 @@ pub(super) fn slice(
     repack(builder, &[(c"data", input)], output, count, &code)
 }
 
+/// Append projected rows to a head-major attention cache. Fold the optional
+/// sequence-first to head-major permutation into the mandatory output write.
+pub(super) fn present(
+    builder: &mut Builder,
+    history: Option<&Value>,
+    delta: &Value,
+    shape: [usize; 4],
+    keys: usize,
+    sequence_first: bool,
+    output: Tensor,
+) -> Result<Value> {
+    let fail = || {
+        invalid(
+            "packed Attention needs a head-major present matching past and current rows within 32-bit offsets",
+        )
+    };
+    let [batch, heads, total, depth] = shape;
+    let count = nxrt_ir::checked_numel(&shape)
+        .filter(|&n| !shape.contains(&0) && n <= i32::MAX as usize)
+        .ok_or_else(fail)?;
+    let past = total.checked_sub(keys).ok_or_else(fail)?;
+    let layout = |n: usize| [1, 1, 1, n.div_ceil(2) as i32];
+    if keys == 0
+        || output.shape() != layout(count)
+        || delta.shape() != layout(batch * heads * keys * depth)
+        || history.map(Value::shape) != (past > 0).then(|| layout(batch * heads * past * depth))
+    {
+        return Err(fail());
+    }
+    let transpose = sequence_first && keys > 1 && heads > 1;
+    if past == 0 && !transpose {
+        return Ok(delta.clone());
+    }
+    let mut ports = vec![(c"delta", delta)];
+    let row = if transpose {
+        format!("((head / {heads} * {keys} + (t - {past})) * {heads} + head % {heads})")
+    } else {
+        format!("(head * {keys} + (t - {past}))")
+    };
+    let mut body = format!(
+        "int head = index / {depth} / {total}; int t = index / {depth} % {total}; int d = index % {depth};"
+    );
+    if let Some(history) = history {
+        ports.push((c"history", history));
+        let old = crate::region::word_cast_shader::half_bits("history", "src");
+        body.push_str(&format!("if (t < {past}) {{ int src = (head * {past} + t) * {depth} + d; uint bits = {old}; pair |= bits << ucl::Convert<uint>(16 * part); }} else "));
+    }
+    let load = crate::region::word_cast_shader::half_bits("delta", "src");
+    body.push_str(&format!("{{ int src = {row} * {depth} + d; uint bits = {load}; pair |= bits << ucl::Convert<uint>(16 * part); }}"));
+    repack(builder, &ports, output, count, &body)
+}
+
 fn repack(
     builder: &mut Builder,
     ports: &[(&std::ffi::CStr, &Value)],
@@ -231,7 +283,7 @@ fn repack(
 "#
         )],
     );
-    // SAFETY: Both callers validate source bounds and packed output size.
+    // SAFETY: Callers validate source bounds and packed output size.
     // Each thread writes one distinct four-word slice, skipping padding.
     let results = unsafe {
         builder.shader(

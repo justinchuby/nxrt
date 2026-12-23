@@ -14,6 +14,17 @@ pub enum RegionInputs<'a> {
     ScopedHost(&'a [(&'a str, crate::HostTensorRef<'a>)]),
 }
 
+impl RegionInputs<'_> {
+    /// Name the caller's tensor entry point in output admission errors.
+    pub fn operation(self) -> &'static str {
+        match self {
+            Self::Tensors(_) => "run",
+            Self::Host(_) => "run_host_inputs",
+            Self::ScopedHost(_) => "run_scoped_host_inputs",
+        }
+    }
+}
+
 /// A region may combine a borrowed caller input with a managed string tensor
 /// produced by an earlier region. Neither reference may outlive this run.
 #[derive(Clone, Copy)]

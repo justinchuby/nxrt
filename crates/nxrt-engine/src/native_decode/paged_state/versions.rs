@@ -2,9 +2,11 @@
 //! Never expose sequence IDs through this API. A lineage fork initially owns
 //! the same version, and only a staged append creates another page sequence.
 mod batch;
+mod cost;
 mod layers;
 mod replica;
 pub use batch::{BoundPagedBatch, PagedChunk, PagedChunkOutcome, PendingPagedChunk};
+pub use cost::PagedForkCost;
 pub use layers::{
     PagedBundle, PagedLayerStep, PagedLayers, PendingPagedLayers, RecoveredPrefix,
     SparsePagedLayers,

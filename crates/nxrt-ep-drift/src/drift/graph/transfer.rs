@@ -40,22 +40,38 @@ pub(super) enum Prefix {
     Published,
 }
 
+// A fork or speculative correction can replace just the end of a long
+// history. Bound redundant writes to one block per change.
+// The address alone never proves that a prefix is still valid.
+const HISTORY_BLOCK: usize = 4096;
+
 // SAFETY: output must be writable for src.len() bytes and disjoint from
 // both slices. The destination is initialized device-shared storage.
 unsafe fn mirror_row(dst: &mut [u8], src: &[u8], output: *mut u8, populated: usize) -> usize {
     // Fold bytewise differences into the same pass as the mandatory
-    // dense output write. Addresses can be reused across resets or forks,
-    // and float equality would lose signed zeros and NaN payloads.
-    let words = populated / 8;
-    let mut diff = 0u64;
-    let (a, _) = src[..populated].as_chunks::<8>();
-    let (b, _) = dst[..populated].as_chunks::<8>();
-    for (j, (&x, &y)) in a.iter().zip(b).enumerate() {
-        // SAFETY: each chunk covers eight bytes within the supplied row.
-        unsafe { output.cast::<[u8; 8]>().add(j).write(x) };
-        diff |= u64::from_ne_bytes(x) ^ u64::from_ne_bytes(y);
+    // dense output write. Compare bits to preserve signed zeros and NaNs.
+    let checked = populated / 8 * 8;
+    let mut written = 0;
+    for (i, (input, history)) in src[..checked]
+        .chunks(HISTORY_BLOCK)
+        .zip(dst[..checked].chunks_mut(HISTORY_BLOCK))
+        .enumerate()
+    {
+        let mut diff = 0u64;
+        let (a, _) = input.as_chunks::<8>();
+        let (b, _) = history.as_chunks::<8>();
+        // SAFETY: this block lies within the supplied dense output row.
+        let out = unsafe { output.add(i * HISTORY_BLOCK).cast::<[u8; 8]>() };
+        for (j, (&x, &y)) in a.iter().zip(b).enumerate() {
+            // SAFETY: each chunk covers eight bytes within this block.
+            unsafe { out.add(j).write(x) };
+            diff |= u64::from_ne_bytes(x) ^ u64::from_ne_bytes(y);
+        }
+        if diff != 0 {
+            history.copy_from_slice(input);
+            written += input.len();
+        }
     }
-    let checked = words * 8;
     // SAFETY: disjoint suffix within the same output row.
     unsafe {
         std::ptr::copy_nonoverlapping(
@@ -64,21 +80,27 @@ unsafe fn mirror_row(dst: &mut [u8], src: &[u8], output: *mut u8, populated: usi
             src.len() - checked,
         )
     };
-    let start = if diff == 0 { checked } else { 0 };
-    dst[start..].copy_from_slice(&src[start..]);
-    src.len() - start
+    if dst[checked..populated] != src[checked..populated] {
+        dst[checked..populated].copy_from_slice(&src[checked..populated]);
+        written += populated - checked;
+    }
+    dst[populated..].copy_from_slice(&src[populated..]);
+    written + (src.len() - populated)
 }
 
-// Histories can be rebound at the same address, shortened, or forked.
-// Compare bytes so signed zeros and NaN payloads are preserved exactly.
 fn refresh_row(dst: &mut [u8], src: &[u8], populated: usize) -> usize {
-    let start = if dst[..populated] == src[..populated] {
-        populated
-    } else {
-        0
-    };
-    dst[start..].copy_from_slice(&src[start..]);
-    src.len() - start
+    let mut written = 0;
+    for (input, history) in src[..populated]
+        .chunks(HISTORY_BLOCK)
+        .zip(dst[..populated].chunks_mut(HISTORY_BLOCK))
+    {
+        if input != history {
+            history.copy_from_slice(input);
+            written += input.len();
+        }
+    }
+    dst[populated..].copy_from_slice(&src[populated..]);
+    written + (src.len() - populated)
 }
 
 impl HostCopy {
@@ -464,5 +486,41 @@ fn resident_history_stages_only_growth_and_revalidates_changed_rows() {
         assert_eq!(refresh_row(&mut read_only, &input, previous), previous);
         assert_eq!(read_only, input);
         assert_eq!(refresh_row(&mut read_only, &input, previous), 0);
+    }
+}
+
+#[test]
+fn forked_history_only_rewrites_changed_blocks_and_growth() {
+    let block = HISTORY_BLOCK;
+    let mut input = vec![0x55; 5 * block + 23];
+    let mut history = input.clone();
+    let mut read_only = input.clone();
+    let mut output = vec![0; input.len() + 2];
+    for (prefix, changed, expected) in [
+        (5 * block, block + 1, block + 23),
+        (5 * block + 16, 5 * block + 15, 23),
+        (5 * block + 16, 5 * block - 1, block + 7),
+    ] {
+        input[changed] ^= 0x80;
+        // SAFETY: the unaligned output has a guard byte on either side.
+        let written = unsafe { mirror_row(&mut history, &input, output[1..].as_mut_ptr(), prefix) };
+        assert_eq!(written, expected);
+        assert_eq!(refresh_row(&mut read_only, &input, prefix), expected);
+        assert_eq!(history, input);
+        assert_eq!(read_only, input);
+        assert_eq!(output[1..=input.len()], input);
+        assert_eq!((output[0], output[input.len() + 1]), (0, 0));
+    }
+    // A rebind may change disjoint blocks, leaving the middle intact.
+    input[0] ^= 1;
+    input[4 * block] ^= 2;
+    for expected in [2 * block, 0] {
+        // SAFETY: output owns at least input.len() disjoint bytes.
+        let written = unsafe { mirror_row(&mut history, &input, output.as_mut_ptr(), input.len()) };
+        assert_eq!(written, expected);
+        assert_eq!(refresh_row(&mut read_only, &input, input.len()), expected);
+        assert_eq!(history, input);
+        assert_eq!(read_only, input);
+        assert_eq!(output[..input.len()], input);
     }
 }

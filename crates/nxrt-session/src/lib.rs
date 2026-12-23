@@ -101,8 +101,8 @@ pub mod plugin_interop {
         CompletedDeviceDispatch, NativePluginSpec, PendingDeviceDispatch, PluginContract,
         PluginDeviceAllocation, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
         PluginDeviceInput, PluginDeviceOutput, PluginDeviceStream, PluginDeviceTensor,
-        PluginHardwareDevice, PluginOutputDisposition, PluginPlacement, PreparedDeviceDispatch,
-        PreparedDeviceInvocation, PreparedDeviceWarmup, StrictDevicePluginSpec,
+        PluginHardwareDevice, PluginOutputDisposition, PluginPlacement, PreparedBudgetedDispatch,
+        PreparedDeviceDispatch, PreparedDeviceInvocation, StrictDevicePluginSpec,
         is_plugin_fused_node, plugin_host_kv_tail_rows, plugin_host_retained_kv_tail_rows,
         plugin_shape_graph, plugin_supports_host_alias,
     };
@@ -1125,6 +1125,10 @@ impl SessionBuilder {
     /// foreign-domain receipts fail construction. Unknown/custom receipts are
     /// not certified and remain eligible for copying. Binding does not repeat
     /// mapping funding or add per-run admission.
+    ///
+    /// Compiled Device regions retain the bound scopes with the program.
+    /// Independent invocations may outlive the session and keep the same
+    /// scopes until their last use.
     pub fn execution_resources(
         mut self,
         resources: std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>,
@@ -2636,6 +2640,9 @@ impl InferenceSession {
                 reason: "initial node state requires explicit sibling provenance; implement a complete logical-node inventory before resetting this session".into(),
             });
         }
+        if self.exec.is_stateless_device_program() {
+            return Ok(());
+        }
         let exec = self.exec.require_selected(|| SessionError::UnsupportedExecutionState {
             reason: "initial heterogeneous state requires explicit provider-state transfer participants before capture or restore".into(),
         })?;
@@ -2656,6 +2663,9 @@ impl InferenceSession {
             return Err(SessionError::UnsupportedExecutionState {
                 reason: "node execution-state access requires explicit sibling provenance; disable inline/verify executors or supply a complete shared logical-node inventory before capture or restore".into(),
             });
+        }
+        if self.exec.is_stateless_device_program() {
+            return Ok(());
         }
         let exec = self.exec.require_selected_mut(|| SessionError::UnsupportedExecutionState {
             reason: "heterogeneous state requires explicit provider-state transfer participants before capture or restore".into(),
@@ -2913,9 +2923,9 @@ impl InferenceSession {
             exec
         };
         Ok(Self {
-            // Mixed placement permits Host regions even when the primary device is CUDA.
+            // A complete Device region retains the caller's strict policy.
             runtime_policy: runtime_policy
-                .with_require_cuda(runtime_policy.require_cuda && !exec.is_mixed()),
+                .with_require_cuda(runtime_policy.require_cuda && !exec.has_host_partitions()),
             sibling_storage,
             ep_context_config,
             shared_weights,
@@ -3837,8 +3847,9 @@ impl InferenceSession {
     /// Returned tensors retain their provider and allocation owners independently
     /// of the session lifetime. No implicit cross-device transfer is performed.
     pub fn host_tensor_allocator(&self) -> Result<HostTensorAllocator> {
-        let exec = self.exec.require_selected(|| SessionError::Internal("host tensor allocation requires an explicit single host provider; mixed-provider sessions must select their host allocation owner explicitly".into()))?;
-        Ok(exec.host_tensor_allocator()?)
+        Ok(HostTensorAllocator::new(
+            self.exec.allocation_provider().clone(),
+        )?)
     }
 
     pub fn device_id(&self) -> nxrt_ir::DeviceId {

@@ -352,3 +352,28 @@ fn batch_writers_distinguish_shared_versions_from_shared_heads_and_unwind_confli
     assert_eq!(*a.pin().unwrap().get(), 9);
     assert_eq!(*b.pin().unwrap().get(), 10);
 }
+
+#[test]
+fn passive_receipt_crosses_threads_without_retaining_or_aborting_the_owner() {
+    let payload = std::rc::Rc::new(());
+    let head = StateHandle::new(payload.clone());
+    let base = head.version().unwrap();
+    let ticket = head.reserve(&base).unwrap();
+    let receipt = ticket.receipt();
+    let check = receipt.clone();
+    std::thread::spawn(move || assert_eq!(check.outcome(), None))
+        .join()
+        .unwrap();
+    let committed = ticket.publish(payload.clone()).unwrap();
+    let next = head.reserve(&committed).unwrap();
+    let lost = next.receipt();
+    drop(next);
+    let replacement = head.reserve(&committed).unwrap();
+    let revoked = replacement.receipt();
+    head.revoke();
+    drop((head, replacement));
+    assert_eq!(std::rc::Rc::strong_count(&payload), 1);
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Published(committed)));
+    assert_eq!(lost.outcome(), Some(&WriteOutcome::Aborted));
+    assert_eq!(revoked.outcome(), Some(&WriteOutcome::Aborted));
+}

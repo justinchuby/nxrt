@@ -5,7 +5,7 @@ use crate::device_recording::{
     ReplayScratchSpec, ReplayStatePair, ReplaySubmission,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -189,7 +189,7 @@ impl ScratchLoans {
         Ok(storage.token)
     }
 
-    fn require_complete(&self) -> Result<()> {
+    pub(super) fn require_complete(&self) -> Result<()> {
         if self.rejected || self.next != self.slots.len() {
             return Err(kernel_error(format!(
                 "retained recording acquired only {} of {} compiled scratch slots; withhold the successor and recompile the exact Device route",
@@ -1950,8 +1950,7 @@ impl PreparedDeviceReplay {
             bank.recorded_source = Some(source);
         }
         let state = bank.state.as_ref().expect("retained state");
-        let mut context = HostKernelContext::device(bound, outputs);
-        context.device_scratch = Some(RefCell::new(DeviceScratch {
+        let scratch = DeviceScratch {
             info: boundary.info,
             live,
             backing: ScratchBacking::Replay(ScratchLoans {
@@ -1959,7 +1958,8 @@ impl PreparedDeviceReplay {
                 next: 0,
                 rejected: false,
             }),
-        }));
+        };
+        let mut context = state.context(bound, outputs, Some(scratch));
         context.device_replay = Some(ReplaySubmission {
             stream: 0,
             plan: shared.info.addr(),
@@ -2017,18 +2017,6 @@ impl PreparedDeviceReplay {
             upload?;
             compute_and_flush(&mut context, runtime, shared.index, |context| unsafe {
                 (shared.compute)(shared.info, state.raw, context)
-            })?;
-            let scratch = context
-                .device_scratch
-                .as_ref()
-                .expect("replay scratch")
-                .borrow();
-            let ScratchBacking::Replay(replay) = &scratch.backing else {
-                unreachable!("retained scratch");
-            };
-            replay.require_complete().map_err(|error| ComputeFailure {
-                error,
-                completed: true,
             })?;
             let written = context
                 .acquired_device_outputs()

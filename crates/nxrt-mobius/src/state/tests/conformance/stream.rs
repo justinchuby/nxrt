@@ -381,3 +381,5 @@ fn metal_tensors() {
 fn metal_feedback() {
     measure(true, true);
 }
+
+mod chain;

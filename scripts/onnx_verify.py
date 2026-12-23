@@ -9,6 +9,23 @@ else:
     from onnx_projections import OPSET
 
 
+def proposal_window(op, tokens, index, draws, *, history, width):
+    """Rebase a finite-history sampler onto a fixed-size speculative workspace.
+
+    Both vectors have the same nonzero capacity. The sampler reads only the
+    preceding history and the current draw, then writes the proposed token.
+    Callers discard proposals beyond the remaining generation budget.
+    """
+    if type(history) is not int or history < 0 or type(width) is not int or width < 1:
+        raise ValueError(f"Expected nonnegative proposal history and positive width, got {history}, {width}")
+    cursor = op.Min(index, [history])
+    start = op.Sub(index, cursor)
+    # An unrolled draft can run past the final draw. Clamp only discarded
+    # slots, preserving every live token and its absolute-position uniform.
+    positions = op.Min(op.Add(start, list(range(history + width))), op.Sub(op.Shape(tokens), [1]))
+    return op.Gather(tokens, positions), cursor, op.Gather(draws, positions)
+
+
 def prefix_commit(graph, states):
     """Expose traces on a short verification graph and build a weight-free selector.
 
@@ -91,6 +108,13 @@ def prefix_commit(graph, states):
         selected.shape = ir.Shape(shape)
         gb.add_output(selected, past.name)
     return ir.Model(commit, ir_version=14)
+
+
+def through_first(op, values, terminal):
+    """Keep a 1-D prefix including its first terminal, or all values if absent."""
+    flags = op.Concat(op.Cast(terminal, to=ir.DataType.INT64), [1], axis=0)
+    first = op.ArgMax(flags, axis=0, keepdims=1)
+    return op.Slice(values, [0], op.Add(first, [1]), [0])
 
 
 def sampled_prefix(op, draft, proposal_ids, proposal_probs, target_ids, target_probs, accept, redraw):

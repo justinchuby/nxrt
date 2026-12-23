@@ -23,9 +23,17 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 
+mod workflow_plugins;
+pub use workflow_plugins::{WorkflowPlugin, WorkflowPlugins};
+
 /// Build a per-owner provider around the decoder's funded host executor.
 /// The placement may share immutable programs, never mutable decoder state.
 pub trait HostPlacement: std::any::Any + std::fmt::Debug + Send + Sync {
+    /// Check the loaded component names before creating any owners.
+    fn validate_components(&self, _names: &[&str]) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Prepare an independent graph owner. Static kernels can bind during
     /// session construction, before the optimized graph reaches commit.
     /// Return None to keep the requested component on the supplied CPU owner.
@@ -77,6 +85,11 @@ pub(crate) fn attach_host_placement(
 
 /// A placement whose lifetime includes every execution using its reservations.
 pub trait HostPlacementRun: Send + Sync {
+    /// Name of an attached component provider for placement diagnostics.
+    fn component_provider_name(&self) -> Option<&str> {
+        None
+    }
+
     /// Optional shared occupancy for placements combining concurrent rows.
     fn active_decoders(&self) -> Option<&std::sync::atomic::AtomicUsize> {
         None
@@ -139,11 +152,11 @@ mod load;
 mod paged_gqa;
 mod paged_state;
 pub use paged_state::{
-    BoundPagedBatch, PagedBundle, PagedChunk, PagedChunkOutcome, PagedHistory, PagedKvSession,
-    PagedKvStep, PagedKvStore, PagedLayerStep, PagedLayers, PagedReplica, PagedStepResult,
-    PagedStoreBusy, PendingPagedChunk, PendingPagedLayers, PendingPagedStep, RecoveredPrefix,
-    ReplicaInput, ReplicaLayout, ReplicaRowSession, ReplicaView, ReplicaWrites, SparsePagedLayers,
-    StagedKvStep,
+    BoundPagedBatch, PagedBundle, PagedChunk, PagedChunkOutcome, PagedForkCost, PagedHistory,
+    PagedKvSession, PagedKvStep, PagedKvStore, PagedLayerStep, PagedLayers, PagedReplica,
+    PagedStepResult, PagedStoreBusy, PendingPagedChunk, PendingPagedLayers, PendingPagedStep,
+    RecoveredPrefix, ReplicaInput, ReplicaLayout, ReplicaRowSession, ReplicaView, ReplicaWrites,
+    SparsePagedLayers, StagedKvStep,
 };
 mod parameter_bindings;
 mod prefix_window;

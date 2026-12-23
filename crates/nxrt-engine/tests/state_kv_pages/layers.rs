@@ -175,6 +175,11 @@ fn hybrid_siblings_accept_a_joint_cut_fork_cancel_and_restore() -> anyhow::Resul
         })?
         .publish_prefix(NonZeroUsize::MIN)?;
     drop((a, first));
+    // Both KV layers share the tail page. The recurrent carry lives outside it.
+    let cost = seed.get().kv_fork_cost(2.try_into()?)?;
+    assert_eq!(cost.cow_bytes(), 2 * (4 + 5) * 4);
+    assert_eq!(cost.private_bytes(), 2 * cost.cow_bytes());
+    assert!(cost.require_no_full_copy().is_err());
     let fork = seed.fork();
     let pending = second.stage(
         head.reserve(seed.version())?,
@@ -371,3 +376,9 @@ fn late_pool_exhaustion_releases_the_whole_chunk() -> anyhow::Result<()> {
     assert_eq!(pool.live_page_counts()?, (1, 0));
     Ok(())
 }
+
+#[path = "layers/sampling.rs"]
+mod sampling;
+
+#[path = "layers/receipts.rs"]
+mod receipts;

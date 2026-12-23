@@ -12,7 +12,12 @@ pub(super) fn is_half(g: &Graph, node: &Node) -> bool {
 }
 
 pub(super) fn admits(g: &Graph, node: &Node) -> bool {
-    let ([Some(q), Some(_), Some(_)], [Some(_)]) = (node.inputs(), node.outputs()) else {
+    let [Some(q), Some(_), Some(_), past @ ..] = node.inputs() else {
+        return false;
+    };
+    let cached = matches!(past, [None, Some(_), Some(_)])
+        && matches!(node.outputs(), [Some(_), Some(_), Some(_)]);
+    if !(cached || past.is_empty() && matches!(node.outputs(), [Some(_)])) {
         return false;
     };
     if !is_half(g, node) || node.has_runtime_artifact() || !node.overload.is_empty() {
@@ -24,9 +29,18 @@ pub(super) fn admits(g: &Graph, node: &Node) -> bool {
         return false;
     };
     let dtype = g.value(*q).dtype();
-    node.input_values().chain(node.output_values()).all(|id| {
+    let port = |id, rank| {
         g.value(id).dtype() == dtype && g.value(id).tensor_shape().is_some_and(|s| s.len() == rank)
-    })
+    };
+    node.input_values()
+        .take(3)
+        .chain(node.output_values().take(1))
+        .all(|id| port(id, rank))
+        && node
+            .input_values()
+            .skip(3)
+            .chain(node.output_values().skip(1))
+            .all(|id| port(id, 4))
 }
 
 // Short queries leave only a handful of SIMD groups busy. Partition
@@ -47,14 +61,14 @@ pub(super) fn emit(
     inputs: &[Value],
     builder: &mut Builder,
     subgroup: bool,
-) -> Result<Value> {
+) -> Result<Vec<Value>> {
     let fail = || {
         unsupported(
             node,
             "expected matching dense [B,H,S,D] or [B,S,H*D] half-precision Q/K/V with grouped heads and compatible output",
         )
     };
-    let ([query, key, value, extra @ ..], [Some(output)]) = (inputs, node.outputs()) else {
+    let ([query, key, value, extra @ ..], [Some(output), ..]) = (inputs, node.outputs()) else {
         return Err(fail());
     };
     let cache = matches!(node.inputs(), [Some(q),Some(k),Some(v),Some(mask),Some(pk),Some(pv)]
@@ -83,18 +97,44 @@ pub(super) fn emit(
         _,
         _,
     ] = geometry;
+    let packed = |v: &Value, shape: &[usize]| {
+        v.shape() == [1, 1, 1, shape.iter().product::<usize>().div_ceil(2) as i32]
+    };
     if logical_shape(g, *output)? != expected
-        || inputs
-            .iter()
-            .zip(shapes)
-            .enumerate()
-            .filter(|(index, _)| *index != 3)
-            .any(|(_, (v, s))| {
-                v.shape() != [1, 1, 1, s.iter().product::<usize>().div_ceil(2) as i32]
-            })
+        || !inputs[..3].iter().zip(shapes).all(|(v, s)| packed(v, s))
     {
         return Err(fail());
     }
+    let mut outputs = vec![];
+    let mut extra = extra;
+    // Build the exact ONNX presents once. They are always head-major, even
+    // for sequence-first projections. The bucket path publishes deltas instead.
+    if flags & 2 != 0 {
+        if !matches!((past, extra.len()), (0, 0) | (1.., 2)) {
+            return Err(fail());
+        }
+        for (i, delta, depth) in [(0, key, width), (1, value, vd)] {
+            let id = node.outputs()[1 + i].ok_or_else(fail)?;
+            let shape = [batch, kv_heads, past + keys, depth].map(|x| x as usize);
+            if logical_shape(g, id)? != shape {
+                return Err(fail());
+            }
+            outputs.push(half_layout::present(
+                builder,
+                extra.get(i),
+                delta,
+                shape,
+                keys as usize,
+                flags & 4 != 0,
+                tensor(g, id)?,
+            )?);
+        }
+        extra = &[];
+    }
+    let (key, value, keys, history_len) = match outputs.as_slice() {
+        [k, v] => (k, v, past + keys, 0),
+        _ => (key, value, keys, past),
+    };
     let rows = batch * heads * queries;
     let elem = if g.value(*output).dtype() == DataType::Float16 {
         "half"
@@ -124,12 +164,12 @@ pub(super) fn emit(
         String::new()
     };
     let begin = if window > 0 {
-        format!("max(0, pos + 1 - {window})")
+        format!("max(0, pos + {past} + 1 - {window})")
     } else {
         "0".into()
     };
     let end = if flags & 1 != 0 {
-        format!("min({keys}, pos + 1)")
+        format!("min({keys}, pos + 1 + {past})")
     } else {
         keys.to_string()
     };
@@ -142,11 +182,25 @@ pub(super) fn emit(
     } else {
         String::new()
     };
-    // Keep Q and output in their native row order. Sequence-first KV
-    // advances by a full group of heads per key, without transposes.
-    let (position, base, stride) = if flags & 4 != 0 {
+    // A materialized present is always head-major. A new block keeps the
+    // query layout. Only the latter can have interleaved KV heads.
+    let sequence_first = flags & 4 != 0;
+    let (position, head) = if sequence_first {
         (
             format!("(row / {heads}) % {queries}"),
+            format!(
+                "(row / {heads} / {queries}) * {kv_heads} + (row % {heads}) / {}",
+                heads / kv_heads
+            ),
+        )
+    } else {
+        (
+            format!("row % {queries}"),
+            format!("row / {queries} / {}", heads / kv_heads),
+        )
+    };
+    let (base, stride) = if sequence_first && outputs.is_empty() {
+        (
             format!(
                 "(row / {heads} / {queries}) * {keys} * {kv_heads} + (row % {heads}) / {}",
                 heads / kv_heads
@@ -154,11 +208,7 @@ pub(super) fn emit(
             kv_heads,
         )
     } else {
-        (
-            format!("row % {queries}"),
-            format!("(row / {queries} / {}) * {keys}", heads / kv_heads),
-            1,
-        )
+        (format!("({head}) * {keys}"), 1)
     };
     let mut bindings = vec![(c"query", query), (c"key", key), (c"value", value)];
     // Private read-only cache specialization. Only the valid prefix and
@@ -172,7 +222,9 @@ pub(super) fn emit(
             end,
         ),
         [mask, pk, pv]
-            if flags == 0
+            if flags & !5 == 0
+                && packed(pk, &shapes[4])
+                && packed(pv, &shapes[5])
                 && window <= 0
                 && past > 0
                 && shapes[3] == [1, (past + keys) as usize]
@@ -183,24 +235,28 @@ pub(super) fn emit(
                 r#"
   device const {elem}* pk = reinterpret_cast<device const {elem}*>(args.pk.GetHandle());
   device const {elem}* pv = reinterpret_cast<device const {elem}*>(args.pv.GetHandle());
-  int head = row / {queries} / {group};
-"#,
-                group = heads / kv_heads
+  int head = {head};
+"#
             );
             let select = format!(
                 r#"
     if (args.valid.Read(0, 0, i >> 2, 0)[i & 3] == 0) continue;
-    int index = i < {past} ? head * {past} + i : base + i - {past};
+    int index = i < {past} ? head * {past} + i : base + (i - {past}) * {stride};
     device const {elem}* key_data = i < {past} ? pk : k;
     device const {elem}* value_data = i < {past} ? pv : v;
 "#
             );
-            (history, select, (past + keys).to_string())
+            let bound = if flags & 1 != 0 {
+                format!("min({}, {past} + pos + 1)", past + keys)
+            } else {
+                (past + keys).to_string()
+            };
+            (history, select, bound)
         }
         _ => return Err(fail()),
     };
-    let splits = if parallel && flags & 1 == 0 && window <= 0 {
-        key_splits(rows, past + keys, vd)
+    let splits = if parallel && (flags & 1 == 0 || history_len > 0) && window <= 0 {
+        key_splits(rows, history_len + keys, vd)
     } else {
         1
     };
@@ -221,7 +277,7 @@ pub(super) fn emit(
         )
     } else {
         let stride = vd + 2;
-        let span = (past + keys - 1) / splits + 1;
+        let span = (history_len + keys - 1) / splits + 1;
         let group = format!(
             r#"
   int first = 0;
@@ -255,6 +311,9 @@ pub(super) fn emit(
     } else {
         (begin, end)
     };
+    // Overlap independent key and value reads across a small block. Keep
+    // the online softmax in key order, with at most 32 half values per lane.
+    let block = if splits > 1 { 4 } else { 1 };
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -264,28 +323,47 @@ MAIN_FUNCTION($0) {{
   device {out_type}* out = reinterpret_cast<device {out_type}*>(args.output.GetHandle());
   int row = ucl::GetGroupId<1>();
   int lane = ucl::GetLocalId<0>();
-  {group}
   int pos = {position};
+  {group}
   int base = {base};
   {history}
   float acc[{chunks}] = {{0}};
   float peak = -INFINITY, norm = 0.0f;
-  for (int i = {begin}; i < {end}; ++i) {{
-    {select}
-    float score = 0.0f;
-    for (int d = lane; d < {width}; d += {lanes})
-      score = fma(float(q[row * {width} + d]), float(key_data[index * {width} + d]), score);
-    {sum}
-    score *= {scale:e}f;
-    {clip}
-    float next = max(peak, score);
-    float decay = exp(peak - next);
-    float weight = exp(score - next);
-    norm = fma(norm, decay, weight);
-    peak = next;
-    for (int j = 0; j < {chunks}; ++j) {{
-      int d = first + lane + j * {lanes};
-      if (d < {vd}) acc[j] = fma(weight, float(value_data[index * {vd} + d]), acc[j] * decay);
+  int end = {end};
+  for (int start = {begin}; start < end; start += min({block}, end - start)) {{
+    float scores[{block}];
+    {elem} values[{block}][{chunks}];
+    bool live[{block}];
+    for (int slot = 0; slot < {block}; ++slot) {{
+      live[slot] = false;
+      if (slot >= end - start) continue;
+      int i = start + slot;
+      {select}
+      live[slot] = true;
+      float score = 0.0f;
+      for (int d = lane; d < {width}; d += {lanes})
+        score = fma(float(q[row * {width} + d]), float(key_data[index * {width} + d]), score);
+      {sum}
+      score *= {scale:e}f;
+      {clip}
+      scores[slot] = score;
+      for (int j = 0; j < {chunks}; ++j) {{
+        int d = first + lane + j * {lanes};
+        if (d < {vd}) values[slot][j] = value_data[index * {vd} + d];
+      }}
+    }}
+    for (int slot = 0; slot < {block}; ++slot) {{
+      if (!live[slot]) continue;
+      float score = scores[slot];
+      float next = max(peak, score);
+      float decay = exp(peak - next);
+      float weight = exp(score - next);
+      norm = fma(norm, decay, weight);
+      peak = next;
+      for (int j = 0; j < {chunks}; ++j) {{
+        int d = first + lane + j * {lanes};
+        if (d < {vd}) acc[j] = fma(weight, float(values[slot][j]), acc[j] * decay);
+      }}
     }}
   }}
   {store}
@@ -305,52 +383,52 @@ MAIN_FUNCTION($0) {{
         )
     }?;
     if splits == 1 {
-        return Ok(results[0].clone());
+        outputs.insert(0, results[0].clone());
+        return Ok(outputs);
     }
     // Rescale unnormalized partials to the global maximum. An entirely
     // masked split contributes zero, including when its peak is -infinity.
     let stride = vd + 2;
+    // Give each SIMD group a disjoint value stripe. Share the maximum
+    // across lanes but retain the ordered sum across partials per element.
     let merge = format!(
         r#"
 MAIN_FUNCTION($0) {{
   int row = ucl::GetGroupId<1>();
   int lane = ucl::GetLocalId<0>();
-  int first = 0;
+  int first = ucl::GetGroupId<2>() * {lanes};
   device const float* parts = reinterpret_cast<device const float*>(args.parts.GetHandle()) + row * {splits} * {stride};
   device {elem}* out = reinterpret_cast<device {elem}*>(args.output.GetHandle());
   float peak = -INFINITY;
-  for (int i = 0; i < {splits}; ++i) peak = max(peak, parts[i * {stride}]);
-  float acc[{chunks}] = {{0}};
+  for (int i = lane; i < {splits}; i += {lanes}) peak = max(peak, parts[i * {stride}]);
+  peak = simd_max(peak);
+  int d = first + lane;
+  float acc = 0.0f;
   float norm = 0.0f;
   for (int i = 0; i < {splits}; ++i) {{
     int offset = i * {stride};
     if (parts[offset + 1] == 0.0f) continue;
     float weight = exp(parts[offset] - peak);
     norm = fma(weight, parts[offset + 1], norm);
-    for (int j = 0; j < {chunks}; ++j) {{
-      int d = lane + j * {lanes};
-      if (d < {vd}) acc[j] = fma(weight, parts[offset + 2 + d], acc[j]);
-    }}
+    if (d < {vd}) acc = fma(weight, parts[offset + 2 + d], acc);
   }}
-  for (int j = 0; j < {chunks}; ++j) {{
-    int d = lane + j * {lanes};
-    if (d < {vd}) out[row * {vd} + d] = {elem}(acc[j] / norm);
-  }}
+  if (d < {vd}) out[row * {vd} + d] = {elem}(acc / norm);
   {padding}
 }}
 "#
     );
-    // SAFETY: each group reads its own splits and writes exactly one output row.
+    // SAFETY: each group reads its own splits and writes a disjoint output stripe.
     let merged = unsafe {
         builder.shader(
             &merge,
             &[(c"parts", &results[0])],
             &[(c"output", tensor(g, *output)?)],
-            Some([lanes as u32, rows as u32, 1]),
+            Some([lanes as u32, rows as u32, chunks as u32]),
             Some([lanes as u32, 1, 1]),
         )
     }?;
-    Ok(merged[0].clone())
+    outputs.insert(0, merged[0].clone());
+    Ok(outputs)
 }
 
 #[cfg(test)]
@@ -473,6 +551,8 @@ mod tests {
             };
             for (dims, causal, sequence_first) in [
                 ([1, 8, 2, 8, 33, 256, 256], false),
+                // 33 keys per split, with a short final split and value stripe.
+                ([1, 4, 2, 3, 259, 128, 129], false),
                 ([1, 4, 2, 3, 513, 16, 65], false),
                 ([1, 8, 2, 2, 4096, 256, 256], false),
                 ([1, 1, 1, 1, 257, 7, 3], false),

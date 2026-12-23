@@ -1,4 +1,3 @@
-pub(crate) mod beit;
 pub(crate) mod clip_vision;
 pub(crate) mod convnext;
 pub(crate) mod dinov2;
@@ -10,10 +9,11 @@ pub(crate) mod mobilevit;
 pub(crate) mod poolformer;
 pub(crate) mod qwen2_vl_tower;
 pub(crate) mod regnet;
+pub(crate) mod relative_bias;
 pub(crate) mod resnet;
-pub(crate) mod segformer;
 pub(crate) mod siglip2_vision;
 pub(crate) mod siglip_vision;
+pub(crate) mod spatial_reduction;
 pub(crate) mod swin;
 pub(crate) mod vit;
 
@@ -180,6 +180,39 @@ pub struct ImportedImageClassifier {
     pub num_labels: usize,
 }
 
+pub struct ImportedBeitMaskedImage {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub pixel_dimensions: (usize, usize),
+    pub patch_count: usize,
+    pub vocabulary_size: usize,
+}
+
+/// Import visual-token prediction from `BeitForMaskedImageModeling`.
+/// Supply batch-one Float32 NCHW `pixel_values` and Bool `bool_masked_pos`
+/// `[1, patches]`. `logits` has shape `[1, patches, vocabulary_size]` and
+/// includes both masked and visible patches, without the CLS row.
+pub fn import_beit_masked_image_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedBeitMaskedImage> {
+    let bytes = vision_config(directory, options)?;
+    let define = relative_bias::prepare_masked_beit(&bytes)?;
+    let (built, graph, weights) = build_vision(directory, admission, options, define)?;
+    Ok(ImportedBeitMaskedImage {
+        graph,
+        weights,
+        pixel_dimensions: built
+            .pixel_dimensions
+            .context("BEiT masked image graph must have a fixed pixel grid")?,
+        patch_count: built
+            .tokens
+            .context("BEiT masked image graph must declare its patch count")?,
+        vocabulary_size: built.projected_width,
+    })
+}
+
 /// A batch-one image encoder with Float32 `pixel_values` and final `hidden_states`.
 pub struct ImportedImageFeatures {
     pub graph: Graph,
@@ -282,16 +315,29 @@ fn import_vision(
     options: ImportOptions,
     kind: VisionKind,
 ) -> Result<(VisionGeometry, Graph, Arc<WeightStore>)> {
-    ensure!(
-        options.context_limit.is_none(),
-        "image import does not take a text context_limit; omit that option"
-    );
-    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let bytes = vision_config(directory, options)?;
     let identity = resolver::checkpoint_identity(&bytes)?;
     let prepare = registry::vision_prepare(&identity.model_type).with_context(|| {
         format!(        "model_type {:?} is not a supported vision model; supply a documented vision checkpoint", identity.model_type)
     })?;
     let define = prepare(&bytes, kind)?;
+    build_vision(directory, admission, options, define)
+}
+
+fn vision_config(directory: &Path, options: ImportOptions) -> Result<Vec<u8>> {
+    ensure!(
+        options.context_limit.is_none(),
+        "image import does not take a text context_limit; omit that option"
+    );
+    read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)
+}
+
+fn build_vision(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    define: PreparedVision,
+) -> Result<(VisionGeometry, Graph, Arc<WeightStore>)> {
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let definition = define(&source)?;
     let (geometry, graph) = match definition {

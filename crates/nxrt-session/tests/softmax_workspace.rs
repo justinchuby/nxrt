@@ -230,3 +230,6 @@ fn softmax_shares_one_peak_refuses_unfunded_staging_and_readmits_after_trim() {
         }
     }
 }
+
+#[path = "softmax_workspace/siblings.rs"]
+mod siblings;

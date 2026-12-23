@@ -300,10 +300,39 @@ the original identity head returns the pooled features as `logits`. The learned
 probe is not part of this graph.
 
 Image classification also supports the documented Float32 profiles for BEiT,
-EfficientNet, MobileViT, RegNet, SegFormer, SigLIP, and Swin. These retain each
+Data2Vec Vision, EfficientNet, MobileViT, PVT v2, RegNet, SegFormer, SigLIP, and Swin. These retain each
 model's original attention, convolution, and pooling behavior. Supply the
 checkpoint's expected RGB geometry: profiles that need a fixed grid reject
 unsupported resolutions rather than resizing or changing attention.
+
+`PvtV2ForImageClassification` supports original Float32 checkpoints with
+an affine classification head, optional QKV bias, and the configured LayerNorm
+epsilon. `linear_attention=true` uses the source's 7x7 adaptive averaging
+windows, pointwise reduction, and additional GELU and ReLU activations.
+Use Float32 `[1, channels, height, width]` `pixel_values`; each stage's patch
+grid must fit its spatial-reduction kernel when using strided reduction.
+Backbone features are not included in this route.
+
+`Data2VecVisionForImageClassification` uses its original `data2vec_vision`
+SafeTensors namespace and Float32 `pixel_values` `[1, 3, size, size]`. It preserves
+per-layer and shared relative position bias, layer scales, and class-token
+or patch-mean pooling.
+
+`import_image_feature_checkpoint` accepts `BeitModel`, `Data2VecVisionModel`,
+and their classifier backbones at the same fixed grid. It returns unmasked
+`hidden_states` `[1, 1 + patches, hidden]`, including the CLS row. For
+mean-pooling checkpoints, these are the raw final block rows; otherwise
+the graph applies the source's final LayerNorm to each token. Unused pooler,
+classifier, and mask parameters are not retained, and segmentation is not
+part of this route.
+
+`import_beit_masked_image_checkpoint` imports `BeitForMaskedImageModeling`
+with its learned mask token and original visual vocabulary head. Pass
+Float32 `[1, 3, size, size]` `pixel_values` and Bool `[1, patches]`
+`bool_masked_pos` in raster order (all false leaves patch embeddings
+unchanged). The graph returns Float32 `logits` `[1, patches, vocabulary_size]`
+for all patches, excluding CLS. It does not compute training loss or run
+an image tokenizer.
 
 The LeViT and DINOv3 ViT feature profiles return final token rows. DINOv3
 preserves register tokens and applies rotary positions to patch tokens only.
@@ -530,6 +559,10 @@ substituting a text or image-classifier graph:
 | SigLIP and SigLIP2 text | `import_siglip_text_checkpoint` | Text IDs and bidirectional key visibility mask |
 | Data2Vec Audio | `import_data2vec_audio_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
 | WavLM | `import_wavlm_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
+| UniSpeech | `import_unispeech_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
+| UniSpeech-SAT | `import_unispeech_sat_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
+| SEW | `import_sew_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
+| SEW-D | `import_sew_d_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
 | Qwen2-VL visual tower | `import_qwen2_vl_tower_checkpoint` | Packed patches and the matching temporal/spatial grid |
 
 These entry points expose features, not audio transcription or multimodal
@@ -553,24 +586,96 @@ physical position, even when it is padding; it does not search for EOS or
 L2-normalize the embedding.
 
 `import_waveform_ctc_checkpoint` accepts adapter-free Float32 Wav2Vec2, HuBERT,
-Data2Vec Audio, and WavLM CTC checkpoints. It returns raw
+Data2Vec Audio, WavLM, UniSpeech, UniSpeech-SAT, SEW and SEW-D CTC checkpoints. It returns raw
 frame logits, the original blank token ID, and the convolution geometry.
 Use the valid waveform length to determine the output frame count before
 CTC collapse or beam search. HuBERT's positional BatchNorm variant is not
-supported. Wav2Vec2 and HuBERT profiles use weight-normalized positional
-convolution and support stable pre-norm. Data2Vec Audio uses its original
+supported. Wav2Vec2, HuBERT, UniSpeech, and UniSpeech-SAT use weight-normalized
+positional convolution and support stable pre-norm. Data2Vec Audio uses its original
 grouped positional convolution stack with non-affine LayerNorm.
 WavLM keeps its shared signed relative-bias table and distinct query-dependent
 gates for each layer. Its graph caps quadratic score tensors at 64 Mi elements
 per batch; shorten the waveform or reduce the batch if a request exceeds it.
+SEW runs attention at its configured squeezed frame rate and restores the
+stem frame count with learned upsampling and a zero tail. Supply at least
+`geometry.minimum_samples(batch)` samples to fit a complete squeeze window.
+SEW-D uses the same stem-rate restoration with shared or separately stored
+disentangled relative projections, key-only visibility and independent feature
+and Transformer normalization epsilons. It supports the optional grouped
+odd-kernel first-layer convolution without moving the raw weighted tap, and
+requires relative attention without absolute input bias. Like WavLM, SEW-D caps each
+quadratic relative score tensor at 64 Mi elements per batch.
 
 `import_waveform_classification_checkpoint` returns sequence logits for
-Wav2Vec2, HuBERT, Data2Vec Audio, and WavLM, or frame logits for Wav2Vec2,
-Data2Vec Audio, and WavLM frame classification.
+Wav2Vec2, HuBERT, Data2Vec Audio, WavLM, UniSpeech, UniSpeech-SAT, SEW and SEW-D, or frame
+logits for Wav2Vec2, Data2Vec Audio, WavLM, and UniSpeech-SAT frame classification.
 It preserves the original softmax-weighted block inputs and outputs when
 `use_weighted_layer_sum` is enabled. Sequence pooling averages projected
 frames and excludes right padding when a waveform attention mask is supplied.
-Frame logits retain the full frame width, including padded queries.
+Weighted SEW and SEW-D classification uses the squeezed encoder taps before
+upsampling. Frame logits retain the full frame width, including padded queries. These
+routes do not import UniSpeech pretraining heads.
+
+`import_waveform_xvector_checkpoint` supports adapter-free Float32 Wav2Vec2,
+Data2Vec Audio, WavLM and UniSpeech-SAT XVector checkpoints. It returns raw
+`logits` and `embeddings`, both with the checkpoint's `xvector_output_dim`.
+TDNN uses the original dilated kernels; masked statistics use the source's
+kernel-count prefix and sample standard deviation. Supply at least
+`samples.total_samples` padded samples, and at least `samples.valid_samples`
+visible samples per row when using right padding. The training objective is
+not part of the graph.
+
+## Audio codecs
+
+`import_dac_decoder_checkpoint` imports the DAC waveform decoder from dense
+Float32 SafeTensors. `DacDecoderInput::Codes` selects a nonempty prefix of
+codebooks and accepts Int64 `audio_codes` `[batch, codebooks, frames]`.
+`DacDecoderInput::QuantizedRepresentation` instead takes Float32
+`quantized_representation` `[batch, hidden_size, frames]`. Both return
+Float32 `audio_values` `[batch, samples]`. Each transpose convolution
+preserves the source's odd-stride geometry: a stage with stride `s`
+produces `input_frames * s - (s % 2)` samples. The caller handles final waveform
+trimming.
+
+`import_dac_encoder_checkpoint` accepts mono Float32 `input_values`
+`[batch, 1, samples]`, at least the reported `minimum_samples`. Select a codebook
+prefix or leave it unspecified to use every codebook. It returns Int64
+`audio_codes` `[batch, codebooks, frames]`, Float32 `quantized_representation`
+`[batch, hidden_size, frames]`, and Float32 `projected_latents`
+`[batch, codebooks * codebook_dim, frames]`. A stage of stride `s` produces
+`floor((input_samples + (s % 2)) / s)` frames. The graph preserves the
+source's L2-normalized residual code search, but does not compute training loss.
+
+`import_encodec_encoder_checkpoint` exports one chunk of EnCodec encoding.
+Supply Float32 `input_values` as `[batch, channels, samples]`, with caller
+padding already zeroed. Select a supported bandwidth in kb/s or omit it
+for the checkpoint's default. The graph returns Int64 `audio_codes` as
+`[batch, codebooks, ceil(samples / hop_length)]` and the matching
+`audio_scale` for a normalized checkpoint. The importer reports the model's
+chunk length and stride when configured; it does not schedule chunks.
+
+`import_encodec_decoder_checkpoint` imports the EnCodec decoder from Float32
+SafeTensors, including causal weight-normalized and centered
+time-group-normalized checkpoints. Select a nonzero prefix of the
+checkpoint's codebooks and pass `audio_codes` as Int64 `[batch, codebooks,
+frames]`. The graph returns per-chunk Float32 `audio_values` with shape
+`[batch, channels, frames * hop_length]`, starting each invocation with
+fresh recurrent state. The caller handles chunk overlap-add and
+final trimming. For `normalize=true`, supply the encoder's corresponding
+Float32 `audio_scale` as `[batch, 1]`. Time-group normalization includes the
+uncropped transpose-convolution samples, matching the source stereo profile.
+
+## Vocoding
+
+`import_hifi_gan_checkpoint` imports Float32 SpeechT5 and FastSpeech2-Conformer
+HiFi-GAN generator weights from dense SafeTensors. It accepts current and
+original `hifigan` configs and can extract the vocoder from a paired
+`FastSpeech2ConformerWithHifiGan` checkpoint. Pass Float32
+`spectrogram` as `[batch, frames, mel_bins]` in the checkpoint's log-mel
+format. It returns `waveform` as `[batch, samples]`, with exact sample-count
+geometry and the sample rate when specified by the checkpoint or its family
+default. The text-to-mel model and PyTorch
+`.bin` loading are outside this route.
 
 ## Encoder-decoder generation
 

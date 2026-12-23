@@ -2,6 +2,8 @@
 //!
 //! The application owns the queue and the client's response lifetime. The
 //! engine owns binding, session dispatch and the commit boundary.
+pub mod operation;
+
 use crate::{
     Engine, GenerateRequest, GenerateResult, GenerateTokenCallback, GenerationControl,
     PipelineGenerateRequest, SessionId, TokenBatchSink, ToolCallPolicy,

@@ -5,12 +5,15 @@ mod alibi;
 mod bloom;
 mod clip;
 mod config;
+mod dac;
+mod encodec;
 mod encoder;
 mod falcon;
 mod family_registry;
 mod gpt;
 mod gpt_neo;
 mod gpt_neox;
+mod hifi_gan;
 mod mpt;
 mod openai_gpt;
 mod opt;
@@ -57,6 +60,14 @@ use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
 pub use absolute_seq2seq::{ImportedAbsoluteSeq2SeqCheckpoint, import_absolute_seq2seq_checkpoint};
 pub use clip::{ImportedClip, import_clip_checkpoint};
+pub use dac::{
+    DacDecoderInput, ImportedDacDecoder, ImportedDacEncoder, import_dac_decoder_checkpoint,
+    import_dac_encoder_checkpoint,
+};
+pub use encodec::{
+    EncodecChunking, ImportedEncodecDecoder, ImportedEncodecEncoder,
+    import_encodec_decoder_checkpoint, import_encodec_encoder_checkpoint,
+};
 pub use encoder::clip_text::{ImportedClipText, import_clip_text_checkpoint};
 pub use encoder::layoutlm::{ImportedLayoutLmCheckpoint, import_layoutlm_checkpoint};
 pub use encoder::siglip_text::{ImportedSiglipText, import_siglip_text_checkpoint};
@@ -68,6 +79,7 @@ pub use encoder::{
     import_replaced_token_detection_checkpoint, import_sequence_classification_checkpoint,
     import_token_classification_checkpoint,
 };
+pub use hifi_gan::{ImportedHifiGan, VocoderGeometry, import_hifi_gan_checkpoint};
 pub use resolver::{ArchitectureResolvers, CheckpointTensors};
 pub use siglip::{ImportedSiglip, SiglipVisionInput, import_siglip_checkpoint};
 pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint};
@@ -79,14 +91,17 @@ pub use vision::siglip2_vision::{
     import_siglip2_image_classification_checkpoint, import_siglip2_vision_checkpoint,
 };
 pub use vision::{
-    ImageFeatureLayout, ImportedImageClassifier, ImportedImageFeatures,
-    import_image_classification_checkpoint, import_image_feature_checkpoint,
+    ImageFeatureLayout, ImportedBeitMaskedImage, ImportedImageClassifier, ImportedImageFeatures,
+    import_beit_masked_image_checkpoint, import_image_classification_checkpoint,
+    import_image_feature_checkpoint,
 };
 pub use waveform::{
-    ImportedWaveformClassifier, ImportedWaveformCtc, ImportedWaveformFeatures, WaveformGeometry,
-    WaveformMask, import_data2vec_audio_checkpoint, import_hubert_checkpoint,
+    ImportedWaveformClassifier, ImportedWaveformCtc, ImportedWaveformFeatures,
+    ImportedWaveformXVector, WaveformGeometry, WaveformMask, XVectorSampleRequirements,
+    import_data2vec_audio_checkpoint, import_hubert_checkpoint, import_sew_checkpoint,
+    import_sew_d_checkpoint, import_unispeech_checkpoint, import_unispeech_sat_checkpoint,
     import_wav2vec2_checkpoint, import_waveform_classification_checkpoint,
-    import_waveform_ctc_checkpoint, import_wavlm_checkpoint,
+    import_waveform_ctc_checkpoint, import_waveform_xvector_checkpoint, import_wavlm_checkpoint,
 };
 pub use whisper::{
     ImportedWhisperCheckpoint, ImportedWhisperEncoder, import_whisper_checkpoint,

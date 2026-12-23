@@ -167,30 +167,16 @@ impl NonCausalEncoder {
                 }
             };
             let projected = self.make_linear(weights)?.forward(op, embeddings.clone())?;
-            let heads = op.reshape_to(
-                &projected,
-                &[rows, layer.heads as i64, layer.head_width as i64],
-            )?;
-            let heads = op.transpose(&heads, &[1, 2, 0])?;
-            let mut heads = op.onnx("Unsqueeze", &[(&heads).into(), Input::Ints(&[0])], &[])?;
+            let mut heads = position_heads(op, &projected, rows, layer.heads, layer.head_width)?;
             if query_scaled && !position_is_key {
                 heads = scaled(op, &heads, layer.attention_scale)?;
             }
-            let positional = op.onnx("MatMul", &[content.into(), (&heads).into()], &[])?;
-            let indices = op.onnx("Expand", &[indices.into(), (&target).into()], &[])?;
-            let selected = op.onnx(
-                "GatherElements",
-                &[(&positional).into(), (&indices).into()],
-                &[("axis", Attribute::Int(-1))],
-            )?;
-            let mut bias = if position_is_key {
-                selected
-            } else {
-                op.transpose(&selected, &[0, 1, 3, 2])?
-            };
+            let mut bias =
+                select_position_scores(op, content, &heads, indices, &target, position_is_key)?;
             if !query_scaled {
                 bias = scaled(op, &bias, layer.attention_scale)?;
             }
+
             scores = op.add(&scores, &bias)?;
         }
         if let Some(keys) = key_mask {
@@ -209,5 +195,39 @@ impl NonCausalEncoder {
             &[("axis", Attribute::Int(-1))],
         )?;
         op.onnx("MatMul", &[(&probabilities).into(), v.into()], &[])
+    }
+}
+
+pub(crate) fn position_heads(
+    op: &mut OpBuilder<'_>,
+    projected: &Value,
+    rows: i64,
+    heads: usize,
+    head_width: usize,
+) -> Result<Value> {
+    let heads = op.reshape_to(projected, &[rows, heads as i64, head_width as i64])?;
+    let heads = op.transpose(&heads, &[1, 2, 0])?;
+    op.onnx("Unsqueeze", &[(&heads).into(), Input::Ints(&[0])], &[])
+}
+
+pub(crate) fn select_position_scores(
+    op: &mut OpBuilder<'_>,
+    content: &Value,
+    position: &Value,
+    indices: &Value,
+    target: &Value,
+    position_is_key: bool,
+) -> Result<Value> {
+    let positional = op.matmul(content, position)?;
+    let indices = op.onnx("Expand", &[indices.into(), target.into()], &[])?;
+    let selected = op.onnx(
+        "GatherElements",
+        &[(&positional).into(), (&indices).into()],
+        &[("axis", Attribute::Int(-1))],
+    )?;
+    if position_is_key {
+        Ok(selected)
+    } else {
+        op.transpose(&selected, &[0, 1, 3, 2])
     }
 }
