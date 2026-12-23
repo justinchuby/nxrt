@@ -3539,6 +3539,151 @@ fn host_cover_search_prices_linked_cpu_completion_against_its_whole_offer() {
 }
 
 #[test]
+fn whole_host_search_skips_mixed_prefixes_before_spending_trials() {
+    let graph = build_chain(&["Relu", "Abs"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let nodes: Vec<_> = view.nodes().collect();
+    let tail = SourceRegionClaim::from_membership(&view, &nodes[1..], |node| node == nodes[1]);
+    let mut first = AcceleratorEp::new(vec!["Relu"]);
+    first.host_model_paths = Some(ModelPathLog::default());
+    let mut second = AcceleratorEp::new(vec!["Abs"]);
+    second.host_model_paths = Some(ModelPathLog::default());
+    second.host_offers = Some(vec![tail; 70]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let snapshot = HostRegionOffers::query(
+        &graph,
+        weights.clone(),
+        None,
+        vec![
+            EpCandidate::from_provider(EpId(0), Arc::new(first)),
+            EpCandidate::from_provider(EpId(1), Arc::new(second)),
+            EpCandidate::from_provider(EpId(2), linked_compile_only_cpu(&weights, limits)),
+        ],
+        &limits,
+    )
+    .unwrap();
+    let selected = snapshot
+        .search_with_policy(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            false,
+            |cover| {
+                assert_eq!(cover.partitions.len(), 1);
+                assert_eq!(cover.partitions[0].ep, EpId(2));
+                Ok(true)
+            },
+        )
+        .unwrap();
+    assert_eq!(selected.plan().partitions[0].ep, EpId(2));
+}
+
+#[test]
+fn session_builder_executes_a_compiled_host_cover_with_caller_policy_and_metadata() {
+    let graph = primitive_add_relu_graph();
+    let nodes = graph.topological_order().unwrap();
+    let weights = weights();
+    let mut add = AcceleratorEp::new(vec!["Add"]);
+    add.device = DeviceId::cpu();
+    add.host_model_paths = Some(ModelPathLog::default());
+    add.return_host_artifact = true;
+    let add = Arc::new(add);
+    let order = crate::ExecutionProviderOrder::new(add.clone())
+        .then(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()));
+    let prepared = crate::PreparedSessionModel {
+        graph,
+        weights,
+        model_dir: PathBuf::from("."),
+        model_path: None,
+        metadata: nxrt_loader::ModelMetadata {
+            producer_name: "compiled host builder fixture".into(),
+            ..Default::default()
+        },
+    };
+    let mut model = PlacementCostModel::new();
+    model.set_transfer_profile(
+        DeviceKey::cpu(),
+        DeviceKey::cpu(),
+        TransferProfile {
+            latency_base: Some(Duration::from_micros(5)),
+            pageable_bandwidth: Some(1.0e6),
+            ..Default::default()
+        },
+    );
+    let builder = || {
+        crate::InferenceSession::builder()
+            .prepared_model(prepared.clone())
+            .execution_providers(order.clone())
+            .compiled_host_placement(|_| Ok(true))
+            .placement_cost_model(model.clone())
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(0))
+                    .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(1)),
+            )
+    };
+    let Err(error) = builder().build() else {
+        panic!("modeled Host work must reject optional rewrites");
+    };
+    assert!(error.to_string().contains("optimization=none"), "{error}");
+    assert!(
+        add.host_model_paths
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+
+    if crate::session_build::hetero_placement_env_enabled(true) {
+        let Err(error) = builder()
+            .compiled_host_placement(|cover| {
+                assert_eq!(cover.partitions.len(), 2);
+                Ok(false)
+            })
+            .option("optimization", "none")
+            .build()
+        else {
+            panic!("a resource decline must prevent compilation");
+        };
+        assert!(error.to_string().contains("resource-admitted"), "{error}");
+        assert!(add.compiled_host_claims.lock().unwrap().is_empty());
+    }
+
+    let result = builder().option("optimization", "none").build();
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        let Err(error) = result else {
+            panic!("disabled mixed placement must not split");
+        };
+        assert!(error.to_string().contains("NXRT_HETERO=0"), "{error}");
+        assert!(add.compiled_host_claims.lock().unwrap().is_empty());
+        return;
+    }
+    let mut session = result.unwrap();
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(plan.node_placement[&nodes[0]], EpId(0));
+    assert_eq!(plan.node_placement[&nodes[1]], EpId(1));
+    assert!(session.placement_plan().is_none());
+    assert_eq!(
+        session.model_metadata().producer_name,
+        "compiled host builder fixture"
+    );
+    let cost = session.lowered_cover_cost().unwrap();
+    assert_eq!(cost.regions.len(), 2);
+    assert_eq!(
+        cost.transfers,
+        [Some(PlacementCost::estimate(Duration::from_micros(21), 16))]
+    );
+    let x = Tensor::from_f32(&[4], &[2., 2., -15., 25.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [3., 0., 0., 5.]
+    );
+    assert_eq!(add.compiled_host_claims.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn host_cover_discovery_honors_hard_controls_when_retaining_hints() {
     use nxrt_cost_model::{ExecutionPhase, PhaseKind};
 

@@ -134,6 +134,17 @@ compiles; the first selected provider in candidate order owns session-level
 Host allocations, including byte-backed forwarded and repeated outputs.
 This explicit search does not change ordinary session placement.
 
+`SessionBuilder::compiled_host_placement(admit_resources)` opts into this search for a
+normally loaded model. Configure an explicit Host compiler order and set
+`optimization=none` so ranking reflects the required rewrites that compile.
+The builder uses `placement_control` and `placement_cost_model`, retains the
+model's metadata, and exposes the result through `heterogeneous_plan()` and
+`lowered_cover_cost()` rather than the legacy `placement_plan()`. It checks
+prepared resource domains before discovery and calls `admit_resources` before
+pricing each eligible cover. It honors `NXRT_HETERO=0` without spending search
+trials on mixed covers and never retries a failed accepted compile on another
+cover.
+
 The highest-priority provider that supports a node owns it. Unsupported-by-all
 errors report the node/domain/opset, provider order, and each provider's decline
 reason. Quantized GEMM prefill is no longer a forced CPU case: implemented CUDA
