@@ -313,8 +313,8 @@ mod tests {
         ];
         for (axis, base, first_shape, first_strides, second_shape) in cases {
             let ax = axis as usize;
-            let second: Vec<i32> = (1000..1000 + second_shape.iter().product::<usize>() as i32)
-                .collect();
+            let second: Vec<i32> =
+                (1000..1000 + second_shape.iter().product::<usize>() as i32).collect();
             let second_strides = compute_contiguous_strides(&second_shape).unwrap();
             let mut out_shape = first_shape;
             out_shape[ax] += second_shape[ax];
@@ -364,7 +364,10 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(got, expected, "axis {axis} {first_shape:?} {first_strides:?}");
+            assert_eq!(
+                got, expected,
+                "axis {axis} {first_shape:?} {first_strides:?}"
+            );
         }
     }
 
