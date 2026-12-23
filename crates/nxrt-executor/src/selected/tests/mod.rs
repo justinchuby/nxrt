@@ -5358,12 +5358,23 @@ fn shared_symbolic_kv_dim_downgrades_physical_capacity_when_any_peer_exposes_log
     assert!(!full_v_binding.exposes_logical_input_shape());
     let mut mixed_bindings = [full_k_binding, full_v_binding];
     let external = exec_mixed_mode
-        .prepare_external_bindings_mode(&mut mixed_bindings, false)
+        .prepare_external_bindings(&mut mixed_bindings)
         .unwrap();
     let bound = exec_mixed_mode
         .bind_symbols::<&Tensor>(&[], &external)
         .unwrap();
     assert_eq!(bound.get(&SymbolId(11)), Some(&3));
+    exec_mixed_mode.scratch_external_bindings = external.into_scratch();
+    let ((), allocations) = count_host_allocations(|| {
+        for _ in 0..8 {
+            let external = exec_mixed_mode
+                .prepare_external_bindings(&mut mixed_bindings)
+                .unwrap();
+            assert_eq!(external.inputs[&full_v].shape, [1, 1, 3, 4]);
+            exec_mixed_mode.scratch_external_bindings = external.into_scratch();
+        }
+    });
+    assert_eq!(allocations, 0);
 }
 
 #[test]

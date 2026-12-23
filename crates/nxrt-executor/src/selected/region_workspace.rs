@@ -34,10 +34,18 @@ impl Executor {
         bindings: &mut [DeviceIoBinding],
     ) -> Result<WorkspacePreparationReport> {
         self.resolve_awaiting_validation()?;
-        let external = self.prepare_external_bindings_mode(bindings, true)?;
-        let request = self.workspace_reservation(inputs, &external)?;
-        self.reserve_prepared_workspaces(request.bounds.persistent(), request.bounds.step())?;
-        self.finish_workspace_reservation(&external, request.update)
+        let external = self.refill_external_bindings(bindings, &mut [], true)?;
+        let result = self
+            .workspace_reservation(inputs, &external)
+            .and_then(|request| {
+                self.reserve_prepared_workspaces(
+                    request.bounds.persistent(),
+                    request.bounds.step(),
+                )?;
+                self.finish_workspace_reservation(&external, request.update)
+            });
+        self.scratch_external_bindings = external.into_scratch();
+        result
     }
 
     fn workspace_reservation(
