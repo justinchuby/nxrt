@@ -181,6 +181,8 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     squeezebert::REGISTRATION,
     swin::REGISTRATION,
     FamilyRegistration::new("t5").with_encoder_decoder(t5::prepare),
+    waveform::UNISPEECH,
+    waveform::UNISPEECH_SAT,
     FamilyRegistration::new("vit").with_vision(vit::prepare),
     FamilyRegistration::new("vit_msn").with_vision(vit::prepare_msn),
     waveform::WAV2VEC2,

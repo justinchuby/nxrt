@@ -24,17 +24,23 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 pub use nxrt_mobius::models::waveform_transformer_encoder::WaveformGeometry;
 
 pub(crate) const WAV2VEC2: crate::family_registry::FamilyRegistration =
-    crate::family_registry::FamilyRegistration::new("wav2vec2")
+    crate::family_registry::FamilyRegistration::new(WAV2VEC2_PROFILE.key)
         .with_explicit_component("import_wav2vec2_checkpoint");
 pub(crate) const HUBERT: crate::family_registry::FamilyRegistration =
-    crate::family_registry::FamilyRegistration::new("hubert")
+    crate::family_registry::FamilyRegistration::new(HUBERT_PROFILE.key)
         .with_explicit_component("import_hubert_checkpoint");
 pub(crate) const DATA2VEC_AUDIO: crate::family_registry::FamilyRegistration =
-    crate::family_registry::FamilyRegistration::new("data2vec-audio")
+    crate::family_registry::FamilyRegistration::new(DATA2VEC_AUDIO_PROFILE.key)
         .with_explicit_component("import_data2vec_audio_checkpoint");
 pub(crate) const WAVLM: crate::family_registry::FamilyRegistration =
-    crate::family_registry::FamilyRegistration::new("wavlm")
+    crate::family_registry::FamilyRegistration::new(WAVLM_PROFILE.key)
         .with_explicit_component("import_wavlm_checkpoint");
+pub(crate) const UNISPEECH: crate::family_registry::FamilyRegistration =
+    crate::family_registry::FamilyRegistration::new(UNISPEECH_PROFILE.key)
+        .with_explicit_component("import_unispeech_checkpoint");
+pub(crate) const UNISPEECH_SAT: crate::family_registry::FamilyRegistration =
+    crate::family_registry::FamilyRegistration::new(UNISPEECH_SAT_PROFILE.key)
+        .with_explicit_component("import_unispeech_sat_checkpoint");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaveformMask {
@@ -51,7 +57,8 @@ pub enum WaveformMask {
 /// `geometry.minimum_samples(batch)`. Mask mode selects the graph input schema.
 ///
 /// Output `last_hidden_state` is Float32 `[batch, frames, hidden_size]`.
-/// Wav2Vec2, Data2Vec Audio, and WavLM also return normalized `extract_features` before projection.
+/// All supported feature profiles except HuBERT also return normalized
+/// `extract_features` before projection.
 /// Outputs have `geometry.frames(samples)` frames, including padded queries.
 pub struct ImportedWaveformFeatures {
     pub graph: Graph,
@@ -87,7 +94,7 @@ pub fn import_wav2vec2_checkpoint(
     options: ImportOptions,
     mask: WaveformMask,
 ) -> Result<ImportedWaveformFeatures> {
-    import_features(directory, admission, options, mask, Family::Wav2Vec2)
+    import_features(directory, admission, options, mask, &WAV2VEC2_PROFILE)
 }
 
 /// Import the original local SafeTensors for an eval-mode `HubertModel`.
@@ -98,7 +105,7 @@ pub fn import_hubert_checkpoint(
     options: ImportOptions,
     mask: WaveformMask,
 ) -> Result<ImportedWaveformFeatures> {
-    import_features(directory, admission, options, mask, Family::Hubert)
+    import_features(directory, admission, options, mask, &HUBERT_PROFILE)
 }
 
 /// Import the original local SafeTensors for an eval-mode `Data2VecAudioModel`.
@@ -108,7 +115,7 @@ pub fn import_data2vec_audio_checkpoint(
     options: ImportOptions,
     mask: WaveformMask,
 ) -> Result<ImportedWaveformFeatures> {
-    import_features(directory, admission, options, mask, Family::Data2VecAudio)
+    import_features(directory, admission, options, mask, &DATA2VEC_AUDIO_PROFILE)
 }
 
 /// Import the original local SafeTensors for an eval-mode `WavLMModel`.
@@ -118,7 +125,27 @@ pub fn import_wavlm_checkpoint(
     options: ImportOptions,
     mask: WaveformMask,
 ) -> Result<ImportedWaveformFeatures> {
-    import_features(directory, admission, options, mask, Family::WavLm)
+    import_features(directory, admission, options, mask, &WAVLM_PROFILE)
+}
+
+/// Import the original local SafeTensors for an adapter-free eval-mode `UniSpeechModel`.
+pub fn import_unispeech_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    mask: WaveformMask,
+) -> Result<ImportedWaveformFeatures> {
+    import_features(directory, admission, options, mask, &UNISPEECH_PROFILE)
+}
+
+/// Import original local SafeTensors for an adapter-free eval-mode `UniSpeechSatModel`.
+pub fn import_unispeech_sat_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    mask: WaveformMask,
+) -> Result<ImportedWaveformFeatures> {
+    import_features(directory, admission, options, mask, &UNISPEECH_SAT_PROFILE)
 }
 
 /// Import raw Float32 frame `logits` for adapter-free waveform CTC models.
@@ -217,7 +244,7 @@ fn import_features(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
     mask: WaveformMask,
-    family: Family,
+    family: &'static Family,
 ) -> Result<ImportedWaveformFeatures> {
     let (definition, source) =
         open_waveform(directory, &admission, options, Task::Features(family))?;
@@ -227,7 +254,7 @@ fn import_features(
             mask,
             FrameOutput::Features {
                 hidden: "last_hidden_state",
-                extracted: (family != Family::Hubert).then_some("extract_features"),
+                extracted: family.extracted.then_some("extract_features"),
             },
         ),
     )?;
@@ -273,43 +300,122 @@ fn open_waveform(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Family {
-    Wav2Vec2,
-    Hubert,
-    Data2VecAudio,
-    WavLm,
+enum PositionProfile {
+    WeightNormalized,
+    LayerNormalizedStack,
+    GatedRelative,
+}
+
+struct Family {
+    key: &'static str,
+    prefix: &'static str,
+    features: &'static str,
+    ctc: &'static str,
+    sequence: &'static str,
+    frame: Option<&'static str>,
+    position: PositionProfile,
+    extracted: bool,
+    optional_feature_norm: bool,
+    always_spec_embedding: bool,
 }
 
 impl Family {
-    fn for_type(model_type: &str) -> Result<Self> {
-        match model_type {
-            "wav2vec2" => Ok(Self::Wav2Vec2),
-            "hubert" => Ok(Self::Hubert),
-            "data2vec-audio" => Ok(Self::Data2VecAudio),
-            "wavlm" => Ok(Self::WavLm),
-            _ => anyhow::bail!(
-                "waveform model_type {model_type:?} is unsupported; supply Wav2Vec2, HuBERT, Data2Vec Audio, or WavLM"
-            ),
+    const fn standard(
+        key: &'static str,
+        prefix: &'static str,
+        features: &'static str,
+        ctc: &'static str,
+        sequence: &'static str,
+        frame: Option<&'static str>,
+    ) -> Self {
+        Self {
+            key,
+            prefix,
+            features,
+            ctc,
+            sequence,
+            frame,
+            position: PositionProfile::WeightNormalized,
+            extracted: true,
+            optional_feature_norm: false,
+            always_spec_embedding: false,
         }
     }
 
-    fn architecture(self, ctc: bool) -> &'static str {
-        match (self, ctc) {
-            (Self::Wav2Vec2, false) => "Wav2Vec2Model",
-            (Self::Wav2Vec2, true) => "Wav2Vec2ForCTC",
-            (Self::Hubert, false) => "HubertModel",
-            (Self::Hubert, true) => "HubertForCTC",
-            (Self::Data2VecAudio, false) => "Data2VecAudioModel",
-            (Self::Data2VecAudio, true) => "Data2VecAudioForCTC",
-            (Self::WavLm, false) => "WavLMModel",
-            (Self::WavLm, true) => "WavLMForCTC",
-        }
+    fn for_type(model_type: &str) -> Result<&'static Self> {
+        [&WAV2VEC2_PROFILE, &HUBERT_PROFILE, &DATA2VEC_AUDIO_PROFILE, &WAVLM_PROFILE,
+            &UNISPEECH_PROFILE, &UNISPEECH_SAT_PROFILE]
+            .into_iter().find(|f| f.key == model_type).with_context(|| {
+                format!("waveform model_type {model_type:?} is unsupported; supply a documented waveform checkpoint")
+            })
     }
 }
 
+static WAV2VEC2_PROFILE: Family = Family::standard(
+    "wav2vec2",
+    "wav2vec2.",
+    "Wav2Vec2Model",
+    "Wav2Vec2ForCTC",
+    "Wav2Vec2ForSequenceClassification",
+    Some("Wav2Vec2ForAudioFrameClassification"),
+);
+static HUBERT_PROFILE: Family = Family {
+    extracted: false,
+    optional_feature_norm: true,
+    ..Family::standard(
+        "hubert",
+        "hubert.",
+        "HubertModel",
+        "HubertForCTC",
+        "HubertForSequenceClassification",
+        None,
+    )
+};
+static DATA2VEC_AUDIO_PROFILE: Family = Family {
+    position: PositionProfile::LayerNormalizedStack,
+    ..Family::standard(
+        "data2vec-audio",
+        "data2vec_audio.",
+        "Data2VecAudioModel",
+        "Data2VecAudioForCTC",
+        "Data2VecAudioForSequenceClassification",
+        Some("Data2VecAudioForAudioFrameClassification"),
+    )
+};
+static WAVLM_PROFILE: Family = Family {
+    position: PositionProfile::GatedRelative,
+    ..Family::standard(
+        "wavlm",
+        "wavlm.",
+        "WavLMModel",
+        "WavLMForCTC",
+        "WavLMForSequenceClassification",
+        Some("WavLMForAudioFrameClassification"),
+    )
+};
+static UNISPEECH_PROFILE: Family = Family::standard(
+    "unispeech",
+    "unispeech.",
+    "UniSpeechModel",
+    "UniSpeechForCTC",
+    "UniSpeechForSequenceClassification",
+    None,
+);
+static UNISPEECH_SAT_PROFILE: Family = Family {
+    always_spec_embedding: true,
+    ..Family::standard(
+        "unispeech-sat",
+        "unispeech_sat.",
+        "UniSpeechSatModel",
+        "UniSpeechSatForCTC",
+        "UniSpeechSatForSequenceClassification",
+        Some("UniSpeechSatForAudioFrameClassification"),
+    )
+};
+
 #[derive(Clone, Copy)]
 enum Task {
-    Features(Family),
+    Features(&'static Family),
     Ctc,
     Classification,
 }
@@ -432,6 +538,8 @@ struct Config {
     _no_mask_time_overlap: Option<IgnoredAny>,
     #[serde(rename = "num_ctc_classes")]
     _legacy_num_ctc_classes: Option<IgnoredAny>,
+    #[serde(rename = "num_clusters")]
+    _num_clusters: Option<IgnoredAny>,
     #[serde(rename = "replace_prob")]
     _replace_prob: Option<IgnoredAny>,
     #[serde(rename = "num_codevectors_per_group")]
@@ -517,41 +625,27 @@ fn prepare(
     let family = Family::for_type(&c.model_type)?;
     let ctc = matches!(task, Task::Ctc);
     let (class, pooled_classification) = if matches!(task, Task::Classification) {
-        match (family, c.architectures.as_slice()) {
-            (Family::Wav2Vec2, [name]) if name == "Wav2Vec2ForSequenceClassification" => {
-                ("Wav2Vec2ForSequenceClassification", Some(true))
-            }
-            (Family::Hubert, [name]) if name == "HubertForSequenceClassification" => {
-                ("HubertForSequenceClassification", Some(true))
-            }
-            (Family::Wav2Vec2, [name]) if name == "Wav2Vec2ForAudioFrameClassification" => {
-                ("Wav2Vec2ForAudioFrameClassification", Some(false))
-            }
-            (Family::Data2VecAudio, [name]) if name == "Data2VecAudioForSequenceClassification" => {
-                ("Data2VecAudioForSequenceClassification", Some(true))
-            }
-            (Family::Data2VecAudio, [name])
-                if name == "Data2VecAudioForAudioFrameClassification" =>
-            {
-                ("Data2VecAudioForAudioFrameClassification", Some(false))
-            }
-            (Family::WavLm, [name]) if name == "WavLMForSequenceClassification" => {
-                ("WavLMForSequenceClassification", Some(true))
-            }
-            (Family::WavLm, [name]) if name == "WavLMForAudioFrameClassification" => {
-                ("WavLMForAudioFrameClassification", Some(false))
-            }
-            _ => anyhow::bail!(
-                "waveform classification cannot use architectures={:?} for model_type={:?}; supply an original Wav2Vec2, HuBERT, Data2Vec Audio, or WavLM sequence classifier, or a supported frame classifier",
+        if c.architectures.as_slice() == [family.sequence] {
+            (family.sequence, Some(true))
+        } else if let Some(frame) = family
+            .frame
+            .filter(|&class| c.architectures.as_slice() == [class])
+        {
+            (frame, Some(false))
+        } else {
+            anyhow::bail!(
+                "waveform classification cannot use architectures={:?} for model_type={:?}; supply the original sequence architecture {:?} or supported frame architecture {:?}",
                 c.architectures,
-                c.model_type
-            ),
+                c.model_type,
+                family.sequence,
+                family.frame
+            );
         }
     } else {
-        (family.architecture(ctc), None)
+        (if ctc { family.ctc } else { family.features }, None)
     };
     ensure!(
-        !matches!(task, Task::Features(expected) if family != expected)
+        !matches!(task, Task::Features(expected) if family.key != expected.key)
             && c.architectures.as_slice() == [class],
         "waveform route requires architectures=[{class}] in its matching family; got {:?} {:?}. Use the matching feature or CTC importer",
         c.model_type,
@@ -587,7 +681,7 @@ fn prepare(
         c.feat_extract_activation.as_deref(),
     )?;
     let ffn_activation = activation(class, "hidden_act", c.hidden_act.as_deref())?;
-    let stacked_positions = family == Family::Data2VecAudio;
+    let stacked_positions = family.position == PositionProfile::LayerNormalizedStack;
     let default_stem = if stacked_positions { "layer" } else { "group" };
     let all_layer_norm = match c.feat_extract_norm.as_deref().unwrap_or(default_stem) {
         "group" => false,
@@ -625,7 +719,7 @@ fn prepare(
     };
     let pos_groups = c.num_conv_pos_embedding_groups.unwrap_or(16);
     let positive_i64 = |n: usize| n > 0 && i64::try_from(n).is_ok();
-    let relative_geometry = if family == Family::WavLm {
+    let relative_geometry = if family.position == PositionProfile::GatedRelative {
         let buckets = c.num_buckets.unwrap_or(320);
         let distance = c.max_bucket_distance.unwrap_or(800);
         ensure!(
@@ -672,7 +766,7 @@ fn prepare(
         })
         .transpose()?;
     ensure!(
-        family == Family::Hubert || c.feat_proj_layer_norm != Some(false),
+        family.optional_feature_norm || c.feat_proj_layer_norm != Some(false),
         "{class} requires the original feature projection LayerNorm; feat_proj_layer_norm=false is unsupported"
     );
     ensure!(
@@ -711,12 +805,10 @@ fn prepare(
         (0. ..=1.).contains(&mask_time) && (0. ..=1.).contains(&mask_feature),
         "{class} mask_time_prob={mask_time}, mask_feature_prob={mask_feature} must be valid probabilities"
     );
-    let prefix = match (family, task) {
-        (_, Task::Features(_)) => "",
-        (Family::Wav2Vec2, _) => "wav2vec2.",
-        (Family::Hubert, _) => "hubert.",
-        (Family::Data2VecAudio, _) => "data2vec_audio.",
-        (Family::WavLm, _) => "wavlm.",
+    let prefix = if matches!(task, Task::Features(_)) {
+        ""
+    } else {
+        family.prefix
     };
     let feature_layer_norm = c.feat_proj_layer_norm.unwrap_or(true);
     let pre_norm = c.do_stable_layer_norm.unwrap_or(false);
@@ -881,9 +973,8 @@ fn prepare(
                 })
             })
             .transpose()?;
-        // The base source creates this parameter when either probability is
-        // positive. Eval without explicitly supplied mask_time_indices never reads it.
-        if mask_time > 0. || mask_feature > 0. {
+        // Eval without explicit mask_time_indices never reads this parameter.
+        if family.always_spec_embedding || mask_time > 0. || mask_feature > 0. {
             let key = format!("{prefix}masked_spec_embed");
             roles.take(&key, &[hidden])?;
             roles.bindings.remove(&key);
