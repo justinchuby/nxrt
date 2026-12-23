@@ -790,71 +790,6 @@ impl Executor {
         }
     }
 
-    /// Resolve concrete metadata and reserve kernel workspace without executing
-    /// any graph node.
-    pub fn prepare_with_device_bindings(
-        &mut self,
-        inputs: &[(&str, &Tensor)],
-        bindings: &mut [DeviceIoBinding],
-    ) -> Result<WorkspacePreparationReport> {
-        self.resolve_awaiting_validation()?;
-        let external = self.prepare_external_bindings_mode(bindings, true)?;
-        let symbols = self.bind_symbols(inputs, &external)?;
-        let request = self.workspace_reservation(&symbols, &external)?;
-        self.reserve_prepared_workspaces(request.bounds.persistent(), request.bounds.step())?;
-        self.finish_workspace_reservation(&external, request)
-    }
-
-    pub(super) fn workspace_reservation(
-        &mut self,
-        symbols: &HashMap<SymbolId, usize>,
-        external: &ExternalBindings<'_>,
-    ) -> Result<WorkspaceReservation> {
-        let workspace_context = self.ep.workspace_preparation_context().read();
-        let candidate = self.workspace_collection_candidate(
-            symbols,
-            external,
-            workspace_context,
-            WorkspaceCollectionPolicy::ReservationBounds,
-        )?;
-        let (persistent, step) = candidate
-            .as_ref()
-            .map(WorkspaceCollectionCandidate::bounds)
-            .unwrap_or_else(|| {
-                let collected = &self
-                    .workspace_collection_memo
-                    .as_ref()
-                    .expect("memo hit has a collected plan")
-                    .collected;
-                (collected.persistent, collected.step)
-            });
-        Ok(WorkspaceReservation {
-            bounds: WorkspaceBounds::from_requirements([persistent, step]),
-            context: workspace_context,
-            candidate,
-        })
-    }
-
-    // Metadata hits never prove physical ownership. Publish only after
-    // admission of the physical lane, including on a metadata hit.
-    pub(super) fn finish_workspace_reservation(
-        &mut self,
-        external: &ExternalBindings<'_>,
-        request: WorkspaceReservation,
-    ) -> Result<WorkspacePreparationReport> {
-        self.persistent_workspace_upgrades.reset();
-        self.step_workspace_upgrades.reset();
-        if let Some(candidate) = request.candidate {
-            self.publish_workspace_candidate(external, request.context, candidate)?;
-        }
-        Ok(self
-            .workspace_collection_memo
-            .as_ref()
-            .expect("successful collection was published")
-            .collected
-            .report())
-    }
-
     /// Publish metadata only: Run does not promise or reserve physical capacity.
     /// Actual Host admission still establishes minimum workspace before weights
     /// and negotiates optional capacity afterward. Do not reset refusal history.
@@ -996,8 +931,13 @@ impl Executor {
         self.overridable_inputs.is_empty()
             && self.workspace_collection_memo.as_ref().is_some_and(|memo| {
                 memo.context == context
-                    && memo.collected.policy == policy
-                    && memo.output_bindings.matches(external)
+                    // The queries differ only when resolving unknown axes or
+                    // estimating child kernels. A static leaf can reuse either
+                    // collection, including its deferred sites. Reservation still
+                    // admits physical backing independently on every prepare.
+                    && (memo.collected.policy == policy
+                        || (!self.has_symbols && self.graph.subgraphs().is_empty()))
+                    && memo.output_bindings.matches(&self.graph, external)
                     && memo.growing_symbols == self.capture_growing_symbols
                     && memo.artifacts == self.provider_artifacts.scope()
                     && memo.collected.validity.is_current()
@@ -1037,7 +977,7 @@ impl Executor {
     ) {
         self.workspace_collection_memo = Some(Arc::new(WorkspaceCollectionMemo {
             context,
-            output_bindings: WorkspaceOutputBindings::from_external(external),
+            output_bindings: WorkspaceOutputBindings::from_external(&self.graph, external),
             growing_symbols: self.capture_growing_symbols.clone(),
             artifacts: self.provider_artifacts.scope(),
             collected,
@@ -1065,7 +1005,7 @@ impl Executor {
                 })?;
                 if !Arc::ptr_eq(current, &patch.base)
                     || current.context != context
-                    || !current.output_bindings.matches(external)
+                    || !current.output_bindings.matches(&self.graph, external)
                     || current.artifacts != self.provider_artifacts.scope()
                     || current.growing_symbols != self.capture_growing_symbols
                     || !self.overridable_inputs.is_empty()
@@ -2891,6 +2831,67 @@ mod output_workspace_metadata_tests {
     use nxrt_ir::static_shape;
 
     #[test]
+    fn workspace_key_omits_only_declared_dense_output_views() {
+        let mut graph = Graph::new();
+        let fixed = graph.create_value(DataType::Float32, static_shape([3]));
+        let symbol = graph.create_symbol(None);
+        let dynamic = graph.create_value(DataType::Float32, vec![Dim::Symbolic(symbol)]);
+        let mut external = ExternalBindings::default();
+        let exact = || ExternalValue {
+            backing_source: None,
+            dtype: DataType::Float32,
+            shape: vec![3],
+            accepts_subshape: false,
+            strides: None,
+            fixed_stride_shape: None,
+            ptr: 0x1000,
+            len: 12,
+            alignment: 8,
+            device: nxrt_ir::DeviceId::cpu(),
+        };
+        let declared = WorkspaceOutputBindings::default();
+        external.outputs.insert(fixed, exact());
+        assert!(declared.matches(&graph, &external));
+        let key = WorkspaceOutputBindings::from_external(&graph, &external);
+        assert!(key.matches(&graph, &ExternalBindings::default()));
+        for bound in [
+            ExternalValue {
+                accepts_subshape: true,
+                ..exact()
+            },
+            ExternalValue {
+                strides: Some(vec![1]),
+                ..exact()
+            },
+            ExternalValue {
+                fixed_stride_shape: Some(vec![3]),
+                ..exact()
+            },
+            ExternalValue {
+                shape: vec![1, 3],
+                ..exact()
+            },
+            ExternalValue {
+                dtype: DataType::Int32,
+                ..exact()
+            },
+        ] {
+            external.outputs.insert(fixed, bound);
+            assert!(!key.matches(&graph, &external));
+        }
+        external.outputs.insert(fixed, exact());
+        external.outputs.insert(dynamic, exact());
+        assert!(!key.matches(&graph, &external));
+        let mixed = WorkspaceOutputBindings::from_external(&graph, &external);
+        external.outputs.remove(&fixed);
+        assert!(mixed.matches(&graph, &external));
+        external.outputs.get_mut(&dynamic).unwrap().shape[0] = 2;
+        assert!(!mixed.matches(&graph, &external));
+        external.outputs.clear();
+        assert!(!mixed.matches(&graph, &external));
+    }
+
+    #[test]
     fn unknown_rank_exact_binding_and_logical_prefix_are_distinct() {
         let mut graph = Graph::new();
         let scalar = graph.create_value(DataType::Float32, static_shape([]));
@@ -2925,6 +2926,7 @@ mod output_workspace_metadata_tests {
                 device: nxrt_ir::DeviceId::cpu(),
             },
         );
+        assert!(!WorkspaceOutputBindings::default().matches(&graph, &external));
         assert_eq!(
             workspace_output_metadata(&graph, &node, &HashMap::new(), Some(&external))[2],
             OutputMetadata::tensor(DataType::Float32, &[3])
