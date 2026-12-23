@@ -305,12 +305,13 @@ model's original attention, convolution, and pooling behavior. Supply the
 checkpoint's expected RGB geometry: profiles that need a fixed grid reject
 unsupported resolutions rather than resizing or changing attention.
 
-`PvtV2ForImageClassification` supports original Float32 strided-reduction
-checkpoints with an affine classification head, optional QKV bias, and the
-configured LayerNorm epsilon.
+`PvtV2ForImageClassification` supports original Float32 checkpoints with
+an affine classification head, optional QKV bias, and the configured LayerNorm
+epsilon. `linear_attention=true` uses the source's 7x7 adaptive averaging
+windows, pointwise reduction, and additional GELU and ReLU activations.
 Use Float32 `[1, channels, height, width]` `pixel_values`; each stage's patch
-grid must fit its spatial-reduction kernel. Adaptive-pooling
-`linear_attention=true` checkpoints and backbone features are not included.
+grid must fit its spatial-reduction kernel when using strided reduction.
+Backbone features are not included in this route.
 
 `Data2VecVisionForImageClassification` uses its original `data2vec_vision`
 SafeTensors namespace and Float32 `pixel_values` `[1, 3, size, size]`. It preserves
