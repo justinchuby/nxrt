@@ -1705,12 +1705,37 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
     let stream = first.open_device_stream()?;
     let run = |invocation: &PreparedDeviceInvocation, inputs: &[&PluginDeviceTensor]| {
         let mut output = vec![stream.allocate(8)?];
-        let mut scratch = vec![stream.allocate(256)?, stream.allocate(256)?];
-        let mut outputs = invocation
-            .prepare_bound_dispatch(&stream, inputs, &mut output, &mut scratch, None)?
-            .enqueue()?
-            .finish()?;
-        Ok::<_, nxrt_ep_api::EpError>(outputs.pop().expect("one completed output"))
+        let mut warmed = invocation
+            .prepare_bound_warmup(&stream, inputs, &mut output, 64 << 10, None)?
+            .run()?;
+        assert!(
+            !warmed.scratch.is_empty(),
+            "the routed intermediates need Device workspace"
+        );
+        let cold = stream.readback(&warmed.outputs[0])?;
+        let sizes: Vec<_> = warmed.scratch.iter().map(|loan| loan.byte_len()).collect();
+        for _ in 0..2 {
+            warmed = invocation
+                .prepare_bound_dispatch(
+                    &stream,
+                    inputs,
+                    &mut vec![stream.allocate(8)?],
+                    &mut warmed.scratch,
+                    None,
+                )?
+                .enqueue()?
+                .finish_with_scratch()?;
+            assert_eq!(
+                warmed
+                    .scratch
+                    .iter()
+                    .map(|loan| loan.byte_len())
+                    .collect::<Vec<_>>(),
+                sizes
+            );
+        }
+        assert_eq!(stream.readback(&warmed.outputs[0])?, cold);
+        Ok::<_, nxrt_ep_api::EpError>(warmed.outputs.pop().expect("one completed output"))
     };
     let before = first.upload_input(
         0,
