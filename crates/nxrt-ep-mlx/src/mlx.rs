@@ -109,11 +109,9 @@ impl Array {
         arr
     }
 
-    /// Wrap an externally-owned buffer WITHOUT copying (zero-copy). MLX takes the raw pointer and,
-    /// on Apple unified memory, hands it straight to Metal via `newBufferWithBytesNoCopy` — no host
-    /// memcpy. If the pointer is not page-aligned (so Metal refuses the no-copy buffer) MLX silently
-    /// falls back to allocate+copy, so correctness is preserved unconditionally; only the perf win is
-    /// conditional on alignment.
+    /// Ask MLX to wrap external Host storage. Metal can import compatible
+    /// ranges directly. MLX may copy if the import fails, so callers that
+    /// need write-through must compare the resulting data pointer.
     ///
     /// SAFETY / LIFETIME: `data` is owned by the caller. The registered deallocator is a NO-OP, so
     /// MLX never frees `data`. Runtime input wrappers must be dropped after the synchronous eval;
@@ -138,14 +136,7 @@ impl Array {
                 )
             },
         };
-        // Memory view: the boundary zero-copy managed-wrap. A 16 KB page-aligned buffer takes MLX's
-        // true `newBufferWithBytesNoCopy` no-copy path; an unaligned one silently falls back to an
-        // internal allocate+copy — record which, plus the bytes borrowed. Gated (one atomic load off).
-        let tr = crate::trace::tracer();
-        if tr.active() {
-            let aligned = (data as usize).is_multiple_of(16384);
-            tr.record_managed_wrap((arr.size() * arr.itemsize()) as u64, aligned);
-        }
+        arr.trace_managed_wrap(data.cast());
         arr
     }
 
@@ -187,14 +178,20 @@ impl Array {
                 Some(release_storage),
             )
         });
+        array.trace_managed_wrap(data);
+        array
+    }
+
+    // Only inspect eagerly constructed Host wraps, never a lazy result.
+    fn trace_managed_wrap(&self, source: *const u8) {
         let tr = crate::trace::tracer();
         if tr.active() {
             tr.record_managed_wrap(
-                (array.size() * array.itemsize()) as u64,
-                (data as usize).is_multiple_of(16384),
+                (self.size() * self.itemsize()) as u64,
+                source,
+                self.data_bytes(),
             );
         }
-        array
     }
 
     /// Lazy `reshape(view(window[delta..delta + len], dtype), shape)`; `None` if the logical

@@ -284,8 +284,8 @@ impl Entry {
 #[derive(Default)]
 pub(crate) struct InputWraps {
     entries: HashMap<usize, Entry>,
-    /// Repetition controls admission timing only, never ownership identity.
-    /// Interleaved callers avoid rebuilding whole native wraps every invocation.
+    /// Only unmanaged VM wraps wait for repeated geometry. Explicitly
+    /// registered Native inputs already carry a stable owner.
     last_seen: HashMap<usize, WrapDescriptor>,
     /// Bounded multi-slot VM-pinned wraps for callers that ping-pong a small
     /// fixed ring of caller-owned buffers (e.g. recurrent state pools and paged KV).
@@ -387,12 +387,11 @@ impl InputWraps {
             };
             if !hit {
                 self.entries.remove(&index);
-                let repeat = self.repeated(index, ptr, bytes, shape, dtype);
-                if !repeat || bytes == 0 {
+                if bytes == 0 {
                     return Ok(None);
                 }
-                // Pointer/layout repetition controls only admission timing. The
-                // current checked owner is the sole lifetime/identity authority.
+                // Try the checked owner on first use, including a new geometry
+                // or backing. An unregistered span remains invocation-local.
                 let Some(owner) = resources.retain_input_backing(index)? else {
                     return Ok(None);
                 };
@@ -557,6 +556,54 @@ mod tests {
         let p = unsafe { libc::mmap(at, bytes, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0) };
         assert_ne!(p, libc::MAP_FAILED);
         p
+    }
+
+    #[test]
+    fn managed_wrap_reads_aligned_and_offset_data_on_metal() {
+        let base = map(2 * PAGE, std::ptr::null_mut(), false);
+        let stream = crate::mlx::Stream::new_default_gpu();
+        let count = PAGE / 4;
+        let shape = [i32::try_from(count).unwrap()];
+        let dtype = mlxsys::mlx_dtype__MLX_FLOAT32;
+        // SAFETY: the mapping is writable, page-aligned and long enough for
+        // both spans. Finish initialization before constructing any wraps.
+        let values = unsafe { std::slice::from_raw_parts_mut(base.cast::<f32>(), count + 1) };
+        for (index, value) in values.iter_mut().enumerate() {
+            *value = index as f32;
+        }
+        for offset in [0, 1] {
+            let source = values[offset..].as_ptr().cast::<u8>();
+            let input = Array::from_data_managed(source.cast(), &shape, dtype);
+            let copy = Array::from_data(source.cast(), &shape, dtype);
+            assert_ne!(copy.data_bytes(), source);
+            assert!(!input.data_bytes().is_null());
+            if offset == 0 {
+                assert_eq!(input.data_bytes(), source);
+            }
+            // Metal can import the offset span on some devices. Either path
+            // must consume exactly the requested range, including the tail.
+            let mut out = Array::new();
+            // SAFETY: both inputs and the stream outlive synchronous evaluation.
+            unsafe {
+                assert_eq!(
+                    mlxsys::mlx_add(
+                        out.as_mut_ptr(),
+                        input.as_raw(),
+                        copy.as_raw(),
+                        stream.as_raw()
+                    ),
+                    0
+                );
+                assert_eq!(mlxsys::mlx_array_eval(out.as_raw()), 0);
+                let data = mlxsys::mlx_array_data_float32(out.as_raw());
+                assert!(!data.is_null());
+                for (i, v) in std::slice::from_raw_parts(data, count).iter().enumerate() {
+                    assert_eq!(*v, 2.0 * (i + offset) as f32);
+                }
+            }
+        }
+        // SAFETY: both wraps of the test's private mapping have been dropped.
+        assert_eq!(unsafe { libc::munmap(base, 2 * PAGE) }, 0);
     }
 
     #[test]
