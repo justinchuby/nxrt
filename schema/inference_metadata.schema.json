@@ -3748,6 +3748,65 @@
       },
       "type": "object"
     },
+    "OpaquePortBinding": {
+      "additionalProperties": false,
+      "properties": {
+        "input": {
+          "type": "string"
+        },
+        "successor": {
+          "description": "Omit only for a graph that leaves the input unchanged.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "input"
+      ],
+      "type": "object"
+    },
+    "OpaqueStateBinding": {
+      "additionalProperties": false,
+      "description": "Logical names are unique across the entire workflow.",
+      "properties": {
+        "slots": {
+          "additionalProperties": {
+            "$ref": "#/$defs/OpaqueStateSlot"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "slots"
+      ],
+      "type": "object"
+    },
+    "OpaqueStateSlot": {
+      "additionalProperties": false,
+      "properties": {
+        "bindings": {
+          "additionalProperties": {
+            "$ref": "#/$defs/OpaquePortBinding"
+          },
+          "description": "Component ID to actual graph ports. No physical representation.",
+          "type": "object"
+        },
+        "initializer": {
+          "$ref": "#/$defs/SlotInitializer"
+        },
+        "value_type": {
+          "$ref": "#/$defs/QualifiedOpaqueType"
+        }
+      },
+      "required": [
+        "value_type",
+        "initializer",
+        "bindings"
+      ],
+      "type": "object"
+    },
     "OutputStage": {
       "enum": [
         "pre_adapter",
@@ -4252,6 +4311,22 @@
           "type": "object"
         }
       ]
+    },
+    "QualifiedOpaqueType": {
+      "additionalProperties": false,
+      "properties": {
+        "domain": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "domain",
+        "name"
+      ],
+      "type": "object"
     },
     "QuantizationIntent": {
       "additionalProperties": false,
@@ -4930,6 +5005,20 @@
         }
       },
       "type": "object"
+    },
+    "SlotInitializer": {
+      "oneOf": [
+        {
+          "const": "empty",
+          "description": "Only when the graphs and provider can construct an empty value.",
+          "type": "string"
+        },
+        {
+          "const": "required",
+          "description": "The caller must supply a compatible immutable value at start.",
+          "type": "string"
+        }
+      ]
     },
     "SpeculationSafety": {
       "description": "Whether an effect may be executed inside a speculative region.",
@@ -5634,6 +5723,68 @@
       "description": "Management facts shared by related slots. B describes the graph boundary\nindependently of retention, reuse, recovery and portable checkpoint policy.\nA group is neither a physical allocation nor a transaction boundary.",
       "properties": {
         "binding": {
+          "$ref": "#/$defs/OpaqueStateBinding",
+          "description": "The selected graph interface. No implicit tensor expansion."
+        },
+        "checkpoint": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StateCheckpointContract"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The versioned checkpoint adapter through which this group's state may\nleave the process portably.\n\nAbsent means the group's state is private: it may still move between\nprocesses, but only through a private runtime protocol that requires a\nmatching protocol and build on both ends (prefill/decode disaggregation,\nencoder/decoder interchange). Those transfers are fast precisely because\nthey are not portable, and treating one as a portable export is how a\ncluster silently corrupts state across a rolling upgrade."
+        },
+        "extension": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StateGroupExtension"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Required runtime service, admitted by exact identity and version."
+        },
+        "recovery": {
+          "$ref": "#/$defs/StateRecovery",
+          "default": {
+            "branch_access": "denied"
+          },
+          "description": "Access policy and dependencies for coordinated recovery."
+        },
+        "retention": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WindowRetention"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional group-wide retention guarantee. Never infer eviction from a graph mask."
+        },
+        "reuse": {
+          "$ref": "#/$defs/StateReuse",
+          "default": {
+            "evictable_prefix": false,
+            "prefix_reusable": false
+          },
+          "description": "Prefix reuse and eviction semantics of this group."
+        }
+      },
+      "required": [
+        "binding"
+      ],
+      "type": "object"
+    },
+    "StateGroupContract2": {
+      "additionalProperties": false,
+      "description": "Management facts shared by related slots. B describes the graph boundary\nindependently of retention, reuse, recovery and portable checkpoint policy.\nA group is neither a physical allocation nor a transaction boundary.",
+      "properties": {
+        "binding": {
           "$ref": "#/$defs/TensorStateBinding",
           "description": "The selected graph interface. No implicit tensor expansion."
         },
@@ -6051,7 +6202,7 @@
       "properties": {
         "groups": {
           "additionalProperties": {
-            "$ref": "#/$defs/StateGroupContract"
+            "$ref": "#/$defs/StateGroupContract2"
           },
           "default": {},
           "type": "object"
@@ -7832,6 +7983,13 @@
               "type": "null"
             }
           ]
+        },
+        "slot_groups": {
+          "additionalProperties": {
+            "$ref": "#/$defs/StateGroupContract"
+          },
+          "description": "Caller-owned opaque slots live until the managed bundle is released.\nEach slot occurs in exactly one group, independently of serving.",
+          "type": "object"
         },
         "state": {
           "additionalProperties": {

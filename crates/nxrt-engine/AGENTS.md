@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Bind declared opaque slots to graph sessions. Keep the direct component API separate from workflow scheduling and reject unsupported tensor-only execution.
 - Enforce branch authorization for both Native and workflow session forks. Validate the live participants and their retained state before publishing a child.
 - Exercise cross-session slot handoff and rollback against the real page pool. Keep slot validation and publication in the session layer.
 - Adapt the shared page pool to raw invocation. Keep pool loans, import layout conversion, private forks, failure cleanup and explicit export here. The session owns graph bindings and provider dispatch.

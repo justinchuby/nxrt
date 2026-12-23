@@ -73,6 +73,7 @@ pub use processor_memory::{
     ProcessorExternalAdmission,
 };
 pub use processor_workspace::ProcessorWorkspace;
+pub mod managed;
 mod memory_authority;
 mod model_f32_weights;
 pub mod native_decode;

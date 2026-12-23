@@ -28,6 +28,8 @@ mod graph_cardinality;
 mod id_inventory;
 pub mod identity;
 pub mod lowering;
+mod opaque_slots;
+pub use opaque_slots::SlotBindings;
 pub mod parser;
 pub mod realtime;
 pub mod schema;
@@ -80,29 +82,31 @@ pub use schema::{
     MaskedBlockConditioning, MaskedBlockLayout, MaskedBlockOutputProjection, MaskedBlockOutputs,
     MaskedBlockProjectionLayout, MaskedBlockSharedWeights, MaskedBlockStateCommit,
     MaskedBlockStructure, MediaContainer, MediaDelivery, MediaEncoding, MediaOutputContract,
-    MetadataExtension, ModelCapabilities, OutputStage, OwnershipLevel, PACK_OFFSETS_CONTENT,
-    PACK_OWNER_CONTENT, PackageFacts, PackedSpokenPolicy, PipelineSpec, PixelValueRange,
-    PoolingKind, PortRole, PositionProgram, PreprocessingSpec, ProfileRequirement,
-    ProposalConditioningInitialization, ProposalHiddenLayout, ProposalKernelStateLifetime,
-    ProposalState, QuantizationIntent, RealtimeInputs, RealtimeMode, RealtimeSelections,
-    RealtimeSpec, RealtimeTextFraming, RuntimeInputRole, ScalarValue, SemanticInputRole,
-    SequenceInputKind, SequenceLengthScalarBroadcast, ServingServiceContract, SessionContinuation,
-    SessionLeaseContract, SessionMutationPolicy, ShapeRecurrence, SpeculativeAcceptedPath,
-    SpeculativeContract, SpeculativeProposalExecution, SpeculativeRecurrenceBinding,
-    SpeculativeValueRef, SpeculativeVerification, SpeculativeVocabulary, StateAliasing,
-    StateGroupContract, StateGroupExtension, StateKind, StateManagement, StatePortAccess,
-    StatePortAlias, StatePortRole, StatePortTemplate, StateQuantizationContract,
-    StateQuantizationDType, StateRecovery, StateReleaseBoundary, StateReuse, StateServiceContract,
-    StateUpdate, StaticCacheIoSpec, TargetVerification, TaskProfile, TensorContract,
-    TensorDimension, TensorStateBinding, TensorStateGroup, TokenEmbeddingSource, TokenFacts,
-    TokenizerArtifactFormat, TokenizerFacts, ToolProtocolDeclaration, VisionOutputBinding,
-    VisionPreprocessingProgram, VisionSizeSpec, VisionTransform, WindowRetention,
-    WorkflowBranchOutput, WorkflowCarry, WorkflowComponent, WorkflowEmitMode, WorkflowInput,
-    WorkflowInputSource, WorkflowLoopCarry, WorkflowLoopCarrySource, WorkflowLoopIteration,
-    WorkflowLoopTermination, WorkflowManifest, WorkflowNode, WorkflowOutput, WorkflowOutputFamily,
-    WorkflowOutputRole, WorkflowPublicationMode, WorkflowSpec, WorkflowStateCell,
-    WorkflowStateClass, WorkflowStateScope, WorkflowStep, WorkflowStoragePolicy, WorkflowView,
-    WorkflowWindowEdge, WorkflowWindowStartup,
+    MetadataExtension, ModelCapabilities, OpaquePortBinding, OpaqueStateBinding, OpaqueStateSlot,
+    OutputStage, OwnershipLevel, PACK_OFFSETS_CONTENT, PACK_OWNER_CONTENT, PackageFacts,
+    PackedSpokenPolicy, PipelineSpec, PixelValueRange, PoolingKind, PortRole, PositionProgram,
+    PreprocessingSpec, ProfileRequirement, ProposalConditioningInitialization,
+    ProposalHiddenLayout, ProposalKernelStateLifetime, ProposalState, QualifiedOpaqueType,
+    QuantizationIntent, RealtimeInputs, RealtimeMode, RealtimeSelections, RealtimeSpec,
+    RealtimeTextFraming, RuntimeInputRole, ScalarValue, SemanticInputRole, SequenceInputKind,
+    SequenceLengthScalarBroadcast, ServingServiceContract, SessionContinuation,
+    SessionLeaseContract, SessionMutationPolicy, ShapeRecurrence, SlotInitializer,
+    SpeculativeAcceptedPath, SpeculativeContract, SpeculativeProposalExecution,
+    SpeculativeRecurrenceBinding, SpeculativeValueRef, SpeculativeVerification,
+    SpeculativeVocabulary, StateAliasing, StateGroupContract, StateGroupExtension, StateKind,
+    StateManagement, StatePortAccess, StatePortAlias, StatePortRole, StatePortTemplate,
+    StateQuantizationContract, StateQuantizationDType, StateRecovery, StateReleaseBoundary,
+    StateReuse, StateServiceContract, StateUpdate, StaticCacheIoSpec, TargetVerification,
+    TaskProfile, TensorContract, TensorDimension, TensorStateBinding, TensorStateGroup,
+    TokenEmbeddingSource, TokenFacts, TokenizerArtifactFormat, TokenizerFacts,
+    ToolProtocolDeclaration, VisionOutputBinding, VisionPreprocessingProgram, VisionSizeSpec,
+    VisionTransform, WindowRetention, WorkflowBranchOutput, WorkflowCarry, WorkflowComponent,
+    WorkflowEmitMode, WorkflowInput, WorkflowInputSource, WorkflowLoopCarry,
+    WorkflowLoopCarrySource, WorkflowLoopIteration, WorkflowLoopTermination, WorkflowManifest,
+    WorkflowNode, WorkflowOutput, WorkflowOutputFamily, WorkflowOutputRole,
+    WorkflowPublicationMode, WorkflowSpec, WorkflowStateCell, WorkflowStateClass,
+    WorkflowStateScope, WorkflowStep, WorkflowStoragePolicy, WorkflowView, WorkflowWindowEdge,
+    WorkflowWindowStartup,
 };
 pub use session_state::{
     SessionStateCarrier, SessionStateFacts, classify_session_state, session_group_aliases,

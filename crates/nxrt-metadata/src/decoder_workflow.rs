@@ -801,6 +801,7 @@ fn decoder_workflow_impl(
     }
     let _ = compressed_state;
     let spec = WorkflowSpec {
+        slot_groups: BTreeMap::new(),
         manifest: Default::default(),
         publication_mode: crate::schema::WorkflowPublicationMode::CommitOnly,
         storage_policy: Default::default(),

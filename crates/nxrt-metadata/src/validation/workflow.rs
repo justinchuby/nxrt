@@ -5,7 +5,7 @@ use crate::schema::{WorkflowNode, WorkflowSpec};
 
 pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String>) {
     if workflow.storage_policy == crate::WorkflowStoragePolicy::PrivateHost
-        && (!workflow.state.is_empty()
+        && (workflow.has_state()
             || !workflow.effects.is_empty()
             || workflow.publication_mode != crate::WorkflowPublicationMode::CommitOnly)
     {

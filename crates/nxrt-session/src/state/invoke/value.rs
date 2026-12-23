@@ -75,6 +75,10 @@ impl KvOwner {
     pub(super) fn supports_rows(&self) -> bool {
         self.0.store.is_some()
     }
+    pub(super) fn same_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub(super) fn owns(&self, value: &StateValue) -> bool {
         Arc::ptr_eq(&self.0, &value.0.owner.0)
     }

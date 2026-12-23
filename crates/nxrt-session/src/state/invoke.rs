@@ -19,6 +19,8 @@ use std::{
 
 mod projection;
 use projection::{Projection, Wider};
+mod shared_input;
+pub use shared_input::SharedStateInput;
 mod slots;
 pub use slots::{BoundInvocation, PendingInvocation, SlotBinding, SlotResults, StateSlots};
 mod value;
@@ -138,6 +140,16 @@ fn ports(
             })
         })
         .collect()
+}
+
+impl KvOwner {
+    fn empty(&self, history: KvHistory) -> Result<StateValue> {
+        let empty = |d| Tensor::zeros(DataType::Float32, vec![history.batch, history.heads, 0, d]);
+        self.create(
+            history,
+            [empty(history.key_width)?, empty(history.value_width)?],
+        )
+    }
 }
 
 impl InvocationSession {
@@ -301,11 +313,7 @@ impl InvocationSession {
                 "cannot initialize {name:?} with {history:?}, supply compatible empty dimensions for {r:?} or existing rows via initial()"
             )));
         }
-        let empty = |d| Tensor::zeros(DataType::Float32, vec![history.batch, history.heads, 0, d]);
-        owner.create(
-            history,
-            [empty(history.key_width)?, empty(history.value_width)?],
-        )
+        owner.empty(history)
     }
 
     /// Explicit dense Host import, including nonzero and empty histories.

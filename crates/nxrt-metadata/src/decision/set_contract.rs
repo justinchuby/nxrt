@@ -18,7 +18,7 @@ pub(super) fn resolve_set_contract(
             "profiles.{name}.decision.set requires pipeline.workflow.storage_policy: private_host; declare the actual private Host invocation storage capability"
         )));
     }
-    if !workflow.state.is_empty()
+    if workflow.has_state()
         || !workflow.effects.is_empty()
         || workflow.publication_mode != crate::WorkflowPublicationMode::CommitOnly
     {

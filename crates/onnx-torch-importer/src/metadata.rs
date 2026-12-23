@@ -390,6 +390,7 @@ pub(crate) fn declare_inference_metadata(
     );
 
     let workflow = WorkflowSpec {
+        slot_groups: BTreeMap::new(),
         storage_policy: Default::default(),
         manifest: Default::default(),
         inputs: wf_inputs,
