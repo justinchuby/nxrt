@@ -964,6 +964,13 @@ cross-request lookup or permanent snapshot index.
 
 ## Accepting only part of a candidate
 
+The [standard ONNX recovery example](../validation/state-kv/onnx-feedback.md)
+selects two coupled carries for each batch row after the caller decides
+how much to accept. It uses the optional LinearAttention-29 trajectory and
+rebuilds a dilated convolution window from retained raw samples. The
+ordinary one-step graph omits the trajectory. A counterexample shows why
+final carries and readouts alone can lose an earlier cut.
+
 The Mobius test `speculative_cuts_replay_hybrid_state_and_keep_the_decision_draws`
 exercises a four-row append coupled to linear attention. The caller retains
 the input tuple. On a partial acceptance it replays the accepted prefix
