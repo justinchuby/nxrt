@@ -26,7 +26,7 @@ fn config() -> Value {
     })
 }
 
-fn weights() -> Weights {
+fn weights(pre_norm: bool) -> Weights {
     let mut store = Weights::new();
     let mut seed = 0x7d558e39u32;
     let mut tensor = |key: String, shape: &[usize], center: f32| {
@@ -68,6 +68,9 @@ fn weights() -> Weights {
             tensor(format!("{stem}.bias"), &[HIDDEN], 0.);
         };
         norm(&mut tensor, &format!("{stack}.layernorm_embedding"));
+        if pre_norm {
+            norm(&mut tensor, &format!("{stack}.layer_norm"));
+        }
         norm(&mut tensor, &format!("{layer}.final_layer_norm"));
         for kind in if cross {
             &["self_attn", "encoder_attn"][..]
@@ -121,10 +124,19 @@ fn attention(
     stem: &str,
     heads: usize,
     query: &Rows,
-    source: &Rows,
+    source: Option<&Rows>,
     mask: &[i64],
-    causal: bool,
+    (causal, pre_norm): (bool, bool),
 ) -> Rows {
+    let norm_stem = format!("{stem}_layer_norm");
+    let normalized;
+    let query_input = if pre_norm {
+        normalized = query.iter().map(|x| norm(weights, &norm_stem, x)).collect();
+        &normalized
+    } else {
+        query
+    };
+    let source = source.unwrap_or(query_input);
     let project_rows = |rows: &Rows, role: &str| {
         rows.iter()
             .map(|x| project(weights, &format!("{stem}.{role}"), x))
@@ -133,7 +145,7 @@ fn attention(
     let keys = project_rows(source, "k_proj");
     let values = project_rows(source, "v_proj");
     let width = HIDDEN / heads;
-    project_rows(query, "q_proj")
+    project_rows(query_input, "q_proj")
         .iter()
         .enumerate()
         .map(|(i, q)| {
@@ -163,16 +175,23 @@ fn attention(
                 }
             }
             let output = project(weights, &format!("{stem}.out_proj"), &context);
-            norm(
-                weights,
-                &format!("{stem}_layer_norm"),
-                &add(&query[i], &output),
-            )
+            let residual = add(&query[i], &output);
+            if pre_norm {
+                residual
+            } else {
+                norm(weights, &norm_stem, &residual)
+            }
         })
         .collect()
 }
 
-fn stack(weights: &Weights, ids: &[i64], mask: &[i64], cross: Option<(&Rows, &[i64])>) -> Rows {
+fn stack(
+    weights: &Weights,
+    ids: &[i64],
+    mask: &[i64],
+    cross: Option<(&Rows, &[i64])>,
+    pre_norm: bool,
+) -> Rows {
     let (stack, heads) = if cross.is_some() {
         ("model.decoder", DECODER_HEADS)
     } else {
@@ -199,9 +218,9 @@ fn stack(weights: &Weights, ids: &[i64], mask: &[i64], cross: Option<(&Rows, &[i
         &format!("{layer}.self_attn"),
         heads,
         &rows,
-        &rows,
+        None,
         mask,
-        cross.is_some(),
+        (cross.is_some(), pre_norm),
     );
     if let Some((source, source_mask)) = cross {
         rows = attention(
@@ -209,23 +228,32 @@ fn stack(weights: &Weights, ids: &[i64], mask: &[i64], cross: Option<(&Rows, &[i
             &format!("{layer}.encoder_attn"),
             heads,
             &rows,
-            source,
+            Some(source),
             source_mask,
-            false,
+            (false, pre_norm),
         );
     }
     rows.iter()
         .map(|row| {
-            let mut up = project(weights, &format!("{layer}.fc1"), row);
+            let stem = format!("{layer}.final_layer_norm");
+            let normalized;
+            let input = if pre_norm {
+                normalized = norm(weights, &stem, row);
+                &normalized
+            } else {
+                row
+            };
+            let mut up = project(weights, &format!("{layer}.fc1"), input);
             for x in &mut up {
                 *x = gelu_exact(*x);
             }
             let down = project(weights, &format!("{layer}.fc2"), &up);
-            norm(
-                weights,
-                &format!("{layer}.final_layer_norm"),
-                &add(row, &down),
-            )
+            let residual = add(row, &down);
+            if pre_norm {
+                norm(weights, &format!("{stack}.layer_norm"), &residual)
+            } else {
+                norm(weights, &stem, &residual)
+            }
         })
         .collect()
 }
@@ -239,8 +267,28 @@ fn close(actual: &[f32], expected: &[f32]) {
 
 #[test]
 fn bart_native_masked_encoder_and_prefix_decoder_match_scalar() {
+    check_cache_parity(&config(), false, Some(2));
+}
+
+fn mbart_config() -> Value {
+    let mut cfg = config();
+    cfg["model_type"] = json!("mbart");
+    cfg["architectures"] = json!(["MBartForConditionalGeneration"]);
+    cfg["normalize_before"] = json!(true);
+    cfg["add_final_layer_norm"] = json!(true);
+    cfg["tokenizer_class"] = json!("MBart50Tokenizer");
+    cfg["output_past"] = json!(true);
+    cfg
+}
+
+#[test]
+fn mbart_native_pre_normalizes_and_reuses_cached_attention_rows() {
+    check_cache_parity(&mbart_config(), true, None);
+}
+
+fn check_cache_parity(cfg: &Value, pre_norm: bool, decoder_start: Option<u32>) {
     let root = tempfile::tempdir().unwrap();
-    let weights = weights();
+    let weights = weights(pre_norm);
     let shared = &weights[SHARED];
     let aliases = [
         (
@@ -259,13 +307,7 @@ fn bart_native_masked_encoder_and_prefix_decoder_match_scalar() {
             shared.values.as_slice(),
         ),
     ];
-    write_mapped_checkpoint(
-        root.path(),
-        &weights,
-        &config(),
-        |key| Some(key.into()),
-        &aliases,
-    );
+    write_mapped_checkpoint(root.path(), &weights, cfg, |key| Some(key.into()), &aliases);
     let imported = import_bart_checkpoint(
         root.path(),
         Arc::new(Admission),
@@ -276,12 +318,20 @@ fn bart_native_masked_encoder_and_prefix_decoder_match_scalar() {
     )
     .unwrap_or_else(|err| panic!("{err:#}"));
     assert_eq!(imported.max_sequence_length, 6);
-    assert_eq!(imported.decoder_start_token_id, Some(2));
+    assert_eq!(imported.decoder_start_token_id, decoder_start);
     assert_eq!(imported.vocab_size, VOCAB);
     let mut shared_ranges = Vec::new();
-    for (graph, store) in [
-        (&imported.encoder, &imported.encoder_weights),
-        (imported.decoder.graph(), &imported.decoder_weights),
+    for (stack, graph, store) in [
+        (
+            "model.encoder",
+            &imported.encoder,
+            &imported.encoder_weights,
+        ),
+        (
+            "model.decoder",
+            imported.decoder.graph(),
+            &imported.decoder_weights,
+        ),
     ] {
         assert_eq!(graph.opset_import(""), Some(29));
         assert!(
@@ -303,6 +353,19 @@ fn bart_native_masked_encoder_and_prefix_decoder_match_scalar() {
                 .flat_map(|x| x.to_le_bytes())
                 .collect::<Vec<_>>(),
         );
+        if pre_norm {
+            for kind in ["weight", "bias"] {
+                let key = format!("{stack}.layer_norm.{kind}");
+                let bound = store.named_initializer(&key).unwrap();
+                let expected: Vec<_> = weights[&key]
+                    .values
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect();
+                assert_eq!(store.bytes(bound.weight()).unwrap(), expected);
+                assert!(store.external_mmap_provenance(bound.weight()).is_some());
+            }
+        }
     }
     assert_eq!(shared_ranges[0], shared_ranges[1]);
     let bias = imported.decoder_weights.named_initializer(BIAS).unwrap();
@@ -320,12 +383,19 @@ fn bart_native_masked_encoder_and_prefix_decoder_match_scalar() {
     let mut expected_encoder = Vec::new();
     let mut expected_logits = Vec::new();
     for batch in 0..source.len() {
-        let enc = stack(&weights, &source[batch], &source_mask[batch], None);
+        let enc = stack(
+            &weights,
+            &source[batch],
+            &source_mask[batch],
+            None,
+            pre_norm,
+        );
         let dec = stack(
             &weights,
             &target[batch],
             &target_mask[batch],
             Some((&enc, &source_mask[batch])),
+            pre_norm,
         );
         expected_encoder.extend(enc.into_iter().flatten());
         let lm = shared
@@ -427,7 +497,7 @@ fn bart_native_masked_encoder_and_prefix_decoder_match_scalar() {
 #[test]
 fn bart_rejects_mismatched_tied_alias_and_reserved_position_rows() {
     let root = tempfile::tempdir().unwrap();
-    let mut weights = weights();
+    let mut weights = weights(false);
     let shared = &weights[SHARED];
     let mut distinct = shared.values.clone();
     distinct[0] += 1.;
@@ -463,4 +533,34 @@ fn bart_rejects_mismatched_tied_alias_and_reserved_position_rows() {
         error.contains(name) && error.contains("expected Float32 [10, 6]"),
         "{error}"
     );
+}
+
+#[test]
+fn mbart_rejects_post_norm_flags_and_missing_original_stack_norm() {
+    let root = tempfile::tempdir().unwrap();
+    let original = weights(true);
+    let mut cfg = mbart_config();
+    let error = || {
+        let Err(err) =
+            import_bart_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+        else {
+            panic!("must reject inconsistent mBART profile");
+        };
+        format!("{err:#}")
+    };
+    for field in ["normalize_before", "add_final_layer_norm"] {
+        cfg[field] = json!(false);
+        write_mapped_checkpoint(root.path(), &original, &cfg, |name| Some(name.into()), &[]);
+        assert!(error().contains(field));
+        cfg[field] = json!(true);
+    }
+    let missing = "model.decoder.layer_norm.weight";
+    write_mapped_checkpoint(
+        root.path(),
+        &original,
+        &cfg,
+        |name| (name != missing).then(|| name.into()),
+        &[],
+    );
+    assert!(error().contains(missing));
 }
