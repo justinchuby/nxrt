@@ -1232,7 +1232,7 @@ def export_lm(
 
         ace_music_dspark.export_graphs(
             out_dir, config, taps, music_ids, max_pos, tensor,
-            draft_width=draft_width,
+            draft_width=draft_width, music_only_proposals=True,
             sample_history=ace_music_generation.REPETITION_WINDOW,
             stop_rows=stops,
             sample=ace_music_generation.proposal_sampler(music_ids.start, music_ids.stop - music_ids.start),
