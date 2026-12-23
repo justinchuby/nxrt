@@ -2037,6 +2037,56 @@ fn built_in_cuda_batches_only_liveness_safe_device_sequences()
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn selected_whole_cuda_region_replays_on_the_shared_lane() -> Result<(), Box<dyn std::error::Error>>
+{
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::LeaseLedger;
+
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let provider = governed_legacy_provider(ledger, PluginDeviceGeometry::Static)?;
+    let host = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let relu = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
+    let mut cpu = InferenceSession::from_graph(graph.clone())?;
+    // SAFETY: the first-party CUDA image retains every compiled ComputeInfo.
+    let mut session = unsafe {
+        InferenceSession::try_from_device_regions(
+            &graph,
+            &Arc::new(nxrt_loader::WeightStore::new()),
+            host,
+            provider,
+            64 << 10,
+            &nxrt_loader::OnnxLoadLimits::default(),
+        )
+    }?
+    .expect("CUDA must admit the complete static Relu graph");
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(plan.partitions.len(), 1);
+    assert_eq!(plan.partitions[0].device.device_type, DeviceType::Cuda);
+    assert_eq!(plan.partitions[0].nodes, [relu]);
+    assert!(plan.transfers.is_empty());
+    let mut lane = session.execution_lane();
+    lane.enable_fixed_sequence_capture()?;
+    for values in [[-1., 3.], [4., -2.], [-1., 3.]] {
+        let x = Tensor::from_f32(&[2], &values)?;
+        let feeds = [("x", &x)];
+        let expected = cpu.run(&feeds)?;
+        let outputs = lane.run(&feeds)?;
+        assert_eq!(outputs[0].to_vec_f32(), expected[0].to_vec_f32());
+        assert_eq!(lane.captured_device_sequence_count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn selected_mixed_cuda_lane_replays_with_host_consumers() -> Result<(), Box<dyn std::error::Error>>
 {
     for calls in [2, 3] {

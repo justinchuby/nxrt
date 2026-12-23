@@ -227,6 +227,10 @@ impl InferenceSession {
     /// The temporary bindings cannot be extracted or retained by the caller.
     /// Mixed plans accept exclusive Host outputs and aliases confined to one
     /// synchronous region. Every bound output must be terminal across regions.
+    /// With Device submissions use ordinary tensor or Host feeds. Host
+    /// bindings never enter a Device submission. A later failure can leave
+    /// earlier writes visible, so publish separate next-state buffers only
+    /// after the whole run succeeds.
     ///
     /// # Safety
     /// Each allocation must belong to this Session's selected device and context,
@@ -242,11 +246,26 @@ impl InferenceSession {
         inputs: crate::RegionInputs<'_>,
         external: &mut [ExternalTensorBinding<'_>],
     ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
-        let exec = match &mut self.exec {
-            crate::session_plan::SessionPlan::Selected(exec) => exec,
-            crate::session_plan::SessionPlan::Mixed { execution, .. } => {
+        // SAFETY: the caller keeps the owners borrowed through completion.
+        unsafe { self.exec.run_external(inputs, external, None) }
+    }
+}
+
+impl crate::session_plan::SessionPlan {
+    /// # Safety
+    /// The caller must meet the lifetime and alias contract of
+    /// InferenceSession::run_with_external_tensor_bindings.
+    pub(crate) unsafe fn run_external(
+        &mut self,
+        inputs: crate::RegionInputs<'_>,
+        external: &mut [ExternalTensorBinding<'_>],
+        lane: Option<&mut crate::hetero::DeviceLane>,
+    ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
+        let exec = match self {
+            Self::Selected(exec) => exec,
+            Self::Mixed { execution, .. } => {
                 // SAFETY: same synchronous lifetime and caller alias contract.
-                return unsafe { execution.run_external_host(inputs, external) };
+                return unsafe { execution.run_external_host(inputs, external, lane) };
             }
         };
         let mut bindings = Vec::with_capacity(external.len());

@@ -778,6 +778,27 @@ impl SessionExecutionLane<'_> {
             .run_inputs(RegionInputs::Tensors(inputs), Some(&mut self.device))
     }
 
+    /// Use the session's external binding contract with this lane's Device
+    /// stream, workspace and captures. Caller bindings last for this run only.
+    ///
+    /// # Safety
+    /// The caller must satisfy the ownership, completion and alias guarantees
+    /// of [`crate::InferenceSession::run_with_external_tensor_bindings`].
+    pub unsafe fn run_with_external_tensor_bindings(
+        &mut self,
+        inputs: RegionInputs<'_>,
+        external: &mut [crate::ExternalTensorBinding<'_>],
+    ) -> Result<(
+        crate::DeviceBindingOutputs,
+        Vec<crate::DeviceBindingTransferStats>,
+    )> {
+        // SAFETY: the same checked invocation borrows all caller bindings.
+        unsafe {
+            self.plan
+                .run_external(inputs, external, Some(&mut self.device))
+        }
+    }
+
     /// Borrow Host bytes for this invocation only.
     pub fn run_host_inputs(
         &mut self,
@@ -807,8 +828,8 @@ impl crate::InferenceSession {
         }
     }
 
-    /// Source placement for a mixed session. Single-provider programs have no
-    /// cross-provider placement.
+    /// Source placement for a region plan, including a full Device cover.
+    /// A selected executor without a source cover returns `None`.
     pub fn heterogeneous_plan(&self) -> Option<&HeterogeneousPlan> {
         match &self.exec {
             crate::session_plan::SessionPlan::Mixed { execution, .. } => Some(&execution.plan),
@@ -816,8 +837,9 @@ impl crate::InferenceSession {
         }
     }
 
-    /// Compile one complete cover on a Host compiler and a governed strict
-    /// Device plugin. With `None`, the Device provider offers the remaining
+    /// Compile a complete cover on a governed strict Device plugin and
+    /// optional Host regions. With no Host offers, every node must run on
+    /// the Device. With `None`, the Device provider offers the remaining
     /// regions. Otherwise it must admit each proposed Device region exactly,
     /// without regrouping, before any region compiles. The Host and Device
     /// regions must cover the source once and remain schedulable.
@@ -843,11 +865,6 @@ impl crate::InferenceSession {
     ) -> Result<Self> {
         let (providers, device_id) =
             HeterogeneousExecutor::device_cover_providers(host, device.clone(), device.as_ref())?;
-        if host_offers.is_empty() {
-            return Err(SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary: "select at least one complete region from a caller-buffer CPU compiler for the Host part of the mixed cover".into(),
-            });
-        }
         validate_region_source(graph, &providers, limits)?;
         validate_execution_subset(graph)?;
         let cache = source_view_cache(graph)?;
@@ -981,9 +998,8 @@ impl crate::InferenceSession {
 
     /// Opt in to Device-first placement: prefer a whole Device program,
     /// otherwise use closed Host offers for the remaining nodes. Return
-    /// `None` without compiling when a bounded search finds no complete mixed
-    /// cover or the source is outside the static mixed subset, so the caller
-    /// can keep its existing whole-provider selection.
+    /// `None` without compiling if the source is outside the static subset
+    /// or the search cannot complete a cover with at least one Device region.
     ///
     /// # Safety
     /// The configured Device plugin must preserve earlier ComputeInfos across
@@ -1063,51 +1079,58 @@ impl HeterogeneousExecutor {
             .iter()
             .flat_map(|offer| offer.claim().node_ids.iter().copied())
             .collect();
-        if occupied.is_empty() || occupied.len() == graph.num_nodes() {
+        if occupied.is_empty() {
             return Ok(None);
         }
-        let retained: Vec<_> = offers
-            .iter()
-            .map(|offer| offer.claim().node_ids.as_slice())
-            .collect();
-        let host_offers = SourceRegionClaim::query_with_retained_regions(
-            providers[0].provider.as_ref(),
-            graph,
-            &resolver,
-            model_path,
-            &retained,
-        )?;
-        let cache = source_view_cache(graph)?;
-        let view = nxrt_ir::GraphView::new(graph, &cache);
-        let ports = OrtGraphView::new(&view);
-        let host_offers: Vec<_> = host_offers
-            .into_iter()
-            .filter(|offer| ports.exact_source_ports(offer))
-            .collect();
-        let retained: Vec<_> = offers
-            .iter()
-            .map(|offer| partition_from_offer(&providers[1], offer.claim().clone()))
-            .collect();
-        let selected = select_host_offers(
-            &ports,
-            &retained,
-            &occupied,
-            &host_offers,
-            Some((graph, &providers[0])),
-        )?;
-        if occupied.len()
-            + selected
+        let partitions = if occupied.len() == graph.num_nodes() {
+            // The admitted Device regions already cover the whole graph.
+            // Preserve them without querying or compiling any Host region.
+            Vec::new()
+        } else {
+            require_host_region_compiler(&providers[0])?;
+            let retained: Vec<_> = offers
                 .iter()
-                .map(|claim| claim.node_ids.len())
-                .sum::<usize>()
-            != graph.num_nodes()
-        {
-            return Ok(None);
-        }
-        let partitions = selected
-            .into_iter()
-            .map(|claim| compiled_host_partition(&providers[0], claim.clone(), None))
-            .collect();
+                .map(|offer| offer.claim().node_ids.as_slice())
+                .collect();
+            let host_offers = SourceRegionClaim::query_with_retained_regions(
+                providers[0].provider.as_ref(),
+                graph,
+                &resolver,
+                model_path,
+                &retained,
+            )?;
+            let cache = source_view_cache(graph)?;
+            let view = nxrt_ir::GraphView::new(graph, &cache);
+            let ports = OrtGraphView::new(&view);
+            let host_offers: Vec<_> = host_offers
+                .into_iter()
+                .filter(|offer| ports.exact_source_ports(offer))
+                .collect();
+            let retained: Vec<_> = offers
+                .iter()
+                .map(|offer| partition_from_offer(&providers[1], offer.claim().clone()))
+                .collect();
+            let selected = select_host_offers(
+                &ports,
+                &retained,
+                &occupied,
+                &host_offers,
+                Some((graph, &providers[0])),
+            )?;
+            if occupied.len()
+                + selected
+                    .iter()
+                    .map(|claim| claim.node_ids.len())
+                    .sum::<usize>()
+                != graph.num_nodes()
+            {
+                return Ok(None);
+            }
+            selected
+                .into_iter()
+                .map(|claim| compiled_host_partition(&providers[0], claim.clone(), None))
+                .collect()
+        };
         // SAFETY: the caller certifies repeated Compile on this exact provider.
         unsafe {
             Self::compile_cover(
@@ -1215,7 +1238,6 @@ impl HeterogeneousExecutor {
             ep: EpId(0),
             provider: host,
         };
-        require_host_region_compiler(&host)?;
         Ok((
             [
                 host,
@@ -2922,6 +2944,7 @@ struct DeviceCall {
 struct DeviceRun<'a, 'input> {
     inputs: RegionInputs<'input>,
     residents: &'a mut RegionValues,
+    bound: Option<&'a HostBindings>,
     cpu: Result<usize>,
 }
 
@@ -2930,7 +2953,14 @@ impl DeviceRun<'_, '_> {
         let PartitionRunner::Device(last) = &executor.partitions[next - 1].runner else {
             unreachable!("last submitted Device call");
         };
-        let count = last.independent_cpu;
+        // Caller writes are externally visible. Stop at the first such
+        // writer until the pending Device submission has succeeded.
+        let mut count = last.independent_cpu;
+        if let Some(bound) = self.bound {
+            count = (next..next + count)
+                .take_while(|index| !bound.regions.contains_key(index))
+                .count();
+        }
         if count == 0 {
             return;
         }
@@ -3627,6 +3657,8 @@ impl HeterogeneousExecutor {
             graph,
             weights: Arc::clone(weights),
             plan,
+            // The session-facing allocator stays on Host. Device regions
+            // advertise their execution ordinal on the individual partitions.
             primary_device: providers
                 .first()
                 .map_or_else(DeviceId::cpu, |slot| slot.provider.device_id()),
@@ -4281,13 +4313,11 @@ impl HeterogeneousExecutor {
             return 0;
         };
         let ingress = &front.input_feeds;
-        if first + 1 == self.partitions.len()
-            || !ingress.iter().all(|input| {
-                matches!(input.source, InputSource::External)
-                    && self.inputs.feed(input.value, inputs).is_some()
-                    && !residents.contains_key(&(input.value, input.owner))
-            })
-        {
+        if !ingress.iter().all(|input| {
+            matches!(input.source, InputSource::External)
+                && self.inputs.feed(input.value, inputs).is_some()
+                && !residents.contains_key(&(input.value, input.owner))
+        }) {
             return 0;
         }
         let ingress_keys: HashSet<_> = ingress
@@ -4397,7 +4427,7 @@ impl HeterogeneousExecutor {
             Some(FixedSequence::Declined) => return Ok(0),
             None => {
                 let count = self.fixed_capture_len(first, run.inputs, run.residents, stream);
-                if count < 2 {
+                if count == 0 {
                     sequences.insert(first, FixedSequence::Declined);
                     return Ok(0);
                 }
@@ -4580,21 +4610,7 @@ impl HeterogeneousExecutor {
         }
         self.inputs.bind(inputs, |_| false)?;
         let mut outputs = Vec::with_capacity(self.outputs.len());
-        let target = Publication::Tensors(&mut outputs);
-        match lane {
-            Some(lane) => {
-                if self.first_device.is_some() {
-                    lane.workspace.get_or_insert_default();
-                }
-                if let Err(error) = self.execute_bound_plan(inputs, lane, target, None) {
-                    // Submitted, unfenced loans belong to runtime quarantine.
-                    // Only previously completed loans can still be here.
-                    lane.workspace = None;
-                    return Err(error);
-                }
-            }
-            None => self.execute_bound_plan(inputs, &mut DeviceLane::default(), target, None)?,
-        }
+        self.dispatch(inputs, lane, Publication::Tensors(&mut outputs))?;
         Ok(outputs)
     }
 
@@ -4605,13 +4621,29 @@ impl HeterogeneousExecutor {
         let inputs = RegionInputs::Tensors(inputs);
         self.inputs.bind(inputs, |_| false)?;
         let mut outputs = Vec::with_capacity(self.outputs.len());
-        self.execute_bound_plan(
-            inputs,
-            &mut DeviceLane::default(),
-            Publication::Values(&mut outputs),
-            None,
-        )?;
+        self.dispatch(inputs, None, Publication::Values(&mut outputs))?;
         Ok(outputs)
+    }
+
+    fn dispatch(
+        &mut self,
+        inputs: RegionInputs<'_>,
+        lane: Option<&mut DeviceLane>,
+        target: Publication<'_>,
+    ) -> Result<()> {
+        let Some(lane) = lane else {
+            return self.execute_bound_plan(inputs, &mut DeviceLane::default(), target, None);
+        };
+        if self.first_device.is_some() {
+            lane.workspace.get_or_insert_default();
+        }
+        let result = self.execute_bound_plan(inputs, lane, target, None);
+        if result.is_err() {
+            // Submitted, unfenced loans belong to runtime quarantine.
+            // Only previously completed loans can still be here.
+            lane.workspace = None;
+        }
+        result
     }
 
     fn retire_regions(
@@ -4679,6 +4711,10 @@ impl HeterogeneousExecutor {
                     let mut run = DeviceRun {
                         inputs,
                         residents: &mut residents,
+                        bound: match &publication {
+                            Publication::Bound(bindings, _) => Some(bindings),
+                            _ => None,
+                        },
                         cpu: Ok(0),
                     };
                     let device = self.run_device_regions(start, &mut run, lane);

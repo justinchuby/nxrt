@@ -245,6 +245,25 @@ struct StagedLayers<C, R> {
     bytes_read: usize,
 }
 
+impl<C, R> StagedLayers<C, R> {
+    fn publish_base_with(
+        self,
+        finalize: impl FnOnce(&C) -> Result<C>,
+    ) -> Result<VersionPin<PagedBundle<C>>> {
+        let Self {
+            ticket,
+            mut history,
+            carries,
+            outputs,
+            ..
+        } = self;
+        drop((carries, outputs));
+        ticket.ensure_active()?;
+        history.trim(ticket.base().get().rows())?;
+        publish_cut(ticket, history, finalize)
+    }
+}
+
 impl<C, R> PendingPagedLayers<C, R> {
     pub fn outputs(&self) -> &[R] {
         &self.0.outputs
@@ -253,11 +272,33 @@ impl<C, R> PendingPagedLayers<C, R> {
         self.0.bytes_read
     }
 
+    /// Reject every proposed row but commit a new carry derived from the
+    /// original one. For a true abort, drop the proposal without publishing.
+    pub fn publish_base_with(
+        self,
+        finalize: impl FnOnce(&C) -> Result<C>,
+    ) -> Result<VersionPin<PagedBundle<C>>> {
+        self.0.publish_base_with(finalize)
+    }
+
     pub fn publish_prefix(self, accepted: NonZeroUsize) -> Result<VersionPin<PagedBundle<C>>> {
+        self.publish_prefix_with(accepted, |_, _| Ok(()))
+    }
+
+    /// Finalize only the selected private carry, with the accepted outputs in
+    /// proposal order. Called once after a valid cut, outside the store and
+    /// coordinator locks. Keep all effects local to the candidate. Cancellation
+    /// can still win until publication. Expose results only through the pin.
+    pub fn publish_prefix_with(
+        self,
+        accepted: NonZeroUsize,
+        finalize: impl FnOnce(&mut C, &[R]) -> Result<()>,
+    ) -> Result<VersionPin<PagedBundle<C>>> {
         let StagedLayers {
             ticket,
             mut history,
             mut carries,
+            outputs,
             ..
         } = self.0;
         ticket.ensure_active()?;
@@ -270,6 +311,40 @@ impl<C, R> PendingPagedLayers<C, R> {
         let cut = ticket.base().get().rows() + count;
         history.trim(cut)?;
         let carry = carries.swap_remove(count - 1);
-        Ok(ticket.publish_pinned(PagedBundle { history, carry })?)
+        drop(carries);
+        publish_selected(ticket, history, carry, outputs, accepted, finalize)
     }
+}
+
+fn publish_selected<C, R>(
+    ticket: WriteTicket<PagedBundle<C>>,
+    history: PagedHistory,
+    mut carry: C,
+    mut outputs: Vec<R>,
+    accepted: NonZeroUsize,
+    finalize: impl FnOnce(&mut C, &[R]) -> Result<()>,
+) -> Result<VersionPin<PagedBundle<C>>> {
+    // Discard rejected outputs before entering caller code. They can own loans.
+    outputs.truncate(accepted.get());
+    publish_cut(ticket, history, |_| {
+        finalize(&mut carry, &outputs)?;
+        Ok(carry)
+    })
+}
+
+// Both direct and reconstructed cuts pass through this one publication gate.
+// Replay must never re-enter the caller's final decision.
+fn publish_cut<C>(
+    ticket: WriteTicket<PagedBundle<C>>,
+    history: PagedHistory,
+    finalize: impl FnOnce(&C) -> Result<C>,
+) -> Result<VersionPin<PagedBundle<C>>> {
+    ticket.ensure_active()?;
+    let carry = finalize(ticket.base().get().carry()).with_context(|| {
+        format!(
+            "finalize paged prefix at row {} before publication",
+            history.rows()
+        )
+    })?;
+    Ok(ticket.publish_pinned(PagedBundle { history, carry })?)
 }

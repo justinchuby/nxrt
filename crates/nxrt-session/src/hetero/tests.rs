@@ -5423,12 +5423,13 @@ fn repeated_terminal_bindings_keep_original_positions_on_whole_and_mixed_plans()
     assert!(mixed.heterogeneous_plan().is_some());
     for mut session in [whole, mixed] {
         let mut output = Tensor::from_f32(&[4], &[99.; 4]).unwrap();
+        let mut lane = session.execution_lane();
         for value in [7., 4.] {
             let x = Tensor::from_f32(&[4], &[value; 4]).unwrap();
             let binding = crate::ExternalTensorBinding::output_host("t1", &mut output);
             // SAFETY: the synchronous Host writer owns this distinct terminal destination.
             let (results, stats) = unsafe {
-                session.run_with_external_tensor_bindings(
+                lane.run_with_external_tensor_bindings(
                     crate::RegionInputs::Tensors(&[("x", &x)]),
                     &mut [binding],
                 )
@@ -8173,8 +8174,9 @@ fn mixed_host_alias_rejects_cross_region_mutation_before_dispatch() {
     let binding = crate::ExternalTensorBinding::alias_host("x", "t1", &mut state);
     // SAFETY: exclusive synchronous Host state. The requested writer is
     // distinct from the reader and must be rejected during admission.
-    let error = unsafe { regions.run_external_host(RegionInputs::Tensors(&[]), &mut [binding]) }
-        .unwrap_err();
+    let error =
+        unsafe { regions.run_external_host(RegionInputs::Tensors(&[]), &mut [binding], None) }
+            .unwrap_err();
     assert!(error.to_string().contains("read exclusively"), "{error}");
     assert_eq!(state.to_vec_f32(), [3.; 4]);
     assert!(
@@ -8186,17 +8188,16 @@ fn mixed_host_alias_rejects_cross_region_mutation_before_dispatch() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn deferred_region_session(
+fn deferred_region_provider(
     path: std::path::PathBuf,
     profile: &str,
-    host_reads_y: bool,
 ) -> (
-    crate::InferenceSession,
+    Arc<crate::PluginExecutionProvider>,
     Arc<nxrt_memory_governor::LeaseLedger>,
     impl Fn() -> [usize; 4],
 ) {
     use crate::{
-        InferenceSession, PluginExecutionProvider,
+        PluginExecutionProvider,
         plugin_interop::{PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec},
     };
     use nxrt_ep_api::abi::GovernedDeviceMemory;
@@ -8235,6 +8236,21 @@ fn deferred_region_session(
     let provider = Arc::new(
         PluginExecutionProvider::new(spec, Arc::new(CpuExecutionProvider::new().unwrap())).unwrap(),
     );
+    (provider, ledger, stats)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn deferred_region_session(
+    path: std::path::PathBuf,
+    profile: &str,
+    host_reads_y: bool,
+) -> (
+    crate::InferenceSession,
+    Arc<nxrt_memory_governor::LeaseLedger>,
+    impl Fn() -> [usize; 4],
+) {
+    use crate::InferenceSession;
+    let (provider, ledger, stats) = deferred_region_provider(path, profile);
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     graph.set_opset_import("fixture", 1);
@@ -8252,7 +8268,13 @@ fn deferred_region_session(
         vec![Some(a), Some(idx)],
         vec![b],
     ));
-    let addend = if host_reads_y { y } else { a };
+    let addend = if host_reads_y {
+        y
+    } else {
+        let past = graph.create_named_value("past", DataType::Float32, static_shape([1]));
+        graph.add_input(past);
+        past
+    };
     let dependent = graph.insert_node(Node::new(
         NodeId(2),
         "Add",
@@ -8311,6 +8333,12 @@ fn deferred_region_session(
     let device = plan.partitions[0].ep;
     let host = plan.partitions[2].ep;
     let published = if host_reads_y { host } else { device };
+    if !host_reads_y {
+        let PartitionRunner::Device(writer) = &execution.partitions[0].runner else {
+            panic!("expected the ordered Device fixture");
+        };
+        assert_eq!(writer.independent_cpu, 2);
+    }
     assert_eq!(execution.outputs[1], OutputSlot::Resident(y, published));
     assert_eq!(execution.partitions[0].release_after, [(x, device)]);
     assert!(execution.partitions[1].release_after.is_empty());
@@ -8321,6 +8349,169 @@ fn deferred_region_session(
         assert!(execution.partitions[2].release_after.is_empty());
     }
     (session, ledger, stats)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
+    use crate::InferenceSession;
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "whole-regions",
+        "plugin_ordered_regions.c",
+    );
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("fixture", 1);
+    let [x, y] =
+        ["x", "y"].map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut node = Node::new(NodeId(0), "Deferred", vec![Some(x)], vec![y]);
+    node.set_domain("fixture");
+    let writer = graph.insert_node(node);
+
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    for automatic in [true, false] {
+        let (provider, ledger, stats) = deferred_region_provider(path.clone(), "record");
+        let host = provider.host_context().clone();
+        assert!(host.host_region_compiler().is_none());
+        // SAFETY: this image retains one immutable ComputeInfo throughout.
+        let mut session = unsafe {
+            if automatic {
+                InferenceSession::try_from_device_regions(
+                    &graph, &weights, host, provider, 0, &limits,
+                )
+                .unwrap()
+                .expect("complete Device offer")
+            } else {
+                InferenceSession::from_selected_device_regions(
+                    &graph,
+                    &weights,
+                    host,
+                    vec![],
+                    provider,
+                    Some(&[&[writer]]),
+                    0,
+                    &limits,
+                )
+                .unwrap()
+            }
+        };
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.partitions.len(), 1);
+        assert_eq!(
+            plan.partitions[0].execution,
+            PartitionExecution::CompiledDevice
+        );
+        assert_eq!(
+            plan.partitions[0].device,
+            DeviceId::new(DeviceType::Custom(42), 7)
+        );
+        assert_eq!(plan.partitions[0].nodes, [writer]);
+        assert!(plan.transfers.is_empty());
+        assert_eq!(session.exec.native_regions().count(), 0);
+        let first = Tensor::from_f32(&[1], &[3.]).unwrap();
+        let second = Tensor::from_f32(&[1], &[8.]).unwrap();
+        let reference = session.run(&[("x", &first)]).unwrap();
+        assert_eq!(reference[0].to_vec_f32(), [4.]);
+        assert_eq!(ledger.used(Tier::Device), 0);
+
+        let mut lane = session.execution_lane();
+        lane.enable_fixed_sequence_capture().unwrap();
+        let before = stats();
+        let snapshot = lane.run(&[("x", &first)]).unwrap();
+        assert!(matches!(
+            lane.device.fixed_sequences.as_ref().unwrap().get(&0),
+            Some(FixedSequence::Prepared { calls: 1, .. })
+        ));
+        assert_eq!(lane.captured_device_sequence_count(), 1);
+        let outputs = lane
+            .run_host_inputs(&[("x", second.borrow_host().unwrap())])
+            .unwrap();
+        assert_eq!(outputs[0].to_vec_f32(), [9.]);
+        assert_byte_identical(&snapshot, &reference);
+        let after = stats();
+        assert_eq!(after[0] - before[0], 2);
+        assert_eq!((after[1] - before[1], after[2] - before[2]), (8, 8));
+        assert!(lane.retire_fixed_sequence_capture(0).unwrap());
+        assert_eq!(lane.captured_device_sequence_count(), 0);
+        assert!(lane.request_fixed_sequence_recapture(0).unwrap());
+        assert_byte_identical(&lane.run(&[("x", &first)]).unwrap(), &reference);
+        assert_eq!(lane.captured_device_sequence_count(), 1);
+        assert_eq!(stats()[0], after[0]);
+        drop(lane);
+        assert_eq!(ledger.used(Tier::Device), 0);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn device_only_cuts_preserve_resident_edges_and_refuse_incomplete_placement() {
+    use crate::InferenceSession;
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "device-only-cuts",
+        "plugin_ordered_regions.c",
+    );
+    let (provider, ledger, stats) = deferred_region_provider(path, "dynamic");
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("fixture", 1);
+    let [x, y, z] = ["x", "y", "z"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![z]);
+    let [first, second] = [(x, y), (y, z)].map(|(input, output)| {
+        let mut node = Node::new(NodeId(0), "Deferred", vec![Some(input)], vec![output]);
+        node.set_domain("fixture");
+        graph.insert_node(node)
+    });
+    let weights = weights();
+    // SAFETY: each Compile returns the same immutable callbacks, with
+    // separate state and a fence before any subsequent submission.
+    let build = |cuts: &[&[NodeId]]| unsafe {
+        InferenceSession::from_selected_device_regions(
+            &graph,
+            &weights,
+            provider.host_context().clone(),
+            vec![],
+            provider.clone(),
+            Some(cuts),
+            8,
+            &OnnxLoadLimits::default(),
+        )
+    };
+    let before = stats();
+    let error = build(&[&[first]]).err().expect("missing region");
+    assert!(
+        error.to_string().contains("does not cover source node"),
+        "{error}"
+    );
+    assert_eq!(stats(), before);
+
+    let mut session = build(&[&[second], &[first]]).unwrap();
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(plan.partitions.len(), 2);
+    assert_eq!(plan.partitions[0].nodes, [first]);
+    assert_eq!(plan.partitions[1].nodes, [second]);
+    assert!(plan.transfers.is_empty());
+    let mut lane = session.execution_lane();
+    lane.enable_fixed_sequence_capture().unwrap();
+    for value in [2., 5.] {
+        let before = stats();
+        let input = Tensor::from_f32(&[1], &[value]).unwrap();
+        let outputs = lane.run(&[("x", &input)]).unwrap();
+        assert_eq!(outputs[0].to_vec_f32(), [value + 2.]);
+        let after = stats();
+        assert_eq!((after[1] - before[1], after[2] - before[2]), (4, 4));
+        assert_eq!(after[0] - before[0], if value == 2. { 4 } else { 0 });
+        assert_eq!(ledger.used(Tier::Device), 24);
+        assert_eq!(lane.captured_device_sequence_count(), 0);
+    }
+    drop(lane);
+    assert_eq!(ledger.used(Tier::Device), 0);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -8336,7 +8527,7 @@ fn mixed_lane_reclaims_direct_outputs_only_after_readback() {
     let idx = Tensor::from_i64(&[1], &[0]).unwrap();
     let first = Tensor::from_f32(&[1], &[2.]).unwrap();
     let second = Tensor::from_f32(&[1], &[9.]).unwrap();
-    let inputs = [("a", &a), ("x", &first), ("idx", &idx)];
+    let inputs = [("a", &a), ("x", &first), ("idx", &idx), ("past", &a)];
     let reference = session.run(&inputs).unwrap();
     assert_eq!(ledger.used(Tier::Device), 0);
 
@@ -8344,7 +8535,7 @@ fn mixed_lane_reclaims_direct_outputs_only_after_readback() {
     let snapshot = lane.run(&inputs).unwrap();
     let before = stats();
     let changed = lane
-        .run(&[("a", &a), ("x", &second), ("idx", &idx)])
+        .run(&[("a", &a), ("x", &second), ("idx", &idx), ("past", &a)])
         .unwrap();
     assert_eq!(changed[1].to_vec_f32(), [10.]);
     assert_eq!(snapshot[1].to_vec_f32(), [3.]);
@@ -8354,13 +8545,112 @@ fn mixed_lane_reclaims_direct_outputs_only_after_readback() {
 
     lane.enable_fixed_sequence_capture().unwrap();
     assert_eq!(ledger.used(Tier::Device), 0);
-    // This singleton declines capture and uses ordinary ordered ports.
+    // The plugin declines graph recording but the certified singleton
+    // keeps private bindings and refills them on the next run.
     assert_byte_identical(&lane.run(&inputs).unwrap(), &reference);
+    assert_eq!(lane.captured_device_sequence_count(), 0);
     assert_eq!(stats()[0] - before[0], 2);
     assert_eq!(ledger.used(Tier::Device), 8);
-    let workspace = lane.device.workspace.as_deref_mut().unwrap();
-    assert!(workspace.take_port(16).is_none());
+    assert!(lane.device.workspace.as_ref().unwrap().ports.is_empty());
+    assert_byte_identical(&lane.run(&inputs).unwrap(), &reference);
+    assert_eq!(stats()[0] - before[0], 2);
+    drop(lane);
     assert_eq!(ledger.used(Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn mixed_device_plan_routes_only_terminal_host_writers() {
+    use crate::ExternalTensorBinding;
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "bound-regions",
+        "plugin_ordered_regions.c",
+    );
+    let (mut session, ledger, stats) = deferred_region_session(path, "ordered", false);
+    let a = Tensor::from_f32(&[1], &[4.]).unwrap();
+    let idx = Tensor::from_i64(&[1], &[0]).unwrap();
+    let x = Tensor::from_f32(&[1], &[2.]).unwrap();
+    let past = Tensor::from_f32(&[1], &[7.]).unwrap();
+    let inputs = [("a", &a), ("x", &x), ("idx", &idx), ("past", &past)];
+    let mut out = Tensor::from_f32(&[1], &[91.]).unwrap();
+    let mut invalid = Tensor::from_f32(&[1], &[92.]).unwrap();
+
+    let before = stats();
+    // SAFETY: exclusive, disjoint outputs. A private Device writer must
+    // fail admission before the first upload or any external writes.
+    let error = unsafe {
+        session.run_with_external_tensor_bindings(
+            RegionInputs::Tensors(&inputs),
+            &mut [
+                ExternalTensorBinding::output_host("z", &mut out),
+                ExternalTensorBinding::output_host("y", &mut invalid),
+            ],
+        )
+    }
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("output 'y' belongs to region #0"),
+        "{error}"
+    );
+    assert_eq!(stats(), before);
+    assert_eq!(out.to_vec_f32(), [91.]);
+    assert_eq!(invalid.to_vec_f32(), [92.]);
+
+    // SAFETY: the terminal Add has exclusive access to this output.
+    let (outputs, transfers) = unsafe {
+        session.run_with_external_tensor_bindings(
+            RegionInputs::Tensors(&inputs),
+            &mut [ExternalTensorBinding::output_host("z", &mut out)],
+        )
+    }
+    .unwrap();
+    assert!(outputs[0].is_none());
+    assert_eq!(outputs[1].as_ref().unwrap().to_vec_f32(), [3.]);
+    assert_eq!(out.to_vec_f32(), [11.]);
+    assert_eq!(transfers, [crate::DeviceBindingTransferStats::default()]);
+    assert_eq!(ledger.used(Tier::Device), 0);
+
+    let mut lane = session.execution_lane();
+    // This plan could run Gather and Add before Flush with ordinary
+    // outputs. A caller-owned write must wait for that receipt.
+    let mut step = |x: f32, prior: &Tensor, next: &mut Tensor| {
+        let input = Tensor::from_f32(&[1], &[x]).unwrap();
+        let views = [
+            ("a", a.borrow_host().unwrap()),
+            ("idx", idx.borrow_host().unwrap()),
+            ("x", input.borrow_host().unwrap()),
+            ("past", prior.borrow_host().unwrap()),
+        ];
+        // SAFETY: the synchronous CPU region receives a separate next state.
+        let output = ExternalTensorBinding::output_host("z", next);
+        unsafe { lane.run_with_external_tensor_bindings(RegionInputs::Host(&views), &mut [output]) }
+    };
+    let mut state = Tensor::from_f32(&[1], &[5.]).unwrap();
+    let mut other = Tensor::from_f32(&[1], &[8.]).unwrap();
+    let (outputs, _) = step(1., &other, &mut state).unwrap();
+    assert!(outputs[0].is_none());
+    assert_eq!(state.to_vec_f32(), [12.]);
+    let warmed = stats();
+    let (outputs, _) = step(7., &state, &mut other).unwrap();
+    assert_eq!(outputs[1].as_ref().unwrap().to_vec_f32(), [8.]);
+    assert_eq!(outputs[2].as_ref().unwrap().to_vec_f32(), [4.]);
+    assert_eq!(other.to_vec_f32(), [16.]);
+    assert_eq!(state.to_vec_f32(), [12.]);
+    assert_eq!(stats()[0], warmed[0]);
+
+    let error = step(-1., &other, &mut state).unwrap_err().to_string();
+    assert!(error.contains("failed after enqueue"), "{error}");
+    assert_eq!(state.to_vec_f32(), [12.]);
+    assert_eq!(ledger.used(Tier::Device), 0);
+    step(1., &other, &mut state).unwrap();
+    assert_eq!(state.to_vec_f32(), [20.]);
+    let error = step(-2., &state, &mut other).unwrap_err().to_string();
+    assert!(error.contains("fixture replay fence failed"), "{error}");
+    assert_eq!(other.to_vec_f32(), [16.]);
+    assert!(ledger.used(Tier::Device) >= 8);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -8408,6 +8698,9 @@ fn mixed_lane_reuses_fenced_scratch_and_rechecks_each_request() {
     assert_eq!(run(7.).unwrap(), [12., 8., 4.]);
     assert_eq!(stats()[0] - before[0], 3);
     assert_eq!(ledger.used(Tier::Device), 16);
+    let workspace = lane.device.workspace.as_deref_mut().unwrap();
+    assert!(workspace.take_port(16).is_none());
+    assert_eq!(ledger.used(Tier::Device), 8);
     drop(lane);
     assert_eq!(ledger.used(Tier::Device), 0);
 }
