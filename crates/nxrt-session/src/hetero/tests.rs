@@ -63,6 +63,7 @@ struct AcceleratorEp {
     inner: CpuExecutionProvider,
     audit: Option<Arc<RegionAudit>>,
     frees: AtomicUsize,
+    syncs: AtomicUsize,
     uploads: AtomicUsize,
     allowed: Vec<&'static str>,
     must_not_probe: Vec<&'static str>,
@@ -109,6 +110,7 @@ impl AcceleratorEp {
             inner,
             audit: None,
             frees: AtomicUsize::new(0),
+            syncs: AtomicUsize::new(0),
             uploads: AtomicUsize::new(0),
             allowed,
             must_not_probe: Vec::new(),
@@ -449,6 +451,7 @@ impl ExecutionProvider for AcceleratorEp {
         self.inner.copy_async(src, dst, size)
     }
     fn sync(&self) -> EpResult<()> {
+        self.syncs.fetch_add(1, Ordering::Relaxed);
         self.inner.sync()
     }
 }
@@ -526,6 +529,7 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
 enum CopyFault {
     Submission,
     SecondSubmission,
+    Consumer,
     Wait,
     Unwind,
     Completion,
@@ -673,9 +677,15 @@ impl ExecutionProvider for AsyncAcceleratorEp {
 
     fn sync(&self) -> EpResult<()> {
         let mut pending = self.pending.lock().unwrap();
+        let fault = *self.fault.lock().unwrap();
+        if pending.is_empty() && fault == Some(CopyFault::Consumer) {
+            return Err(nxrt_ep_api::EpError::KernelFailed(
+                "injected consumer completion failure".into(),
+            ));
+        }
         if !pending.is_empty() {
             self.drains.fetch_add(1, Ordering::Relaxed);
-            if self.fault.lock().unwrap().is_some() {
+            if fault.is_some() && fault != Some(CopyFault::Consumer) {
                 return Err(nxrt_ep_api::EpError::KernelFailed(
                     "injected incomplete transfer".into(),
                 ));
@@ -10707,6 +10717,41 @@ fn transfer_fixture(graph: &Graph) -> (SessionPlan, Arc<AcceleratorEp>, Arc<Asyn
     )
     .unwrap();
     (executor, source, dest)
+}
+
+#[test]
+fn region_buffer_loans_complete_once_and_recover_both_sides_of_a_failed_kernel() {
+    let (mut executor, source, dest) = transfer_fixture(&build_chain(&["Relu", "Neg"]));
+    let x = Tensor::from_f32(&[4], &[1., -2., 3., -4.]).unwrap();
+    let retry = Tensor::from_f32(&[4], &[-5., 6., -7., 8.]).unwrap();
+    let syncs = || {
+        (
+            source.syncs.load(Ordering::Relaxed),
+            dest.inner.syncs.load(Ordering::Relaxed),
+        )
+    };
+    let _ = executor.run(&[("x", &x)]).unwrap();
+    let before = syncs();
+    let output = executor.run(&[("x", &x)]).unwrap();
+    assert_eq!(output[0].to_vec_f32(), [-1., 0., -3., 0.]);
+    let after = syncs();
+    // One producer completion, one transfer drain, one consumer completion.
+    assert_eq!((after.0 - before.0, after.1 - before.1), (1, 2));
+    let frees = || dest.inner.frees.load(Ordering::Relaxed);
+    let baseline = frees();
+    *dest.fault.lock().unwrap() = Some(CopyFault::Consumer);
+    let error = executor.run(&[("x", &x)]).unwrap_err();
+    assert!(error.to_string().contains("consumer completion"), "{error}");
+    assert!(dest.pending.lock().unwrap().is_empty());
+    assert_eq!(frees(), baseline);
+    let blocked = executor.run(&[("x", &retry)]).unwrap_err();
+    assert!(blocked.to_string().contains("quarantined"), "{blocked}");
+    assert_eq!(frees(), baseline);
+    *dest.fault.lock().unwrap() = None;
+    let result = executor.run(&[("x", &retry)]).unwrap();
+    assert_eq!(result[0].to_vec_f32(), [0., -6., 0., -8.]);
+    assert!(frees() >= baseline + 2);
+    assert_eq!(output[0].to_vec_f32(), [-1., 0., -3., 0.]);
 }
 
 #[test]

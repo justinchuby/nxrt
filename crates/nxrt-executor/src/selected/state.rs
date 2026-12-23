@@ -1917,6 +1917,7 @@ pub(super) struct InInfo {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum RunBackingSource {
     DeviceBinding(usize),
+    RegionBuffer(usize),
     HostInput(usize),
     ParentValue(ValueId),
 }
@@ -1999,6 +2000,7 @@ pub(super) enum RunBindingLifetime {
 pub(super) struct ExternalBindings<'input> {
     pub(super) device_bindings: &'input [DeviceIoBinding],
     pub(super) regional: &'input [RegionBinding<'input>],
+    pub(super) region_buffers: &'input [RegionBuffer<'input>],
     pub(super) host_inputs: &'input [(&'input str, crate::HostTensorRef<'input>)],
     pub(super) map_inputs: &'input [(ValueId, &'input nxrt_tensor::map_sequence::MapValue)],
     pub(super) parent_sources: Option<&'input ExternalBindings<'input>>,
@@ -2043,15 +2045,18 @@ impl<'input> ExternalBindings<'input> {
             compact_tail_full_shapes: Default::default(),
             device_bindings: &[],
             regional: &[],
+            region_buffers: &[],
             host_inputs: &[],
             map_inputs: &[],
             parent_sources: None,
         }
     }
 
-    /// Drop slots not claimed by either device ports or scoped Host inputs.
+    /// Drop slots not claimed by device ports, interior buffers or scoped Host inputs.
     /// Lexical captures use their own inventory and can have no source.
-    pub(super) fn finish_input_ports(&mut self) {
+    pub(super) fn finish_ports(&mut self) {
+        self.outputs
+            .retain(|_, value| value.backing_source.is_some());
         self.inputs
             .retain(|_, value| value.backing_source.is_some());
     }
@@ -2084,6 +2089,10 @@ impl<'input> ExternalBindings<'input> {
                         .map(|port| &*port.binding)
                 })?
                 .borrowed_input_backing(),
+            RunBackingSource::RegionBuffer(index) => match self.region_buffers.get(index)? {
+                RegionBuffer::Input { retained, .. } => *retained,
+                RegionBuffer::Output { .. } => None,
+            },
             RunBackingSource::HostInput(index) => self.host_inputs.get(index)?.1.retained_backing(),
             RunBackingSource::ParentValue(value) => self.parent_sources?.input_backing(value),
         }

@@ -306,7 +306,7 @@ impl<'exec, 'input, Source> ScopedBindings<'exec, 'input, Source> {
                 copied.push((name, input));
             }
         }
-        self.bindings.finish_input_ports();
+        self.bindings.finish_ports();
         Ok(copied)
     }
 
@@ -598,7 +598,14 @@ impl Executor {
         inputs: &[(&str, crate::HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<crate::DeviceBindingOutputs> {
-        self.run_scoped_bound_outputs(inputs, &[], bindings, &mut [], Default::default())
+        self.run_scoped_bound_outputs(
+            Some(inputs),
+            &[],
+            bindings,
+            &mut [],
+            Default::default(),
+            &mut [],
+        )
     }
 
     pub fn run_with_caller_sized_kv_tails(
@@ -618,20 +625,24 @@ impl Executor {
             positions,
             require_retained,
         )?;
-        self.run_scoped_bound_outputs(inputs, &[], bindings, &mut [], tails)
+        self.run_scoped_bound_outputs(Some(inputs), &[], bindings, &mut [], tails, &mut [])
     }
 
     pub(super) fn run_scoped_bound_outputs(
         &mut self,
-        inputs: &[(&str, crate::HostTensorRef<'_>)],
+        host: Option<&[(&str, crate::HostTensorRef<'_>)]>,
         feeds: &[(&str, RegionFeed<'_>)],
         bindings: &mut [DeviceIoBinding],
         regional: &mut [RegionBinding<'_>],
         compact_tail_full_shapes: HashMap<ValueId, KvTail>,
+        buffers: &mut [RegionBuffer<'_>],
     ) -> Result<crate::DeviceBindingOutputs> {
-        if !self.ep.device_id().is_host_accessible() {
+        // A Host invocation still requires Host access with zero supplied
+        // inputs. A private executor can receive resident buffers alone.
+        if host.is_some() && !self.ep.device_id().is_host_accessible() {
             return Err(scoped_device_binding_error());
         }
+        let inputs = host.unwrap_or_default();
         let submission =
             self.begin_device_validation_submission_for_bindings(bindings, regional)?;
         let mut scope = ScopedBindings::from_scratch(self, inputs);
@@ -639,7 +650,15 @@ impl Executor {
         scope
             .executor
             .bind_device_ports(&mut scope.bindings, bindings, regional, false)?;
+        scope
+            .executor
+            .bind_region_buffers(&mut scope.bindings, buffers)?;
         let copied = scope.bind_host_inputs(inputs)?;
+        if copied.is_empty() {
+            return scope
+                .executor
+                .execute_bound_region(feeds, &scope.bindings, submission);
+        }
         if feeds.is_empty() {
             return scope
                 .executor
