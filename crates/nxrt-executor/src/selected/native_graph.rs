@@ -352,23 +352,9 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         }
         let cache = nxrt_ir::GraphViewCache::build(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
-        let partition = OrtGraphView::new(&view);
-        let allow_random = output_storage == TensorBodyOutputStorage::KernelOwned
-            && (search == HostRegionSearch::CompleteGraph
-                || matches!(scope, GraphKernelScope::Executor { .. }));
-        let candidates = partition.partition_remaining_nodes(retained, |index| {
-            let node = view.node(index);
-            allow_random || !nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
-        })?;
         if search == HostRegionSearch::CompleteGraph {
-            let mut candidates = candidates.into_iter();
-            let Some(candidate) = candidates.next() else {
-                return Ok(Vec::new());
-            };
-            if candidate.node_ids.len() != graph.num_nodes() || candidates.next().is_some() {
-                return Ok(Vec::new());
-            }
-            let claim = SourceRegionClaim::from(candidate);
+            let nodes: Vec<_> = view.nodes().collect();
+            let claim = SourceRegionClaim::from_membership(&view, &nodes, |_| true);
             return if !claim.output_values.is_empty()
                 && self.admits_root_host_program(graph, leaf_provider)?
             {
@@ -377,6 +363,13 @@ impl GraphKernelCompiler for NativeGraphCompiler {
                 Ok(Vec::new())
             };
         }
+        let partition = OrtGraphView::new(&view);
+        let allow_random = output_storage == TensorBodyOutputStorage::KernelOwned
+            && matches!(scope, GraphKernelScope::Executor { .. });
+        let candidates = partition.partition_remaining_nodes(retained, |index| {
+            let node = view.node(index);
+            allow_random || !nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
+        })?;
         let mut offers = Vec::new();
         let mut fallback = Vec::new();
         let mut mixed_regimes = HashSet::new();
