@@ -446,6 +446,46 @@ external mappings, two readers, cancelled candidates, exhausted allocation
 budgets, retained old versions and branches at lengths 0, 3, 4, 5 and 15
 with four rows per page.
 
+### Sharing a paged history between programs
+
+The [versioned store](../../crates/nxrt-engine/src/native_decode/paged_state/versions.rs)
+takes ownership of one empty FP32 cache and its existing allocation grant.
+Use one store per compatible model and isolation scope. Bind each selected
+program explicitly. Equal geometry does not authorize cross-store writes.
+The low-level integer IDs stay inside the store.
+
+```rust
+let store = PagedKvStore::new(cache)?;
+let a = store.bind(first_program);
+let b = store.bind(second_program);
+let head = store.start()?;
+let prefix = a.stage(head.reserve(&head.version()?)?, &first_rows)?.publish()?;
+drop(a);
+let branch = prefix.state.fork();
+let pending = b.stage(head.reserve(prefix.state.version())?, &next_rows)?;
+let other = b.stage(branch.reserve(&branch.version()?)?, &alternate_rows)?;
+drop(other); // discard only the alternate candidate
+let next = pending.publish()?;
+let rows = next.state.get().rows(); // no tensor export
+```
+
+A pin or a full fork shares the same immutable sequence until a write.
+Use `pin.get().fork_at(rows)` to start an independent shorter branch or
+`PagedHistory::rewind(ticket, rows)` to publish a shorter prefix at a fresh
+epoch. Both preserve the old snapshot and its original tail. Staging
+forks the page table and copies only a shared partial tail on append. The
+store lends its cache exclusively during synchronous execution or export
+and returns it before the caller's decision. Overlapping operations on the
+same pool receive `PagedStoreBusy`. Retry with a fresh ticket. Independent
+stores can run concurrently. The store holds no mutex across EP execution.
+
+Cancellation can release a reservation while a kernel is reading. The
+ticket keeps the original version alive, and the candidate remains private
+until execution returns. Retirements that arrive during a loan are drained
+when the cache returns. The last pin may outlive every executor and still
+export its exact K and V with `history.export()`. This materializes the full
+sequence. The governor grant follows the pool until its final owner drops.
+
 ## Accepting only part of a candidate
 
 The Mobius test `speculative_cuts_replay_hybrid_state_and_keep_the_decision_draws`

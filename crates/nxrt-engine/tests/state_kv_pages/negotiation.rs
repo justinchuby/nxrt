@@ -22,6 +22,7 @@ enum Fault {
 struct Mock {
     inner: CpuExecutionProvider,
     fault: Fault,
+    pause: Option<Pause>,
 }
 
 impl ExecutionProvider for Mock {
@@ -96,6 +97,9 @@ impl StateCompiler<KvRowRegion> for Mock {
         }
     }
     fn compile(&self, _: &KvRowRegion) -> EpResult<Box<dyn StateKernel<KvRowRegion>>> {
+        if let Some(pause) = &self.pause {
+            return Ok(Box::new(pause.clone()));
+        }
         match self.fault {
             Fault::Decline => panic!("declined profile reached compile"),
             Fault::Compile => Err(EpError::KernelFailed("injected compile failure".into())),
@@ -134,6 +138,7 @@ fn only_a_decline_allows_fallback_and_every_failed_stage_retains_its_parent() ->
     let mut ep = Mock {
         inner: CpuExecutionProvider::new()?,
         fault: Fault::Decline,
+        pause: None,
     };
     let declined = StateProgram::select(proof(), &[&ep])?;
     assert!(declined.program.is_none());
@@ -253,6 +258,7 @@ fn opaque_program_rejects_equal_foreign_ids_and_never_publishes_itself() -> anyh
     let ep = Mock {
         inner: CpuExecutionProvider::new()?,
         fault: Fault::Decline,
+        pause: None,
     };
     let select = || {
         StateProgram::select(Counter([NodeId(4)]), &[&ep])
@@ -289,5 +295,90 @@ fn opaque_program_rejects_equal_foreign_ids_and_never_publishes_itself() -> anyh
     })?;
     ticket.publish(next)?;
     assert_eq!(*handle.pin()?.get(), 10);
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Pause {
+    started: std::sync::mpsc::Sender<()>,
+    released: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+impl StateKernel<KvRowRegion> for Pause {
+    fn run(&self, call: &mut KvRowDispatch<'_>) -> EpResult<Vec<Vec<f32>>> {
+        let view = call.append()?;
+        self.started.send(()).unwrap();
+        self.released
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(view.value(0, 0)?, [3., 4.]);
+        Ok(vec![vec![3., 4., 3., 4.]; 2])
+    }
+}
+
+#[test]
+fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> anyhow::Result<()> {
+    use nxrt_engine::native_decode::{PagedKvStore, PagedStoreBusy};
+    use nxrt_session::state::{StateConflict, WriteOutcome};
+    let g = fixture(StateEncoding::ExperimentalV1)?;
+    let proof = || KvRowRegion::probe(&g, None).unwrap().unwrap();
+    let cpu = CpuExecutionProvider::new()?;
+    let (started, rx) = std::sync::mpsc::channel();
+    let (tx, released) = std::sync::mpsc::channel();
+    let ep = Mock {
+        inner: CpuExecutionProvider::new()?,
+        fault: Fault::AfterAppend,
+        pause: Some(Pause {
+            started,
+            released: Arc::new(std::sync::Mutex::new(released)),
+        }),
+    };
+    let store = PagedKvStore::new(PagedKvCache::new_with_tensor_config(
+        PageTensorConfig {
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 2,
+            page_size: 4,
+            dtype: KvDType::F32,
+        },
+        3,
+    ))?;
+    let slow = store.bind(StateProgram::select(proof(), &[&ep])?.program.unwrap());
+    let fast = store.bind(StateProgram::select(proof(), &[&cpu])?.program.unwrap());
+    let q = &[0.; 4][..];
+    let feeds = [("q", q), ("q2", q), ("k", &[1., 2.]), ("v", &[3., 4.])];
+    let other = store.start()?;
+    fast.stage(other.reserve(&other.version()?)?, &feeds)?
+        .publish()?;
+    let head = store.start()?;
+    let before = head.pin()?;
+    let ticket = head.reserve(before.version())?;
+    let cancel = ticket.cancellation();
+    std::thread::scope(|scope| -> anyhow::Result<()> {
+        let active = scope.spawn(move || slow.stage(ticket, &feeds));
+        rx.recv_timeout(std::time::Duration::from_secs(10))?;
+        assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+        // Drop an unrelated live sequence while provider code owns the cache.
+        drop(other);
+        assert!(before.get().export().unwrap_err().is::<PagedStoreBusy>());
+        let overlapping = fast
+            .stage(head.reserve(before.version())?, &feeds)
+            .err()
+            .unwrap();
+        assert!(overlapping.is::<PagedStoreBusy>());
+        tx.send(())?;
+        let err = active.join().unwrap().err().unwrap();
+        assert_eq!(
+            err.downcast_ref::<StateConflict>(),
+            Some(&StateConflict::Cancelled)
+        );
+        Ok(())
+    })?;
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    assert_eq!(before.version(), &head.version()?);
+    fast.stage(head.reserve(before.version())?, &feeds)?
+        .publish()?;
+    assert_eq!(head.pin()?.get().rows(), 1);
     Ok(())
 }
