@@ -73,6 +73,31 @@ pub(super) enum AbsoluteNormalization {
     },
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) enum LayerNormNames {
+    #[default]
+    Canonical,
+    BertLegacy,
+}
+
+impl LayerNormNames {
+    pub(super) fn select(self, roles: &Roles<'_>, stem: &str) -> Result<[String; 2]> {
+        let canonical = [format!("{stem}.weight"), format!("{stem}.bias")];
+        if matches!(self, Self::BertLegacy) {
+            let legacy = [format!("{stem}.gamma"), format!("{stem}.beta")];
+            let found = |name: &String| roles.source.contains_key(name.as_str());
+            if legacy.iter().any(found) {
+                ensure!(
+                    legacy.iter().all(found) && !canonical.iter().any(found),
+                    "BERT LayerNorm {stem:?} must have one complete affine pair (gamma/beta or weight/bias), not mixed or duplicate keys; restore the original tensors"
+                );
+                return Ok(legacy);
+            }
+        }
+        Ok(canonical)
+    }
+}
+
 pub(super) struct AbsoluteEncoder {
     pub namespace: &'static str,
     pub weight_prefix: &'static str,
@@ -88,6 +113,7 @@ pub(super) struct AbsoluteEncoder {
     pub token_types: Option<usize>,
     pub position_encoding: PositionEncoding,
     pub normalization: AbsoluteNormalization,
+    pub norm_names: LayerNormNames,
     pub epsilon: f32,
     pub activation: Activation,
 }
@@ -176,10 +202,11 @@ impl AbsoluteEncoder {
             },
         };
         let norm = |roles: &mut Roles<'_>, path: &str, width| -> Result<NormSpec> {
+            let [scale, bias] = self.norm_names.select(roles, path)?;
             Ok(NormSpec {
                 kind: NormalizationKind::Layer,
-                weight: roles.take(&format!("{path}.weight"), &[width])?,
-                bias: Some(roles.take(&format!("{path}.bias"), &[width])?),
+                weight: roles.take(&scale, &[width])?,
+                bias: Some(roles.take(&bias, &[width])?),
                 epsilon: self.epsilon,
             })
         };

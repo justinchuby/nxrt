@@ -400,6 +400,7 @@ fn definition(
         epsilon: g.epsilon,
         transform_bias: c.classifier_bias.unwrap_or(false),
         norm_bias,
+        norm_names: Default::default(),
         decoder_bias: c.decoder_bias.unwrap_or(true),
     };
     let head = if task == EncoderTask::MaskedLanguage {

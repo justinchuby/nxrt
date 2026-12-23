@@ -175,6 +175,8 @@ pub enum EncoderHead {
     },
     /// Emit per-token vocabulary logits after the checkpoint's masked-language transform.
     MaskedLanguageModel(Box<MaskedLanguageHead>),
+    /// Emit both per-token vocabulary logits and the first-token sentence relationship logits.
+    BertPretraining(Box<BertPretrainingHead>),
     /// Emit one vector of raw scores from the first token of the sequence.
     SequenceClassification(Box<SequenceClassificationHead>),
     /// Apply a task-selected projection, optionally after a normalized transform.
@@ -194,6 +196,12 @@ pub struct MaskedLanguageHead {
     pub transform: PredictionTransform,
     pub decoder: LinearWeights,
     pub vocab_size: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct BertPretrainingHead {
+    pub masked: MaskedLanguageHead,
+    pub sentence: SequenceClassificationHead,
 }
 
 #[derive(Clone, Debug)]
@@ -306,7 +314,7 @@ pub struct BuiltEncoderModel {
     pub output_dim: usize,
     pub max_sequence_length: usize,
     pub pooling: EncoderPooling,
-    /// Name of the first graph output; span models also publish `end_logits`.
+    /// Name of the first graph output; additional outputs are described by `graph`.
     pub output_name: String,
     pub is_diffusion: bool,
     pub output_vocab: Option<usize>,
@@ -314,7 +322,11 @@ pub struct BuiltEncoderModel {
 
 enum HeadValues {
     Single(Value),
-    Span { start: Value, end: Value },
+    Pair {
+        primary: Value,
+        secondary: Value,
+        secondary_name: &'static str,
+    },
 }
 
 /// Optional explicit request ports for token-based encoders.
@@ -428,6 +440,40 @@ impl NonCausalEncoder {
         let x = self.make_linear(&transform.dense)?.forward(op, x)?;
         let x = transform.activation.forward(op, x)?;
         self.apply_norm(op, &transform.norm, x)
+    }
+
+    fn masked_language_logits(
+        &self,
+        op: &mut OpBuilder<'_>,
+        head: &MaskedLanguageHead,
+        x: Value,
+    ) -> Result<Value> {
+        let x = self.prediction_transform(op, &head.transform, x)?;
+        self.make_linear(&head.decoder)?.forward(op, x)
+    }
+
+    fn sequence_classification_logits(
+        &self,
+        op: &mut OpBuilder<'_>,
+        head: &SequenceClassificationHead,
+        x: &Value,
+    ) -> Result<Value> {
+        let first = first_token(op, x)?;
+        let x = self.make_linear(&head.transform)?.forward(op, first)?;
+        let x = match head.activation {
+            ClassifierActivation::Elementwise(activation) => activation.forward(op, x)?,
+            ClassifierActivation::Tanh => op.unary("Tanh", &x)?,
+        };
+        let output = self.make_linear(&head.output)?;
+        if output.output_width() != head.labels {
+            return Err(bad(format!(
+                "sequence classifier {:?} has {} rows but declares {} labels; restore the original label projection",
+                head.output.weight,
+                output.output_width(),
+                head.labels
+            )));
+        }
+        output.forward(op, x)
     }
 
     fn apply_norm(&self, op: &mut OpBuilder<'_>, spec: &NormSpec, x: Value) -> Result<Value> {
@@ -1227,8 +1273,7 @@ impl NonCausalEncoder {
                         Ok((HeadValues::Single(x), "hidden_states", *output_dim, false, None))
                     }
                     EncoderHead::MaskedLanguageModel(head) => {
-                        let normed = self.prediction_transform(scope, &head.transform, x)?;
-                        let logits = self.make_linear(&head.decoder)?.forward(scope, normed)?;
+                        let logits = self.masked_language_logits(scope, head, x)?;
                         Ok((
                             HeadValues::Single(logits),
                             "logits",
@@ -1237,30 +1282,28 @@ impl NonCausalEncoder {
                             Some(head.vocab_size),
                         ))
                     }
+                    EncoderHead::BertPretraining(head) => {
+                        if head.sentence.labels != 2 {
+                            return Err(bad(format!(
+                                "BERT sentence relationship requires two output rows, got {}; restore the original sentence head",
+                                head.sentence.labels
+                            )));
+                        }
+                        let sentence = self.sequence_classification_logits(scope, &head.sentence, &x)?;
+                        let masked = self.masked_language_logits(scope, &head.masked, x)?;
+                        Ok((HeadValues::Pair {
+                            primary: masked,
+                            secondary: sentence,
+                            secondary_name: "seq_relationship_logits",
+                        }, "prediction_logits", head.masked.vocab_size, false, Some(head.masked.vocab_size)))
+                    }
                     EncoderHead::SequenceClassification(head) => {
-                        let first = scope.onnx(
-                            "Gather",
-                            &[(&x).into(), Input::I64(0)],
-                            &[("axis", Attribute::Int(1))],
-                        )?;
-                        let transformed =
-                            self.make_linear(&head.transform)?.forward(scope, first)?;
-                        let activated = match head.activation {
-                            ClassifierActivation::Elementwise(activation) => activation.forward(scope, transformed)?,
-                            ClassifierActivation::Tanh => {
-                                scope.onnx("Tanh", &[(&transformed).into()], &[])?
-                            }
-                        };
-                        let logits = self.make_linear(&head.output)?.forward(scope, activated)?;
+                        let logits = self.sequence_classification_logits(scope, head, &x)?;
                         Ok((HeadValues::Single(logits), "logits", head.labels, false, None))
                     }
                     EncoderHead::Classification(head) => {
                         let x = match head.task {
-                            ClassificationTask::SequenceCls => scope.onnx(
-                                "Gather",
-                                &[(&x).into(), Input::I64(0)],
-                                &[("axis", Attribute::Int(1))],
-                            )?,
+                            ClassificationTask::SequenceCls => first_token(scope, &x)?,
                             ClassificationTask::SequenceMean => mean_pool(scope, x, attention_mask.as_ref())?,
                             ClassificationTask::Token | ClassificationTask::Span => x,
                         };
@@ -1284,7 +1327,7 @@ impl NonCausalEncoder {
                                 &[(&logits).into(), Input::I64(index)],
                                 &[("axis", Attribute::Int(-1))],
                             );
-                            Ok((HeadValues::Span { start: column(0)?, end: column(1)? },
+                            Ok((HeadValues::Pair { primary: column(0)?, secondary: column(1)?, secondary_name: "end_logits" },
                                 "start_logits", 1, false, None))
                         } else {
                             Ok((HeadValues::Single(logits), "logits", width, false, None))
@@ -1324,9 +1367,13 @@ impl NonCausalEncoder {
 
         match final_out {
             HeadValues::Single(value) => graph.output(output_name, &value)?,
-            HeadValues::Span { start, end } => {
-                graph.output(output_name, &start)?;
-                graph.output("end_logits", &end)?;
+            HeadValues::Pair {
+                primary,
+                secondary,
+                secondary_name,
+            } => {
+                graph.output(output_name, &primary)?;
+                graph.output(secondary_name, &secondary)?;
             }
         }
         let built_graph = graph.finish()?;
@@ -1729,6 +1776,14 @@ fn mean_pool(op: &mut OpBuilder<'_>, rows: Value, mask: Option<&Value>) -> Resul
         &[("keepdims", Attribute::Int(0))],
     )?;
     op.div(&summed, &count)
+}
+
+fn first_token(op: &mut OpBuilder<'_>, rows: &Value) -> Result<Value> {
+    op.onnx(
+        "Gather",
+        &[rows.into(), Input::I64(0)],
+        &[("axis", Attribute::Int(1))],
+    )
 }
 
 /// Compute symmetric bidirectional ALiBi bias `[1, heads, seq, seq]` = `-slope_h * |i - j|`.

@@ -133,6 +133,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
             shared_groups: None,
             position_encoding: Default::default(),
             normalization: Default::default(),
+            norm_names: Default::default(),
             namespace: "distilbert",
             weight_prefix: "distilbert",
             hidden,
