@@ -294,7 +294,7 @@ fn certified_device_settings<'a>(
     {
         return Ok(None);
     }
-    match crate::hetero::validate_execution_subset(graph) {
+    match crate::hetero::validate_device_source(graph, plugin) {
         Ok(()) => {}
         Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
             tracing::trace!(%placement_summary, "keeping strict Device placement for this source graph");
@@ -368,7 +368,7 @@ fn build_exclusive(
                 policy,
             )
         }?.ok_or_else(|| SessionError::Internal(format!(
-            "provider '{}' lost its validated Device graph during placement. Rebuild with static tensor ports",
+            "provider '{}' lost its validated Device graph during placement. Check the registered geometry and tensor ports",
             plugin.name(),
         )))
     };

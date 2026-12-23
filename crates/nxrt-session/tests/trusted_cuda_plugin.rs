@@ -765,15 +765,7 @@ fn check_configured_fixed_pair_replay(
     let ledger = new_ledger();
     let mut gpu = build(source.clone(), true, ledger.clone())?;
     assert!(gpu.execution_provider_fallback_report().is_none());
-    assert_eq!(gpu.graph().num_nodes(), 1);
-    let artifact = gpu
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("one exact configured CUDA partition");
+    assert_whole_cuda(&gpu);
     let in_slot = |name| {
         gpu.inputs()
             .iter()
@@ -792,7 +784,7 @@ fn check_configured_fixed_pair_replay(
     ];
     let mut dispositions = [PluginOutputDisposition::Resident; 3];
     dispositions[out_slot("y")] = PluginOutputDisposition::Host;
-    let invocation = artifact.kernel().prepare_device_invocation(&dispositions)?;
+    let invocation = gpu.prepare_resident_invocation(&dispositions)?;
     let query_symbol = if transition {
         let [_, nxrt_ir::Dim::Symbolic(symbol)] = source.value(source.inputs()[5]).shape() else {
             panic!("transition positions must share the declared width symbol");
@@ -1100,15 +1092,7 @@ fn check_configured_fixed_pair_replay(
                 continue;
             }
         };
-        assert_eq!(ordinary.graph().num_nodes(), 1);
-        let artifact = ordinary
-            .graph()
-            .nodes()
-            .values()
-            .next()
-            .unwrap()
-            .runtime_artifact::<PluginPartitionArtifact>()
-            .expect("strict CUDA partition");
+        assert_whole_cuda(&ordinary);
         let input = |name| {
             ordinary
                 .inputs()
@@ -1128,7 +1112,7 @@ fn check_configured_fixed_pair_replay(
         for (_, carry) in pairs {
             dispositions[carry] = PluginOutputDisposition::Resident;
         }
-        let invocation = artifact.kernel().prepare_device_invocation(&dispositions)?;
+        let invocation = ordinary.prepare_resident_invocation(&dispositions)?;
         let error = invocation
             .prepare_fixed_pair_replay(&HashMap::new(), &pairs, storage)
             .err()

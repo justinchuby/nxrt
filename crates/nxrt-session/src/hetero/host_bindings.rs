@@ -205,10 +205,15 @@ impl HeterogeneousExecutor {
             group.loans.push(loan);
             group.order.push(index);
         }
-        self.inputs.bind(inputs, |id| past.contains(&id))?;
+        let extents = self.inputs.bind_extents(inputs, |id| past.contains(&id))?;
 
         let mut outputs = DeviceBindingOutputs::with_capacity(self.outputs.len());
-        self.dispatch(inputs, lane, Publication::Bound(&mut plan, &mut outputs))?;
+        self.dispatch(
+            inputs,
+            &extents,
+            lane,
+            Publication::Bound(&mut plan, &mut outputs),
+        )?;
         let mut stats = vec![DeviceBindingTransferStats::default(); external.len()];
         for group in plan.regions.values() {
             for (&index, loan) in group.order.iter().zip(&group.loans) {

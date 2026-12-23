@@ -211,9 +211,13 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         const void *x;
         void *stream, *y;
         OrtValue *output;
-        const int64_t shape[] = {1};
+        size_t bytes;
         CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
         CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->GetTensorSizeInBytes(input, &bytes));
+        if (!bytes || bytes % sizeof(float))
+            return api->CreateStatus(ORT_FAIL, "expected a nonempty float vector");
+        const int64_t shape[] = {(int64_t)(bytes / sizeof(float))};
         CHECK(api->GetTensorData(input, &x));
         CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
         CHECK(api->GetTensorMutableData(output, &y));
@@ -223,7 +227,7 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
             *queue->deferred = (struct DeferredCall){x, y, queue};
             return NULL;
         }
-        *(float *)y = *(const float *)x;
+        memcpy(y, x, bytes);
         queue->pending = y; // The increment only happens during Flush.
         if (dynamic_scratch && *(const float *)x != 0) {
             const OrtMemoryInfo *memory;
@@ -869,7 +873,7 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
     CHECK(api->GetTensorData(src[0], &from));
     CHECK(api->GetTensorMutableData(dst[0], &to));
     size_t bytes = sizeof(float) * (mode == 1 ? 2 : 1);
-    if (mode == 5 || mode == 6 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 19 || mode == 21)
+    if (mode == 5 || mode == 6 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 19 || mode == 20 || mode == 21)
         CHECK(api->GetTensorSizeInBytes(src[0], &bytes));
     if (mode == 19 || mode == 20) {
         // Synchronous uploads and downloads can both omit the stream.

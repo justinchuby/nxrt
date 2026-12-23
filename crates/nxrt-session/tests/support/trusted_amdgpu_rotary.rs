@@ -52,20 +52,13 @@ fn strict_symbolic_rocm_applies_rotary_embedding_to_resident_inputs()
         }
         let amd = source(graph).execution_provider(provider.clone()).build()?;
         assert!(amd.execution_provider_fallback_report().is_none());
-        assert_eq!(amd.graph().num_nodes(), 1);
-        assert_eq!(
-            amd.graph().nodes().values().next().unwrap().op_type,
-            PLUGIN_FUSED_OP
-        );
-        let artifact = amd
-            .graph()
+        assert_whole_rocm(&amd);
+        let compiled_source = provider
+            .resident_program_source(&amd)?
             .nodes()
             .values()
             .next()
-            .unwrap()
-            .runtime_artifact::<PluginPartitionArtifact>()
             .unwrap();
-        let compiled_source = artifact.shape_graph().nodes().values().next().unwrap();
         assert_eq!(
             compiled_source.inputs().len(),
             if empty_slot { 4 } else { 3 }
@@ -243,17 +236,9 @@ fn strict_symbolic_rocm_fuses_rotary_phase_with_resident_weights_and_reversed_re
         .build()?;
     let mut cpu = source(graph).device(DevicePreference::Cpu).build()?;
     assert!(session.execution_provider_fallback_report().is_none());
-    assert_eq!(session.graph().num_nodes(), 1);
-    let node = session.graph().nodes().values().next().unwrap();
-    assert_eq!(node.op_type, PLUGIN_FUSED_OP);
-    assert_eq!(
-        node.input_values().count(),
-        1,
-        "axes and weights are not feeds"
-    );
-    let artifact = node.runtime_artifact::<PluginPartitionArtifact>().unwrap();
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-    let region = artifact.shape_graph();
+    assert_whole_rocm(&session);
+    let region = provider.resident_program_source(&session)?;
+    assert_eq!(region.inputs().len(), 1, "axes and weights are not feeds");
     assert_eq!(region.num_nodes(), 5);
     assert!(
         region

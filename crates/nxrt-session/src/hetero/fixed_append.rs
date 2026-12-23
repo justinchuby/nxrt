@@ -10,14 +10,10 @@ use nxrt_ir::{Dim, SymbolId};
 /// A thread-local lane retaining two private, fixed-capacity state ports.
 /// The lane starts with an empty prefix. Dropping it retires the replay.
 pub struct FixedAppendLane<'a> {
-    target: Target<'a>,
+    execution: &'a mut HeterogeneousExecutor,
+    bindings: HostBindings,
     route: Route,
     replay: PreparedDeviceReplay,
-}
-
-enum Target<'a> {
-    Single(&'a Graph, TensorInputPlan<&'a Graph>),
-    Mixed(&'a mut HeterogeneousExecutor, HostBindings),
 }
 
 struct Route {
@@ -41,61 +37,35 @@ impl<'a> SessionExecutionLane<'a> {
         pairs: [(&str, &str); 2],
         maximum_rows: usize,
     ) -> Result<FixedAppendLane<'a>> {
-        let graph = self.plan.graph();
-        let (inputs, outputs, writer) = match &*self.plan {
-            SessionPlan::Selected(exec) => {
-                let provider = exec
-                    .provider()
-                    .as_any()
-                    .and_then(|p| p.downcast_ref::<crate::PluginExecutionProvider>())
-                    .ok_or_else(unsupported)?;
-                let artifact = provider.resident_partition_artifact(graph)?;
-                let compiled = artifact.shape_graph();
-                let aligned = |ports: &[ValueId], ids: &[ValueId]| {
-                    ports.len() == ids.len()
-                        && ports.iter().zip(ids).all(|(&port, &id)| {
-                            let a = compiled.value(port);
-                            let b = graph.value(id);
-                            a.name == b.name && a.dtype() == b.dtype() && a.shape() == b.shape()
-                        })
-                };
-                if !aligned(compiled.inputs(), graph.inputs())
-                    || !aligned(compiled.outputs(), graph.outputs())
-                {
-                    return Err(unsupported());
-                }
-                (graph.inputs().to_vec(), graph.outputs(), artifact.kernel())
-            }
-            SessionPlan::Mixed { execution, .. } => {
-                let index = execution.first_device.ok_or_else(unsupported)?;
-                let part = &execution.partitions[index];
-                let PartitionRunner::Device(call) = &part.runner else {
-                    return Err(unsupported());
-                };
-                if execution
-                    .partitions
-                    .iter()
-                    .skip(index + 1)
-                    .any(|p| matches!(p.runner, PartitionRunner::Device(_)))
-                    || part
-                        .input_feeds
-                        .iter()
-                        .any(|f| !matches!(f.source, InputSource::External))
-                {
-                    return Err(unsupported());
-                }
-                for (input, output) in pairs {
-                    if execution.boundary_ports().route(Some(input), output)?.0 != index {
-                        return Err(unsupported());
-                    }
-                }
-                (
-                    part.input_feeds.iter().map(|f| f.value).collect(),
-                    part.output_values.as_slice(),
-                    call.invocation.kernel(),
-                )
-            }
+        let SessionPlan::Mixed { execution, .. } = self.plan else {
+            return Err(unsupported());
         };
+        let graph = execution.graph();
+        let index = execution.first_device.ok_or_else(unsupported)?;
+        let part = &execution.partitions[index];
+        let PartitionRunner::Device(call) = &part.runner else {
+            return Err(unsupported());
+        };
+        if execution
+            .partitions
+            .iter()
+            .skip(index + 1)
+            .any(|p| matches!(p.runner, PartitionRunner::Device(_)))
+            || part
+                .input_feeds
+                .iter()
+                .any(|f| !matches!(f.source, InputSource::External))
+        {
+            return Err(unsupported());
+        }
+        for (input, output) in pairs {
+            if execution.boundary_ports().route(Some(input), output)?.0 != index {
+                return Err(unsupported());
+            }
+        }
+        let inputs: Vec<_> = part.input_feeds.iter().map(|f| f.value).collect();
+        let outputs = part.output_values.as_slice();
+        let writer = call.invocation.kernel();
 
         if inputs.len() != 6
             || outputs.len() != 3
@@ -145,18 +115,11 @@ impl<'a> SessionExecutionLane<'a> {
         let invocation = writer.prepare_device_invocation(&policy)?;
         let replay =
             invocation.prepare_fixed_pair_replay(&capacity, &pairs, FixedReplayStorage::Append)?;
-        let target = match self.plan {
-            SessionPlan::Selected(exec) => {
-                Target::Single(exec.graph(), TensorInputPlan::from_graph(exec.graph()))
-            }
-            SessionPlan::Mixed { execution, .. } => {
-                let mut bindings = HostBindings::default();
-                bindings.bound.extend(present);
-                Target::Mixed(execution, bindings)
-            }
-        };
+        let mut bindings = HostBindings::default();
+        bindings.bound.extend(present);
         Ok(FixedAppendLane {
-            target,
+            execution,
+            bindings,
             route,
             replay,
         })
@@ -209,46 +172,21 @@ impl FixedAppendLane<'_> {
         }
         let route = &self.route;
         let private = |id| route.past.contains(&id);
-        let extents = match &mut self.target {
-            Target::Single(_, ports) => ports.bind_extents(inputs, private)?,
-            Target::Mixed(exec, _) => exec.inputs.bind_extents(inputs, private)?,
-        };
+        let extents = self.execution.inputs.bind_extents(inputs, private)?;
         let mut turn = self.replay.begin_turn()?;
-        let mut binding = Submission {
+        let binding = Submission {
             route,
             extents: &extents,
             turn: &mut turn,
         };
-        let outputs = match &mut self.target {
-            Target::Single(graph, ports) => {
-                let (id, bytes) = binding.run(ports, inputs)?;
-                let metadata = graph.value(id);
-                let mut outputs = crate::DeviceBindingOutputs::from_iter([None, None, None]);
-                outputs[route.slot] = Some(Tensor::from_raw(
-                    metadata.dtype(),
-                    metadata
-                        .shape()
-                        .iter()
-                        .map(|dim| match dim {
-                            Dim::Static(n) => Ok(*n),
-                            Dim::Symbolic(s) => extents.get(s).copied().ok_or_else(unsupported),
-                        })
-                        .collect::<Result<Vec<_>>>()?,
-                    &bytes,
-                )?);
-                outputs
-            }
-            Target::Mixed(exec, plan) => {
-                let mut outputs = crate::DeviceBindingOutputs::with_capacity(exec.outputs.len());
-                exec.execute_bound_plan(
-                    inputs,
-                    &mut DeviceLane::default(),
-                    Publication::Bound(plan, &mut outputs),
-                    Some(binding),
-                )?;
-                outputs
-            }
-        };
+        let mut outputs = crate::DeviceBindingOutputs::with_capacity(self.execution.outputs.len());
+        self.execution.execute_bound_plan(
+            inputs,
+            &extents,
+            &mut DeviceLane::default(),
+            Publication::Bound(&mut self.bindings, &mut outputs),
+            Some(binding),
+        )?;
         turn.commit()?;
         Ok(outputs)
     }
@@ -399,6 +337,10 @@ mod tests {
             let before = counts();
             let ledger = LeaseLedger::new_for_device(DeviceKey::device(7), 64 << 20, 0, 0);
             let mut session = build(&path, mixed, ledger.clone());
+            assert_eq!(
+                session.heterogeneous_plan().unwrap().partitions.len(),
+                if mixed { 2 } else { 1 }
+            );
             let width = if mixed { 1 } else { 2 };
             let mut swapped = PAIRS;
             swapped.reverse();
@@ -458,7 +400,7 @@ mod tests {
                 assert!(prefill(&mut lane, 3).is_err());
                 let outputs = prefill(&mut lane, 2).unwrap();
                 let y = outputs[2].as_ref().unwrap();
-                assert_eq!(y.shape(), [1, 1, 2, 1]);
+                assert_eq!(y.shape, [1, 1, 2, 1]);
                 assert_eq!(y.to_vec_f32(), [3., 6.]);
                 assert_eq!(step(&mut lane, 2, 3, 0).unwrap(), 40.);
                 lane.truncate(0).unwrap();
