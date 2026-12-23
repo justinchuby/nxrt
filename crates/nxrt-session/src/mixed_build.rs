@@ -54,7 +54,7 @@ pub(crate) fn compiled_host_fallback(
     reason = "Cold ordered construction reuses the caller's preparation, model path, and load limits"
 )]
 pub(super) fn try_build_ordered_host_cover(
-    graph: &Graph,
+    graph: &Arc<Graph>,
     weights: &Arc<WeightStore>,
     slots: &[ProviderPlacement],
     cpu: &Arc<dyn ExecutionProvider>,
@@ -81,11 +81,12 @@ pub(super) fn try_build_ordered_host_cover(
     let mut providers = slots.to_vec();
     let compile_fallback = || compiled_host_fallback(cpu, weights, limits);
     let plan = match crate::hetero::plan_ordered_host_cover(
-        crate::hetero::HostCoverSource::Borrowed(graph),
+        graph,
         &mut providers,
         weights,
         limits,
         model_path,
+        preparation,
         Some(&compile_fallback),
     ) {
         Ok(Some(plan)) => plan,
@@ -111,7 +112,7 @@ pub(super) fn try_build_ordered_host_cover(
 }
 
 pub(super) fn try_build_homogeneous_host_cover(
-    graph: &Graph,
+    graph: &Arc<Graph>,
     weights: &Arc<WeightStore>,
     provider: ProviderPlacement,
     mode: BuildPlacement,
@@ -141,16 +142,25 @@ pub(super) fn try_build_homogeneous_host_cover(
     let mut providers = [provider];
     let plan = if ordered {
         crate::hetero::plan_ordered_host_cover(
-            crate::hetero::HostCoverSource::Borrowed(graph),
+            graph,
             &mut providers,
             weights,
             limits,
             path,
+            mode.preparation,
             None,
         )
     } else {
-        crate::hetero::plan_automatic_host_split(graph, &mut providers, weights, limits, path, None)
-            .map(AutomaticHostCover::into_split)
+        crate::hetero::plan_automatic_host_split(
+            graph,
+            &mut providers,
+            weights,
+            limits,
+            path,
+            mode.preparation,
+            None,
+        )
+        .map(AutomaticHostCover::into_split)
     };
     match plan {
         Ok(Some(plan)) => build_host_candidate(
@@ -363,6 +373,7 @@ pub(super) fn build_with_placement(
     {
         return build_whole_candidate(graph, weights, ep, environment);
     }
+    let graph = Arc::new(graph);
     if !environment.placement_mode.hetero_enabled
         && let Some(exec) = try_build_homogeneous_host_cover(
             &graph,
@@ -387,8 +398,14 @@ pub(super) fn build_with_placement(
         placement_mode,
         selected,
     } = environment;
-    build_selected_for_session(graph, weights, ep, placement_mode, selected)
-        .map(SessionPlan::direct)
+    build_selected_for_session(
+        Arc::unwrap_or_clone(graph),
+        weights,
+        ep,
+        placement_mode,
+        selected,
+    )
+    .map(SessionPlan::direct)
 }
 
 struct CertifiedDevice<'a> {
@@ -632,7 +649,7 @@ fn automatic_host_fallback(
 }
 
 fn try_build(
-    graph: &Graph,
+    graph: &Arc<Graph>,
     weights: &Arc<WeightStore>,
     ep: &Arc<dyn ExecutionProvider>,
     environment: &mut SessionBuildEnvironment,
@@ -700,6 +717,7 @@ fn try_build(
                 weights,
                 limits,
                 environment.selected.model_path.as_deref(),
+                environment.placement_mode.preparation,
                 prepare,
             )
         };

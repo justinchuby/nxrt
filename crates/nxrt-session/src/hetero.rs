@@ -272,7 +272,7 @@ impl HeterogeneousPlan {
                 .all(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
     }
 
-    pub(crate) fn retain_host_discovery_context(
+    fn retain_host_discovery_context(
         &mut self,
         weights: &Arc<WeightStore>,
         preparation: crate::PreparationOptions,
@@ -627,11 +627,12 @@ impl AutomaticHostCover {
 }
 
 pub(crate) fn plan_automatic_host_split(
-    graph: &Graph,
+    graph: &Arc<Graph>,
     providers: &mut [ProviderPlacement],
-    weights: &WeightStore,
+    weights: &Arc<WeightStore>,
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
+    preparation: crate::PreparationOptions,
     compile_fallback: Option<&PrepareHostFallback<'_>>,
 ) -> Result<AutomaticHostCover> {
     let Some(regions) = discover_host_cover_with_fallback(
@@ -654,31 +655,22 @@ pub(crate) fn plan_automatic_host_split(
     {
         return Ok(AutomaticHostCover::Whole);
     }
-    let mut plan = plan_host_cover(graph.clone(), regions, |ep| host_provider(providers, ep))?;
-    plan.host_model_path = model_path.map(Path::to_path_buf);
-    Ok(AutomaticHostCover::Split(plan))
+    bind_discovered_host_cover(graph, regions, providers, weights, model_path, preparation)
+        .map(AutomaticHostCover::Split)
 }
 
 pub(crate) type PrepareHostFallback<'a> =
     dyn Fn() -> Result<Option<Arc<dyn ExecutionProvider>>> + 'a;
 
-pub(crate) enum HostCoverSource<'a> {
-    Borrowed(&'a Graph),
-    Retained(Arc<Graph>),
-}
-
 pub(crate) fn plan_ordered_host_cover(
-    source: HostCoverSource<'_>,
+    graph: &Arc<Graph>,
     providers: &mut [ProviderPlacement],
-    weights: &WeightStore,
+    weights: &Arc<WeightStore>,
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
+    preparation: crate::PreparationOptions,
     compile_fallback: Option<&PrepareHostFallback<'_>>,
 ) -> Result<Option<HeterogeneousPlan>> {
-    let graph = match &source {
-        HostCoverSource::Borrowed(graph) => graph,
-        HostCoverSource::Retained(graph) => graph.as_ref(),
-    };
     let Some(regions) = discover_host_cover_with_fallback(
         graph,
         providers,
@@ -697,13 +689,24 @@ pub(crate) fn plan_ordered_host_cover(
     {
         return Ok(None);
     }
-    let graph = match source {
-        HostCoverSource::Borrowed(graph) => Arc::new(graph.clone()),
-        HostCoverSource::Retained(graph) => graph,
-    };
-    let mut plan = plan_host_cover(graph, regions, |ep| host_provider(providers, ep))?;
+    bind_discovered_host_cover(graph, regions, providers, weights, model_path, preparation)
+        .map(Some)
+}
+
+fn bind_discovered_host_cover(
+    graph: &Arc<Graph>,
+    regions: Vec<Partition>,
+    providers: &[ProviderPlacement],
+    weights: &Arc<WeightStore>,
+    model_path: Option<&Path>,
+    preparation: crate::PreparationOptions,
+) -> Result<HeterogeneousPlan> {
+    let mut plan = plan_host_cover(Arc::clone(graph), regions, |ep| {
+        host_provider(providers, ep)
+    })?;
     plan.host_model_path = model_path.map(Path::to_path_buf);
-    Ok(Some(plan))
+    plan.retain_host_discovery_context(weights, preparation)?;
+    Ok(plan)
 }
 
 fn discover_host_cover_with_fallback(

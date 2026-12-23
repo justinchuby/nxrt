@@ -626,6 +626,7 @@ fn build_ordered_with_policy(
             },
         );
     }
+    let graph = Arc::new(graph);
     if split_eligible && !hetero_enabled {
         for (index, provider) in std::iter::once(&primary).chain(&additional).enumerate() {
             let ep = EpId(index as u32);
@@ -705,7 +706,7 @@ fn build_ordered_with_policy(
         // Going directly to the single executor also avoids the automatic
         // host-string split for graphs known to be outside the split subset.
         build_selected_for_session(
-            graph,
+            Arc::unwrap_or_clone(graph),
             weights,
             primary,
             whole(Selection::Automatic),
@@ -716,7 +717,7 @@ fn build_ordered_with_policy(
         // The configured terminal fallback runs whole. Do not reopen
         // Host-cover discovery after the ordered candidates have declined.
         mixed::build_whole_candidate(
-            graph,
+            Arc::unwrap_or_clone(graph),
             weights,
             cpu,
             SessionBuildEnvironment {
