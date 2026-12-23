@@ -133,6 +133,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         let encoder = AbsoluteEncoder {
             embedding_projection: None,
             shared_groups: None,
+            relative_bias: None,
             namespace: "distilbert",
             weight_prefix: "distilbert",
             hidden,

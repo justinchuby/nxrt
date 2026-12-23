@@ -11,6 +11,8 @@ mod albert;
 mod masked_lm;
 #[path = "support/modernbert_native.rs"]
 mod modernbert;
+#[path = "support/mpnet_native.rs"]
+mod mpnet;
 #[path = "support/sequence_classification_native.rs"]
 mod sequence_classification;
 #[path = "support/t5_native.rs"]
@@ -156,6 +158,17 @@ fn write_mapped_checkpoint(
     source_name: impl Fn(&str) -> Option<String>,
     extra: &[(&str, &[usize], &[f32])],
 ) {
+    write_mapped_checkpoint_with_positions(root, weights, config, source_name, extra, None);
+}
+
+fn write_mapped_checkpoint_with_positions(
+    root: &Path,
+    weights: &Weights,
+    config: &Value,
+    source_name: impl Fn(&str) -> Option<String>,
+    extra: &[(&str, &[usize], &[f32])],
+    positions: Option<(&str, &[i64])>,
+) {
     fs::write(
         root.join("config.json"),
         serde_json::to_vec(config).unwrap(),
@@ -178,6 +191,14 @@ fn write_mapped_checkpoint(
     }
     for (name, shape, values) in extra {
         append((*name).into(), shape, values);
+    }
+    if let Some((name, values)) = positions {
+        let start = body.len();
+        body.extend(values.iter().flat_map(|x| x.to_le_bytes()));
+        header.insert(
+            name.into(),
+            json!({"dtype":"I64","shape":[1,values.len()],"data_offsets":[start,body.len()]}),
+        );
     }
     let mut header = serde_json::to_vec(&header).unwrap();
     header.resize(header.len().next_multiple_of(8), b' ');
@@ -265,11 +286,31 @@ fn reference_encoder(
 
 fn reference_blocks(
     weights: &Weights,
+    state: Vec<Vec<f32>>,
+    keep: &[i64],
+    epsilon: f32,
+    activation: impl Fn(f32) -> f32,
+    layer_order: impl IntoIterator<Item = usize>,
+) -> Vec<Vec<f32>> {
+    reference_blocks_with_bias(
+        weights,
+        state,
+        keep,
+        epsilon,
+        activation,
+        layer_order,
+        |_, _, _| 0.,
+    )
+}
+
+fn reference_blocks_with_bias(
+    weights: &Weights,
     mut state: Vec<Vec<f32>>,
     keep: &[i64],
     epsilon: f32,
     activation: impl Fn(f32) -> f32,
     layer_order: impl IntoIterator<Item = usize>,
+    bias: impl Fn(usize, usize, usize) -> f32,
 ) -> Vec<Vec<f32>> {
     for layer in layer_order {
         let role = |name| format!("encoder.layer.{layer}.{name}");
@@ -299,7 +340,10 @@ fn reference_blocks(
                                 .zip(&key[start..end])
                                 .map(|(q, k)| q * k)
                                 .sum::<f32>();
-                            (index, dot / (width as f32).sqrt())
+                            (
+                                index,
+                                dot / (width as f32).sqrt() + bias(head, token, index),
+                            )
                         })
                         .collect();
                     let max = scores

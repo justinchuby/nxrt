@@ -45,6 +45,12 @@ pub(super) struct SharedLayerGroups {
     pub inner_role: &'static str,
 }
 
+pub(super) struct SharedRelativeBias {
+    pub table: &'static str,
+    pub buckets: usize,
+    pub max_distance: usize,
+}
+
 pub(super) struct AbsoluteEncoder {
     pub namespace: &'static str,
     pub weight_prefix: &'static str,
@@ -58,6 +64,7 @@ pub(super) struct AbsoluteEncoder {
     pub positions: usize,
     pub context: usize,
     pub token_types: Option<usize>,
+    pub relative_bias: Option<SharedRelativeBias>,
     pub epsilon: f32,
     pub activation: Activation,
 }
@@ -106,6 +113,32 @@ impl AbsoluteEncoder {
             &key("embeddings.position_embeddings.weight"),
             &[self.positions, embedding_width],
         )?;
+        let position_ids = key("embeddings.position_ids");
+        if let Some(tensor) = roles.source.remove(position_ids.as_str()) {
+            ensure!(
+                tensor.dtype == DataType::Int64 && tensor.shape == [1, self.positions],
+                "legacy position buffer {position_ids:?} must have original Int64 shape [1, {}]; restore the checkpoint's canonical buffer",
+                self.positions
+            );
+            let bytes = set.tensor_bytes(&position_ids).ok_or_else(|| {
+                anyhow::anyhow!("missing mapped bytes for {position_ids:?}; restore the checkpoint's original position buffer")
+            })?;
+            ensure!(
+                bytes
+                    .chunks_exact(8)
+                    .enumerate()
+                    .all(|(i, value)| value == (i as i64).to_le_bytes()),
+                "legacy position buffer {position_ids:?} is not the canonical sequence; restore the original positions"
+            );
+        }
+        let positional = match &self.relative_bias {
+            Some(bias) => EncoderPosEncoding::T5RelativeBias {
+                table: roles.take(&key(bias.table), &[bias.buckets, heads])?,
+                num_buckets: bias.buckets,
+                max_distance: bias.max_distance,
+            },
+            None => EncoderPosEncoding::None,
+        };
         let norm = |roles: &mut Roles<'_>, path: &str, width| -> Result<NormSpec> {
             Ok(NormSpec {
                 kind: NormalizationKind::Layer,
@@ -151,7 +184,7 @@ impl AbsoluteEncoder {
                 },
                 qk_norm: EncoderQkNorm::None,
                 attn_out: roles.linear(&path(layer.attention_output), hidden, hidden, true)?,
-                positional: EncoderPosEncoding::None,
+                positional: positional.clone(),
                 symmetric_window: None,
                 attn_norm: None,
                 attn_post_norm: Some(norm(&mut roles, &path(layer.attention_norm), hidden)?),

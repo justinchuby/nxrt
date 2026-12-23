@@ -221,11 +221,11 @@ registry reserves all built-in keys from custom registration.
 `AlbertForMaskedLM`, `BertModel`,
 `BertForMaskedLM`, `DistilBertModel`, `DistilBertForMaskedLM`, `RobertaModel`,
 `RobertaForMaskedLM`, `XLMRobertaModel`, `XLMRobertaForMaskedLM`,
-`ModernBertModel`, and `ModernBertForMaskedLM` checkpoints,
+`ModernBertModel`, `ModernBertForMaskedLM`, `MPNetModel`, and `MPNetForMaskedLM` checkpoints,
 without their pooler or language model head. Their opset-29 graphs take
 batch-one Int64 `input_ids` and `attention_mask` (nonzero marks a visible key).
 ALBERT, BERT, and RoBERTa-family graphs additionally take `token_type_ids`;
-DistilBERT and ModernBERT have no segment input. RoBERTa and XLM-R
+DistilBERT, ModernBERT, and MPNet have no segment input. RoBERTa, XLM-R, and MPNet
 count non-padding tokens from `pad_token_id + 1` independently of the mask.
 All profiles return Float32 `hidden_states`. As with the decoder importer, an
 original Float32 checkpoint requires an explicit `dtype` or `torch_dtype`
@@ -240,6 +240,10 @@ ModernBERT preserves fused Q/K/V and GeGLU weights, with separate rotary bases
 for its global and bidirectional local layers. The local mask includes both
 boundaries at distance `local_attention / 2` and combines with the padding
 mask. Both the legacy periodic schedule and resolved `layer_types` are supported.
+
+MPNet uses padding-aware absolute embedding indices and a separate shared
+relative attention bias over physical token positions. Both bare and
+`mpnet.` checkpoint namespaces are supported.
 
 `import_masked_lm_checkpoint` selects the logits task for the supported
 `ForMaskedLM` architectures. It takes the same encoder inputs and returns

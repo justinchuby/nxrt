@@ -177,6 +177,7 @@ fn prepare_profile(
         let encoder = AbsoluteEncoder {
             embedding_projection: None,
             shared_groups: None,
+            relative_bias: None,
             namespace,
             weight_prefix: "roberta",
             hidden,
