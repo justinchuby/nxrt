@@ -8,8 +8,9 @@ use crate::{
     resolver::{PreparedComponentDecoder, PreparedDecoder},
     t5::{self, PreparedEncoderDecoder},
     vision::{
-        PreparedVision, VisionKind, clip_classifier, convnext, dinov2, mobilenet, poolformer,
-        resnet, vit,
+        PreparedVision, VisionKind, beit, clip_classifier, convnext, dinov2, dinov3_vit,
+        efficientnet, levit, mobilenet, mobilevit, poolformer, regnet, resnet, segformer,
+        siglip_classifier, swin, vit,
     },
 };
 use anyhow::Result;
@@ -83,6 +84,7 @@ impl FamilyRegistration {
 
 pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("albert").with_encoder(albert::prepare, true),
+    beit::REGISTRATION,
     FamilyRegistration::new("bert").with_encoder(bert::prepare, true),
     bert_generation::REGISTRATION,
     FamilyRegistration::new("bloom").with_causal(bloom::prepare),
@@ -96,7 +98,9 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("deit").with_vision(vit::prepare_deit),
     FamilyRegistration::new("dinov2").with_vision(dinov2::prepare),
     FamilyRegistration::new("dinov2_with_registers").with_vision(dinov2::prepare_with_registers),
+    dinov3_vit::REGISTRATION,
     FamilyRegistration::new("distilbert").with_encoder(distilbert::prepare, true),
+    efficientnet::REGISTRATION,
     FamilyRegistration::new("electra").with_encoder(electra::prepare, true),
     FamilyRegistration::new("falcon").with_causal(|bytes, _| falcon::prepare(bytes)),
     FamilyRegistration::new("fnet").with_encoder(fnet::prepare, false),
@@ -106,8 +110,10 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("gpt_neox").with_causal(|bytes, _| gpt_neox::prepare(bytes)),
     FamilyRegistration::new("gptj").with_causal(|bytes, _| gpt::prepare_gptj(bytes)),
     FamilyRegistration::new("ijepa").with_vision(vit::prepare_ijepa),
+    levit::REGISTRATION,
     FamilyRegistration::new("megatron-bert").with_encoder(bert::prepare_megatron, true),
     FamilyRegistration::new("mobilenet_v2").with_vision(mobilenet::prepare),
+    mobilevit::REGISTRATION,
     FamilyRegistration::new("modernbert").with_encoder(modernbert::prepare, true),
     FamilyRegistration::new("mpnet").with_encoder(mpnet::prepare, true),
     FamilyRegistration::new("mpt").with_causal(|bytes, _| mpt::prepare(bytes)),
@@ -117,12 +123,16 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("poolformer").with_vision(poolformer::prepare),
     qwen3_5::REGISTRATION,
     qwen3_5::TEXT_REGISTRATION,
+    regnet::REGISTRATION,
     FamilyRegistration::new("rembert").with_encoder(bert::prepare_rembert, true),
     FamilyRegistration::new("resnet").with_vision(resnet::prepare),
     FamilyRegistration::new("roberta").with_encoder(roberta::prepare, true),
     FamilyRegistration::new("roberta-prelayernorm")
         .with_encoder(roberta::prepare_prelayernorm, true),
     FamilyRegistration::new("roformer").with_encoder(roformer::prepare, true),
+    segformer::REGISTRATION,
+    siglip_classifier::REGISTRATION,
+    swin::REGISTRATION,
     FamilyRegistration::new("t5").with_encoder_decoder(t5::prepare),
     FamilyRegistration::new("vit").with_vision(vit::prepare),
     FamilyRegistration::new("vit_msn").with_vision(vit::prepare_msn),
