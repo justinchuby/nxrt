@@ -524,26 +524,9 @@ impl Executor {
         if let Some(outputs) = outputs {
             scope.bind_host_outputs(inputs, outputs)?;
         }
-        let result = scope.executor.run_scoped_mode(
-            &copied,
-            &HashMap::new(),
-            &scope.bindings,
-            RunMode::Eager,
-            None,
-            None,
-        );
-        // A graph kernel can be nested in another native executor without
-        // borrowing its workspace lane. Complete this independent host lane
-        // once, rather than retiring it as if it were an in-flight child loan.
-        if scope.executor.workspace_completion == WorkspaceCompletion::Pending {
-            scope.executor.finish_device_validation_boundary()?;
-        } else {
-            scope.executor.release_workspaces()?;
-        }
-        let ScopedRunResult::Executed(outputs) = result? else {
-            unreachable!("scoped host graph execution is eager")
-        };
-        Ok(outputs)
+        scope
+            .executor
+            .execute_eager_region(&copied, &scope.bindings, None)
     }
 
     /// One synchronous Host-input loan plus caller-owned persistent device I/O.

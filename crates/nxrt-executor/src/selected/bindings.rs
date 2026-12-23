@@ -1735,18 +1735,7 @@ impl Executor {
         &mut self,
         inputs: &[(&str, crate::HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        let result = self.run_scoped_mode(
-            inputs,
-            &HashMap::new(),
-            &ExternalBindings::default(),
-            RunMode::Eager,
-            None,
-            None,
-        );
-        self.release_workspaces()?;
-        let ScopedRunResult::Executed(outputs) = result? else {
-            unreachable!("eager runs execute")
-        };
+        let outputs = self.execute_eager_region(inputs, &ExternalBindings::default(), None)?;
         outputs.into_iter().map(|output| match output {
             Some(SessionOutput::Tensor(tensor)) => Ok(tensor),
             Some(SessionOutput::Sequence(_) | SessionOutput::MapSequence(_) | SessionOutput::Map(_)) => Err(RuntimeError::SequenceOp { op: "<graph output>".into(), reason: "run_host_inputs returns only tensor outputs; use run_outputs with owned Tensor inputs for container graph outputs".into() }),
@@ -1800,9 +1789,7 @@ impl Executor {
             map_inputs: &bound_maps,
             ..Default::default()
         };
-        let result = self.run_scoped(inputs, &HashMap::new(), &external);
-        self.release_workspaces()?;
-        result?
+        self.execute_eager_region(inputs, &external, None)?
             .into_iter()
             .map(|output| {
                 output.ok_or_else(|| {
@@ -1864,20 +1851,7 @@ impl Executor {
         external: &ExternalBindings<'_>,
         submission: DeviceValidationSubmission,
     ) -> Result<crate::DeviceBindingOutputs> {
-        let result = self.run_scoped_mode(
-            inputs,
-            &HashMap::new(),
-            external,
-            RunMode::Eager,
-            Some(submission),
-            None,
-        );
-        self.release_workspaces()?;
-        let outputs = match result? {
-            ScopedRunResult::Executed(outputs) => outputs,
-            ScopedRunResult::NotCapturable(_) => unreachable!("eager runs are always executed"),
-        };
-        outputs
+        self.execute_eager_region(inputs, external, Some(submission))?
             .into_iter()
             .map(|output| match output {
                 None => Ok(None),
@@ -1940,7 +1914,7 @@ impl Executor {
             &HashMap::new(),
             &external,
             RunMode::Capture,
-            None,
+            run::RunBoundary::Region(None),
             None,
         );
         self.scratch_external_bindings = external.into_scratch();
@@ -2137,7 +2111,7 @@ impl Executor {
             &HashMap::new(),
             &external,
             RunMode::Replay,
-            Some(validation_submission),
+            run::RunBoundary::Region(Some(validation_submission)),
             Some(artifact_requirement),
         );
         self.scratch_external_bindings = external.into_scratch();
