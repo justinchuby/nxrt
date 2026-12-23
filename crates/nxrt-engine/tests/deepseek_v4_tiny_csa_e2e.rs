@@ -12,7 +12,7 @@ use nxrt_engine::{
 };
 use nxrt_ir::DataType;
 use nxrt_memory_api::Tier;
-use nxrt_metadata::{CompressionRatio, StateGroupProperties, StateKind, StatePortRole};
+use nxrt_metadata::{CompressedRecordContract, CompressionRatio, StateKind, StatePortRole};
 #[cfg(feature = "native-cuda")]
 use nxrt_session::{DevicePreference, InferenceSession};
 
@@ -371,9 +371,8 @@ fn exact_21_ratio4_20_ratio128_schedule_advances_through_session() {
         })
         .map(|group| {
             let layer = group.ports[0].layer.expect("compressed layer index");
-            let Some(StateGroupProperties::CompressedAttention { ratio, .. }) = group.properties
-            else {
-                panic!("compressed group requires typed properties");
+            let Some(CompressedRecordContract { ratio, .. }) = group.compression else {
+                panic!("compressed group requires a compression contract");
             };
             (layer, ratio)
         })
@@ -726,8 +725,8 @@ fn malformed_state_metadata_refuses_before_cuda_provider_and_vmm_construction() 
         (
             "unknown-field",
             document.replacen(
-                "            kind: compressed_attention\n            properties:",
-                "            kind: compressed_attention\n            future_layout: tiled\n            properties:",
+                "            kind: compressed_attention\n            compression:",
+                "            kind: compressed_attention\n            future_layout: tiled\n            compression:",
                 1,
             ),
             ExpectedRefusal::InvalidDocument,
@@ -735,8 +734,8 @@ fn malformed_state_metadata_refuses_before_cuda_provider_and_vmm_construction() 
         (
             "arbitrary-state-source",
             document.replacen(
-                "            kind: compressed_attention\n            properties:",
-                "            kind: compressed_attention\n            source:\n              path: ../../foreign-state.bin\n            properties:",
+                "            kind: compressed_attention\n            compression:",
+                "            kind: compressed_attention\n            source:\n              path: ../../foreign-state.bin\n            compression:",
                 1,
             ),
             ExpectedRefusal::InvalidDocument,

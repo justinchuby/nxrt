@@ -8,10 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::schema::{
-    ShapeRecurrence, StateAliasing, StateCheckpointContract, StateGroupContract,
-    StateGroupProperties, StateKind, StateManagement, StatePortAlias, StateReleaseBoundary,
-    StateReuse, StateUpdate, TensorContract, WorkflowCarry, WorkflowSpec, WorkflowStateClass,
-    WorkflowStateScope, WorkflowStep,
+    CompressedRecordContract, ShapeRecurrence, StateAliasing, StateCheckpointContract,
+    StateGroupContract, StateGroupExtension, StateKind, StateManagement, StatePortAlias,
+    StateReleaseBoundary, StateReuse, StateUpdate, TensorContract, WindowRetention, WorkflowCarry,
+    WorkflowSpec, WorkflowStateClass, WorkflowStateScope, WorkflowStep,
 };
 
 /// Stable semantic identity of one mutable workflow location.
@@ -160,7 +160,9 @@ pub struct ResolvedStateGroup {
     /// Includes the group's declared lifecycle capabilities and cascade dependencies.
     pub service: StateServiceParticipation,
     pub coordinate: Option<StateCoordinateAxis>,
-    pub properties: Option<StateGroupProperties>,
+    pub retention: Option<WindowRetention>,
+    pub compression: Option<CompressedRecordContract>,
+    pub extension: Option<Box<StateGroupExtension>>,
     pub layout: String,
     pub update: StateUpdate,
     pub logical_lengths: Option<StateIdentity>,
@@ -191,7 +193,9 @@ impl ResolvedStateGroup {
             coordinate: group
                 .sequence_axis
                 .map(|axis| StateCoordinateAxis { domain, axis }),
-            properties: group.properties.clone(),
+            retention: group.retention,
+            compression: group.compression,
+            extension: group.extension.clone(),
             layout: group.layout.clone(),
             update: group.update.clone().unwrap_or(StateUpdate::Append),
             logical_lengths: group.logical_lengths.clone().map(StateIdentity),

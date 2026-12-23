@@ -714,11 +714,6 @@ fn workflow_must_keep_authored_state_reuse_and_capabilities() {
             },
         )
         .build();
-    assert_eq!(
-        authored.properties,
-        Some(nxrt_metadata::StateGroupProperties::LinearAttention)
-    );
-    group.properties = authored.properties.clone();
     group.reuse = authored.reuse;
     group.capabilities = authored.capabilities.clone();
     let seed = port.initializer.as_ref().unwrap();
@@ -784,71 +779,32 @@ fn workflow_must_keep_authored_state_reuse_and_capabilities() {
     };
     let serialized = serde_json::to_vec(&metadata).unwrap();
     let reopened = assemble(serde_json::from_slice(&serialized).unwrap()).unwrap();
+    let workflow = &reopened
+        .metadata()
+        .unwrap()
+        .pipeline
+        .as_ref()
+        .unwrap()
+        .workflow;
     assert_eq!(
-        reopened
-            .metadata()
-            .unwrap()
-            .pipeline
-            .as_ref()
-            .unwrap()
-            .workflow
-            .serving
-            .as_ref()
-            .unwrap()
-            .state_service
-            .groups[&authored.name]
-            .properties,
-        authored.properties
+        workflow.serving.as_ref().unwrap().state_service.groups[&authored.name],
+        group
     );
-
-    for incompatible in [
-        nxrt_metadata::StateGroupProperties::Philox4x32Ten,
-        nxrt_metadata::StateGroupProperties::Lstm,
-        nxrt_metadata::StateGroupProperties::StreamingWindow {
-            width: NonZeroUsize::MIN,
-            hop: NonZeroUsize::new(2).unwrap(),
-            zero_pad: true,
-        },
-    ] {
-        let mut candidate = metadata.clone();
-        candidate
-            .pipeline
-            .as_mut()
-            .unwrap()
-            .workflow
-            .serving
-            .as_mut()
-            .unwrap()
-            .state_service
-            .groups
-            .get_mut(&authored.name)
-            .unwrap()
-            .properties = Some(incompatible);
-        let error = finalize_metadata(candidate, [("recur", graph)], |_| false).unwrap_err();
-        assert!(
-            error.to_string().contains("incompatible tensor contracts"),
-            "{error}"
-        );
-    }
-
-    let mut missing_profile = metadata.clone();
-    missing_profile
+    // Recurrent state is described by actual ports, recurrence and update. An
+    // operator tag cannot stand in for a compatible tensor on the feedback edge.
+    let mut candidate = metadata.clone();
+    candidate
         .pipeline
         .as_mut()
         .unwrap()
         .workflow
-        .serving
-        .as_mut()
+        .state
+        .get_mut("matrix")
         .unwrap()
-        .state_service
-        .groups
-        .get_mut(&authored.name)
-        .unwrap()
-        .properties = None;
-    let error = assemble(missing_profile)
-        .err()
-        .expect("dropped state profile");
-    assert!(error.to_string().contains("properties"), "{error}");
+        .contract
+        .dtype = "uint32".into();
+    let error = assemble(candidate).err().expect("state dtype changed");
+    assert!(error.to_string().contains("matrix"), "{error}");
 
     let mut publish_reuse = group.clone();
     publish_reuse.reuse.prefix_reusable = true;

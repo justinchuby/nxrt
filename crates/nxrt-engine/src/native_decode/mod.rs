@@ -297,7 +297,7 @@ pub struct NativeDecodeSession {
     /// `tokens / compression_ratio` records — a cursor the op owns and the ABI
     /// declares is not inferable from the token count. These sets are classified
     /// from the canonical [`nxrt_metadata::StatePortRole`] and
-    /// [`nxrt_metadata::StateGroupProperties`] at load time (never from
+    /// [`nxrt_metadata::CompressedRecordContract`] at load time (never from
     /// tensor shape).
     ///
     /// The plan owns one descriptor per property-typed input→output transition

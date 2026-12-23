@@ -707,8 +707,7 @@ pipeline:
                   layer: 1
           compressed_records.0:
             kind: compressed_attention
-            properties:
-              kind: compressed_attention
+            compression:
               ratio: 4
               indexed: true
               record_format: fp8_e4m3_block64
@@ -740,8 +739,7 @@ pipeline:
             sequence_axis: 1
           compressed_carries.0:
             kind: compressed_attention
-            properties:
-              kind: compressed_attention
+            compression:
               ratio: 4
               indexed: true
               record_format: fp8_e4m3_block64
@@ -772,8 +770,7 @@ pipeline:
                   layer: 0
           compressed_records.1:
             kind: compressed_attention
-            properties:
-              kind: compressed_attention
+            compression:
               ratio: 128
               record_format: f32
               recurrence: standard
@@ -799,8 +796,7 @@ pipeline:
             sequence_axis: 1
           compressed_carries.1:
             kind: compressed_attention
-            properties:
-              kind: compressed_attention
+            compression:
               ratio: 128
               record_format: f32
               recurrence: standard

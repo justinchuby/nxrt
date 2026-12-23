@@ -3,8 +3,8 @@
 use super::*;
 use nxrt_ir::Dim;
 use nxrt_metadata::{
-    CompressedRecordFormat, CompressionRatio, CompressionRecurrence, DecoderStateGroup,
-    StateAliasing, StateGroupProperties, StateKind, StatePortRole, StateUpdate,
+    CompressedRecordContract, CompressedRecordFormat, CompressionRatio, CompressionRecurrence,
+    DecoderStateGroup, StateAliasing, StateKind, StatePortRole, StateUpdate,
 };
 use nxrt_session::{IoMeta, Tensor};
 use std::collections::BTreeMap;
@@ -174,7 +174,7 @@ impl CompressedStatePlan {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompressedStateLoadRefusal {
-    MissingProperties(String),
+    MissingCompression(String),
     UnsupportedRecurrence(String),
     InvalidRecordFormat(String),
     InvalidUpdate(String),
@@ -202,9 +202,9 @@ pub enum CompressedStateLoadRefusal {
 impl std::fmt::Display for CompressedStateLoadRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::MissingProperties(group) => write!(
+            Self::MissingCompression(group) => write!(
                 formatter,
-                "compressed-attention state group '{group}' has no typed compression properties"
+                "compressed-attention state group '{group}' has no compression contract; declare ratio and record_format"
             ),
             Self::UnsupportedRecurrence(group) => write!(
                 formatter,
@@ -650,13 +650,10 @@ pub(super) fn resolve_compressed_state(
     outputs: &[IoMeta],
     groups: &[DecoderStateGroup],
 ) -> anyhow::Result<CompressedStatePlan> {
-    type LayerProperties = (
-        CompressionRatio,
-        CompressedRecordFormat,
-        bool,
-        CompressionRecurrence,
+    type LayerEntry = (
+        CompressedRecordContract,
+        BTreeMap<StatePortRole, (String, String)>,
     );
-    type LayerEntry = (LayerProperties, BTreeMap<StatePortRole, (String, String)>);
 
     let mut plan = CompressedStatePlan::default();
     let mut occupied = HashSet::new();
@@ -669,15 +666,17 @@ pub(super) fn resolve_compressed_state(
         .iter()
         .filter(|group| group.kind == StateKind::CompressedAttention)
     {
-        let Some(StateGroupProperties::CompressedAttention {
-            ratio,
-            record_format,
-            indexed,
-            recurrence,
-        }) = group.properties
+        let Some(
+            compression @ CompressedRecordContract {
+                ratio,
+                record_format,
+                indexed,
+                recurrence,
+            },
+        ) = group.compression
         else {
             return Err(anyhow::Error::new(
-                CompressedStateLoadRefusal::MissingProperties(group.name.clone()),
+                CompressedStateLoadRefusal::MissingCompression(group.name.clone()),
             ));
         };
         if recurrence == CompressionRecurrence::MultiTokenPrediction {
@@ -758,14 +757,13 @@ pub(super) fn resolve_compressed_state(
                     )),
                 ));
             };
-            let properties = (ratio, record_format, indexed, recurrence);
             let layer_entry = layers
                 .entry(layer)
-                .or_insert_with(|| (properties, BTreeMap::new()));
-            if layer_entry.0 != properties {
+                .or_insert_with(|| (compression, BTreeMap::new()));
+            if layer_entry.0 != compression {
                 return Err(anyhow::Error::new(CompressedStateLoadRefusal::InvalidRole(
                     format!(
-                        "compressed-attention layer {layer} has contradictory properties across \
+                        "compressed-attention layer {layer} has contradictory compression contracts across \
                          state groups, including '{}'",
                         group.name
                     ),
@@ -881,7 +879,7 @@ pub(super) fn resolve_compressed_state(
             }
         }
     }
-    for (layer, ((ratio, _, indexed, _), roles)) in layers {
+    for (layer, (CompressedRecordContract { ratio, indexed, .. }, roles)) in layers {
         let expected: &[StatePortRole] = if indexed {
             &[
                 StatePortRole::CompressedKv,
@@ -1270,7 +1268,7 @@ pub(super) fn refuse_compressed_records_on_cuda(
 mod tests {
     use super::*;
     use nxrt_ir::static_shape;
-    use nxrt_metadata::{DecoderStatePort, StateGroupCapabilities, StateGroupProperties};
+    use nxrt_metadata::{CompressedRecordContract, DecoderStatePort, StateGroupCapabilities};
 
     fn meta(name: &str, dtype: DataType, shape: &[usize]) -> IoMeta {
         IoMeta {
@@ -1298,7 +1296,9 @@ mod tests {
         DecoderStateGroup {
             name: name.to_string(),
             kind: StateKind::CompressedAttention,
-            properties: Some(StateGroupProperties::CompressedAttention {
+            retention: None,
+            extension: None,
+            compression: Some(CompressedRecordContract {
                 ratio,
                 record_format: format,
                 indexed: ratio.tokens_per_record() == 4,

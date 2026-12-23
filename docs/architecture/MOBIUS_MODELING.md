@@ -264,15 +264,53 @@ runs it after the source directory has been deleted.
    keyed loader while preserving the authored interface. Supply the retained
    owner to `ModelAssembly`. Binding, assembly and export require no session.
 
-Standalone recurrent groups carry their algorithm in
-`StateGroupProperties`. The portable profiles identify the Philox4x32-10
-six-word stream, the window width, hop and tail policy, the convolution
-kernel and dilation, a linear-attention matrix or the recurrent cell kind.
-The workflow schema checks the profile against the state tuple. Heterogeneous
-groups with several layer roles keep their compound feedback contracts.
-A portable ONNX-only consumer sees explicit tensors. Persist the workflow
-metadata alongside the graph to retain semantic properties. This leaves
-`pkg.nxrt.state` experimental export disabled.
+### Who owns a state fact?
+
+A fact belongs in the state service contract when a decision **between calls**
+depends on it. An operator defines a transition from inputs and current state
+to outputs and successor state. The workflow specifies which successors travel
+together, where they go and what the runtime may do with them.
+
+```text
+ operator or portable subgraph          workflow and state service
+ ┌────────────────────────────┐         ┌───────────────────────────────┐
+ │ (input, old) → (out, next) │──ports─▶│ bind cells, validate, publish │
+ │ algorithm and parameters   │         │ reuse, fork, rollback bounds  │
+ └────────────────────────────┘         └──────────────┬────────────────┘
+                                                      ▼
+                                     EP storage, synchronization, views
+```
+
+| Example | Operator or subgraph | State contract across calls |
+|---|---|---|
+| LSTM | Gates and cell equations | H and C share one replacement group |
+| Linear attention | Matrix update and readout | Matrix port, shape recurrence and seed |
+| Causal convolution | Kernel and dilation determine history width | Actual history tensor and replacement |
+| Philox | Counter advancement and word order | Explicitly seeded uint32[6] feedback |
+| Audio framing | Hop, padding and end-of-stream logic | Overlap, cursor, origin and EOS form one group |
+| Sliding KV | Mask and position calculation | Optional `retention` describes the window and pinned prefix |
+| Compressed KV | How to compute each record | `compression` maps tokens to records and pairs records with carries |
+
+For example, switching an audio operator from dropping to padding the last
+frame changes the graph while the same four feedback ports still suffice.
+Conversely, rolling a compressed sequence back to 13 tokens with four tokens
+per record requires retaining three records and restoring the corresponding
+carry. The runtime needs that coordinate mapping even when the graph is idle.
+
+The author derives a retention bound only when the graph can guarantee it.
+Absence of a bound grants no additional eviction permission. A declaration
+alone does not implement compaction or authorize an EP to discard inputs.
+The Native CPU compact GQA path checks the graph window against explicit
+retention and declines the optimization for mismatched bounds or pinned
+tokens. Its contiguous suffix cannot represent a separate prefix.
+Use `extension` only for a required, versioned runtime service. A new operator
+with ordinary feedback needs no registration in the metadata crate.
+
+An equal tensor shape does not establish semantic interchangeability. Share
+only through explicitly identified workflow cells and compatible component
+bindings. The model graph remains part of the identity of any reusable state.
+Portable exports use ONNX feedback ports. The experimental `pkg.nxrt.state`
+wire profile remains disabled.
 
 ## Final model assembly
 
@@ -308,7 +346,7 @@ starts with existing ONNX may adopt its final IR without changing its opset.
 `ModelAssembly::finish` binds the components to one typed
 `InferenceMetadata` declaration, checks port inventories and tensor contracts,
 and retains the original initializer owners supplied by the frontend. Each
-workflow must preserve the authored state properties, reuse and capabilities
+workflow must preserve the authored state contracts, reuse and capabilities
 of the components it invokes, including nested branches and loop setup.
 These checks cover eviction, rollback, snapshot, fork, and cascade dependencies. Direct
 SSA links cannot connect incompatible fixed graph extents, even when the
