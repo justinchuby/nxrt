@@ -269,14 +269,23 @@ impl RegionExecution<'_> {
         }
     }
 
-    pub fn run(
+    /// Execute one region, synchronously validating every borrowed output.
+    ///
+    /// # Safety
+    /// The planner must prove each interior buffer is accessible by this
+    /// executor, inputs are initialized in queue order, and writes are exclusive.
+    /// Output slots must match the compiled graph. Keep owners alive through
+    /// completion, including recovery after failed submission or unwind.
+    pub unsafe fn run(
         self,
         inputs: &[(&str, RegionFeed<'_>)],
         loans: &[(&str, crate::HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
         regional: &mut [RegionBinding<'_>],
+        buffers: &mut [RegionBuffer<'_>],
     ) -> Result<crate::DeviceBindingOutputs> {
-        self.executor.run_region(inputs, loans, bindings, regional)
+        self.executor
+            .run_region(inputs, loans, bindings, regional, buffers)
     }
 }
 
