@@ -31,6 +31,7 @@ pub(super) enum Action {
     Resize13,
     Slice10,
     TopK10,
+    TopK11,
     Scatter11,
     Split18,
     Batch14,
@@ -40,6 +41,7 @@ pub(super) enum Action {
     Equal19,
     Quantize19,
     Erf13,
+    Mod28,
     ReduceLog28,
     Hamming29,
     LinearAttention29,
@@ -125,6 +127,14 @@ impl OpAdapter for Builtin {
                 Action::Resize13 => resize13(node, graph)?,
                 Action::Slice10 => slice10(node, graph)?,
                 Action::TopK10 => topk10(node, graph)?,
+                Action::TopK11 => {
+                    if node.attr("largest").is_some() || node.attr("sorted").is_some() {
+                        return incompatible(
+                            "TopK before opset 11 cannot specify largest or sorted; remove the attributes or export at opset 11 or later",
+                        );
+                    }
+                    false
+                }
                 Action::Scatter11 => {
                     if node.inputs().len() < 3 || node.inputs()[..3].iter().any(Option::is_none) {
                         return incompatible("Scatter 10 to 11 requires three present inputs");
@@ -151,6 +161,23 @@ impl OpAdapter for Builtin {
                     graph,
                     "Erf opset 13 no longer accepts integer tensors",
                 )?,
+                Action::Mod28 => {
+                    // Before revision 28, floating point only supports
+                    // truncation. Do not activate floor mode by upgrading.
+                    let mode = match nxrt_ir::modulo::ModMode::parse(node) {
+                        Ok(mode) => mode,
+                        Err(reason) => return incompatible(reason),
+                    };
+                    if let Some(dtype) = input_type(node, graph, 0)
+                        .or_else(|| input_type(node, graph, 1))
+                        .or_else(|| output_type(node, graph))
+                        .filter(|&dtype| dtype != DataType::Undefined)
+                        && let Err(reason) = mode.validate_dtype(u64::from(self.source), dtype)
+                    {
+                        return incompatible(reason);
+                    }
+                    false
+                }
                 Action::ReduceLog28 => require_float(
                     node,
                     graph,
@@ -245,6 +272,7 @@ pub(super) fn register(converter: &mut super::VersionConverter) {
     converter.register(Builtin::new("Upsample", 9, 10, Upsample10));
     converter.register(Builtin::new("Slice", 9, 10, Slice10));
     converter.register(Builtin::new("TopK", 9, 10, TopK10));
+    converter.register(Builtin::new("TopK", 10, 11, TopK11));
     converter.register(Builtin::new("Clip", 10, 11, Clip11));
     converter.register(Builtin::new("Dropout", 11, 12, Dropout12));
     converter.register(Builtin::new("Pad", 10, 11, Pad11));
@@ -289,6 +317,7 @@ pub(super) fn register(converter: &mut super::VersionConverter) {
     converter.register(Builtin::new("DFT", 19, 20, Axis("axis", 2, 1)));
     converter.register(Builtin::new("GridSample", 19, 20, GridSample20));
     converter.register(Builtin::new("GroupNormalization", 20, 21, GroupNorm21));
+    converter.register(Builtin::new("Mod", 27, 28, Mod28));
     converter.register(Builtin::new("ReduceLogSum", 27, 28, ReduceLog28));
     converter.register(Builtin::new("ReduceLogSumExp", 27, 28, ReduceLog28));
     converter.register(Builtin::new("HammingWindow", 28, 29, Hamming29));
@@ -1361,6 +1390,12 @@ fn grid_sample20(node: &Node, graph: &mut Graph) -> Result<bool, ConvertError> {
 }
 
 fn group_norm21(node: &Node, graph: &mut Graph) -> Result<bool, ConvertError> {
+    if node.attr("stash_type").is_some() {
+        return Err(ConvertError::Adapter {
+            node: node.name.clone(),
+            message: "GroupNormalization before opset 21 cannot specify stash_type; remove the attribute or export opset 21 with per-channel affine parameters".into(),
+        });
+    }
     let Some(groups) = node.attr("num_groups").and_then(Attribute::as_int) else {
         return Err(ConvertError::Adapter {
             node: node.name.clone(),

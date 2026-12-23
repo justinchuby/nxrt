@@ -77,6 +77,13 @@ impl<'a> GraphOp<'a> {
         if let Some(slot) = elementwise::claim_sigmoid_mul(node, graph, opset) {
             return Some(Self::SigmoidMul(slot));
         }
+        Self::resolve_ports(graph, node, opset)
+    }
+
+    // A one-node upgrade preserves every operand and result ID. Only
+    // kernels that use the source graph for port metadata alone may
+    // dispatch from the converted node without rewriting its siblings.
+    pub(super) fn resolve_ports(graph: &Graph, node: &Node, opset: u64) -> Option<Self> {
         elementwise::claims_narrow_add(node, graph, opset).then_some(Self::NarrowAdd)
     }
 

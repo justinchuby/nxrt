@@ -339,3 +339,6 @@ fn rejection_and_page_exhaustion_do_not_publish_or_leak_candidates() -> anyhow::
 
 #[path = "state_kv_pages/negotiation.rs"]
 mod negotiation;
+
+#[path = "state_kv_pages/versions.rs"]
+mod versions;
