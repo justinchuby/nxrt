@@ -8,6 +8,9 @@ static OrtHardwareDevice *advertised;
 static int mode;
 static float compiled_weight;
 static size_t copies;
+static size_t growth_bytes;
+static size_t growth_fail_fence_at;
+size_t fixture_growth_bytes(void) { return growth_bytes; }
 static size_t staged_compute_calls;
 
 size_t fixture_staged_compute_calls(void) { return staged_compute_calls; }
@@ -56,11 +59,11 @@ static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
     float *pending = current->pending;
     if (!pending)
         return api->CreateStatus(ORT_FAIL, "fixture did not submit resident output");
-    *pending += mode == 18 ? current->increment : 1;
-    if (mode == 18) current->pending = NULL;
+    *pending += (mode == 18 || mode == 21) ? current->increment : 1;
+    if (mode == 18 || mode == 21) current->pending = NULL;
     return NULL;
 }
-static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 18 || mode == 19 || mode == 20; }
+static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 18 || mode == 19 || mode == 20 || mode == 21; }
 static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *device,
                                 const OrtKeyValuePairs *options, OrtSyncStreamImpl **out) {
     if (mode == 11 && retained_allocations)
@@ -148,6 +151,39 @@ static void submit_pair(const struct PairCall *call) {
 }
 
 static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContext *context) {
+    if (mode == 21) {
+        // Two Add nodes. The larger profile reverses the output ports.
+        // Keep the scalar unfinished until Flush, just as for the pair fixture.
+        const OrtValue *input;
+        const void *x, *v;
+        void *stream, *next_x, *next_v;
+        OrtValue *output;
+        size_t bytes, scalar;
+        CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
+        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->GetTensorSizeInBytes(input, &bytes));
+        CHECK(api->GetTensorData(input, &x));
+        CHECK(api->KernelContext_GetInput(context, 1, &input));
+        CHECK(api->GetTensorSizeInBytes(input, &scalar));
+        CHECK(api->GetTensorData(input, &v));
+        if (!stream || (bytes != 16 && bytes != 32) || scalar != sizeof(float))
+            return api->CreateStatus(ORT_FAIL, "expected [2,capacity] and scalar growth inputs");
+        size_t index = bytes == 32;
+        const int64_t shape[] = {2, (int64_t)(bytes / (2 * sizeof(float)))};
+        const int64_t one[] = {1};
+        CHECK(api->KernelContext_GetOutput(context, index, shape, 2, &output));
+        CHECK(api->GetTensorMutableData(output, &next_x));
+        CHECK(api->KernelContext_GetOutput(context, 1 - index, one, 1, &output));
+        CHECK(api->GetTensorMutableData(output, &next_v));
+        for (size_t i = 0; i < bytes / sizeof(float); ++i)
+            ((float *)next_x)[i] = ((const float *)x)[i] + *(const float *)v;
+        *(float *)next_v = *(const float *)v;
+        struct ResidentStream *queue = stream;
+        queue->pending = next_v;
+        queue->increment = *(const float *)v;
+        queue->fail_flush = ++staged_compute_calls == growth_fail_fence_at;
+        return NULL;
+    }
     if (mode == 20) {
         const OrtValue *input;
         const void *x;
@@ -790,12 +826,13 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
     CHECK(api->GetTensorData(src[0], &from));
     CHECK(api->GetTensorMutableData(dst[0], &to));
     size_t bytes = sizeof(float) * (mode == 1 ? 2 : 1);
-    if (mode == 5 || mode == 6 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 19)
+    if (mode == 5 || mode == 6 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 19 || mode == 21)
         CHECK(api->GetTensorSizeInBytes(src[0], &bytes));
     if (mode == 19) {
         if (streams && *streams) append_upload_bytes += bytes;
         else append_download_bytes += bytes;
     }
+    if (mode == 21) growth_bytes += bytes;
     memcpy(to, from, bytes);
     ++copies;
     if (copies == fail_copy_at)
@@ -859,6 +896,11 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
     // The source first uploads two seeds. The target starts with no copies.
     fail_copy_at = name && !strcmp(name, "feedback-copy-failure") ? 2 :
                    name && !strcmp(name, "feedback-read-failure") ? 4 : 0;
+    growth_fail_fence_at = name && !strcmp(name, "growth-fence-failure") ? 1 :
+                           name && !strcmp(name, "growth-late-failure") ? 2 : 0;
+    if (name && !strcmp(name, "growth-upload-failure")) fail_copy_at = 2;
+    if (name && !strcmp(name, "growth-read-failure")) fail_copy_at = 4;
+    growth_bytes = 0;
     pair_feed = fail_copy_at || (name && !strcmp(name, "feedback-feed"));
     pair_decline = name && !strcmp(name, "feedback-decline");
     mode = name && (!strcmp(name, "whole") || !strcmp(name, "domain-success") || !strcmp(name, "batch-check")) ? 1 :
@@ -878,6 +920,7 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
            name && !strcmp(name, "batch-success") ? 15 :
            name && !strcmp(name, "missing-release") ? 16 :
            name && !strcmp(name, "host-add") ? 17 :
+           name && !strncmp(name, "growth-", 7) ? 21 :
            (pair_feed || pair_decline || (name && !strcmp(name, "feedback-pair"))) ? 18 : 0;
     if (mode == 14 || mode == 15) {
         batch_compiles = batch_releases = live_batch_infos = invalid_batch_release = 0;
