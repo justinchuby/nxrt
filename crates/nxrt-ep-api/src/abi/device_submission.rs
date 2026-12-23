@@ -208,8 +208,7 @@ unsafe extern "C" fn allocate_scratch(
         // SAFETY: Only the Native host services this call for its context.
         let host = unsafe { &*context.cast::<HostKernelContext<'_>>() };
         let scratch = host
-            .device_scratch
-            .as_ref()
+            .device_scratch()
             .filter(|_| host.device_submission_active && host.device_replay.is_some())
             .ok_or("retained scratch requires the active Native Device replay call")?;
         let mut scratch = scratch
@@ -471,7 +470,7 @@ unsafe extern "C" fn active_stream(
     let stream = context
         .stream
         .as_ref()
-        .filter(|_| context.device_submission_active && context.device_scratch.is_some())
+        .filter(|_| context.device_submission_active && context.device_scratch().is_some())
         .and_then(|stream| {
             // SAFETY: The invocation retains the validated adapter stream.
             unsafe { (*stream.raw).GetHandle.map(|get| get(stream.raw).addr()) }

@@ -1717,17 +1717,15 @@ fn submit(
                 .bind(runtime, spec)
         })
         .collect::<Result<_>>()?;
-    let mut context = HostKernelContext::device(device_inputs, outputs);
-    if stream.is_some() {
-        context.device_scratch = Some(std::cell::RefCell::new(DeviceScratch {
-            info: boundary.info,
-            live,
-            backing: ScratchBacking::Allocating {
-                allocator,
-                buffers: Vec::new(),
-            },
-        }));
-    }
+    let scratch = stream.as_ref().map(|_| DeviceScratch {
+        info: boundary.info,
+        live,
+        backing: ScratchBacking::Allocating {
+            allocator,
+            buffers: Vec::new(),
+        },
+    });
+    let mut context = HostKernelContext::device(device_inputs, outputs, scratch);
     let state = State::create(shared)?;
     context.stream = stream.map(ComputeStream::Owned);
     if !producers.is_empty() {
@@ -1768,12 +1766,13 @@ fn submit(
                 let stream = context.stream.as_ref().expect("retained stream");
                 stream.validate_external_device_range(runtime, address, spec.len)?;
                 let ptr = ptr::without_provenance_mut(address);
-                let scratch = context
-                    .device_scratch
-                    .as_mut()
+                if !context
+                    .device_scratch()
                     .expect("stream scratch")
-                    .get_mut();
-                if !scratch.live.insert(ptr) {
+                    .borrow_mut()
+                    .live
+                    .insert(ptr)
+                {
                     return Err(kernel_error(
                         "external producer address aliases another invocation binding",
                     ));
@@ -5265,7 +5264,7 @@ mod tests {
         };
         let runtime = make_runtime();
         let other_runtime = make_runtime();
-        let mut no_stream = HostKernelContext::device(vec![], vec![]);
+        let mut no_stream = HostKernelContext::device(vec![], vec![], None);
         let failure = compute_and_flush(&mut no_stream, &runtime, 0, |_| unsafe {
             host::host_create_status(ort::ORT_INVALID_ARGUMENT, c"invalid index".as_ptr())
         })
@@ -5300,7 +5299,7 @@ mod tests {
                     HostStaging::new(&spec).unwrap(),
                 ))
                 .unwrap();
-            let mut context = HostKernelContext::device(vec![], vec![output]);
+            let mut context = HostKernelContext::device(vec![], vec![output], None);
             context.stream = Some(ComputeStream::Owned(InvocationStream {
                 raw: raw.cast(),
                 release,
