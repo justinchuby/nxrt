@@ -133,6 +133,29 @@ class ProjectionTest(unittest.TestCase):
                 self.assertEqual([n.op_type for n in graph], ["Sigmoid", "Mul", "Mul"])
             onnx.checker.check_model(ir.to_proto(ir.Model(graph, ir_version=14)), full_check=True)
 
+    def test_half_attention_casts_only_current_rows_and_preserves_shape_reads(self):
+        from onnx_projections import use_half_attention_cache
+
+        for mode in ("private", "shared", "unpaired"):
+            fp32 = ir.DataType.FLOAT
+            q, k, v, y = [ir.val(name, fp32, shape=[1, 2, 3, 4]) for name in "qkvy"]
+            past = [ir.val(name, fp32, shape=[1, 2, "past", 4]) for name in ("pk", "pv")]
+            present = [ir.val(name, fp32, shape=[1, 2, "total", 4]) for name in ("nk", "nv")]
+            attention = ir.node("Attention", [q, k, v, None, *past], {"is_causal": 1}, outputs=[y, *present])
+            read = ir.node("Identity" if mode == "shared" else "Shape", [past[0]])
+            g = ir.Graph([q, k, v, *past], [y, *present], nodes=[read, attention], opset_imports={"": 29}, name="cached")
+            pairs = [(x, z.name) for x, z in zip(past, present)]
+            if mode != "private":
+                with self.assertRaisesRegex(ValueError, "paired private"):
+                    use_half_attention_cache(g, pairs[:1] if mode == "unpaired" else pairs)
+                continue
+            use_half_attention_cache(g, pairs)
+            self.assertTrue(all(v.dtype == ir.DataType.FLOAT16 for v in past + present))
+            self.assertEqual([n.inputs[0] for n in g if n.op_type == "Cast"], [q, k, v, y])
+            self.assertEqual(g.outputs[0].dtype, fp32)
+            self.assertEqual(g.outputs[0].name, "y")
+            onnx.checker.check_model(ir.to_proto(ir.Model(g, ir_version=14)), full_check=True)
+
     def test_feedback_cast_pair_requires_private_matching_ports(self):
         from onnx_projections import keep_native_state_precision
 
