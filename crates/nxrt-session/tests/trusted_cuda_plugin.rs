@@ -1947,6 +1947,93 @@ fn built_in_cuda_batches_only_liveness_safe_device_pairs() -> Result<(), Box<dyn
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn selected_mixed_cuda_lane_replays_private_graph_output_pairs()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::PluginDeviceGeometry;
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::LeaseLedger;
+    use nxrt_session::hetero::SelectedDeviceCover;
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let wide = graph.create_named_value("wide", DataType::Float64, static_shape([2]));
+    let sigmoid = graph.create_named_value("sigmoid", DataType::Float32, static_shape([2]));
+    let relu = graph.create_named_value("relu", DataType::Float32, static_shape([2]));
+    let root = graph.create_named_value("root", DataType::Float64, static_shape([2]));
+    graph.set_inputs(vec![x, wide]);
+    graph.set_outputs(vec![sigmoid, relu, root]);
+    for (op, input, output) in [
+        ("Sigmoid", x, sigmoid),
+        ("Relu", x, relu),
+        ("Sqrt", wide, root),
+    ] {
+        graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]));
+    }
+
+    let provider = governed_legacy_provider(
+        LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0),
+        PluginDeviceGeometry::Static,
+    )?;
+    let limits = nxrt_loader::OnnxLoadLimits::default();
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                limits,
+            ))),
+    );
+    // SAFETY: this test runs the first-party CUDA plugin with independent
+    // ComputeInfo ownership for each Compile on the governed runtime.
+    let mut cover = unsafe {
+        SelectedDeviceCover::build_automatic(&graph, &weights, host, provider, 64 << 10, &limits)
+    }?
+    .expect("two certified unary regions and one Host region should form a mixed cover");
+    let mut lane = cover.execution_lane()?;
+    let (trace, events) = nxrt_tracer::TraceContext::in_memory();
+    trace.set_enabled(true);
+    for (run, values) in [[-1_f32, 1.], [2., -2.], [0., 4.]].into_iter().enumerate() {
+        if run == 1 {
+            lane.enable_fixed_pair_capture();
+        }
+        let _span = trace.span("test.mixed_capture", "test");
+        let x = Tensor::from_f32(&[2], &values)?;
+        let wide = Tensor::from_raw(
+            DataType::Float64,
+            vec![2],
+            &[((run + 1) as f64).powi(2), 9.]
+                .map(f64::to_ne_bytes)
+                .concat(),
+        )?;
+        let outputs = lane.run(&[("x", &x), ("wide", &wide)])?;
+        assert_eq!(lane.captured_device_pair_count(), usize::from(run > 0));
+        for (actual, expected) in outputs[0]
+            .to_vec_f32()
+            .into_iter()
+            .zip(values.map(|x| 1. / (1. + (-x).exp())))
+        {
+            assert!((actual - expected).abs() <= 2e-6);
+        }
+        assert_eq!(outputs[1].to_vec_f32(), values.map(|x| x.max(0.)));
+        assert_eq!(
+            outputs[2].as_bytes(),
+            [(run + 1) as f64, 3.].map(f64::to_ne_bytes).concat()
+        );
+    }
+    assert_eq!(
+        events
+            .events()
+            .iter()
+            .filter(|event| event.name == "session.device_pair_replay")
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_selected_regions_share_one_device_runtime()
 -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::{
