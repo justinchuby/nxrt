@@ -133,6 +133,30 @@ class ProjectionTest(unittest.TestCase):
                 self.assertEqual([n.op_type for n in graph], ["Sigmoid", "Mul", "Mul"])
             onnx.checker.check_model(ir.to_proto(ir.Model(graph, ir_version=14)), full_check=True)
 
+    def test_feedback_cast_pair_requires_private_matching_ports(self):
+        from onnx_projections import keep_native_state_precision
+
+        for mode in ("private", "shared", "mixed", "unpaired"):
+            with self.subTest(mode=mode):
+                fp32, bf16 = ir.DataType.FLOAT, ir.DataType.BFLOAT16
+                past = ir.val("history", fp32, shape=(1, 5))
+                raw = ir.val("raw", bf16, shape=(1, 5))
+                present = ir.val("next", fp32, shape=(1, 5))
+                dtype = ir.DataType.FLOAT16 if mode == "mixed" else bf16
+                narrow = ir.node("Cast", [past], {"to": int(dtype)})
+                update = ir.node("Cast", [narrow.outputs[0]], {"to": int(bf16)}, outputs=[raw])
+                widen = ir.node("Cast", [raw], {"to": int(fp32)}, outputs=[present])
+                nodes = [narrow, update, widen]
+                if mode == "shared":
+                    nodes.append(ir.node("Identity", [past]))
+                graph = ir.Graph([past], [present], nodes=nodes, opset_imports={"": 29}, name="state")
+                keep_native_state_precision(graph, [] if mode == "unpaired" else [(past, "next")])
+                expected = bf16 if mode == "private" else fp32
+                self.assertEqual((past.dtype, graph.outputs[0].dtype), (expected, expected))
+                self.assertEqual(graph.outputs[0].name, "next")
+                self.assertEqual(update.inputs[0] is past, mode == "private")
+                onnx.checker.check_model(ir.to_proto(ir.Model(graph, ir_version=14)), full_check=True)
+
     def test_attention_omits_only_unobserved_present_pairs(self):
         for observed in (None, 1, 2):
             q = ir.val("q", ir.DataType.BFLOAT16, shape=(1, 2, 4))
