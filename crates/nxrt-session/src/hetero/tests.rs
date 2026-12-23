@@ -2736,6 +2736,55 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
         )
         .unwrap_err();
     assert!(unsupported.to_string().contains("not memory ceilings"));
+    let mut visited = Vec::new();
+    let automatic = offers
+        .search(model.clone(), PlacementControl::default(), |cover| {
+            visited.push(
+                cover
+                    .partitions
+                    .iter()
+                    .map(|part| part.ep)
+                    .collect::<Vec<_>>(),
+            );
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(automatic.node_placement[&add_node], EpId(1));
+    assert_eq!(
+        visited,
+        [vec![EpId(0)], vec![EpId(1), EpId(2)], vec![EpId(3)]]
+    );
+    let mut visited = 0;
+    let unknown_choice = offers
+        .search(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            |_| {
+                visited += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+    assert_eq!(unknown_choice.partitions[0].ep, EpId(0));
+    assert_eq!(visited, 1, "an unpriced winner cannot be displaced");
+    let admitted_split = offers
+        .search(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            |cover| Ok(cover.partitions.len() == 2),
+        )
+        .unwrap();
+    assert_eq!(admitted_split.node_placement[&add_node], EpId(1));
+    let pinned = offers
+        .search(
+            model.clone(),
+            PlacementControl::new()
+                .pin_region(crate::RegionSelector::Nodes([add_node].into()), EpId(0)),
+            |_| Ok(true),
+        )
+        .unwrap();
+    assert_eq!(pinned.partitions.len(), 1);
+    assert_eq!(pinned.partitions[0].nodes, offer(0).claim().node_ids);
     let mut revision = graph.clone();
     revision.set_opset_import("", 29);
     let other = HostRegionOffers::query(
@@ -2810,6 +2859,104 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
         ]
     );
     assert!(whole.compiled_host_claims.lock().unwrap().is_empty());
+}
+
+#[test]
+fn host_cover_search_limits_resource_admission_trials() {
+    let graph = primitive_add_relu_graph();
+    let mut host = AcceleratorEp::new(vec!["Add", "Relu"]);
+    host.host_model_paths = Some(ModelPathLog::default());
+    let host: Arc<dyn ExecutionProvider> = Arc::new(host);
+    let candidates = (0..80)
+        .map(|index| EpCandidate::from_provider(EpId(index), host.clone()))
+        .collect();
+    let snapshot = HostRegionOffers::query(
+        &graph,
+        weights(),
+        None,
+        candidates,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    let mut attempts = 0;
+    let failure = snapshot
+        .search(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            |_| {
+                attempts += 1;
+                Ok(false)
+            },
+        )
+        .unwrap_err();
+    assert_eq!(attempts, graph.num_nodes() + 64);
+    assert!(
+        failure.to_string().contains("within its trial limit"),
+        "{failure}"
+    );
+}
+
+#[test]
+fn host_cover_search_backtracks_without_splitting_an_unschedulable_offer() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, a, b, c, d] = ["x", "a", "b", "c", "d"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+    graph.add_input(x);
+    graph.set_outputs(vec![c, d]);
+    let [a, b, c, d] = [("Abs", x, a), ("Neg", x, b), ("Relu", b, c), ("Relu", a, d)].map(
+        |(op, input, output)| {
+            graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]))
+        },
+    );
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let mut host = AcceleratorEp::new(vec!["Abs", "Neg", "Relu"]);
+    host.host_model_paths = Some(ModelPathLog::default());
+    let host: Arc<dyn ExecutionProvider> = Arc::new(host);
+    let (candidates, offers) = [vec![a, c], vec![b, d], vec![a, b, c, d]]
+        .into_iter()
+        .enumerate()
+        .map(|(index, members)| {
+            let ep = EpId(index as u32);
+            let nodes: Vec<_> = members
+                .iter()
+                .map(|&id| view.node_index(id).unwrap())
+                .collect();
+            let claim =
+                SourceRegionClaim::from_membership(&view, &nodes, |node| nodes.contains(&node));
+            let provider = ProviderPlacement {
+                ep,
+                provider: host.clone(),
+            };
+            (
+                EpCandidate::from_provider(ep, host.clone()),
+                HostRegionOffer { provider, claim },
+            )
+        })
+        .unzip();
+    let snapshot = HostRegionOffers {
+        source: Arc::new(graph),
+        weights: weights(),
+        model_path: None,
+        candidates,
+        offers,
+    };
+    let mut admitted = 0;
+    let plan = snapshot
+        .search(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            |cover| {
+                assert_eq!(cover.partitions[0].ep, EpId(2));
+                admitted += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+    assert_eq!(admitted, 1);
+    assert_eq!(plan.partitions.len(), 1);
+    assert_eq!(plan.partitions[0].nodes, [a, b, c, d]);
 }
 
 #[test]

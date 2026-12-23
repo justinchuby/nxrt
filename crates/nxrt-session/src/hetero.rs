@@ -948,6 +948,8 @@ pub struct HostRegionOffers {
     offers: Vec<HostRegionOffer>,
 }
 
+type RankedHostCover = (Option<std::time::Duration>, HeterogeneousPlan);
+
 impl HostRegionOffers {
     /// Discover every candidate's offers once, without compiling. An optional
     /// model path must be absolute so discovery and compilation resolve the
@@ -1050,22 +1052,10 @@ impl HostRegionOffers {
                 }
                 continue;
             }
-            if matches!(best, Some((None, _))) {
-                continue;
-            }
-            let time = planner
-                .estimate_lowered_cover(&self.source, &candidate)
-                .map_err(context)?
-                .filter(|cost| !cost.is_lower_bound)
-                .map(|cost| cost.time);
-            if best.as_ref().is_none_or(|(best_time, _)| {
-                time.zip(*best_time)
-                    .is_some_and(|(new, current)| new < current)
-            }) {
-                best = Some((time, candidate));
-            }
+            self.consider_cover(&planner, &mut best, candidate)
+                .map_err(context)?;
         }
-        let (_, mut plan) = best.ok_or_else(|| match first_decline {
+        let (_, plan) = best.ok_or_else(|| match first_decline {
             Some((index, reason)) => SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
                     "no complete Host cover satisfies the placement constraints; alternative #{index}: {reason}. Supply compatible whole offers or relax the constraints"
@@ -1075,10 +1065,188 @@ impl HostRegionOffers {
                 "Host cover comparison requires at least one complete cover in provider priority order".into(),
             ),
         })?;
+        Ok(self.bind_plan(plan))
+    }
+
+    /// Search this snapshot for complete covers, keeping each offer intact.
+    /// At each uncovered source node, try offers in provider and discovery
+    /// order. Search allows one trial per source node plus a bounded number
+    /// of additional trials, including overlapping offers. A result is not a
+    /// proof of global optimality. An unpriced first admitted cover ends the
+    /// search because priority cannot be displaced.
+    ///
+    /// `admit_resources` checks memory and residency on a complete plan before
+    /// it is priced. It must not compile, mutate providers, or reserve resources
+    /// for an alternative. `false` declines that cover. If the search finds no
+    /// admitted cover, select explicit covers or adjust the policy.
+    pub fn search(
+        &self,
+        model: PlacementCostModel,
+        control: PlacementControl,
+        mut admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
+    ) -> Result<HeterogeneousPlan> {
+        let planner = PlacementPlanner::new(self.candidates.clone())
+            .with_cost_model(model)
+            .with_control(control);
+        let constraints = planner.host_cover_constraints(&self.source)?;
+        let cache = source_view_cache(&self.source)?;
+        let view = nxrt_ir::GraphView::new(&self.source, &cache);
+        let ports = OrtGraphView::new(&view);
+        let nodes = self.source.topological_order()?;
+        let mut by_node = HashMap::<_, Vec<_>>::new();
+        for offer in &self.offers {
+            if constraints
+                .region_violation(offer.ep(), &offer.claim.node_ids)
+                .is_some()
+                || !ports.closed_source_ports(&offer.claim)
+            {
+                continue;
+            }
+            for &node in &offer.claim.node_ids {
+                by_node.entry(node).or_default().push(offer);
+            }
+        }
+        if let Some(node) = nodes.iter().find(|node| !by_node.contains_key(node)) {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: format!(
+                    "no compatible closed Host offer covers source node #{} ({}); supply a provider offer with its complete boundary or relax placement constraints",
+                    node.0,
+                    self.source.node(*node).op_type,
+                ),
+            });
+        }
+        let mut best = None;
+        let limit_reached = visit_host_covers(&nodes, &by_node, |selected| {
+            if !ports.source_regions_are_schedulable(
+                selected.iter().map(|offer| offer.claim.node_ids.as_slice()),
+            ) {
+                return Ok(true);
+            }
+            let regions = selected
+                .iter()
+                .map(|offer| {
+                    compiled_host_partition(
+                        &offer.provider,
+                        offer.claim.clone(),
+                        Some(&self.source),
+                    )
+                })
+                .collect();
+            let candidate = match plan_selected_regions(Arc::clone(&self.source), true, regions) {
+                Ok(candidate) => candidate,
+                Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
+                    tracing::trace!(%placement_summary, "declining a complete Host cover");
+                    return Ok(true);
+                }
+                Err(error) => return Err(error),
+            };
+            if admit_resources(&candidate)? {
+                self.consider_cover(&planner, &mut best, candidate)?;
+            }
+            // An unpriced priority winner can never be displaced.
+            Ok(!matches!(best, Some((None, _))))
+        })?;
+        if limit_reached {
+            tracing::debug!(
+                source_nodes = nodes.len(),
+                "Host cover search reached its trial limit"
+            );
+        }
+        best.map(|(_, plan)| self.bind_plan(plan)).ok_or_else(|| {
+            let reason = if limit_reached { "within its trial limit" } else { "from the available offers" };
+            SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: format!(
+                    "Host cover search found no complete schedulable, resource-admitted cover {reason}; supply explicit covers or relax placement constraints"
+                ),
+            }
+        })
+    }
+
+    fn consider_cover(
+        &self,
+        planner: &PlacementPlanner,
+        best: &mut Option<RankedHostCover>,
+        candidate: HeterogeneousPlan,
+    ) -> Result<()> {
+        if matches!(best, Some((None, _))) {
+            return Ok(());
+        }
+        let time = planner
+            .estimate_lowered_cover(&self.source, &candidate)?
+            .filter(|cost| !cost.is_lower_bound)
+            .map(|cost| cost.time);
+        if best.as_ref().is_none_or(|(best_time, _)| {
+            time.zip(*best_time)
+                .is_some_and(|(new, current)| new < current)
+        }) {
+            *best = Some((time, candidate));
+        }
+        Ok(())
+    }
+
+    fn bind_plan(&self, mut plan: HeterogeneousPlan) -> HeterogeneousPlan {
         plan.host_model_path = self.model_path.clone();
         plan.host_offer_weights = Some(Arc::downgrade(&self.weights));
-        Ok(plan)
+        plan
     }
+}
+
+/// Visit disjoint complete covers, returning whether the trial limit was hit.
+fn visit_host_covers<'a>(
+    nodes: &[NodeId],
+    by_node: &HashMap<NodeId, Vec<&'a HostRegionOffer>>,
+    mut visit: impl FnMut(&[&'a HostRegionOffer]) -> Result<bool>,
+) -> Result<bool> {
+    const EXTRA_HOST_COVER_TRIALS: usize = 64;
+    if nodes.is_empty() {
+        visit(&[])?;
+        return Ok(false);
+    }
+    let mut remaining = nodes.len().saturating_add(EXTRA_HOST_COVER_TRIALS);
+    let mut covered = HashSet::with_capacity(nodes.len());
+    let mut selected: Vec<&HostRegionOffer> = Vec::new();
+    // Each frame tries offers for the first uncovered node. Its parent
+    // owns the last selected offer, undone when this frame is exhausted.
+    let mut frames = vec![(0, 0)];
+    while let Some((pivot, choice)) = frames.last_mut() {
+        let next = by_node
+            .get(&nodes[*pivot])
+            .and_then(|offers| offers.get(*choice))
+            .copied();
+        let Some(offer) = next else {
+            frames.pop();
+            if let Some(parent) = selected.pop() {
+                for id in &parent.claim.node_ids {
+                    covered.remove(id);
+                }
+            }
+            continue;
+        };
+        if remaining == 0 {
+            return Ok(true);
+        }
+        remaining -= 1;
+        *choice += 1;
+        if offer.claim.node_ids.iter().any(|id| covered.contains(id)) {
+            continue;
+        }
+        covered.extend(offer.claim.node_ids.iter().copied());
+        selected.push(offer);
+        if let Some(next_pivot) =
+            ((*pivot + 1)..nodes.len()).find(|&index| !covered.contains(&nodes[index]))
+        {
+            frames.push((next_pivot, 0));
+        } else {
+            if !visit(&selected)? {
+                return Ok(false);
+            }
+            selected.pop();
+            for id in &offer.claim.node_ids {
+                covered.remove(id);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn require_host_region_compiler(slot: &ProviderPlacement) -> Result<()> {
