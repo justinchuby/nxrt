@@ -66,6 +66,14 @@ pub struct ReluKernel {
 pub struct ReluFactory;
 
 impl KernelFactory for ReluFactory {
+    fn lowered_host_work(
+        &self,
+        graph: &nxrt_ir::Graph,
+        node: &Node,
+    ) -> Option<nxrt_ep_api::KernelStructure> {
+        super::flops::dense_f32_pointwise_work(graph, node, 1)
+    }
+
     fn create(&self, _node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         // Relu is one comparison per element; FLOPs == output element count.
         let flops = input_shapes.first().map(|s| super::flops::numel(s));

@@ -8,6 +8,64 @@
 //! statically known (issue #995 constraint: "Unknown must be representable" —
 //! we never substitute a plausible-looking default for a value we do not know).
 
+/// Model a dense FP32 pointwise kernel that reads each input and writes its
+/// caller-owned output once, with one operation per element. Do not model
+/// broadcasting, layout copies, or symbolic extents as dense work.
+pub(crate) fn dense_f32_pointwise_work(
+    graph: &nxrt_ir::Graph,
+    node: &nxrt_ir::Node,
+    arity: usize,
+) -> Option<nxrt_ep_api::KernelStructure> {
+    use nxrt_ir::DataType;
+
+    let [Some(output)] = node.outputs() else {
+        return None;
+    };
+    if node.inputs().len() != arity {
+        return None;
+    }
+    let output = graph.value(*output);
+    let shape = output.tensor_shape()?;
+    let extents = nxrt_ir::as_static_shape(shape)?;
+    if output.tensor_dtype() != Some(DataType::Float32) || !output.layout.is_contiguous(&extents) {
+        return None;
+    }
+    let elements = u64::try_from(nxrt_ir::checked_numel(&extents)?).ok()?;
+    let bytes = elements.checked_mul(DataType::Float32.byte_size() as u64)?;
+    let mut weights = 0u64;
+    let mut activations = bytes;
+    for (index, &slot) in node.inputs().iter().enumerate() {
+        let id = slot?;
+        let input = graph.value(id);
+        if input.tensor_dtype() != Some(DataType::Float32)
+            || input.tensor_shape() != Some(shape)
+            || !input.layout.is_contiguous(&extents)
+        {
+            return None;
+        }
+        // A repeated operand contributes traffic for its slot, but no
+        // additional storage footprint.
+        if node.inputs()[..index].contains(&Some(id)) {
+            continue;
+        }
+        if graph.is_constant_initializer(id) {
+            weights = weights.checked_add(bytes)?;
+        } else {
+            activations = activations.checked_add(bytes)?;
+        }
+    }
+    let traffic = bytes.checked_mul(u64::try_from(arity).ok()?.checked_add(1)?)?;
+    Some(
+        nxrt_ep_api::KernelStructure::from_bytes(traffic)
+            .with_weight_bytes(weights)
+            .with_activation_bytes(activations)
+            .with_compute_dtype(DataType::Float32)
+            .with_flops(elements)
+            .with_access_pattern(nxrt_ep_api::MemoryAccessPattern::Elementwise)
+            .with_launch_count(0),
+    )
+}
+
 /// Element count of a fully-static shape. A rank-0 shape (scalar) has one
 /// element, matching ONNX broadcasting.
 pub(crate) fn numel(shape: &[usize]) -> u64 {
@@ -144,6 +202,45 @@ pub(crate) fn gqa_flops(batch: u64, num_heads: u64, head_size: u64, seq_q: u64, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_pointwise_work_distinguishes_operand_traffic_from_storage() {
+        use nxrt_ir::{DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
+        use std::sync::Arc;
+
+        let mut graph = Graph::new();
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+        graph.set_inputs(vec![x]);
+        let add = graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
+        let runtime = dense_f32_pointwise_work(&graph, graph.node(add), 2).unwrap();
+        assert_eq!(
+            (
+                runtime.bytes_moved,
+                runtime.weight_bytes,
+                runtime.activation_bytes
+            ),
+            (48, 0, 32)
+        );
+        graph.set_inputs(vec![]);
+        graph.set_initializer(
+            x,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![4],
+                vec![0; 16],
+            ))),
+        );
+        let immutable = dense_f32_pointwise_work(&graph, graph.node(add), 2).unwrap();
+        assert_eq!(
+            (
+                immutable.bytes_moved,
+                immutable.weight_bytes,
+                immutable.activation_bytes
+            ),
+            (48, 16, 16)
+        );
+    }
 
     #[test]
     fn numel_scalar_is_one() {

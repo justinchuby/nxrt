@@ -1330,7 +1330,7 @@ pub struct SourceRegionClaim {
     /// Ordered work for this offer's private lowering, not the source nodes.
     /// `None` means unknown. An empty slice certifies no kernel work.
     /// Costing metadata never changes admission or the ordered ports.
-    pub lowered_work: Option<Arc<[nxrt_cost_model::KernelStructure]>>,
+    pub lowered_work: Option<Arc<[crate::KernelStructure]>>,
 }
 
 /// Compile an already selected Host offer without claiming unrelated nodes.
@@ -1358,6 +1358,17 @@ pub trait HostRegionCompiler: Send + Sync {
     /// This does not change which offers are executable.
     fn prefers_automatic_host_offer(&self, _graph: &Graph, _claim: &SourceRegionClaim) -> bool {
         true
+    }
+
+    /// Describe the work of an offer compiled with required rewrites only.
+    /// Do not read weight payloads, compile kernels, or substitute source
+    /// estimates when private preparation cannot establish the work.
+    fn required_host_work(
+        &self,
+        _graph: &Graph,
+        _claim: &SourceRegionClaim,
+    ) -> Result<Option<Arc<[crate::KernelStructure]>>> {
+        Ok(None)
     }
 
     /// Preserve the prepared caller resource envelope exactly, or decline if
@@ -1704,6 +1715,17 @@ pub trait GraphKernelCompiler: Send + Sync {
         _pass_context: &nxrt_ir::graph_rewrite::PassContext,
     ) -> Result<Box<dyn Kernel>> {
         self.compile_tensor_body(request, leaf_provider)
+    }
+
+    /// Return the private body on which the leaf may report work when
+    /// compiling the same request with required rewrites only. Return `None`
+    /// if its lowered geometry cannot be established during discovery.
+    fn prepare_required_host_work(
+        &self,
+        _request: TensorBodyRequest<'_>,
+        _leaf_provider: &dyn ExecutionProvider,
+    ) -> Result<Option<Graph>> {
+        Ok(None)
     }
 
     /// Compile one whole, unscoped Host graph for adoption as the session's

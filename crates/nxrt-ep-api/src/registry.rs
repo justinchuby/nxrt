@@ -66,6 +66,17 @@ pub trait ExpertProgramBuilder: Send {
 
 /// Creates kernels for a specific op.
 pub trait KernelFactory: Send + Sync {
+    /// Structural work for this factory's already-lowered Host kernel.
+    /// Return `None` unless the supplied geometry identifies the work
+    /// without constructing a kernel or accessing initializer payloads.
+    fn lowered_host_work(
+        &self,
+        _graph: &nxrt_ir::Graph,
+        _node: &Node,
+    ) -> Option<crate::KernelStructure> {
+        None
+    }
+
     /// Cold source geometry only. The caller separately validates immutable
     /// initializer ownership/backing; this does not enable paging or compile a body.
     fn expert_bank_metadata(
