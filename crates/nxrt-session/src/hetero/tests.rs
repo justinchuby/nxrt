@@ -11565,28 +11565,65 @@ fn device_only_cuts_preserve_resident_edges_and_refuse_incomplete_placement() {
         "plugin_ordered_regions.c",
     );
     let (sync, _, counters) = deferred_region_provider(path, "synchronous");
-    // SAFETY: the fixture synchronously completes all Host-only bindings.
+    let mut fanout = graph.clone();
+    fanout.set_node_inputs(second, vec![Some(x)]);
+    fanout.add_output(y);
+    for rejected in [&graph, &fanout] {
+        // SAFETY: the fixture synchronously completes all Host-only bindings.
+        let error = unsafe {
+            InferenceSession::from_selected_device_regions(
+                rejected,
+                &weights,
+                sync.host_context().clone(),
+                vec![],
+                sync.clone(),
+                Some(&[&[first], &[second]]),
+                8,
+                &OnnxLoadLimits::default(),
+            )
+        }
+        .err()
+        .expect("resident Device input requires a stream");
+        assert!(
+            matches!(
+                error,
+                SessionError::HeterogeneousExecutionUnsupported { ref placement_summary }
+                    if placement_summary.contains("requires a resident Device value")
+            ),
+            "{error}"
+        );
+    }
+    assert_eq!(counters(), [0; 4], "residency is checked before Compile");
+    let (_changed_dir, changed_path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "changed-stream-capability",
+        "plugin_ordered_regions.c",
+    );
+    let (changed, _, changed_stats) = deferred_region_provider(changed_path, "stream-change");
+    // SAFETY: this fixture retains each ComputeInfo; only the third factory
+    // stops advertising streams, after the two discovery factories agreed.
     let error = unsafe {
         InferenceSession::from_selected_device_regions(
             &graph,
             &weights,
-            sync.host_context().clone(),
+            changed.host_context().clone(),
             vec![],
-            sync,
+            changed,
             Some(&[&[first], &[second]]),
             8,
             &OnnxLoadLimits::default(),
         )
     }
     .err()
-    .expect("resident Device edge requires a stream");
+    .expect("the batch factory must agree with the discovery factories");
     assert!(
-        error
-            .to_string()
-            .contains("requires a resident Device value"),
+        matches!(
+            error,
+            SessionError::Ep(EpError::EpLoadFailed { ref reason, .. })
+                if reason.contains("changed stream capability")
+        ),
         "{error}"
     );
-    assert_eq!(&counters()[..3], &[0, 0, 0]);
+    assert_eq!(changed_stats(), [0; 4]);
     // SAFETY: each Compile returns the same immutable callbacks, with
     // separate state and a fence before any subsequent submission.
     let build = |cuts: &[&[NodeId]]| unsafe {
@@ -11818,7 +11855,7 @@ fn synchronous_automatic_mixed_covers_require_host_boundaries_before_compile() {
             matches!(
                 error,
                 SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { ref reason, .. })
-                    if reason.contains("needs resident Device input")
+                    if reason.contains("requires a resident Device value")
             ),
             "{error}"
         );

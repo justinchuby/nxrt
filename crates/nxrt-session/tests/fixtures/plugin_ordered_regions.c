@@ -119,9 +119,11 @@ static OrtStatus *governed(const void *memory, const char *name,
     allow_record = require_scope || (name && !strcmp(name, "record"));
     fail_deferred_compile = name && !strcmp(name, "fail-compile");
     synchronous_deferred = name && (!strcmp(name, "synchronous") || !strcmp(name, "synchronous-failure"));
+    bool stream_change = name && !strcmp(name, "stream-change");
     CHECK(nxrt_ep_create_governed_factory_v1(
-        memory, queues || dynamic_scratch || allow_record || fail_deferred_compile || synchronous_deferred
+        memory, queues || dynamic_scratch || allow_record || fail_deferred_compile || synchronous_deferred || stream_change
             ? "ordered" : name, base, out));
+    if (stream_change && factory_calls == 3) (*out)->IsStreamAware = NULL;
     if (queues) (*out)->CreateSyncStreamForDevice = create_queue;
     if (synchronous_deferred) {
         (*out)->IsStreamAware = NULL;
