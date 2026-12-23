@@ -139,7 +139,12 @@ fn compile(g: &Graph, plan: &lower::Plan, dtype: DataType) -> Result<Partition> 
                 g.num_nodes(), plan.outputs.len()
             ))
         })?;
-    bind_partition(g, plan, dtype, program)
+    bind_partition(g, plan, dtype, program, InputStorage::Dedicated)
+}
+
+enum InputStorage {
+    Dedicated,
+    ShareWithinWave,
 }
 
 fn bind_partition(
@@ -147,6 +152,7 @@ fn bind_partition(
     plan: &lower::Plan,
     dtype: DataType,
     program: ane::Executable,
+    storage: InputStorage,
 ) -> Result<Partition> {
     let mut feeds = Vec::new();
     for &tensor in program.feed_tensors() {
@@ -154,11 +160,10 @@ fn bind_partition(
             .inputs
             .get(&tensor)
             .ok_or_else(|| error("unbound ANE input; check partition input order"))?;
-        let buf = program
+        let spec = program
             .input(tensor)
-            .and_then(|s| Ok(s.allocate()?))
-            .map_err(|e| error(format!("input {index} IOSurface {:?}: {e}", tensor.shape())))?;
-        feeds.push(Feed {
+            .map_err(|e| error(format!("input {index} layout {:?}: {e}", tensor.shape())))?;
+        let feed = Feed {
             fourier: fourier.clone(),
             tensor,
             dtype: g.value(g.inputs()[index]).dtype(),
@@ -168,9 +173,14 @@ fn bind_partition(
             } else {
                 tensor.shape().to_vec()
             },
-            buffer: buf,
+            buffer: Default::default(),
+            spec: spec.clone(),
             resident: None,
-        });
+        };
+        if matches!(storage, InputStorage::Dedicated) {
+            feed.surface()?;
+        }
+        feeds.push(feed);
     }
     let outputs: Vec<_> = plan
         .outputs
@@ -205,9 +215,27 @@ struct Feed {
     dtype: DataType,
     shape: Vec<usize>,
     index: usize,
-    buffer: ane::TensorData,
+    spec: ane::TensorSpec,
+    // A replica borrows the primary surface until its first distinct input.
+    buffer: std::cell::OnceCell<ane::TensorData>,
     // Only trusted session constants can persist across executions.
     resident: Option<std::cell::Cell<bool>>,
+}
+
+impl Feed {
+    fn surface(&self) -> Result<&ane::TensorData> {
+        if let Some(surface) = self.buffer.get() {
+            return Ok(surface);
+        }
+        let surface = self.spec.allocate().map_err(|e| {
+            error(format!(
+                "input {} IOSurface {:?}: {e}",
+                self.index,
+                self.tensor.shape()
+            ))
+        })?;
+        Ok(self.buffer.get_or_init(|| surface))
+    }
 }
 
 struct Partition {
@@ -280,9 +308,8 @@ impl Partition {
             host::validate_host_output("ANE", out)?;
         }
         let mut feeds = Vec::with_capacity(self.feeds.len());
-        for feed in &self.feeds {
+        for (slot, feed) in self.feeds.iter().enumerate() {
             let i = feed.index;
-            let buf = &feed.buffer;
             let v = &inputs[i];
             if v.is_absent() || v.dtype != feed.dtype || v.shape != feed.shape {
                 return Err(error(format!(
@@ -299,14 +326,16 @@ impl Partition {
                 && v.byte_offset == views[i].byte_offset
                 && v.strides == views[i].strides
                 && v.is_contiguous()
-                && let Some(src) = first
-                    .iter()
-                    .find(|f| f.tensor == feed.tensor && f.buffer.spec() == buf.spec())
+                // Replicas share one executable and its feed order.
+                && let Some(src) = first.get(slot)
+                && src.tensor == feed.tensor && src.spec == feed.spec
+                && let Some(surface) = src.buffer.get()
             {
                 v.validate()?;
-                feeds.push(&src.buffer);
+                feeds.push(surface);
                 continue;
             }
+            let buf = feed.surface()?;
             feeds.push(buf);
             if feed.resident.as_ref().is_some_and(std::cell::Cell::get) {
                 continue;

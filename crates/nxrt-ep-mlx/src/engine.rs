@@ -622,6 +622,7 @@ impl CompiledSubgraph {
 /// Persistent per-subgraph MLX state: the topo-ordered nodes plus the persistent cache of
 /// wrapped/repacked constant arrays (keyed by name, reused across runs — freed with the plan).
 pub struct Plan {
+    pub(crate) row_write: Option<Box<crate::host_alias::RowWrite>>,
     pub(crate) immutable_inputs: crate::resources::ImmutableInputCache,
     /// One immutable mathematical fact per binding. Declared before `nodes`
     /// so keys are dropped before the nodes' retained owned payloads.
@@ -1068,6 +1069,7 @@ impl Plan {
         Plan {
             nodes,
             cache: HashMap::new(),
+            row_write: None,
             binary_scale_facts: HashMap::new(),
             shared_initializers: Vec::new(),
             immutable_inputs: Default::default(),
@@ -4810,6 +4812,17 @@ pub(crate) fn prepare_ort_output_buffer(
             o.name
         )
     })?;
+    let dst = host_output_pointer(ort_api, kctx, o.ctx_index, &shape, byte_len)?;
+    Ok((dst, shape, byte_len))
+}
+
+pub(crate) fn host_output_pointer(
+    ort_api: *const ort::OrtApi,
+    kctx: *mut ort::OrtKernelContext,
+    index: usize,
+    shape: &[i64],
+    byte_len: usize,
+) -> Result<*mut c_void, MlxError> {
     unsafe {
         let api = &*ort_api;
         let mut out: *mut ort::OrtValue = std::ptr::null_mut();
@@ -4817,7 +4830,7 @@ pub(crate) fn prepare_ort_output_buffer(
             api,
             (api.KernelContext_GetOutput.unwrap())(
                 kctx,
-                o.ctx_index,
+                index,
                 shape.as_ptr(),
                 shape.len(),
                 &mut out,
@@ -4826,8 +4839,7 @@ pub(crate) fn prepare_ort_output_buffer(
         )?;
         if out.is_null() {
             return Err(format!(
-                "MLX: KernelContext_GetOutput({}) returned null",
-                o.ctx_index
+                "MLX: KernelContext_GetOutput({index}) returned null"
             ));
         }
         let mut dst: *mut c_void = std::ptr::null_mut();
@@ -4838,11 +4850,10 @@ pub(crate) fn prepare_ort_output_buffer(
         )?;
         if byte_len > 0 && dst.is_null() {
             return Err(format!(
-                "MLX: GetTensorMutableData({}) returned null for {byte_len}-byte output",
-                o.ctx_index
+                "MLX: GetTensorMutableData({index}) returned null for {byte_len}-byte output"
             ));
         }
-        Ok((dst, shape, byte_len))
+        Ok(dst)
     }
 }
 

@@ -93,6 +93,11 @@ pub(crate) unsafe fn build_plan(
     let has_compile_barrier = has_compile_barrier(&nodes);
     let mut plan = Plan::new(nodes);
     fence_live_shape_values(&mut plan);
+    // Native Host compilation disables deferred shadow publication and
+    // returns stable dense Host destinations throughout Compute.
+    if immutable_sources && !crate::device::enabled() && ctx_output_names.len() == 1 {
+        plan.row_write = crate::host_alias::RowWrite::compile(&plan.nodes, &snapshot).map(Box::new);
+    }
     if snapshot
         .ir
         .topological_order()

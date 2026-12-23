@@ -193,7 +193,9 @@ asynchronous requests and waits for every accepted request before returning.
 For classifier-free guidance, pass two ordered `Invocation` values to
 `AneReplicas::execute`. Borrow the same dense latent and timestep views
 and supply separate context and output views. Matching inputs reuse the
-first lane's IOSurface within the wave. The host combines both predictions.
+first lane's IOSurface within the wave. A secondary lane allocates a private
+input surface only on its first nonshared use of that input and retains it
+for later waves. The host combines both predictions.
 One available engine runs them in order. macOS controls physical placement.
 For long graphs, measure `execute_staggered(&mut jobs, interval)` against
 simultaneous submission. A 250 µs interval improved overlap on the M5 Ultra
