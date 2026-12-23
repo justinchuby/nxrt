@@ -2829,7 +2829,7 @@ enum PartitionRunner {
 struct DeviceCall {
     invocation: nxrt_ep_api::abi::PreparedDeviceInvocation,
     ports: DevicePorts,
-    // Largest contiguous suffix starting here, before stream certification.
+    // Largest contiguous eager submission starting here, before stream certification.
     max_calls: usize,
 }
 
@@ -2945,10 +2945,17 @@ impl RegionValue {
     }
 }
 
-/// Keep the separately fenced Device peak. The next region must not
-/// stage an input early or delay the retirement of a Device allocation.
-fn can_share_fence(ep: EpId, release_after: &[(ValueId, EpId)], next: &[RegionInput]) -> bool {
-    !release_after.iter().any(|&(_, owner)| owner == ep)
+/// Do not stage an input early or delay a Device release. Fixed capture
+/// may retain only the private ingress bindings it already owns for refill.
+fn can_share_fence(
+    ep: EpId,
+    release_after: &[(ValueId, EpId)],
+    next: &[RegionInput],
+    retain_ingress: impl Fn((ValueId, EpId)) -> bool,
+) -> bool {
+    !release_after
+        .iter()
+        .any(|&key| key.1 == ep && !retain_ingress(key))
         && next
             .iter()
             .all(|input| input.owner == ep && matches!(input.source, InputSource::Resident))
@@ -3071,6 +3078,7 @@ fn plan_device_submissions(parts: &mut [PartitionExecutor]) {
                 current.partition.ep,
                 &current.release_after,
                 &following.input_feeds,
+                |_| false,
             )
         {
             call.max_calls = 1 + next_call.max_calls;
@@ -4057,11 +4065,11 @@ impl HeterogeneousExecutor {
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
     ) -> usize {
         let front = &self.partitions[first];
-        let PartitionRunner::Device(call) = &front.runner else {
+        let PartitionRunner::Device(_) = &front.runner else {
             return 0;
         };
         let ingress = &front.input_feeds;
-        if call.max_calls < 2
+        if first + 1 == self.partitions.len()
             || !ingress.iter().all(|input| {
                 matches!(input.source, InputSource::External)
                     && self.inputs.feed(input.value, inputs).is_some()
@@ -4070,6 +4078,11 @@ impl HeterogeneousExecutor {
         {
             return 0;
         }
+        let ingress_keys: HashSet<_> = ingress
+            .iter()
+            .map(|input| (input.value, input.owner))
+            .collect();
+        let mut live_ingress = ingress_keys.clone();
 
         // Every Device reader of a retained output must be inside the actual
         // recording. A planned Host realization may outlive that recording.
@@ -4102,21 +4115,24 @@ impl HeterogeneousExecutor {
         }
         let mut count = 0;
         let mut required_end = first;
-        for (offset, part) in self.partitions[first..first + call.max_calls]
-            .iter()
-            .enumerate()
-        {
+        for (offset, part) in self.partitions[first..].iter().enumerate() {
             let PartitionRunner::Device(call) = &part.runner else {
                 break;
             };
-            if !call.invocation.supports_ordered_dispatch_on(stream)
+            if part.partition.ep != front.partition.ep
+                || (offset != 0
+                    && !can_share_fence(
+                        front.partition.ep,
+                        &self.partitions[first + offset - 1].release_after,
+                        &part.input_feeds,
+                        |key| ingress_keys.contains(&key),
+                    ))
+                || !call.invocation.supports_ordered_dispatch_on(stream)
                 || !part.input_feeds.iter().enumerate().all(|(slot, input)| {
                     call.ports
                         .forwarded(slot, first)
                         .is_some_and(|(producer, _)| producer < offset)
-                        || ingress
-                            .iter()
-                            .any(|first| first.value == input.value && first.owner == input.owner)
+                        || ingress_keys.contains(&(input.value, input.owner))
                 })
             {
                 break;
@@ -4135,11 +4151,10 @@ impl HeterogeneousExecutor {
                 break;
             };
             required_end = end;
-            if required_end <= first + offset + 1
-                && ingress
-                    .iter()
-                    .all(|input| part.release_after.contains(&(input.value, input.owner)))
-            {
+            for key in &part.release_after {
+                live_ingress.remove(key);
+            }
+            if required_end <= first + offset + 1 && live_ingress.is_empty() {
                 count = offset + 1;
             }
         }
