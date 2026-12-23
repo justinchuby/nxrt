@@ -77,6 +77,8 @@ mod resnet;
 mod roformer;
 #[path = "support/segformer_native.rs"]
 mod segformer;
+#[path = "support/segformer_segmentation.rs"]
+mod segformer_segmentation;
 #[path = "support/sequence_classification_native.rs"]
 mod sequence_classification;
 #[path = "support/siglip2_vision_native.rs"]
