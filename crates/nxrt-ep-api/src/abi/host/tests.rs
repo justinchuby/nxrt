@@ -931,7 +931,7 @@ fn cold_initializer_owners_survive_model_projection_and_all_runtime_release_call
             factory: Box::into_raw(factory).cast(),
             ep: Box::into_raw(ep).cast(),
             release_factory: Some(initializer_release_factory),
-            compute_infos: infos.clone(),
+            compute_infos: vec![infos.clone()],
             registered_device: None,
             device: None,
         });

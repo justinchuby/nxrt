@@ -28,7 +28,7 @@ pub(super) struct PluginRuntime {
     pub(super) ep: *mut ort::OrtEp,
     pub(super) release_factory:
         Option<unsafe extern "C" fn(*mut ort::OrtEpFactory) -> *mut ort::OrtStatus>,
-    pub(super) compute_infos: Vec<*mut ort::OrtNodeComputeInfo>,
+    pub(super) compute_infos: Vec<Vec<*mut ort::OrtNodeComputeInfo>>,
     pub(super) registered_device: Option<super::device::RegisteredDevice>,
     pub(super) device: Option<super::device::DeviceBoundary>,
 }
@@ -40,6 +40,21 @@ impl PluginRuntime {
     pub(super) fn load_from_library(
         library: &super::PluginLibrary,
         registration_name: Option<&CStr>,
+    ) -> Result<Self> {
+        Self::load(library, registration_name, false)
+    }
+
+    pub(super) fn load_for_device_batch(
+        library: &super::PluginLibrary,
+        registration_name: Option<&CStr>,
+    ) -> Result<Self> {
+        Self::load(library, registration_name, true)
+    }
+
+    fn load(
+        library: &super::PluginLibrary,
+        registration_name: Option<&CStr>,
+        require_compile_rollback: bool,
     ) -> Result<Self> {
         let library_path = &library.path;
         let mut runtime = Self::create_factory(library, registration_name)?;
@@ -138,6 +153,11 @@ impl PluginRuntime {
             });
         }
         runtime.ep = ep;
+        if require_compile_rollback && unsafe { (*ep).ReleaseNodeComputeInfos }.is_none() {
+            return Err(runtime.load_error(
+                "selected Device regions require ReleaseNodeComputeInfos for rollback; use a plugin that releases compiled groups",
+            ));
+        }
         if let Some(registration) = &runtime.registered_device {
             let explicit = runtime.default_memory_device()?;
             let info = registration.resolve(explicit).ok_or_else(|| runtime.load_error(
@@ -411,11 +431,9 @@ impl Drop for PluginRuntime {
                 && !self.compute_infos.is_empty()
                 && let Some(release_infos) = (*self.ep).ReleaseNodeComputeInfos
             {
-                release_infos(
-                    self.ep,
-                    self.compute_infos.as_mut_ptr(),
-                    self.compute_infos.len(),
-                );
+                for batch in self.compute_infos.iter_mut().rev() {
+                    release_infos(self.ep, batch.as_mut_ptr(), batch.len());
+                }
             }
             if !self.ep.is_null()
                 && let Some(release_ep) = (*self.factory).ReleaseEp

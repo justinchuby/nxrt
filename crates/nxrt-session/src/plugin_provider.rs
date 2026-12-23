@@ -130,6 +130,61 @@ impl StrictDeviceRegionOffer<'_> {
             ))
         })
     }
+
+    /// Compile selected regions from one source and provider on one runtime.
+    /// Kernels are returned in offer order. The selected regions must be
+    /// disjoint and schedulable as indivisible units alongside the uncovered
+    /// source nodes. An error publishes no kernels.
+    ///
+    /// # Safety
+    /// The configured Device plugin must keep earlier compute infos valid
+    /// until released, even if a later GetCapability or Compile on that EP
+    /// fails. A strict Device registration alone does not certify this.
+    pub unsafe fn compile_together(
+        offers: Vec<Self>,
+    ) -> nxrt_ep_api::Result<Vec<PluginCompiledKernel>> {
+        let Some(first) = offers.first() else {
+            return Ok(Vec::new());
+        };
+        if offers.iter().any(|offer| {
+            !std::ptr::eq(offer.provider, first.provider)
+                || !std::ptr::eq(offer.source, first.source)
+                || !std::ptr::eq(offer.initializers, first.initializers)
+                || offer.geometry != first.geometry
+                || offer.model_path != first.model_path
+        }) {
+            return Err(EpError::KernelFailed(
+                "selected Device regions must use the exact same source, initializer resolver, model path, and provider configuration; query them together before compiling".into(),
+            ));
+        }
+        let cache = nxrt_ir::GraphViewCache::build(first.source)?;
+        let view = nxrt_ir::GraphView::new(first.source, &cache);
+        let members: Vec<_> = offers
+            .iter()
+            .map(|offer| offer.claim.node_ids.as_slice())
+            .collect();
+        nxrt_ep_api::abi::OrtGraphView::new(&view)
+            .partition_remaining_nodes(&members, |_| false)?;
+
+        let provider = first.provider;
+        let (spec, library) = provider
+            .identity
+            .effective_configuration(provider.ep_context_override.as_ref())?;
+        // SAFETY: the caller certifies repeated Compile on this exact provider;
+        // the provider's strict registration already certifies its geometry.
+        unsafe {
+            PluginExecutionPlan::compile_strict_device_regions(
+                offers.iter().map(Self::materialize),
+                Some(first.initializers),
+                &library,
+                spec.registration(),
+                spec.device_label(),
+                provider.cpu.clone(),
+                first.geometry,
+                first.model_path.as_deref(),
+            )
+        }
+    }
 }
 
 fn isolate_strict_device_region(
@@ -2170,6 +2225,40 @@ mod domain_tests {
             )
         };
         let valid = graph(2);
+        let compile_batch = |registration: &std::ffi::CStr| {
+            // SAFETY: the batch fixture retains earlier ComputeInfos across
+            // Compile callbacks and gives each result its own allocation.
+            unsafe {
+                PluginExecutionPlan::compile_strict_device_regions(
+                    [Ok(&valid), Ok(&valid)],
+                    None,
+                    &image,
+                    Some(registration),
+                    "custom:42",
+                    cpu.clone(),
+                    PluginDeviceGeometry::Static,
+                    None,
+                )
+            }
+        };
+        let error = compile_batch(c"missing-release").err().unwrap().to_string();
+        assert!(error.contains("require ReleaseNodeComputeInfos"), "{error}");
+        let error = compile_batch(c"batch-failure").err().unwrap().to_string();
+        assert!(
+            error.contains("selected Device region 1")
+                && error.contains("injected second region Compile failure"),
+            "{error}"
+        );
+        drop(compile(&valid, c"batch-check").unwrap());
+        let kernels = compile_batch(c"batch-success").unwrap();
+        assert_eq!(kernels.len(), 2);
+        assert!(
+            kernels
+                .iter()
+                .all(|kernel| kernel.registered_device_ordinal() == Some(7))
+        );
+        drop(kernels);
+        drop(compile(&valid, c"batch-check").unwrap());
         let probe = |graph: &Graph, registration: &std::ffi::CStr| {
             let discovery = PluginExecutionPlan::discover_strict_device_claim(
                 graph,
@@ -2231,6 +2320,17 @@ mod domain_tests {
         );
         assert_eq!(offer.input_values, valid.inputs());
         assert_eq!(offer.output_values, [edge]);
+        let query = || {
+            plugin
+                .strict_device_region_offers(&mixed, &resolver, None, &[&retained])
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        // SAFETY: the overlap check rejects both offers before invoking Compile.
+        let overlap = unsafe { StrictDeviceRegionOffer::compile_together(vec![query(), query()]) };
+        let error = overlap.err().unwrap().to_string();
+        assert!(error.contains("overlap"), "{error}");
         let mut selected = plugin
             .strict_device_region_offers(&mixed, &resolver, None, &[&retained])
             .unwrap();
