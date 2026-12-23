@@ -148,6 +148,9 @@ without matching work and calibration, estimates remain unknown rather than
 per-node guesses.
 Pins or exclusions can also fix the assignment to one provider. Its complete
 Host cover does not require mixed placement or a calibrated estimate.
+A fixed-shape provider can keep symbolic intermediates inside a declared
+Host region with static, addressable ports. A symbolic value that crosses
+a region boundary still requires specialization before placement.
 With mixed placement enabled, a pinned Host assignment can also use
 this path when every eligible provider can compile closed offers and
 there is no finite placement budget, governed Host allocation, or soft

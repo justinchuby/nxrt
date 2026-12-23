@@ -710,11 +710,21 @@ fn has_governed_host_resources(provider: &dyn ExecutionProvider) -> bool {
     provider.resource_domain().is_some() || provider.host_payload_funding().is_some()
 }
 
+#[derive(Clone, Copy)]
+enum ShapeAdmission {
+    SourceNodes,
+    StaticHostPorts,
+}
+
 fn hardware_rejection(
     analysis: &NodeWorkloadAnalysis,
     profile: &EpHardwareProfile,
+    shapes: ShapeAdmission,
 ) -> Option<String> {
-    if analysis.has_dynamic_shapes && !profile.supports_dynamic_shapes() {
+    if matches!(shapes, ShapeAdmission::SourceNodes)
+        && analysis.has_dynamic_shapes
+        && !profile.supports_dynamic_shapes()
+    {
         return Some("node has dynamic/symbolic shapes but EP is FixedOnly".into());
     }
     if let Err(error) =
@@ -1020,17 +1030,23 @@ impl PlacementPlanner {
         }
         nxrt_loader::validate_native_source(&source)?;
         let analyses = analyses.unwrap_or_else(|| analyze_graph(&source, self.control.phase).nodes);
+        let shapes = if fixed_owner.is_some() {
+            // Host cover validation proves all exposed ports static before
+            // compilation. Each provider owns its private symbolic geometry.
+            ShapeAdmission::StaticHostPorts
+        } else {
+            ShapeAdmission::SourceNodes
+        };
         if let Some(ep) = fixed_owner {
             let candidate = candidates[&ep];
-            if analyses
-                .values()
-                .any(|analysis| hardware_rejection(analysis, &candidate.hardware_profile).is_some())
-            {
+            if analyses.values().any(|analysis| {
+                hardware_rejection(analysis, &candidate.hardware_profile, shapes).is_some()
+            }) {
                 return Ok(None);
             }
         }
         if pinned.iter().any(|(node, (ep, _))| {
-            hardware_rejection(&analyses[node], &candidates[ep].hardware_profile).is_some()
+            hardware_rejection(&analyses[node], &candidates[ep].hardware_profile, shapes).is_some()
         }) {
             return Ok(None);
         }
@@ -1050,8 +1066,12 @@ impl PlacementPlanner {
                 owners.contains(&ep)
                     && constraints.region_violation(ep, nodes).is_none()
                     && nodes.iter().all(|node| {
-                        hardware_rejection(&analyses[node], &candidates[&ep].hardware_profile)
-                            .is_none()
+                        hardware_rejection(
+                            &analyses[node],
+                            &candidates[&ep].hardware_profile,
+                            shapes,
+                        )
+                        .is_none()
                     })
             },
         );
@@ -1070,7 +1090,12 @@ impl PlacementPlanner {
             for (&node, analysis) in &analyses {
                 if owners.iter().any(|&ep| {
                     constraints.region_violation(ep, &[node]).is_none()
-                        && hardware_rejection(analysis, &candidates[&ep].hardware_profile).is_none()
+                        && hardware_rejection(
+                            analysis,
+                            &candidates[&ep].hardware_profile,
+                            ShapeAdmission::SourceNodes,
+                        )
+                        .is_none()
                         && !independent.contains(&(ep, node))
                 }) {
                     tracing::trace!(
@@ -1316,6 +1341,11 @@ impl PlacementPlanner {
             hard.validate_source(&planned)?;
             (std::borrow::Cow::Owned(planned), legalized)
         };
+        let shapes = if declared_cover.is_some() {
+            ShapeAdmission::StaticHostPorts
+        } else {
+            ShapeAdmission::SourceNodes
+        };
         let topo_order = planned_graph.topological_order()?;
 
         // Precompute whole-graph structural workload analysis ONCE via shared
@@ -1426,7 +1456,7 @@ impl PlacementPlanner {
                         continue;
                     }
                 }
-                if let Some(reason) = hardware_rejection(analysis, &cand.hardware_profile) {
+                if let Some(reason) = hardware_rejection(analysis, &cand.hardware_profile, shapes) {
                     rejections.push((cand.ep, format!("{}: {reason}", cand.provider.name())));
                     continue;
                 }

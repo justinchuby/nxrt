@@ -6396,6 +6396,171 @@ fn compiled_host_split_passes_the_source_path_and_optimization_limit() {
 }
 
 #[test]
+fn fixed_host_placement_keeps_symbolic_intermediates_inside_static_ports() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let count = graph.intern_symbol("count");
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+    let coords = graph.create_named_value(
+        "coords",
+        DataType::Int64,
+        vec![nxrt_ir::Dim::Static(1), nxrt_ir::Dim::Symbolic(count)],
+    );
+    let y = graph.create_named_value("y", DataType::Int64, static_shape([2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let nonzero = graph.insert_node(Node::new(NodeId(0), "NonZero", vec![Some(x)], vec![coords]));
+    let shape = graph.insert_node(Node::new(NodeId(0), "Shape", vec![Some(coords)], vec![y]));
+    let limits = OnnxLoadLimits::default();
+    let weights = weights();
+    let providers = [
+        cpu_slot(0),
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: linked_compile_only_cpu(&weights, limits),
+        },
+    ];
+    let hardware = EpHardwareProfile::from_device_profile(DeviceProfile::new("fixed Host ports"))
+        .with_dynamic_shape_support(crate::DynamicShapeSupport::FixedOnly);
+    let mut legacy_capable = AcceleratorEp::new(vec!["NonZero", "Shape"]);
+    legacy_capable.device = DeviceId::cpu();
+    legacy_capable.host_model_paths = Some(ModelPathLog::default());
+    let legacy_capable = Arc::new(legacy_capable);
+    let context = || crate::placement::DeclaredHostPlanning {
+        model_path: None,
+        preparation: crate::PreparationOptions::DISABLED,
+        weights: &weights,
+        compare_unpinned_covers: false,
+    };
+    for control in [
+        PlacementControl::new().require_exclusive(EpId(1)),
+        PlacementControl::new().exclude_ep(EpId(0)),
+    ] {
+        let planner = PlacementPlanner::new(vec![
+            EpCandidate::from_provider(EpId(0), providers[0].provider.clone()),
+            EpCandidate::new(EpId(1), providers[1].provider.clone(), hardware.clone()),
+        ])
+        .with_control(control.clone());
+        let plan = planner
+            .plan_for_session(&graph, Some(&weights), &limits, Some(context()))
+            .unwrap();
+        let [region] = plan.heterogeneous.partitions.as_slice() else {
+            panic!("the selected region must own the symbolic intermediate");
+        };
+        assert_eq!(region.ep, EpId(1));
+        assert_eq!(region.nodes, [nonzero, shape]);
+        assert!(plan.heterogeneous.is_compiled_host_cover());
+        let mut executor = SessionPlan::build(
+            plan.heterogeneous,
+            &graph,
+            &weights,
+            &providers,
+            &providers[1].provider,
+            None,
+            &limits,
+        )
+        .unwrap();
+        for (values, count) in [([1., 0., 3., 0.], 2_i64), ([1.; 4], 4)] {
+            let x = Tensor::from_f32(&[4], &values).unwrap();
+            let output = executor.run(&[("x", &x)]).unwrap();
+            assert_eq!(
+                output[0].as_bytes(),
+                [1, count].map(i64::to_ne_bytes).concat()
+            );
+        }
+
+        let mut exposed = graph.clone();
+        exposed.add_output(coords);
+        let error = PlacementPlanner::new(vec![
+            EpCandidate::from_provider(EpId(0), providers[0].provider.clone()),
+            EpCandidate::new(EpId(1), legacy_capable.clone(), hardware.clone()),
+        ])
+        .with_control(control)
+        .plan_for_session(&exposed, Some(&weights), &limits, Some(context()))
+        .unwrap_err();
+        assert!(error.to_string().contains("FixedOnly"), "{error}");
+    }
+
+    let z = graph.create_named_value("z", DataType::Int64, static_shape([2]));
+    let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(y)], vec![z]));
+    graph.set_outputs(vec![z]);
+    let mut competing = AcceleratorEp::new(vec!["Neg"]);
+    competing.device = DeviceId::cpu();
+    competing.host_model_paths = Some(ModelPathLog::default());
+    let error = PlacementPlanner::new(vec![
+        EpCandidate::from_provider(EpId(0), Arc::new(competing)),
+        EpCandidate::new(EpId(1), legacy_capable, hardware),
+    ])
+    .with_control(
+        PlacementControl::new()
+            .pin_region(
+                crate::RegionSelector::Nodes([nonzero, shape].into()),
+                EpId(1),
+            )
+            .pin_region(crate::RegionSelector::Nodes([neg].into()), EpId(0)),
+    )
+    .plan_for_session(&graph, Some(&weights), &limits, Some(context()))
+    .unwrap_err();
+    assert!(error.to_string().contains("FixedOnly"), "{error}");
+}
+
+#[test]
+fn host_cover_skips_costing_unaddressable_ports_and_keeps_a_private_alternative() {
+    let element_bytes = std::mem::size_of::<f32>();
+    for (extent, case) in [
+        (usize::MAX / element_bytes + 1, "byte count"),
+        (isize::MAX as usize / element_bytes, "padded layout"),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([1]));
+        let target = graph.create_named_value("target", DataType::Int64, static_shape([1]));
+        graph.set_initializer(target, inline_i64(&[1], &[i64::try_from(extent).unwrap()]));
+        let huge = graph.create_named_value("huge", DataType::Float32, static_shape([extent]));
+        let y = graph.create_named_value("y", DataType::Int64, static_shape([1]));
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let expand = graph.insert_node(Node::new(
+            NodeId(0),
+            "Expand",
+            vec![Some(x), Some(target)],
+            vec![huge],
+        ));
+        let shape = graph.insert_node(Node::new(NodeId(0), "Shape", vec![Some(huge)], vec![y]));
+        let provider = |id, ops, refuse_cost: bool| {
+            let mut provider = AcceleratorEp::new(ops);
+            provider.host_model_paths = Some(ModelPathLog::default());
+            provider.host_work_failure =
+                refuse_cost.then_some("unaddressable Host port was priced");
+            EpCandidate::from_provider(EpId(id), Arc::new(provider))
+        };
+        let control = PlacementControl::new();
+        let offers = HostRegionOffers::query_for_preparation(
+            &graph,
+            weights(),
+            None,
+            vec![
+                provider(0, vec!["Expand"], true),
+                provider(1, vec!["Shape"], true),
+                provider(2, vec!["Expand", "Shape"], false),
+            ],
+            &OnnxLoadLimits::default(),
+            control.clone(),
+            crate::PreparationOptions::DISABLED,
+        )
+        .unwrap_or_else(|error| panic!("{case} overflow: {error}"));
+        let cover = offers
+            .search(PlacementCostModel::new(), control, |_| Ok(true))
+            .unwrap();
+        let [region] = cover.plan().partitions.as_slice() else {
+            panic!("the unaddressable intermediate must stay private");
+        };
+        assert_eq!(region.ep, EpId(2));
+        assert_eq!(region.nodes, [expand, shape]);
+    }
+}
+
+#[test]
 fn compiled_host_cover_keeps_data_dependent_shapes_inside_the_offer() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
@@ -6438,9 +6603,10 @@ fn compiled_host_cover_keeps_data_dependent_shapes_inside_the_offer() {
     assert_eq!(seed.node_ids, [nonzero, shape]);
     let mut bad_hint = AcceleratorEp::new(vec!["NonZero"]);
     bad_hint.host_model_paths = Some(ModelPathLog::default());
+    bad_hint.host_work_failure = Some("a symbolic Host port is not eligible for costing");
     let mut hint = AcceleratorEp::new(vec!["NonZero", "Shape"]);
     hint.host_model_paths = Some(ModelPathLog::default());
-    let snapshot = HostRegionOffers::query(
+    let snapshot = HostRegionOffers::query_for_preparation(
         &graph,
         weights.clone(),
         None,
@@ -6450,6 +6616,8 @@ fn compiled_host_cover_keeps_data_dependent_shapes_inside_the_offer() {
             EpCandidate::from_provider(EpId(2), providers[1].provider.clone()),
         ],
         &limits,
+        PlacementControl::default(),
+        crate::PreparationOptions::DISABLED,
     )
     .unwrap();
     assert_eq!(snapshot.offers()[0].claim().node_ids, [nonzero]);
