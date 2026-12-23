@@ -935,8 +935,8 @@ Use the standard opset 29 `CausalConvWithState` graph. The
 [proof](../../crates/nxrt-ir/src/state/conv.rs) requires one node with
 explicit past and present ports, FP32 inputs in schema order, fixed B, C
 and K, and fixed or symbolic length L. Weights and optional bias are
-inputs. Other graphs, including embedded initializers, stay on the tensor
-path. The standalone CPU compiler supports dilation and optional SiLU.
+inputs. For immutable parameters see the chain profile below. The standalone
+CPU compiler supports dilation and optional SiLU.
 
 ```rust
 // Probe and select once. A miss at either step permits ordinary execution.
@@ -969,6 +969,72 @@ split chunks with uninterrupted Native tensor execution, check each
 possible cut against raw input slices and retry a cancelled two-of-three
 decision with a separate program and a caller-owned recurrent filter.
 This profile is synchronous and does not change the wire format.
+
+### One signal through several filters
+
+The [Mobius audio graph](../../crates/nxrt-mobius/src/state/tests/conformance/stream.rs)
+applies the same three taps twice. The second filter consumes the first
+filter's output and uses twice the dilation. They can share one immutable
+initializer. They need independent histories, even at the same chunk cut.
+
+```text
+                    shared taps
+                  ↙             ↘
+microphone → filter A ─────────→ filter B → signal
+     │          H=2      │          H=4
+     └─ raw history      └─ filtered history
+               └──────────────┘
+              one accepted prefix
+```
+
+`ConvChainPlan::probe` requires a closed standard ONNX 29 signal path.
+Supply the exact past/present IDs for each filter in order. Signal is the
+first input and output. The other ports carry histories. Taps and optional
+biases must be dense, non-overridable initializers. Extra readers or
+operators keep the ordinary tensor path available.
+
+```rust
+let Some(plan) = ConvChainPlan::probe(&graph, &pairs) else {
+    return run_tensor_graph();
+};
+let selected = ConvChain::select(plan, &providers, &store, &group, weight_limit)?;
+let Some(chain) = selected.program else { return run_tensor_graph() };
+let head = StateHandle::new(chain.initial(histories)?);
+
+let ticket = head.reserve(&head.version()?)?;
+let step = chain.stage(ticket.base().get(), &samples, accepted, staging_limit)?;
+let committed = ticket.publish_pinned(step.state)?;
+consume(step.signal, committed);
+```
+
+One provider must accept every stage before compilation starts. A decline
+can move the whole chain to the next provider. A compile or execution error
+ends the attempt. Inspect `selected.declines` and `chain.programs()` for
+placement. The generic argument in `StateSelection<P>` names the selected
+program, such as `StateProgram<ConvRegion>` or `ConvChain`.
+
+The [session](../../crates/nxrt-session/src/state/conv_chain.rs) resolves
+each distinct initializer port once against the supplied store. The weight
+limit covers these FP32 payloads even on cache hits. Within a shared weight
+group each provider, device and profile can reuse its own decoded arrays by
+content, shape and dtype. Releasing the last program releases those arrays.
+Pinned histories can resume on a new chunk width in the same group with
+matching batch, ordered parameters, dilation and activation.
+
+Choose the accepted length before staging. Each filter runs the full chunk.
+Causality lets the caller keep exactly the requested prefix of each output
+row and advance **every** raw history to that cut. Staging covers one new
+history per filter and at most two simultaneous full signal payloads.
+Input, committed history, provider workspace and allocation overhead are
+separate. This adapter materializes chronological histories for handoff.
+For direct ring access or a decision after computation, use the single
+filter interface above.
+
+The [chain tests](../../crates/nxrt-mobius/src/state/tests/conformance/stream/chain.rs)
+compare the two histories and signal to a sample-by-sample reference across
+cancellation, a fork, partial acceptance, source drop and reload. The
+[mapped initializer test](../../crates/nxrt-session/src/state/region/conv.rs)
+also covers an unaligned file range and failure after loading the taps.
 
 ## Opt-in CPU page execution
 

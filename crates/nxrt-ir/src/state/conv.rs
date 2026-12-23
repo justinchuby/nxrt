@@ -1,5 +1,6 @@
 //! Closed ONNX 29 causal depthwise convolution with declared raw-input feedback.
 use super::*;
+use crate::WeightRef;
 use crate::causal_conv_with_state::Dilation;
 
 /// Ports are in schema order (omitting an absent bias). Only L may vary.
@@ -19,11 +20,25 @@ impl ConvRegion {
     /// The caller identifies the past input and present output, in that order.
     /// A miss leaves the original graph available for ordinary tensor execution.
     pub fn probe(g: &Graph, feedback: [ValueId; 2]) -> Option<Self> {
-        if g.num_nodes() != 1 || !g.initializers().is_empty() || g.opset_import(DOMAIN).is_some() {
+        if g.num_nodes() != 1
+            || !g.initializers().is_empty()
+            || !g.sparse_initializers().is_empty()
+            || g.opset_import(DOMAIN).is_some()
+        {
             return None;
         }
         require_scope(g).ok()?;
         let (id, n) = g.nodes().iter().next()?;
+        if !n.inputs().iter().flatten().eq(g.inputs())
+            || !n.outputs().iter().flatten().eq(g.outputs())
+        {
+            return None;
+        }
+        Self::prove(g, id, feedback)
+    }
+
+    fn prove(g: &Graph, id: NodeId, feedback: [ValueId; 2]) -> Option<Self> {
+        let n = g.node(id);
         let [Some(x), Some(w), bias, Some(past)] = n.inputs() else {
             return None;
         };
@@ -38,13 +53,11 @@ impl ConvRegion {
                 .keys()
                 .any(|s| !matches!(s.as_str(), "activation" | "dilation"))
             || feedback != [*past, *present]
-            || g.outputs() != [*y, *present]
-            || !n.inputs().iter().flatten().eq(g.inputs())
         {
             return None;
         }
         let mut ports = HashSet::new();
-        for &port in g.inputs().iter().chain(g.outputs()) {
+        for &port in n.inputs().iter().chain(n.outputs()).flatten() {
             if !ports.insert(port) || g.value(port).tensor_dtype()? != DataType::Float32 {
                 return None;
             }
@@ -121,5 +134,80 @@ impl ConvRegion {
     }
     pub fn silu(&self) -> bool {
         self.silu
+    }
+}
+
+/// One signal through a nonempty chain of filters with immutable taps and
+/// optional biases. Each feedback pair is independent and in signal order.
+pub struct ConvChainPlan<'g>(Vec<ConvStage<'g>>);
+
+pub struct ConvStage<'g> {
+    pub region: ConvRegion,
+    pub weights: (ValueId, &'g WeightRef),
+    pub bias: Option<(ValueId, &'g WeightRef)>,
+}
+
+impl<'g> ConvChainPlan<'g> {
+    /// Inputs are signal then histories. Outputs are signal then successors.
+    /// Caller bindings must name those exact pairs. An initializer must never
+    /// be overridable by a graph input, including one in another stage.
+    pub fn probe(g: &'g Graph, feedback: &[[ValueId; 2]]) -> Option<Self> {
+        if feedback.is_empty()
+            || g.num_nodes() != feedback.len()
+            || !g.sparse_initializers().is_empty()
+            || g.opset_import(DOMAIN).is_some()
+        {
+            return None;
+        }
+        require_scope(g).ok()?;
+        let (&signal, inputs) = g.inputs().split_first()?;
+        let (&result, outputs) = g.outputs().split_first()?;
+        let mut ports = HashSet::new();
+        if !feedback.iter().map(|p| p[0]).eq(inputs.iter().copied())
+            || !feedback.iter().map(|p| p[1]).eq(outputs.iter().copied())
+            || g.inputs()
+                .iter()
+                .chain(g.outputs())
+                .any(|&id| !ports.insert(id) || g.initializer(id).is_some())
+        {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let mut parameter = |id| {
+            let weight = g.initializer(id)?;
+            if weight.dtype() != DataType::Float32
+                || crate::as_static_shape(g.value(id).tensor_shape()?)? != weight.dims()
+            {
+                return None;
+            }
+            seen.insert(id);
+            Some((id, weight))
+        };
+        let mut stages = Vec::with_capacity(feedback.len());
+        let mut x = signal;
+        for (id, &pair) in g.topological_order().ok()?.into_iter().zip(feedback) {
+            let region = ConvRegion::prove(g, id, pair)?;
+            let node = g.node(id);
+            if node.inputs()[0] != Some(x) {
+                return None;
+            }
+            x = node.outputs()[0]?;
+            if g.initializer(x).is_some() {
+                return None;
+            }
+            stages.push(ConvStage {
+                region,
+                weights: parameter(node.inputs()[1]?)?,
+                bias: match node.inputs()[2] {
+                    Some(b) => Some(parameter(b)?),
+                    None => None,
+                },
+            });
+        }
+        (x == result && seen.len() == g.initializers().len()).then_some(Self(stages))
+    }
+
+    pub fn into_stages(self) -> Vec<ConvStage<'g>> {
+        self.0
     }
 }
