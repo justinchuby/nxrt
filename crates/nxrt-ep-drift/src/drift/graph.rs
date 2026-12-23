@@ -13928,18 +13928,19 @@ impl SymbolicGraph {
 const MAX_CACHED_DECODE_SHAPES: usize = 4;
 const MAX_CACHED_PREFILL_SHAPES: usize = 16;
 // Per symbolic graph, bound inactive prefill and alternate append profiles
-// by estimated private packed constants and retained padded KV scratch.
+// by estimated private packed constants and retained output deltas.
 // Scratch and driver allocations are opaque, so this is not an RSS limit.
 const MAX_INACTIVE_PROFILE_BYTES: usize = 2 << 30;
 
-fn prefill_suffix_to_keep(
-    incoming: usize,
+fn profile_suffix_to_keep(
+    reserved: usize,
+    limit: usize,
     newest_first: impl Iterator<Item = usize>,
 ) -> Option<usize> {
-    let mut remaining = MAX_INACTIVE_PROFILE_BYTES.checked_sub(incoming)?;
+    let mut remaining = MAX_INACTIVE_PROFILE_BYTES.checked_sub(reserved)?;
     Some(
         newest_first
-            .take(MAX_CACHED_PREFILL_SHAPES - 1)
+            .take(limit)
             .map_while(|bytes| {
                 remaining = remaining.checked_sub(bytes)?;
                 Some(())
@@ -13951,7 +13952,7 @@ fn prefill_suffix_to_keep(
 #[derive(Default)]
 struct Specializations {
     bucket: Option<append::Bucket>,
-    alternate: Option<append::Bucket>,
+    alternates: Vec<append::Bucket>,
     current: Option<Specialization>,
     prefill: Vec<Specialization>,
     decode: Vec<Specialization>,
@@ -14005,24 +14006,35 @@ impl Specializations {
             .clone())
     }
 
-    fn fits_alternate(&self, bucket: &append::Bucket) -> bool {
-        self.prefill
+    // Prefer the newest append profiles within the budget left by prefill.
+    // A short final block may visit several widths before the next request.
+    fn trim_alternates(&mut self) {
+        let reserved = self
+            .prefill
             .iter()
-            .fold(bucket.retained_bytes(), |bytes, profile| {
-                bytes.saturating_add(profile.kernel.repack_bytes)
-            })
-            <= MAX_INACTIVE_PROFILE_BYTES
+            .fold(0usize, |used, p| used.saturating_add(p.kernel.repack_bytes));
+        let keep = profile_suffix_to_keep(
+            reserved,
+            MAX_CACHED_DECODE_SHAPES - 1,
+            self.alternates
+                .iter()
+                .rev()
+                .map(append::Bucket::retained_bytes),
+        )
+        .unwrap_or(0);
+        self.alternates.drain(..self.alternates.len() - keep);
     }
 
     fn activate_bucket(&mut self, mut next: append::Bucket) -> Result<()> {
         if let Some(previous) = &mut self.bucket {
             next.kernel.take_resident_constants(&mut previous.kernel)?;
             previous.kernel.release_staging()?;
+            next.take_history(previous)?;
         }
-        self.alternate = self
-            .bucket
-            .replace(next)
-            .filter(|old| self.fits_alternate(old));
+        if let Some(old) = self.bucket.replace(next) {
+            self.alternates.push(old);
+            self.trim_alternates();
+        }
         Ok(())
     }
 
@@ -14071,21 +14083,16 @@ impl Specializations {
 
     fn retain(&mut self, profile: Specialization) {
         let Some(past) = profile.decode_past else {
-            let Some(keep) = prefill_suffix_to_keep(
+            let Some(keep) = profile_suffix_to_keep(
                 profile.kernel.repack_bytes,
+                MAX_CACHED_PREFILL_SHAPES - 1,
                 self.prefill.iter().rev().map(|p| p.kernel.repack_bytes),
             ) else {
                 return;
             };
             self.prefill.drain(..self.prefill.len() - keep);
             self.prefill.push(profile);
-            if self
-                .alternate
-                .as_ref()
-                .is_some_and(|b| !self.fits_alternate(b))
-            {
-                self.alternate = None;
-            }
+            self.trim_alternates();
             return;
         };
         if self.decode.len() < MAX_CACHED_DECODE_SHAPES {
@@ -14254,7 +14261,7 @@ impl Kernel for SymbolicGraph {
             .specializations
             .lock()
             .map_err(|_| invalid("whole graph specialization lock is poisoned"))?;
-        for bucket in cache.bucket.iter().chain(&cache.alternate) {
+        for bucket in cache.bucket.iter().chain(&cache.alternates) {
             if let Some(past) = bucket.matches(inputs) {
                 self.bindings(inputs)?;
                 return Ok(Some(bucket.shapes(past)));
@@ -14386,13 +14393,14 @@ impl Kernel for SymbolicGraph {
                 self.bindings(&md)?;
                 return cache.run_bucket(inputs, outputs, p);
             }
-            if let Some(past) = cache
-                .alternate
-                .as_ref()
-                .and_then(|other| other.matches(&md))
+            if let Some((index, past)) = cache
+                .alternates
+                .iter()
+                .enumerate()
+                .find_map(|(i, other)| other.matches(&md).map(|past| (i, past)))
             {
                 self.bindings(&md)?;
-                let alternate = cache.alternate.take().expect("matched alternate bucket");
+                let alternate = cache.alternates.remove(index);
                 cache.activate_bucket(alternate)?;
                 return cache.run_bucket(inputs, outputs, past);
             }
@@ -15660,18 +15668,20 @@ impl Kernel for GraphKernel {
 
 #[cfg(test)]
 #[test]
-fn prefill_cache_bounds_repacked_weights_and_preserves_recent_shapes() {
+fn inactive_cache_bounds_repacked_weights_and_preserves_recent_shapes() {
     let limit = MAX_INACTIVE_PROFILE_BYTES;
-    assert_eq!(prefill_suffix_to_keep(limit + 1, [].into_iter()), None);
-    assert_eq!(prefill_suffix_to_keep(limit, [1].into_iter()), Some(0));
+    assert_eq!(profile_suffix_to_keep(limit + 1, 3, [].into_iter()), None);
+    assert_eq!(profile_suffix_to_keep(limit, 3, [1].into_iter()), Some(0));
     assert_eq!(
-        prefill_suffix_to_keep(1, [limit - 1, 1, 0].into_iter()),
+        profile_suffix_to_keep(1, 3, [limit - 1, 1, 0].into_iter()),
         Some(1)
     );
-    assert_eq!(
-        prefill_suffix_to_keep(0, std::iter::repeat(0)),
-        Some(MAX_CACHED_PREFILL_SHAPES - 1)
-    );
+    for profiles in [MAX_CACHED_PREFILL_SHAPES, MAX_CACHED_DECODE_SHAPES] {
+        assert_eq!(
+            profile_suffix_to_keep(0, profiles - 1, std::iter::repeat(0)),
+            Some(profiles - 1)
+        );
+    }
 }
 
 #[cfg(test)]
