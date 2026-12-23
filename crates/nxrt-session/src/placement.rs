@@ -1143,6 +1143,7 @@ impl PlacementPlanner {
             .collect();
 
         let (declared_cover, priced_analysis) = if let Some(context) = declared_host
+            && (hard.exclusive.is_some() || hard.pins.len() >= 2)
             && self.control.shared_weight_group.is_none()
             && nxrt_loader::ep_context_nodes(graph).next().is_none()
             && !graph
