@@ -17,7 +17,7 @@ const TOKENS: &str = "embeddings.token_embedding.weight";
 const POS: &str = "embeddings.position_embedding.weight";
 const OUT: &str = "text_projection.weight";
 
-fn config(class: &str, eos: u32) -> Value {
+pub(super) fn config(class: &str, eos: u32) -> Value {
     json!({
         "model_type":"clip_text_model", "architectures":[class], "dtype":"float32",
         "vocab_size":VOCAB, "max_position_embeddings":POSITIONS, "hidden_size":HIDDEN,
@@ -26,7 +26,7 @@ fn config(class: &str, eos: u32) -> Value {
     })
 }
 
-fn fixture(projected: bool) -> Weights {
+pub(super) fn fixture(projected: bool) -> Weights {
     let mut weights = Weights::new();
     let mut state = 0x9fe0_b35cu32;
     let mut put = |name: String, shape: &[usize], center: f32| {
@@ -72,7 +72,7 @@ fn fixture(projected: bool) -> Weights {
     weights
 }
 
-fn reference(w: &Weights, ids: &[i64], keep: &[i64]) -> Vec<Vec<f32>> {
+pub(super) fn reference(w: &Weights, ids: &[i64], keep: &[i64]) -> Vec<Vec<f32>> {
     let mut rows: Vec<Vec<f32>> = ids
         .iter()
         .enumerate()

@@ -1,5 +1,5 @@
 use crate::{
-    absolute_seq2seq, bloom,
+    absolute_seq2seq, bloom, clip,
     encoder::{
         EncoderTask, PreparedEncoder, albert, bert, bert_generation, clip_text, convbert, deberta,
         distilbert, electra, fnet, layoutlm, longformer, modernbert, mpnet, roberta, roformer,
@@ -117,9 +117,9 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     absolute_seq2seq::BLENDERBOT_SMALL,
     FamilyRegistration::new("bloom").with_causal(bloom::prepare),
     FamilyRegistration::new("camembert").with_encoder(roberta::prepare_camembert, true),
-    clip_vision::REGISTRATION,
+    clip::REGISTRATION,
     clip_text::REGISTRATION,
-    clip_vision::TOWER,
+    clip_vision::REGISTRATION,
     convbert::REGISTRATION,
     FamilyRegistration::new("convnext").with_vision(convnext::prepare),
     FamilyRegistration::new("convnextv2").with_vision(convnext::prepare_v2),

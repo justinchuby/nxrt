@@ -20,7 +20,7 @@ const LABELS: usize = 3;
 const POSITION_IDS: &str = "vision_model.embeddings.position_ids";
 const PROJECTION: usize = 6;
 
-fn config() -> Value {
+pub(super) fn config() -> Value {
     json!({
         "model_type": "clip",
         "architectures": ["CLIPForImageClassification"],
@@ -42,7 +42,7 @@ fn config() -> Value {
     })
 }
 
-fn fixture() -> Weights {
+pub(super) fn fixture() -> Weights {
     let mut w = weights();
     w.retain(|name, _| name.starts_with("encoder.layer."));
     for (name, shape, seed) in [
@@ -75,7 +75,7 @@ fn fixture() -> Weights {
     w
 }
 
-fn source_name(name: &str) -> Option<String> {
+pub(super) fn source_name(name: &str) -> Option<String> {
     let stem = match name {
         "patch" => "embeddings.patch_embedding.weight",
         "cls" => "embeddings.class_embedding",
@@ -102,7 +102,7 @@ fn source_name(name: &str) -> Option<String> {
     Some(format!("vision_model.{stem}"))
 }
 
-fn reference_tokens(w: &Weights, pixels: &[f32]) -> Vec<Vec<f32>> {
+pub(super) fn reference_tokens(w: &Weights, pixels: &[f32]) -> Vec<Vec<f32>> {
     let mut rows = vec![w["cls"].values.clone()];
     for y in 0..IMAGE / PATCH {
         for x in 0..IMAGE / PATCH {
@@ -454,7 +454,7 @@ fn clip_classifier_rejects_joint_feature_and_other_nonmatching_profiles() {
     let mut invalid = cfg.clone();
     invalid["architectures"] = json!(["CLIPModel"]);
     write_mapped_checkpoint(root.path(), &w, &invalid, source_name, &[]);
-    assert!(classification_error(root.path()).contains("Joint CLIPModel is not supported"));
+    assert!(classification_error(root.path()).contains("Use import_clip_checkpoint"));
 
     invalid = cfg.clone();
     invalid["dtype"] = json!("float16");
