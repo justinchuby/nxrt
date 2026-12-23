@@ -131,7 +131,7 @@ fn device_resources_stay_with_the_program_through_replay_and_session_drop() {
         .build()
         .unwrap();
     let input = Tensor::from_f32(&[1], &[3.]).unwrap();
-    assert_eq!(second.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [4.]);
+    let retained = second.run(&[("x", &input)]).unwrap();
     assert_eq!(unsafe { seen() }, next_identity);
     drop(second);
     let outputs = direct
@@ -142,9 +142,14 @@ fn device_resources_stay_with_the_program_through_replay_and_session_drop() {
     );
     assert_eq!(unsafe { seen() }, identity);
     assert_eq!(stats()[3], 2);
-    assert_eq!(books.used(Tier::Host), 64);
+    // The second result outlives its session. Only its four payload bytes
+    // remain in the Host domain alongside the first invocation's workspace.
+    assert_eq!(books.used(Tier::Host), 64 + 4);
     drop(direct);
     assert!(weak.upgrade().is_none());
+    assert_eq!(books.used(Tier::Host), 4);
+    assert_eq!(retained[0].to_vec_f32(), [4.]);
+    drop(retained);
     assert_eq!(books.used(Tier::Host), 0);
 }
 

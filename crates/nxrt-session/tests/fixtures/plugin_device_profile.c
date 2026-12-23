@@ -34,6 +34,11 @@ static size_t resident_uploads, resident_readbacks;
 static size_t stream_creations;
 static size_t retained_allocations;
 static size_t append_allocations, append_upload_bytes, append_download_bytes;
+// Addresses only. The fixture never dereferences a destination after CopyTensors.
+static uintptr_t last_downloads[2];
+uintptr_t fixture_readback_address(size_t age) {
+    return age < 2 ? last_downloads[age] : 0;
+}
 void fixture_append_stats(size_t *counts) {
     counts[0] = append_allocations;
     counts[1] = append_upload_bytes;
@@ -965,7 +970,11 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
         CHECK(api->GetTensorMemoryInfo(src[0], &memory));
         api->MemoryInfoGetDeviceType(memory, &source);
         if (source == OrtMemoryInfoDeviceType_CPU) append_upload_bytes += bytes;
-        else append_download_bytes += bytes;
+        else {
+            append_download_bytes += bytes;
+            last_downloads[1] = last_downloads[0];
+            last_downloads[0] = (uintptr_t)to;
+        }
     }
     if (mode == 21) growth_bytes += bytes;
     memcpy(to, from, bytes);

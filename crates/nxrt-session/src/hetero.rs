@@ -1579,13 +1579,20 @@ impl HostRegionOffers {
                 index,
                 source: Box::new(source),
             };
-            let candidate = self.finalize_cover(regions).map_err(context)?;
-            if let Some(reason) = constraints.violation(&candidate) {
+            let candidate =
+                plan_selected_regions(Arc::clone(&self.source), true, regions).map_err(context)?;
+            let provider = |ep| self.candidate_provider(ep);
+            if let Some(reason) = constraints
+                .violation(&candidate)
+                .or_else(|| host_exclusive_conflict(&candidate.partitions, provider))
+            {
                 if first_decline.is_none() {
                     first_decline = Some((index, reason));
                 }
                 continue;
             }
+            let candidate =
+                finalize_host_cover(&self.source, candidate, provider).map_err(context)?;
             self.consider_cover(&planner, &mut best, candidate)
                 .map_err(context)?;
         }
@@ -1650,10 +1657,35 @@ impl HostRegionOffers {
             });
         }
         let mut best = None;
+        let mut first_decline = None;
+        let exclusive: HashMap<_, _> = self
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.provider.requires_exclusive_graph_claim())
+            .map(|candidate| (candidate.ep, candidate.provider.as_ref()))
+            .collect();
+        let mut exclusive_decline = None;
         let limit_reached = visit_disjoint_covers(
             &nodes,
             &by_node,
             |offer| &offer.claim.node_ids,
+            |selected, next| {
+                // An exclusive provider can join only a prefix it already owns.
+                let Some(first) = selected.first() else {
+                    return true;
+                };
+                if first.ep() == next.ep() {
+                    return true;
+                }
+                for ep in [first.ep(), next.ep()] {
+                    if let Some(provider) = exclusive.get(&ep) {
+                        exclusive_decline
+                            .get_or_insert_with(|| host_exclusive_conflict_reason(ep, *provider));
+                        return false;
+                    }
+                }
+                true
+            },
             |selected| {
                 if !ports.source_regions_are_schedulable(
                     selected.iter().map(|offer| offer.claim.node_ids.as_slice()),
@@ -1674,6 +1706,7 @@ impl HostRegionOffers {
                     Ok(candidate) => candidate,
                     Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
                         tracing::trace!(%placement_summary, "declining a complete Host cover");
+                        first_decline.get_or_insert(placement_summary);
                         return Ok(true);
                     }
                     Err(error) => return Err(error),
@@ -1695,9 +1728,11 @@ impl HostRegionOffers {
         }
         best.map(|selected| self.bind_plan(selected)).ok_or_else(|| {
             let reason = if limit_reached { "within its trial limit" } else { "from the available offers" };
+            let detail = first_decline.or(exclusive_decline)
+                .map_or_else(String::new, |reason| format!(" Incompatible offers: {reason}."));
             SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
-                    "Host cover search found no complete schedulable, resource-admitted cover {reason}; supply explicit covers or relax placement constraints"
+                    "Host cover search found no complete schedulable, resource-admitted cover {reason}; supply explicit covers or relax placement constraints.{detail}"
                 ),
             }
         })
@@ -1705,11 +1740,15 @@ impl HostRegionOffers {
 
     fn finalize_cover(&self, regions: Vec<Partition>) -> Result<HeterogeneousPlan> {
         plan_host_cover(Arc::clone(&self.source), regions, |ep| {
-            self.candidates
-                .iter()
-                .find(|candidate| candidate.ep == ep)
-                .map(|candidate| &candidate.provider)
+            self.candidate_provider(ep)
         })
+    }
+
+    fn candidate_provider(&self, ep: EpId) -> Option<&Arc<dyn ExecutionProvider>> {
+        self.candidates
+            .iter()
+            .find(|candidate| candidate.ep == ep)
+            .map(|candidate| &candidate.provider)
     }
 
     fn consider_cover(
@@ -1774,6 +1813,7 @@ fn visit_disjoint_covers<'a, T>(
     nodes: &[NodeId],
     by_node: &HashMap<NodeId, Vec<&'a T>>,
     members: impl Fn(&'a T) -> &'a [NodeId],
+    mut permits_extension: impl FnMut(&[&'a T], &'a T) -> bool,
     mut visit: impl FnMut(&[&'a T]) -> Result<bool>,
 ) -> Result<bool> {
     const EXTRA_HOST_COVER_TRIALS: usize = 64;
@@ -1801,11 +1841,14 @@ fn visit_disjoint_covers<'a, T>(
             }
             continue;
         };
+        *choice += 1;
+        if !permits_extension(&selected, offer) {
+            continue;
+        }
         if remaining == 0 {
             return Ok(true);
         }
         remaining -= 1;
-        *choice += 1;
         let member_ids = members(offer);
         if member_ids.iter().any(|id| covered.contains(id)) {
             continue;
@@ -1959,6 +2002,7 @@ fn select_host_offers<'a>(
                 &nodes,
                 &by_node,
                 |offer| &offer.node_ids,
+                |_, _| true,
                 |candidate| {
                     if !schedulable(candidate) {
                         return Ok(true);
@@ -2372,9 +2416,48 @@ fn plan_host_cover<'a>(
     provider: impl Fn(EpId) -> Option<&'a Arc<dyn ExecutionProvider>>,
 ) -> Result<HeterogeneousPlan> {
     let graph = source.into();
-    let mut plan = plan_selected_regions(Arc::clone(&graph), true, regions)?;
-    validate_host_cover_shapes(&graph, plan.partitions.iter())?;
-    validate_extracted_graph_claims(&graph, &plan.partitions, &provider)?;
+    let plan = plan_selected_regions(Arc::clone(&graph), true, regions)?;
+    if let Some(placement_summary) = host_exclusive_conflict(&plan.partitions, &provider) {
+        return Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary });
+    }
+    finalize_host_cover(&graph, plan, provider)
+}
+
+fn host_exclusive_conflict<'a>(
+    regions: &[Partition],
+    provider: impl Fn(EpId) -> Option<&'a Arc<dyn ExecutionProvider>>,
+) -> Option<String> {
+    let first = regions.first()?.ep;
+    if regions.iter().all(|region| region.ep == first) {
+        return None;
+    }
+    let mut checked = HashSet::new();
+    for region in regions {
+        if checked.insert(region.ep)
+            && let Some(provider) = provider(region.ep)
+            && provider.requires_exclusive_graph_claim()
+        {
+            return Some(host_exclusive_conflict_reason(region.ep, provider.as_ref()));
+        }
+    }
+    None
+}
+
+fn host_exclusive_conflict_reason(ep: EpId, provider: &dyn ExecutionProvider) -> String {
+    format!(
+        "provider '{}' (EpId({})) requires exclusive graph ownership and cannot share a Host cover; select its complete cover or use other providers",
+        provider.name(),
+        ep.0,
+    )
+}
+
+fn finalize_host_cover<'a>(
+    graph: &Graph,
+    mut plan: HeterogeneousPlan,
+    provider: impl Fn(EpId) -> Option<&'a Arc<dyn ExecutionProvider>>,
+) -> Result<HeterogeneousPlan> {
+    validate_host_cover_shapes(graph, plan.partitions.iter())?;
+    validate_extracted_graph_claims(graph, &plan.partitions, &provider)?;
     let mut checked = HashMap::new();
     plan.transfers.retain(|transfer| {
         let pair = (transfer.from_ep, transfer.to_ep);
@@ -3234,7 +3317,7 @@ enum RegionValue {
     Opaque(nxrt_ep_api::abi::PluginDeviceTensor),
     // Synchronous execution and retained replay return a completed
     // download that can serve multiple consumers.
-    Readback(Vec<u8>),
+    Readback(nxrt_ep_api::HostOutputBytes),
     Strings(Tensor),
     FixedOutput {
         sequence_start: usize,
@@ -3439,7 +3522,7 @@ pub(crate) struct HeterogeneousExecutor {
     graph: Arc<Graph>,
     weights: Arc<WeightStore>,
     plan: HeterogeneousPlan,
-    primary_device: DeviceId,
+    primary: Option<EpId>,
     providers: HashMap<EpId, Arc<dyn ExecutionProvider>>,
     partitions: Vec<PartitionExecutor>,
     shared: SharedBoundaries,
@@ -3581,6 +3664,17 @@ impl HeterogeneousExecutor {
             .iter()
             .map(|slot| (slot.ep, Arc::clone(&slot.provider)))
             .collect();
+
+        if device_kernels.is_empty()
+            && plan
+                .partitions
+                .iter()
+                .any(|part| matches!(part.execution, PartitionExecution::CompiledHost(_)))
+            && let Some(placement_summary) =
+                host_exclusive_conflict(&plan.partitions, |ep| provider_by_ep.get(&ep))
+        {
+            return Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary });
+        }
 
         for &(from, to) in plan.shared_host_boundaries.iter() {
             if !provider_by_ep
@@ -3815,9 +3909,7 @@ impl HeterogeneousExecutor {
             plan,
             // The session-facing allocator stays on Host. Device regions
             // advertise their execution ordinal on the individual partitions.
-            primary_device: providers
-                .first()
-                .map_or_else(DeviceId::cpu, |slot| slot.provider.device_id()),
+            primary: providers.first().map(|slot| slot.ep),
             providers: provider_by_ep,
             partitions: partition_executors,
             last_transfer_count: 0,
@@ -3875,7 +3967,14 @@ impl HeterogeneousExecutor {
     }
 
     pub(crate) fn primary_device(&self) -> DeviceId {
-        self.primary_device
+        self.primary
+            .map_or_else(DeviceId::cpu, |ep| self.providers[&ep].device_id())
+    }
+
+    // device_cover_providers puts the Host allocator first even when the
+    // Device slot is zero or all regions are compiled for the accelerator.
+    fn readback_owner(&self) -> &Arc<dyn ExecutionProvider> {
+        &self.providers[&self.primary.expect("Device cover has a Host allocator")]
     }
 
     pub(crate) fn native_regions(&self) -> impl Iterator<Item = &Executor> {
@@ -3909,20 +4008,27 @@ impl HeterogeneousExecutor {
             .unwrap_or(0)
     }
 
-    fn with_device_readback<T>(
-        source: &RegionValue,
+    /// Transfer directly into the unique destination allocation. The plan
+    /// schedules one download per Host mirror and publishes that mirror if
+    /// a consumer also needs a graph result.
+    fn device_readback(
+        source: &mut RegionValue,
         lane: &DeviceLane,
-        consume: impl FnOnce(&[u8]) -> Result<T>,
-    ) -> Result<T> {
-        match source {
-            RegionValue::Readback(bytes) => consume(bytes),
+        owner: &Arc<dyn ExecutionProvider>,
+        dtype: DataType,
+        shape: Vec<usize>,
+    ) -> Result<ResidentValue> {
+        let mut fresh;
+        let bytes = match source {
+            RegionValue::Readback(bytes) => bytes,
             RegionValue::Opaque(device) => {
                 let Some(DeviceSubmission::Stream(stream)) = &lane.submission else {
                     return Err(SessionError::Internal(
                         "resident output lost its Device stream. Rebuild the execution lane".into(),
                     ));
                 };
-                stream.with_readback(device, consume)?
+                fresh = stream.readback_in(device, owner)?;
+                &mut fresh
             }
             RegionValue::FixedOutput {
                 sequence_start,
@@ -3950,10 +4056,30 @@ impl HeterogeneousExecutor {
                             "session",
                         )
                     });
-                sequence.with_readback(*call, *output, consume)?
+                fresh = sequence.readback_in(*call, *output, owner)?;
+                &mut fresh
             }
-            _ => unreachable!("Device readback requires an opaque or fixed value"),
+            _ => unreachable!("Device readback requires a completed Device result"),
+        };
+        if nxrt_ir::checked_expected_bytes(dtype, &shape) != Some(bytes.len()) {
+            return Err(SessionError::Internal(format!(
+                "Device readback returned {} bytes for {dtype:?} {shape:?}. Check the compiled output geometry",
+                bytes.len()
+            )));
         }
+        if let Some(buffer) = bytes.take_allocation(owner) {
+            return Ok(ResidentValue {
+                dtype,
+                shape,
+                owner: owner.clone(),
+                buffer: Some(buffer),
+                shared: None,
+            });
+        }
+        // A different allocation domain must own its own realization.
+        let mut destination = ResidentValue::allocate(dtype, shape, owner.clone())?;
+        owner.copy_from_host(bytes, destination.buffer_mut())?;
+        Ok(destination)
     }
 
     fn materialize_on(
@@ -3965,12 +4091,14 @@ impl HeterogeneousExecutor {
     ) -> Result<()> {
         let Transfer { value, to_ep, .. } = transfer;
         let residents = &mut *batch.residents;
-        let source = residents.get(&(value, transfer.from_ep)).ok_or_else(|| {
-            SessionError::Internal(format!(
-                "authoritative value {} on EpId({}) is not resident",
-                value.0, transfer.from_ep.0
-            ))
-        })?;
+        let source = residents
+            .get_mut(&(value, transfer.from_ep))
+            .ok_or_else(|| {
+                SessionError::Internal(format!(
+                    "authoritative value {} on EpId({}) is not resident",
+                    value.0, transfer.from_ep.0
+                ))
+            })?;
         let source = match source {
             RegionValue::Buffer(source) => source,
             RegionValue::Readback(_) | RegionValue::Opaque(_) | RegionValue::FixedOutput { .. } => {
@@ -3982,12 +4110,8 @@ impl HeterogeneousExecutor {
                 }
                 let metadata = graph.value(value);
                 let shape = as_static_shape(metadata.shape()).expect("validated static shape");
-                let mut destination =
-                    ResidentValue::allocate(metadata.dtype(), shape, owner.clone())?;
-                Self::with_device_readback(source, lane, |bytes| {
-                    owner.copy_from_host(bytes, destination.buffer_mut())?;
-                    Ok(())
-                })?;
+                let destination =
+                    Self::device_readback(source, lane, owner, metadata.dtype(), shape)?;
                 residents.insert((value, to_ep), RegionValue::Buffer(destination));
                 return Ok(());
             }
@@ -4357,8 +4481,11 @@ impl HeterogeneousExecutor {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let invocation = &call.invocation;
-                let outputs =
-                    invocation.run(inputs, invocation.requires_extents().then_some(run.extents))?;
+                let outputs = invocation.run_in(
+                    inputs,
+                    invocation.requires_extents().then_some(run.extents),
+                    self.readback_owner(),
+                )?;
                 if outputs.len() != part.output_values.len() {
                     return Err(SessionError::Internal(format!(
                         "synchronous Device region {index} returned {} of {} outputs. Check the compiled port list",
@@ -4935,7 +5062,8 @@ impl HeterogeneousExecutor {
             let start = next;
             let (submitted, advanced) = match (&self.partitions[start].runner, append.as_mut()) {
                 (PartitionRunner::Device(_), Some(binding)) => {
-                    let (value, bytes) = binding.run(&self.inputs, inputs)?;
+                    let (value, bytes) =
+                        binding.run(&self.inputs, inputs, self.readback_owner())?;
                     let owner = self.partitions[start].partition.ep;
                     residents.insert((value, owner), RegionValue::Readback(bytes));
                     (1, 0)
@@ -5048,7 +5176,7 @@ impl HeterogeneousExecutor {
                         *self.last_release_counts.entry((value, ep)).or_default() += 1;
                     }
                     match resident {
-                        source @ (RegionValue::Readback(_)
+                        mut source @ (RegionValue::Readback(_)
                         | RegionValue::Opaque(_)
                         | RegionValue::FixedOutput { .. }) => {
                             let metadata = self.graph.value(value);
@@ -5058,11 +5186,17 @@ impl HeterogeneousExecutor {
                                     "Device output #{} requires an unbound extent {s:?}. Supply all output dimensions through prepare_resident_invocation", value.0
                                 ))),
                             }).collect::<Result<Vec<_>>>()?;
-                            let output = Self::with_device_readback(&source, lane, |bytes| {
-                                Ok(Tensor::from_raw(metadata.dtype(), shape, bytes)?)
-                            })?;
+                            let output = Self::device_readback(
+                                &mut source,
+                                lane,
+                                self.readback_owner(),
+                                metadata.dtype(),
+                                shape,
+                            )?;
                             source.release(lane.workspace.as_deref_mut())?;
-                            output
+                            // SAFETY: readback completed into this private, checked
+                            // Host allocation. No plugin or consumer retains it.
+                            unsafe { output.publish()? }
                         }
                         RegionValue::Strings(tensor) => tensor,
                         // SAFETY: all regions completed and dropped their scoped

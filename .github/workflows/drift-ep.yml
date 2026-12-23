@@ -2,6 +2,7 @@ name: Drift EP
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - ".github/workflows/drift-ep.yml"
       - ".github/scripts/check_drift_metal_archive.py"
@@ -23,7 +24,15 @@ on:
       - "crates/nxrt-session/**"
       - "crates/nxrt-shape-inference/**"
       - "crates/nxrt-tensor/**"
+  schedule:
+    - cron: "41 8 * * *"
   workflow_dispatch:
+
+concurrency:
+  # A pull request keeps only its newest run. Other events keep at most one run
+  # in progress and one pending per ref, instead of one run per commit.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -37,24 +46,17 @@ env:
 jobs:
   desktop:
     name: Drift desktop (${{ matrix.os }})
-    concurrency:
-      group: drift-ep-${{ github.event.pull_request.number || github.ref }}-${{ matrix.os }}
-      cancel-in-progress: false
+    if: github.event.pull_request.draft != true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            backend: opencl
-            library: libnxrt_drift_opencl.so
-          - os: windows-2025
-            backend: opencl
-            library: nxrt_drift_opencl.dll
-          - os: macos-15
-            backend: metal
-            library: libnxrt_drift_metal.dylib
+        # The hosted macOS pool is the scarcest; Metal runs nightly and on demand.
+        include: >-
+          ${{ fromJSON(github.event_name == 'pull_request'
+          && '[{"os":"ubuntu-24.04","backend":"opencl","library":"libnxrt_drift_opencl.so"},{"os":"windows-2025","backend":"opencl","library":"nxrt_drift_opencl.dll"}]'
+          || '[{"os":"ubuntu-24.04","backend":"opencl","library":"libnxrt_drift_opencl.so"},{"os":"windows-2025","backend":"opencl","library":"nxrt_drift_opencl.dll"},{"os":"macos-15","backend":"metal","library":"libnxrt_drift_metal.dylib"}]') }}
 
     steps:
       - uses: actions/checkout@v7
@@ -250,9 +252,7 @@ jobs:
 
   ios:
     name: Drift iOS ARM64 (cross-build)
-    concurrency:
-      group: drift-ep-${{ github.event.pull_request.number || github.ref }}-ios-arm64
-      cancel-in-progress: false
+    if: github.event_name != 'pull_request'
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -297,9 +297,7 @@ jobs:
 
   android:
     name: Drift Android ARM64 (cross-build)
-    concurrency:
-      group: drift-ep-${{ github.event.pull_request.number || github.ref }}-android-arm64
-      cancel-in-progress: false
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -363,9 +361,7 @@ jobs:
 
   browser:
     name: Drift browser WebGPU (package)
-    concurrency:
-      group: drift-ep-${{ github.event.pull_request.number || github.ref }}-browser
-      cancel-in-progress: false
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:

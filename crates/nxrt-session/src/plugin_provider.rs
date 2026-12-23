@@ -2822,6 +2822,18 @@ pub(crate) mod domain_tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn readback_address(path: &std::path::Path) -> impl Fn(usize) -> usize + use<> {
+        // SAFETY: tests build and own this image. The callback returns only
+        // address bits from the last two downloads on the calling thread.
+        let fixture = unsafe { libloading::Library::new(path) }.unwrap();
+        move |age| unsafe {
+            fixture
+                .get::<unsafe extern "C" fn(usize) -> usize>(b"fixture_readback_address\0")
+                .unwrap()(age)
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn device_fixture(label: &str) -> (impl Drop, PathBuf) {
         compile_device_fixture(label, "plugin_device_profile.c")
     }

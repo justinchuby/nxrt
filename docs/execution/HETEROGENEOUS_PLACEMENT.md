@@ -99,7 +99,9 @@ path and initializer store, and the configured provider instances.
 `HostRegionOffers::plan` compares complete covers of those offers after
 the caller admits their memory and residency. Its `PlacementControl` applies
 pins, exclusions, and exclusive placement, including the active phase's hard
-overrides. An incompatible cover is skipped, never split or reassigned.
+overrides. A provider that requires exclusive graph ownership can only be
+selected in a cover it owns entirely. An incompatible cover is skipped, never
+split or reassigned.
 The comparison rejects memory ceilings and soft preferences rather than
 pretending to price memory it does not know. It neither rediscovers nor
 compiles the offers. A calibrated alternative must be strictly faster
