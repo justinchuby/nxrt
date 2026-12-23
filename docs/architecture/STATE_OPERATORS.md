@@ -177,6 +177,55 @@ See the [multi-slot tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/
 for rollback on a second-slot allocation failure, read-only access,
 cross-session forks and explicit branch selection with a one-page budget.
 
+### Selecting a retained outcome
+
+A component invocation is an observable boundary. The runtime cannot assume
+that it represents one token, one frame, or one call of every component.
+A four-row append with a single successor gives one outcome. To offer every
+intermediate choice, supply those boundaries or use a store that proves
+exact recovery inside the operation.
+
+```text
+committed head H0 ────────────── readers keep seeing H0 ───────────┐
+       │ reserve once                                            │
+       ▼                                                         │
+    {a1,b0} ──► {a2,b2} ──► {a3,b2} ──► {a4,b4}                 │
+                   │ choose second                               │
+                   └── revalidate writer ───► H1 = {a2,b2} ◄────┘
+                            abort leaves H0 in place
+```
+
+With `ManagedComponents`, the caller can explicitly retain several results.
+
+```rust
+let base = state.snapshot()?;
+let proposal = components.stage("advance", &state, base.version(), 4.try_into()?, &first)?;
+let proposal = components.advance("populate", proposal, &second)?;
+let proposal = components.advance("advance", proposal, &third)?;
+let proposal = components.advance("populate", proposal, &fourth)?;
+let (accepted, outputs) = proposal.publish(2.try_into()?)?;
+let restored_version = state.restore(accepted.version(), &base)?;
+```
+
+`publish` returns the selected invocation's tensor outputs and a pin on the
+complete committed bundle. Dropping the proposal rejects all invocations
+and preserves the base epoch. `restore` checks the expected head and the
+snapshot lineage, then publishes the retained data at a fresh epoch.
+Forking a snapshot starts a separate lineage and requires branch permission
+from every group in the bundle.
+
+`inspect` borrows provisional tensors for a decision. Do not expose those
+tensors to a client as committed output. Each retained step holds its outputs
+and immutable slot values, which can include full histories on a dense
+provider. The explicit limit bounds the number of steps. Allocation or
+capacity failure aborts the entire attempt. The single-call path retains
+no trajectory. Direct session callers can opt in with
+`PendingInvocation::retain` under their own write ticket.
+
+The [recovery tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs)
+compare every choice against serial execution with native page access and
+tensor lowering, including a secondary slot with a different initial length.
+
 ## Version semantics
 
 A stateful computation describes a transition. For instance, two decoders can

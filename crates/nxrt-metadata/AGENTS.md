@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Resolve recovery dependencies across typed group interfaces. Keep the component index in the compiled state plan.
 - Validate unique opaque slot membership and graph bindings, and order implicit accesses alongside tensor carries. Leave graph proof to the session.
 - Keep state group management independent of graph bindings. Tensor axes, port templates and observable alias constraints belong to the tensor binding.
 - Declare branch authorization and directed recovery dependencies. Validate their closure and external effects. Live stores determine recoverable positions.

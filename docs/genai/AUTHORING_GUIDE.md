@@ -117,6 +117,13 @@ slot_groups:
   supports native KV graphs and excludes mixed tensor state, external effects,
   component caching, required retention, checkpoint and extension services.
 
+The compiled state plan exposes `tensor_group`, `tensor_groups` and
+`opaque_slots`. Use `recovery_groups` for the directed closure of a requested
+set, including dependencies between the two interfaces. This is a consistency
+requirement. An executor must still support every affected participant.
+The direct opaque executor rejects a mixed plan. Its [retained outcomes](../architecture/STATE_OPERATORS.md#selecting-a-retained-outcome)
+cover all slots in a caller-owned bundle.
+
 See the [executable multi-session example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots.rs)
 for two groups, a required prefix and a reader with a nonempty precondition.
 

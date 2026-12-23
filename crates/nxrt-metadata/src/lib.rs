@@ -29,7 +29,7 @@ mod id_inventory;
 pub mod identity;
 pub mod lowering;
 mod opaque_slots;
-pub use opaque_slots::SlotBindings;
+pub use opaque_slots::ResolvedOpaqueSlots;
 pub mod parser;
 pub mod realtime;
 pub mod schema;

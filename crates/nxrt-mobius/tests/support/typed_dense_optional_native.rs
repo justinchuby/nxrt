@@ -309,7 +309,7 @@ fn canonical_seed_contracts(
     };
     for (plan, name) in [(&typed_plan, &actual.name), (&legacy_plan, &previous.name)] {
         let (_, group) = plan
-            .groups()
+            .tensor_groups()
             .find(|(key, _)| *key == name.as_str())
             .unwrap();
         assert_eq!(group.binding.update, StateUpdate::Append);

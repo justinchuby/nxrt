@@ -516,8 +516,14 @@ fn workflow_fork_participants(
     })?;
     for name in groups {
         let service = state_plan
-            .group(name)
-            .expect("resolved recovery participant");
+            .tensor_group(name)
+            .ok_or_else(|| SessionForkError::UnsupportedParticipant {
+                participant: "workflow.state_service".to_owned(),
+                state: name.to_owned(),
+                state_type: "opaque group".to_owned(),
+                backend: backend.to_owned(),
+                reason: "tensor workflow forks cannot retain an opaque dependency, use a complete managed snapshot".to_owned(),
+            })?;
         require_branch_access(name, service.binding.kind, &service.recovery, backend)?;
         for to in &service.recovery.coordinate_with {
             participants.push(SessionForkParticipant::new(

@@ -421,3 +421,6 @@ fn managed_admission_checks_actual_graph_type_lineage_and_owner() -> anyhow::Res
     assert!(format!("{error:#}").contains("descended"), "{error:#}");
     Ok(())
 }
+
+#[path = "slots/recovery.rs"]
+mod recovery;
