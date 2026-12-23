@@ -512,8 +512,8 @@ pub(super) struct DeviceBuffer {
 mod bound;
 mod replay;
 pub use bound::{
-    CompletedDeviceDispatch, DeviceDispatchInput, PendingDeviceDispatch, PluginDeviceAllocation,
-    PluginDeviceStream, PreparedDeviceDispatch, PreparedDeviceWarmup,
+    CompletedDeviceDispatch, DeviceDispatchInput, FixedDeviceSequence, PendingDeviceDispatch,
+    PluginDeviceAllocation, PluginDeviceStream, PreparedDeviceDispatch, PreparedDeviceWarmup,
 };
 pub(super) use bound::{DispatchWorkspace, prepare_dispatch};
 pub use replay::{
@@ -2225,6 +2225,18 @@ mod tests {
             static FREE_HANDOFF: RefCell<Option<FreeHandoff>> = const { RefCell::new(None) };
             static LAST_ALLOCATION: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
             static DUPLICATE_NEXT: Cell<bool> = const { Cell::new(false) };
+            static LAST_STREAM: Cell<usize> = const { Cell::new(0) };
+            static CERTIFIED_STREAM: Cell<usize> = const { Cell::new(0) };
+        }
+        unsafe extern "C" fn certify_mock_compute(
+            info: *const ort::OrtNodeComputeInfo,
+            stream: usize,
+        ) -> u8 {
+            u8::from(
+                info.addr() == 6
+                    && stream != 0
+                    && CERTIFIED_STREAM.with(|expected| expected.get() == stream),
+            )
         }
         fn run_reentry_hook() {
             if let Some(hook) = BOUND_REENTRY.with(|slot| slot.borrow_mut().take()) {
@@ -2373,21 +2385,21 @@ mod tests {
             _: *const ort::OrtKeyValuePairs,
             out: *mut *mut ort::OrtSyncStreamImpl,
         ) -> ort::OrtStatusPtr {
-            unsafe {
-                *out = Box::into_raw(Box::new(Stream {
-                    api: ort::OrtSyncStreamImpl {
-                        ort_version_supported: ort::ORT_API_VERSION,
-                        GetHandle: Some(handle),
-                        Flush: Some(flush),
-                        Release: Some(release_stream),
-                        ..Default::default()
-                    },
-                    work: MockSubmission::default(),
-                    queued: Vec::new(),
-                    producer: ptr::null_mut(),
-                }))
-                .cast();
-            }
+            let raw = Box::into_raw(Box::new(Stream {
+                api: ort::OrtSyncStreamImpl {
+                    ort_version_supported: ort::ORT_API_VERSION,
+                    GetHandle: Some(handle),
+                    Flush: Some(flush),
+                    Release: Some(release_stream),
+                    ..Default::default()
+                },
+                work: MockSubmission::default(),
+                queued: Vec::new(),
+                producer: ptr::null_mut(),
+            }))
+            .cast::<ort::OrtSyncStreamImpl>();
+            LAST_STREAM.with(|last| last.set(raw.addr()));
+            unsafe { *out = raw };
             ptr::null_mut()
         }
         unsafe extern "C" fn stream_aware(_: *const ort::OrtEpFactory) -> bool {
@@ -2562,6 +2574,11 @@ mod tests {
                 }
                 (*stream.cast::<Stream>()).work.source = src.cast();
                 (*stream.cast::<Stream>()).work.pending[0] = dst.cast();
+                if info.addr() == 6 {
+                    // Scratch-free Compute used by the fixed-sequence fixture.
+                    (*stream.cast::<Stream>()).work.rejected_before_scratch = true;
+                    return ptr::null_mut();
+                }
                 let mut descriptor = ptr::null();
                 let status = api.GetTensorMemoryInfo.unwrap()(output, &mut descriptor);
                 if !status.is_null() {
@@ -2980,7 +2997,7 @@ mod tests {
                         shape: vec![1],
                         len: 4,
                     }],
-                    outputs: vec![spec; if mode == 0 { 1 } else { 2 }],
+                    outputs: vec![spec; if matches!(mode, 0 | 6) { 1 } else { 2 }],
                 })),
             })
         };
@@ -3590,6 +3607,104 @@ mod tests {
                 *owner.device.as_ref().unwrap().transaction.lock().unwrap(),
                 DeviceTransaction::Idle
             );
+        }
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let mut certified = runtime(&mut factory, &mut ep, boundary());
+            certified.lib = super::super::code::NativeCodeImage::current_process_with_extensions(
+                super::super::extensions::ResolvedPluginExtensions {
+                    capabilities: super::super::extensions::CAP_ORDERED_DEVICE_COMPUTE_V1,
+                    ordered_device_compute: Some(certify_mock_compute),
+                    ..Default::default()
+                },
+            );
+            let kernel = super::super::PluginCompiledKernel {
+                shared: shared(Arc::new(certified), 6),
+            };
+            let invocation = kernel
+                .prepare_device_invocation(&resident_only[..1])
+                .unwrap();
+            let stream = invocation.open_device_stream().unwrap();
+            assert!(!invocation.supports_ordered_dispatch_on(&stream));
+            let seed = invocation
+                .upload_input(0, &7_u32.to_ne_bytes(), None)
+                .unwrap();
+            let prepare = |mut scratch| {
+                invocation
+                    .prepare_bound_dispatch(
+                        &stream,
+                        &[&seed],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        &mut scratch,
+                        None,
+                    )
+                    .unwrap()
+            };
+            let mut calls = [
+                prepare(vec![]),
+                invocation
+                    .prepare_sequence_dispatch(
+                        &stream,
+                        &[DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        &mut vec![],
+                        None,
+                    )
+                    .unwrap(),
+            ];
+            let rejected = stream.prepare_fixed_sequence(&mut calls).err().unwrap();
+            assert!(rejected.to_string().contains("does not certify"));
+            CERTIFIED_STREAM.with(|expected| expected.set(LAST_STREAM.with(Cell::get)));
+            let mut scratch_bound = [prepare(vec![stream.allocate(4).unwrap()])];
+            let rejected = stream
+                .prepare_fixed_sequence(&mut scratch_bound)
+                .err()
+                .unwrap();
+            assert!(rejected.to_string().contains("no scratch loans"));
+            let mut fixed = stream.prepare_fixed_sequence(&mut calls).unwrap();
+            assert!(fixed.readback(1, 0).is_err());
+            let computes = COMPUTES.load(Relaxed);
+            let flushes = FLUSHES.load(Relaxed);
+            let allocations = DEVICE_ALLOCS.load(Relaxed);
+            let releases = STATE_RELEASES.load(Relaxed);
+            for _ in 0..2 {
+                fixed.run().unwrap();
+                assert_eq!(fixed.readback(0, 0).unwrap(), 8_u32.to_ne_bytes());
+                assert_eq!(fixed.readback(1, 0).unwrap(), 9_u32.to_ne_bytes());
+            }
+            assert_eq!(COMPUTES.load(Relaxed), computes + 4);
+            assert_eq!(FLUSHES.load(Relaxed), flushes + 2);
+            assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
+            assert_eq!(STATE_RELEASES.load(Relaxed), releases);
+            let pending = scratch_bound[0].enqueue().unwrap();
+            let busy = fixed.run().unwrap_err();
+            assert!(busy.to_string().contains("PendingDispatch"));
+            pending.finish().unwrap();
+            assert_eq!(fixed.readback(1, 0).unwrap(), 9_u32.to_ne_bytes());
+            let releases = STATE_RELEASES.load(Relaxed);
+            drop(fixed);
+            assert_eq!(STATE_RELEASES.load(Relaxed), releases + 2);
+
+            let mut failed = stream
+                .prepare_fixed_sequence(&mut [prepare(vec![])])
+                .unwrap();
+            let releases = STATE_RELEASES.load(Relaxed);
+            let frees = DEVICE_FREES.load(Relaxed);
+            FAIL_FLUSH.store(true, Relaxed);
+            let error = failed.run().unwrap_err();
+            FAIL_FLUSH.store(false, Relaxed);
+            assert!(error.to_string().contains("quarantined"));
+            assert!(failed.readback(0, 0).is_err());
+            assert!(
+                failed
+                    .run()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("no longer owns")
+            );
+            assert_eq!(STATE_RELEASES.load(Relaxed), releases);
+            assert_eq!(DEVICE_FREES.load(Relaxed), frees);
+            CERTIFIED_STREAM.with(|expected| expected.set(0));
         }
         let failed_runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
         let failed = super::super::PluginCompiledKernel {

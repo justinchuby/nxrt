@@ -2179,19 +2179,18 @@ fn governed_cuda_certifies_only_the_exact_ordered_compute() -> Result<(), Box<dy
             None,
         )?,
     ];
-    let outputs = stream.run_certified_dispatches(&mut calls)?;
-    assert_eq!(outputs.len(), 2);
+    let mut fixed = stream.prepare_fixed_sequence(&mut calls)?;
+    assert!(fixed.readback(0, 0).is_err());
     let sigmoid = |x: f32| 1. / (1. + (-x).exp());
-    let mut expected = values;
-    for output in outputs {
-        expected = expected.map(sigmoid);
-        let actual = Tensor::from_raw(
-            DataType::Float32,
-            vec![2],
-            &stream.readback(&output.outputs[0])?,
-        )?;
-        for (actual, expected) in actual.to_vec_f32().into_iter().zip(expected) {
-            assert!((actual - expected).abs() <= 2e-6, "{actual} != {expected}");
+    for _ in 0..2 {
+        fixed.run()?;
+        let mut expected = values;
+        for call in 0..2 {
+            expected = expected.map(sigmoid);
+            let actual = Tensor::from_raw(DataType::Float32, vec![2], &fixed.readback(call, 0)?)?;
+            for (actual, expected) in actual.to_vec_f32().into_iter().zip(expected) {
+                assert!((actual - expected).abs() <= 2e-6, "{actual} != {expected}");
+            }
         }
     }
     Ok(())

@@ -93,11 +93,18 @@ impl NativeCodeImage {
     }
     #[cfg(test)]
     pub(super) fn current_process() -> Arc<Self> {
+        Self::current_process_with_extensions(Default::default())
+    }
+
+    #[cfg(test)]
+    pub(super) fn current_process_with_extensions(
+        extensions: super::extensions::ResolvedPluginExtensions,
+    ) -> Arc<Self> {
         #[cfg(unix)]
         let library = libloading::os::unix::Library::this().into();
         #[cfg(windows)]
         let library = libloading::os::windows::Library::this().unwrap().into();
-        Self::new(library)
+        Self::with_extensions(library, extensions)
     }
 }
 
