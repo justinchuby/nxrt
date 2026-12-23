@@ -202,8 +202,8 @@ fn whole_host_compilation_preserves_private_leaf_and_default_boundaries() {
 }
 
 #[test]
-fn whole_host_offer_allows_unknown_rank_but_requires_private_tensor_dtype() {
-    use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
+fn whole_host_offer_checks_source_tensor_metadata_and_output_owners() {
+    use nxrt_ep_api::{GraphKernelCompiler, HostRegionSearch, TensorBodyOutputStorage};
 
     let weights = Arc::new(WeightStore::new());
     let cpu = provider(weights.clone());
@@ -222,14 +222,57 @@ fn whole_host_offer_allows_unknown_rank_but_requires_private_tensor_dtype() {
     unknown_rank.value_mut(x).clear_shape();
     let mut unknown_private_dtype = graph.clone();
     unknown_private_dtype.value_mut(hidden).clear_dtype();
+    let mut unbound_output = graph.clone();
+    let unbound =
+        unbound_output.create_named_value("unbound", DataType::Float32, static_shape([2]));
+    unbound_output.add_output(unbound);
+    let mut only_forwarded = graph.clone();
+    only_forwarded.set_outputs(vec![x]);
     let (nested, _) = if_graph();
     let mut unknown_nested_rank = nested.clone();
     let port = unknown_nested_rank.outputs()[0];
     unknown_nested_rank.value_mut(port).clear_shape();
     let leaf = cpu.fork_for_native_execution().unwrap();
+
+    let mut forwarding = graph.clone();
+    forwarding.set_outputs(vec![x, y]);
+    let offers = compiler
+        .claim_host_regions(
+            &forwarding,
+            leaf.as_ref(),
+            &[],
+            TensorBodyOutputStorage::KernelOwned,
+            GraphKernelScope::Unscoped,
+            HostRegionSearch::CompleteGraph,
+        )
+        .unwrap();
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].output_values, [y]);
+    let wrong_signature = TensorBodyRequest {
+        initializer_resolver: None,
+        execution_resources: None,
+        output_storage: TensorBodyOutputStorage::KernelOwned,
+        scope: GraphKernelScope::Unscoped,
+        graph: &forwarding,
+        nodes: &offers[0].node_ids,
+        inputs: forwarding.inputs(),
+        outputs: &offers[0].output_values,
+    };
+    let Err(error) = compiler.compile_root_host_program(wrong_signature, leaf.clone(), &context)
+    else {
+        panic!("root compilation requires the original outputs, not the offer's computed ports");
+    };
+    assert!(
+        error.to_string().contains("original ordered ports"),
+        "{error}"
+    );
+
     for (source, accepted) in [
         (unknown_rank, true),
         (unknown_private_dtype, false),
+        (unbound_output, false),
+        (only_forwarded, false),
+        (forwarding, true),
         (unknown_nested_rank, false),
         (nested, true),
         (graph, true),

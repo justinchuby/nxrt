@@ -1,3 +1,4 @@
+use half::f16;
 use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId};
 use nxrt_memory_api::{DeviceKey, Tier};
 use nxrt_memory_governor::{
@@ -79,14 +80,16 @@ fn auto_conversion_preserves_legacy_softmax_across_dynamic_shapes() {
 
 #[test]
 fn softmax_shares_one_peak_refuses_unfunded_staging_and_readmits_after_trim() {
-    // Softmax-11 converts to reshaped Softmax-13 semantics before execution,
-    // so only the native opset-13 kernel's own workspace is measured here.
-    for opset in [13] {
+    // Dense f32 and f64 views can write directly. Only the f16 graph
+    // needs a shared f32 workspace for the two Softmax calls.
+    for opset in [13, 29] {
         for (dtype, budget) in [
             (DataType::Float32, 0u64),
-            (DataType::Float64, 95),
-            (DataType::Float64, 96),
+            (DataType::Float64, 0),
+            (DataType::Float16, 95),
+            (DataType::Float16, 96),
         ] {
+            let staged = dtype == DataType::Float16;
             let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
@@ -115,30 +118,40 @@ fn softmax_shares_one_peak_refuses_unfunded_staging_and_readmits_after_trim() {
                 let values = (0..shape.iter().product())
                     .map(|i| (i as f32 * 0.175).cos() * 2. + iteration as f32 * 0.25)
                     .collect::<Vec<_>>();
-                let x = if dtype == DataType::Float32 {
-                    Tensor::from_f32(&shape, &values).unwrap()
-                } else {
-                    Tensor::from_raw(
+                let round = |v| if staged { f16::from_f32(v).to_f32() } else { v };
+                let x = match dtype {
+                    DataType::Float32 => Tensor::from_f32(&shape, &values),
+                    DataType::Float64 => Tensor::from_raw(
                         dtype,
                         shape.to_vec(),
                         &values
                             .iter()
-                            .flat_map(|&v| f64::from(v).to_ne_bytes())
+                            .flat_map(|&v| f64::from(v).to_le_bytes())
                             .collect::<Vec<_>>(),
-                    )
-                    .unwrap()
-                };
+                    ),
+                    DataType::Float16 => Tensor::from_raw(
+                        dtype,
+                        shape.to_vec(),
+                        &values
+                            .iter()
+                            .flat_map(|&v| f16::from_f32(v).to_le_bytes())
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => unreachable!(),
+                }
+                .unwrap();
                 let inputs = [("X", &x)];
-                if dtype != DataType::Float32 && budget < 96 {
-                    assert!(
-                        session
-                            .prepare_with_device_bindings(&inputs, &mut [])
-                            .is_err()
-                    );
-                    assert!(
-                        session.run(&inputs).is_err(),
-                        "run must not bypass the staging budget"
-                    );
+                if staged && budget < 96 {
+                    let prepare = session
+                        .prepare_with_device_bindings(&inputs, &mut [])
+                        .unwrap_err();
+                    let run = session.run(&inputs).unwrap_err();
+                    for error in [prepare, run] {
+                        assert!(
+                            error.to_string().contains("cannot reserve 96 bytes"),
+                            "{error}"
+                        );
+                    }
                     assert!(manager.snapshot().unwrap().allocations.is_empty());
                     assert_eq!(books.used(Tier::Host), 0);
                     break;
@@ -146,7 +159,7 @@ fn softmax_shares_one_peak_refuses_unfunded_staging_and_readmits_after_trim() {
                 let report = session
                     .prepare_with_device_bindings(&inputs, &mut [])
                     .unwrap();
-                if dtype == DataType::Float32 {
+                if !staged {
                     assert!(matches!(
                         report,
                         nxrt_session::WorkspacePreparationReport::Deferred { .. }
@@ -157,31 +170,42 @@ fn softmax_shares_one_peak_refuses_unfunded_staging_and_readmits_after_trim() {
                         (shape.iter().product::<usize>() * 4) as u64
                     );
                 }
-                let expected = reference(
-                    &reference(&values, shape, opset < 13, 1),
-                    shape,
-                    opset < 13,
-                    2,
-                );
+                // The serialized input and both graph edges round to their storage dtype.
+                let input = values.into_iter().map(round).collect::<Vec<_>>();
+                let first = reference(&input, shape, false, 1)
+                    .into_iter()
+                    .map(round)
+                    .collect::<Vec<_>>();
+                let expected = reference(&first, shape, false, 2)
+                    .into_iter()
+                    .map(round)
+                    .collect::<Vec<_>>();
                 for _ in 0..2 {
                     let outputs = session.run(&inputs).unwrap();
-                    let actual = if dtype == DataType::Float32 {
-                        outputs[0].try_as_slice_f32().unwrap().to_vec()
-                    } else {
-                        outputs[0]
+                    assert_eq!(outputs[0].dtype, dtype);
+                    let actual = match dtype {
+                        DataType::Float32 => outputs[0].to_vec_f32(),
+                        DataType::Float64 => outputs[0]
                             .as_bytes()
                             .chunks_exact(8)
-                            .map(|b| f64::from_ne_bytes(b.try_into().unwrap()) as f32)
-                            .collect()
+                            .map(|b| f64::from_le_bytes(b.try_into().unwrap()) as f32)
+                            .collect(),
+                        DataType::Float16 => outputs[0]
+                            .as_bytes()
+                            .chunks_exact(2)
+                            .map(|b| f16::from_le_bytes(b.try_into().unwrap()).to_f32())
+                            .collect(),
+                        _ => unreachable!(),
                     };
+                    assert_eq!(actual.len(), expected.len());
                     for (&actual, want) in actual.iter().zip(&expected) {
                         assert!(
                             (actual - want).abs() < 3e-6,
-                            "opset={opset} shape={shape:?} {actual} vs {want}"
+                            "opset={opset} dtype={dtype:?} shape={shape:?} {actual} vs {want}"
                         );
                     }
                     let snapshot = manager.snapshot().unwrap();
-                    if dtype == DataType::Float32 {
+                    if !staged {
                         assert!(snapshot.allocations.is_empty());
                         assert_eq!(books.used(Tier::Host), 0);
                         continue;

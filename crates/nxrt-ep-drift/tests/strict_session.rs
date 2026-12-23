@@ -26348,6 +26348,45 @@ fn strict_selection_scans_keep_indices_and_visible_prefixes() -> anyhow::Result<
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_concat_rebinds_between_slab_and_interleaved_layouts() -> anyhow::Result<()> {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let rows = Dim::Symbolic(g.intern_symbol("rows"));
+    let [left, right] = ["left", "right"]
+        .map(|name| g.create_named_value(name, DataType::Int64, vec![rows, Dim::Static(1)]));
+    let joined = g.create_named_value("joined", DataType::Int64, vec![rows, Dim::Static(2)]);
+    g.set_inputs(vec![left, right]);
+    g.set_outputs(vec![joined]);
+    let mut node = Node::new(
+        NodeId(0),
+        "Concat",
+        vec![Some(left), Some(right)],
+        vec![joined],
+    );
+    node.attributes.insert("axis".into(), Attribute::Int(-1));
+    g.insert_node(node);
+    let mut session = strict_test_builder()?(g)?;
+    // Two INT64 columns cross the shared layout budget at 2049 rows.
+    for rows in [2048, 2049, 1, 2049] {
+        let a: Vec<_> = (0..rows).map(|i| i64::MIN + i as i64).collect();
+        let b: Vec<_> = (0..rows).map(|i| i64::MAX - i as i64).collect();
+        let left = Tensor::from_i64(&[rows, 1], &a)?;
+        let right = Tensor::from_i64(&[rows, 1], &b)?;
+        let out = session.run(&[("left", &left), ("right", &right)])?;
+        let expected = a
+            .into_iter()
+            .zip(b)
+            .flat_map(|(x, y)| [x, y])
+            .flat_map(i64::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(out[0].shape, [rows, 2]);
+        assert_eq!(out[0].as_bytes(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_projection_after_variable_slice_rebinds_rows() -> anyhow::Result<()> {
     let mut g = Graph::new();
     g.set_opset_import("", 29);

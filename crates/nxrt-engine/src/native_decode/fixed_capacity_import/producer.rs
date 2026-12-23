@@ -9,7 +9,7 @@ mod admitted_source;
 mod fixture;
 #[cfg(test)]
 use nxrt_ir::DataType;
-use nxrt_ir::graph_io::{GraphTensorInfo, ModelGraphInfo};
+use nxrt_ir::graph_io::GraphTensorInfo;
 use nxrt_loader::{AdmittedGgufGroup, AdmittedWeightSource, KeyedWeightFile};
 #[cfg(test)]
 use nxrt_metadata::SequenceInputKind;
@@ -41,6 +41,7 @@ pub(super) fn open_fixture(dir: &std::path::Path) -> AdmittedWeightSource {
     admitted_source::open(&write_fixture(dir))
 }
 
+#[cfg(test)]
 pub(super) struct CapacityPair {
     keyed_files: Vec<KeyedWeightFile>,
     old: BuiltModel,
@@ -80,27 +81,117 @@ fn validate_kv_pairs(group: &nxrt_metadata::DecoderStateGroup) -> Result<(), Str
     Ok(())
 }
 
+fn admit(sources: &[AdmittedWeightSource]) -> Result<AdmittedGgufGroup<'_>, String> {
+    let total = sources
+        .iter()
+        .try_fold(0usize, |total, source| {
+            total.checked_add(source.bytes().len())
+        })
+        .ok_or("admitted GGUF source size overflows")?;
+    let group = AdmittedGgufGroup::from_sources(sources, sources.len(), total, || Ok(()))
+        .map_err(|error| error.to_string())?;
+    Ok(group)
+}
+
+fn build(
+    group: &AdmittedGgufGroup<'_>,
+    options: BuildOptions,
+    types: crate::KvStoragePlan,
+    capacity: usize,
+) -> Result<BuiltModel, String> {
+    let options = BuildOptions {
+        context_limit: NonZeroUsize::new(capacity),
+        ..options
+    };
+    let resolved = gguf::resolve(group, options, None).map_err(|e| e.to_string())?;
+    if capacity > resolved.source_context() {
+        return Err(format!(
+            "requested fixed capacity {capacity} exceeds source context {}. Choose buckets within the original model context",
+            resolved.source_context(),
+        ));
+    }
+    let mut model = resolved
+        .build_fixed_attention(
+            Limits {
+                max_nodes: options.max_nodes,
+                max_inline_bytes: options.max_inline_bytes,
+            },
+            None,
+        )
+        .map_err(|e| format!("build fixed capacity {capacity}: {e}"))?;
+    crate::engine::kv_storage::apply(&mut model.graph, &mut model.decoder, types)?;
+
+    if model.max_sequence_length != capacity {
+        return Err(
+            "producer clamped the requested capacity. Select a capacity inside the source context"
+                .into(),
+        );
+    }
+    Ok(model)
+}
+
+fn lower(model: &mut BuiltModel, limits: Limits) -> Result<(), String> {
+    nxrt_ir::state::lower_fixed_attention_prefix(&mut model.graph, model.max_sequence_length)?;
+    let inline_bytes = model
+        .graph
+        .initializers()
+        .values()
+        .try_fold(0usize, |total, weight| match weight {
+            nxrt_ir::WeightRef::Inline(value) => total.checked_add(value.data.len()),
+            _ => Some(total),
+        });
+    if model.graph.nodes().len() > limits.max_nodes
+        || inline_bytes.is_none_or(|bytes| bytes > limits.max_inline_bytes)
+    {
+        return Err("logical-prefix graph exceeds the prepared node or inline byte limit; increase the original graph limits or request a smaller ceiling".into());
+    }
+
+    Ok(())
+}
+
+/// Reuse only admitted mappings and the original build policy. Resolution
+/// runs for the requested capacity because it can change the topology.
+pub(super) fn produce(
+    sources: &[AdmittedWeightSource],
+    options: BuildOptions,
+    types: crate::KvStoragePlan,
+    capacity: NonZeroUsize,
+) -> Result<(BuiltModel, Vec<KeyedWeightFile>), String> {
+    let group = admit(sources)?;
+    let mut model = build(&group, options, types, capacity.get())?;
+    lower(
+        &mut model,
+        Limits {
+            max_nodes: options.max_nodes,
+            max_inline_bytes: options.max_inline_bytes,
+        },
+    )?;
+    Ok((model, group.keyed_files()))
+}
+
+#[cfg(test)]
 impl CapacityPair {
     pub(super) fn with_logical_prefix(mut self) -> Result<Self, String> {
         for model in [&mut self.old, &mut self.new] {
-            nxrt_ir::state::lower_fixed_attention_prefix(
-                &mut model.graph,
-                model.max_sequence_length,
-            )?;
-            let inline_bytes = model.graph.initializers().values().try_fold(
-                0usize,
-                |total, weight| match weight {
-                    nxrt_ir::WeightRef::Inline(value) => total.checked_add(value.data.len()),
-                    _ => Some(total),
+            lower(
+                model,
+                Limits {
+                    max_nodes: self.max_nodes,
+                    max_inline_bytes: self.max_inline_bytes,
                 },
-            );
-            if model.graph.nodes().len() > self.max_nodes
-                || inline_bytes.is_none_or(|bytes| bytes > self.max_inline_bytes)
-            {
-                return Err("logical-prefix graph exceeds the prepared node or inline byte limit; increase the original graph limits or request a smaller ceiling".into());
-            }
+            )?;
         }
         Ok(self)
+    }
+
+    pub(super) fn member(&self, capacity: NonZeroUsize) -> (&BuiltModel, &[KeyedWeightFile]) {
+        let model = if capacity.get() == self.old.max_sequence_length {
+            &self.old
+        } else {
+            &self.new
+        };
+        assert_eq!(model.max_sequence_length, capacity.get());
+        (model, &self.keyed_files)
     }
 
     #[cfg(test)]
@@ -187,61 +278,21 @@ impl CapacityPair {
                 "invalid growth {old} -> {new}; choose increasing fixed capacities within the source and build limits"
             ));
         }
-        let total = sources
-            .iter()
-            .try_fold(0usize, |total, source| {
-                total.checked_add(source.bytes().len())
-            })
-            .ok_or("admitted GGUF source size overflows")?;
-        let group = AdmittedGgufGroup::from_sources(sources, sources.len(), total, || Ok(()))
-            .map_err(|error| error.to_string())?;
-        let build = |capacity| {
-            let options = BuildOptions {
-                context_limit: NonZeroUsize::new(capacity),
-                ..options
-            };
-            let resolved = gguf::resolve(&group, options, None).map_err(|e| e.to_string())?;
-            if capacity > resolved.source_context() {
-                return Err(format!(
-                    "requested fixed capacity {capacity} exceeds source context {}. Choose buckets within the original model context",
-                    resolved.source_context(),
-                ));
-            }
-            let mut model = resolved
-                .build_fixed_attention(
-                    Limits {
-                        max_nodes: options.max_nodes,
-                        max_inline_bytes: options.max_inline_bytes,
-                    },
-                    None,
-                )
-                .map_err(|e| {
-                    format!("build fixed capacity {capacity} for growth {old} -> {new}: {e}")
-                })?;
-            crate::engine::kv_storage::apply(&mut model.graph, &mut model.decoder, types)?;
-            Ok(model)
-        };
-        let pair = Self {
+        let group = admit(sources)?;
+        Ok(Self {
             keyed_files: group.keyed_files(),
-            old: build(old)?,
-            new: build(new)?,
+            old: build(&group, options, types, old)?,
+            new: build(&group, options, types, new)?,
             max_nodes: options.max_nodes,
             max_inline_bytes: options.max_inline_bytes,
-        };
-        if pair.old.max_sequence_length != old || pair.new.max_sequence_length != new {
-            return Err(
-                "producer clamped the requested capacity; select buckets inside the source context"
-                    .into(),
-            );
-        }
-        Ok(pair)
+        })
     }
 
     pub(super) fn prepare<T>(
         &self,
         mut bind: impl FnMut(&BuiltModel, &[KeyedWeightFile]) -> Result<T, String>,
     ) -> Result<(TransferPlan, T, T), String> {
-        let plan = TransferPlan(self.plan()?);
+        let plan = self.plan()?;
         let source = bind(&self.old, &self.keyed_files)?;
         let target = bind(&self.new, &self.keyed_files)?;
         Ok((plan, source, target))
@@ -272,129 +323,201 @@ impl CapacityPair {
         )
     }
 
-    fn plan(&self) -> Result<Vec<Transfer>, String> {
-        let old_io = self.old.graph_info().map_err(|e| e.to_string())?;
-        let new_io = self.new.graph_info().map_err(|e| e.to_string())?;
-        if self.old.decoder.hidden_output != self.new.decoder.hidden_output
-            || self.old.decoder.hidden_output.as_ref().is_some_and(|name| {
-                let contract = |io: &ModelGraphInfo| {
-                    io.outputs
-                        .iter()
-                        .find(|p| &p.name == name)
-                        .map(|p| (p.dtype.clone(), p.dimensions.clone()))
-                };
-                contract(&old_io).is_none() || contract(&old_io) != contract(&new_io)
+    fn plan(&self) -> Result<TransferPlan, String> {
+        Contract::new(&self.old)?.plan(&Contract::new(&self.new)?)
+    }
+}
+
+/// Validate even the first member against its graph, before binding. Retain
+/// only the capacity-independent signature and its concrete slot count.
+pub(super) struct Contract {
+    hidden: Option<GraphTensorInfo>,
+    ports: Vec<Port>,
+    pub(super) capacity: usize,
+}
+
+#[derive(PartialEq)]
+struct Port {
+    group: String,
+    role: Option<StatePortRole>,
+    layer: Option<usize>,
+    input: String,
+    output: String,
+    dtype: String,
+    geometry: Geometry,
+}
+
+#[derive(PartialEq)]
+enum Geometry {
+    HeadMajor {
+        batch: usize,
+        heads: usize,
+        width: usize,
+    },
+    Carry(Vec<usize>),
+}
+
+impl Geometry {
+    fn shape(&self, capacity: usize) -> Vec<usize> {
+        match self {
+            Self::HeadMajor {
+                batch,
+                heads,
+                width,
+            } => vec![*batch, *heads, capacity, *width],
+            Self::Carry(shape) => shape.clone(),
+        }
+    }
+}
+
+impl Contract {
+    pub(super) fn new(model: &BuiltModel) -> Result<Self, String> {
+        let capacity = model.max_sequence_length;
+        let io = model.graph_info().map_err(|e| e.to_string())?;
+        let hidden = model
+            .decoder
+            .hidden_output
+            .as_ref()
+            .map(|name| {
+                io.outputs
+                    .iter()
+                    .find(|p| &p.name == name)
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!("declared hidden output {name} is missing from the graph")
+                    })
             })
-        {
-            return Err("paired graphs disagree on the last hidden output contract".into());
-        }
-        let old = &self.old.decoder.state_groups;
-        let new = &self.new.decoder.state_groups;
-        if old.len() != new.len() {
-            return Err("state group coverage differs across the paired graphs".into());
-        }
-        let mut plan = Vec::new();
-        for (src, dst) in old.iter().zip(new) {
-            if src.name != dst.name
-                || src.kind != dst.kind
-                || src.layout != dst.layout
-                || src.ports.len() != dst.ports.len()
-                || src.update != Some(StateUpdate::Replace)
-                || src.update != dst.update
-                || src.aliasing == StateAliasing::Required
-                || dst.aliasing == StateAliasing::Required
+            .transpose()?;
+        let mut ports = Vec::new();
+        let mut groups = std::collections::BTreeSet::new();
+        for group in &model.decoder.state_groups {
+            if !groups.insert(&group.name)
+                || group.ports.is_empty()
+                || group.update != Some(StateUpdate::Replace)
+                || group.aliasing == StateAliasing::Required
             {
                 return Err(format!(
-                    "state group {} changed its update or layout contract",
-                    src.name
+                    "state group {} must be unique and declare transferable replacement ports",
+                    group.name
                 ));
             }
-            let axis = match src.kind {
-                StateKind::FullAttention if src.layout == "head_major_bnsh" => {
-                    validate_kv_pairs(src)?;
-                    Some(2)
+            let prefix = match group.kind {
+                StateKind::FullAttention if group.layout == "head_major_bnsh" => {
+                    validate_kv_pairs(group)?;
+                    true
                 }
-                StateKind::Recurrent if src.layout == "explicit" => None,
-                _ => return Err(format!("no verified transfer for state group {}", src.name)),
-            };
-            for (a, b) in src.ports.iter().zip(&dst.ports) {
-                if a.role != b.role
-                    || a.layer != b.layer
-                    || a.input != b.input
-                    || a.output != b.output
-                    || a.batch_axis != Some(0)
-                    || a.batch_axis != b.batch_axis
-                    || a.contract.dtype != b.contract.dtype
-                    || a.recurrence != ShapeRecurrence::Invariant
-                    || a.recurrence != b.recurrence
-                {
+                StateKind::Recurrent if group.layout == "explicit" => false,
+                _ => {
                     return Err(format!(
-                        "state port {} changed its semantic binding",
-                        a.input
+                        "no verified transfer for state group {}",
+                        group.name
                     ));
                 }
-                let shape = |port: &nxrt_metadata::DecoderStatePort, io: &ModelGraphInfo| {
-                    let shape = port
-                        .contract
-                        .shape
-                        .iter()
-                        .map(|d| match d {
-                            TensorDimension::Fixed(n) => usize::try_from(*n).ok(),
-                            _ => None,
-                        })
-                        .collect::<Option<Vec<_>>>()?;
-                    let matches = |p: &GraphTensorInfo| {
-                        p.dtype == port.contract.dtype
-                            && p.dimensions
-                                .iter()
-                                .copied()
-                                .eq(shape.iter().copied().map(Some))
-                    };
-                    if !io.inputs.iter().any(|p| p.name == port.input && matches(p))
-                        || !io
-                            .outputs
-                            .iter()
-                            .any(|p| p.name == port.output && matches(p))
-                    {
-                        return None;
-                    }
-                    Some(shape)
-                };
-                let geometry_error = || {
+            };
+            for port in &group.ports {
+                if port.batch_axis != Some(0) || port.recurrence != ShapeRecurrence::Invariant {
+                    return Err(format!(
+                        "state port {} requires invariant batch-first storage",
+                        port.input
+                    ));
+                }
+                let bad_shape = || {
                     format!(
                         "state port {} changed carry geometry or disagrees with its graph",
-                        a.input
+                        port.input
                     )
                 };
-                let old_shape = shape(a, &old_io).ok_or_else(geometry_error)?;
-                let new_shape = shape(b, &new_io).ok_or_else(geometry_error)?;
-                if old_shape.len() != new_shape.len()
-                    || old_shape
-                        .iter()
-                        .zip(&new_shape)
-                        .enumerate()
-                        .any(|(i, (a, b))| Some(i) != axis && a != b)
-                    || axis.is_some_and(|axis| {
-                        old_shape.len() != 4
-                            || old_shape[axis] != self.old.max_sequence_length
-                            || new_shape[axis] != self.new.max_sequence_length
+                let shape = port
+                    .contract
+                    .shape
+                    .iter()
+                    .map(|d| match d {
+                        TensorDimension::Fixed(n) => usize::try_from(*n).ok(),
+                        _ => None,
                     })
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(bad_shape)?;
+                let matches = |p: &GraphTensorInfo| {
+                    p.dtype == port.contract.dtype
+                        && p.dimensions
+                            .iter()
+                            .copied()
+                            .eq(shape.iter().copied().map(Some))
+                };
+                if !io.inputs.iter().any(|p| p.name == port.input && matches(p))
+                    || !io
+                        .outputs
+                        .iter()
+                        .any(|p| p.name == port.output && matches(p))
                 {
-                    return Err(geometry_error());
+                    return Err(bad_shape());
                 }
-                plan.push(Transfer {
-                    input: a.input.clone(),
-                    output: a.output.clone(),
-                    axis,
-                    old_shape,
-                    new_shape,
+                let geometry = if prefix {
+                    match shape.as_slice() {
+                        &[batch, heads, slots, width]
+                            if slots == capacity && !shape.contains(&0) =>
+                        {
+                            Geometry::HeadMajor {
+                                batch,
+                                heads,
+                                width,
+                            }
+                        }
+                        _ => return Err(bad_shape()),
+                    }
+                } else {
+                    Geometry::Carry(shape)
+                };
+                ports.push(Port {
+                    group: group.name.clone(),
+                    role: port.role,
+                    layer: port.layer,
+                    input: port.input.clone(),
+                    output: port.output.clone(),
+                    dtype: port.contract.dtype.clone(),
+                    geometry,
                 });
             }
         }
-        if !plan.iter().any(|p| p.axis.is_some()) {
-            return Err("paired graphs have no proved fixed K/V prefix ports".into());
+        if !ports
+            .iter()
+            .any(|p| matches!(p.geometry, Geometry::HeadMajor { .. }))
+        {
+            return Err("graph has no proved fixed K/V prefix ports".into());
         }
-        Ok(plan)
+        Ok(Self {
+            hidden,
+            ports,
+            capacity,
+        })
+    }
+
+    pub(super) fn plan(&self, target: &Self) -> Result<TransferPlan, String> {
+        if self.hidden != target.hidden {
+            return Err("paired graphs disagree on the last hidden output contract".into());
+        }
+        if self.ports.len() != target.ports.len() || self.capacity >= target.capacity {
+            return Err(
+                "growth requires increasing capacity and identical state port coverage".into(),
+            );
+        }
+        let mut plan = Vec::with_capacity(self.ports.len());
+        for (port, other) in self.ports.iter().zip(&target.ports) {
+            if port != other {
+                return Err(format!(
+                    "state port {} changed semantic binding or carry geometry",
+                    port.input
+                ));
+            }
+            plan.push(Transfer {
+                input: port.input.clone(),
+                output: port.output.clone(),
+                axis: matches!(port.geometry, Geometry::HeadMajor { .. }).then_some(2),
+                old_shape: port.geometry.shape(self.capacity),
+                new_shape: port.geometry.shape(target.capacity),
+            });
+        }
+        Ok(TransferPlan(plan))
     }
 }
 
@@ -427,7 +550,11 @@ pub(super) fn check_profile_and_geometry(dir: &std::path::Path) {
     assert!(profile.contains("pooled history"), "{profile}");
 
     let mut pair = CapacityPair::build(&source, 8, 16).unwrap();
-    assert!(!pair.plan().unwrap().is_empty());
+    assert!(!pair.plan().unwrap().slots().is_empty());
+    let old = Contract::new(&pair.old).unwrap();
+    let mut new = Contract::new(&pair.new).unwrap();
+    new.ports[0].layer = Some(usize::MAX);
+    assert!(old.plan(&new).err().unwrap().contains("semantic binding"));
     let mut group = pair
         .old
         .decoder
