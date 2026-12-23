@@ -328,6 +328,12 @@ input. A miss drops incompatible idle ports before allocating, so the
 free list cannot accumulate a separate pool for each port size. Enabling
 capture releases idle ports. Private capture bindings never enter the pool.
 
+Output planning selects the exact backing to publish before scheduling last
+uses. If a Host region already reads a Device graph output, its Host copy
+can serve publication. The Device allocation is then eligible for reuse
+after its final transfer or Device consumer. A graph output without such
+a mirror keeps its Device backing through readback.
+
 The opt-in `InferenceSession::try_from_device_regions` entry point discovers Device
 offers first and asks the Host compiler to cover remaining source nodes.
 The Native governed plugin can report partial proposals on a query-only
