@@ -97,7 +97,7 @@ fn plan(g: &Graph, order: &[NodeId]) -> Option<(Vec<NodeId>, Node)> {
         }
     }
     if !chained {
-        return None;
+        return after_views(g, order, blocked);
     }
     for &id in order.iter().rev() {
         if members.contains(&id) {
@@ -108,6 +108,14 @@ fn plan(g: &Graph, order: &[NodeId]) -> Option<(Vec<NodeId>, Node)> {
             );
         }
     }
+    extract_members(g, order, &members)
+}
+
+fn extract_members(
+    g: &Graph,
+    order: &[NodeId],
+    members: &HashSet<NodeId>,
+) -> Option<(Vec<NodeId>, Node)> {
     extract(
         g,
         order
@@ -115,8 +123,87 @@ fn plan(g: &Graph, order: &[NodeId]) -> Option<(Vec<NodeId>, Node)> {
             .copied()
             .filter(|v| members.contains(v))
             .collect(),
-        &members,
+        members,
     )
+}
+
+// A value-sized view has a concrete extent once its kernel has run.
+// Compile dependent projections against those resolved inputs. Leave terminal
+// concatenations outside so growing histories do not specialize the region.
+fn after_views(
+    g: &Graph,
+    order: &[NodeId],
+    mut members: HashSet<NodeId>,
+) -> Option<(Vec<NodeId>, Node)> {
+    let mut projected = HashSet::new();
+    let mut chained = false;
+    for &id in order {
+        if !members.contains(&id) {
+            continue;
+        }
+        let node = g.node(id);
+        let producers = || node.input_values().filter_map(|v| g.value(v).producer());
+        if runtime_parameter(g, node).is_some() {
+            // A second cut downstream of a member could introduce a cycle.
+            if producers().any(|p| members.contains(&p)) {
+                return None;
+            }
+            members.remove(&id);
+            continue;
+        }
+        if node.op_type == "Concat" && node.output_values().all(|v| g.consumers(v).is_empty()) {
+            members.remove(&id);
+            continue;
+        }
+        if !node.is_default_domain()
+            || !matches!(
+                node.op_type.as_str(),
+                "Concat"
+                    | "Gemm"
+                    | "MatMul"
+                    | "Cast"
+                    | "RMSNormalization"
+                    | "Reshape"
+                    | "Transpose"
+                    | "RotaryEmbedding"
+                    | "Add"
+                    | "Mul"
+                    | "SwiGLU"
+            )
+        {
+            return None;
+        }
+        let follows = producers().any(|p| projected.contains(&p));
+        let product = matches!(node.op_type.as_str(), "Gemm" | "MatMul");
+        chained |= product && follows;
+        if product || follows {
+            projected.insert(id);
+        }
+    }
+    if !chained {
+        return None;
+    }
+    // Include private pointwise adjustments of projection and norm weights.
+    // Keeping the source leaves as graph inputs also preserves residency.
+    for &id in order.iter().rev() {
+        let n = g.node(id);
+        if n.is_default_domain()
+            && matches!(n.op_type.as_str(), "Add" | "Mul")
+            && n.input_values().all(|v| {
+                g.value(v)
+                    .producer()
+                    .is_none_or(|p| g.node(p).op_type == "Constant")
+            })
+            && n.output_values().all(|v| {
+                !g.outputs().contains(&v)
+                    && !g.consumers(v).is_empty()
+                    && g.consumers(v).iter().all(|p| members.contains(p))
+            })
+        {
+            members.insert(id);
+        }
+    }
+    extract_members(g, order, &members)
 }
 
 // Restrict the score path to packed projections, layout operations and
@@ -392,6 +479,59 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn projections_after_runtime_views_exclude_history_and_respect_later_cuts() {
+        for nested in [false, true] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let [x, history, w, bias, view, first, adjusted, second, next] =
+                std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([4, 4])));
+            let result = g.create_value(DataType::Float32, static_shape([8, 4]));
+            let [start, end] =
+                std::array::from_fn(|_| g.create_value(DataType::Int64, static_shape([1])));
+            g.set_inputs(vec![x, history, w, bias, start, end]);
+            g.set_outputs(vec![result]);
+            for (id, op, inputs, out) in [
+                (0, "Slice", vec![x, start, end], view),
+                (1, "MatMul", vec![view, w], first),
+                (2, "Add", vec![w, bias], adjusted),
+                (3, "MatMul", vec![first, adjusted], second),
+                (
+                    4,
+                    "Slice",
+                    vec![if nested { second } else { history }, start, end],
+                    next,
+                ),
+                (5, "Concat", vec![next, second], result),
+            ] {
+                let mut node = Node::new(
+                    NodeId(id),
+                    op,
+                    inputs.into_iter().map(Some).collect(),
+                    vec![out],
+                );
+                if op == "Concat" {
+                    node.attributes
+                        .insert("axis".into(), nxrt_ir::Attribute::Int(0));
+                }
+                g.insert_node(node);
+            }
+            Fuse.run(&mut g, &PassContext::new()).unwrap();
+            g.validate().unwrap();
+            let region = g.nodes().values().find_map(|n| body(&g, n));
+            if nested {
+                assert!(region.is_none());
+            } else {
+                let region = region.unwrap();
+                region.validate().unwrap();
+                assert_eq!(region.inputs(), &[w, bias, view]);
+                assert_eq!(region.outputs(), &[second]);
+                assert_eq!(region.num_nodes(), 3);
+                assert_eq!(g.num_nodes(), 4);
+            }
+        }
     }
 
     #[test]
