@@ -1,0 +1,347 @@
+//! Fixed-shape, thread-local feedback on a strict Device plugin. A pending
+//! call owns the actual submitted loans. The coordinator owns the write ticket.
+use super::{
+    GraphStateBinding, InferenceSession, PortMap, Result, TensorState, TensorStateSpec, VersionPin,
+    WriteTicket, rejected,
+};
+use crate::{
+    HostTensorAllocator, IoMeta, PluginExecutionProvider,
+    plugin_interop::{
+        CompletedDeviceDispatch, PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceStream,
+        PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation,
+    },
+};
+use std::{rc::Rc, sync::Arc};
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests;
+
+struct Layout {
+    // Keep explicit readback available to pins after the last plan drops.
+    stream: PluginDeviceStream,
+    spec: TensorStateSpec,
+    // Graph inputs and outputs in compiled order. None means ordinary I/O.
+    inputs: Vec<Option<usize>>,
+    outputs: Vec<Option<usize>>,
+    // Compiled input and shape in schema order, for explicit transfers.
+    slots: Vec<(usize, Vec<usize>)>,
+}
+
+/// Completed immutable residents. Compatible forks share this whole bundle.
+/// Identical ports on another compiled runtime grant no access to it.
+pub struct ResidentState {
+    layout: Rc<Layout>,
+    values: Vec<PluginDeviceTensor>,
+}
+
+impl ResidentState {
+    pub fn get(&self, slot: &str) -> Option<&PluginDeviceTensor> {
+        self.layout.spec.index(slot).ok().map(|i| &self.values[i])
+    }
+
+    /// Explicit full snapshot, preserving the Host spec and its isolation scope.
+    pub fn download(&self, host: &HostTensorAllocator) -> Result<TensorState> {
+        let spec = &self.layout.spec;
+        let mut values = Vec::with_capacity(self.values.len());
+        for (i, value) in self.values.iter().enumerate() {
+            let slot = &spec.0.slots[i];
+            let dims = self.layout.slots[i].1.clone();
+            values.push(
+                self.layout
+                    .stream
+                    .with_readback(value, |bytes| host.from_raw(slot.dtype, dims, bytes))??,
+            );
+        }
+        Ok(TensorState {
+            spec: spec.clone(),
+            values,
+        })
+    }
+
+    /// Consume an exclusively retired bundle in schema order. Individual
+    /// tensors may still have reader loans, checked by try_into_allocation.
+    pub fn into_values(self) -> Vec<PluginDeviceTensor> {
+        self.values
+    }
+}
+
+/// One explicitly selected Device partition. Execution and readback remain
+/// on the thread that opened the stream. No implicit Host fallback.
+pub struct ResidentFeedbackSession {
+    plan: PreparedDeviceInvocation,
+    layout: Rc<Layout>,
+}
+
+fn shape(port: &IoMeta) -> Result<Vec<usize>> {
+    nxrt_ir::as_static_shape(&port.shape)
+        .filter(|dims| !dims.contains(&0))
+        .ok_or_else(|| rejected(format!(
+            "resident feedback requires a nonempty static shape for port {:?}, got {:?}. Select a fixed profile or use tensor execution",
+            port.name, port.shape
+        )))
+}
+
+impl PluginExecutionProvider {
+    /// Use the strict Device ABI's existing stateless inventory, exact
+    /// provider identity and compiled boundary checks. The returned plan
+    /// retains the kernel independently of the originating Session.
+    pub fn prepare_resident_feedback(
+        &self,
+        session: &InferenceSession,
+        spec: &TensorStateSpec,
+        ports: &[GraphStateBinding<'_>],
+    ) -> Result<ResidentFeedbackSession> {
+        let PortMap { pairs, outputs } = spec.map(session, ports)?;
+        for port in session.inputs().iter().chain(session.outputs()) {
+            shape(port)?;
+        }
+        let mut by_input = vec![None; session.inputs().len()];
+        let mut slots = Vec::with_capacity(pairs.len());
+        for (slot, pair) in pairs.into_iter().enumerate() {
+            let source = &session.inputs()[pair.input];
+            let target = &session.outputs()[pair.output];
+            if source.shape != target.shape {
+                return Err(rejected(format!(
+                    "resident feedback {:?} changes shape from {:?} to {:?}, bind an invariant pair or use tensor execution",
+                    spec.0.slots[slot].name, source.shape, target.shape
+                )));
+            }
+            by_input[pair.input] = Some(slot);
+            slots.push((pair.input, shape(source)?));
+        }
+        let plan = self.prepare_resident_invocation(
+            session,
+            &vec![PluginOutputDisposition::Resident; outputs.len()],
+        )?;
+        let stream = plan.open_device_stream()?;
+        Ok(ResidentFeedbackSession {
+            plan,
+            layout: Rc::new(Layout {
+                stream,
+                spec: spec.clone(),
+                inputs: by_input,
+                outputs,
+                slots,
+            }),
+        })
+    }
+}
+
+impl ResidentFeedbackSession {
+    /// Explicit allocation and readback authority for this runtime.
+    pub fn stream(&self) -> &PluginDeviceStream {
+        &self.layout.stream
+    }
+
+    /// Upload one ordinary input by compiled graph index.
+    pub fn upload_input(&self, input: usize, bytes: &[u8]) -> Result<PluginDeviceTensor> {
+        if !matches!(self.layout.inputs.get(input), Some(None)) {
+            return Err(rejected(format!(
+                "input {input} is missing or bound to feedback, upload only ordinary graph inputs"
+            )));
+        }
+        Ok(self.plan.upload_input(input, bytes, None)?)
+    }
+
+    /// Seed a new device lineage or stage an explicit representation change.
+    pub fn upload(&self, source: &TensorState) -> Result<ResidentState> {
+        if !Arc::ptr_eq(&self.layout.spec.0, &source.spec.0) {
+            return Err(rejected(
+                "foreign Host state, use the spec that authorized this Device plan".into(),
+            ));
+        }
+        for (i, (_, dims)) in self.layout.slots.iter().enumerate() {
+            if source.values[i].shape.as_slice() != dims.as_slice() {
+                return Err(rejected(format!(
+                    "resident seed {:?} requires {dims:?}, got {:?}. Choose a matching profile",
+                    source.spec.0.slots[i].name, source.values[i].shape
+                )));
+            }
+        }
+        let mut values = Vec::with_capacity(source.values.len());
+        for ((input, _), tensor) in self.layout.slots.iter().zip(&source.values) {
+            values.push(
+                self.plan
+                    .upload_input(*input, tensor.try_as_host_bytes()?, None)?,
+            );
+        }
+        Ok(ResidentState {
+            layout: self.layout.clone(),
+            values,
+        })
+    }
+
+    fn check(&self, state: &ResidentState) -> Result<()> {
+        if !Rc::ptr_eq(&self.layout, &state.layout) {
+            return Err(rejected("foreign resident state, use its originating plan or explicitly download and upload the complete bundle".into()));
+        }
+        Ok(())
+    }
+
+    fn inputs<'a>(
+        &self,
+        ticket: &'a WriteTicket<ResidentState>,
+        feeds: &[&'a PluginDeviceTensor],
+    ) -> Result<smallvec::SmallVec<[&'a PluginDeviceTensor; 8]>> {
+        ticket.ensure_active()?;
+        let base = ticket.base().get();
+        self.check(base)?;
+        let expected = self.layout.inputs.len() - base.values.len();
+        if feeds.len() != expected {
+            return Err(rejected(format!(
+                "resident feedback expected {expected} ordinary inputs, got {}. Omit feedback slots and supply the other ports in graph order",
+                feeds.len()
+            )));
+        }
+        let mut ordinary = feeds.iter().copied();
+        Ok(self
+            .layout
+            .inputs
+            .iter()
+            .map(|slot| match slot {
+                Some(i) => &base.values[*i],
+                None => ordinary.next().expect("checked feed count"),
+            })
+            .collect())
+    }
+
+    /// Run and fence a real first step with a scratch budget. Publish or
+    /// discard it like any other step. The returned scratch describes only
+    /// this invocation. A later request exceeding its loans fails closed.
+    pub fn warmup(
+        &self,
+        ticket: WriteTicket<ResidentState>,
+        feeds: &[&PluginDeviceTensor],
+        outputs: &mut Vec<PluginDeviceAllocation>,
+        scratch_byte_limit: usize,
+    ) -> Result<ReadyResidentStep> {
+        let mut bound = self.plan.prepare_bound_warmup(
+            &self.layout.stream,
+            &self.inputs(&ticket, feeds)?,
+            outputs,
+            scratch_byte_limit,
+            None,
+        )?;
+        ticket.ensure_active()?;
+        ReadyResidentStep::new(ticket, bound.run()?)
+    }
+
+    /// Supply only non-feedback inputs, in graph order. Supply a separate
+    /// exclusive allocation for *every* graph output, plus ordered scratch.
+    /// Successful binding transfers those loans to the dispatch.
+    pub fn enqueue(
+        &self,
+        ticket: WriteTicket<ResidentState>,
+        feeds: &[&PluginDeviceTensor],
+        outputs: &mut Vec<PluginDeviceAllocation>,
+        scratch: &mut Vec<PluginDeviceAllocation>,
+    ) -> Result<PendingResidentStep> {
+        let mut bound = self.plan.prepare_bound_dispatch(
+            &self.layout.stream,
+            &self.inputs(&ticket, feeds)?,
+            outputs,
+            scratch,
+            None,
+        )?;
+        ticket.ensure_active()?;
+        let dispatch = bound.enqueue()?;
+        Ok(PendingResidentStep {
+            submitted: Some((ticket, dispatch)),
+        })
+    }
+}
+
+/// No output or publication right is accessible until the stream fence.
+/// Explicitly finish even after cancellation to surface provider failures.
+/// Dropping an unfinished step cancels and synchronously drains its stream.
+#[must_use = "finish the dispatch to check completion and release loans"]
+pub struct PendingResidentStep {
+    submitted: Option<(WriteTicket<ResidentState>, PendingDeviceDispatch)>,
+}
+
+impl PendingResidentStep {
+    pub fn finish(mut self) -> Result<ReadyResidentStep> {
+        let (ticket, dispatch) = self.submitted.take().expect("pending dispatch");
+        // Always settle Compute and Flush first, even after losing the ticket.
+        ReadyResidentStep::new(ticket, dispatch.finish_with_scratch()?)
+    }
+}
+
+impl ReadyResidentStep {
+    fn new(ticket: WriteTicket<ResidentState>, completed: CompletedDeviceDispatch) -> Result<Self> {
+        ticket.ensure_active()?;
+        let layout = ticket.base().get().layout.clone();
+        if completed.outputs.len() != layout.outputs.len() {
+            return Err(rejected(format!(
+                "resident feedback expected {} completed outputs, got {}. Discard this step and check the compiled partition",
+                layout.outputs.len(),
+                completed.outputs.len()
+            )));
+        }
+        let mut outputs = Vec::with_capacity(layout.outputs.len() - layout.slots.len());
+        let mut next: Vec<_> = layout.slots.iter().map(|_| None).collect();
+        for (value, slot) in completed.outputs.into_iter().zip(&layout.outputs) {
+            if let Some(i) = slot {
+                next[*i] = Some(value);
+            } else {
+                outputs.push(value);
+            }
+        }
+        let values = next
+            .into_iter()
+            .map(|v| v.expect("complete feedback map"))
+            .collect();
+        Ok(ReadyResidentStep {
+            ticket,
+            state: ResidentState { layout, values },
+            outputs,
+            scratch: completed.scratch,
+        })
+    }
+}
+
+impl Drop for PendingResidentStep {
+    fn drop(&mut self) {
+        if let Some((ticket, dispatch)) = self.submitted.take() {
+            ticket.cancellation().cancel();
+            if let Err(error) = dispatch.finish() {
+                tracing::error!(
+                    %error, "failed to drain abandoned resident feedback, check Device completion before reuse"
+                );
+            }
+        }
+    }
+}
+
+/// A fenced, private replacement. Inspect ordinary outputs before deciding.
+/// Dropping this value aborts without mutating the committed state.
+#[must_use = "publish or discard the completed step"]
+pub struct ReadyResidentStep {
+    ticket: WriteTicket<ResidentState>,
+    state: ResidentState,
+    outputs: Vec<PluginDeviceTensor>,
+    /// Exclusive scratch returned after completion.
+    pub scratch: Vec<PluginDeviceAllocation>,
+}
+
+/// Successful commit with the exact version, ordinary outputs in graph
+/// order and any scratch that was not already reclaimed after the fence.
+pub struct PublishedResidentStep {
+    pub state: VersionPin<ResidentState>,
+    pub outputs: Vec<PluginDeviceTensor>,
+    pub scratch: Vec<PluginDeviceAllocation>,
+}
+
+impl ReadyResidentStep {
+    pub fn outputs(&self) -> &[PluginDeviceTensor] {
+        &self.outputs
+    }
+
+    pub fn publish(self) -> Result<PublishedResidentStep> {
+        Ok(PublishedResidentStep {
+            state: self.ticket.publish_pinned(self.state)?,
+            outputs: self.outputs,
+            scratch: self.scratch,
+        })
+    }
+}

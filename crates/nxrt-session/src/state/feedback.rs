@@ -1,5 +1,7 @@
-//! Explicit, synchronous Host feedback for ordinary and guarded tensor graphs.
+//! Explicit feedback for ordinary and guarded tensor graphs.
 //! The spec is an in-process capability. Port names are local to a program.
+pub(super) mod resident;
+
 use super::{
     InferenceSession, Result, StateHandle, StateSession, Tensor, VersionPin, WriteTicket, rejected,
 };
@@ -214,6 +216,83 @@ pub struct GraphStateBinding<'a> {
     pub output: &'a str,
 }
 
+struct PortPair {
+    input: usize,
+    output: usize,
+}
+
+struct PortMap {
+    // One pair per slot in schema order, independent of caller port order.
+    pairs: Vec<PortPair>,
+    outputs: Vec<Option<usize>>,
+}
+
+impl TensorStateSpec {
+    fn map(&self, session: &InferenceSession, ports: &[GraphStateBinding<'_>]) -> Result<PortMap> {
+        if !session
+            .weight_sharing_group()
+            .is_some_and(|g| g.ptr_eq(&self.0.weights))
+        {
+            return Err(rejected(
+                "foreign or absent weight group, build siblings with the spec's weight_sharing_group"
+                    .into(),
+            ));
+        }
+        // A hidden advancing generator would escape cancellation. Require
+        // complete node-state inventory and explicit tensor feedback.
+        session.visit_initial_node_execution_states(|path, _| {
+            Err(format!(
+                "implicit node state at {path:?} cannot be rolled back, supply explicit state ports"
+            )
+            .into())
+        })?;
+        let mut pairs: Vec<_> = self.0.slots.iter().map(|_| None).collect();
+        let mut sources = HashSet::new();
+        let mut outputs = vec![None; session.outputs().len()];
+        for port in ports {
+            let i = self.index(port.slot)?;
+            let slot = &self.0.slots[i];
+            let input = slot.port(port.input, session.inputs(), "input")?;
+            let output = slot.port(port.output, session.outputs(), "output")?;
+            if pairs[i].is_some() || !sources.insert(input) || outputs[output].replace(i).is_some()
+            {
+                return Err(rejected(format!(
+                    "overlapping feedback for {:?} through {:?} and {:?}, bind each port once",
+                    port.slot, port.input, port.output
+                )));
+            }
+            let graph = session.graph();
+            for (ids, index, name) in [
+                (graph.inputs(), input, port.input),
+                (graph.outputs(), output, port.output),
+            ] {
+                if !ids.get(index).is_some_and(|&id| {
+                    let value = graph.value(id);
+                    value.name.as_deref() == Some(name) && value.tensor_shape().is_some()
+                }) {
+                    return Err(rejected(format!(
+                        "state slot {:?} requires a matching prepared tensor port with known rank",
+                        slot.name
+                    )));
+                }
+            }
+            pairs[i] = Some(PortPair { input, output });
+        }
+        if ports.len() != self.0.slots.len() {
+            return Err(rejected(format!(
+                "incomplete feedback, expected {} slots, got {}",
+                self.0.slots.len(),
+                ports.len()
+            )));
+        }
+        let pairs = pairs
+            .into_iter()
+            .map(|pair| pair.expect("one pair per slot"))
+            .collect();
+        Ok(PortMap { pairs, outputs })
+    }
+}
+
 enum Program {
     Plain(InferenceSession),
     Guarded(StateSession),
@@ -284,62 +363,12 @@ impl FeedbackSession {
         ports: &[GraphStateBinding<'_>],
     ) -> Result<Self> {
         let session = program.session();
-        if !session
-            .weight_sharing_group()
-            .is_some_and(|g| g.ptr_eq(&spec.0.weights))
-        {
-            return Err(rejected(
-                "foreign or absent weight group, build siblings with the spec's weight_sharing_group"
-                    .into(),
-            ));
-        }
-        // A hidden advancing generator would escape cancellation. Require
-        // complete node-state inventory and explicit tensor feedback.
-        session.visit_initial_node_execution_states(|path, _| {
-            Err(format!(
-                "implicit node state at {path:?} cannot be rolled back, supply explicit state ports"
-            )
-            .into())
-        })?;
-        let mut slots = HashSet::new();
-        let mut sources = HashSet::new();
-        let mut inputs = Vec::new();
-        let mut outputs = vec![None; session.outputs().len()];
-        for port in ports {
-            let i = spec.index(port.slot)?;
-            let slot = &spec.0.slots[i];
-            let input = slot.port(port.input, session.inputs(), "input")?;
-            let output = slot.port(port.output, session.outputs(), "output")?;
-            if !slots.insert(i) || !sources.insert(input) || outputs[output].replace(i).is_some() {
-                return Err(rejected(format!(
-                    "overlapping feedback for {:?} through {:?} and {:?}, bind each port once",
-                    port.slot, port.input, port.output
-                )));
-            }
-            let graph = session.graph();
-            for (ids, index, name) in [
-                (graph.inputs(), input, port.input),
-                (graph.outputs(), output, port.output),
-            ] {
-                if !ids.get(index).is_some_and(|&id| {
-                    let value = graph.value(id);
-                    value.name.as_deref() == Some(name) && value.tensor_shape().is_some()
-                }) {
-                    return Err(rejected(format!(
-                        "state slot {:?} requires a matching prepared tensor port with known rank",
-                        slot.name
-                    )));
-                }
-            }
-            inputs.push((session.inputs()[input].clone(), i));
-        }
-        if inputs.len() != spec.0.slots.len() {
-            return Err(rejected(format!(
-                "incomplete feedback, expected {} slots, got {}",
-                spec.0.slots.len(),
-                inputs.len()
-            )));
-        }
+        let PortMap { pairs, outputs } = spec.map(session, ports)?;
+        let inputs = pairs
+            .into_iter()
+            .enumerate()
+            .map(|(slot, pair)| (session.inputs()[pair.input].clone(), slot))
+            .collect();
         if let Program::Guarded(s) = &program {
             let links = ports
                 .iter()

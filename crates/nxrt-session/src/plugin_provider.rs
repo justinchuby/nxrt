@@ -2512,7 +2512,7 @@ fn decision_details(decisions: &[ClaimDecisionAudit]) -> String {
 }
 
 #[cfg(test)]
-mod domain_tests {
+pub(crate) mod domain_tests {
     use super::*;
     use crate::plugin_interop::PluginPlacement;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2551,12 +2551,11 @@ mod domain_tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn trusted_device_entry_point_compiles_only_complete_closed_regions() {
+    pub(crate) fn device_fixture(label: &str) -> (impl Drop, PathBuf) {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let dir = manifest
             .join("target")
-            .join(format!("device-profile-{}", std::process::id()));
+            .join(format!("device-{label}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
@@ -2564,7 +2563,7 @@ mod domain_tests {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let _cleanup = Cleanup(dir.clone());
+        let cleanup = Cleanup(dir.clone());
         let library = dir.join("fixture.so");
         assert!(
             std::process::Command::new("cc")
@@ -2577,6 +2576,13 @@ mod domain_tests {
                 .expect("compile fake ORT plugin")
                 .success()
         );
+        (cleanup, library)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn trusted_device_entry_point_compiles_only_complete_closed_regions() {
+        let (_cleanup, library) = device_fixture("profile");
         let cpu = Arc::new(
             nxrt_ep_cpu::CpuExecutionProvider::with_resources_and_backend(
                 nxrt_ep_cpu::CpuMemoryResources::default(),
