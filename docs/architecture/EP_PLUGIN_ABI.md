@@ -88,7 +88,8 @@ The handle belongs to the factory and exact capture generation that sealed
 it. Resetting that token revokes all its handles; a revoked handle reports
 zero segments and cannot replay a later capture in the same slot. Releasing
 the handle does not reset the installation. Keep the factory and loaded
-plugin alive until the release callback returns.
+plugin alive until the release callback returns. Reset all live installations
+for an owner before retiring that owner.
 
 For the synchronous CUDA plugin profile, the owning executable also retains
 its replay validation authority. Replay reports device validation flags

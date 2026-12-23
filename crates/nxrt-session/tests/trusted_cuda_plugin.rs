@@ -95,7 +95,7 @@ fn cuda_factory_sealed_executable_replays_exact_segments() -> Result<(), Box<dyn
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_EP_LIB"]
 fn cuda_factory_replays_independent_graph_owners_in_host_order()
 -> Result<(), Box<dyn std::error::Error>> {
-    use nxrt_ep_api::{DeviceGraphOwner, DeviceGraphSlot};
+    use nxrt_ep_api::{DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken};
     use nxrt_session::plugin_interop::cuda::{
         CudaPluginBuffer, CudaPluginFactoryHandle, CudaPluginGraphExecutable,
     };
@@ -105,14 +105,17 @@ fn cuda_factory_replays_independent_graph_owners_in_host_order()
         owner: DeviceGraphOwner,
         source: &CudaPluginBuffer,
         output: &mut CudaPluginBuffer,
-    ) -> nxrt_ep_api::Result<Arc<CudaPluginGraphExecutable>> {
+    ) -> nxrt_ep_api::Result<(DeviceGraphToken, Arc<CudaPluginGraphExecutable>)> {
         let token =
             factory.begin_owned_device_graph_capture(owner, DeviceGraphSlot::Primary, None)?;
         factory.copy_device_to_device(source, 0, output, 0, 8)?;
         factory.end_owned_device_graph_capture(token)?;
-        Ok(factory
-            .retain_owned_device_graph_executable(token)?
-            .expect("CUDA executable tail"))
+        Ok((
+            token,
+            factory
+                .retain_owned_device_graph_executable(token)?
+                .expect("CUDA executable tail"),
+        ))
     }
 
     let factory = CudaPluginFactoryHandle::open(0, None, None)?;
@@ -124,15 +127,15 @@ fn cuda_factory_replays_independent_graph_owners_in_host_order()
     let mut edge = factory.allocate(8, 16)?;
     let mut output = factory.allocate(8, 16)?;
     factory.copy_from_host(&input, &mut source)?;
-    let first = capture_copy(&factory, producer, &source, &mut edge)?;
-    let second = capture_copy(&factory, consumer, &edge, &mut output)?;
+    let (producer_token, first) = capture_copy(&factory, producer, &source, &mut edge)?;
+    let (consumer_token, second) = capture_copy(&factory, consumer, &edge, &mut output)?;
 
     let foreign_factory = CudaPluginFactoryHandle::open(0, None, None)?;
     let mut foreign_source = foreign_factory.allocate(8, 16)?;
     let mut foreign_output = foreign_factory.allocate(8, 16)?;
     foreign_factory.copy_from_host(&input, &mut foreign_source)?;
     let foreign_owner = DeviceGraphOwner::new();
-    let foreign = capture_copy(
+    let (foreign_token, foreign) = capture_copy(
         &foreign_factory,
         foreign_owner,
         &foreign_source,
@@ -169,6 +172,7 @@ fn cuda_factory_replays_independent_graph_owners_in_host_order()
     factory.copy_to_host(&output, &mut actual)?;
     assert_eq!(actual, input);
 
+    assert!(factory.reset_owned_device_graph(producer_token)?);
     factory.retire_owned_device_graphs(producer)?;
     assert!(!first.is_live());
     assert!(second.is_live());
@@ -187,7 +191,9 @@ fn cuda_factory_replays_independent_graph_owners_in_host_order()
     factory.replay_graph_sequence(&[(second.as_ref(), 0)])?;
     factory.copy_to_host(&output, &mut actual)?;
     assert_eq!(actual, input);
+    assert!(factory.reset_owned_device_graph(consumer_token)?);
     factory.retire_owned_device_graphs(consumer)?;
+    assert!(foreign_factory.reset_owned_device_graph(foreign_token)?);
     foreign_factory.retire_owned_device_graphs(foreign_owner)?;
     Ok(())
 }
