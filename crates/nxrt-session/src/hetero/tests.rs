@@ -68,6 +68,8 @@ struct AcceleratorEp {
     host_lowered_work: Option<Arc<[KernelStructure]>>,
     compiled_host_claims: Mutex<Vec<SourceRegionClaim>>,
     compiled_host_folding_only: Mutex<Vec<bool>>,
+    return_host_artifact: bool,
+    graph_claims: Vec<&'static str>,
     claim_only: Vec<&'static str>,
     device_sized: Vec<&'static str>,
     unavailable_kernel: bool,
@@ -94,6 +96,8 @@ impl AcceleratorEp {
             host_lowered_work: None,
             compiled_host_claims: Mutex::default(),
             compiled_host_folding_only: Mutex::default(),
+            return_host_artifact: false,
+            graph_claims: Vec::new(),
             claim_only: Vec::new(),
             device_sized: Vec::new(),
             unavailable_kernel: false,
@@ -117,6 +121,15 @@ impl AcceleratorEp {
 }
 
 impl ExecutionProvider for AcceleratorEp {
+    fn claim_graph(&self, graph: &Graph) -> EpResult<Vec<NodeId>> {
+        Ok(graph
+            .nodes()
+            .iter()
+            .filter(|(_, node)| self.graph_claims.contains(&node.op_type.as_str()))
+            .map(|(id, _)| id)
+            .collect())
+    }
+
     fn fork_with_host_region_compiler(
         &self,
         compiler: Arc<dyn nxrt_ep_api::GraphKernelCompiler>,
@@ -357,9 +370,10 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
             .unwrap()
             .push(context.model_path().map(Path::to_path_buf));
         if let [member] = claim.node_ids.as_slice()
-            && self
-                .device_sized
-                .contains(&graph.node(*member).op_type.as_str())
+            && (self.return_host_artifact
+                || self
+                    .device_sized
+                    .contains(&graph.node(*member).op_type.as_str()))
         {
             let mut node = graph.node(*member).clone();
             node.set_runtime_artifact(Arc::new(()));
@@ -5986,6 +6000,55 @@ fn ordered_session_uses_compiled_host_offers_after_whole_provider_declines() {
         plan.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
         [0., 1., 0., 10.]
     );
+}
+
+#[test]
+fn ordered_graph_claims_only_restrict_the_selected_extracted_regions() {
+    let graph = build_chain(&["Neg", "Relu", "Abs"]);
+    for (compiled, graph_claim, mixed) in [
+        (true, "Relu", true),
+        (true, "Neg", false),
+        (false, "Relu", true),
+        (false, "Neg", false),
+    ] {
+        let mut legacy = AcceleratorEp::new(vec!["Neg"]);
+        legacy.graph_claims.push(graph_claim);
+        let mut host = AcceleratorEp::new(vec!["Relu"]);
+        host.host_model_paths = compiled.then(|| Arc::new(Mutex::new(Vec::new())));
+        host.return_host_artifact = compiled;
+        let host = Arc::new(host);
+        let order = crate::ExecutionProviderOrder::new(Arc::new(legacy)).then(host.clone());
+        let fallback = if compiled {
+            cpu_slot(2).provider
+        } else {
+            Arc::new(CpuExecutionProvider::new().unwrap())
+        };
+        let mut session = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights(),
+            order,
+            false,
+            true,
+            Some(fallback),
+            None,
+            &OnnxLoadLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            session.heterogeneous_placement_report().is_some(),
+            mixed,
+            "compiled={compiled}, graph_claim={graph_claim}"
+        );
+        assert_eq!(
+            host.compiled_host_claims.lock().unwrap().len(),
+            usize::from(compiled && mixed)
+        );
+        let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [1., 0., 3., 0.]
+        );
+    }
 }
 
 #[test]
