@@ -12,7 +12,7 @@ pub use fixed_prefix::lower_fixed_attention_prefix;
 pub use plan::{Binding, KvPlan};
 pub use recognize::{KvFeedback, recognize_kv};
 use recognize::{concat, full_attention};
-pub use rows::{BoundKvRows, KvRowRegion};
+pub use rows::{BoundKvRows, KvQueryRow, KvRowInputs, KvRowRegion};
 
 pub const DOMAIN: &str = "pkg.nxrt.state";
 pub const VERSION: u64 = 1;

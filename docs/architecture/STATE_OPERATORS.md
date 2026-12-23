@@ -393,7 +393,7 @@ a separate completion contract. Legacy plugin ABI support remains unchanged.
 Pass `None` for an experimental graph or a declared `KvFeedback` for the
 standard graph. A declined region leaves the tensor path available. The
 probe grants no access to a cache. It accepts only a closed single-layer
-append followed by one or more full reads of its successor. All context
+append followed by one or more reads of its successor. All context
 outputs precede the two state outputs. No extra computation may be skipped.
 
 ```text
@@ -413,7 +413,7 @@ let selection = StateProgram::select(region, &[&provider])?;
 // Inspect selection.declines before choosing a tensor fallback on a miss.
 if let Some(program) = selection.program {
     let step = PagedKvStep::new(program);
-    let staged = step.stage(&mut cache, parent, &feeds)?;
+    let staged = step.stage(&mut cache, parent, KvRowInputs::unmasked(&feeds))?;
     consume(staged.contexts())?;
     let successor = staged.commit();
     // Keep parent alive until its readers finish.
@@ -428,11 +428,39 @@ reads. It excludes COW, storage traffic and explicit export.
 
 At dispatch the caller supplies a compatible sequence, FP32 page store and
 named contiguous rows. Batch, step and query length must be one, with
-default scaling and unrestricted visibility. Under these conditions
-the CPU SDPA kernel at the final position sees exactly the full state.
+default scaling. A reader can see the full history or supply its own
+Boolean visibility mask. Providers that require unrestricted attention
+decline during probing when `region.mask_inputs() != 0`.
 The binding check runs before fork. A partial final page uses copy-on-write.
 Additional readers consume that same successor without appending twice.
 Only the explicit export via `materialize_sequence` gathers a full history.
+
+A mask belongs to a read. It never changes the stored history. For
+example, after two cached rows the next append gives three positions.
+Two readers can share the same query or mask port. Supply each named
+port once, in any order.
+
+```rust
+let inputs = KvRowInputs {
+    rows: &feeds,
+    masks: &[("recent", &[0, 1, 1]), ("prefix", &[1, 1, 0])],
+};
+let staged = step.stage(&mut cache, parent, inputs)?;
+```
+
+```text
+past [A, B] + append C ─── candidate [A, B, C]
+                               ├─ recent reads B, C
+                               └─ prefix reads A, B
+                          commit keeps A, B, C
+```
+
+Each slice is a contiguous Bool [1,1,1,P+1] with bytes 0 or 1 and at
+least one visible key. The mask applies to every head of that reader.
+The CPU scores and reduces only visible positions in logical order,
+reusing score scratch across heads. Hidden positions contribute no
+borrowed KV bytes. The store still requires a complete history because
+a subsequent reader or export may need any position.
 
 Queries and keys contract over width `Dk`, so the default scale is
 `1 / sqrt(Dk)`. Values determine the output width `Dv`. For example, two
@@ -468,11 +496,11 @@ let store = PagedKvStore::new(cache)?;
 let a = store.bind(first_program);
 let b = store.bind(second_program);
 let head = store.start()?;
-let prefix = a.stage(head.reserve(&head.version()?)?, &first_rows)?.publish()?;
+let prefix = a.stage(head.reserve(&head.version()?)?, KvRowInputs::unmasked(&first_rows))?.publish()?;
 drop(a);
 let branch = prefix.state.fork();
-let pending = b.stage(head.reserve(prefix.state.version())?, &next_rows)?;
-let other = b.stage(branch.reserve(&branch.version()?)?, &alternate_rows)?;
+let pending = b.stage(head.reserve(prefix.state.version())?, KvRowInputs::unmasked(&next_rows))?;
+let other = b.stage(branch.reserve(&branch.version()?)?, KvRowInputs::unmasked(&alternate_rows))?;
 drop(other); // discard only the alternate candidate
 let next = pending.publish()?;
 let rows = next.state.get().rows(); // no tensor export
@@ -517,8 +545,8 @@ B at epoch j          32         d                 33
 ```rust
 let av = a.version()?;
 let bv = b.version()?;
-let a_steps = [&fa[..], &fb[..], &fc[..]];
-let b_steps = [&fd[..]];
+let a_steps = [&fa[..], &fb[..], &fc[..]].map(KvRowInputs::unmasked);
+let b_steps = [KvRowInputs::unmasked(&fd)];
 let batch = session.bind_batch(&[
     PagedChunk { handle: &a, expected: &av, steps: &a_steps },
     PagedChunk { handle: &b, expected: &bv, steps: &b_steps },
@@ -539,7 +567,9 @@ invalid binding releases every reservation. The caller can obtain
 attempt-specific cancellation handles from `batch.cancellations()`.
 
 The CPU reference runs successive one-token calls under one exclusive
-cache loan. Every query sees exactly the prefix through its own append.
+cache loan. Token i in a chunk starting at prefix P binds any masks to
+P+i+1 positions, including its own append. Each query sees the visible
+subset of that prefix. Future tokens never participate.
 An execution failure retires that member's fork and returns a typed error
 alongside its base version. Peers have separate outcomes. To reject a
 whole proposal, drop its candidate. To accept a nonempty prefix, trim
