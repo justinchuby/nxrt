@@ -6559,12 +6559,13 @@ fn child_executor_cached_plan_rebinds_captures_without_stale_state() {
 use nxrt_ir::{WeightRef, static_shape};
 use std::path::PathBuf;
 
-/// A writable scratch dir under the workspace `target/` (never `/tmp`).
+/// Bazel gives each test a writable root and a read-only checkout.
+/// Keep Cargo fixtures in the workspace build directory.
 fn weightstream_tmp_dir() -> PathBuf {
-    let dir = PathBuf::from(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/weightstream_test"
-    ));
+    let dir = std::env::var_os("TEST_TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+        .join("weightstream_test");
     std::fs::create_dir_all(&dir).expect("create weight-streaming test dir");
     dir
 }
