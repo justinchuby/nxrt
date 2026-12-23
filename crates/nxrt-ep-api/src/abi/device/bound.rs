@@ -1,4 +1,6 @@
 use super::*;
+mod feedback;
+pub use feedback::FixedDeviceFeedback;
 use std::cell::RefCell;
 
 /// Caller-owned stream and allocator from one exact compiled Device runtime.
@@ -435,7 +437,11 @@ impl PluginDeviceStream {
         dispatches: &mut [PreparedDeviceDispatch],
     ) -> Result<FixedDeviceSequence> {
         let (calls, _reservation) = self.admit_dispatches(dispatches, SequenceAdmission::Fixed)?;
-        Ok(FixedDeviceSequence {
+        Ok(self.fixed_sequence(calls))
+    }
+
+    fn fixed_sequence(&self, calls: Vec<BoundCall>) -> FixedDeviceSequence {
+        FixedDeviceSequence {
             executable: None,
             stream: Self {
                 stream: self.stream.clone(),
@@ -443,7 +449,7 @@ impl PluginDeviceStream {
             },
             calls: Some(calls),
             completed: false,
-        })
+        }
     }
 
     fn run_dispatches_impl(
@@ -805,6 +811,16 @@ impl FixedDeviceSequence {
     /// Forwarded inputs cannot be refilled. A successful refill invalidates the
     /// previous outputs; an unproven transfer quarantines the sequence.
     pub fn refill_input(&mut self, call: usize, input: usize, bytes: &[u8]) -> Result<()> {
+        self.refill(call, input, bytes, &[])
+    }
+
+    fn refill(
+        &mut self,
+        call: usize,
+        input: usize,
+        bytes: &[u8],
+        idle_companions: &[BoundCall],
+    ) -> Result<()> {
         let calls = self.calls.as_ref().ok_or_else(|| {
             kernel_error("fixed Device sequence no longer owns its prepared calls; prepare a new sequence before refilling")
         })?;
@@ -830,7 +846,7 @@ impl FixedDeviceSequence {
             unreachable!("fixed sequence input owns resident backing")
         };
         let local_readers = calls
-            .iter()
+            .iter().chain(idle_companions)
             .flat_map(|call| call.context.device_inputs())
             .flatten()
             .filter(|value| {
@@ -1065,6 +1081,28 @@ pub(in crate::abi) fn prepare_dispatch<'a>(
         .zip(std::mem::take(outputs))
         .map(|(spec, output)| spec.value(HostOrtValueStorage::BoundDeviceOutput(Rc::new(output.0))))
         .collect::<Result<_>>()?;
+    Ok(PreparedDeviceDispatch {
+        call: Some(bind_call(
+            state, stream, inputs, outputs, live, workspace, forwarded,
+        )),
+    })
+}
+
+fn bind_call(
+    state: State,
+    stream: &PluginDeviceStream,
+    inputs: Vec<Option<HostOrtValue>>,
+    outputs: Vec<HostOrtValue>,
+    live: HashSet<*mut c_void>,
+    workspace: DispatchWorkspace<'_>,
+    forwarded: Vec<ForwardedInput>,
+) -> BoundCall {
+    let boundary = stream
+        .stream
+        .runtime
+        .device
+        .as_ref()
+        .expect("Device stream");
     let mut context = HostKernelContext::device(inputs, outputs);
     context.stream = Some(ComputeStream::Shared(stream.stream.clone()));
     context.device_scratch = Some(RefCell::new(DeviceScratch {
@@ -1085,13 +1123,11 @@ pub(in crate::abi) fn prepare_dispatch<'a>(
             }),
         },
     }));
-    Ok(PreparedDeviceDispatch {
-        call: Some(BoundCall {
-            state,
-            context,
-            forwarded,
-        }),
-    })
+    BoundCall {
+        state,
+        context,
+        forwarded,
+    }
 }
 
 impl PreparedDeviceDispatch {

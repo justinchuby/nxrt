@@ -20,19 +20,36 @@ size_t fixture_device_stream_creations(void) { return stream_creations; }
 
 #define CHECK(call) do { OrtStatus *s = (call); if (s) return s; } while (0)
 
+struct PairCall {
+    const float *x, *v;
+    float *first, *second;
+    struct ResidentStream *stream;
+};
+
+static bool pair_decline, pair_feed;
 struct ResidentStream {
     OrtSyncStreamImpl api;
     float *pending;
     float increment;
+    struct PairCall *recording;
+    bool recorded, fail_flush;
 };
 
 static void *stream_handle(OrtSyncStreamImpl *stream) { return stream; }
 static void stream_release(OrtSyncStreamImpl *stream) { free(stream); }
 static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
-    float *pending = ((struct ResidentStream *)stream)->pending;
+    struct ResidentStream *current = (struct ResidentStream *)stream;
+    if (current->recorded) {
+        current->recorded = false;
+        return NULL;
+    }
+    if (current->fail_flush)
+        return api->CreateStatus(ORT_FAIL, "fixture replay fence failed");
+    float *pending = current->pending;
     if (!pending)
         return api->CreateStatus(ORT_FAIL, "fixture did not submit resident output");
-    *pending += mode == 18 ? ((struct ResidentStream *)stream)->increment : 1;
+    *pending += mode == 18 ? current->increment : 1;
+    if (mode == 18) current->pending = NULL;
     return NULL;
 }
 static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 18; }
@@ -110,10 +127,22 @@ static OrtStatus *create_state(OrtNodeComputeInfo *info, OrtNodeComputeContext *
     return NULL;
 }
 
+// The recorded program retains exact input/output addresses. Only replay
+// submits a recorded pair. The second result is completed by Flush.
+static void submit_pair(const struct PairCall *call) {
+    // Preserve stream ordering for forwarded reads in an ordered submission.
+    if (call->stream->pending)
+        *call->stream->pending += call->stream->increment;
+    *call->first = *call->v + *call->x;
+    *call->second = *call->first;
+    call->stream->pending = call->second;
+    call->stream->increment = *call->x;
+}
+
 static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContext *context) {
     if (mode == 18) {
         // Two Add nodes. Finish the second output only at the stream fence.
-        if (copies != 2)
+        if (!pair_feed && copies != 2)
             return api->CreateStatus(ORT_FAIL, "expected only the two initial uploads");
         const OrtValue *input;
         const void *x, *v;
@@ -130,10 +159,11 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         CHECK(api->GetTensorMutableData(output, &first));
         CHECK(api->KernelContext_GetOutput(context, 1, shape, 1, &output));
         CHECK(api->GetTensorMutableData(output, &second));
-        *(float *)first = *(const float *)v + *(const float *)x;
-        *(float *)second = *(float *)first;
-        ((struct ResidentStream *)stream)->pending = second;
-        ((struct ResidentStream *)stream)->increment = *(const float *)x;
+        struct PairCall call = {x, v, first, second, stream};
+        if (call.stream->recording)
+            *call.stream->recording = call;
+        else
+            submit_pair(&call);
         return NULL;
     }
     if (mode == 17) {
@@ -702,6 +732,8 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
     if (name && !strcmp(name, "batch-check") &&
         (batch_compiles != 2 || batch_releases != 2 || live_batch_infos || invalid_batch_release))
         return api->CreateStatus(ORT_FAIL, "each staged Compile batch must be released separately after failure");
+    pair_feed = name && !strcmp(name, "feedback-feed");
+    pair_decline = name && !strcmp(name, "feedback-decline");
     mode = name && (!strcmp(name, "whole") || !strcmp(name, "domain-success") || !strcmp(name, "batch-check")) ? 1 :
            name && !strcmp(name, "partial") ? 2 :
            name && !strcmp(name, "initializer") ? 3 :
@@ -719,7 +751,7 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
            name && !strcmp(name, "batch-success") ? 15 :
            name && !strcmp(name, "missing-release") ? 16 :
            name && !strcmp(name, "host-add") ? 17 :
-           name && !strcmp(name, "feedback-pair") ? 18 : 0;
+           (pair_feed || pair_decline || (name && !strcmp(name, "feedback-pair"))) ? 18 : 0;
     if (mode == 14 || mode == 15) {
         batch_compiles = batch_releases = live_batch_infos = invalid_batch_release = 0;
         staged_infos[0] = staged_infos[1] = NULL;

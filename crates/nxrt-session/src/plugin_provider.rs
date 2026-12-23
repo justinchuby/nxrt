@@ -2552,6 +2552,11 @@ pub(crate) mod domain_tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn device_fixture(label: &str) -> (impl Drop, PathBuf) {
+        compile_device_fixture(label, "plugin_device_profile.c")
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn compile_device_fixture(label: &str, source: &str) -> (impl Drop, PathBuf) {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let dir = manifest
             .join("target")
@@ -2569,7 +2574,7 @@ pub(crate) mod domain_tests {
             std::process::Command::new("cc")
                 .args(["-shared", "-fPIC", "-I"])
                 .arg(manifest.join("../nxrt-ort-sys/third_party/onnxruntime/include"))
-                .arg(manifest.join("tests/fixtures/plugin_device_profile.c"))
+                .arg(manifest.join("tests/fixtures").join(source))
                 .arg("-o")
                 .arg(&library)
                 .status()
