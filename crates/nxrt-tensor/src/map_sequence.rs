@@ -130,7 +130,7 @@ impl MapValue {
 
 /// Sequence of maps with a shared key set. This stores typed keys and scalar
 /// values, not a byte tensor or a sequence of tensors.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct MapSequence {
     keys: Arc<MapKeys>,
     rows: usize,

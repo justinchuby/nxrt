@@ -631,7 +631,7 @@ impl Executor {
     /// Returns `None` (caller falls back to the copy path) unless every safety
     /// precondition holds: the value is an owned, host-resident, exactly-sized
     /// producer output that is not a view/sequence element, not pinned as a live
-    /// view source, not shared, and not listed as a graph output more than once.
+    /// view source and not shared. Only the first occurrence reaches this path.
     /// Moving the buffer out forfeits this value's cross-run allocation reuse, so
     /// its `buffer_shapes` entry is cleared to force a fresh allocation next run.
     pub(super) fn try_move_host_output(
@@ -669,10 +669,6 @@ impl Executor {
         if let Some(producer) = self.graph.try_value(vid).and_then(|value| value.producer())
             && self.if_last_predicate.contains_key(&producer)
         {
-            return Ok(None);
-        }
-        // A value listed as a graph output more than once would be taken twice.
-        if self.graph.outputs().iter().filter(|&&o| o == vid).count() != 1 {
             return Ok(None);
         }
         let value_name = || format!("value#{}", vid.0);

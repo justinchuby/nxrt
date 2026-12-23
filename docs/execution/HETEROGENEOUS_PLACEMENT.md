@@ -282,9 +282,13 @@ completes, the owner can release a source even if a copy still has readers.
 Graph outputs and their Host mirrors stay live through publication. The
 compiled output list records the owning region, a materialized Host mirror
 when available for a Device result, or a forwarded caller input or
-initializer. Repeated output positions refer to the first result and receive
-an independent tensor. Each unique Device output is read back at most once
-during publication, including fixed-pair replay.
+initializer. Whole and mixed plans index the first position of every output
+when the graph is finalized. Only that position consumes the producer.
+Later occurrences get independent writable tensor storage or share immutable
+payloads such as strings and map rows. A bound value leaves every occurrence
+empty. The result list keeps the original indices without rebuilding an
+output permutation per invocation. Each unique Device output is read back
+at most once during publication, including fixed-pair replay.
 
 Once all scoped bindings have ended, a completed, contiguous Host allocation
 can move directly to its output tensor. The allocation must be owned, agree
