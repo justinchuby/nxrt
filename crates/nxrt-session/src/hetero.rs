@@ -3556,8 +3556,8 @@ impl HeterogeneousExecutor {
                 }
             };
             // Retire only after the entire submission has completed.
-            for index in start..next {
-                for &key @ (value, owner) in &self.partitions[index].release_after {
+            for (index, part) in self.partitions.iter().enumerate().take(next).skip(start) {
+                for &key @ (value, owner) in &part.release_after {
                     let resident = residents.remove(&key).ok_or_else(|| {
                         SessionError::Internal(format!(
                             "region {index} completed without planned value #{} on EpId({})",
