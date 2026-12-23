@@ -168,6 +168,8 @@ impl<'a> ExternalTensorBinding<'a> {
 
 impl InferenceSession {
     /// Execute one eager forward and return transfer statistics in binding order.
+    /// Use [`crate::RegionInputs::ScopedHost`] to borrow eligible read-only
+    /// inputs alongside writable state on a synchronous Host plan.
     /// The temporary bindings cannot be extracted or retained by the caller.
     /// Mixed plans accept exclusive Host outputs and aliases confined to one
     /// synchronous region. Every bound output must be terminal across regions.
@@ -183,7 +185,7 @@ impl InferenceSession {
     /// original owner before returning. No write may remain outstanding.
     pub unsafe fn run_with_external_tensor_bindings(
         &mut self,
-        inputs: &[(&str, &Tensor)],
+        inputs: crate::RegionInputs<'_>,
         external: &mut [ExternalTensorBinding<'_>],
     ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
         let exec = match &mut self.exec {
@@ -245,7 +247,10 @@ mod tests {
         let alias = ExternalTensorBinding::alias_host("past", "present", &mut state);
         // SAFETY: this exclusive Host tensor stays live through the synchronous
         // CPU call, which reads past before updating the aliased present port.
-        let (outputs, _) = unsafe { session.run_with_external_tensor_bindings(&[], &mut [alias]) }?;
+        let (outputs, _) = unsafe {
+            session
+                .run_with_external_tensor_bindings(crate::RegionInputs::Tensors(&[]), &mut [alias])
+        }?;
         assert!(outputs[0].is_none());
         assert_eq!(outputs[1].as_ref().unwrap().to_vec_i64(), [-47, 9]);
         assert_eq!(state.to_vec_i64(), [3, 8]);
@@ -271,7 +276,12 @@ mod tests {
             let binding = ExternalTensorBinding::output_host("y", output);
             assert!(binding.is_output());
             // SAFETY: exclusive Host output of a synchronous CPU graph.
-            unsafe { session.run_with_external_tensor_bindings(&[("x", input)], &mut [binding]) }
+            unsafe {
+                session.run_with_external_tensor_bindings(
+                    crate::RegionInputs::Tensors(&[("x", input)]),
+                    &mut [binding],
+                )
+            }
         };
         let mut past = Tensor::from_f32(&[2], &[1., -2.])?;
         let mut next = Tensor::from_f32(&[2], &[99., 99.])?;

@@ -113,7 +113,7 @@ impl HeterogeneousExecutor {
     /// InferenceSession::run_with_external_tensor_bindings.
     pub(crate) unsafe fn run_external_host(
         &mut self,
-        inputs: &[(&str, &Tensor)],
+        inputs: RegionInputs<'_>,
         external: &mut [ExternalTensorBinding<'_>],
     ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
         self.require_host_schedule()?;
@@ -164,12 +164,11 @@ impl HeterogeneousExecutor {
             group.loans.push(loan);
             group.order.push(index);
         }
-        self.inputs
-            .bind_with_external(inputs, |id| past.contains(&id))?;
+        self.inputs.bind(inputs, |id| past.contains(&id))?;
 
         let mut outputs = DeviceBindingOutputs::with_capacity(self.outputs.len());
         self.execute_bound_plan(
-            RegionInputs::Tensors(inputs),
+            inputs,
             &mut DeviceLane::default(),
             Publication::Bound(&mut plan, &mut outputs),
         )?;

@@ -8,7 +8,7 @@ use nxrt_ep_api::{
 };
 use nxrt_ir::{DataType, Graph, ValueId};
 use nxrt_session::ExternalTensorBinding;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::{HostTensorRef, InferenceSession, RegionInputs, Tensor};
 use std::{collections::HashSet, sync::Arc};
 
 mod online;
@@ -568,23 +568,25 @@ impl FixedPipelineStage {
         let positions =
             alloc.from_i64(&[1, rows], &(past as i64..end as i64).collect::<Vec<_>>())?;
         let last = alloc.from_i64(&[1], &[rows as i64 - 1])?;
-        let mut feeds = Vec::new();
+        let (cache, history) = state.split_at_mut(self.names.len());
+        let mut feeds = Vec::with_capacity(3 + history.len());
         if self.uses_positions {
-            feeds.push(("position_ids", &positions));
+            feeds.push(("position_ids", positions.borrow_host()?));
         }
         if let Some(input) = input {
-            feeds.push(("input_ids", input));
+            feeds.push(("input_ids", input.borrow_host()?));
         }
         if let Some(name) = &self.indices {
-            feeds.push((name, &last));
+            feeds.push((name.as_str(), last.borrow_host()?));
         }
-        let (cache, history) = state.split_at_mut(self.names.len());
-        feeds.extend(
-            self.replacements
-                .iter()
-                .zip(history.iter())
-                .map(|((name, _), tensor)| (name.as_str(), tensor)),
-        );
+        for ((name, _), tensor) in self.replacements.iter().zip(history.iter()) {
+            feeds.push((
+                name.as_str(),
+                tensor
+                    .borrow_host()
+                    .with_context(|| format!("borrow fixed stage history '{name}'"))?,
+            ));
+        }
         let mut aliases: Vec<_> = self
             .names
             .iter()
@@ -613,7 +615,7 @@ impl FixedPipelineStage {
     fn run_bound<'a>(
         session: &mut InferenceSession,
         tail: bool,
-        feeds: &[(&str, &Tensor)],
+        feeds: &[(&str, HostTensorRef<'_>)],
         aliases: &mut Vec<ExternalTensorBinding<'a>>,
         residual: &'a mut FixedResidual,
     ) -> Result<nxrt_session::DeviceBindingOutputs> {
@@ -637,8 +639,9 @@ impl FixedPipelineStage {
         // SAFETY: the fixed ABI permits aliasing. Each loan is exclusive, allocated
         // by this synchronous Host session or its own shared plugin allocator.
         // On any failure discard the entire stream to avoid reusing partial writes.
-        let (outputs, stats) =
-            unsafe { session.run_with_external_tensor_bindings(feeds, aliases) }?;
+        let (outputs, stats) = unsafe {
+            session.run_with_external_tensor_bindings(RegionInputs::ScopedHost(feeds), aliases)
+        }?;
         ensure!(
             stats
                 .iter()
