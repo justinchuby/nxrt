@@ -12,8 +12,9 @@ use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     component::LinearWeights,
     models::waveform_transformer_encoder::{
-        AffineNorm, EncoderNormalization, FrameOutput, Ports, PositionConv, PositionConvLayer,
-        PositionEmbedding, StemConv, StemNorm, TransformerLayer, WaveformTransformerEncoder,
+        AffineNorm, EncoderNormalization, FrameOutput, GatedRelativePosition, Ports, PositionConv,
+        PositionConvLayer, PositionEmbedding, RelativeGate, StemConv, StemNorm, TransformerLayer,
+        WaveformTransformerEncoder,
     },
     nn::Activation,
 };
@@ -31,6 +32,9 @@ pub(crate) const HUBERT: crate::family_registry::FamilyRegistration =
 pub(crate) const DATA2VEC_AUDIO: crate::family_registry::FamilyRegistration =
     crate::family_registry::FamilyRegistration::new("data2vec-audio")
         .with_explicit_component("import_data2vec_audio_checkpoint");
+pub(crate) const WAVLM: crate::family_registry::FamilyRegistration =
+    crate::family_registry::FamilyRegistration::new("wavlm")
+        .with_explicit_component("import_wavlm_checkpoint");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaveformMask {
@@ -47,7 +51,7 @@ pub enum WaveformMask {
 /// `geometry.minimum_samples(batch)`. Mask mode selects the graph input schema.
 ///
 /// Output `last_hidden_state` is Float32 `[batch, frames, hidden_size]`.
-/// Wav2Vec2 and Data2Vec Audio also return normalized `extract_features` before projection.
+/// Wav2Vec2, Data2Vec Audio, and WavLM also return normalized `extract_features` before projection.
 /// Outputs have `geometry.frames(samples)` frames, including padded queries.
 pub struct ImportedWaveformFeatures {
     pub graph: Graph,
@@ -105,6 +109,16 @@ pub fn import_data2vec_audio_checkpoint(
     mask: WaveformMask,
 ) -> Result<ImportedWaveformFeatures> {
     import_features(directory, admission, options, mask, Family::Data2VecAudio)
+}
+
+/// Import the original local SafeTensors for an eval-mode `WavLMModel`.
+pub fn import_wavlm_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    mask: WaveformMask,
+) -> Result<ImportedWaveformFeatures> {
+    import_features(directory, admission, options, mask, Family::WavLm)
 }
 
 /// Import raw Float32 frame `logits` for adapter-free waveform CTC models.
@@ -263,6 +277,7 @@ enum Family {
     Wav2Vec2,
     Hubert,
     Data2VecAudio,
+    WavLm,
 }
 
 impl Family {
@@ -271,8 +286,9 @@ impl Family {
             "wav2vec2" => Ok(Self::Wav2Vec2),
             "hubert" => Ok(Self::Hubert),
             "data2vec-audio" => Ok(Self::Data2VecAudio),
+            "wavlm" => Ok(Self::WavLm),
             _ => anyhow::bail!(
-                "waveform model_type {model_type:?} is unsupported; supply Wav2Vec2, HuBERT, or Data2Vec Audio"
+                "waveform model_type {model_type:?} is unsupported; supply Wav2Vec2, HuBERT, Data2Vec Audio, or WavLM"
             ),
         }
     }
@@ -285,6 +301,8 @@ impl Family {
             (Self::Hubert, true) => "HubertForCTC",
             (Self::Data2VecAudio, false) => "Data2VecAudioModel",
             (Self::Data2VecAudio, true) => "Data2VecAudioForCTC",
+            (Self::WavLm, false) => "WavLMModel",
+            (Self::WavLm, true) => "WavLMForCTC",
         }
     }
 }
@@ -339,6 +357,8 @@ struct Config {
     conv_bias: Option<bool>,
     num_feat_extract_layers: Option<usize>,
     num_conv_pos_embeddings: Option<usize>,
+    num_buckets: Option<usize>,
+    max_bucket_distance: Option<usize>,
     conv_pos_kernel_size: Option<usize>,
     num_conv_pos_embedding_groups: Option<usize>,
     do_stable_layer_norm: Option<bool>,
@@ -388,6 +408,32 @@ struct Config {
     _mask_feature_length: Option<IgnoredAny>,
     #[serde(rename = "mask_feature_min_masks")]
     _mask_feature_min_masks: Option<IgnoredAny>,
+    #[serde(rename = "freeze_feat_extract_train")]
+    _freeze_feat_extract_train: Option<IgnoredAny>,
+    #[serde(rename = "mask_channel_length")]
+    _mask_channel_length: Option<IgnoredAny>,
+    #[serde(rename = "mask_channel_min_space")]
+    _mask_channel_min_space: Option<IgnoredAny>,
+    #[serde(rename = "mask_channel_other")]
+    _mask_channel_other: Option<IgnoredAny>,
+    #[serde(rename = "mask_channel_prob")]
+    _mask_channel_prob: Option<IgnoredAny>,
+    #[serde(rename = "mask_channel_selection")]
+    _mask_channel_selection: Option<IgnoredAny>,
+    #[serde(rename = "mask_time_min_space")]
+    _mask_time_min_space: Option<IgnoredAny>,
+    #[serde(rename = "mask_time_other")]
+    _mask_time_other: Option<IgnoredAny>,
+    #[serde(rename = "mask_time_selection")]
+    _mask_time_selection: Option<IgnoredAny>,
+    #[serde(rename = "no_mask_channel_overlap")]
+    _no_mask_channel_overlap: Option<IgnoredAny>,
+    #[serde(rename = "no_mask_time_overlap")]
+    _no_mask_time_overlap: Option<IgnoredAny>,
+    #[serde(rename = "num_ctc_classes")]
+    _legacy_num_ctc_classes: Option<IgnoredAny>,
+    #[serde(rename = "replace_prob")]
+    _replace_prob: Option<IgnoredAny>,
     #[serde(rename = "num_codevectors_per_group")]
     _num_codevectors_per_group: Option<IgnoredAny>,
     #[serde(rename = "num_codevector_groups")]
@@ -489,8 +535,14 @@ fn prepare(
             {
                 ("Data2VecAudioForAudioFrameClassification", Some(false))
             }
+            (Family::WavLm, [name]) if name == "WavLMForSequenceClassification" => {
+                ("WavLMForSequenceClassification", Some(true))
+            }
+            (Family::WavLm, [name]) if name == "WavLMForAudioFrameClassification" => {
+                ("WavLMForAudioFrameClassification", Some(false))
+            }
             _ => anyhow::bail!(
-                "waveform classification cannot use architectures={:?} for model_type={:?}; supply an original Wav2Vec2, HuBERT, or Data2Vec Audio sequence classifier, or a supported frame classifier",
+                "waveform classification cannot use architectures={:?} for model_type={:?}; supply an original Wav2Vec2, HuBERT, Data2Vec Audio, or WavLM sequence classifier, or a supported frame classifier",
                 c.architectures,
                 c.model_type
             ),
@@ -573,6 +625,25 @@ fn prepare(
     };
     let pos_groups = c.num_conv_pos_embedding_groups.unwrap_or(16);
     let positive_i64 = |n: usize| n > 0 && i64::try_from(n).is_ok();
+    let relative_geometry = if family == Family::WavLm {
+        let buckets = c.num_buckets.unwrap_or(320);
+        let distance = c.max_bucket_distance.unwrap_or(800);
+        ensure!(
+            (4..=16_384).contains(&buckets)
+                && buckets.is_multiple_of(2)
+                && positive_i64(distance)
+                && distance > buckets / 4,
+            "{class} num_buckets={buckets} must be even in 4..=16384 and max_bucket_distance={distance} must fit Int64 and exceed the exact span {}; restore the original relative position geometry",
+            buckets / 4
+        );
+        Some((buckets, distance))
+    } else {
+        ensure!(
+            c.num_buckets.is_none() && c.max_bucket_distance.is_none(),
+            "{class} does not use num_buckets or max_bucket_distance; remove the incompatible relative position settings"
+        );
+        None
+    };
     let ctc_labels = if ctc {
         let vocab = c.vocab_size.filter(|&n| positive_i64(n)).with_context(|| {
             format!(
@@ -645,6 +716,7 @@ fn prepare(
         (Family::Wav2Vec2, _) => "wav2vec2.",
         (Family::Hubert, _) => "hubert.",
         (Family::Data2VecAudio, _) => "data2vec_audio.",
+        (Family::WavLm, _) => "wavlm.",
     };
     let feature_layer_norm = c.feat_proj_layer_norm.unwrap_or(true);
     let pre_norm = c.do_stable_layer_norm.unwrap_or(false);
@@ -781,6 +853,34 @@ fn prepare(
                 output_norm: norm(&mut roles, &path("final_layer_norm"), hidden, epsilon)?,
             });
         }
+        let relative_position = relative_geometry
+            .map(|(buckets, max_distance)| -> Result<_> {
+                let table = roles.take(
+                    &format!("{prefix}encoder.layers.0.attention.rel_attn_embed.weight"),
+                    &[buckets, heads],
+                )?;
+                let gates = (0..layer_count)
+                    .map(|i| {
+                        let stem = format!("{prefix}encoder.layers.{i}.attention.gru_rel_pos");
+                        Ok(RelativeGate {
+                            projection: roles.linear(
+                                &format!("{stem}_linear"),
+                                8,
+                                hidden / heads,
+                                true,
+                            )?,
+                            scale: roles.take(&format!("{stem}_const"), &[1, heads, 1, 1])?,
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(GatedRelativePosition {
+                    table,
+                    buckets,
+                    max_distance,
+                    gates,
+                })
+            })
+            .transpose()?;
         // The base source creates this parameter when either probability is
         // positive. Eval without explicitly supplied mask_time_indices never reads it.
         if mask_time > 0. || mask_feature > 0. {
@@ -826,6 +926,7 @@ fn prepare(
                 feature_norm,
                 feature_projection,
                 position,
+                relative_position,
                 normalization,
                 heads,
                 layers,
