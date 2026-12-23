@@ -1,0 +1,47 @@
+# Returning 100 tool results to a 32K conversation
+
+The [Native CPU test](../../../crates/nxrt-engine/src/engine/runtime/tests/native_delta.rs)
+executes a named decoder with three input strategies. Each starts with
+32,768 alternating token IDs and one greedy sample. A deterministic mock
+tool returns the turn number as eight binary token IDs, least significant
+bit first. Each response adds one sample. No compaction occurs. The last
+logical position is 33,669 and the materialized position is 33,668.
+
+The table totals the 100 returns after the shared setup. Input bytes count
+the supplied u32 payload at the Rust API. Evaluated and reused rows come
+from Native generation counters, checked on each turn.
+
+|Strategy|Input bytes|Evaluated rows|Reused rows|
+|---|---:|---:|---:|
+|Reset and run the full prompt|13,289,000|3,322,250|0|
+|Full prompt with prefix reuse|13,289,000|900|3,321,350|
+|Versioned token delta|3,200|900|3,321,350|
+
+Both reuse paths evaluate nine rows per turn. The previously selected
+token is already in the conversation but has yet to enter KV. The caller
+sends only the eight new IDs on the delta path. Supplying the full prompt
+with reuse saves the same amount of decoder work.
+
+The decoder uses the tiny Native fixture with a 33,792-token ceiling and
+content-dependent ONNX Concat updates. Its logits are constant, so output
+equality alone would miss a bad cache. Each arm checks the complete key and
+value tensors against the independently constructed history on every turn,
+as well as sample, logical history, cursor and reuse. Separate tests cover
+same-length replacement, stale work after restore, reset, rewind, close,
+engine identity, aborted publication and a peer's intervening commit.
+
+The figures exclude request descriptors, rendering, tokenization and
+validation exports. The engine still constructs contiguous input and
+committed history and the fixture writes dense present tensors. The input
+column measures neither internal copies nor total Host traffic. This trace
+does not estimate interactive latency or model quality.
+
+```sh
+bazelisk test //:nxrt-engine-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=engine::runtime::tests::native_delta --test_arg=--nocapture
+```
+
+Use the [Native session API](../../NATIVE_SESSION_STATE.md#returning-to-a-session-after-other-work)
+only after proving the token boundary. A changed template or an ambiguous
+token merge requires reconciliation against the complete prompt.

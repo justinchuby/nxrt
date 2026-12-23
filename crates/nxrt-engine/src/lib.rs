@@ -103,8 +103,8 @@ mod tool_catalog;
 pub mod transcription;
 
 pub use engine::{
-    NativeSessionCheckpoint, NativeSessionSnapshot, NativeSlotState, NativeStateFileReadError,
-    NativeStateFileSummary,
+    NativeDeltaConflict, NativeSessionCheckpoint, NativeSessionSnapshot, NativeSessionVersion,
+    NativeSlotState, NativeStateFileReadError, NativeStateFileSummary,
 };
 pub use native_decode::NativeStateFileLimits;
 
