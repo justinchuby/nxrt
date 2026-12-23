@@ -294,7 +294,7 @@ do not retain classification or pooler parameters for feature extraction.
 `ModernBertModel`, `ModernBertForMaskedLM`, `MPNetModel`, and `MPNetForMaskedLM` checkpoints,
 without their pooler or language model head. Their opset-29 graphs take
 batch-one Int64 `input_ids` and `attention_mask` (nonzero marks a visible key).
-ALBERT, BERT, ELECTRA, and RoBERTa-family graphs additionally take `token_type_ids`;
+ALBERT, BERT, RemBERT, ELECTRA, and RoBERTa-family graphs additionally take `token_type_ids`;
 DistilBERT, ModernBERT, and MPNet have no segment input. RoBERTa, XLM-R, CamemBERT, and MPNet
 count non-padding tokens from `pad_token_id + 1` independently of the mask.
 All profiles return Float32 `hidden_states`. As with the decoder importer, an
@@ -309,6 +309,11 @@ ALBERT sums and normalizes its original narrow word, position and segment
 embeddings before the learned hidden-width projection. Its encoder reuses
 each original layer group's parameters across the declared logical depths.
 Masking and segment IDs retain the same contract as BERT.
+
+RemBERT supports `RemBertModel`, `RemBertForMaskedLM` and sequence and token
+classification. It projects normalized input embeddings into the encoder
+width and keeps the separate masked-language output embedding width. The
+vocabulary matrix is untied and retains its original storage.
 
 ELECTRA supports `ElectraModel`, `ElectraForMaskedLM`, `ElectraForPreTraining`,
 and its sequence and token classifiers. Its encoder normalizes the original
@@ -342,7 +347,7 @@ projection, and validates the checkpoint's label count and index mappings.
 ALBERT uses its original pooler followed by tanh.
 
 `import_token_classification_checkpoint` selects `ForTokenClassification`
-checkpoints for ALBERT, BERT, DistilBERT, ELECTRA, RoBERTa (including PreLayerNorm),
+checkpoints for ALBERT, BERT, DistilBERT, ELECTRA, RemBERT, RoBERTa (including PreLayerNorm),
 XLM-R, XLM-R XL, and CamemBERT.
 It applies the original classifier
 directly to each encoder row and returns raw Float32 `[1, sequence, num_labels]`

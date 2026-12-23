@@ -23,6 +23,8 @@ mod modernbert;
 mod mpnet;
 #[path = "support/poolformer_native.rs"]
 mod poolformer;
+#[path = "support/rembert_native.rs"]
+mod rembert;
 #[path = "support/resnet_native.rs"]
 mod resnet;
 #[path = "support/sequence_classification_native.rs"]
