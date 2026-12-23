@@ -42,7 +42,8 @@ extern "C" {
 #define NXRT_EP_EXT_CAP_INDEPENDENT_COMPUTE_INFOS_V1 (1ULL << 14)
 #define NXRT_EP_EXT_CAP_PROBE_DEVICE_MEMORY_V1 (1ULL << 15)
 #define NXRT_EP_EXT_CAP_ORDERED_DEVICE_COMPUTE_V1 (1ULL << 16)
-#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 17) - 1ULL)
+#define NXRT_EP_EXT_CAP_BOUND_DEVICE_GRAPH_V1 (1ULL << 17)
+#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 18) - 1ULL)
 
 struct OrtApiBase;
 struct OrtEpFactory;
@@ -137,6 +138,25 @@ typedef struct NxrtDeviceMemoryInfo {
   uint64_t free_bytes;
   uint64_t total_bytes;
 } NxrtDeviceMemoryInfo;
+
+typedef uint8_t (*NxrtRecordBoundDeviceCallsV1)(void *context);
+
+typedef struct NxrtBoundDeviceGraphApiV1 {
+  uint32_t struct_size;
+  uint32_t version;
+  /* Verify the exact stream and all live compiled infos, then invoke the
+   * borrowed callback once without fencing. Null status and handle decline
+   * without invoking it. Release consumes a successful returned handle. */
+  struct OrtStatus *(*record)(struct OrtEpFactory *factory,
+                              uintptr_t native_stream,
+                              const struct OrtNodeComputeInfo *const *infos,
+                              size_t count,
+                              void *context,
+                              NxrtRecordBoundDeviceCallsV1 record_calls,
+                              void **executable_out);
+  struct OrtStatus *(*replay)(const void *executable);
+  void (*release)(void *executable);
+} NxrtBoundDeviceGraphApiV1;
 
 typedef struct NxrtEpExtensionsV1 {
   uint32_t struct_size;
@@ -237,6 +257,8 @@ typedef struct NxrtEpExtensionsV1 {
    * Any other value declines. */
   uint8_t (*ordered_device_compute)(const struct OrtNodeComputeInfo *info,
                                    uintptr_t native_stream);
+  uint32_t reserved_bound_device_graph;
+  int32_t (*query_bound_device_graph_api)(struct NxrtBoundDeviceGraphApiV1 *out);
 } NxrtEpExtensionsV1;
 
 /* Populate *out and return 0 on success, or non-zero with a NUL-terminated

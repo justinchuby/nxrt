@@ -2181,11 +2181,25 @@ fn governed_cuda_certifies_only_the_exact_ordered_compute() -> Result<(), Box<dy
     ];
     let mut fixed = stream.prepare_fixed_sequence(&mut calls)?;
     assert!(fixed.readback(0, 0).is_err());
+    assert!(
+        fixed.capture().is_err(),
+        "capture requires a successful warm run"
+    );
     assert!(fixed.refill_input(0, 0, &[0; 8]).is_err());
     drop(input);
     let sigmoid = |x: f32| 1. / (1. + (-x).exp());
-    for (run, values) in [values, [2., -2.]].into_iter().enumerate() {
-        if run != 0 {
+    for (run, values) in [values, [2., -2.], [0., 4.]].into_iter().enumerate() {
+        if run == 1 {
+            assert!(
+                fixed.capture()?,
+                "warmed CUDA Sigmoid should record an actual graph"
+            );
+            assert!(
+                fixed.readback(0, 0).is_err(),
+                "recording must not publish replay outputs"
+            );
+        }
+        if run > 0 {
             fixed.refill_input(0, 0, &values.map(f32::to_ne_bytes).concat())?;
             assert!(fixed.readback(0, 0).is_err());
         }
