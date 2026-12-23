@@ -412,6 +412,13 @@ session teardown. The scope grants no permission to borrow scratch or
 reinterpret a Host allocation as Device memory. The per-call staged
 adapter continues to reject caller-supplied resources.
 
+Selected Host regions use the same resource API. Native binds the prepared
+resources to the unique compiled kernel before retaining its partition.
+Reusing that partition requires the identical bound resources at graph
+preparation and Compute. This keeps the scopes alive through state release.
+Ordinary unbound Host kernels still validate the domain of each invocation.
+The ORT callback signatures and resource table layout are unchanged.
+
 The built-in governed CUDA selector permits split discovery by default and
 uses the existing Device memory envelope as the maximum scratch allowance for
 one region. A plugin that does not advertise the guarantee remains strict. The

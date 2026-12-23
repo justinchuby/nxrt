@@ -861,7 +861,7 @@ impl<'a> HostKernelContext<'a> {
     }
 
     pub(super) fn bind_device_caller(&mut self, kernel: &Arc<super::runtime::PluginKernelShared>) {
-        if kernel.device_resources.is_some() {
+        if kernel.bound_resources.is_some() {
             self.caller = ComputeCaller::Device(kernel.clone());
         }
     }
@@ -870,7 +870,7 @@ impl<'a> HostKernelContext<'a> {
         match &self.caller {
             ComputeCaller::Unbound => None,
             ComputeCaller::Host(_, resources) => *resources,
-            ComputeCaller::Device(kernel) => kernel.device_resources.as_deref(),
+            ComputeCaller::Device(kernel) => kernel.bound_resources.as_deref(),
         }
     }
 

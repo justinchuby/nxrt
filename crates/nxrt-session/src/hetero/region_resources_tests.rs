@@ -1,4 +1,4 @@
-//! A real plugin callback reads the prepared Host scope from Device Compute.
+//! A real plugin callback reads the prepared Host scope from Host and Device Compute.
 use super::*;
 use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition};
 use nxrt_ep_api::resources::{
@@ -275,5 +275,113 @@ fn device_resources_reach_both_sides_of_a_split() {
         assert_eq!(stats()[3], 0);
     }
     drop(resources);
+    assert_eq!(books.used(Tier::Host), 0);
+}
+
+#[test]
+fn host_resources_survive_compiled_cpu_split_and_reject_rebinding() {
+    use crate::plugin_interop::{NativePluginSpec, PluginPlacement};
+    let (_dir, path) = crate::plugin_provider::domain_tests::device_fixture("scoped-host-offer");
+    // SAFETY: both callbacks read counters from this pinned fixture.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let seen =
+        unsafe { image.get::<unsafe extern "C" fn() -> u64>(b"fixture_scope_identity\0") }.unwrap();
+    let counts =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let manager = ProcessMemoryManager::new().unwrap();
+    let (cpu, books) = host(&manager);
+    let domain = cpu.resource_domain().unwrap().clone();
+    let plugin = Arc::new(
+        crate::PluginExecutionProvider::new(
+            NativePluginSpec::host(
+                path,
+                Some("host-scoped-add".into()),
+                "fixture",
+                "cpu",
+                Default::default(),
+                PluginPlacement::AllowCpuFallback,
+            )
+            .unwrap(),
+            cpu.clone(),
+        )
+        .unwrap(),
+    );
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, bias, sum, y] = ["x", "bias", "sum", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+    graph.set_inputs(vec![x, bias]);
+    graph.set_outputs(vec![y]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(bias)],
+        vec![sum],
+    ));
+    graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(sum)], vec![y]));
+    let store = weights();
+    let build = |graph, resources| {
+        crate::session_build::build_ordered_with_mode(
+            graph,
+            store.clone(),
+            crate::ExecutionProviderOrder::new(plugin.clone()),
+            false,
+            true,
+            Some(cpu.clone()),
+            resources,
+            &Default::default(),
+        )
+    };
+    let foreign = Arc::new(ExecutionResources::new(ResourceDomain::new(&manager), vec![]).unwrap());
+    let err = build(graph.clone(), Some(foreign))
+        .err()
+        .expect("foreign resources must fail");
+    assert!(err.to_string().contains("different model domains"), "{err}");
+    let mut calls = [0; 3];
+    unsafe { counts(calls.as_mut_ptr()) };
+    assert_eq!(calls, [0; 3]);
+    let (resources, identity) = envelope(&domain);
+    let mut plan = build(graph, Some(resources.clone())).unwrap();
+    let crate::session_plan::SessionPlan::Mixed { execution, .. } = &plan else {
+        panic!("prepared plugin and CPU regions must share the source plan");
+    };
+    assert_eq!(execution.compiled_host_partition_count(), 2);
+    assert!(execution.plan.transfers.is_empty());
+    let mut regions = plan.native_regions();
+    let compiled = regions.next().unwrap();
+    let program = compiled.graph().clone();
+    for region in std::iter::once(compiled).chain(regions) {
+        assert!(Arc::ptr_eq(
+            region.execution_resources().unwrap(),
+            &resources
+        ));
+    }
+    for replacement in [None, Some(envelope(&domain).0)] {
+        let err = build(program.clone(), replacement)
+            .err()
+            .expect("a retained artifact cannot change resources");
+        assert!(
+            err.to_string()
+                .contains("original prepared resource envelope"),
+            "{err}"
+        );
+    }
+    drop(program);
+    let bias = Tensor::from_f32(&[2], &[3., 2.]).unwrap();
+    for (input, expected) in [([-5., 4.], [0., 6.]), ([5., -4.], [8., 0.])] {
+        let x = Tensor::from_f32(&[2], &input).unwrap();
+        assert_eq!(
+            plan.run(&[("x", &x), ("bias", &bias)]).unwrap()[0].to_vec_f32(),
+            expected
+        );
+        assert_eq!(unsafe { seen() }, identity);
+    }
+    unsafe { counts(calls.as_mut_ptr()) };
+    assert_eq!(calls[2], 1);
+    drop(plan);
+    drop(resources);
+    drop(plugin);
+    drop(cpu);
+    drop(domain);
     assert_eq!(books.used(Tier::Host), 0);
 }

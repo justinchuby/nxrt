@@ -41,6 +41,13 @@ only counts aligned sources. These counters cover managed wraps. They exclude
 subsequent GPU transfers and registered imports. For the latter, inspect
 `ep.input_wrap` events. Both compiled and eager execution try to import an
 explicitly registered backing on first use, and recheck the owner on reuse.
+For example, the mixed CPU Cast → MLX Mul and Neg test uses a page-sized
+CPU output. With explicit arenas the first invocation has no registered
+owner for that output. The scoped allocator copies the temporary input.
+After warmup, the next two calls create and reuse a registered import.
+A shared Host boundary or a compiled cache hit alone cannot establish
+that MLX borrowed the original storage.
+
 An `mlx.eval` span measures host wall time including GPU completion.
 
 ## Implementation
