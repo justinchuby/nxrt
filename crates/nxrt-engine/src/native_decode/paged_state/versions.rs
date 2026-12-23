@@ -3,11 +3,13 @@
 //! the same version, and only a staged append creates another page sequence.
 mod batch;
 mod layers;
+mod replica;
 pub use batch::{BoundPagedBatch, PagedChunk, PagedChunkOutcome, PendingPagedChunk};
 pub use layers::{
     PagedBundle, PagedLayerStep, PagedLayers, PendingPagedLayers, RecoveredPrefix,
     SparsePagedLayers,
 };
+pub use replica::{PagedReplica, ReplicaInput, ReplicaLayout, ReplicaView, ReplicaWrites};
 
 use super::PagedKvStep;
 use anyhow::{Result, ensure};

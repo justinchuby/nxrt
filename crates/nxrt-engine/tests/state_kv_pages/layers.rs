@@ -38,7 +38,7 @@ fn stack(pool: &PagedKvStore, encoding: StateEncoding) -> anyhow::Result<PagedLa
     stack_with_capacity(pool, encoding, 16)
 }
 
-fn stack_with_capacity(
+pub(super) fn stack_with_capacity(
     pool: &PagedKvStore,
     encoding: StateEncoding,
     capacity: usize,
@@ -96,7 +96,11 @@ fn recurrent(
     )?)
 }
 
-fn read(step: &mut PagedLayerStep<'_>, layer: usize, value: &[f32]) -> anyhow::Result<Vec<f32>> {
+pub(super) fn read(
+    step: &mut PagedLayerStep<'_>,
+    layer: usize,
+    value: &[f32],
+) -> anyhow::Result<Vec<f32>> {
     let contexts = step.run(
         layer,
         KvRowInputs::unmasked(&[

@@ -523,6 +523,57 @@ when the cache returns. The last pin may outlive every executor and still
 export its exact K and V with `history.export()`. This materializes the full
 sequence. The governor grant follows the pool until its final owner drops.
 
+### Read a committed batch on a shared-memory device
+
+A page number is local to an allocation. After release that number may
+name completely different bytes. A shorter fork can also share a page
+but expose fewer rows. `PagedReplica` caches a projection of committed
+FP32 histories for synchronous tensor readers, with a fixed physical shape.
+
+```text
+     A = [prefix, tail A]     B = [prefix, tail B]
+                   │            │
+                source page authority
+                         │ validate visible spans
+                         ▼
+    replica slots     0 = prefix    1 = tail A    2 = tail B
+    table for A,B     [0,1] [0,2]   →   B,A     [0,2] [0,1]
+                         │
+                         ▼
+      borrowed K/V slabs and INT32 tensors → synchronous reader
+```
+
+```rust
+let layout = ReplicaLayout {
+    blocks: 3, batch: 2, blocks_per_sequence: 2, queries: 2,
+};
+let mut replica = store.shared_replica(layout, &host, &allocator, &scope)?;
+let view = replica.bind(&[
+    a.get().replica_input(NonZeroUsize::MIN),
+    b.get().replica_input(NonZeroUsize::MIN),
+])?;
+let [keys, values] = &view.layers[0];
+consume(keys, values, view.block_table, view.slot_mapping, view.past_seqlens,
+        view.cumulative_sequence_length)?;
+```
+
+Each layer has separate token-major tensors shaped
+`[blocks, page_size, kv_heads, width]`. The query count selects the last
+committed rows to read. Respect each sequence's length, including when
+another member sees a longer span of the same block. The table contains
+replica-local indices. Never write to the slots or interpret table padding
+as a live block. The source page size must be a power of two of at least 16.
+
+The store checks identity, allocation generation and visible row count
+before skipping a copy. It clears vacated slots and unused tails. Updating
+the replica never publishes model state. The view borrows the replica
+exclusively until its last use. The source may retire after binding because
+the projection owns its backing. No raw buffer may escape for asynchronous
+use. Choose `host_replica` explicitly for ordinary Host tensors. Shared
+allocation requires a plugin certifying Host access and FP32 and INT32
+support. See the [Metal control](../validation/state-kv/README.md#paged-replica-on-metal)
+for the difference between binding writes and backend packing.
+
 ### Independent paged chunks
 
 The scheduler may reorder requests and choose different proposal counts.

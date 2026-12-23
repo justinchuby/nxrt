@@ -438,3 +438,6 @@ fn a_shared_query_obeys_each_output_mask_even_after_reordering() -> anyhow::Resu
 
 #[path = "state_kv_pages/layers.rs"]
 mod layers;
+
+#[path = "state_kv_pages/replica.rs"]
+mod replica;
