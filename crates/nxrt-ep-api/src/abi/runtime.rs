@@ -182,7 +182,12 @@ impl PluginRuntime {
             let info = registration.resolve(explicit).ok_or_else(|| runtime.load_error(
                 &format!("default memory {explicit:?} does not match a registered device allocator (including alignment); use a plugin that registers its device default with EpDevice_AddAllocatorInfo"),
             ))?;
-            runtime.device = Some(super::device::DeviceBoundary::new(info));
+            // Stream support is a factory capability. Resolve it once while
+            // registration owns the factory, before publishing the runtime.
+            // SAFETY: the factory and its callback are pinned by this runtime.
+            let stream_aware = unsafe { (*runtime.factory).IsStreamAware }
+                .is_some_and(|query| unsafe { query(runtime.factory) });
+            runtime.device = Some(super::device::DeviceBoundary::new(info, stream_aware));
         } else {
             runtime.require_host_memory_boundary()?;
         }
@@ -1109,6 +1114,16 @@ impl PluginCompiledKernel {
             ));
         }
         Ok(())
+    }
+
+    /// Whether the factory advertises explicit streams for Device submissions.
+    /// Opening a stream can still fail and must never silently change the plan.
+    pub fn supports_device_stream(&self) -> bool {
+        self.shared
+            .runtime
+            .device
+            .as_ref()
+            .is_some_and(|boundary| boundary.stream_aware)
     }
 
     /// Fix the output disposition of a reusable, stateless Device invocation.

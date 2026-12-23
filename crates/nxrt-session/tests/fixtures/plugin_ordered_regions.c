@@ -53,8 +53,15 @@ static OrtStatus *governed(const void *memory, const char *name,
     require_scope = name && !strcmp(name, "scoped");
     allow_record = require_scope || (name && !strcmp(name, "record"));
     fail_deferred_compile = name && !strcmp(name, "fail-compile");
-    return nxrt_ep_create_governed_factory_v1(
-        memory, dynamic_scratch || allow_record || fail_deferred_compile ? "ordered" : name, base, out);
+    synchronous_deferred = name && (!strcmp(name, "synchronous") || !strcmp(name, "synchronous-failure"));
+    CHECK(nxrt_ep_create_governed_factory_v1(
+        memory, dynamic_scratch || allow_record || fail_deferred_compile || synchronous_deferred
+            ? "ordered" : name, base, out));
+    if (synchronous_deferred) {
+        (*out)->IsStreamAware = NULL;
+        if (!strcmp(name, "synchronous-failure")) fail_copy_at = 3;
+    }
+    return NULL;
 }
 
 static size_t probes;

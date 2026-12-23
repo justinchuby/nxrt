@@ -347,15 +347,17 @@ impl RegisteredDevice {
 }
 
 pub(super) struct DeviceBoundary {
+    pub(super) stream_aware: bool,
     pub(super) info: *const ort::OrtMemoryInfo,
     pub(super) transaction: Mutex<DeviceTransaction>,
     allocations: Mutex<HashSet<usize>>,
 }
 
 impl DeviceBoundary {
-    pub(super) fn new(info: *const ort::OrtMemoryInfo) -> Self {
+    pub(super) fn new(info: *const ort::OrtMemoryInfo, stream_aware: bool) -> Self {
         Self {
             info,
+            stream_aware,
             transaction: Mutex::new(DeviceTransaction::Idle),
             allocations: Mutex::new(HashSet::new()),
         }
@@ -442,14 +444,10 @@ impl InvocationStream {
     }
 
     fn create(runtime: &Arc<PluginRuntime>, boundary: &DeviceBoundary) -> Result<Option<Self>> {
-        let factory = unsafe { &*runtime.factory };
-        if !factory
-            .IsStreamAware
-            .is_some_and(|is_aware| unsafe { is_aware(runtime.factory) })
-        {
+        if !boundary.stream_aware {
             return Ok(None);
         }
-
+        let factory = unsafe { &*runtime.factory };
         let mut raw = ptr::null_mut();
         let ep = unsafe { &*runtime.ep };
         let status = if ep.ort_version_supported >= 23
@@ -1689,15 +1687,23 @@ fn submit(
     }
     let stream = InvocationStream::create(runtime, boundary)?;
     if stream.is_none() {
-        // Single Host readback with staged inputs has the same synchronous
-        // lifetime as the TensorView entry point. No Device value may escape.
-        let host_only = matches!(&completion, SubmissionCompletion::Selective(slots) if slots.len() == 1)
-            && inputs
+        // All transfers must complete synchronously. No Device allocation
+        // can enter or escape this invocation through a caller's binding.
+        let all_host = match &completion {
+            SubmissionCompletion::Readback(_) => true,
+            SubmissionCompletion::Selective(slots) => slots
                 .iter()
-                .all(|input| matches!(input, SubmissionInput::Staged(_) | SubmissionInput::Empty));
-        if contract.output_count() > 1 || !(legacy_readback || host_only) {
+                .map(|(slot, _)| *slot)
+                .eq(0..contract.output_count()),
+            SubmissionCompletion::Resident => false,
+        };
+        if !all_host
+            || inputs
+                .iter()
+                .any(|input| !matches!(input, SubmissionInput::Staged(_) | SubmissionInput::Empty))
+        {
             return Err(kernel_error(
-                "resident or multiple-output execution requires a stream-aware plugin with Flush",
+                "resident or external Device bindings require a stream-aware plugin with Flush; supply Host inputs and request every output on Host",
             ));
         }
     }
@@ -3171,7 +3177,7 @@ mod tests {
                 device: None,
             }
         }
-        let boundary = || Some(DeviceBoundary::new(memory));
+        let boundary = || Some(DeviceBoundary::new(memory, true));
         let owner = Arc::new(runtime(&mut factory, &mut ep, boundary()));
         let kernel = super::super::PluginCompiledKernel {
             shared: shared(owner.clone(), 0),
@@ -5649,7 +5655,7 @@ mod tests {
                 release_factory: None,
                 compute_infos: vec![],
                 registered_device: None,
-                device: Some(DeviceBoundary::new(info)),
+                device: Some(DeviceBoundary::new(info, false)),
             })
         };
         let owner = runtime();
