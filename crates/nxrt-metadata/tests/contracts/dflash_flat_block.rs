@@ -231,7 +231,7 @@ pipeline:
             sequence_axis: 1
             layout: bsh
             update: {{ kind: append }}
-            capabilities: {{ rollback_positions: 8, snapshot: true, fork: true, cascade: [draft_cache] }}
+            recovery: {{branch_access: allowed, coordinate_with: [draft_cache]}}
             ports:
               arbitrary_target_name:
                 target_cache: {{ input: past_target, output: present_target }}
@@ -240,7 +240,7 @@ pipeline:
             sequence_axis: 1
             layout: bsh
             update: {{ kind: append }}
-            capabilities: {{ rollback_positions: 8, snapshot: true, fork: true, cascade: [target_cache] }}
+            recovery: {{branch_access: allowed, coordinate_with: [target_cache]}}
             ports:
               arbitrary_drafter_name:
                 draft_cache: {{ input: past_draft, output: present_draft }}

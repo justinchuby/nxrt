@@ -23,6 +23,30 @@ fn request(tokens: impl AsRef<[TokenId]>, count: usize) -> GenerateRequest {
 }
 
 #[test]
+fn native_fork_requires_permission_and_complete_dependency_coverage() -> anyhow::Result<()> {
+    let mut engine = engine("tiny-native-engine")?;
+    let source = engine.create_session()?;
+    let mut io = engine.metadata.decoder_io().unwrap().clone();
+    let original = io.clone();
+    let position = SessionPosition::new(0);
+    io.state_groups[0].recovery.branch_access = nxrt_metadata::BranchAccess::Denied;
+    engine.metadata.set_derived_decoder_io(io);
+    let error = engine.prepare_session_fork(source, position).unwrap_err();
+    assert!(error.to_string().contains("branch_access"), "{error}");
+    let mut io = original.clone();
+    io.state_groups[0]
+        .recovery
+        .coordinate_with
+        .insert("other".into());
+    engine.metadata.set_derived_decoder_io(io);
+    let error = engine.prepare_session_fork(source, position).unwrap_err();
+    assert!(error.to_string().contains("other"), "{error}");
+    engine.metadata.set_derived_decoder_io(original);
+    engine.prepare_session_fork(source, position)?;
+    Ok(())
+}
+
+#[test]
 fn native_core_fork_copies_actual_rng_kv_and_pending_cursor() -> anyhow::Result<()> {
     let mut hidden_verified = false;
     for fixture in [

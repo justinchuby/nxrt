@@ -1050,7 +1050,7 @@ pub(crate) fn write_resident_fixture(
                 StateUpdate::Replace
             }),
             reuse: Default::default(),
-            capabilities: Default::default(),
+            recovery: Default::default(),
             quantization: None,
             ports: vec![DecoderStatePort {
                 contract: contract.clone(),

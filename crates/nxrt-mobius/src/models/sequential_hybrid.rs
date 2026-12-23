@@ -2365,7 +2365,7 @@ impl SequentialHybrid {
             .map(|g| g.name.clone())
             .collect::<BTreeSet<_>>();
         for g in &mut groups {
-            g.capabilities.cascade = names
+            g.recovery.coordinate_with = names
                 .iter()
                 .filter(|n| n.as_str() != g.name.as_str())
                 .cloned()

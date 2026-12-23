@@ -6,7 +6,7 @@ use nxrt_metadata::LoopStatePair;
 use nxrt_metadata::{
     CompressedRecordContract, CompressedRecordFormat, CompressionRatio, CompressionRecurrence,
     DecoderAbi, DecoderStateGroup, DecoderStatePort, KvOwnership, SequenceInputKind, StateAliasing,
-    StateGroupCapabilities, StateKind, StatePortRole, StateUpdate,
+    StateKind, StatePortRole, StateRecovery, StateUpdate,
 };
 use prost::Message;
 use std::collections::BTreeMap;
@@ -1837,7 +1837,7 @@ fn fixed_test_decoder_with_scope(
     use nxrt_metadata::{
         BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin,
         DecoderStatePort, LiteralValue, LoopStatePair, ScalarValue, ShapeRecurrence, StateAliasing,
-        StateGroupCapabilities, StateReuse, TensorContract, TensorDimension,
+        StateRecovery, StateReuse, TensorContract, TensorDimension,
     };
 
     let mut graph = Graph::new();
@@ -1934,11 +1934,9 @@ fn fixed_test_decoder_with_scope(
                 prefix_reusable: false,
                 evictable_prefix: false,
             },
-            capabilities: StateGroupCapabilities {
-                rollback_positions: None,
-                snapshot: true,
-                fork: true,
-                cascade: Default::default(),
+            recovery: StateRecovery {
+                branch_access: nxrt_metadata::BranchAccess::Allowed,
+                ..Default::default()
             },
             quantization: None,
             ports: vec![DecoderStatePort {
@@ -5735,7 +5733,7 @@ fn low_rank_carry_plan(carry_shape: &[usize], aliasing: StateAliasing) -> csa::C
             aliasing,
             update: Some(StateUpdate::Append),
             reuse: Default::default(),
-            capabilities: StateGroupCapabilities::default(),
+            recovery: StateRecovery::default(),
             quantization: None,
             ports: vec![port(
                 StatePortRole::CompressedKv,
@@ -5754,7 +5752,7 @@ fn low_rank_carry_plan(carry_shape: &[usize], aliasing: StateAliasing) -> csa::C
             aliasing,
             update: Some(StateUpdate::Replace),
             reuse: Default::default(),
-            capabilities: StateGroupCapabilities::default(),
+            recovery: StateRecovery::default(),
             quantization: None,
             ports: vec![port(
                 StatePortRole::CompressionCarry,

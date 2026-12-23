@@ -585,7 +585,7 @@ fn check_kernel(moe: bool, merged: bool, fused_experts: bool, kernel: usize) {
         assert_eq!(built.max_sequence_length, 6);
         assert_eq!(built.decoder.state_groups.len(), 5);
         for g in &built.decoder.state_groups {
-            assert_eq!(g.capabilities.cascade.len(), 4);
+            assert_eq!(g.recovery.coordinate_with.len(), 4);
             if g.kind == nxrt_metadata::StateKind::FullAttention {
                 assert!(g.ports.iter().all(|p| p.maximum_extent == Some(6)));
             }
@@ -597,7 +597,7 @@ fn check_kernel(moe: bool, merged: bool, fused_experts: bool, kernel: usize) {
             assert_eq!(group.kind, nxrt_metadata::StateKind::Recurrent);
             assert_eq!(group.aliasing, nxrt_metadata::StateAliasing::Forbidden);
             assert_eq!(group.update, Some(nxrt_metadata::StateUpdate::Replace));
-            assert!(group.capabilities.snapshot && group.capabilities.fork);
+            assert!(group.recovery.branch_access == nxrt_metadata::BranchAccess::Allowed);
             assert_eq!(group.ports.len(), 2);
             let named = |ports: &[nxrt_ir::ValueId], name: &str| {
                 ports

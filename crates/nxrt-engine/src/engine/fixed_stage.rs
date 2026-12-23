@@ -670,7 +670,7 @@ mod tests {
             layout: "head_major_bnsh".into(),
             aliasing,
             reuse: Default::default(),
-            capabilities: Default::default(),
+            recovery: Default::default(),
             quantization: None,
             ports: vec![DecoderStatePort {
                 input: name.into(),

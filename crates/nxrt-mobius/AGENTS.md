@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Carry explicit recovery dependencies and branch authorization through assembly. Leave snapshot mechanisms and feasible cuts to the runtime.
 - Author functional state transitions with explicit SSA dependencies. Keep ordinary ONNX at opset 29 and native state on typed ports. Leave schema validation and tensor lowering to nxrt-ir.
 - Proposal head graph options and default port names. Signature inspection consumes graph I/O directly. Keep executor state in nxrt-decode.
 - MTP and EAGLE-3 graph recognition, target hidden-output precedence, port binding, cache geometry and model-specific translation into generic speculative contracts. Read typed IR port declarations without constructing a session.

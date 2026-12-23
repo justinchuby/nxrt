@@ -1124,6 +1124,14 @@
         }
       ]
     },
+    "BranchAccess": {
+      "description": "Permission to expose an independent branch to another session.\nA grant still requires the runtime to prove a complete, isolated cut.",
+      "enum": [
+        "denied",
+        "allowed"
+      ],
+      "type": "string"
+    },
     "CandidateTreeTopology": {
       "description": "One of the two non-interchangeable candidate-tree topology encodings.",
       "oneOf": [
@@ -5033,7 +5041,7 @@
           "type": "string"
         },
         "max_proposal_width": {
-          "description": "Maximum number of proposed positions this package can undo.\n\nThis is a rollback bound, not a choice of proposal width: the runtime\npicks any K up to this bound. A validator rejects a package whose state\nor speculative effects cannot be undone this far.",
+          "description": "Maximum proposal width permitted by this workflow and its effects.\nFor a chosen width K the runtime must prove every legal outcome,\nincluding zero through K accepted positions for prefix verification.",
           "format": "uint",
           "minimum": 1,
           "type": "integer"
@@ -5058,7 +5066,7 @@
           "type": "string"
         },
         "rollback_state": {
-          "description": "State groups that must roll back when a proposal is rejected.",
+          "description": "State cells participating in recovery when a proposal is rejected.",
           "items": {
             "type": "string"
           },
@@ -5621,40 +5629,6 @@
       ],
       "type": "object"
     },
-    "StateGroupCapabilities": {
-      "additionalProperties": false,
-      "description": "Rollback, snapshot, and fork bounds declared for one state group.",
-      "properties": {
-        "cascade": {
-          "description": "Other groups that must be rolled back, snapshotted, or forked together.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array",
-          "uniqueItems": true
-        },
-        "fork": {
-          "default": false,
-          "description": "Whether the runtime can fork this group into an independent row.",
-          "type": "boolean"
-        },
-        "rollback_positions": {
-          "description": "Maximum number of trailing positions that can be discarded correctly.\n\nAbsent means the group cannot be rolled back at all.",
-          "format": "uint",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "snapshot": {
-          "default": false,
-          "description": "Whether the runtime can snapshot and restore this group.",
-          "type": "boolean"
-        }
-      },
-      "type": "object"
-    },
     "StateGroupContract": {
       "additionalProperties": false,
       "description": "One semantic group of model state sharing a kind, geometry, and graph ABI.",
@@ -5663,14 +5637,6 @@
           "$ref": "#/$defs/StateAliasing",
           "default": "forbidden",
           "description": "Whether the component may write `present` into the `past` buffer."
-        },
-        "capabilities": {
-          "$ref": "#/$defs/StateGroupCapabilities",
-          "default": {
-            "fork": false,
-            "snapshot": false
-          },
-          "description": "Rollback, snapshot, and fork bounds usable by the runtime."
         },
         "checkpoint": {
           "anyOf": [
@@ -5750,6 +5716,13 @@
             }
           ],
           "description": "Optional quantized state storage contract (e.g., FP8/INT8/INT4 KV cache\nstorage for long-context or edge serving). Absent means the state uses\nthe tensor contract's unquantized element dtype directly."
+        },
+        "recovery": {
+          "$ref": "#/$defs/StateRecovery",
+          "default": {
+            "branch_access": "denied"
+          },
+          "description": "Access policy and dependencies for coordinated recovery."
         },
         "retention": {
           "anyOf": [
@@ -6101,6 +6074,25 @@
         "uint4"
       ],
       "type": "string"
+    },
+    "StateRecovery": {
+      "additionalProperties": false,
+      "description": "Static permissions and consistency dependencies. The live plan decides\nwhich outcomes it can actually reconstruct at a particular generation.",
+      "properties": {
+        "branch_access": {
+          "$ref": "#/$defs/BranchAccess",
+          "default": "denied"
+        },
+        "coordinate_with": {
+          "description": "Recovering this group also requires these groups at the same cut.\nCycles denote a coupled set. This is a directed dependency.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "type": "object"
     },
     "StateReleaseBoundary": {
       "description": "Logical boundary after which a managed or external state cell is releasable.",

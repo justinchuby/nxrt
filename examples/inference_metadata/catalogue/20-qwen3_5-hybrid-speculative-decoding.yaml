@@ -232,11 +232,9 @@ pipeline:
             sequence_axis: 2
             layout: bnsh
             update: {kind: append}
-            capabilities:
-              rollback_positions: 4
-              snapshot: true
-              fork: true
-              cascade: [linear_recurrence, causal_conv]
+            recovery:
+              branch_access: allowed
+              coordinate_with: [linear_recurrence, causal_conv]
             ports:
               target_decoder:
                 attention_key:
@@ -253,11 +251,9 @@ pipeline:
             kind: recurrent
             layout: bhfv
             update: {kind: replace}
-            capabilities:
-              rollback_positions: 4
-              snapshot: true
-              fork: true
-              cascade: [attention_kv, causal_conv]
+            recovery:
+              branch_access: allowed
+              coordinate_with: [attention_kv, causal_conv]
             ports:
               target_decoder:
                 linear_accumulator:
@@ -268,11 +264,9 @@ pipeline:
             kind: recurrent
             layout: bch
             update: {kind: replace}
-            capabilities:
-              rollback_positions: 4
-              snapshot: true
-              fork: true
-              cascade: [attention_kv, linear_recurrence]
+            recovery:
+              branch_access: allowed
+              coordinate_with: [attention_kv, linear_recurrence]
             ports:
               target_decoder:
                 causal_conv_history:

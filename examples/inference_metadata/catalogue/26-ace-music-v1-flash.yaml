@@ -271,7 +271,7 @@ pipeline:
             sequence_axis: 2
             layout: bnsh
             aliasing: permitted
-            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_ssm, prelude_conv, recur_pass0_kv, recur_pass0_ssm, recur_pass0_conv, recur_pass1_kv, recur_pass1_ssm, recur_pass1_conv, coda_kv, coda_ssm, coda_conv] }
+            recovery: {branch_access: allowed, coordinate_with: [prelude_ssm, prelude_conv, recur_pass0_kv, recur_pass0_ssm, recur_pass0_conv, recur_pass1_kv, recur_pass1_ssm, recur_pass1_conv, coda_kv, coda_ssm, coda_conv]}
             port_templates:
               lm_prelude:
                 - input: "past_key.{layer}"
@@ -291,7 +291,7 @@ pipeline:
             layout: bnhw
             aliasing: permitted
             update: { kind: replace }
-            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            recovery: {branch_access: allowed, coordinate_with: [prelude_kv]}
             port_templates:
               lm_prelude:
                 - input: "ssm_in.{layer}"
@@ -304,7 +304,7 @@ pipeline:
             layout: bck
             aliasing: permitted
             update: { kind: replace }
-            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            recovery: {branch_access: allowed, coordinate_with: [prelude_kv]}
             port_templates:
               lm_prelude:
                 - input: "conv_in.{layer}"
@@ -317,7 +317,7 @@ pipeline:
             sequence_axis: 2
             layout: bnsh
             aliasing: permitted
-            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            recovery: {branch_access: allowed, coordinate_with: [prelude_kv]}
             port_templates:
               lm_recurrent_block:
                 - input: "past_key.{layer}"
@@ -337,7 +337,7 @@ pipeline:
             layout: bnhw
             aliasing: permitted
             update: { kind: replace }
-            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            recovery: {branch_access: allowed, coordinate_with: [prelude_kv]}
             port_templates:
               lm_recurrent_block:
                 - input: "ssm_in.{layer}"
@@ -350,7 +350,7 @@ pipeline:
             layout: bck
             aliasing: permitted
             update: { kind: replace }
-            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            recovery: {branch_access: allowed, coordinate_with: [prelude_kv]}
             port_templates:
               lm_recurrent_block:
                 - input: "conv_in.{layer}"
@@ -363,7 +363,7 @@ pipeline:
             sequence_axis: 2
             layout: bnsh
             aliasing: permitted
-            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            recovery: {branch_access: allowed, coordinate_with: [prelude_kv]}
             port_templates:
               lm_recurrent_block:
                 - input: "past_key.{layer}"
@@ -383,7 +383,7 @@ pipeline:
             layout: bnhw
             aliasing: permitted
             update: { kind: replace }
-            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            recovery: {branch_access: allowed, coordinate_with: [prelude_kv]}
             port_templates:
               lm_recurrent_block:
                 - input: "ssm_in.{layer}"
@@ -396,7 +396,7 @@ pipeline:
             layout: bck
             aliasing: permitted
             update: { kind: replace }
-            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            recovery: {branch_access: allowed, coordinate_with: [prelude_kv]}
             port_templates:
               lm_recurrent_block:
                 - input: "conv_in.{layer}"
@@ -409,7 +409,7 @@ pipeline:
             sequence_axis: 2
             layout: bnsh
             aliasing: permitted
-            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            recovery: {branch_access: allowed, coordinate_with: [prelude_kv]}
             port_templates:
               lm_coda:
                 - input: "past_key.{layer}"
@@ -429,7 +429,7 @@ pipeline:
             layout: bnhw
             aliasing: permitted
             update: { kind: replace }
-            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            recovery: {branch_access: allowed, coordinate_with: [prelude_kv]}
             port_templates:
               lm_coda:
                 - input: "ssm_in.{layer}"
@@ -442,7 +442,7 @@ pipeline:
             layout: bck
             aliasing: permitted
             update: { kind: replace }
-            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            recovery: {branch_access: allowed, coordinate_with: [prelude_kv]}
             port_templates:
               lm_coda:
                 - input: "conv_in.{layer}"

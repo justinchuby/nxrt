@@ -56,7 +56,7 @@ pipeline:
             kind: recurrent
             layout: bnsh
             update: {kind: replace}
-            capabilities: {rollback_positions: 8, snapshot: true, fork: true}
+            recovery: {branch_access: allowed}
             ports:
               target:
                 cache: {input: cache_in, output: cache_out, role: key, layer: 0}

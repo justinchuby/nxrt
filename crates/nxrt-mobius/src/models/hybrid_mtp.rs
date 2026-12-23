@@ -293,7 +293,7 @@ impl HybridMtpTask {
             .map(|g| g.name.clone())
             .collect::<BTreeSet<_>>();
         for group in &mut groups {
-            group.capabilities.cascade = names
+            group.recovery.coordinate_with = names
                 .iter()
                 .filter(|n| n.as_str() != group.name.as_str())
                 .cloned()

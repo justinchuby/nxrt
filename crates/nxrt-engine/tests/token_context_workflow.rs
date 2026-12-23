@@ -678,7 +678,7 @@ pipeline:
             kind: recurrent
             layout: bt
             update: {{ kind: replace }}
-            capabilities: {{ snapshot: true, fork: true, cascade: [conv_history] }}
+            recovery: {{branch_access: allowed, coordinate_with: [conv_history]}}
             ports:
               token_context:
                 token_history:
@@ -688,7 +688,7 @@ pipeline:
             kind: recurrent
             layout: bch
             update: {{ kind: replace }}
-            capabilities: {{ snapshot: true, fork: true }}
+            recovery: {{branch_access: allowed}}
             ports:
               token_context:
                 conv_history:
@@ -1941,6 +1941,31 @@ fn assert_raw_workflow_has_no_generated_token_boundary(
         .expect_err("raw tensor workflow execution must not fabricate a generated-token cursor");
     let error = format!("{error:#}");
     assert!(error.contains("current committed length is 0"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn branch_denial_on_a_recovery_dependency_refuses_the_whole_session() -> anyhow::Result<()> {
+    let root = package(QWEN_REDUCED)?;
+    let path = root.join("inference_metadata.yaml");
+    let document = fs::read_to_string(&path)?;
+    let denied = document.replace(
+        "recovery: {branch_access: allowed}",
+        "recovery: {branch_access: denied}",
+    );
+    assert_ne!(document, denied);
+    fs::write(&path, denied)?;
+    let mut engine = Engine::from_dir(&root, EngineConfig::default())?;
+    let parent = engine.create_session()?;
+    engine.run_pipeline_retained(request(QWEN_REDUCED, &parent.to_string(), &[5, 7], 0)?)?;
+    let err = engine
+        .prepare_session_fork(parent, SessionPosition::new(0))
+        .expect_err("a disallowed participant cannot be copied into a new session");
+    let message = err.to_string();
+    assert!(
+        message.contains("conv_history") && message.contains("branch_access"),
+        "{message}"
+    );
     Ok(())
 }
 

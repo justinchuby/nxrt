@@ -733,9 +733,8 @@
                 "prefix_reusable": true,
                 "evictable_prefix": true
               },
-              "capabilities": {
-                "snapshot": true,
-                "fork": true
+              "recovery": {
+                "branch_access": "allowed"
               },
               "ports": {
                 "decoder": {

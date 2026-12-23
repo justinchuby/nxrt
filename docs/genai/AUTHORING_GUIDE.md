@@ -741,7 +741,7 @@ model-family heuristics. Supported `proposal_execution` shapes:
 
 Always list every state cell that must roll back together in `rollback_state`
 and link coupled hybrid groups (e.g., attention KV + SSM + causal conv) via
-`capabilities.cascade`.
+`recovery.coordinate_with`. Only set `recovery.branch_access: allowed` when an independent child session is authorized.
 
 ### Choosing a proposal shape
 
@@ -917,8 +917,8 @@ enabled or disabled at runtime (including per request):
   `IterationPolicy::SingleToken` (off) and `IterationPolicy::ContinuousBatch`
   (on).
 - **Speculative decoding (ON / OFF)**: Keep `pipeline.workflow` as the ordinary
-  target autoregressive decoder loop (with `capabilities.rollback_positions`,
-  `snapshot`, and `cascade` on its `state_service` groups), register the
+  target autoregressive decoder loop, name coordination dependencies in
+  `recovery.coordinate_with` on its `state_service` groups, register the
   proposer under `components`, and declare compatibility under top-level
   `speculative:`. Because `speculative:` declares compatibility and rollback
   bounds rather than mandatory enablement, the runtime runs plain decoding

@@ -1783,9 +1783,9 @@ pub struct StateGroupContract {
     /// Prefix reuse and eviction semantics of this group.
     #[serde(default)]
     pub reuse: StateReuse,
-    /// Rollback, snapshot, and fork bounds usable by the runtime.
+    /// Access policy and dependencies for coordinated recovery.
     #[serde(default)]
-    pub capabilities: StateGroupCapabilities,
+    pub recovery: StateRecovery,
     /// The versioned checkpoint adapter through which this group's state may
     /// leave the process portably.
     ///
@@ -2215,24 +2215,27 @@ pub struct StateReuse {
     pub evictable_prefix: bool,
 }
 
-/// Rollback, snapshot, and fork bounds declared for one state group.
+/// Permission to expose an independent branch to another session.
+/// A grant still requires the runtime to prove a complete, isolated cut.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchAccess {
+    #[default]
+    Denied,
+    Allowed,
+}
+
+/// Static permissions and consistency dependencies. The live plan decides
+/// which outcomes it can actually reconstruct at a particular generation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct StateGroupCapabilities {
-    /// Maximum number of trailing positions that can be discarded correctly.
-    ///
-    /// Absent means the group cannot be rolled back at all.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rollback_positions: Option<usize>,
-    /// Whether the runtime can snapshot and restore this group.
+pub struct StateRecovery {
     #[serde(default)]
-    pub snapshot: bool,
-    /// Whether the runtime can fork this group into an independent row.
-    #[serde(default)]
-    pub fork: bool,
-    /// Other groups that must be rolled back, snapshotted, or forked together.
+    pub branch_access: BranchAccess,
+    /// Recovering this group also requires these groups at the same cut.
+    /// Cycles denote a coupled set. This is a directed dependency.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub cascade: BTreeSet<String>,
+    pub coordinate_with: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

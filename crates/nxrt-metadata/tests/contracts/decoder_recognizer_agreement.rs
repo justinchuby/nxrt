@@ -1050,6 +1050,11 @@ fn collect_workflows(directory: &Path, root: &Path, found: &mut BTreeSet<String>
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if path.is_dir() {
+            // Root convenience links point back into Bazel's generated
+            // runfiles (including copies of every maintained workflow).
+            if directory == root && name.starts_with("bazel-") && path.is_symlink() {
+                continue;
+            }
             let cargo_or_tool_cache = path.join("CACHEDIR.TAG").is_file();
             let generated_target = name == "target" || name.starts_with("target-");
             if !SKIPPED.contains(&name.as_str()) && !generated_target && !cargo_or_tool_cache {

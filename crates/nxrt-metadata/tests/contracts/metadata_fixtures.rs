@@ -789,8 +789,8 @@ pipeline:
             layout: batch_sequence
             logical_lengths: accepted_len
             aliasing: permitted
-            capabilities:
-              rollback_positions: 8
+            recovery:
+              branch_access: denied
     steps:
       - kind: loop
         continue_when: active
@@ -936,7 +936,7 @@ pipeline:
             logical_lengths: cache_lengths
             aliasing: permitted
             reuse: { prefix_reusable: true, evictable_prefix: true }
-            capabilities: { rollback_positions: 32, snapshot: true, fork: true }
+            recovery: {branch_access: allowed}
             ports:
               decoder:
                 cache: { input: past_key_values, output: present_key_values }

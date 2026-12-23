@@ -1104,10 +1104,8 @@ pipeline:
             reuse:
               prefix_reusable: true
               evictable_prefix: false
-            capabilities:
-              rollback_positions: 32
-              snapshot: true
-              fork: true
+            recovery:
+              branch_access: allowed
             ports:
               verifier:
                 cache_0:

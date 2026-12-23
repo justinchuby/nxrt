@@ -255,7 +255,7 @@ pub struct DecoderStateGroup {
     pub aliasing: StateAliasing,
     pub update: Option<StateUpdate>,
     pub reuse: StateReuse,
-    pub capabilities: StateGroupCapabilities,
+    pub recovery: StateRecovery,
     pub quantization: Option<StateQuantizationContract>,
     pub ports: Vec<DecoderStatePort>,
 }

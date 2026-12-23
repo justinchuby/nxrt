@@ -75,12 +75,12 @@ fn indexed_fixture() -> anyhow::Result<tempfile::TempDir> {
     groups["indexed_buffer"] = yaml(
         serde_json::json!({"kind":"full_attention","sequence_axis":1,"layout":"bsh","logical_lengths":"state.length","aliasing":"forbidden",
         "update":{"kind":"indexed_scatter","write_indices":"state.index","capacity":"package.capacity","write_indices_ports":{"mtp":"state.index"},"kv_length_ports":{"mtp":"state.length"}},
-        "reuse":{"prefix_reusable":true,"evictable_prefix":false},"capabilities":{"rollback_positions":8,"snapshot":true,"fork":true},
+        "reuse":{"prefix_reusable":true,"evictable_prefix":false},"recovery":{"branch_access":"allowed"},
         "ports":{"mtp":{"state.buffer":{"input":"state.buffer","output":"state.buffer.next"}}}}),
     )?;
     groups["indexed_controls"] = yaml(
         serde_json::json!({"kind":"recurrent","layout":"b","aliasing":"forbidden","update":{"kind":"replace"},
-        "reuse":{"prefix_reusable":true,"evictable_prefix":false},"capabilities":{"rollback_positions":8,"snapshot":true,"fork":true},
+        "reuse":{"prefix_reusable":true,"evictable_prefix":false},"recovery":{"branch_access":"allowed"},
         "ports":{"mtp":{"state.index":{"input":"state.index","output":"state.index.next"},"state.length":{"input":"state.length","output":"state.length.next"}}}}),
     )?;
     workflow["components"]["mtp"]["ports"]["inputs"] = yaml(input_ports)?;
