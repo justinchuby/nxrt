@@ -972,7 +972,8 @@ impl PlacementPlanner {
         if pinned.is_empty() {
             return Ok(None);
         }
-        let owners: BTreeSet<_> = if pinned.len() == source.num_nodes() {
+        let fully_pinned = pinned.len() == source.num_nodes();
+        let owners: BTreeSet<_> = if fully_pinned {
             pinned.values().map(|(ep, _)| *ep).collect()
         } else {
             // Any non-excluded provider can own unpinned work. Do not silently
@@ -983,7 +984,7 @@ impl PlacementPlanner {
                 .filter(|ep| !hard.excluded.contains(ep))
                 .collect()
         };
-        if owners.len() < 2 {
+        if fully_pinned && owners.len() < 2 {
             return Ok(None);
         }
         let candidates: HashMap<_, _> = self
@@ -1026,9 +1027,35 @@ impl PlacementPlanner {
                             .is_none()
                     })
             },
-        )
-        .and_then(|offers| offers.search_with_constraints(self, &constraints, true, |_| Ok(true)));
-        match result {
+        );
+        let mut offers = match result {
+            Ok(offers) => offers,
+            Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. }) => {
+                tracing::trace!(%error, "declining pinned Host offer discovery");
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        if !fully_pinned && owners.len() > 1 {
+            // Prove the region search can represent the existing independent
+            // assignments without asking providers about standalone kernels.
+            let independent = offers.independent_node_offers();
+            for (&node, analysis) in &analyses {
+                if owners.iter().any(|&ep| {
+                    constraints.region_violation(ep, &[node]).is_none()
+                        && hardware_rejection(analysis, &candidates[&ep].hardware_profile).is_none()
+                        && !independent.contains(&(ep, node))
+                }) {
+                    tracing::trace!(
+                        node = node.0,
+                        "keeping legacy placement for incomplete independent Host offers"
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+        offers.populate_required_work()?;
+        match offers.search_with_constraints(self, &constraints, true, |_| Ok(true)) {
             Ok(selected) => {
                 let (plan, cost) = selected.into_costed_plan();
                 Ok(Some(PricedPinnedHostCover {

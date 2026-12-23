@@ -134,8 +134,10 @@ this path when every eligible provider can compile closed offers and
 there is no finite placement budget, governed Host allocation, or soft
 placement preference. A fully pinned graph queries only assigned providers.
 For unpinned work, every non-excluded candidate must meet the same eligibility
-requirements. The cover must honor every pin; an incomplete cover leaves the
-existing planner in charge.
+requirements. When multiple providers compete for a partially pinned graph,
+independent closed offers must preserve every hardware-eligible assignment
+before the planner compares larger covers. An incomplete cover or missing
+independent offer leaves the existing planner in charge.
 Assignments with EPContext cache or export configuration keep their existing
 placement and export path.
 Compiled EPContext artifacts are restored on the primary and do not participate

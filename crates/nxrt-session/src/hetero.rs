@@ -1683,6 +1683,7 @@ impl SessionPlan {
 pub struct HostRegionOffer {
     provider: ProviderPlacement,
     claim: SourceRegionClaim,
+    closed: bool,
 }
 
 impl HostRegionOffer {
@@ -1870,7 +1871,7 @@ impl HostRegionOffers {
         control: PlacementControl,
         preparation: crate::PreparationOptions,
     ) -> Result<Self> {
-        Self::query_for_providers(
+        let mut offers = Self::query_for_providers(
             Arc::new(graph.clone()),
             weights,
             model_path,
@@ -1879,7 +1880,9 @@ impl HostRegionOffers {
             control,
             preparation,
             |_, _| true,
-        )
+        )?;
+        offers.populate_required_work()?;
+        Ok(offers)
     }
 
     #[allow(
@@ -1936,7 +1939,7 @@ impl HostRegionOffers {
                 candidate.provider = fork.clone();
                 provider.provider = fork;
             }
-            let compiler = require_host_region_compiler(&provider)?;
+            require_host_region_compiler(&provider)?;
             let mut claims = SourceRegionClaim::query(
                 provider.provider.as_ref(),
                 &source,
@@ -1994,15 +1997,12 @@ impl HostRegionOffers {
                     preferred.push(compiled_host_partition(&provider, claim.clone(), None));
                 }
             }
-            for mut claim in claims {
-                if preparation.level == crate::OptimizationLevel::None
-                    && claim.lowered_work.is_none()
-                {
-                    claim.lowered_work = compiler.required_host_work(&source, &claim)?;
-                }
+            for claim in claims {
+                let closed = ports.closed_source_ports(&claim);
                 offers.push(HostRegionOffer {
                     provider: provider.clone(),
                     claim,
+                    closed,
                 });
             }
         }
@@ -2017,8 +2017,41 @@ impl HostRegionOffers {
         })
     }
 
+    pub(crate) fn populate_required_work(&mut self) -> Result<()> {
+        if self.preparation.level == crate::OptimizationLevel::None {
+            for offer in &mut self.offers {
+                if offer.closed && offer.claim.lowered_work.is_none() {
+                    let compiler = require_host_region_compiler(&offer.provider)?;
+                    offer.claim.lowered_work =
+                        compiler.required_host_work(&self.source, &offer.claim)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn offers(&self) -> &[HostRegionOffer] {
         &self.offers
+    }
+
+    pub(crate) fn independent_node_offers(&self) -> HashSet<(EpId, NodeId)> {
+        let symbols: Vec<_> = self
+            .source
+            .nodes()
+            .keys()
+            .flat_map(|node| output_symbols(&self.source, node).map(move |symbol| (node, symbol)))
+            .collect();
+        self.offers
+            .iter()
+            .filter_map(|offer| {
+                let [node] = offer.claim.node_ids.as_slice() else {
+                    return None;
+                };
+                (offer.closed
+                    && validate_host_hint_shapes(&self.source, &symbols, &offer.claim).is_ok())
+                .then_some((offer.ep(), *node))
+            })
+            .collect()
     }
 
     /// Choose among complete covers of this snapshot's offers in priority
@@ -2143,7 +2176,7 @@ impl HostRegionOffers {
             if constraints
                 .region_violation(offer.ep(), &offer.claim.node_ids)
                 .is_some()
-                || !ports.closed_source_ports(&offer.claim)
+                || !offer.closed
             {
                 continue;
             }

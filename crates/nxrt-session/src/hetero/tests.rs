@@ -1642,7 +1642,9 @@ fn fully_pinned_mixed_host_placement_uses_closed_offers_and_prices_the_real_copy
             vec![whole.clone(), expensive_neg.clone(), neg.clone()],
             false,
         );
-        let mut second = provider("Relu", vec![whole.clone()], fail_compile);
+        let mut crossing = whole.clone();
+        crossing.output_values.clear();
+        let mut second = provider("Relu", vec![crossing], fail_compile);
         if complete {
             Arc::get_mut(&mut second).unwrap().host_retained_offers = Some(vec![relu.clone()]);
         }
@@ -1778,17 +1780,32 @@ fn partially_pinned_host_placement_keeps_unpinned_work_open_to_compatible_offers
         },
     );
     let enabled = crate::session_build::hetero_placement_env_enabled(true);
-    for (limit_cheap, exclude_legacy) in [(false, true), (true, true), (false, false)] {
-        let compiled = enabled && exclude_legacy;
-        let provider = |id, work_bytes, limited| {
+    for (limit_cheap, exclude_legacy, unclosed) in [
+        (false, true, false),
+        (true, true, false),
+        (false, false, false),
+        (false, true, true),
+    ] {
+        let compiled = enabled && exclude_legacy && !unclosed;
+        let make_offer = |id, bytes: Option<u64>, closed: bool| {
             let node = graph.node(id);
-            let mut provider = AcceleratorEp::new(if compiled {
-                vec![]
-            } else if node.op_type == "Neg" {
-                vec!["Neg"]
-            } else {
-                vec!["Relu"]
-            });
+            SourceRegionClaim {
+                node_ids: vec![id],
+                input_values: node.input_values().collect(),
+                output_values: if closed {
+                    node.output_values().collect()
+                } else {
+                    vec![]
+                },
+                lowered_work: bytes.map(|bytes| {
+                    Arc::from([KernelStructure::from_bytes(bytes)
+                        .with_flops(0)
+                        .with_launch_count(0)])
+                }),
+            }
+        };
+        let provider = |ops, offers, limited| {
+            let mut provider = AcceleratorEp::new(if compiled { vec![] } else { ops });
             let hw = EpHardwareProfile::from_device_profile(profile.clone())
                 .with_dispatch_overhead(Duration::ZERO);
             provider.hardware_profile = Some(if limited {
@@ -1799,22 +1816,32 @@ fn partially_pinned_host_placement_keeps_unpinned_work_open_to_compatible_offers
             provider.device = DeviceId::cpu();
             provider.host_model_paths = Some(ModelPathLog::default());
             provider.return_host_artifact = true;
-            provider.host_work_failure = Some("work requested for an offer outside tensor limits");
-            provider.host_offers = Some(vec![SourceRegionClaim {
-                node_ids: vec![id],
-                input_values: node.input_values().collect(),
-                output_values: node.output_values().collect(),
-                lowered_work: (!limited).then(|| {
-                    Arc::from([KernelStructure::from_bytes(work_bytes)
-                        .with_flops(0)
-                        .with_launch_count(0)])
-                }),
-            }]);
+            provider.host_work_failure = Some("work requested before the required coverage proof");
+            provider.host_offers = Some(offers);
             Arc::new(provider)
         };
-        let neg = provider(nodes[0], 50, false);
-        let expensive = provider(nodes[1], 100, false);
-        let cheap = provider(nodes[1], 5, limit_cheap);
+        let neg = provider(
+            vec!["Neg", "Relu"],
+            vec![
+                make_offer(nodes[0], Some(50), true),
+                make_offer(nodes[1], Some(300), true),
+            ],
+            false,
+        );
+        let expensive = provider(
+            vec!["Relu"],
+            vec![make_offer(nodes[1], (!unclosed).then_some(100), true)],
+            false,
+        );
+        let cheap = provider(
+            vec!["Relu"],
+            vec![make_offer(
+                nodes[1],
+                (!limit_cheap && !unclosed).then_some(5),
+                !unclosed,
+            )],
+            limit_cheap,
+        );
         let legacy = cpu_slot(3).provider;
         let mut control = PlacementControl::new()
             .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(0));
@@ -1862,15 +1889,17 @@ fn partially_pinned_host_placement_keeps_unpinned_work_open_to_compatible_offers
             );
         } else {
             for provider in [neg, expensive, cheap] {
-                assert!(
+                assert_eq!(
                     provider
                         .host_model_paths
                         .as_ref()
                         .unwrap()
                         .lock()
                         .unwrap()
-                        .is_empty()
+                        .len(),
+                    usize::from(enabled && exclude_legacy && unclosed)
                 );
+                assert!(provider.compiled_host_claims.lock().unwrap().is_empty());
             }
         }
         let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
@@ -1879,6 +1908,52 @@ fn partially_pinned_host_placement_keeps_unpinned_work_open_to_compatible_offers
             [1., 0., 3., 0.]
         );
     }
+}
+
+#[test]
+fn partially_pinned_host_placement_can_keep_one_eligible_providers_whole_offer() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let nodes = graph.topological_order().unwrap();
+    let weights = weights();
+    let compiler = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let result = crate::InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(compiler).then(cpu_slot(1).provider),
+        )
+        .placement_control(
+            PlacementControl::new()
+                .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(0))
+                .exclude_ep(EpId(1)),
+        )
+        .build();
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(
+            result.is_err(),
+            "the compile-only provider has no legacy leaves"
+        );
+        return;
+    }
+    let mut session = result.unwrap();
+    let plan = session.placement_plan().unwrap();
+    let [region] = plan.heterogeneous.partitions.as_slice() else {
+        panic!("one eligible Host provider can keep its whole offer");
+    };
+    assert_eq!(region.ep, EpId(0));
+    assert_eq!(region.nodes, nodes);
+    assert!(matches!(
+        region.execution,
+        PartitionExecution::CompiledHost(_)
+    ));
+    assert!(matches!(
+        plan.partitions[0].rationale,
+        crate::PlacementRationale::PinnedByCaller { .. }
+    ));
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
 }
 
 #[test]
@@ -5368,7 +5443,11 @@ fn host_cover_search_backtracks_without_splitting_an_unschedulable_offer() {
             };
             (
                 EpCandidate::from_provider(ep, host.clone()),
-                HostRegionOffer { provider, claim },
+                HostRegionOffer {
+                    provider,
+                    closed: OrtGraphView::new(&view).closed_source_ports(&claim),
+                    claim,
+                },
             )
         })
         .unzip();
