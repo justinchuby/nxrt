@@ -355,13 +355,17 @@ the copy path. Caller inputs and initializers retain their original owners.
   sequence with one fence. Only successful captures count toward
   `captured_device_sequence_count`. A failed submission, recording or replay
   fails that run and disables the sequence in that lane.
-  The `session.fixed_device_sequence_prepare` span includes the first run and
-  records `captured`. Subsequent calls use `session.device_sequence_replay`
+  The `session.fixed_device_sequence_prepare` span includes the warm-and-record
+  attempt and records `recapture` and `captured`. Subsequent calls use
+  `session.device_sequence_replay`
   or `session.fixed_device_sequence_run` according to the retained execution
   mode. Each trace records the number of submitted regions in `calls`.
   `retire_fixed_sequence_capture` takes the sequence's first region index
   from the mixed plan. It releases that executable only; its bindings stay
   available for ordinary certified dispatch and other captures keep replaying.
+  `request_fixed_sequence_recapture` schedules one warm-and-record attempt
+  when the prepared sequence next runs. It does not recreate its bindings or
+  retry a recording decline automatically.
 - Placement estimates charge an inbound realization to its first consuming
   partition. Unknown link rates or symbolic transfer sizes remain unknown,
   rather than appearing as free copies or one-element estimates.

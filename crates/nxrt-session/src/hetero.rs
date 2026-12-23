@@ -709,8 +709,38 @@ impl SessionExecutionLane<'_> {
     /// Retire the captured executable that starts at this zero-based plan
     /// region. Preserve its bindings for ordinary certified dispatch and
     /// leave other sequences unchanged. Returns `false` if the Device region
-    /// does not start a live capture. Start a new lane to capture it again.
+    /// does not start a live capture. To record it again, request recapture.
     pub fn retire_fixed_sequence_capture(&mut self, first_region: usize) -> Result<bool> {
+        let Some(FixedSequence::Prepared { sequence, .. }) =
+            self.fixed_sequence_at(first_region)?
+        else {
+            return Ok(false);
+        };
+        Ok(sequence.retire_capture()?)
+    }
+
+    /// Request one warm-and-record attempt the next time this prepared
+    /// sequence runs. The bindings and sibling captures stay unchanged.
+    /// Returns `false` without changing the lane if no uncaptured sequence
+    /// starts here or if an attempt is already requested. A recording decline
+    /// keeps ordinary dispatch and does not request another attempt.
+    pub fn request_fixed_sequence_recapture(&mut self, first_region: usize) -> Result<bool> {
+        let Some(FixedSequence::Prepared {
+            sequence,
+            recapture_requested,
+            ..
+        }) = self.fixed_sequence_at(first_region)?
+        else {
+            return Ok(false);
+        };
+        if sequence.is_captured() || *recapture_requested {
+            return Ok(false);
+        }
+        *recapture_requested = true;
+        Ok(true)
+    }
+
+    fn fixed_sequence_at(&mut self, first_region: usize) -> Result<Option<&mut FixedSequence>> {
         let valid = matches!(
             &*self.plan,
             crate::session_plan::SessionPlan::Mixed { execution, .. }
@@ -724,15 +754,11 @@ impl SessionExecutionLane<'_> {
                 ),
             });
         }
-        let Some(FixedSequence::Prepared { sequence, .. }) = self
+        Ok(self
             .device
             .fixed_sequences
             .as_mut()
-            .and_then(|sequences| sequences.get_mut(&first_region))
-        else {
-            return Ok(false);
-        };
-        Ok(sequence.retire_capture()?)
+            .and_then(|sequences| sequences.get_mut(&first_region)))
     }
 
     /// Run with the same input validation and output order as the session.
@@ -2795,6 +2821,7 @@ enum FixedSequence {
     Prepared {
         sequence: nxrt_ep_api::abi::FixedDeviceSequence,
         calls: usize,
+        recapture_requested: bool,
     },
 }
 
@@ -4024,27 +4051,22 @@ impl HeterogeneousExecutor {
                     self.prepare_device_sequence(first, count, &private, stream)?;
                 let mut sequence = stream.prepare_fixed_sequence(&mut dispatches)?;
                 drop(private);
-                let mut span = nxrt_tracer::current_context()
-                    .or_else(nxrt_tracer::global_context)
-                    .map(|trace| trace.span("session.fixed_device_sequence_prepare", "session"));
-                sequence.run_with_capture_attempt()?;
-                if let Some(span) = &mut span {
-                    span.set_args(
-                        nxrt_tracer::Args::new()
-                            .with("calls", count as u64)
-                            .with("captured", sequence.is_captured()),
-                    );
-                }
+                Self::run_fixed_capture_attempt(&mut sequence, count, false)?;
                 sequences.insert(
                     first,
                     FixedSequence::Prepared {
                         sequence,
                         calls: count,
+                        recapture_requested: false,
                     },
                 );
                 count
             }
-            Some(FixedSequence::Prepared { sequence, calls }) => {
+            Some(FixedSequence::Prepared {
+                sequence,
+                calls,
+                recapture_requested,
+            }) => {
                 for (slot, input) in self.partitions[first].input_feeds.iter().enumerate() {
                     let tensor = self.inputs.feed(input.value, inputs).ok_or_else(|| {
                     SessionError::Internal(format!(
@@ -4054,21 +4076,25 @@ impl HeterogeneousExecutor {
                 })?;
                     sequence.refill_input(0, slot, tensor.host_bytes()?)?;
                 }
-                let _span = nxrt_tracer::current_context()
-                    .or_else(nxrt_tracer::global_context)
-                    .map(|trace| {
-                        let mut span = trace.span(
-                            if sequence.is_captured() {
-                                "session.device_sequence_replay"
-                            } else {
-                                "session.fixed_device_sequence_run"
-                            },
-                            "session",
-                        );
-                        span.set_args(nxrt_tracer::Args::new().with("calls", *calls as u64));
-                        span
-                    });
-                sequence.run()?;
+                if std::mem::take(recapture_requested) {
+                    Self::run_fixed_capture_attempt(sequence, *calls, true)?;
+                } else {
+                    let _span = nxrt_tracer::current_context()
+                        .or_else(nxrt_tracer::global_context)
+                        .map(|trace| {
+                            let mut span = trace.span(
+                                if sequence.is_captured() {
+                                    "session.device_sequence_replay"
+                                } else {
+                                    "session.fixed_device_sequence_run"
+                                },
+                                "session",
+                            );
+                            span.set_args(nxrt_tracer::Args::new().with("calls", *calls as u64));
+                            span
+                        });
+                    sequence.run()?;
+                }
                 *calls
             }
         };
@@ -4085,6 +4111,26 @@ impl HeterogeneousExecutor {
             }
         }
         Ok(count)
+    }
+
+    fn run_fixed_capture_attempt(
+        sequence: &mut nxrt_ep_api::abi::FixedDeviceSequence,
+        calls: usize,
+        recapture: bool,
+    ) -> Result<()> {
+        let mut span = nxrt_tracer::current_context()
+            .or_else(nxrt_tracer::global_context)
+            .map(|trace| trace.span("session.fixed_device_sequence_prepare", "session"));
+        sequence.run_with_capture_attempt()?;
+        if let Some(span) = &mut span {
+            span.set_args(
+                nxrt_tracer::Args::new()
+                    .with("calls", calls as u64)
+                    .with("recapture", recapture)
+                    .with("captured", sequence.is_captured()),
+            );
+        }
+        Ok(())
     }
 
     fn publish_device_outputs(
