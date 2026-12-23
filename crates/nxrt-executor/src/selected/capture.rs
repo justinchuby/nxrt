@@ -169,6 +169,11 @@ pub struct CaptureDeclineReport {
 }
 
 impl CaptureDeclineReport {
+    /// One plan-wide precondition failed before any work was submitted.
+    pub fn graph(reason: impl Into<String>) -> Self {
+        Self::one(CaptureDecline::graph(reason))
+    }
+
     pub(super) fn one(decline: CaptureDecline) -> Self {
         Self {
             entries: vec![decline],

@@ -24,6 +24,12 @@ and run the intervening operations normally, preserving their order. If no
 region qualifies or a graph-level binding requirement is not met, execution
 continues without capture on the selected provider.
 
+A [routed session](HETEROGENEOUS_PLACEMENT.md#what-exists-today) can decline
+session capture even when a Device region can record on a retained lane.
+The bound paged reader handles this decline after warmup by running that
+step once and keeping its bindings for subsequent eager steps. It propagates
+execution and completion errors to the state owner.
+
 ## Fixed-capacity attention
 
 A KV cache can keep the same physical capacity while its valid prefix grows.

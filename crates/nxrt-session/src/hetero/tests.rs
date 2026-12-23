@@ -5937,7 +5937,7 @@ fn mixed_session_owns_its_identity_and_borrows_no_region_for_bookkeeping() {
     drop(allocator);
     assert_eq!(payload.to_vec_f32(), [7.]);
     assert!(first.require_persistent_mut("test").is_err());
-    assert!(first.reset_device_graph().is_err());
+    assert!(!first.reset_device_graph().unwrap());
     let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     assert_eq!(
         first.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
@@ -8729,11 +8729,15 @@ fn default_executor_opt_in_uses_mixed_plan_instead_of_whole_cpu_fallback() {
         unbound[0].as_ref().unwrap().to_vec_f32(),
         [-0., -2., -0., -4.]
     );
-    let capture_error = match executor.try_capture_with_device_bindings(&[("x", &x)], &mut []) {
-        Err(error) => error.to_string(),
-        Ok(_) => panic!("mixed-provider capture must fail closed"),
+    let crate::DeviceGraphCaptureResult::NotCapturable(report) = executor
+        .try_capture_with_device_bindings(&[("x", &x)], &mut [])
+        .unwrap()
+    else {
+        panic!("a routed plan cannot install a session graph");
     };
-    assert!(capture_error.contains("device-graph capture"));
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.entries[0].node_id, None);
+    assert!(executor.replay_device_graph(&mut []).is_err());
 }
 
 #[test]
@@ -9089,6 +9093,30 @@ fn async_transfer_failures_retain_both_endpoints_until_retry() {
         let after = frees();
         assert!(after.0 > baseline.0 && after.1 > baseline.1);
     }
+}
+
+#[test]
+fn region_capture_awaits_transfer_recovery_before_allowing_eager_retry() {
+    let (mut plan, _, dest) = transfer_fixture(&build_chain(&["Relu", "Neg"]));
+    let x = Tensor::from_f32(&[4], &[3.; 4]).unwrap();
+    *dest.fault.lock().unwrap() = Some(CopyFault::Completion);
+    assert!(plan.run(&[("x", &x)]).is_err());
+    let Err(error) = plan.try_capture_with_device_bindings(&[("x", &x)], &mut []) else {
+        panic!("a transfer with unknown completion must block eager retry");
+    };
+    assert!(error.to_string().contains("quarantined"), "{error}");
+    assert!(plan.reset_device_graph().is_err());
+    assert_eq!(dest.pending.lock().unwrap().len(), 1);
+    *dest.fault.lock().unwrap() = None;
+    assert!(!plan.reset_device_graph().unwrap());
+    assert!(dest.pending.lock().unwrap().is_empty());
+    let drains = dest.drains.load(Ordering::Relaxed);
+    assert!(matches!(
+        plan.try_capture_with_device_bindings(&[("x", &x)], &mut []),
+        Ok(crate::DeviceGraphCaptureResult::NotCapturable(_))
+    ));
+    assert_eq!(dest.drains.load(Ordering::Relaxed), drains);
+    assert_eq!(plan.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [-3.; 4]);
 }
 
 #[test]
@@ -9725,13 +9753,9 @@ fn mixed_host_views_rebind_without_enabling_capture() {
     };
     assert_eq!(first[0].to_vec_f32(), [-0., -2., -0., -4.]);
     assert_eq!(next[0].to_vec_f32(), [-7., -0., -3., -0.]);
-    let Err(error) = executor.try_capture_with_device_bindings(&[("x", &input)], &mut []) else {
-        panic!("mixed capture must not enter the selected executor");
-    };
     assert!(matches!(
-        error,
-        SessionError::HeterogeneousExecutionUnsupported { placement_summary }
-            if placement_summary.contains("mixed-provider device-graph capture")
+        executor.try_capture_with_device_bindings(&[("x", &input)], &mut []),
+        Ok(crate::DeviceGraphCaptureResult::NotCapturable(_))
     ));
     assert_eq!(
         executor.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
@@ -10033,6 +10057,15 @@ fn region_node_state_restores_colliding_local_ids_in_source_order() {
             .to_string()
             .contains("implicit node state")
     );
+    let crate::DeviceGraphCaptureResult::NotCapturable(report) = split
+        .try_capture_with_device_bindings(&[("x", &input)], &mut [])
+        .unwrap()
+    else {
+        panic!("routed random generators require eager execution");
+    };
+    assert!(report.entries[0].reason.contains("per-call binding"));
+    assert!(!split.reset_device_graph().unwrap());
+    assert_eq!(capture(&mut split, false), initial);
     let first = run(&mut split);
     assert_ne!(first[0].as_bytes(), first[1].as_bytes());
     assert_eq!(capture(&mut direct, false), initial);
@@ -10908,6 +10941,13 @@ fn ordinary_governed_session_records_one_complete_device_region() {
     );
     assert!(plan.transfers.is_empty());
     assert!(session.execution_provider_fallback_report().is_none());
+    let before = stats();
+    let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+    assert!(matches!(
+        session.try_capture_with_device_bindings(&[("x", &x)], &mut []),
+        Ok(crate::DeviceGraphCaptureResult::NotCapturable(_))
+    ));
+    assert_eq!(stats(), before);
     let mut lane = session.execution_lane();
     lane.enable_fixed_sequence_capture().unwrap();
     let before = stats();
@@ -10925,6 +10965,8 @@ fn ordinary_governed_session_records_one_complete_device_region() {
     assert_eq!((after[1] - before[1], after[2] - before[2]), (12, 12));
     assert_eq!(after[3], 1);
     drop(lane);
+    assert!(!session.reset_device_graph().unwrap());
+    assert_eq!(stats(), after);
     assert_eq!(ledger.used(Tier::Device), 0);
 }
 
@@ -12373,6 +12415,30 @@ fn fixed_sequence_refills_from_the_current_host_region_before_replay() {
             .allocate_device_output_binding("y", DataType::Float32, vec![1], vec![1])
             .unwrap(),
     ];
+    bound[0].write_bytes(0, &(-5f32).to_ne_bytes()).unwrap();
+    let sentinel = 91f32.to_ne_bytes();
+    bound[1].write_bytes(0, &sentinel).unwrap();
+    let before = stats();
+    let crate::DeviceGraphCaptureResult::NotCapturable(report) = session
+        .try_capture_with_device_bindings(&[], &mut bound)
+        .unwrap()
+    else {
+        panic!("session capture cannot own a thread-bound Device lane");
+    };
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.entries[0].node_id, None);
+    assert!(report.entries[0].reason.contains("execution_lane"));
+    assert_eq!(session.captured_graph_segment_count(), 0);
+    assert!(session.capture_segmentation().is_empty());
+    assert!(session.replay_device_graph(&mut bound).is_err());
+    assert!(!session.reset_device_graph().unwrap());
+    assert_eq!(stats(), before);
+    assert_eq!(bound[1].read_bytes().unwrap(), sentinel);
+    let outputs = session.run_with_device_bindings(&[], &mut bound).unwrap();
+    assert!(outputs[0].is_none());
+    assert_eq!(bound[1].read_bytes().unwrap(), (-6f32).to_ne_bytes());
+    let after = stats();
+    assert_eq!((after[1] - before[1], after[2] - before[2]), (4, 4));
     let mut lane = session.execution_lane();
     lane.prepare_with_device_bindings(&[], &mut bound)
         .unwrap()
@@ -12420,6 +12486,7 @@ fn fixed_sequence_refills_from_the_current_host_region_before_replay() {
         assert_eq!(routes.last_release_count(b, device), 1);
     }
     drop(lane);
+    assert!(!session.reset_device_graph().unwrap());
     assert_eq!(ledger.used(Tier::Device), 0);
 }
 
@@ -12628,6 +12695,15 @@ fn check_terminal_host_writers(profile: &str) {
     let error = step(-2., &state, &mut other).unwrap_err().to_string();
     assert!(error.contains("fixture replay fence failed"), "{error}");
     assert_eq!(other.to_vec_f32(), [16.]);
+    drop(lane);
+    let before = stats();
+    let error = session.reset_device_graph().unwrap_err();
+    assert!(error.to_string().contains("Quarantined"), "{error}");
+    let Err(error) = session.try_capture_with_device_bindings(&inputs, &mut []) else {
+        panic!("an unproven fence must never authorize eager retry");
+    };
+    assert!(error.to_string().contains("Quarantined"), "{error}");
+    assert_eq!(stats(), before);
     assert!(ledger.used(Tier::Device) >= 8);
 }
 
