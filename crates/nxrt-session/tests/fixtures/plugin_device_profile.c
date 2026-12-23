@@ -6,6 +6,7 @@
 static const OrtApi *api;
 static OrtHardwareDevice *advertised;
 static int mode;
+static bool dynamic_scratch;
 static float compiled_weight;
 static size_t copies;
 static size_t growth_bytes;
@@ -41,6 +42,7 @@ static size_t fail_copy_at;
 struct ResidentStream {
     OrtSyncStreamImpl api;
     float *pending;
+    float *scratch;
     float increment;
     struct PairCall *recording;
     bool recorded, fail_flush;
@@ -59,6 +61,10 @@ static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
     float *pending = current->pending;
     if (!pending)
         return api->CreateStatus(ORT_FAIL, "fixture did not submit resident output");
+    if (current->scratch) {
+        *pending = *current->scratch;
+        current->scratch = NULL;
+    }
     *pending += (mode == 18 || mode == 21) ? current->increment : 1;
     if (mode == 18 || mode == 21) current->pending = NULL;
     return NULL;
@@ -199,6 +205,16 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         struct ResidentStream *queue = stream;
         *(float *)y = *(const float *)x;
         queue->pending = y; // The increment only happens during Flush.
+        if (dynamic_scratch && *(const float *)x != 0) {
+            const OrtMemoryInfo *memory;
+            void *scratch = NULL;
+            size_t bytes = *(const float *)x > 8 ? 16 : 8;
+            CHECK(api->GetTensorMemoryInfo(output, &memory));
+            CHECK(api->KernelContext_GetScratchBuffer(context, memory, bytes, &scratch));
+            queue->scratch = scratch;
+            *queue->scratch = *(const float *)x;
+            *(float *)y = -99; // Flush must read the live scratch first.
+        }
         queue->fail_flush = *(const float *)x == -2;
         if (*(const float *)x == -1)
             return api->CreateStatus(ORT_FAIL, "ordered fixture failed after enqueue");

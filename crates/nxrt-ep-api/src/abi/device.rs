@@ -513,8 +513,8 @@ mod bound;
 mod replay;
 pub use bound::{
     CompletedDeviceDispatch, DeviceDispatchInput, FixedDeviceFeedback, FixedDeviceSequence,
-    PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceStream, PreparedDeviceDispatch,
-    PreparedDeviceWarmup,
+    PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceStream, PreparedBudgetedDispatch,
+    PreparedDeviceDispatch,
 };
 pub(super) use bound::{DispatchWorkspace, prepare_dispatch};
 pub use replay::{
@@ -565,16 +565,30 @@ pub(super) struct DeviceScratch {
 }
 
 enum ScratchBacking {
-    Allocating {
-        allocator: Rc<DeviceAllocator>,
-        buffers: Vec<DeviceBuffer>,
-    },
+    Dynamic(bound::DynamicScratch),
     Replay(replay::ScratchLoans),
     Borrowed(bound::DispatchScratch),
-    Warmup(bound::DispatchWarmup),
 }
 
 impl DeviceScratch {
+    // Compute may have ignored a rejected callback. Check before forwarding a
+    // bound output or publishing an ordinary or replayed result.
+    fn require_complete(&self) -> Result<()> {
+        match &self.backing {
+            ScratchBacking::Replay(replay) => replay.require_complete(),
+            ScratchBacking::Borrowed(loans) if loans.refused => Err(kernel_error(
+                "Device Compute ignored a refused scratch request; withhold the outputs and correct the scratch bindings",
+            )),
+            ScratchBacking::Dynamic(dynamic) => match &dynamic.refusal {
+                Some(reason) => Err(kernel_error(format!(
+                    "Device Compute ignored a failed scratch request: {reason}"
+                ))),
+                None => Ok(()),
+            },
+            ScratchBacking::Borrowed(_) => Ok(()),
+        }
+    }
+
     pub(super) fn allocate(
         &mut self,
         info: *const ort::OrtMemoryInfo,
@@ -588,27 +602,18 @@ impl DeviceScratch {
             );
             match &mut self.backing {
                 ScratchBacking::Borrowed(loans) => loans.refused = true,
-                ScratchBacking::Warmup(warmup) => warmup.note_refusal(&error),
+                ScratchBacking::Dynamic(dynamic) => dynamic.note_refusal(&error),
                 _ => {}
             }
             return Err(error);
         }
-        let (allocator, buffers) = match &mut self.backing {
-            ScratchBacking::Allocating { allocator, buffers } => (allocator, buffers),
-            ScratchBacking::Replay(_) => {
-                return Err(kernel_error(
-                    "retained Device scratch must name its compiled slot and dtype; use the active Native replay scratch callback",
-                ));
-            }
-            ScratchBacking::Borrowed(loans) => return loans.allocate(bytes),
-            ScratchBacking::Warmup(warmup) => {
-                return warmup.allocate(self.info, bytes, &mut self.live);
-            }
-        };
-        let buffer = allocator.allocate_scratch(self.info, bytes, &mut self.live)?;
-        let token = buffer.token;
-        buffers.push(buffer);
-        Ok(token)
+        match &mut self.backing {
+            ScratchBacking::Replay(_) => Err(kernel_error(
+                "retained Device scratch must name its compiled slot and dtype; use the active Native replay scratch callback",
+            )),
+            ScratchBacking::Borrowed(loans) => loans.allocate(bytes),
+            ScratchBacking::Dynamic(scratch) => scratch.allocate(self.info, bytes, &mut self.live),
+        }
     }
 
     pub(super) fn allocate_replay(
@@ -1492,6 +1497,15 @@ fn compute_and_flush(
     if let Some(stream) = &context.stream {
         stream.flush(index)?;
     }
+    if let Some(scratch) = context.device_scratch() {
+        scratch
+            .borrow()
+            .require_complete()
+            .map_err(|error| ComputeFailure {
+                error,
+                completed: true,
+            })?;
+    }
     Ok(())
 }
 
@@ -1720,10 +1734,12 @@ fn submit(
     let scratch = stream.as_ref().map(|_| DeviceScratch {
         info: boundary.info,
         live,
-        backing: ScratchBacking::Allocating {
+        // Ordinary invocations are constrained by their governed allocator.
+        backing: ScratchBacking::Dynamic(bound::DynamicScratch::new(
             allocator,
-            buffers: Vec::new(),
-        },
+            Vec::new(),
+            usize::MAX,
+        )),
     });
     let mut context = HostKernelContext::device(device_inputs, outputs, scratch);
     let state = State::create(shared)?;
@@ -2296,6 +2312,8 @@ mod tests {
             static CERTIFIED_STREAM: Cell<usize> = const { Cell::new(0) };
             static REFILL_SOURCE: Cell<usize> = const { Cell::new(0) };
             static TRANSFERS_CREATED: Cell<usize> = const { Cell::new(0) };
+            static EXTRA_SCRATCH: Cell<Option<usize>> = const {Cell::new(None)};
+            static FIRST_SCRATCH: Cell<usize> = const {Cell::new(0)};
             static LAST_SYNC_DESTINATION: Cell<usize> = const { Cell::new(0) };
         }
         unsafe extern "C" fn certify_mock_compute(
@@ -2675,10 +2693,25 @@ mod tests {
                 }
                 *scratch.cast::<u32>() = SCRATCH_MARKER;
                 (*stream.cast::<Stream>()).work.scratch = scratch.cast();
+                FIRST_SCRATCH.with(|slot| slot.set(scratch.addr()));
+                if let Some(bytes) = EXTRA_SCRATCH.with(Cell::get) {
+                    let mut extra = ptr::null_mut();
+                    let status = api.KernelContext_GetScratchBuffer.unwrap()(
+                        ctx, descriptor, bytes, &mut extra,
+                    );
+                    if !status.is_null() {
+                        return status;
+                    }
+                    if extra.is_null() || extra == scratch || extra == dst {
+                        return status_error("extra scratch must have distinct storage");
+                    }
+                }
                 if info.addr() == 5 {
                     // This fixture intentionally ignores the failure after
                     // the first successful workspace allocation.
-                    for bytes in [5, 4] {
+                    // The budgeted path rejects 5 bytes after its first loan.
+                    // The ordinary path reaches the mock allocator's 16-byte limit.
+                    for bytes in [5, 4, 17] {
                         let status = api.KernelContext_GetScratchBuffer.unwrap()(
                             ctx,
                             descriptor,
@@ -3229,7 +3262,14 @@ mod tests {
             let mut output = vec![stream.allocate(4).unwrap()];
             let allocations = DEVICE_ALLOCS.load(Relaxed);
             let error = invocation
-                .prepare_bound_warmup(&stream, &[&first], &mut output, 3, None)
+                .prepare_budgeted_dispatch(
+                    &stream,
+                    &[&first],
+                    &mut output,
+                    &mut Vec::new(),
+                    3,
+                    None,
+                )
                 .unwrap()
                 .run()
                 .err()
@@ -3240,7 +3280,14 @@ mod tests {
             let mut output = vec![stream.allocate(4).unwrap()];
             let allocations = DEVICE_ALLOCS.load(Relaxed);
             let mut warm = invocation
-                .prepare_bound_warmup(&stream, &[&first], &mut output, 4, None)
+                .prepare_budgeted_dispatch(
+                    &stream,
+                    &[&first],
+                    &mut output,
+                    &mut Vec::new(),
+                    4,
+                    None,
+                )
                 .unwrap()
                 .run()
                 .unwrap();
@@ -3248,6 +3295,83 @@ mod tests {
             assert_eq!(warm.outputs.len(), 1);
             assert_eq!(warm.scratch.len(), 1);
             assert_eq!(warm.scratch[0].byte_len(), 4);
+            let address = FIRST_SCRATCH.with(Cell::get);
+            assert_ne!(address, 0);
+            let mut output = vec![
+                warm.outputs
+                    .pop()
+                    .unwrap()
+                    .try_into_allocation()
+                    .ok()
+                    .unwrap(),
+            ];
+            let error = invocation
+                .prepare_budgeted_dispatch(
+                    &stream,
+                    &[&first],
+                    &mut output,
+                    &mut warm.scratch,
+                    3,
+                    None,
+                )
+                .err()
+                .unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("exceeds the current byte budget")
+            );
+            assert_eq!((output.len(), warm.scratch.len()), (1, 1));
+
+            // Each iteration reuses the same exclusive output. Count only
+            // Device allocation misses for the actual scratch requests.
+            for (extra, misses, retired) in [
+                (None, 0, 0),
+                (Some(3), 1, 0),
+                (Some(3), 0, 0),
+                (Some(5), 1, 1),
+                (Some(0), 1, 1),
+                (None, 0, 1),
+            ] {
+                let allocs = DEVICE_ALLOCS.load(Relaxed);
+                let frees = DEVICE_FREES.load(Relaxed);
+                let computes = COMPUTES.load(Relaxed);
+                EXTRA_SCRATCH.with(|slot| slot.set(extra));
+                warm = invocation
+                    .prepare_budgeted_dispatch(
+                        &stream,
+                        &[&first],
+                        &mut output,
+                        &mut warm.scratch,
+                        9,
+                        None,
+                    )
+                    .unwrap()
+                    .run()
+                    .unwrap();
+                assert_eq!(FIRST_SCRATCH.with(Cell::get), address);
+                assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocs + misses);
+                assert_eq!(DEVICE_FREES.load(Relaxed), frees + retired);
+                assert_eq!(COMPUTES.load(Relaxed), computes + 1);
+                assert_eq!(warm.scratch.len(), 1 + usize::from(extra.is_some()));
+                if let Some(size) = extra {
+                    assert_eq!(warm.scratch[1].byte_len(), size.max(1));
+                }
+                let HostOrtValueStorage::Resident(buffer) = &warm.outputs[0].0.storage else {
+                    panic!("expected a resident output");
+                };
+                // SAFETY: the fixture uses a live, fenced u32 allocation.
+                assert_eq!(unsafe { *buffer.token.cast::<u32>() }, 44);
+                output.push(
+                    warm.outputs
+                        .pop()
+                        .unwrap()
+                        .try_into_allocation()
+                        .ok()
+                        .unwrap(),
+                );
+            }
+            drop(output);
             let mut first_call = invocation
                 .prepare_bound_dispatch(
                     &stream,
@@ -5116,12 +5240,25 @@ mod tests {
             let input = invocation
                 .upload_input(0, &42_u32.to_ne_bytes(), None)
                 .unwrap();
+            // A successful plugin status cannot mask a rejected allocation,
+            // even outside the explicitly budgeted path.
+            let error = invocation
+                .run(vec![PluginDeviceInput::Host(&42_u32.to_ne_bytes())], None)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("allocator rejected 17 bytes"), "{error}");
+            assert_eq!(
+                *owner.device.as_ref().unwrap().transaction.lock().unwrap(),
+                DeviceTransaction::Idle
+            );
             let stream = invocation.open_device_stream().unwrap();
             let mut warm = invocation
-                .prepare_bound_warmup(
+                .prepare_budgeted_dispatch(
                     &stream,
                     &[&input],
                     &mut vec![stream.allocate(4).unwrap(), stream.allocate(4).unwrap()],
+                    &mut vec![stream.allocate(4).unwrap()],
                     8,
                     None,
                 )
@@ -5141,8 +5278,8 @@ mod tests {
             assert_eq!(error.contains("quarantined"), fail_fence, "{error}");
             assert_eq!(
                 DEVICE_ALLOCS.load(Relaxed),
-                allocs + 1,
-                "retry after refusal must not allocate"
+                allocs,
+                "reuse the completed loan and never allocate after refusal"
             );
             assert_eq!(
                 DEVICE_FREES.load(Relaxed),
