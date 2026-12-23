@@ -9,10 +9,11 @@ import onnx_ir as ir
 from onnxscript import GraphBuilder
 
 if __package__:
-    from . import export_precision
+    from . import export_precision, onnx_verify
     from .onnx_projections import OPSET
 else:
     import export_precision
+    import onnx_verify
     from onnx_projections import OPSET
 
 
@@ -39,8 +40,16 @@ def target_taps(config, layout, depth):
     return [ports[i] for i in ids]
 
 
-def export_graphs(out, config, taps, music_ids, max_pos, tensor, *, sample=None, draft_width=None):
-    """The tensor callback returns source views, including contiguous vocabulary slices."""
+def export_graphs(
+    out, config, taps, music_ids, max_pos, tensor, *, sample=None, sample_history=None, draft_width=None,
+):
+    """The tensor callback returns source views, including contiguous vocabulary slices.
+
+    A proposal sampler must declare how many preceding tokens it reads.
+    The callback receives a window-local index and matching random draws.
+    """
+    if sample is not None and (type(sample_history) is not int or sample_history < 0):
+        raise ValueError(f"Set sample_history to the sampler's nonnegative lookback, got {sample_history}")
     # The drafter declares its own RMSNorm convention, independent of the target.
     model_type = config.get("model_type")
     if model_type not in ("qwen3", "qwen3_5"):
@@ -216,8 +225,9 @@ def export_graphs(out, config, taps, music_ids, max_pos, tensor, *, sample=None,
                     codes = gb.input("codes", dtype=ir.DataType.INT64, shape=["frames"])
                     draws = gb.input("draws", dtype=ir.DataType.FLOAT, shape=["frames"])
                     limit = op.Min(op.Sub(op.Sub(op.Shape(codes), index), [1]), [block])
-                    codes = op.Concat(codes, [0] * block, axis=0)
-                    draws = op.Concat(draws, [0.0] * block, axis=0)
+                    codes, index, draws = onnx_verify.proposal_window(
+                        op, codes, index, draws, history=sample_history, width=block,
+                    )
                     previous = anchor
                     proposals = []
                     masses = []
