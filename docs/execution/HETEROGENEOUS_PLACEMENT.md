@@ -66,7 +66,11 @@ The comparison rejects memory ceilings and soft preferences rather than
 pretending to price memory it does not know. It neither rediscovers nor
 compiles the offers. A calibrated alternative must be strictly faster
 to displace a priced priority cover; missing work, lower bounds, and ties
-preserve priority. Automatic discovery does not enumerate competing covers.
+preserve priority. `HostRegionOffers::search` can enumerate alternatives from
+the same snapshot, using provider order at each uncovered source node. It
+bounds the additional trials, skips unschedulable covers, and checks memory
+and residency with the caller's admission callback before comparing costs.
+This explicit search does not change ordinary session placement.
 
 The highest-priority provider that supports a node owns it. Unsupported-by-all
 errors report the node/domain/opset, provider order, and each provider's decline
