@@ -6,7 +6,9 @@ application:
 - `author` composes a new gated residual topology with `Module`, selects it
   through the optional host, and lowers a custom PT2 tensor op to standard
   ONNX. It also checks dispatch, cancellation, limits, missing owners and
-  required semantic rejection.
+  required semantic rejection. A second example builds one graph, writes
+  the opt-in pkg.nxrt.state v1 variant, then consumes the same component
+  with `expand_kv()` to emit portable ONNX without a second forward.
 - `checkpoint` registers its own manifest convention and Transformers config
   resolver. It reuses the built-in typed dense model over admitted SafeTensors.
   The result keeps its original owner after the host is dropped.
@@ -21,7 +23,10 @@ bytes, after the source directory has been deleted. It compares all three
 Native CPU results to scalar formulas. For the audio-conditioned decoder it
 compares split and single-pass logits and checks both KV tensors against
 the exact expected features. The reader supplies the explicit feedback
-tensors directly. The example needs no tokenizer or runtime plugin.
+tensors directly. Another test uses the public loader and session APIs to
+hand the portable result to the guarded variant after dropping the producer.
+It checks both KV outputs and rejects a third token past capacity. The
+examples need no tokenizer or runtime plugin.
 
 ## Run against release archives without publishing
 
@@ -43,8 +48,8 @@ loopback sparse registry. Each example is copied to a fresh standalone Cargo
 workspace with its own lockfile. It rejects path/git and replacement sources
 for workspace packages, runtime/EP dependencies in the authoring examples, and importer/ORT
 dependencies in the execution-only example. Cargo tests run locked and offline
-after resolution. A success receipt requires exactly **5 authoring**, **3
-checkpoint**, and **3 Native** tests with zero ignored. `--construction-only`
+after resolution. A success receipt requires exactly **6 authoring**, **3
+checkpoint**, and **4 Native** tests with zero ignored. `--construction-only`
 skips the separate Native reader; it is not evidence of runtime execution.
 
 If direct crates.io downloads are unavailable, pass `--external-index

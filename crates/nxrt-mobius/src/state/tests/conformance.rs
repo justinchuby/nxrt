@@ -637,6 +637,68 @@ fn window_replays_chunk_partitions_and_flush_is_distinct_from_empty_push() {
         assert_eq!(flush[4].to_vec_i64(), [9]);
         assert_eq!(flush[5].to_vec_i64(), [9]);
         assert_eq!(flush[6].as_bytes(), [1]);
+        // Every subset of the eight inter-sample boundaries, including
+        // one-sample chunks. The final chunk carries EOS in this arm.
+        for cuts in 0..(1 << (audio.len() - 1)) {
+            let mut start = 0;
+            let mut current: Option<Vec<Tensor>> = None;
+            let mut frames = Vec::new();
+            let mut origins = Vec::new();
+            for end in 1..=audio.len() {
+                let last = end == audio.len();
+                if !last && cuts & (1 << (end - 1)) == 0 {
+                    continue;
+                }
+                let prior = current.as_deref().map_or(seed.as_slice(), |out| &out[3..]);
+                let out = run(&mut session, &audio[start..end], last, prior);
+                assert_eq!(out[2].as_bytes(), [1]);
+                frames.extend(out[0].to_vec_f32());
+                origins.extend(out[1].to_vec_i64());
+                let origin = if last {
+                    end
+                } else {
+                    end.saturating_sub(2) / 2 * 2
+                };
+                assert_eq!(out[4].to_vec_i64(), [end as i64]);
+                assert_eq!(out[5].to_vec_i64(), [origin as i64]);
+                let mut overlap = [0.; 3];
+                overlap[..end - origin].copy_from_slice(&audio[origin..end]);
+                assert_eq!(out[3].to_vec_f32(), overlap);
+                current = Some(out);
+                start = end;
+            }
+            assert_eq!(frames, expected, "cuts {cuts:b}");
+            assert_eq!(
+                origins,
+                (0..expected.len() as i64 / 4)
+                    .map(|i| 2 * i)
+                    .collect::<Vec<_>>()
+            );
+        }
+        // Even an aligned origin cannot advance until a previous frame
+        // was complete. A failed restore must not consume the new chunk.
+        for (cursor, origin) in [
+            (2, 2),
+            (3, 2),
+            (4, 1),
+            (5, 0),
+            (0, -1),
+            (i64::MAX, i64::MAX - 3),
+        ] {
+            let bad = [
+                float(&[3], &[7., 8., 9.]),
+                int(&[], &[cursor]),
+                int(&[], &[origin]),
+                boolean(false),
+            ];
+            let out = run(&mut session, &[10.], true, &bad);
+            assert_eq!(out[2].as_bytes(), [0], "cursor {cursor}, origin {origin}");
+            assert!(out[0].to_vec_f32().is_empty());
+            assert!(out[1].to_vec_i64().is_empty());
+            for (old, new) in bad.iter().zip(&out[3..]) {
+                assert_eq!(old.as_bytes(), new.as_bytes());
+            }
+        }
         let repeated = run(&mut session, &[], true, &flush[3..]);
         let closed = run(&mut session, &[10.], false, &flush[3..]);
         assert!(repeated[0].to_vec_f32().is_empty());
@@ -787,4 +849,254 @@ fn narrow_linear_attention_output_does_not_round_the_recurrence_or_cut() {
     let resumed = run(&mut session, 2, &cut);
     assert_eq!(resumed[1].to_vec_f32(), [1024.5, 1024.75]);
     assert_eq!(resumed[2].as_bytes(), steps[2].as_bytes());
+}
+
+#[test]
+fn philox_distributions_advance_whole_blocks_and_abort_keeps_the_parent() {
+    let mut g = builder();
+    let stream = g.rng_input("stream", "rng", "next").unwrap();
+    let (uniform, second) = g.ops().rng_uniform_block(&stream).unwrap();
+    let (normal, third) = g.ops().rng_normal_block(&second).unwrap();
+    // Unused samples must not cause the live successor to lose one advance.
+    let (_, end) = g.ops().rng_uniform_block(&third).unwrap();
+    g.output("uniform", &uniform).unwrap();
+    g.output("normal", &normal).unwrap();
+    g.rng_output(&stream, &end).unwrap();
+    let graph = g.finish_component().unwrap().into_parts().0;
+    let mut s = InferenceSession::builder()
+        .model_graph(graph, Arc::new(WeightStore::new()))
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap();
+    let seed = Tensor::from_raw(DataType::Uint32, vec![6], &[0; 24]).unwrap();
+    let candidate = s.run(&[("rng", &seed)]).unwrap();
+    // Reject the candidate instead of passing its successor. An unrelated
+    // invalid request in the same session cannot advance the stream either.
+    assert!(s.run(&[]).is_err());
+    let retry = s.run(&[("rng", &seed)]).unwrap();
+    for (a, b) in candidate.iter().zip(&retry) {
+        assert_eq!(a.as_bytes(), b.as_bytes());
+    }
+    let first = [0x6627e8d5_u32, 0xe169c58d, 0xbc57ac4c, 0x9b00dbd8];
+    assert_eq!(
+        retry[0].to_vec_f32(),
+        first.map(|x| ((x >> 8) as f32) / 16_777_216.)
+    );
+    let second = [0xf8e4cca4_u32, 0x5cb200db, 0xb1a574eb, 0x097eff67];
+    let units = second.map(|x| (f64::from(x >> 9) + 0.5) / 8_388_608.);
+    let samples = retry[1].to_vec_f32();
+    assert_eq!(samples.len(), 4);
+    for (pair, uv) in samples.chunks_exact(2).zip(units.chunks_exact(2)) {
+        let r = (-2.0 * uv[0].ln()).sqrt();
+        let (sin, cos) = (std::f64::consts::TAU * uv[1]).sin_cos();
+        for (&actual, expected) in pair.iter().zip([r * cos, r * sin]) {
+            assert!(
+                (f64::from(actual) - expected).abs() < 2e-6,
+                "{actual} vs {expected}"
+            );
+        }
+    }
+    assert_eq!(
+        retry[2].as_bytes(),
+        [3_u32, 0, 0, 0, 0, 0].map(u32::to_le_bytes).concat()
+    );
+    assert_eq!(seed.as_bytes(), [0; 24]);
+}
+
+#[test]
+fn speculative_cuts_replay_hybrid_state_and_keep_the_decision_draws() -> Result<()> {
+    // One graph has a growing history and a lossy recurrence. The sampler
+    // belongs to the caller and draws once per check, then once for the
+    // replacement (or bonus). The pending token has not entered the model.
+    let mut g = builder();
+    let past = g.symbol("past")?;
+    let t = g.symbol("tokens")?;
+    let kv = g.kv_input("kv", 0, spec(), past)?;
+    let matrix = g.recurrent_state_input(
+        names("linear", "m", "next_m"),
+        RecurrentStateSpec {
+            batch: 1.into(),
+            heads: nz(1),
+            key_width: nz(1),
+            value_width: nz(1),
+            dtype: DataType::Float32,
+        },
+    )?;
+    let q = g.input("q", DataType::Float32, vec![1.into(); 4])?;
+    let k = g.input(
+        "k",
+        DataType::Float32,
+        vec![1.into(), 1.into(), t, 1.into()],
+    )?;
+    let v = g.input(
+        "v",
+        DataType::Float32,
+        vec![1.into(), 1.into(), t, 1.into()],
+    )?;
+    let mut op = g.ops();
+    let next = op.kv_append(&kv, &k, &v)?;
+    let context = op.kv_attention(&q, &next, None)?;
+    let keys = op.reshape_to(&k, &[1, -1, 1])?;
+    let values = op.reshape_to(&v, &[1, -1, 1])?;
+    let linear = op.linear_attention(
+        LinearAttentionInputs {
+            query: &keys,
+            key: &keys,
+            value: &values,
+            update: LinearAttentionUpdate::Linear,
+        },
+        &matrix,
+        LinearAttentionOptions {
+            query_heads: nz(1),
+            key_heads: nz(1),
+            value_heads: None,
+            scale: 1.,
+            trajectory: false,
+        },
+    )?;
+    g.output("last_context", &context)?;
+    g.output("linear_output", &linear.output)?;
+    g.kv_output(&kv, &next)?;
+    g.recurrent_state_output(&matrix, &linear.next)?;
+    let mut model = session(g.finish_component()?.into_parts().0);
+    let mut run = |state: &[Tensor], xs: &[f32]| {
+        let shape = [1, 1, xs.len(), 1];
+        model
+            .run(&[
+                ("past_key_values.0.key", &state[0]),
+                ("past_key_values.0.value", &state[1]),
+                ("m", &state[2]),
+                ("q", &float(&[1; 4], &[0.])),
+                ("k", &float(&shape, &vec![1.; xs.len()])),
+                ("v", &float(&shape, xs)),
+            ])
+            .unwrap()
+    };
+    let mut g = builder();
+    let rng = g.rng_input("sampler", "stream", "next")?;
+    let (sample, next) = g.ops().rng_draw_block(&rng)?;
+    g.output("draw", &sample)?;
+    g.rng_output(&rng, &next)?;
+    let mut sampler = session(g.finish_component()?.into_parts().0);
+    let mut draw = |stream: &Tensor| sampler.run(&[("stream", stream)]).unwrap();
+    let seed = Tensor::from_raw(DataType::Uint32, vec![6], &[0; 24]).unwrap();
+    let empty = || float(&[1, 1, 0, 1], &[]);
+    let prefix = run(&[empty(), empty(), float(&[1; 4], &[10.])], &[2.]);
+    let parent = &prefix[2..];
+    let proposals = [1., 2., 4., 8.];
+    let candidate = run(parent, &proposals);
+    assert_eq!(candidate[4].to_vec_f32(), [27.]);
+    let mut ordinary = prefix.clone();
+    let mut checks = draw(&seed);
+    for accepted in 0..=4 {
+        let recovered = if accepted == 0 {
+            prefix.clone()
+        } else {
+            run(parent, &proposals[..accepted])
+        };
+        for (a, b) in recovered[2..].iter().zip(&ordinary[2..]) {
+            assert_eq!(a.shape, b.shape);
+            assert_eq!(a.as_bytes(), b.as_bytes());
+        }
+        // Cancel after sampling, retry from the joint checkpoint. Compare
+        // against the incremental stream, including the failed check.
+        let mut replay = draw(&seed);
+        for _ in 0..accepted.min(3) {
+            replay = draw(&replay[1]);
+        }
+        let pending = draw(&replay[1]);
+        let expected = draw(&checks[1]);
+        for (a, b) in pending.iter().zip(&expected) {
+            assert_eq!(a.as_bytes(), b.as_bytes());
+        }
+        assert_eq!(pending[1].as_bytes()[0] as usize, (accepted + 1).min(4) + 1);
+        let replacement = [f32::from(pending[0].as_bytes()[0])];
+        let actual = run(&recovered[2..], &replacement);
+        let reference = run(&ordinary[2..], &replacement);
+        for (a, b) in actual.iter().zip(reference) {
+            assert_eq!(a.as_bytes(), b.as_bytes());
+        }
+        if let Some(token) = proposals.get(accepted) {
+            ordinary = run(&ordinary[2..], std::slice::from_ref(token));
+            if accepted < 3 {
+                checks = draw(&checks[1]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn logical_streams_survive_worker_reordering_and_odd_sample_counts() {
+    fn worker(streams: &[[u32; 6]]) -> Vec<(Vec<f32>, Vec<f32>)> {
+        let mut g = builder();
+        let rng = g.rng_input("noise", "rng", "next").unwrap();
+        let mut op = g.ops();
+        let (u, state) = op.rng_uniform_block(&rng).unwrap();
+        let three = op
+            .onnx("Gather", &[(&u).into(), Input::Ints(&[0, 1, 2])], &[])
+            .unwrap();
+        let (z, next) = op.rng_normal_block(&state).unwrap();
+        g.output("uniform", &three).unwrap();
+        g.output("normal", &z).unwrap();
+        g.rng_output(&rng, &next).unwrap();
+        let mut s = session(g.finish_component().unwrap().into_parts().0);
+        streams
+            .iter()
+            .map(|stream| {
+                let input = Tensor::from_raw(
+                    DataType::Uint32,
+                    vec![6],
+                    &stream.map(u32::to_le_bytes).concat(),
+                )
+                .unwrap();
+                let output = s.run(&[("rng", &input)]).unwrap();
+                let mut expected = *stream;
+                expected[0] = 2;
+                assert!(
+                    output[2].as_bytes() == expected.map(u32::to_le_bytes).concat(),
+                    "Philox4x32-10 stream position mismatch"
+                );
+                (output[0].to_vec_f32(), output[1].to_vec_f32())
+            })
+            .collect()
+    }
+    let labels = (1..=256)
+        .map(|i| NonZeroU64::new(i).unwrap())
+        .collect::<Vec<_>>();
+    let mut streams = PhiloxSeed::new(17).split(&labels).unwrap();
+    let expected = worker(&streams);
+    streams.reverse();
+    let reordered = std::thread::scope(|scope| {
+        let (a, b) = streams.split_at(91);
+        let left = scope.spawn(|| worker(a));
+        let right = worker(b);
+        left.join()
+            .unwrap()
+            .into_iter()
+            .chain(right)
+            .rev()
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(expected.len(), reordered.len());
+    for (a, b) in expected.iter().zip(&reordered) {
+        assert_eq!(a.0.len(), 3);
+        assert_eq!(a.1.len(), 4);
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1, b.1);
+    }
+    // Fixed labels make these broad smoke checks deterministic. Exact
+    // algorithm and lane order are pinned by the known-answer tests.
+    let u = expected
+        .iter()
+        .flat_map(|x| x.0.iter().copied())
+        .collect::<Vec<_>>();
+    let z = expected
+        .iter()
+        .flat_map(|x| x.1.iter().copied())
+        .collect::<Vec<_>>();
+    assert!(u.iter().all(|x| (0.0..1.0).contains(x)));
+    assert!((u.iter().sum::<f32>() / u.len() as f32 - 0.5).abs() < 0.05);
+    assert!((z.iter().sum::<f32>() / z.len() as f32).abs() < 0.12);
+    assert!((z.iter().map(|x| x * x).sum::<f32>() / z.len() as f32 - 1.).abs() < 0.2);
 }
