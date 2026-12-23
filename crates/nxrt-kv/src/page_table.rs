@@ -535,46 +535,48 @@ fn resolve_layer_index(layer: i32, num_layers: usize) -> Result<usize, KvError> 
     Ok(resolved as usize)
 }
 
-/// KV tensor geometry (`num_kv_heads` × `head_dim`) for a single layer.
-///
-/// Different transformer layers may declare different geometry (e.g. Gemma-4
-/// E2B uses `head_dim` 256 for sliding/local layers and 512 for full/global
-/// layers). The page table stores one of these per layer so that page sizing,
-/// writes, and materialization all use the correct per-layer byte stride.
+/// One layer shares a head count and positions across K and V. Their
+/// physical row strides are independent, even within the same page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayerTensorConfig {
     pub num_kv_heads: usize,
-    pub head_dim: usize,
+    pub key_width: usize,
+    pub value_width: usize,
 }
 
 impl LayerTensorConfig {
+    /// Equal-width keys and values.
     pub const fn new(num_kv_heads: usize, head_dim: usize) -> Self {
+        Self::with_widths(num_kv_heads, head_dim, head_dim)
+    }
+
+    pub const fn with_widths(num_kv_heads: usize, key_width: usize, value_width: usize) -> Self {
         Self {
             num_kv_heads,
-            head_dim,
+            key_width,
+            value_width,
         }
     }
 
-    /// Number of f32 scalars for one token of this layer's key (or value).
-    pub const fn f32_len_per_token(self) -> usize {
-        self.num_kv_heads * self.head_dim
+    pub const fn width(self, kind: KvKind) -> usize {
+        match kind {
+            KvKind::Key => self.key_width,
+            KvKind::Value => self.value_width,
+        }
+    }
+
+    pub const fn f32_len_per_token(self, kind: KvKind) -> usize {
+        self.num_kv_heads * self.width(kind)
     }
 
     pub const fn validate(self) -> bool {
-        self.num_kv_heads > 0 && self.head_dim > 0
+        self.num_kv_heads > 0 && self.key_width > 0 && self.value_width > 0
     }
 }
 
-/// Tensor geometry and scalar type for one physical page.
-///
-/// This is the *uniform* descriptor: it assumes every layer shares
-/// `num_kv_heads`/`head_dim`. Heterogeneous models are configured through
-/// [`PagedKvCache::new_with_layer_tensor_configs`](crate::PagedKvCache) /
-/// [`PageTable::new_with_layer_configs`], which carry a per-layer
-/// [`LayerTensorConfig`]. When a heterogeneous cache is built, its retained
-/// `PageTensorConfig` reports layer 0's geometry so uniform callers keep
-/// compiling; the authoritative per-layer geometry lives in
-/// [`PageTable::layer_configs`].
+/// Uniform construction shorthand. Use [`LayerTensorConfig`] for heterogeneous
+/// layers or asymmetric keys and values. The page table retains the expanded
+/// per-layer geometry for both construction paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageTensorConfig {
     pub num_layers: usize,
@@ -635,6 +637,7 @@ pub struct Page {
 
 #[derive(Debug, Clone, Copy)]
 struct ComponentStorage {
+    width: usize,
     dtype: KvDType,
     data_offset: usize,
     quantized_offset: usize,
@@ -663,11 +666,13 @@ impl Page {
             for (layer, geom) in layer_configs.iter().enumerate() {
                 // Per-layer geometry: heterogeneous head_dim / num_kv_heads mean
                 // each component (layer, key|value) can have a different length.
-                let component_len = geom.num_kv_heads * page_size * geom.head_dim;
                 let scale_slots = geom.num_kv_heads * page_size;
                 for kind in [KvKind::Key, KvKind::Value] {
+                    let width = geom.width(kind);
+                    let component_len = scale_slots * width;
                     let dtype = quant_config.dtype(layer, kind);
                     storage_layout.push(ComponentStorage {
+                        width,
                         dtype,
                         data_offset: data_len,
                         quantized_offset: quantized_len,
@@ -811,7 +816,7 @@ impl Page {
         self.store.allocated_bytes()
     }
 
-    pub fn reset_storage(&mut self, _config: Option<PageTensorConfig>) {
+    pub fn reset_storage(&mut self) {
         self.filled = 0;
         self.store.reset_storage();
     }
@@ -819,12 +824,10 @@ impl Page {
     /// Read one scalar for `(component, head, token_offset, dim)`.
     ///
     /// `component` is the flat K/V component index `layer * 2 + kv`
-    /// (`0 = key`, `1 = value`). `head_dim` is this layer's head dimension, so
-    /// heterogeneous-geometry layers each address their own component slab.
+    /// (`0 = key`, `1 = value`). The component owns its row stride.
     pub fn value_at_slot(
         &self,
         page_size: usize,
-        head_dim: usize,
         component: usize,
         head: usize,
         token_offset: usize,
@@ -835,6 +838,7 @@ impl Page {
             .host_view()
             .ok_or(KvError::PageNotHostAddressable(self.id))?;
         let storage = self.storage_layout[component];
+        let head_dim = storage.width;
         let head_len = page_size * head_dim;
         let within = head * head_len + token_offset * head_dim + dim;
         Ok(match storage.dtype {
@@ -866,8 +870,7 @@ impl Page {
     /// Store one token's `head_dim` values for a single `(component, head)` slot.
     ///
     /// `component` is the flat K/V component index `layer * 2 + kv` (`0 = key`,
-    /// `1 = value`). `head_dim`/`page_size` are this layer's geometry, so
-    /// heterogeneous-geometry layers write into their own component slab. For
+    /// `1 = value`). Each component owns its row stride. For
     /// quantized components this computes a per-`(head, token)` scale from
     /// *only* this token's values and writes only this token's bytes, so
     /// previously-stored tokens in the page are never dequantized or
@@ -876,18 +879,22 @@ impl Page {
     pub fn write_head_token(
         &mut self,
         page_size: usize,
-        head_dim: usize,
         component: usize,
         head: usize,
         token_offset: usize,
         values: &[f32],
     ) -> Result<(), KvError> {
-        debug_assert_eq!(values.len(), head_dim);
+        if values.len() != self.storage_layout[component].width {
+            return Err(KvError::InvalidTensorShape(
+                "supply one head row matching this KV component width",
+            ));
+        }
         let view = self
             .store
             .host_view_mut()
             .ok_or(KvError::PageNotHostAddressable(self.id))?;
         let storage = self.storage_layout[component];
+        let head_dim = storage.width;
         let head_len = page_size * head_dim;
         let within = head * head_len + token_offset * head_dim;
         match storage.dtype {
@@ -957,12 +964,12 @@ impl Page {
     pub fn head_token_f32(
         &self,
         page_size: usize,
-        head_dim: usize,
         component: usize,
         head: usize,
         token_offset: usize,
     ) -> Option<&[f32]> {
         let storage = self.storage_layout[component];
+        let head_dim = storage.width;
         if storage.dtype != KvDType::F32 {
             return None;
         }
@@ -1085,16 +1092,8 @@ pub struct PageTable {
     free_pages: HashMap<Device, Vec<PageId>>,
     /// Tokens per page.
     pub page_size: usize,
-    /// Optional tensor storage layout.
-    ///
-    /// For heterogeneous-geometry caches this reports layer 0's geometry (so
-    /// uniform callers keep working); the authoritative per-layer geometry is
-    /// [`PageTable::layer_configs`].
-    pub tensor_config: Option<PageTensorConfig>,
-    /// Authoritative per-layer KV geometry (`num_kv_heads`/`head_dim`).
-    ///
-    /// Empty when no tensor storage is configured. Length equals the layer
-    /// count and every layer may declare a different `head_dim`/`num_kv_heads`.
+    /// Per-layer head count and component widths. Empty for a page table
+    /// without tensor storage.
     pub layer_configs: Vec<LayerTensorConfig>,
     /// Per-layer key/value precision policy.
     pub quant_config: Option<KvQuantConfig>,
@@ -1148,7 +1147,6 @@ impl Clone for PageTable {
             pages: self.pages.clone(),
             free_pages: self.free_pages.clone(),
             page_size: self.page_size,
-            tensor_config: self.tensor_config,
             layer_configs: self.layer_configs.clone(),
             quant_config: self.quant_config.clone(),
             stats: self.stats,
@@ -1381,9 +1379,8 @@ impl PageTable {
 
     /// Build a page table with **heterogeneous** per-layer KV geometry.
     ///
-    /// Each entry in `layer_configs` declares that layer's `num_kv_heads`/
-    /// `head_dim`; layers may differ (e.g. sliding layers use a smaller
-    /// `head_dim` than full/global layers). Every layer uses `dtype`.
+    /// Each layer declares a head count and two component widths.
+    /// Every component uses `dtype`.
     pub fn new_with_layer_configs(
         page_size: usize,
         num_gpu_pages: usize,
@@ -1391,14 +1388,13 @@ impl PageTable {
         layer_configs: Vec<LayerTensorConfig>,
     ) -> Self {
         let quant_config = KvQuantConfig::homogeneous(dtype, layer_configs.len());
-        Self::new_with_layer_storage(page_size, num_gpu_pages, dtype, layer_configs, quant_config)
+        Self::new_with_layer_storage(page_size, num_gpu_pages, layer_configs, quant_config)
     }
 
     /// Heterogeneous per-layer geometry with an explicit KV precision policy.
     pub fn new_with_layer_quant_config(
         page_size: usize,
         num_gpu_pages: usize,
-        dtype: KvDType,
         layer_configs: Vec<LayerTensorConfig>,
         quant_config: KvQuantConfig,
     ) -> Result<Self, KvError> {
@@ -1410,7 +1406,6 @@ impl PageTable {
         Ok(Self::new_with_layer_storage(
             page_size,
             num_gpu_pages,
-            dtype,
             layer_configs,
             quant_config,
         ))
@@ -1419,7 +1414,6 @@ impl PageTable {
     fn new_with_layer_storage(
         page_size: usize,
         num_gpu_pages: usize,
-        dtype: KvDType,
         layer_configs: Vec<LayerTensorConfig>,
         quant_config: KvQuantConfig,
     ) -> Self {
@@ -1428,24 +1422,7 @@ impl PageTable {
             layer_configs.iter().all(|geom| geom.validate()),
             "invalid per-layer tensor config"
         );
-        // Retain a representative uniform descriptor (layer 0 geometry) so
-        // uniform callers that read `tensor_config` keep working.
-        // TODO(W3): remove uniform `tensor_config` accessor after engine
-        // migrates to per-layer geometry.
-        let representative = PageTensorConfig {
-            num_layers: layer_configs.len(),
-            num_kv_heads: layer_configs[0].num_kv_heads,
-            head_dim: layer_configs[0].head_dim,
-            page_size,
-            dtype,
-        };
-        Self::build(
-            page_size,
-            num_gpu_pages,
-            Some(representative),
-            layer_configs,
-            Some(quant_config),
-        )
+        Self::build(page_size, num_gpu_pages, layer_configs, Some(quant_config))
     }
 
     fn new_with_storage(
@@ -1464,19 +1441,12 @@ impl PageTable {
         let layer_configs = tensor_config
             .map(PageTensorConfig::to_layer_configs)
             .unwrap_or_default();
-        Self::build(
-            page_size,
-            num_gpu_pages,
-            tensor_config,
-            layer_configs,
-            quant_config,
-        )
+        Self::build(page_size, num_gpu_pages, layer_configs, quant_config)
     }
 
     fn build(
         page_size: usize,
         num_gpu_pages: usize,
-        tensor_config: Option<PageTensorConfig>,
         layer_configs: Vec<LayerTensorConfig>,
         quant_config: Option<KvQuantConfig>,
     ) -> Self {
@@ -1508,7 +1478,6 @@ impl PageTable {
             pages,
             free_pages: free_map,
             page_size,
-            tensor_config,
             layer_configs,
             quant_config,
             stats: PageStats::default(),
@@ -1545,15 +1514,15 @@ impl PageTable {
             &layer_configs,
             Some(&quant_config),
         );
+        if planned > isize::MAX as u64 {
+            return Err(KvError::InvalidTensorShape(
+                "paged KV pool exceeds addressable storage, reduce its dimensions or page count",
+            ));
+        }
         let lease =
             governor.reserve(tier, planned, nxrt_memory_api::MemoryRole::KvCache, holder)?;
-        let mut table = Self::new_with_layer_storage(
-            page_size,
-            num_gpu_pages,
-            dtype,
-            layer_configs,
-            quant_config,
-        );
+        let mut table =
+            Self::new_with_layer_storage(page_size, num_gpu_pages, layer_configs, quant_config);
         // Checked in release too, not just debug. An under-plan means the pool
         // occupies more than it leased while the ledger reports success, which
         // is the one failure this contract exists to prevent -- so it must not
@@ -1624,18 +1593,17 @@ impl PageTable {
         let f32_bytes = size_of::<f32>() as u64;
         let mut per_page = 0u64;
         for (layer, geom) in layer_configs.iter().enumerate() {
-            let component_len = (geom.num_kv_heads * page_size * geom.head_dim) as u64;
-            let scale_slots = (geom.num_kv_heads * page_size) as u64;
+            let scale_slots = (geom.num_kv_heads as u64).saturating_mul(page_size as u64);
             for kind in [KvKind::Key, KvKind::Value] {
+                let component_len = scale_slots.saturating_mul(geom.width(kind) as u64);
                 per_page = per_page.saturating_add(match quant_config.dtype(layer, kind) {
                     KvDType::Fp8E4M3FnUnit => component_len,
                     KvDType::BF16 | KvDType::F16 => {
                         component_len.saturating_mul(size_of::<half::f16>() as u64)
                     }
                     KvDType::F32 => component_len.saturating_mul(f32_bytes),
-                    KvDType::Int8 => component_len.saturating_add(scale_slots * f32_bytes),
-                    KvDType::Fp8E4M3Fn | KvDType::Fp8E5M2 => {
-                        component_len.saturating_add(scale_slots * f32_bytes)
+                    KvDType::Int8 | KvDType::Fp8E4M3Fn | KvDType::Fp8E5M2 => {
+                        component_len.saturating_add(scale_slots.saturating_mul(f32_bytes))
                     }
                 });
             }
@@ -1782,7 +1750,7 @@ impl PageTable {
         {
             if let Some(page) = self.pages.get_mut(&page_id) {
                 page.ref_count = 1;
-                page.reset_storage(self.tensor_config);
+                page.reset_storage();
                 self.clock += 1;
                 page.last_access = self.clock;
             }
@@ -1818,7 +1786,7 @@ impl PageTable {
             page.ref_count = page.ref_count.saturating_sub(1);
             transition = Some((previous, page.ref_count));
             if page.ref_count == 0 {
-                page.reset_storage(self.tensor_config);
+                page.reset_storage();
                 let device = page.residency();
                 self.free_pages.entry(device).or_default().push(page_id);
                 self.stats.frees += 1;
@@ -2365,26 +2333,16 @@ mod migration_tests {
         let mut table = PageTable::new_with_layer_quant_config(
             2,
             1,
-            KvDType::F32,
-            vec![
-                LayerTensorConfig {
-                    num_kv_heads: 1,
-                    head_dim: 2,
-                },
-                LayerTensorConfig {
-                    num_kv_heads: 1,
-                    head_dim: 2,
-                },
-            ],
+            vec![LayerTensorConfig::new(1, 2), LayerTensorConfig::new(1, 2)],
             quant,
         )
         .unwrap();
         let page_id = table.allocate(Device::Gpu(0)).unwrap();
         let page = table.pages.get_mut(&page_id).unwrap();
-        page.write_head_token(2, 2, 0, 0, 0, &[1.25, -2.5]).unwrap();
-        page.write_head_token(2, 2, 1, 0, 0, &[3.0, -6.0]).unwrap();
-        page.write_head_token(2, 2, 2, 0, 0, &[0.75, -1.5]).unwrap();
-        page.write_head_token(2, 2, 3, 0, 0, &[9.5, -4.25]).unwrap();
+        page.write_head_token(2, 0, 0, 0, &[1.25, -2.5]).unwrap();
+        page.write_head_token(2, 1, 0, 0, &[3.0, -6.0]).unwrap();
+        page.write_head_token(2, 2, 0, 0, &[0.75, -1.5]).unwrap();
+        page.write_head_token(2, 3, 0, 0, &[9.5, -4.25]).unwrap();
         page.filled = 1;
         page.ref_count = 3;
         page.last_access = 77;
@@ -2407,17 +2365,14 @@ mod migration_tests {
             2,
             1,
             KvDType::F16,
-            vec![LayerTensorConfig {
-                num_kv_heads: 1,
-                head_dim: 2,
-            }],
+            vec![LayerTensorConfig::new(1, 2)],
         );
         let id = table.allocate(Device::Gpu(0)).unwrap();
         table
             .pages
             .get_mut(&id)
             .unwrap()
-            .write_head_token(2, 2, 1, 0, 1, &[0.125, -2.5])
+            .write_head_token(2, 1, 0, 1, &[0.125, -2.5])
             .unwrap();
         let before = table.pages[&id].host_view().unwrap().f16_data.to_vec();
         assert_eq!(before[7].to_f32(), -2.5);
@@ -2425,7 +2380,7 @@ mod migration_tests {
         assert_eq!(moved.bytes_copied, 16);
         let page = table.pages.get_mut(&id).unwrap();
         assert_eq!(page.host_view().unwrap().f16_data, before);
-        page.reset_storage(None);
+        page.reset_storage();
         assert!(
             page.host_view()
                 .unwrap()
@@ -2505,7 +2460,7 @@ mod migration_tests {
         assert_eq!(page.residency(), Device::Gpu(1));
         assert!(page.host_view().is_none());
         assert!(matches!(
-            page.value_at_slot(2, 2, 0, 0, 0, 0),
+            page.value_at_slot(2, 0, 0, 0, 0),
             Err(KvError::PageNotHostAddressable(id)) if id == page_id
         ));
         assert!(table.migrate_page(page_id, Device::Cpu).is_err());
@@ -2587,10 +2542,7 @@ mod pool_accounting_tests {
 
     fn geometry(num_layers: usize, kv_heads: usize, head_dim: usize) -> Vec<LayerTensorConfig> {
         (0..num_layers)
-            .map(|_| LayerTensorConfig {
-                num_kv_heads: kv_heads,
-                head_dim,
-            })
+            .map(|_| LayerTensorConfig::new(kv_heads, head_dim))
             .collect()
     }
 
@@ -2630,14 +2582,8 @@ mod pool_accounting_tests {
     #[test]
     fn planning_handles_layers_with_different_geometry() {
         let configs = vec![
-            LayerTensorConfig {
-                num_kv_heads: 2,
-                head_dim: 64,
-            },
-            LayerTensorConfig {
-                num_kv_heads: 8,
-                head_dim: 128,
-            },
+            LayerTensorConfig::new(2, 64),
+            LayerTensorConfig::new(8, 128),
         ];
         let quant = KvQuantConfig::homogeneous(KvDType::F32, configs.len());
         let planned = PageTable::planned_pool_bytes(16, 4, &configs, Some(&quant));
@@ -2683,12 +2629,7 @@ mod pool_lease_tests {
     const HOLDER: HolderId = HolderId::new(7);
 
     fn configs(layers: usize) -> Vec<LayerTensorConfig> {
-        (0..layers)
-            .map(|_| LayerTensorConfig {
-                num_kv_heads: 2,
-                head_dim: 32,
-            })
-            .collect()
+        (0..layers).map(|_| LayerTensorConfig::new(2, 32)).collect()
     }
 
     fn planned(pages: usize, layers: usize) -> u64 {

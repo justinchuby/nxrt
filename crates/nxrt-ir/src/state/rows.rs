@@ -54,7 +54,7 @@ impl KvRowRegion {
         let name = |id: ValueId| g.value(id).name.clone();
         // Dynamic dimensions are checked again against the concrete row
         // geometry at bind time. Decline already incompatible static geometry.
-        let mut width = None;
+        let mut widths = [None, None];
         for &input in g.inputs() {
             let dims = g.value(input).tensor_shape()?;
             if dims.len() != 4
@@ -63,8 +63,11 @@ impl KvRowRegion {
             {
                 return None;
             }
+            // Queries and keys share a contraction width. The value lane
+            // determines each context row independently.
+            let lane = usize::from(input == past[1] || input == step[1]);
             if let Some(d) = dims[3].as_static()
-                && *width.get_or_insert(d) != d
+                && *widths[lane].get_or_insert(d) != d
             {
                 return None;
             }
@@ -144,12 +147,20 @@ impl KvRowRegion {
         &'a self,
         prefix: usize,
         kv_heads: usize,
-        width: usize,
+        key_width: usize,
+        value_width: usize,
         inputs: &[(&str, &'a [f32])],
     ) -> Result<BoundKvRows<'a>, String> {
-        let past = [1, kv_heads, prefix, width];
-        let step = [1, kv_heads, 1, width];
-        let query = [1, self.heads, 1, width];
+        let past = [key_width, value_width].map(|width| [1, kv_heads, prefix, width]);
+        let step = [key_width, value_width].map(|width| [1, kv_heads, 1, width]);
+        let query = [1, self.heads, 1, key_width];
+        let context_len = self
+            .heads
+            .checked_mul(value_width)
+            .filter(|&n| n <= isize::MAX as usize / size_of::<f32>())
+            .ok_or_else(|| {
+                error("FP32 context row exceeds addressable size, reduce head count or value width")
+            })?;
         if inputs.len() != 2 + self.queries.len() {
             return Err(error(format!(
                 "supply the two append rows and exactly {} query rows, received {} inputs",
@@ -163,15 +174,15 @@ impl KvRowRegion {
                 .find_map(|&(n, data)| (n == name).then_some(data))
         };
         self.plan.bind(|name| {
-            let shape = if self.past.iter().any(|n| n == name) {
-                &past
+            let shape = if let Some(i) = self.past.iter().position(|n| n == name) {
+                &past[i]
             } else {
-                let shape = if self.step.iter().any(|n| n == name) {
-                    &step
+                let shape = if let Some(i) = self.step.iter().position(|n| n == name) {
+                    &step[i]
                 } else {
                     &query
                 };
-                if get(name)?.len() != shape[1].checked_mul(width)? {
+                if get(name)?.len() != shape[1].checked_mul(shape[3])? {
                     return None;
                 }
                 shape
@@ -187,7 +198,9 @@ impl KvRowRegion {
         Ok(BoundKvRows {
             region: self,
             prefix,
-            width,
+            key_width,
+            value_width,
+            context_len,
             kv_heads,
             step: [row(&self.step[0])?, row(&self.step[1])?],
             queries: self.queries.iter().map(row).collect::<Result<_, _>>()?,
@@ -201,7 +214,9 @@ pub struct BoundKvRows<'a> {
     region: &'a KvRowRegion,
     prefix: usize,
     kv_heads: usize,
-    width: usize,
+    key_width: usize,
+    value_width: usize,
+    context_len: usize,
     step: [&'a [f32]; 2],
     queries: Vec<&'a [f32]>,
 }
@@ -215,8 +230,15 @@ impl<'a> BoundKvRows<'a> {
     pub fn kv_heads(&self) -> usize {
         self.kv_heads
     }
-    pub fn width(&self) -> usize {
-        self.width
+    pub fn key_width(&self) -> usize {
+        self.key_width
+    }
+    pub fn value_width(&self) -> usize {
+        self.value_width
+    }
+    /// Number of FP32 elements in one reader's output.
+    pub fn context_len(&self) -> usize {
+        self.context_len
     }
     pub fn step(&self) -> [&'a [f32]; 2] {
         self.step
