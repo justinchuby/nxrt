@@ -493,6 +493,12 @@ non-padding token IDs in each chunk and the physical length of the cached
 prefix, independently of the attention mask. The caller supplies language
 control tokens; NLLB-MoE is not supported by this profile.
 
+`MarianMTModel` supports shared tied vocabularies and separate source/target
+vocabularies with a tied or independent output head. Use `vocab_size` for
+encoder inputs and `decoder_vocab_size` for decoder inputs and logits.
+The importer retains any saved sinusoidal position table and generates it
+with standard ONNX only when the checkpoint omits it.
+
 If a config does not specify a decoder start token and the
 architecture has no default, the caller supplies the start sequence.
 Pass the original encoder

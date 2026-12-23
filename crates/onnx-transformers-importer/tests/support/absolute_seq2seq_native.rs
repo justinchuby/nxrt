@@ -7,12 +7,16 @@ use std::{num::NonZeroUsize, sync::Arc};
 
 const HIDDEN: usize = 9;
 const VOCAB: usize = 9;
+const TARGET: usize = 8;
 const POSITIONS: usize = 8;
 const ENCODER_HEADS: usize = 1;
 const DECODER_HEADS: usize = 3;
 const ENCODER_FFN: usize = 7;
 const DECODER_FFN: usize = 5;
 const SHARED: &str = "model.shared.weight";
+const ENCODER_EMBEDDING: &str = "model.encoder.embed_tokens.weight";
+const DECODER_EMBEDDING: &str = "model.decoder.embed_tokens.weight";
+const OUTPUT: &str = "lm_head.weight";
 const BIAS: &str = "final_logits_bias";
 
 #[derive(Clone, Copy)]
@@ -23,12 +27,44 @@ enum Embedding {
 }
 
 #[derive(Clone, Copy)]
+enum Vocabulary {
+    Shared,
+    Split { tied: bool },
+}
+
+impl Vocabulary {
+    fn embedding(self, decoder: bool) -> &'static str {
+        match (self, decoder) {
+            (Self::Shared, _) => SHARED,
+            (Self::Split { .. }, false) => ENCODER_EMBEDDING,
+            (Self::Split { .. }, true) => DECODER_EMBEDDING,
+        }
+    }
+
+    fn logits(self) -> &'static str {
+        match self {
+            Self::Split { tied: false } => OUTPUT,
+            _ => self.embedding(true),
+        }
+    }
+
+    fn target_size(self) -> usize {
+        match self {
+            Self::Shared => VOCAB,
+            Self::Split { .. } => TARGET,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Layout {
     pre_norm: bool,
     position_offset: usize,
     embedding: [Embedding; 2],
     sinusoidal: bool,
     counted_pad: Option<i64>,
+    position_tables: [bool; 2],
+    vocabulary: Vocabulary,
 }
 
 const BART: Layout = Layout {
@@ -37,6 +73,8 @@ const BART: Layout = Layout {
     embedding: [Embedding::NormalizeSum; 2],
     sinusoidal: false,
     counted_pad: None,
+    position_tables: [true; 2],
+    vocabulary: Vocabulary::Shared,
 };
 const MBART: Layout = Layout {
     pre_norm: true,
@@ -48,6 +86,7 @@ const BLENDERBOT: Layout = Layout {
     embedding: [Embedding::Plain; 2],
     sinusoidal: false,
     counted_pad: None,
+    ..BART
 };
 const BLENDERBOT_SMALL: Layout = Layout {
     pre_norm: false,
@@ -60,6 +99,12 @@ const PEGASUS: Layout = Layout {
 };
 const M2M100: Layout = Layout {
     counted_pad: Some(3),
+    position_tables: [false; 2],
+    ..BLENDERBOT
+};
+const MARIAN: Layout = Layout {
+    pre_norm: false,
+    position_tables: [false; 2],
     ..BLENDERBOT
 };
 
@@ -92,15 +137,26 @@ fn weights(layout: Layout) -> Weights {
             },
         );
     };
-    tensor(SHARED.into(), &[VOCAB, HIDDEN], 0.);
+    tensor(
+        layout.vocabulary.embedding(false).into(),
+        &[VOCAB, HIDDEN],
+        0.,
+    );
+    let target = layout.vocabulary.target_size();
+    if let Vocabulary::Split { tied } = layout.vocabulary {
+        tensor(DECODER_EMBEDDING.into(), &[target, HIDDEN], 0.);
+        if !tied {
+            tensor(OUTPUT.into(), &[target, HIDDEN], 0.);
+        }
+    }
     if layout.counted_pad.is_none() {
-        tensor(BIAS.into(), &[1, VOCAB], 0.);
+        tensor(BIAS.into(), &[1, target], 0.);
     }
     for (stack, ffn, cross) in [
         ("model.encoder", ENCODER_FFN, false),
         ("model.decoder", DECODER_FFN, true),
     ] {
-        if layout.counted_pad.is_none() {
+        if layout.position_tables[usize::from(cross)] {
             tensor(
                 format!("{stack}.embed_positions.weight"),
                 &[POSITIONS + layout.position_offset, HIDDEN],
@@ -140,19 +196,7 @@ fn weights(layout: Layout) -> Weights {
         }
     }
     if layout.sinusoidal {
-        let values: Vec<_> = (0..POSITIONS)
-            .flat_map(|p| {
-                (0..HIDDEN).map(move |d| {
-                    let split = HIDDEN.div_ceil(2);
-                    let phase = p as f64 / 10_000_f64.powf(2. * (d % split) as f64 / HIDDEN as f64);
-                    if d < split {
-                        phase.sin() as f32
-                    } else {
-                        phase.cos() as f32
-                    }
-                })
-            })
-            .collect();
+        let values: Vec<_> = (0..POSITIONS).flat_map(sequential_position).collect();
         for stack in ["encoder", "decoder"] {
             store
                 .get_mut(&format!("model.{stack}.embed_positions.weight"))
@@ -274,7 +318,7 @@ fn stack(
         ("model.encoder", ENCODER_HEADS)
     };
     let layer = format!("{stack}.layers.0");
-    let tokens = &weights[SHARED].values;
+    let tokens = &weights[layout.vocabulary.embedding(cross.is_some())].values;
     let positions = weights.get(&format!("{stack}.embed_positions.weight"));
     let embedding = layout.embedding[usize::from(cross.is_some())];
     let norm_stem = format!("{stack}.layernorm_embedding");
@@ -296,9 +340,12 @@ fn stack(
                 let visible = ids[start..=i].iter().filter(|&&id| id != pad).count();
                 generated = counted_position(id, pad, start + visible);
                 &generated[..]
-            } else {
+            } else if let Some(positions) = positions {
                 let position = (i + layout.position_offset) * HIDDEN;
-                &positions.unwrap().values[position..position + HIDDEN]
+                &positions.values[position..position + HIDDEN]
+            } else {
+                generated = sequential_position(i);
+                &generated[..]
             };
             match embedding {
                 Embedding::Plain => add(&token, pos),
@@ -368,6 +415,18 @@ fn counted_position(id: i64, pad: i64, count: usize) -> [f32; HIDDEN] {
         }
     }
     row
+}
+
+fn sequential_position(index: usize) -> [f32; HIDDEN] {
+    std::array::from_fn(|channel| {
+        let split = HIDDEN.div_ceil(2);
+        let phase = index as f64 / 10_000_f64.powf(2. * (channel % split) as f64 / HIDDEN as f64);
+        if channel < split {
+            phase.sin() as f32
+        } else {
+            phase.cos() as f32
+        }
+    })
 }
 
 fn close(actual: &[f32], expected: &[f32]) {
@@ -505,27 +564,81 @@ fn m2m100_rejects_missing_pad_id_and_saved_position_tables() {
     assert!(import_error().contains(key));
 }
 
+fn marian_config() -> Value {
+    let mut cfg = config();
+    cfg["model_type"] = json!("marian");
+    cfg["architectures"] = json!(["MarianMTModel"]);
+    cfg["static_position_embeddings"] = json!(true);
+    cfg["normalize_embedding"] = json!(false);
+    cfg["decoder_start_token_id"] = json!(1);
+    cfg["pad_token_id"] = json!(1);
+    cfg["bad_words_ids"] = json!([[1]]);
+    cfg
+}
+
+#[test]
+fn marian_regenerates_omitted_positions_for_shared_vocabulary() {
+    check_cache_parity(&marian_config(), MARIAN, Some(1));
+}
+
+#[test]
+fn marian_preserves_supplied_target_positions_and_distinct_token_tables() {
+    for tied in [false, true] {
+        let mut cfg = marian_config();
+        cfg["share_encoder_decoder_embeddings"] = json!(false);
+        cfg["tie_word_embeddings"] = json!(tied);
+        cfg["decoder_vocab_size"] = json!(TARGET);
+        let layout = Layout {
+            vocabulary: Vocabulary::Split { tied },
+            position_tables: [false, true],
+            ..MARIAN
+        };
+        check_cache_parity(&cfg, layout, Some(1));
+    }
+}
+
+#[test]
+fn marian_rejects_mismatched_target_vocabulary_and_invalid_saved_positions() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = marian_config();
+    let source = weights(MARIAN);
+    let error = || {
+        let Err(err) = import_absolute_seq2seq_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        ) else {
+            panic!("must reject inconsistent Marian checkpoint");
+        };
+        format!("{err:#}")
+    };
+    cfg["decoder_vocab_size"] = json!(TARGET);
+    write_mapped_checkpoint(root.path(), &source, &cfg, |name| Some(name.into()), &[]);
+    assert!(error().contains("requires matching source and target vocabularies"));
+    let key = "model.decoder.embed_positions.weight";
+    write_mapped_checkpoint(
+        root.path(),
+        &source,
+        &marian_config(),
+        |name| Some(name.into()),
+        &[(key, &[1, HIDDEN], &[0.; HIDDEN])],
+    );
+    assert!(error().contains(key));
+}
+
 fn check_cache_parity(cfg: &Value, layout: Layout, decoder_start: Option<u32>) {
     let root = tempfile::tempdir().unwrap();
     let weights = weights(layout);
-    let shared = &weights[SHARED];
-    let aliases = [
-        (
-            "model.encoder.embed_tokens.weight",
-            shared.shape.as_slice(),
-            shared.values.as_slice(),
-        ),
-        (
-            "model.decoder.embed_tokens.weight",
-            shared.shape.as_slice(),
-            shared.values.as_slice(),
-        ),
-        (
-            "lm_head.weight",
-            shared.shape.as_slice(),
-            shared.values.as_slice(),
-        ),
-    ];
+    let target_size = layout.vocabulary.target_size();
+    let head = &weights[layout.vocabulary.logits()];
+    let aliases: Vec<_> = match layout.vocabulary {
+        Vocabulary::Shared => [ENCODER_EMBEDDING, DECODER_EMBEDDING, OUTPUT].as_slice(),
+        Vocabulary::Split { tied: true } => [OUTPUT].as_slice(),
+        Vocabulary::Split { tied: false } => &[],
+    }
+    .iter()
+    .map(|&name| (name, head.shape.as_slice(), head.values.as_slice()))
+    .collect();
     write_mapped_checkpoint(root.path(), &weights, cfg, |key| Some(key.into()), &aliases);
     let imported = import_absolute_seq2seq_checkpoint(
         root.path(),
@@ -539,6 +652,7 @@ fn check_cache_parity(cfg: &Value, layout: Layout, decoder_start: Option<u32>) {
     assert_eq!(imported.max_sequence_length, 6);
     assert_eq!(imported.decoder_start_token_id, decoder_start);
     assert_eq!(imported.vocab_size, VOCAB);
+    assert_eq!(imported.decoder_vocab_size, target_size);
     let mut shared_ranges = Vec::new();
     for (stack, graph, store) in [
         (
@@ -559,14 +673,16 @@ fn check_cache_parity(cfg: &Value, layout: Layout, decoder_start: Option<u32>) {
                 .iter()
                 .all(|(_, node)| node.is_default_domain())
         );
-        for (alias, _, _) in aliases {
+        for &(alias, _, _) in &aliases {
             assert!(store.named_initializer(alias).is_none());
         }
-        let tied = store.named_initializer(SHARED).unwrap();
-        shared_ranges.push(store.external_mmap_provenance(tied.weight()).unwrap());
+        let embedding_key = layout.vocabulary.embedding(stack == "model.decoder");
+        let bound = store.named_initializer(embedding_key).unwrap();
+        shared_ranges.push(store.external_mmap_provenance(bound.weight()).unwrap());
+        assert_eq!(bound.weight().dims(), weights[embedding_key].shape);
         assert_eq!(
-            store.bytes(tied.weight()).unwrap(),
-            shared
+            store.bytes(bound.weight()).unwrap(),
+            weights[embedding_key]
                 .values
                 .iter()
                 .flat_map(|x| x.to_le_bytes())
@@ -586,9 +702,14 @@ fn check_cache_parity(cfg: &Value, layout: Layout, decoder_start: Option<u32>) {
             }
         }
         let key = format!("{stack}.embed_positions.weight");
-        if layout.counted_pad.is_some() {
+        if !layout.position_tables[usize::from(stack == "model.decoder")] {
             assert!(store.named_initializer(&key).is_none());
-            assert!(graph.nodes().values().any(|n| n.op_type == "CumSum"));
+            let op = if layout.counted_pad.is_some() {
+                "CumSum"
+            } else {
+                "Sin"
+            };
+            assert!(graph.nodes().values().any(|n| n.op_type == op));
             continue;
         }
         let bound = store.named_initializer(&key).unwrap();
@@ -604,7 +725,26 @@ fn check_cache_parity(cfg: &Value, layout: Layout, decoder_start: Option<u32>) {
         assert_eq!(store.bytes(bound.weight()).unwrap(), original);
         assert!(store.external_mmap_provenance(bound.weight()).is_some());
     }
-    assert_eq!(shared_ranges[0], shared_ranges[1]);
+    match layout.vocabulary {
+        Vocabulary::Shared => assert_eq!(shared_ranges[0], shared_ranges[1]),
+        Vocabulary::Split { .. } => assert_ne!(shared_ranges[0], shared_ranges[1]),
+    }
+    if matches!(layout.vocabulary, Vocabulary::Split { tied: false }) {
+        let bound = imported.decoder_weights.named_initializer(OUTPUT).unwrap();
+        assert!(
+            imported
+                .decoder_weights
+                .external_mmap_provenance(bound.weight())
+                .is_some()
+        );
+        assert_eq!(
+            imported.decoder_weights.bytes(bound.weight()).unwrap(),
+            head.values
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+    }
     let bias = imported.decoder_weights.named_initializer(BIAS);
     if layout.counted_pad.is_some() {
         assert!(bias.is_none());
@@ -692,8 +832,7 @@ fn check_cache_parity(cfg: &Value, layout: Layout, decoder_start: Option<u32>) {
             );
             for x in dec {
                 expected_logits.extend(
-                    shared
-                        .values
+                    head.values
                         .chunks_exact(HIDDEN)
                         .enumerate()
                         .map(|(i, row)| {
@@ -743,10 +882,14 @@ fn check_cache_parity(cfg: &Value, layout: Layout, decoder_start: Option<u32>) {
             key = next_key;
             value = next_value;
             let expected = expected_logits
-                .chunks_exact(3 * VOCAB)
-                .flat_map(|batch| batch[start * VOCAB..end * VOCAB].iter().copied())
+                .chunks_exact(3 * target_size)
+                .flat_map(|batch| {
+                    batch[start * target_size..end * target_size]
+                        .iter()
+                        .copied()
+                })
                 .collect::<Vec<_>>();
-            assert_eq!(output.shape, [2, end - start, VOCAB]);
+            assert_eq!(output.shape, [2, end - start, target_size]);
             close(&output.to_vec_f32(), &expected);
             start = end;
         }

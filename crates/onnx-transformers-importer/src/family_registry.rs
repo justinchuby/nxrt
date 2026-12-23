@@ -143,6 +143,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     levit::REGISTRATION,
     longformer::REGISTRATION,
     absolute_seq2seq::M2M100,
+    absolute_seq2seq::MARIAN,
     absolute_seq2seq::MBART,
     FamilyRegistration::new("megatron-bert").with_encoder(bert::prepare_megatron, true),
     FamilyRegistration::new("mobilenet_v2").with_vision(mobilenet::prepare),
